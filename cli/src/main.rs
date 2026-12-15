@@ -309,6 +309,27 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 Some(&json!({ "enabled": enabled })),
             )?
             .body),
+        PluginCommand::ProviderTags {
+            provider,
+            tags,
+            clear,
+        } => {
+            if !*clear && tags.is_empty() {
+                return Err(Failure::Usage(
+                    "plugin provider-tags requires at least one --tag or --clear".to_string(),
+                ));
+            }
+            let body = json!({
+                "tags": if *clear { Vec::<String>::new() } else { tags.to_vec() },
+            });
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!("/v1/plugins/providers/{}/tags", encode_segment(provider)),
+                    Some(&body),
+                )?
+                .body)
+        }
         PluginCommand::Settings { fields } => {
             let patch = settings_patch(fields)?;
             if patch.as_object().is_some_and(|object| object.is_empty()) {
@@ -2195,6 +2216,11 @@ fn channel_body(fields: &ChannelFields) -> Result<Value, Failure> {
     if let Some(api_key) = read_channel_api_key(fields)? {
         body["apiKey"] = json!(api_key);
     }
+    if fields.clear_tags {
+        body["tags"] = json!([]);
+    } else if !fields.tags.is_empty() {
+        body["tags"] = json!(&fields.tags);
+    }
     Ok(body)
 }
 
@@ -3113,6 +3139,18 @@ fn summarize_item(item: &Value) -> String {
             line.push_str(&format!("  {name}"));
         }
     }
+    // Plugin provider rows carry their channel tags on the row; render them
+    // with the same compact `tags=a,b` suffix as custom channels.
+    let is_plugin_provider_row = object.contains_key("id")
+        && (object.contains_key("spec")
+            || object.contains_key("signedIn")
+            || object.contains_key("accounts")
+            || object.contains_key("models"));
+    if is_plugin_provider_row {
+        if let Some(tags) = tags_summary_suffix(object) {
+            line.push_str(&tags);
+        }
+    }
     if object.get("isApplied").and_then(Value::as_bool) == Some(true)
         || object.get("is_applied").and_then(Value::as_bool) == Some(true)
     {
@@ -3404,7 +3442,7 @@ fn summarize_model_route(object: &Map<String, Value>) -> String {
     line
 }
 
-/// `<name>  <id>  <protocol>  keys=N  routes=N  [enabled|disabled]`
+/// `<name>  <id>  <protocol>  keys=N  routes=N  [tags=a,b]  [enabled|disabled]`
 fn summarize_custom_channel(object: &Map<String, Value>) -> String {
     let id = text(object.get("id"));
     let name = object
@@ -3432,11 +3470,30 @@ fn summarize_custom_channel(object: &Map<String, Value>) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     ));
+    if let Some(tags) = tags_summary_suffix(object) {
+        line.push_str(&tags);
+    }
     line.push_str(match object.get("enabled").and_then(Value::as_bool) {
         Some(false) => "  [disabled]",
         _ => "  [enabled]",
     });
     line
+}
+
+/// `  tags=a,b` when `tags` contains at least one non-blank string.
+fn tags_summary_suffix(object: &Map<String, Value>) -> Option<String> {
+    let tags = object.get("tags")?.as_array()?;
+    let tags: Vec<&str> = tags
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if tags.is_empty() {
+        None
+    } else {
+        Some(format!("  tags={}", tags.join(",")))
+    }
 }
 
 /// `<model_id>  <display_name>  in=$1.25/M out=$2.5/M cache-read=$.../M cache-write=$.../M`
@@ -4076,6 +4133,43 @@ mod tests {
     }
 
     #[test]
+    fn summarize_item_shows_plugin_provider_tags() {
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "plugin-a",
+                "spec": "demo-plugin",
+                "name": "Plugin A",
+                "models": [],
+                "signedIn": true,
+                "tags": ["vip", " fast ", ""],
+            })),
+            "plugin-a  Plugin A  tags=vip,fast"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "plugin-a",
+                "spec": "demo-plugin",
+                "name": "Plugin A",
+                "models": [],
+                "signedIn": true,
+                "tags": [],
+            })),
+            "plugin-a  Plugin A"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "plugin-a",
+                "spec": "demo-plugin",
+                "name": "Plugin A",
+                "models": [],
+                "signedIn": true,
+                "tags": ["  ", ""],
+            })),
+            "plugin-a  Plugin A"
+        );
+    }
+
+    #[test]
     fn summarize_item_shows_plugin_tools_actions_panels_and_hooks() {
         assert_eq!(
             summarize_item(&json!({
@@ -4514,6 +4608,8 @@ mod tests {
             enabled: Some(true),
             api_key_env: Some("AITOOLBOX_TEST_CHANNEL_KEY".to_string()),
             api_key_stdin: false,
+            tags: vec!["cn".to_string(), "gpt".to_string()],
+            clear_tags: false,
             json_body: None,
         };
         let body = channel_body(&fields).unwrap();
@@ -4524,7 +4620,23 @@ mod tests {
         assert_eq!(body["remark"], "note");
         assert_eq!(body["enabled"], true);
         assert_eq!(body["apiKey"], "sk-channel-test");
+        assert_eq!(body["tags"], json!(["cn", "gpt"]));
         ensure_channel_create_fields(&body).unwrap();
+
+        let cleared = ChannelFields {
+            tags: Vec::new(),
+            clear_tags: true,
+            ..fields.clone()
+        };
+        let body = channel_body(&cleared).unwrap();
+        assert_eq!(body["tags"], json!([]));
+
+        let tags_only = ChannelFields {
+            tags: vec!["cn".to_string()],
+            clear_tags: false,
+            ..fields
+        };
+        assert_eq!(channel_body(&tags_only).unwrap()["tags"], json!(["cn"]));
     }
 
     #[test]
@@ -4607,6 +4719,30 @@ mod tests {
                 "enabled": true,
             })),
             "Demo  custom-demo  openai-chat  keys=2  routes=1  [enabled]"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "custom-tagged",
+                "name": "Tagged",
+                "protocol": "anthropic",
+                "keyCount": 1,
+                "referencedRouteCount": 0,
+                "tags": ["cn", " gpt ", ""],
+                "enabled": false,
+            })),
+            "Tagged  custom-tagged  anthropic  keys=1  routes=0  tags=cn,gpt  [disabled]"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "custom-empty-tags",
+                "name": "Empty",
+                "protocol": "gemini",
+                "keyCount": 1,
+                "referencedRouteCount": 0,
+                "tags": ["  ", ""],
+                "enabled": true,
+            })),
+            "Empty  custom-empty-tags  gemini  keys=1  routes=0  [enabled]"
         );
         assert_eq!(
             summarize_item(&json!({

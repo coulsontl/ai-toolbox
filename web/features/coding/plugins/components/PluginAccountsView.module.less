@@ -204,6 +204,39 @@
   white-space: nowrap;
 }
 
+/* Minimum width keeps the tag filter option text and clear icon readable. */
+.tagFilterSelect {
+  min-width: 136px;
+  max-width: 220px;
+}
+
+.bulkBar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+}
+
+.bulkBarCount {
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bulkBarActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
 // ---- buttons ---------------------------------------------------------------
 
 .iconButton {
@@ -286,6 +319,23 @@
   &:hover:not(:disabled) {
     border-color: var(--pl-accent-hover);
     background: var(--pl-accent-hover);
+  }
+}
+
+.bulkTagsButton {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.bulkToggleActive {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+
+  &:hover:not(:disabled) {
+    border-color: var(--pl-accent-border);
+    background: var(--pl-accent-bg-hover);
   }
 }
 
@@ -506,16 +556,38 @@
 .tableHeader,
 .tableRow {
   display: grid;
-  min-width: 880px;
+  min-width: 1010px;
   grid-template-columns:
-    minmax(210px, 1.9fr)
+    minmax(196px, 1.75fr)
+    64px
+    minmax(110px, 0.9fr)
+    112px
+    minmax(140px, 1.1fr)
     68px
-    124px
-    minmax(150px, 1.15fr)
-    68px
-    minmax(200px, auto);
+    minmax(196px, auto);
   align-items: center;
   gap: 10px;
+}
+
+.tableHeaderBulk,
+.tableRowBulk {
+  min-width: 1048px;
+  grid-template-columns:
+    28px
+    minmax(196px, 1.75fr)
+    64px
+    minmax(110px, 0.9fr)
+    112px
+    minmax(140px, 1.1fr)
+    68px
+    minmax(196px, auto);
+}
+
+.bulkCheckboxCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
 }
 
 .tableHeader {
@@ -615,6 +687,81 @@
 
 .sourceCell {
   min-width: 0;
+}
+
+.tagsCell {
+  min-width: 0;
+}
+
+.tagChipList {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.tagChip {
+  display: inline-block;
+  overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  padding: 0 7px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    color 150ms var(--pl-ease),
+    background-color 150ms var(--pl-ease),
+    border-color 150ms var(--pl-ease);
+
+  &:hover {
+    border-color: var(--pl-border-strong);
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 1px;
+  }
+}
+
+.tagChipActive {
+  border-color: var(--pl-accent);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+
+  &:hover {
+    border-color: var(--pl-accent);
+    background: var(--pl-accent-bg-hover);
+    color: var(--pl-accent-text);
+  }
+}
+
+.tagChipMore {
+  display: inline-flex;
+  flex: 0 0 auto;
+  min-height: 20px;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-muted);
+  cursor: help;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
 }
 
 .endpointCell {
@@ -798,6 +945,31 @@
   gap: 6px;
   padding-top: 8px;
   border-top: 1px solid var(--pl-divider);
+}
+
+.providerTagsRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 0 2px;
+}
+
+.providerTagsLabel {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.providerTagsInput {
+  min-width: 0;
+  width: 100%;
+  flex: 1 1 auto;
 }
 
 .autoCheckinControl {
@@ -1480,8 +1652,19 @@
     width: 100%;
   }
 
+  .tagFilterSelect {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+
   .filterActions,
   .headerActions {
+    margin-left: 0;
+  }
+
+  .bulkBarActions {
+    width: 100%;
     margin-left: 0;
   }
 
@@ -1531,6 +1714,7 @@
   .accountDragHandle,
   .modelPill,
   .quotaFill,
+  .tagChip,
   .spin {
     transition: none;
     animation: none;

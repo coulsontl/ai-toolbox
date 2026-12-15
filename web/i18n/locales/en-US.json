@@ -3505,6 +3505,11 @@
       "officialAccountResetDone": "already reset",
       "officialAccountResetCredits": "{{count}} reset card(s)",
       "officialAccountResetCreditsLabel": "Reset cards",
+      "officialAccountResetCreditsExpires": "{{count}} reset card (expires {{date}})",
+      "officialAccountResetCreditsEarliest": "{{count}} reset cards (earliest {{date}})",
+      "officialAccountResetCreditExpiresOn": "Expires {{date}}",
+      "officialAccountResetCreditNoExpiry": "No expiry",
+      "officialAccountResetCreditCount": "{{count}} card(s)",
       "officialAccountTokenExpiresAt": "Token expires at",
       "officialAccountAccessToken": "Access Token",
       "officialAccountRefreshToken": "Refresh Token",
@@ -7067,6 +7072,30 @@
         "plugin": "Plugins",
         "custom": "Custom"
       },
+      "tags": {
+        "label": "Tags",
+        "placeholder": "Type or select tags, press Enter to confirm",
+        "filterLabel": "Filter by tag",
+        "filterPlaceholder": "Filter by tag",
+        "filterOption": "{{tag}} ({{count}})",
+        "saveFailed": "Failed to save tags: {{error}}",
+        "bulk": {
+          "button": "Batch tags",
+          "title": "Manage tags in bulk",
+          "selectedHint": "Applies to {{count}} selected channel(s)",
+          "commonHint": "Shows tags shared by the selected channels; additions and removals apply to all selected channels.",
+          "noCommonHint": "Selected channels have no tags in common; tags you add here apply to all selected channels",
+          "apply": "Apply",
+          "applying": "Applying...",
+          "applied": "Updated tags for {{count}} channel(s)",
+          "applyFailed": "Failed to update tags: {{error}}",
+          "selectAll": "Select all filtered",
+          "selectRow": "Select {{name}}",
+          "selected": "{{count}} selected",
+          "manage": "Manage tags",
+          "exit": "Exit"
+        }
+      },
       "showEmptyPlugins": "Show empty plugins ({{count}})",
       "hideEmptyPlugins": "Hide empty plugins",
       "summary": "{{channels}} channels · {{models}} models",
@@ -7075,6 +7104,7 @@
       "table": {
         "channel": "Channel",
         "source": "Source",
+        "tags": "Tags",
         "endpoints": "Endpoints",
         "account": "Account / credential",
         "status": "Status",
@@ -7144,6 +7174,9 @@
           "currentKeys": "{{count}} keys saved: {{previews}}; leave blank to keep them",
           "keyStrategy": "Key strategy",
           "keyStrategyHint": "Chooses which key serves each request when several are saved.",
+          "tags": "Tags",
+          "tagsPlaceholder": "Type a tag and press Enter, or separate with commas",
+          "tagsHint": "Tags power list filtering and downstream channel search; optional.",
           "remark": "Remark",
           "remarkPlaceholder": "Optional note about quota, purpose or origin",
           "nameRequired": "Enter a channel name",
@@ -7530,8 +7563,8 @@
         "channels": "Available channels",
         "channelsTooltip": "{{count}} enabled channels with a signed-in account",
         "channelsNone": "No enabled channel with a signed-in account",
-        "channelsTooltipUnavailable": "{{count}} available channels ({{unavailable}} more disabled or unavailable)",
-        "channelsNoneUnavailable": "No available channels ({{unavailable}} linked channels disabled or unavailable)"
+        "channelsTooltipUnavailable": "{{count}} available channels ({{unavailable}} more with a disabled channel or unavailable model)",
+        "channelsNoneUnavailable": "No available channels ({{unavailable}} linked channels disabled or with an unavailable model)"
       },
       "batch": {
         "label": "Batch actions",
@@ -7553,7 +7586,8 @@
       "previewStatus": {
         "channelDisabled": "Channel off",
         "noEnabledAccounts": "No enabled accounts",
-        "channelMissing": "Channel not found"
+        "channelMissing": "Channel not found",
+        "modelMissing": "Model missing"
       },
       "emptyTitle": "No model routes yet",
       "emptyDesc": "Combine several plugin channels behind one model ID. Clients connect to the unified endpoint and the router picks an upstream by policy.",
@@ -7598,6 +7632,7 @@
         "channelStatusDisabled": "This channel is off. Requests will skip this rule.",
         "channelStatusNoAccounts": "This channel has no enabled account. Requests will skip this rule.",
         "channelStatusMissing": "Channel not found (plugin disabled or channel deleted). Requests will skip this rule.",
+        "targetModelStatusMissing": "This model is no longer in the channel's model list. Requests will skip this rule.",
         "customChannelDisabled": "Custom channel · Disabled",
         "customChannelEnabled": "Custom channel · Enabled",
         "noEnabledAccounts": "No enabled accounts",
@@ -7796,7 +7831,7 @@
         "saveSuccess": "Model associations saved",
         "saveFailed": "Failed to save associations: {{error}}",
         "emptyRulesHint": "This model is enabled but has no channel rules. After saving it stays out of the catalog and requests return 404.",
-        "allChannelsUnavailableHint": "Every enabled rule points at a disabled or unavailable channel. This model will be hidden from the catalog and its requests will fail.",
+        "allChannelsUnavailableHint": "Every enabled rule points at a disabled channel or an unavailable model. This model will be hidden from the catalog and its requests will fail.",
         "noRules": "No channel rules yet. This model will not appear in the catalog.",
         "previewFilterPlaceholder": "Filter by channel name...",
         "previewFilterEmpty": "No channels match the filter",

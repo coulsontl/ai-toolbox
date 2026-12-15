@@ -497,6 +497,8 @@ async fn plugins(
         "plugins_account_set_auto_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_set_auto_checkin, app, args),
         "plugins_set_provider_auto_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_auto_checkin, app, args),
         "plugins_set_provider_account_strategy" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_account_strategy, app, args),
+        "plugins_set_provider_tags" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_tags, app, args),
+        "plugins_bulk_manage_channel_tags" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_bulk_manage_channel_tags, app, args),
         "plugins_reorder_accounts" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_reorder_accounts, app, args),
         "plugins_account_set_enabled" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_set_enabled, app, args),
         "plugins_set_provider_option" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_option, app, args),

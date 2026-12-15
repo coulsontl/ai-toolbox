@@ -601,6 +601,7 @@ export function customChannelToProviderRow(channel: CustomChannelView): PluginPr
     spec: CUSTOM_CHANNEL_PLUGIN_SPEC,
     kind: 'custom',
     name: channel.name,
+    tags: channel.tags ?? [],
     npm,
     api: channel.baseUrl,
     methods: [],
@@ -656,21 +657,117 @@ export interface ChannelListRow {
   accountCount: number;
 }
 
+/** Trim, drop empty tags and dedupe while keeping first-seen order. */
+export function normalizeChannelTags(tags: readonly string[] | undefined): string[] {
+  if (!tags || tags.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const tag of tags) {
+    const trimmed = tag.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+/** Tags shown for one table row; custom channels read their own record first. */
+export function getChannelRowTags(
+  row: Pick<ChannelListRow, 'provider' | 'customChannel'>,
+): string[] {
+  return normalizeChannelTags(row.customChannel?.tags ?? row.provider.tags);
+}
+
+/** One distinct tag with the number of channels carrying it. */
+export interface ChannelTagCount {
+  tag: string;
+  count: number;
+}
+
+/**
+ * Distinct tags across rows and how many channels carry each tag.
+ * Results are sorted with `localeCompare` so the filter menu stays stable.
+ */
+export function collectChannelTagCounts(
+  rows: readonly ChannelListRow[],
+): ChannelTagCount[] {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    for (const tag of getChannelRowTags(row)) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((left, right) => left.tag.localeCompare(right.tag));
+}
+
+/** Every distinct tag across rows, in the same stable order as the counts. */
+export function collectAllChannelTags(rows: readonly ChannelListRow[]): string[] {
+  return collectChannelTagCounts(rows).map((entry) => entry.tag);
+}
+
+/** Tags shared by every selected row, ordered by the first selected row. */
+export function computeCommonChannelTags(
+  rows: readonly ChannelListRow[],
+  selectedIds: readonly string[],
+): string[] {
+  if (selectedIds.length === 0) {
+    return [];
+  }
+  const rowById = new Map(rows.map((row) => [row.provider.id, row]));
+  const selectedTags: string[][] = [];
+  for (const id of selectedIds) {
+    const row = rowById.get(id);
+    if (!row) {
+      continue;
+    }
+    selectedTags.push(getChannelRowTags(row));
+  }
+  if (selectedTags.length === 0) {
+    return [];
+  }
+  const [first, ...rest] = selectedTags;
+  const otherTagSets = rest.map((tags) => new Set(tags));
+  return first.filter((tag) => otherTagSets.every((tagSet) => tagSet.has(tag)));
+}
+
+/** Tags to add and remove when editing the common tags shared by a selection. */
+export function diffBulkChannelTags(
+  commonTags: readonly string[],
+  nextTags: readonly string[],
+): { addTags: string[]; removeTags: string[] } {
+  const normalizedCommon = normalizeChannelTags(commonTags);
+  const normalizedNext = normalizeChannelTags(nextTags);
+  const commonSet = new Set(normalizedCommon);
+  const nextSet = new Set(normalizedNext);
+  return {
+    addTags: normalizedNext.filter((tag) => !commonSet.has(tag)),
+    removeTags: normalizedCommon.filter((tag) => !nextSet.has(tag)),
+  };
+}
+
 /** Source segmented control value. */
 export type ChannelSourceFilter = 'all' | 'plugin' | 'custom';
 
 export interface ChannelFilterOptions {
   search?: string;
   source?: ChannelSourceFilter;
+  /** Only keep rows carrying this exact tag (trimmed). */
+  tag?: string;
   /** Custom channels are always visible; empty plugin rows need this flag. */
   showEmptyPlugins?: boolean;
 }
 
 /**
- * Apply the search box, source segment and empty-plugin visibility together.
+ * Apply the search box, source segment, tag filter and empty-plugin visibility.
  *
  * Search covers the channel name/ID/spec/npm/API URL, protocol, remark, masked
- * key preview and every model ID/name/upstream mapping.
+ * key preview, tags and every model ID/name/upstream mapping.
  */
 export function filterChannelRows(
   rows: readonly ChannelListRow[],
@@ -678,6 +775,7 @@ export function filterChannelRows(
 ): ChannelListRow[] {
   const needle = options.search?.trim().toLowerCase() ?? '';
   const source = options.source ?? 'all';
+  const tag = options.tag?.trim() ?? '';
   return rows.filter((row) => {
     const customChannel = row.customChannel;
     if (source === 'plugin' && customChannel) {
@@ -689,6 +787,10 @@ export function filterChannelRows(
     if (!customChannel && !options.showEmptyPlugins && row.accountCount === 0) {
       return false;
     }
+    const rowTags = getChannelRowTags(row);
+    if (tag && !rowTags.includes(tag)) {
+      return false;
+    }
     if (!needle) {
       return true;
     }
@@ -698,6 +800,7 @@ export function filterChannelRows(
       row.provider.spec,
       row.provider.npm,
       row.provider.api,
+      ...rowTags,
     ];
     for (const model of row.provider.models) {
       parts.push(model.id, model.name, model.apiId);

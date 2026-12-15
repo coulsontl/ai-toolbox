@@ -21,9 +21,9 @@ use crate::db::SqliteDbState;
 use super::market::{BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL};
 use super::paths::PluginPaths;
 use super::types::{
-    normalize_reader_idle_timeout_secs, normalize_reader_job_timeout_secs,
-    normalize_reader_max_file_size_mb, InstalledPluginRecord, MarketSourceRecord,
-    PluginAccountMetaRecord, PluginProviderOptionValue, PluginSettings,
+    normalize_channel_tags, normalize_channel_tags_lenient, normalize_reader_idle_timeout_secs,
+    normalize_reader_job_timeout_secs, normalize_reader_max_file_size_mb, InstalledPluginRecord,
+    MarketSourceRecord, PluginAccountMetaRecord, PluginProviderOptionValue, PluginSettings,
 };
 
 const SETTINGS_RECORD_ID: &str = "settings";
@@ -335,6 +335,9 @@ pub fn save_plugin_settings(
         // Channel account scheduling is written by its own command for the
         // same reason: a full settings save must never reset it.
         next.provider_account_strategy = existing.provider_account_strategy;
+        // Channel tags are managed by their own commands; a full settings save
+        // must never clear the stored tag map.
+        next.provider_tags = existing.provider_tags;
         // The update timestamp is backend-owned. Preserve it even when the caller
         // sends a stale value, so a full save can never roll back a fresher check.
         next.last_auto_update_check_at = existing.last_auto_update_check_at;
@@ -539,6 +542,130 @@ pub fn set_provider_account_strategy(
         )
     })?;
     Ok(strategy)
+}
+
+/// Persist one plugin provider's tags and return the normalized list.
+///
+/// An empty normalized list removes the provider entry so the stored map never
+/// carries dead keys. This is the only writer of single-provider tag entries;
+/// `save_plugin_settings` preserves whatever is stored here.
+pub fn set_provider_tags(
+    db: &SqliteDbState,
+    provider_id: &str,
+    tags: &[String],
+) -> Result<Vec<String>, String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let normalized = normalize_channel_tags(tags)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        if normalized.is_empty() {
+            settings.provider_tags.remove(provider_id);
+        } else {
+            settings
+                .provider_tags
+                .insert(provider_id.to_string(), normalized.clone());
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })?;
+    Ok(normalized)
+}
+
+/// Add and/or remove tags on several plugin providers through an
+/// already-locked connection, without committing. Every target is validated
+/// before the settings row is written; the caller owns the enclosing
+/// transaction so a failure in another store can roll these writes back
+/// together.
+pub(crate) fn bulk_manage_provider_tags_in_conn(
+    conn: &Connection,
+    provider_ids: &[String],
+    add_tags: &[String],
+    remove_tags: &[String],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let add_tags = normalize_channel_tags(add_tags)?;
+    let remove_tags = normalize_channel_tags(remove_tags)?;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let provider_ids: Vec<String> = provider_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .filter(|id| seen_ids.insert(id.to_string()))
+        .map(str::to_string)
+        .collect();
+    let mut updated: HashMap<String, Vec<String>> = HashMap::new();
+    if provider_ids.is_empty() {
+        return Ok(updated);
+    }
+    let mut settings = read_plugin_settings_from_conn(conn)?;
+    let mut changed = false;
+    for provider_id in &provider_ids {
+        let existing = normalize_channel_tags_lenient(
+            settings
+                .provider_tags
+                .get(provider_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        );
+        let mut final_tags: Vec<String> = existing
+            .into_iter()
+            .filter(|tag| !remove_tags.contains(tag))
+            .collect();
+        for tag in &add_tags {
+            if !final_tags.contains(tag) {
+                final_tags.push(tag.clone());
+            }
+        }
+        let final_tags = normalize_channel_tags(&final_tags)?;
+        let stored = settings.provider_tags.get(provider_id).cloned();
+        if final_tags.is_empty() {
+            if stored.is_some() && settings.provider_tags.remove(provider_id).is_some() {
+                changed = true;
+            }
+        } else if stored.as_ref() != Some(&final_tags) {
+            settings
+                .provider_tags
+                .insert(provider_id.clone(), final_tags.clone());
+            changed = true;
+        }
+        updated.insert(provider_id.clone(), final_tags);
+    }
+    if changed {
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )?;
+    }
+    Ok(updated)
+}
+
+/// Add and/or remove tags on several plugin providers.
+///
+/// For each supplied provider id, tags in `remove_tags` are removed first and
+/// tags in `add_tags` that are not already present are appended; the result is
+/// then validated through `normalize_channel_tags` so the limit cannot be
+/// exceeded. Every supplied provider id appears in the returned map, including
+/// providers whose final tag list is empty, so callers can overwrite cached
+/// rows directly.
+pub fn bulk_manage_provider_tags(
+    db: &SqliteDbState,
+    provider_ids: &[String],
+    add_tags: &[String],
+    remove_tags: &[String],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    db.with_conn(|conn| {
+        bulk_manage_provider_tags_in_conn(conn, provider_ids, add_tags, remove_tags)
+    })
 }
 
 /// The effective account scheduling strategy of one plugin provider.
@@ -1229,6 +1356,140 @@ mod tests {
             Some(&"sticky".to_string())
         );
         assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+    }
+
+    #[test]
+    fn provider_tags_persist_normalize_and_survive_generic_saves() {
+        let db = test_db();
+        let normalized = set_provider_tags(
+            &db,
+            " demo ",
+            &[
+                " vip ".to_string(),
+                String::new(),
+                "fast".to_string(),
+                "vip".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(normalized, vec!["vip", "fast"]);
+        let settings = get_plugin_settings(&db).unwrap();
+        assert_eq!(
+            settings.provider_tags.get("demo"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+
+        // Invalid tags are rejected and leave the stored list untouched.
+        let too_long = "x".repeat(crate::plugins::types::MAX_CHANNEL_TAG_CHARS + 1);
+        assert!(set_provider_tags(&db, "demo", &[too_long]).is_err());
+        assert!(set_provider_tags(&db, "  ", &["vip".to_string()]).is_err());
+        assert_eq!(
+            get_plugin_settings(&db).unwrap().provider_tags.get("demo"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+
+        // The runtime settings form must not clear the tag map.
+        let mut stale = get_plugin_settings(&db).unwrap();
+        stale.provider_tags.clear();
+        stale.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(
+            saved.provider_tags.get("demo"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+
+        // An empty list removes the provider entry entirely.
+        assert!(set_provider_tags(&db, "demo", &["  ".to_string()]).unwrap().is_empty());
+        assert!(!get_plugin_settings(&db)
+            .unwrap()
+            .provider_tags
+            .contains_key("demo"));
+    }
+
+    #[test]
+    fn bulk_manage_provider_tags_adds_removes_and_reports_every_target() {
+        let db = test_db();
+        set_provider_tags(&db, "alpha", &["vip".to_string(), "cn".to_string()]).unwrap();
+        set_provider_tags(&db, "untouched", &["keep".to_string()]).unwrap();
+
+        let updated = bulk_manage_provider_tags(
+            &db,
+            &[
+                " alpha ".to_string(),
+                "beta".to_string(),
+                "alpha".to_string(),
+                "  ".to_string(),
+            ],
+            &[" vip ".to_string(), "fast".to_string(), "fast".to_string()],
+            &["cn".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            updated.get("alpha"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+        // A provider with no stored tags still receives the added tags.
+        assert_eq!(
+            updated.get("beta"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+        assert_eq!(updated.len(), 2);
+        let settings = get_plugin_settings(&db).unwrap();
+        assert_eq!(
+            settings.provider_tags.get("alpha"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+        assert_eq!(
+            settings.provider_tags.get("beta"),
+            Some(&vec!["vip".to_string(), "fast".to_string()])
+        );
+        assert_eq!(
+            settings.provider_tags.get("untouched"),
+            Some(&vec!["keep".to_string()])
+        );
+
+        // Removing every tag keeps the key in the result but cleans the map.
+        let updated = bulk_manage_provider_tags(
+            &db,
+            &["alpha".to_string(), "missing".to_string()],
+            &[],
+            &["vip".to_string(), "fast".to_string()],
+        )
+        .unwrap();
+        assert_eq!(updated.get("alpha"), Some(&Vec::new()));
+        assert_eq!(updated.get("missing"), Some(&Vec::new()));
+        assert!(!get_plugin_settings(&db)
+            .unwrap()
+            .provider_tags
+            .contains_key("alpha"));
+        assert!(!get_plugin_settings(&db)
+            .unwrap()
+            .provider_tags
+            .contains_key("missing"));
+
+        // Exceeding the limit fails the whole call without partial writes.
+        set_provider_tags(&db, "beta", &[]).unwrap();
+        let full: Vec<String> = (0..crate::plugins::types::MAX_CHANNEL_TAGS)
+            .map(|index| format!("full-{index}"))
+            .collect();
+        set_provider_tags(&db, "full", &full).unwrap();
+        let error = bulk_manage_provider_tags(
+            &db,
+            &["beta".to_string(), "full".to_string()],
+            &["one-too-many".to_string()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+        let settings = get_plugin_settings(&db).unwrap();
+        assert!(!settings.provider_tags.contains_key("beta"));
+        assert_eq!(settings.provider_tags.get("full"), Some(&full));
+
+        assert!(bulk_manage_provider_tags(&db, &[], &["vip".to_string()], &[])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

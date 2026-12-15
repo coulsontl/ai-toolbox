@@ -71,6 +71,7 @@ aitoolbox plugin middleware
 aitoolbox plugin providers
 aitoolbox plugin provider-options <provider> [--set '{"key":"value"}']
 aitoolbox plugin provider-auto-checkin <provider> --enabled true|false
+aitoolbox plugin provider-tags <provider> (--tag <tag>... | --clear)
 aitoolbox plugin refresh-models
 aitoolbox plugin accounts
 aitoolbox plugin account-check <provider> [--account <id>] [--proxy <url>]
@@ -115,11 +116,12 @@ aitoolbox plugin api-keys usage <id> [--range today|last_7_days|last_30_days|all
 - `plugin test-runs`（L0）读取渠道/账号模型连通性测试的 JSONL 留痕，默认按时间倒序返回 50 条，`--limit` 上限 1000。筛选：`--kind` 区分 `plugin-provider` / `custom-channel`，`--target` 匹配渠道/Provider 的 id 或显示名（大小写不敏感），`--model` 匹配公开或上游模型 id，`--failed` 只看失败。返回项含 `at` / `kind` / `targetId` / `targetName` / `pluginSpec` / `modelId` / `upstreamModelId` / `accountKey` / `keyHint` / `success` / `statusCode` / `latencyMs` / `error`，以及脱敏后的 `request`（method/url/headers/body）与 `response`（statusCode/headers/body）。`accountKey` 是选中的插件账号标识（不是凭据），`keyHint` 是自定义渠道 Key 的掩码提示。日志位于 `<data-dir>/plugins/test-runs/YYYY-MM-DD.jsonl`，保留 7 个自然日；凭据头与 URL 里的 `key`/`token` 已替换为 `***`，正文经脱敏并按 32 KiB 截断。
 - `plugin provider-options` 不传 `--set` 时读取，传 `--set` 时整对象替换该渠道的选项（与 `plugin options` 相同语义）。
 - `plugin provider-auto-checkin` 只切换渠道级每日自动签到开关；账号级旧标记的兼容合并由后端处理。
+- `plugin provider-tags <provider> (--tag <tag>... | --clear)`（L1，`plugin.provider.tags`）设置或清空单个插件渠道的标签：`--tag` 可重复，`--clear` 清空，两者至少给一个（否则本地退出码 2），互斥。请求 `PUT /v1/plugins/providers/<provider>/tags`，body 为 `{ "tags": [...] }`（缺字段、非数组、元素非字符串或未知顶层键在授权前 400）；标签会 trim、去空、去重保序，单标签最多 40 字符、最多 32 个，超限同样在授权前 400。返回 `{ "provider": "...", "tags": [...] }`（归一化后的列表）。
 - `plugin bun-status` / `plugin bun-probe <path>` 只读：分别查看当前 Bun 运行时来源与探测任意可执行文件；`plugin bun-ensure` 会下载/校验托管 Bun（L1，需要授权）。
 - `plugin host-status` 查看 Bun 宿主进程；`plugin host-restart` 是 L1 可逆写操作，会中断进行中的插件请求。
 - `plugin pages` 返回已启用插件的自定义页面清单（`pluginId`、`pageId`、`title`、`entryFile` 等），不签发页面 token。
 - `plugin tools` 返回已启用 Provider 插件通过 `tool` 钩子导出的工具清单，以及本机网关的 Streamable HTTP MCP 端点：`endpointUrl`（`/mcp/plugins`）、`aliasUrl`（`/mcp/magpie/tools`）、`gatewayRunning`、`mcpServerId` 和 `tools[]`（含 `mcpName`、`toolName`、`inputSchema`）。没有启用的 Provider 插件时返回空表且不会拉起 Bun。
-- `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到与账号策略不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 只是授权摘要按该 Provider 展示，实际同样重建全部 Provider 的列表。
+- `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到、账号策略与渠道标签（`tags`）不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 只是授权摘要按该 Provider 展示，实际同样重建全部 Provider 的列表。
 - `plugin sync-tools-mcp`（L1）在中央 MCP 管理里创建或刷新 HTTP server `ai-toolbox-plugins`，指向当前网关端口并触发 MCP 同步，返回 `{ "mcpServerId": "..." }`。网关端口变化后重新执行即可刷新。
 - `plugin actions` / `plugin panels` 分别返回已启用插件声明的 `magpie.actions` 菜单动作与 `magpie.panels` 内嵌面板注册表；只返回启用插件，不返回 token。
 - `plugin hooks` 返回异步 `magpie.hooks` 的诊断（`calls`、`failures`、`avgMillis`、`lastOutcome`、`lastBytes`）。Bun 宿主未运行时直接返回空表，不会为了诊断拉起进程。
@@ -356,17 +358,18 @@ aitoolbox route settings [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--stick
 ```bash
 aitoolbox channel list
 aitoolbox channel get <id>
-aitoolbox channel create --name <name> --protocol openai-chat|openai-responses|anthropic|gemini --base-url <URL> (--api-key-env <ENV> | --api-key-stdin) [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--json-body <path|->]
-aitoolbox channel update <id> [--name <name>] [--protocol <PROTOCOL>] [--base-url <URL>] [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--api-key-env <ENV> | --api-key-stdin] [--json-body <path|->]
+aitoolbox channel create --name <name> --protocol openai-chat|openai-responses|anthropic|gemini --base-url <URL> (--api-key-env <ENV> | --api-key-stdin) [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--tag <tag>]... [--clear-tags] [--json-body <path|->]
+aitoolbox channel update <id> [--name <name>] [--protocol <PROTOCOL>] [--base-url <URL>] [--key-strategy <STRATEGY>] [--remark <text>] [--enabled true|false] [--api-key-env <ENV> | --api-key-stdin] [--tag <tag>]... [--clear-tags] [--json-body <path|->]
 aitoolbox channel delete <id>
 aitoolbox channel fetch-models <id>
 aitoolbox channel detect-endpoints <id> [--model <MODEL_ID>]
 aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
 ```
 
-- `channel list` / `channel get` 是 L0，返回的记录**不含**明文 `apiKeys` / `disabledApiKeys`，只有 `hasApiKey`、`apiKeyPreview`、`keyCount`、`apiKeyPreviews`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy` 和 `referencedRouteCount`。`headerOverrides` 中 `set` 了鉴权头（`Authorization`、`X-Api-Key`、`Cookie` 等）的 `value` 一律显示为 `***`。
+- `channel list` / `channel get` 是 L0，返回的记录**不含**明文 `apiKeys` / `disabledApiKeys`，只有 `hasApiKey`、`apiKeyPreview`、`keyCount`、`apiKeyPreviews`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy`、`tags` 和 `referencedRouteCount`。`headerOverrides` 中 `set` 了鉴权头（`Authorization`、`X-Api-Key`、`Cookie` 等）的 `value` 一律显示为 `***`。
 - **API Key 只走 `--api-key-env` 或 `--api-key-stdin`**，或放在 `--json-body` 里；不要写进 argv。创建时也可以在 JSON 里给 `apiKeys` 字符串数组，后端会 trim、去空后用换行拼成初始 Key 列表。`--name/--protocol/--base-url/...` 覆盖 `--json-body` 的同名字段。
 - `channel create` / `channel update` 是 L1。更新是局部合并，省略 `apiKey` / `apiKeys` 保留已存 Key；`disabledApiKeys` 只能是最终 Key 列表的子集，不能把全部 Key 停用。任何凭据字段或 `headerOverrides[].value` 含 `***` 都会在授权前 400 拒绝——要保持原 Key 就省略字段，不要回传掩码。
+- `channel create` / `channel update` 的标签用 `--tag <tag>`（可重复）设置或整体替换，`--clear-tags` 清空（与 `--tag` 互斥），也可在 `--json-body` 里用 `tags` 字符串数组提交。省略 `tags` 时创建默认空、更新保留原值；传 `[]` 清空。标签会 trim、去空、去重保序，单标签最多 40 字符、最多 32 个，非字符串数组/元素非字符串/超限都在授权前 400。人类可读摘要以 `tags=a,b` 显示非空标签。
 - `create` / `update` 的 `--json-body` 支持 `endpoints`（按协议的端点覆盖数组，每项 `{ "protocol": "openai-chat|openai-responses|anthropic|gemini", "baseUrl"?: string, "path"?: string }`；空 `baseUrl` 继承渠道主 URL，空 `path` 用协议默认路径，非空 `path` 必须以 `/` 开头）与 `modelProtocols`（按模型的协议白名单数组，每项 `{ "model": string, "protocols": string[], "enabled"?: boolean }`，默认启用；启用的规则只能引用渠道已配置的协议）。两者都是整体替换：更新时省略保留原值，传空数组清空。
 - `channel detect-endpoints <id>` 是 L0 只读探测：用渠道**已存储**的 baseUrl / Key（以及已配置的 `endpoints` 覆盖）并行请求 4 种协议，返回 `{ "endpoints": [{ "protocol", "supported", "statusCode", "reason" }] }`，`reason` 为 `supported` / `not_found` / `auth_error` / `rate_limited` / `server_error` / `unreachable` / `invalid_request`。`--model` 可选，用于指定探测模型；不传时按协议家族从渠道模型或内置默认值选择。请求体只接受 `{}` 或 `{ "model": "..." }`，未知字段、非字符串 `model` 或传入 `baseUrl` / `apiKey` 覆盖会在执行前 400。探测不会写数据库，也不会触发写授权弹窗。
 - `channel delete` 是 L2；审批摘要与返回值都会带 `referencedRouteCount`，删除前先确认没有模型路由引用它。
@@ -513,7 +516,7 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
 - L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
@@ -562,6 +565,7 @@ GET    /v1/plugins/test-runs?kind=...&target=...&model=...&success=...&limit=...
 GET    /v1/plugins/providers/:provider/options
 PUT    /v1/plugins/providers/:provider/options
 PUT    /v1/plugins/providers/:provider/auto-checkin
+PUT    /v1/plugins/providers/:provider/tags
 POST   /v1/plugins/providers/refresh-models
 POST   /v1/plugins/providers/:provider/refresh-models
 GET    /v1/plugins/settings
@@ -648,6 +652,8 @@ DELETE /v1/plugins/:id?purgeData=true
 `POST /v1/plugins/api-keys` 的 body 只接受 `name`（必填非空字符串）、`remark`、`allowedChannelIds`、`allowedIps`、`enabled`；`PUT /v1/plugins/api-keys/:id` 接受同样字段的任意子集（空对象、未知键、空 `name` 返回 400，`null` 表示保留原值）。`allowedIps` 是 IP/CIDR 字符串数组，条目不能为空，非法地址或前缀长度在授权前 400；合法条目会规范化为网络地址并去重。`PUT /v1/plugins/api-keys/auth` 与 `PUT /v1/plugins/api-keys/:id/enabled` 只接受 `{ "enabled": true|false }`；未知键、非布尔或缺字段在授权前 400。`PUT /v1/plugins/api-keys/network` 的 body 只接受 `allowRemote`（布尔）与 `allowedIps`（字符串数组），且至少提供一个；空对象、未知键、非布尔、非字符串数组、空串条目或非法 IP/CIDR 都在授权前 400。`allowRemote: true` 且当前 `authEnabled=false` 也在授权前返回 400（不会弹出审批窗）。审批通过后该路由把网关监听切到 `0.0.0.0`（`false` 切回 `127.0.0.1`，运行中热重启），返回与 `GET /v1/plugins/api-keys` 相同的列表响应（含 `allowRemote` / `allowedIps` / `gatewayRunning` / `gatewayListenHost` / `gatewayListenPort` / `lanAddresses`）。`GET /v1/plugins/api-keys/:id/usage?range=` 的 `range` 只接受 `today` / `last_7_days` / `last_30_days` / `all`（缺省 `all`，未知值 400）。修改、轮换、删除与用量查询都会先确认密钥存在（不存在返回 404）再进入授权；所有响应经过脱敏，创建/轮换只返回 `PluginApiKeyView`（`secretKey` 永不出现在 HTTP 响应中），也没有 reveal 端点。
 
 `POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400；省略 `toolKey`/`sourceKind` 时只做握手探测。提供目标时还必须通过 selector 正则与宿主能力矩阵（`transcript` 仅 `qodercli`/`qodercli_cn`/`claude`/`gemini`；`dynamic_model_labels` 仅 `qodercli`/`qodercli_cn`；动态 `agent:<id>` 仅 `transcript`，且 agent 必须已安装/启用并至少声明一个 `kind: "dir"` 的 session root），并且该 reader 必须**精确声明**该目标（通配不算），不支持的组合同样在授权前 400。`POST /v1/plugins/readers/runtime-probe` 是 L0 只读路由，body 只接受必填的 `runtime`（`node` / `bun`，大小写不敏感）与可选字符串 `path`；未知键、其他 runtime、非字符串 `path` 返回 400，不触发授权。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
+
+`PUT /v1/plugins/providers/:provider/tags` 的 body 只接受 `{ "tags": ["..."] }`：`tags` 必填且必须是字符串数组（空数组清空），缺字段、非数组、元素非字符串或未知顶层键都在授权前返回 400；服务端先用 `normalize_channel_tags` 校验（trim/去重，最多 32 个、每个最多 40 字符），L1，返回 `{ "provider": "...", "tags": [...] }`（归一化后的列表）。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 

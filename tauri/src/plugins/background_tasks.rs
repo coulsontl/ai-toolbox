@@ -989,6 +989,7 @@ mod tests {
             transform_options: Default::default(),
             endpoints: vec![],
             model_protocols: vec![],
+            tags: vec![],
             models: vec![],
             auto_sync_models: true,
             auto_sync_model_pattern: String::new(),

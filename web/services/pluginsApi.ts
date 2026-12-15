@@ -779,6 +779,8 @@ export interface PluginProviderRow {
   /** Where the row came from; custom channels are projected locally. */
   kind?: 'plugin' | 'custom';
   name: string;
+  /** Free-form channel tags used for filtering and downstream search. */
+  tags?: string[];
   npm: string;
   api: string;
   methods: PluginProviderMethod[];
@@ -1706,6 +1708,31 @@ export const setPluginProviderAccountStrategy = (
     strategy,
   });
 
+/** Persist free-form tags of one plugin channel; answers the normalized tags. */
+export const setPluginProviderTags = (
+  providerId: string,
+  tags: string[],
+): Promise<string[]> =>
+  invoke<string[]>('plugins_set_provider_tags', { providerId, tags });
+
+/** Patch tags on several channels in one call. */
+export interface BulkManageChannelTagsInput {
+  channelIds: string[];
+  addTags: string[];
+  removeTags: string[];
+}
+
+export interface BulkManageChannelTagsResult {
+  updatedCount: number;
+  customChannels: CustomChannelView[];
+  providerTags: Record<string, string[]>;
+}
+
+export const bulkManageChannelTags = (
+  input: BulkManageChannelTagsInput,
+): Promise<BulkManageChannelTagsResult> =>
+  invoke<BulkManageChannelTagsResult>('plugins_bulk_manage_channel_tags', { input });
+
 // ---- model router ----------------------------------------------------------
 
 export const listPluginModelRoutes = (): Promise<PluginModelRouteRecord[]> =>
@@ -1969,6 +1996,8 @@ export interface CustomChannelView {
   lastAutoSyncAt?: string | null;
   enabled: boolean;
   remark: string;
+  /** Free-form channel tags used for filtering and downstream search. */
+  tags: string[];
   referencedRouteCount: number;
   createdAt: string;
   updatedAt: string;
@@ -1982,6 +2011,7 @@ export interface CustomChannelCreateInput {
   models?: CustomChannelModel[];
   enabled?: boolean;
   remark?: string;
+  tags?: string[];
   keyStrategy?: ChannelScheduleStrategy;
   headerOverrides?: CustomHeaderOverride[];
   bodyOverrides?: CustomBodyOverride[];
@@ -2007,6 +2037,7 @@ export interface CustomChannelUpdateInput {
   models?: CustomChannelModel[];
   enabled?: boolean;
   remark?: string;
+  tags?: string[];
   keyStrategy?: ChannelScheduleStrategy;
   headerOverrides?: CustomHeaderOverride[];
   bodyOverrides?: CustomBodyOverride[];

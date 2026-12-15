@@ -196,6 +196,16 @@ pub enum PluginCommand {
         #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
         enabled: bool,
     },
+    /// Set or clear tags for one plugin provider channel
+    ProviderTags {
+        provider: String,
+        /// Channel tags (repeatable)
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Clear all tags on the provider channel
+        #[arg(long, conflicts_with = "tags")]
+        clear: bool,
+    },
     /// Read the global plugin settings, or update them with flags / --json-body
     Settings {
         #[command(flatten)]
@@ -931,6 +941,12 @@ pub struct ChannelFields {
     /// Read the API key from stdin
     #[arg(long, conflicts_with = "api_key_env")]
     pub api_key_stdin: bool,
+    /// Channel tags (repeatable, e.g. --tag cn --tag gpt)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Clear all tags on the channel
+    #[arg(long, conflicts_with = "tags")]
+    pub clear_tags: bool,
     /// Full custom-channel JSON (file path or - for stdin)
     #[arg(long, value_name = "PATH|-")]
     pub json_body: Option<String>,
@@ -1718,6 +1734,53 @@ mod tests {
             "--enabled"
         ])
         .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "provider-tags",
+            "demo",
+            "--tag",
+            "cn",
+            "--tag",
+            "gpt",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command: PluginCommand::ProviderTags { provider, tags, clear },
+        } = parsed.command
+        else {
+            panic!("expected `plugin provider-tags`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(tags, vec!["cn".to_string(), "gpt".to_string()]);
+        assert!(!clear);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "provider-tags",
+            "demo",
+            "--clear",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::ProviderTags { ref provider, ref tags, clear: true },
+            } if provider == "demo" && tags.is_empty()
+        ));
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "provider-tags",
+            "demo",
+            "--tag",
+            "cn",
+            "--clear",
+        ])
+        .is_err());
     }
 
     #[test]
@@ -2093,6 +2156,10 @@ mod tests {
             "true",
             "--api-key-env",
             "DEMO_KEY",
+            "--tag",
+            "cn",
+            "--tag",
+            "gpt",
         ])
         .unwrap();
         let Command::Channel {
@@ -2108,6 +2175,8 @@ mod tests {
                             enabled,
                             api_key_env,
                             api_key_stdin,
+                            tags,
+                            clear_tags,
                             json_body,
                         },
                 },
@@ -2123,7 +2192,37 @@ mod tests {
         assert_eq!(enabled, Some(true));
         assert_eq!(api_key_env.as_deref(), Some("DEMO_KEY"));
         assert!(!api_key_stdin);
+        assert_eq!(tags, vec!["cn".to_string(), "gpt".to_string()]);
+        assert!(!clear_tags);
         assert!(json_body.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "update",
+            "custom-1",
+            "--clear-tags",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::Update {
+                    ref id,
+                    fields: ChannelFields { clear_tags: true, ref tags, .. },
+                },
+            } if id == "custom-1" && tags.is_empty()
+        ));
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "update",
+            "custom-1",
+            "--tag",
+            "cn",
+            "--clear-tags",
+        ])
+        .is_err());
 
         assert!(Cli::try_parse_from([
             "aitoolbox",

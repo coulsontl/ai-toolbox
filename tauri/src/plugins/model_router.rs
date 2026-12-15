@@ -853,26 +853,67 @@ pub fn import_model_routes(
     })
 }
 
+/// Whether a plugin channel's declared model list still contains `target_model`.
+///
+/// An empty list means the channel has no declared catalogue (a pass-through
+/// provider or a plugin whose listing has not been probed yet), so it
+/// conservatively counts as a match. Otherwise a model matches by its trimmed
+/// public `id` or its non-empty trimmed vendor `api_id`.
+pub(crate) fn plugin_models_contain_target(
+    models: &[PluginModelInfo],
+    target_model: &str,
+) -> bool {
+    if models.is_empty() {
+        return true;
+    }
+    let target_model = target_model.trim();
+    models.iter().any(|model| {
+        model.id.trim() == target_model
+            || (!model.api_id.trim().is_empty() && model.api_id.trim() == target_model)
+    })
+}
+
+/// Custom-channel counterpart of [`plugin_models_contain_target`].
+pub(crate) fn custom_models_contain_target(
+    models: &[super::custom_channels::CustomChannelModel],
+    target_model: &str,
+) -> bool {
+    if models.is_empty() {
+        return true;
+    }
+    let target_model = target_model.trim();
+    models.iter().any(|model| {
+        model.id.trim() == target_model
+            || (!model.api_id.trim().is_empty() && model.api_id.trim() == target_model)
+    })
+}
+
 /// Channel availability snapshot used while publishing routes.
 ///
-/// Only enabled channels may keep a route visible: a custom channel must still
-/// exist and be enabled, an installed plugin channel must not be disabled, and
-/// a provider whose every signed-in account is turned off cannot serve. The
-/// snapshot is built once per catalog read; it never starts the Bun host.
+/// Only enabled channels with a matching declared model may keep a target
+/// visible: a custom channel must still exist, be enabled and declare the
+/// target model; an installed plugin channel must not be disabled, a provider
+/// whose every signed-in account is turned off cannot serve, and a plugin
+/// channel whose cached provider listing no longer declares the target model
+/// is skipped. Saved route records are never modified. The snapshot is built
+/// once per catalog read; it only reads the provider cache and never starts
+/// the Bun host.
 struct RouteChannelAvailability {
-    /// Custom channel id -> enabled.
-    custom_channels: HashMap<String, bool>,
+    /// Custom channel id -> (enabled, declared models).
+    custom_channels: HashMap<String, (bool, Vec<super::custom_channels::CustomChannelModel>)>,
     /// Installed plugin spec / package name -> enabled.
     installed_plugins: HashMap<String, bool>,
     /// Provider id -> (total signed-in accounts, enabled accounts).
     provider_accounts: HashMap<String, (usize, usize)>,
+    /// Last cached plugin provider rows; empty until a host probe fills them.
+    cached_provider_rows: Vec<PluginProviderRow>,
 }
 
 impl RouteChannelAvailability {
     fn load(db: &SqliteDbState, manager: Option<&PluginManagerState>) -> Result<Self, String> {
         let custom_channels = super::custom_channels::list_custom_channel_records(db)?
             .into_iter()
-            .map(|record| (record.id, record.enabled))
+            .map(|record| (record.id, (record.enabled, record.models)))
             .collect();
         let mut installed_plugins = HashMap::new();
         for plugin in store::list_installed_plugins(db)? {
@@ -906,10 +947,16 @@ impl RouteChannelAvailability {
                 entry.1 += 1;
             }
         }
+        // Only the already-cached listing is consulted; an empty cache means
+        // the host has not probed the plugins yet, so routes stay published.
+        let cached_provider_rows = manager
+            .map(|manager| manager.gateway().cached_provider_rows())
+            .unwrap_or_default();
         Ok(Self {
             custom_channels,
             installed_plugins,
             provider_accounts,
+            cached_provider_rows,
         })
     }
 
@@ -925,8 +972,9 @@ impl RouteChannelAvailability {
             return self
                 .custom_channels
                 .get(provider_id)
-                .copied()
-                .unwrap_or(false);
+                .is_some_and(|(enabled, models)| {
+                    *enabled && custom_models_contain_target(models, &target.target_model)
+                });
         }
         let plugin_spec = target.plugin_spec.trim();
         if !plugin_spec.is_empty()
@@ -934,10 +982,21 @@ impl RouteChannelAvailability {
         {
             return false;
         }
-        !self
+        if self
             .provider_accounts
             .get(provider_id)
             .is_some_and(|(total, enabled)| *total > 0 && *enabled == 0)
+        {
+            return false;
+        }
+        // A cold cache has not observed this provider yet: keep it available
+        // until a probe reports the current model list.
+        let Some(row) = self.cached_provider_rows.iter().find(|row| {
+            row.id == provider_id && (plugin_spec.is_empty() || row.spec == plugin_spec)
+        }) else {
+            return true;
+        };
+        plugin_models_contain_target(&row.models, &target.target_model)
     }
 }
 
@@ -2251,6 +2310,14 @@ mod tests {
     }
 
     fn create_test_custom_channel(db: &SqliteDbState, name: &str) -> String {
+        create_test_custom_channel_with_models(db, name, Vec::new())
+    }
+
+    fn create_test_custom_channel_with_models(
+        db: &SqliteDbState,
+        name: &str,
+        models: Vec<crate::plugins::custom_channels::CustomChannelModel>,
+    ) -> String {
         crate::plugins::custom_channels::create_custom_channel(
             db,
             crate::plugins::custom_channels::CustomChannelCreateInput {
@@ -2264,7 +2331,8 @@ mod tests {
                 transform_options: None,
                 endpoints: None,
                 model_protocols: None,
-                models: Vec::new(),
+                tags: None,
+                models,
                 auto_sync_models: None,
                 auto_sync_model_pattern: None,
                 enabled: Some(true),
@@ -2273,6 +2341,62 @@ mod tests {
         )
         .expect("create custom channel")
         .id
+    }
+
+    fn custom_model(
+        id: &str,
+        api_id: &str,
+    ) -> crate::plugins::custom_channels::CustomChannelModel {
+        crate::plugins::custom_channels::CustomChannelModel {
+            id: id.to_string(),
+            name: String::new(),
+            api_id: api_id.to_string(),
+        }
+    }
+
+    fn set_test_custom_channel_models(
+        db: &SqliteDbState,
+        id: &str,
+        models: Vec<crate::plugins::custom_channels::CustomChannelModel>,
+    ) {
+        crate::plugins::custom_channels::update_custom_channel(
+            db,
+            crate::plugins::custom_channels::CustomChannelUpdateInput {
+                id: id.to_string(),
+                name: None,
+                protocol: None,
+                base_url: None,
+                api_key: None,
+                api_keys: None,
+                disabled_api_keys: None,
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models: Some(models),
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                enabled: None,
+                remark: None,
+            },
+        )
+        .expect("update custom channel models");
+    }
+
+    fn target_with_spec_model(
+        provider_id: &str,
+        plugin_spec: &str,
+        target_model: &str,
+    ) -> ModelRouteTargetInput {
+        ModelRouteTargetInput {
+            plugin_spec: Some(plugin_spec.to_string()),
+            provider_id: provider_id.to_string(),
+            target_model: target_model.to_string(),
+            ..ModelRouteTargetInput::default()
+        }
     }
 
     fn set_test_custom_channel_enabled(db: &SqliteDbState, id: &str, enabled: bool) {
@@ -2292,6 +2416,7 @@ mod tests {
                 transform_options: None,
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: None,
                 auto_sync_models: None,
                 auto_sync_model_pattern: None,
@@ -2964,5 +3089,212 @@ mod tests {
         }
         assert_eq!(counts.get("t-heavy").copied(), Some(6));
         assert_eq!(counts.get("t-light").copied(), Some(3));
+    }
+
+    #[test]
+    fn custom_channel_targets_are_hidden_when_their_model_is_removed() {
+        let db = test_db();
+        let channel_id = create_test_custom_channel_with_models(
+            &db,
+            "Model channel",
+            vec![custom_model("kept-model", ""), custom_model("removed-model", "")],
+        );
+        upsert_model_route(
+            &db,
+            route_input(
+                "orphan-model",
+                vec![target_with_spec_model(
+                    &channel_id,
+                    crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                    "removed-model",
+                )],
+            ),
+        )
+        .unwrap();
+        upsert_model_route(
+            &db,
+            route_input(
+                "mixed-model",
+                vec![
+                    target_with_spec_model(
+                        &channel_id,
+                        crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                        "removed-model",
+                    ),
+                    target_with_spec_model(
+                        &channel_id,
+                        crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                        "kept-model",
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let mut ids = published_model_ids(&db);
+        ids.sort();
+        assert_eq!(ids, vec!["mixed-model", "orphan-model"]);
+
+        set_test_custom_channel_models(&db, &channel_id, vec![custom_model("kept-model", "")]);
+
+        assert_eq!(published_model_ids(&db), vec!["mixed-model"]);
+        let routes = list_enabled_routable_routes(&db).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].model_id, "mixed-model");
+        // Saved route records keep their original targets; only publication is filtered.
+        assert_eq!(
+            get_model_route_by_model_id(&db, "orphan-model")
+                .unwrap()
+                .unwrap()
+                .targets
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn custom_channel_model_match_accepts_api_id_and_empty_model_lists() {
+        let db = test_db();
+        let channel_id = create_test_custom_channel_with_models(
+            &db,
+            "Aliased channel",
+            vec![custom_model("public-model", "vendor-model")],
+        );
+        for (route_model, target_model) in [
+            ("public-target-model", "public-model"),
+            ("alias-target-model", "vendor-model"),
+            ("missing-target-model", "other-model"),
+        ] {
+            upsert_model_route(
+                &db,
+                route_input(
+                    route_model,
+                    vec![target_with_spec_model(
+                        &channel_id,
+                        crate::plugins::custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                        target_model,
+                    )],
+                ),
+            )
+            .unwrap();
+        }
+        let mut ids = published_model_ids(&db);
+        ids.sort();
+        assert_eq!(ids, vec!["alias-target-model", "public-target-model"]);
+
+        // Empty declared models are a pass-through channel: every target is kept.
+        set_test_custom_channel_models(&db, &channel_id, Vec::new());
+        let mut ids = published_model_ids(&db);
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "alias-target-model",
+                "missing-target-model",
+                "public-target-model"
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_channel_routes_follow_cached_provider_models() {
+        let root = tempfile::tempdir().unwrap();
+        let db = test_db();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager.paths().ensure_dirs().unwrap();
+
+        upsert_model_route(
+            &db,
+            route_input(
+                "plugin-model",
+                vec![target_with_spec_model(
+                    "demo-provider",
+                    "demo-plugin@1.0.0",
+                    "vendor-model",
+                )],
+            ),
+        )
+        .unwrap();
+
+        // Cold start: the provider has not been probed, so the route stays published.
+        assert_eq!(
+            list_enabled_routable_routes_with_manager(&db, Some(&manager))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let provider_row = |models: Vec<PluginModelInfo>| PluginProviderRow {
+            id: "demo-provider".to_string(),
+            spec: "demo-plugin@1.0.0".to_string(),
+            name: "Demo provider".to_string(),
+            api: "https://demo.example/v1".to_string(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models,
+            ..PluginProviderRow::default()
+        };
+        let model = |id: &str| PluginModelInfo {
+            id: id.to_string(),
+            ..PluginModelInfo::default()
+        };
+
+        // Cached listing no longer declares the target model: hidden.
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![provider_row(vec![model("other-model")])]);
+        assert!(list_enabled_routable_routes_with_manager(&db, Some(&manager))
+            .unwrap()
+            .is_empty());
+        assert!(list_enabled_model_infos_with_manager(&db, Some(&manager))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            get_model_route_by_model_id(&db, "plugin-model")
+                .unwrap()
+                .unwrap()
+                .targets
+                .len(),
+            1,
+            "the stored route record must not be modified"
+        );
+
+        // Declaring the target model again restores publication.
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![provider_row(vec![model("vendor-model")])]);
+        assert_eq!(
+            list_enabled_routable_routes_with_manager(&db, Some(&manager))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_enabled_model_infos_with_manager(&db, Some(&manager))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn model_presence_helpers_trim_ids_and_match_api_ids() {
+        let plugin_models = vec![PluginModelInfo {
+            id: " public-model ".to_string(),
+            api_id: " vendor-model ".to_string(),
+            ..PluginModelInfo::default()
+        }];
+        assert!(plugin_models_contain_target(&plugin_models, "public-model"));
+        assert!(plugin_models_contain_target(&plugin_models, "vendor-model"));
+        assert!(!plugin_models_contain_target(&plugin_models, "missing-model"));
+        assert!(plugin_models_contain_target(&[], "anything"));
+
+        let custom_models = vec![custom_model("public-model", "vendor-model")];
+        assert!(custom_models_contain_target(&custom_models, " public-model "));
+        assert!(custom_models_contain_target(&custom_models, " vendor-model "));
+        assert!(!custom_models_contain_target(&custom_models, "missing-model"));
+        assert!(custom_models_contain_target(&[], "anything"));
+
+        // An empty api_id never matches an empty target model.
+        let blank_api_id = vec![custom_model("public-model", "")];
+        assert!(!custom_models_contain_target(&blank_api_id, ""));
     }
 }

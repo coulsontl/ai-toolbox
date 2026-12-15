@@ -2936,6 +2936,7 @@ mod tests {
                 transform_options: None,
                 endpoints: None,
                 model_protocols: None,
+                tags: None,
                 models: vec![custom_channels::CustomChannelModel {
                     id: model_id.to_string(),
                     name: String::new(),

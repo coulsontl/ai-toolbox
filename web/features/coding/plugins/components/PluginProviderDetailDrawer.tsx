@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Tag as TagIcon,
   Zap,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -49,6 +50,7 @@ import {
   setPluginProviderAccountStrategy,
   setPluginProviderAutoCheckin,
   setPluginProviderOption,
+  setPluginProviderTags,
   signOutPluginAccount,
   type ChannelScheduleStrategy,
   type InstalledPluginRecord,
@@ -63,6 +65,7 @@ import {
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
   CHANNEL_SCHEDULE_STRATEGIES,
+  normalizeChannelTags,
   pluginAccountStrategyLabel,
 } from '../utils/customChannelHelpers';
 import {
@@ -84,6 +87,7 @@ import {
 } from '../utils/pluginFormatters';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import AddPluginToCliModal from './AddPluginToCliModal';
+import ChannelTagsInput from './ChannelTagsInput';
 import PluginIcon from './PluginIcon';
 import PluginLoginModal from './PluginLoginModal';
 import PluginPanelSlot from './PluginPanelSlot';
@@ -95,6 +99,8 @@ interface PluginProviderDetailDrawerProps {
   /** Every signed-in account; filtered to this provider inside. */
   accounts: PluginAccountSummary[];
   installedPlugins: InstalledPluginRecord[];
+  /** Existing tags across channels, offered as autocomplete suggestions. */
+  allTags?: string[];
   providerActions?: RegisteredPluginAction[];
   onTriggerAction?: (
     action: RegisteredPluginAction,
@@ -117,6 +123,8 @@ interface PluginProviderDetailDrawerProps {
     providerId: string,
     strategy: ChannelScheduleStrategy,
   ) => void;
+  /** Patch the parent's provider row after its tags change. */
+  onProviderTagsChanged?: (providerId: string, tags: string[]) => void;
   /** Replace one provider's account slice after a drag reorder. */
   onAccountsReordered?: (providerId: string, nextAccounts: PluginAccountSummary[]) => void;
   onClose: () => void;
@@ -189,6 +197,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   provider,
   accounts,
   installedPlugins,
+  allTags = [],
   providerActions,
   onTriggerAction,
   panels,
@@ -200,6 +209,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   onProvidersChanged,
   onProviderAutoCheckinChanged,
   onProviderAccountStrategyChanged,
+  onProviderTagsChanged,
   onAccountsReordered,
   onClose,
   usageRefreshNonce,
@@ -218,6 +228,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   const [checkBusyAccount, setCheckBusyAccount] = React.useState<string | null>(null);
   const [accountBusyKey, setAccountBusyKey] = React.useState<string | null>(null);
   const [providerAutoCheckinBusy, setProviderAutoCheckinBusy] = React.useState(false);
+  const [providerTagsBusy, setProviderTagsBusy] = React.useState(false);
   const [loginProvider, setLoginProvider] = React.useState<PluginProviderRow | null>(null);
   const [addToCliOpen, setAddToCliOpen] = React.useState(false);
   const [providerOptionValues, setProviderOptionValues] = React.useState<
@@ -238,6 +249,11 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     if (!provider) return [];
     return accounts.filter((account) => account.provider === provider.id);
   }, [accounts, provider]);
+
+  const providerTags = React.useMemo(
+    () => normalizeChannelTags(provider?.tags),
+    [provider?.tags],
+  );
 
   const singleAccountLocked = Boolean(provider?.single) && providerAccounts.length > 0;
   const canReorderAccounts = providerAccounts.length > 1;
@@ -274,6 +290,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     setModelSearch('');
     setAccountStrategyOverride(null);
     setAccountStrategyBusy(false);
+    setProviderTagsBusy(false);
     setReorderingAccounts(false);
   }, [provider?.id]);
 
@@ -594,6 +611,36 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
       );
     } finally {
       setAccountBusyKey(null);
+    }
+  };
+
+  const handleProviderTagsChange = async (nextTags: string[]) => {
+    if (!provider || providerTagsBusy) {
+      return;
+    }
+    const previousTags = providerTags;
+    const normalizedNext = normalizeChannelTags(nextTags);
+    if (
+      previousTags.length === normalizedNext.length
+      && previousTags.every((tag, index) => tag === normalizedNext[index])
+    ) {
+      return;
+    }
+    const providerId = provider.id;
+    setProviderTagsBusy(true);
+    onProviderTagsChanged?.(providerId, normalizedNext);
+    invalidatePluginProvidersCache();
+    try {
+      const saved = await setPluginProviderTags(providerId, normalizedNext);
+      invalidatePluginProvidersCache();
+      onProviderTagsChanged?.(providerId, normalizeChannelTags(saved));
+    } catch (error) {
+      onProviderTagsChanged?.(providerId, previousTags);
+      message.error(
+        t('plugins.accounts.tags.saveFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setProviderTagsBusy(false);
     }
   };
 
@@ -980,6 +1027,23 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                 </Tooltip>
               ) : null}
             </div>
+          </div>
+
+          <div className={styles.providerTagsRow}>
+            <span className={styles.providerTagsLabel}>
+              <TagIcon size={13} aria-hidden="true" />
+              <span>{t('plugins.accounts.tags.label')}</span>
+            </span>
+            <ChannelTagsInput
+              className={styles.providerTagsInput}
+              value={providerTags}
+              onChange={(next) => void handleProviderTagsChange(next)}
+              suggestions={allTags}
+              placeholder={t('plugins.accounts.tags.placeholder')}
+              ariaLabel={t('plugins.accounts.tags.label')}
+              disabled={providerTagsBusy}
+              loading={providerTagsBusy}
+            />
           </div>
 
           <section className={styles.section}>

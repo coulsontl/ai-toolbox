@@ -14,11 +14,13 @@ import {
   CHANNEL_SCHEDULE_STRATEGIES,
   CUSTOM_CHANNEL_PRESETS,
   customChannelKeyStrategyLabel,
+  normalizeChannelTags,
   normalizeCustomChannelModel,
   parseCustomChannelApiKeys,
   type CustomChannelAutoSyncPatch,
 } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
+import ChannelTagsInput from './ChannelTagsInput';
 import CustomChannelModelsWorkspace from './CustomChannelModelsWorkspace';
 import styles from './CustomChannelModals.module.less';
 
@@ -26,6 +28,8 @@ interface CustomChannelEditorModalProps {
   open: boolean;
   /** `null` creates a new channel; a row edits it. */
   channel: CustomChannelView | null;
+  /** Existing tags across channels, offered as autocomplete suggestions. */
+  allTags?: string[];
   onClose: () => void;
   onSaved: (channel: CustomChannelView) => void;
 }
@@ -33,6 +37,7 @@ interface CustomChannelEditorModalProps {
 const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
   open,
   channel,
+  allTags = [],
   onClose,
   onSaved,
 }) => {
@@ -45,6 +50,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
   const [apiKey, setApiKey] = React.useState('');
   const [keyStrategy, setKeyStrategy] = React.useState<ChannelScheduleStrategy>('round_robin');
   const [remark, setRemark] = React.useState('');
+  const [tags, setTags] = React.useState<string[]>([]);
   const [models, setModels] = React.useState<CustomChannelModel[]>([]);
   const [autoSyncModels, setAutoSyncModels] = React.useState(false);
   const [autoSyncModelPattern, setAutoSyncModelPattern] = React.useState('');
@@ -57,6 +63,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
     if (!open) {
       lastInitRef.current = null;
       setFetchDrawerOpen(false);
+      setTags([]);
       return;
     }
     const initKey = channel?.id ?? 'new-channel';
@@ -70,6 +77,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
     setApiKey((channel?.apiKeys ?? []).join('\n'));
     setKeyStrategy(channel?.keyStrategy ?? 'round_robin');
     setRemark(channel?.remark ?? '');
+    setTags(normalizeChannelTags(channel?.tags));
     setModels(channel?.models ?? []);
     setAutoSyncModels(channel?.autoSyncModels ?? false);
     setAutoSyncModelPattern(channel?.autoSyncModelPattern ?? '');
@@ -145,6 +153,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
 
     setSaving(true);
     setFormError(null);
+    const cleanTags = normalizeChannelTags(tags);
     try {
       const saved = channel
         ? await updateCustomChannel({
@@ -154,6 +163,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           baseUrl: trimmedBaseUrl,
           models: cleanModels,
           remark: remark.trim(),
+          tags: cleanTags,
           keyStrategy,
           apiKeys: parsedApiKeys,
           autoSyncModels,
@@ -167,6 +177,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           models: cleanModels,
           enabled: true,
           remark: remark.trim(),
+          tags: cleanTags,
           keyStrategy,
           autoSyncModels,
           autoSyncModelPattern: autoSyncModelPattern.trim(),
@@ -210,19 +221,39 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           autoSyncModelPattern={autoSyncModelPattern}
           onAutoSyncChange={handleAutoSyncChange}
           childrenAfter={(
-            <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
-              <span className={styles.formLabel}>
-                {t('plugins.accounts.custom.editor.remark')}
-              </span>
-              <div className={styles.formControl}>
-                <Input
-                  value={remark}
-                  onChange={(event) => setRemark(event.target.value)}
-                  placeholder={t('plugins.accounts.custom.editor.remarkPlaceholder')}
-                  maxLength={200}
-                />
+            <>
+              <div className={`${styles.formFieldRow} ${styles.editorFieldRow} ${styles.apiKeyFieldRow}`}>
+                <span className={styles.formLabel}>
+                  {t('plugins.accounts.custom.editor.tags')}
+                </span>
+                <div className={styles.formControlStack}>
+                  <ChannelTagsInput
+                    className={styles.tagsSelect}
+                    value={tags}
+                    onChange={setTags}
+                    suggestions={allTags}
+                    placeholder={t('plugins.accounts.custom.editor.tagsPlaceholder')}
+                    ariaLabel={t('plugins.accounts.custom.editor.tags')}
+                  />
+                  <span className={styles.sectionHint}>
+                    {t('plugins.accounts.custom.editor.tagsHint')}
+                  </span>
+                </div>
               </div>
-            </div>
+              <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
+                <span className={styles.formLabel}>
+                  {t('plugins.accounts.custom.editor.remark')}
+                </span>
+                <div className={styles.formControl}>
+                  <Input
+                    value={remark}
+                    onChange={(event) => setRemark(event.target.value)}
+                    placeholder={t('plugins.accounts.custom.editor.remarkPlaceholder')}
+                    maxLength={200}
+                  />
+                </div>
+              </div>
+            </>
           )}
         >
           <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>

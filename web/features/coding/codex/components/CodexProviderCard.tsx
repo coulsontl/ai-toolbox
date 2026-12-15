@@ -88,7 +88,11 @@ import {
   shouldShowCodexOfficialAccounts,
 } from '../utils/localProvider';
 import { codexProviderNeedsGatewayProxy, resolveCodexProviderApiFormat } from '../utils/codexGatewayProxyNeed';
-import { buildOfficialAccountResetLine, formatOfficialAccountCredits } from '../utils/codexQuotaDisplay';
+import {
+  buildOfficialAccountResetSummary,
+  formatOfficialAccountCredits,
+  formatResetCreditGroupLine,
+} from '../utils/codexQuotaDisplay';
 import { formatCodexOfficialAccountError } from '../utils/codexAccountRefresh';
 import { codexCatalogRowKey } from '../utils/codexCatalogModels';
 
@@ -280,6 +284,24 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
   const isOfficialProvider = provider.category === 'official';
   const isLocalProvider = isCodexLocalProviderId(provider.id);
   const showModelList = !isOfficialProvider && !isLocalProvider;
+  const hasOfficialAccountResetTimer = isOfficialProvider && officialAccounts.some((account) => Boolean(
+    account.limit5hResetAt
+    || account.limitWeeklyResetAt
+    || account.limitMonthlyResetAt
+    || account.resetCreditsExpiresAt?.length,
+  ));
+  const [officialAccountNowSeconds, setOfficialAccountNowSeconds] = React.useState(
+    () => Math.floor(Date.now() / 1000),
+  );
+  React.useEffect(() => {
+    if (!hasOfficialAccountResetTimer) {
+      return;
+    }
+    const syncNow = () => setOfficialAccountNowSeconds(Math.floor(Date.now() / 1000));
+    syncNow();
+    const timer = window.setInterval(syncNow, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasOfficialAccountResetTimer]);
 
   // Catalog rows keep their stored shape; the list only needs display data plus
   // the raw row for row-scoped actions.
@@ -606,6 +628,7 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
     }
     return officialAccounts.map((account) => {
       const metaLines: string[] = [];
+      let subMeta: React.ReactNode;
       if (account.planType) {
         metaLines.push(account.planType);
       }
@@ -631,9 +654,50 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
         if (credits) {
           metaLines.push(`${t('codex.provider.officialAccountCreditsLabel')}: ${credits}`);
         }
-        const resetLine = buildOfficialAccountResetLine(account, t);
-        if (resetLine) {
-          metaLines.push(resetLine);
+        const resetSummary = buildOfficialAccountResetSummary(
+          account,
+          t,
+          officialAccountNowSeconds,
+        );
+        if (resetSummary) {
+          const resetCredits = resetSummary.resetCredits;
+          const resetCreditsStyle: React.CSSProperties = resetCredits?.expiringSoon
+            ? { color: 'var(--color-status-warning)', fontWeight: 500 }
+            : {};
+          const resetCreditsText = resetCredits ? (
+            <span style={resetCreditsStyle}>{resetCredits.text}</span>
+          ) : null;
+          const resetCreditsNode = resetCredits && resetCredits.groups.length > 0 ? (
+            <Tooltip
+              title={(
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {resetCredits.groups.map((group) => (
+                    <div key={group.key}>{formatResetCreditGroupLine(group, t)}</div>
+                  ))}
+                </div>
+              )}
+            >
+              <span
+                style={{
+                  ...resetCreditsStyle,
+                  cursor: 'help',
+                  textDecoration: 'underline dotted',
+                  textUnderlineOffset: 2,
+                }}
+              >
+                {resetCredits.text}
+              </span>
+            </Tooltip>
+          ) : resetCreditsText;
+          const windowText = resetSummary.windowSegments.join(' · ');
+          subMeta = (
+            <>
+              {t('codex.provider.officialAccountResetLinePrefix')}
+              {windowText}
+              {windowText && resetCreditsNode ? ' · ' : null}
+              {resetCreditsNode}
+            </>
+          );
         }
       }
       return {
@@ -643,6 +707,7 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
           ? t('codex.provider.officialAccountLocalTag')
           : t('codex.provider.officialAccountOauthTag'),
         metaLines,
+        subMeta,
         // Gateway takeover owns the runtime state; while it is on, neither the
         // "default" mark nor the switch action belongs on screen.
         isApplied: showOfficialRuntimeState && account.isApplied,
@@ -654,7 +719,7 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
           : undefined,
       };
     });
-  }, [officialAccounts, isOfficialProvider, showOfficialRuntimeState, t]);
+  }, [officialAccounts, officialAccountNowSeconds, isOfficialProvider, showOfficialRuntimeState, t]);
 
   /**
    * The login the official channel is running on — what its cell states instead

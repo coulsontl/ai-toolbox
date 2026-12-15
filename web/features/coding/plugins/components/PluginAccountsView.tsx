@@ -1,5 +1,15 @@
 import React from 'react';
-import { App, Dropdown, Input, Spin, Switch, Tooltip, type MenuProps } from 'antd';
+import {
+  App,
+  Checkbox,
+  Dropdown,
+  Input,
+  Select,
+  Spin,
+  Switch,
+  Tooltip,
+  type MenuProps,
+} from 'antd';
 import {
   ArrowLeftRight,
   CircleAlert,
@@ -15,6 +25,7 @@ import {
   Settings2,
   SlidersHorizontal,
   Store,
+  Tag as TagIcon,
   Trash2,
   TriangleAlert,
 } from 'lucide-react';
@@ -26,6 +37,7 @@ import {
   listCustomChannels,
   listPluginAccounts,
   updateCustomChannel,
+  type BulkManageChannelTagsResult,
   type CustomChannelView,
   type InstalledPluginRecord,
   type PluginAccountSummary,
@@ -35,12 +47,15 @@ import {
   type RegisteredPluginPanel,
 } from '@/services';
 import {
+  collectAllChannelTags,
+  collectChannelTagCounts,
   computeChannelStats,
   countEnabledCustomChannelApiKeys,
   customChannelKeyStrategyShortLabel,
   customChannelToProviderRow,
   filterChannelRows,
   formatCustomChannelKeyPreview,
+  getChannelRowTags,
   getCustomChannelOrigin,
   maskCustomChannelApiKey,
   resolveCustomChannelSupportedProtocols,
@@ -54,10 +69,12 @@ import {
   pluginModelSupportsChat,
 } from '../utils/pluginFormatters';
 import {
+  invalidatePluginProvidersCache,
   loadPluginProvidersShared,
   refreshPluginProvidersShared,
 } from '../utils/providerCache';
 import AddPluginToCliModal from './AddPluginToCliModal';
+import ChannelBulkTagsModal from './ChannelBulkTagsModal';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
@@ -123,7 +140,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [searchInput, setSearchInput] = React.useState('');
   const [search, setSearch] = React.useState('');
   const [sourceFilter, setSourceFilter] = React.useState<ChannelSourceFilter>('all');
+  const [tagFilter, setTagFilter] = React.useState('');
   const [showEmptyPlugins, setShowEmptyPlugins] = React.useState(false);
+  const [bulkMode, setBulkMode] = React.useState(false);
+  const [selectedChannelIds, setSelectedChannelIds] = React.useState<Set<string>>(
+    () => new Set(),
+  );
+  const [bulkTagsOpen, setBulkTagsOpen] = React.useState(false);
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [editorChannel, setEditorChannel] = React.useState<CustomChannelView | null>(null);
   const [modelsChannel, setModelsChannel] = React.useState<CustomChannelView | null>(null);
@@ -232,6 +255,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setEndpointsChannel(null);
     setKeysChannel(null);
     setAddToCliProvider(null);
+    setBulkMode(false);
+    setSelectedChannelIds(new Set());
+    setBulkTagsOpen(false);
   }, [active]);
 
   const reloadAccounts = React.useCallback(async () => {
@@ -318,16 +344,41 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
   const stats = React.useMemo(() => computeChannelStats(rows), [rows]);
 
+  const tagCounts = React.useMemo(() => collectChannelTagCounts(rows), [rows]);
+  const allTags = React.useMemo(() => collectAllChannelTags(rows), [rows]);
+
+  React.useEffect(() => {
+    if (tagFilter && !tagCounts.some((entry) => entry.tag === tagFilter)) {
+      setTagFilter('');
+    }
+  }, [tagCounts, tagFilter]);
+
   const filteredRows = React.useMemo(() => filterChannelRows(rows, {
     search,
     source: sourceFilter,
+    tag: tagFilter || undefined,
     showEmptyPlugins: showEmptyPlugins || accountsLoadFailed,
-  }), [accountsLoadFailed, rows, search, showEmptyPlugins, sourceFilter]);
+  }), [accountsLoadFailed, rows, search, showEmptyPlugins, sourceFilter, tagFilter]);
 
   const filteredStats = React.useMemo(
     () => computeChannelStats(filteredRows),
     [filteredRows],
   );
+
+  const selectedRows = React.useMemo(
+    () => rows.filter((row) => selectedChannelIds.has(row.provider.id)),
+    [rows, selectedChannelIds],
+  );
+  const allFilteredSelected = filteredRows.length > 0
+    && filteredRows.every((row) => selectedChannelIds.has(row.provider.id));
+  const someFilteredSelected = !allFilteredSelected
+    && filteredRows.some((row) => selectedChannelIds.has(row.provider.id));
+
+  React.useEffect(() => {
+    if (bulkTagsOpen && selectedRows.length === 0) {
+      setBulkTagsOpen(false);
+    }
+  }, [bulkTagsOpen, selectedRows.length]);
 
   const requestedProviderId = searchParams.get('provider');
   const requestedChannelId = searchParams.get('channel');
@@ -623,6 +674,76 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     });
   };
 
+  const handleToggleChannelSelected = (channelId: string, checked: boolean) => {
+    setSelectedChannelIds((current) => {
+      const next = new Set(current);
+      if (checked) {
+        next.add(channelId);
+      } else {
+        next.delete(channelId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleFilteredSelection = (checked: boolean) => {
+    setSelectedChannelIds((current) => {
+      const next = new Set(current);
+      for (const row of filteredRows) {
+        if (checked) {
+          next.add(row.provider.id);
+        } else {
+          next.delete(row.provider.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleToggleBulkMode = () => {
+    if (bulkMode) {
+      setBulkMode(false);
+      setSelectedChannelIds(new Set());
+      setBulkTagsOpen(false);
+    } else {
+      setBulkMode(true);
+    }
+  };
+
+  const handleExitBulkMode = () => {
+    setBulkMode(false);
+    setSelectedChannelIds(new Set());
+    setBulkTagsOpen(false);
+  };
+
+  const handleBulkTagsApplied = (result: BulkManageChannelTagsResult) => {
+    if (result.customChannels.length > 0) {
+      const updatedById = new Map(
+        result.customChannels.map((channel) => [channel.id, channel]),
+      );
+      setCustomChannels((current) => current.map(
+        (channel) => updatedById.get(channel.id) ?? channel,
+      ));
+    }
+    const providerTagEntries = Object.entries(result.providerTags ?? {});
+    if (providerTagEntries.length > 0) {
+      const tagsByProvider = new Map(providerTagEntries);
+      setPluginProviders((current) => current.map((provider) => (
+        tagsByProvider.has(provider.id)
+          ? { ...provider, tags: tagsByProvider.get(provider.id) ?? [] }
+          : provider
+      )));
+    }
+    invalidatePluginProvidersCache();
+    setBulkTagsOpen(false);
+    setBulkMode(false);
+    setSelectedChannelIds(new Set());
+    message.success(
+      t('plugins.accounts.tags.bulk.applied', { count: result.updatedCount }),
+    );
+    void onDataChanged();
+  };
+
   const handleRefreshModels = async () => {
     setModelsRefreshing(true);
     try {
@@ -817,6 +938,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const renderRow = (row: ChannelListRow) => {
     const { provider, customChannel, accountCount } = row;
     const isCustom = Boolean(customChannel);
+    const rowTags = getChannelRowTags(row);
     const sourceLabel = isCustom
       ? t('plugins.accounts.source.custom')
       : t('plugins.accounts.source.plugin');
@@ -844,26 +966,48 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         customChannel.disabledApiKeys ?? [],
       )
       : 0;
+    const activateRow = () => {
+      if (bulkMode) {
+        handleToggleChannelSelected(
+          provider.id,
+          !selectedChannelIds.has(provider.id),
+        );
+        return;
+      }
+      if (customChannel) {
+        openEditChannel(customChannel);
+      } else {
+        setDetailProvider(provider.id);
+      }
+    };
 
     return (
       <div
         key={provider.id}
-        className={styles.tableRow}
-        onClick={(event) => handleRowClick(
-          event,
-          () => (customChannel
-            ? openEditChannel(customChannel)
-            : setDetailProvider(provider.id)),
-        )}
+        className={`${styles.tableRow} ${bulkMode ? styles.tableRowBulk : ''}`}
+        onClick={(event) => handleRowClick(event, activateRow)}
       >
+        {bulkMode ? (
+          <div
+            className={styles.bulkCheckboxCell}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Checkbox
+              checked={selectedChannelIds.has(provider.id)}
+              aria-label={t('plugins.accounts.tags.bulk.selectRow', {
+                name: provider.name || provider.id,
+              })}
+              onChange={(event) =>
+                handleToggleChannelSelected(provider.id, event.target.checked)}
+            />
+          </div>
+        ) : null}
         <div className={styles.channelCell}>
           <button
             type="button"
             className={styles.channelOpenButton}
             aria-label={rowLabel}
-            onClick={() => (customChannel
-              ? openEditChannel(customChannel)
-              : setDetailProvider(provider.id))}
+            onClick={activateRow}
           >
             <PluginIcon
               icon={provider.icon}
@@ -887,6 +1031,45 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           }`}>
             {sourceLabel}
           </span>
+        </div>
+
+        <div className={styles.tagsCell}>
+          {rowTags.length === 0 ? (
+            <span className={styles.cellMuted}>-</span>
+          ) : (
+            <div className={styles.tagChipList}>
+              {rowTags.slice(0, 2).map((tag) => {
+                const isActive = tagFilter === tag;
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`${styles.tagChip} ${
+                      isActive ? styles.tagChipActive : ''
+                    }`}
+                    title={tag}
+                    aria-pressed={isActive}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setTagFilter((current) => (current === tag ? '' : tag));
+                    }}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+              {rowTags.length > 2 ? (
+                <Tooltip title={rowTags.join(' · ')}>
+                  <span
+                    className={styles.tagChipMore}
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    +{rowTags.length - 2}
+                  </span>
+                </Tooltip>
+              ) : null}
+            </div>
+          )}
         </div>
 
         <div className={styles.endpointCell}>
@@ -1191,6 +1374,22 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             <span className={styles.segmentCount}>{stats.customChannels}</span>
           </button>
         </div>
+        {tagCounts.length > 0 ? (
+          <Select<string>
+            allowClear
+            showSearch={{ optionFilterProp: 'label' }}
+            value={tagFilter || undefined}
+            className={styles.tagFilterSelect}
+            popupMatchSelectWidth={false}
+            placeholder={t('plugins.accounts.tags.filterPlaceholder')}
+            aria-label={t('plugins.accounts.tags.filterLabel')}
+            options={tagCounts.map(({ tag, count }) => ({
+              value: tag,
+              label: t('plugins.accounts.tags.filterOption', { tag, count }),
+            }))}
+            onChange={(value) => setTagFilter(value ?? '')}
+          />
+        ) : null}
         {stats.emptyPluginChannels > 0 && !accountsLoadFailed ? (
           <button
             type="button"
@@ -1214,8 +1413,58 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               models: filteredStats.models,
             })}
           </span>
+          {filteredRows.length > 0 ? (
+            <button
+              type="button"
+              className={`${styles.actionButton} ${styles.bulkTagsButton} ${
+                bulkMode ? styles.bulkToggleActive : ''
+              }`}
+              aria-pressed={bulkMode}
+              onClick={handleToggleBulkMode}
+            >
+              <TagIcon size={14} aria-hidden="true" />
+              <span>{t('plugins.accounts.tags.bulk.button')}</span>
+            </button>
+          ) : null}
         </div>
       </div>
+
+      {bulkMode ? (
+        <div
+          className={styles.bulkBar}
+          role="region"
+          aria-label={t('plugins.accounts.tags.bulk.button')}
+        >
+          <Checkbox
+            checked={allFilteredSelected}
+            indeterminate={someFilteredSelected}
+            onChange={(event) => handleToggleFilteredSelection(event.target.checked)}
+          >
+            {t('plugins.accounts.tags.bulk.selectAll')}
+          </Checkbox>
+          <span className={styles.bulkBarCount}>
+            {t('plugins.accounts.tags.bulk.selected', { count: selectedRows.length })}
+          </span>
+          <div className={styles.bulkBarActions}>
+            <button
+              type="button"
+              className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
+              disabled={selectedRows.length === 0}
+              onClick={() => setBulkTagsOpen(true)}
+            >
+              <TagIcon size={14} aria-hidden="true" />
+              <span>{t('plugins.accounts.tags.bulk.manage')}</span>
+            </button>
+            <button
+              type="button"
+              className={styles.actionButton}
+              onClick={handleExitBulkMode}
+            >
+              {t('plugins.accounts.tags.bulk.exit')}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {pluginLoadError ? (
         <div className={styles.noticeWarning} role="alert">
@@ -1268,9 +1517,20 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
       {filteredRows.length > 0 ? (
         <div className={styles.tableScroll} role="region" aria-label={t('plugins.accounts.providersTitle')}>
-          <div className={styles.tableHeader}>
+          <div className={`${styles.tableHeader} ${bulkMode ? styles.tableHeaderBulk : ''}`}>
+            {bulkMode ? (
+              <span className={styles.bulkCheckboxCell}>
+                <Checkbox
+                  checked={allFilteredSelected}
+                  indeterminate={someFilteredSelected}
+                  aria-label={t('plugins.accounts.tags.bulk.selectAll')}
+                  onChange={(event) => handleToggleFilteredSelection(event.target.checked)}
+                />
+              </span>
+            ) : null}
             <span>{t('plugins.accounts.table.channel')}</span>
             <span>{t('plugins.accounts.table.source')}</span>
+            <span>{t('plugins.accounts.table.tags')}</span>
             <span>{t('plugins.accounts.table.endpoints')}</span>
             <span>{t('plugins.accounts.table.account')}</span>
             <span>{t('plugins.accounts.table.status')}</span>
@@ -1287,6 +1547,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         provider={selectedPluginProvider}
         accounts={accounts}
         installedPlugins={installedPlugins}
+        allTags={allTags}
         providerActions={providerMenuActions}
         onTriggerAction={onTriggerAction}
         panels={panels}
@@ -1306,6 +1567,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           setPluginProviders((current) => current.map((provider) => (
             provider.id === providerId
               ? { ...provider, accountStrategy: strategy }
+              : provider
+          )));
+        }}
+        onProviderTagsChanged={(providerId, tags) => {
+          setPluginProviders((current) => current.map((provider) => (
+            provider.id === providerId
+              ? { ...provider, tags }
               : provider
           )));
         }}
@@ -1329,8 +1597,17 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       <CustomChannelEditorModal
         open={active && editorOpen}
         channel={editorChannel}
+        allTags={allTags}
         onClose={closeEditor}
         onSaved={handleEditorSaved}
+      />
+
+      <ChannelBulkTagsModal
+        open={active && bulkTagsOpen && selectedRows.length > 0}
+        selectedRows={selectedRows}
+        allTags={allTags}
+        onClose={() => setBulkTagsOpen(false)}
+        onApplied={handleBulkTagsApplied}
       />
 
       <CustomChannelModelsModal

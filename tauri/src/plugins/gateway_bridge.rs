@@ -453,19 +453,37 @@ impl PluginGatewayState {
 
     /// Remember one raw host `providers` reply for the tabs, unless the cache
     /// was cleared after the probe captured `expected_generation`.
+    ///
+    /// Also refreshes the parsed `provider_cache["providers"]` entry so
+    /// `cached_provider_rows()` (catalog reads, CLI sync and background
+    /// maintenance) immediately observes the same listing. The two locks are
+    /// acquired one after the other, never nested, matching
+    /// `clear_provider_cache`'s lock order-free clear semantics.
     pub(crate) fn store_raw_provider_listing_if_current(
         &self,
         listing: Value,
         expected_generation: u64,
     ) -> bool {
-        let mut cache = self
-            .raw_provider_listing
+        let rows = parse_provider_rows(&listing);
+        let now = Instant::now();
+        {
+            let mut cache = self
+                .raw_provider_listing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.provider_listing_generation.load(Ordering::SeqCst) != expected_generation {
+                return false;
+            }
+            *cache = Some((now, listing));
+        }
+        let mut provider_cache = self
+            .provider_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.provider_listing_generation.load(Ordering::SeqCst) != expected_generation {
             return false;
         }
-        *cache = Some((Instant::now(), listing));
+        provider_cache.insert("providers".to_string(), (now, rows));
         true
     }
 
@@ -1899,6 +1917,68 @@ mod tests {
         let fresh_generation = state.provider_listing_generation();
         assert!(state.store_raw_provider_listing_if_current(listing.clone(), fresh_generation));
         assert_eq!(state.cached_raw_provider_listing(), Some(listing));
+    }
+
+    #[test]
+    fn raw_provider_listing_write_refreshes_the_parsed_provider_rows() {
+        let state = PluginGatewayState::new();
+        let listing = json!([
+            {
+                "id": "demo",
+                "spec": "demo-plugin@1.0.0",
+                "name": "Demo Provider",
+                "api": "https://demo.example/v1",
+                "npm": "@ai-sdk/openai-compatible",
+                "models": [
+                    { "id": "vendor-model", "apiId": "vendor-api" }
+                ]
+            }
+        ]);
+        let generation = state.provider_listing_generation();
+        assert!(state.store_raw_provider_listing_if_current(listing.clone(), generation));
+        assert_eq!(state.cached_raw_provider_listing(), Some(listing));
+
+        let rows = state.cached_provider_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "demo");
+        assert_eq!(rows[0].spec, "demo-plugin@1.0.0");
+        assert_eq!(rows[0].name, "Demo Provider");
+        assert_eq!(rows[0].api, "https://demo.example/v1");
+        assert_eq!(rows[0].models.len(), 1);
+        assert_eq!(rows[0].models[0].id, "vendor-model");
+        assert_eq!(rows[0].models[0].api_id, "vendor-api");
+    }
+
+    #[test]
+    fn stale_raw_listing_cannot_overwrite_existing_raw_or_parsed_caches() {
+        let state = PluginGatewayState::new();
+        let stale_generation = state.provider_listing_generation();
+        state.clear_provider_cache();
+
+        let fresh_listing = json!([
+            {
+                "id": "fresh",
+                "models": [{ "id": "fresh-model" }]
+            }
+        ]);
+        let fresh_generation = state.provider_listing_generation();
+        assert!(state.store_raw_provider_listing_if_current(fresh_listing.clone(), fresh_generation));
+        assert_eq!(state.cached_raw_provider_listing(), Some(fresh_listing.clone()));
+        assert_eq!(state.cached_provider_rows()[0].id, "fresh");
+
+        let stale_listing = json!([
+            {
+                "id": "stale",
+                "models": [{ "id": "stale-model" }]
+            }
+        ]);
+        assert!(!state.store_raw_provider_listing_if_current(stale_listing, stale_generation));
+        assert_eq!(state.cached_raw_provider_listing(), Some(fresh_listing));
+        let rows = state.cached_provider_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "fresh");
+        assert_eq!(rows[0].models.len(), 1);
+        assert_eq!(rows[0].models[0].id, "fresh-model");
     }
 
     #[test]

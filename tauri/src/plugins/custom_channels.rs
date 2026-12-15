@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::Utc;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use crate::host::{AppHandle, Emitter, State};
@@ -40,6 +41,7 @@ use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderEndpoint, Pl
 use crate::plugins::model_router;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
+use crate::plugins::types::{normalize_channel_tags, normalize_channel_tags_lenient};
 use crate::plugins::PluginManagerState;
 
 /// Plugin spec every custom channel is published under.
@@ -208,6 +210,9 @@ pub struct CustomChannelRecord {
     /// Per-model protocol preferences that narrow the endpoint candidates.
     #[serde(default)]
     pub model_protocols: Vec<CustomChannelModelProtocol>,
+    /// User-defined channel tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub models: Vec<CustomChannelModel>,
     /// Whether the background scheduler periodically fetches and merges upstream models.
@@ -293,6 +298,9 @@ pub struct CustomChannelView {
     pub endpoints: Vec<CustomChannelEndpointOverride>,
     /// Per-model protocol preferences.
     pub model_protocols: Vec<CustomChannelModelProtocol>,
+    /// Normalized user-defined channel tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// Canonical scheduling strategy of the keys.
     pub key_strategy: String,
     pub models: Vec<CustomChannelModel>,
@@ -333,6 +341,9 @@ pub struct CustomChannelCreateInput {
     /// Per-model protocol preferences.
     #[serde(default)]
     pub model_protocols: Option<Vec<CustomChannelModelProtocol>>,
+    /// User-defined tags to store on the new channel.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub models: Vec<CustomChannelModel>,
     /// Whether the background scheduler periodically refreshes this channel's models.
@@ -385,6 +396,9 @@ pub struct CustomChannelUpdateInput {
     /// Replaces the whole per-model protocol list.
     #[serde(default)]
     pub model_protocols: Option<Vec<CustomChannelModelProtocol>>,
+    /// Replaces the tag list; omitted keeps the stored tags, `Some([])` clears.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub models: Option<Vec<CustomChannelModel>>,
     /// Whether the background scheduler periodically refreshes this channel's models.
@@ -1813,22 +1827,36 @@ pub fn list_custom_channel_records(db: &SqliteDbState) -> Result<Vec<CustomChann
     values.into_iter().map(record_from_value).collect()
 }
 
-pub fn get_custom_channel_record(
-    db: &SqliteDbState,
+fn get_custom_channel_record_from_conn(
+    conn: &Connection,
     id: &str,
 ) -> Result<Option<CustomChannelRecord>, String> {
     let id = id.trim();
     if id.is_empty() {
         return Ok(None);
     }
-    db.with_conn(|conn| db_get(conn, table(), id))?
+    db_get(conn, table(), id)?
         .map(record_from_value)
         .transpose()
 }
 
-fn write_custom_channel(db: &SqliteDbState, record: &CustomChannelRecord) -> Result<(), String> {
+pub fn get_custom_channel_record(
+    db: &SqliteDbState,
+    id: &str,
+) -> Result<Option<CustomChannelRecord>, String> {
+    db.with_conn(|conn| get_custom_channel_record_from_conn(conn, id))
+}
+
+fn write_custom_channel_in_conn(
+    conn: &Connection,
+    record: &CustomChannelRecord,
+) -> Result<(), String> {
     let value = record_to_value(record)?;
-    db.with_conn(|conn| db_put(conn, table(), &record.id, &value))
+    db_put(conn, table(), &record.id, &value)
+}
+
+fn write_custom_channel(db: &SqliteDbState, record: &CustomChannelRecord) -> Result<(), String> {
+    db.with_conn(|conn| write_custom_channel_in_conn(conn, record))
 }
 
 /// How many model routes currently target this channel. Computed live so the
@@ -1875,6 +1903,7 @@ fn view_from_record(
         transform_options: record.transform_options.clone(),
         endpoints: record.endpoints.clone(),
         model_protocols: record.model_protocols.clone(),
+        tags: normalize_channel_tags_lenient(&record.tags),
         key_strategy: super::credential_schedule::schedule_strategy_or_default(
             &record.key_strategy,
         )
@@ -1938,6 +1967,7 @@ fn build_create_record(
         )?,
         endpoints,
         model_protocols,
+        tags: normalize_channel_tags(&input.tags.unwrap_or_default())?,
         models: normalize_models(input.models)?,
         auto_sync_models: input.auto_sync_models.unwrap_or(false),
         auto_sync_model_pattern: validate_model_filter_pattern(
@@ -2038,6 +2068,9 @@ fn apply_update(
         .model_protocols
         .unwrap_or_else(|| record.model_protocols.clone());
     record.model_protocols = normalize_model_protocols(model_protocols, &effective_protocols)?;
+    if let Some(tags) = input.tags {
+        record.tags = normalize_channel_tags(&tags)?;
+    }
     if let Some(models) = input.models {
         record.models = normalize_models(models)?;
     }
@@ -2107,6 +2140,102 @@ pub fn update_custom_channel(
         &stored,
         referenced_route_count(db, &stored.id)?,
     ))
+}
+
+/// Compute tag updates for several custom channels through an already-locked
+/// connection, without committing. Validation runs for every target before any
+/// record is written; the caller owns the enclosing transaction so a failure in
+/// another store can roll these writes back together.
+pub(crate) fn bulk_manage_custom_channel_tags_in_conn(
+    conn: &Connection,
+    channel_ids: &[String],
+    add_tags: &[String],
+    remove_tags: &[String],
+) -> Result<Vec<CustomChannelRecord>, String> {
+    let add_tags = normalize_channel_tags(add_tags)?;
+    let remove_tags = normalize_channel_tags(remove_tags)?;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut records: Vec<CustomChannelRecord> = Vec::new();
+    let mut changed_records: Vec<CustomChannelRecord> = Vec::new();
+    for raw_id in channel_ids {
+        let id = raw_id.trim();
+        if id.is_empty() || !seen_ids.insert(id.to_string()) {
+            continue;
+        }
+        let Some(mut record) = get_custom_channel_record_from_conn(conn, id)? else {
+            continue;
+        };
+        let existing = normalize_channel_tags_lenient(&record.tags);
+        let mut final_tags: Vec<String> = existing
+            .into_iter()
+            .filter(|tag| !remove_tags.contains(tag))
+            .collect();
+        for tag in &add_tags {
+            if !final_tags.contains(tag) {
+                final_tags.push(tag.clone());
+            }
+        }
+        let final_tags = normalize_channel_tags(&final_tags)?;
+        let changed = record.tags != final_tags;
+        record.tags = final_tags;
+        records.push(record.clone());
+        if changed {
+            changed_records.push(record);
+        }
+    }
+    // Validate every target before writing anything so a failure on a later
+    // channel cannot leave earlier channels half updated.
+    for record in &changed_records {
+        write_custom_channel_in_conn(conn, record)?;
+    }
+    Ok(records)
+}
+
+fn views_for_records(
+    records: &[CustomChannelRecord],
+    routes: &[model_router::PluginModelRouteRecord],
+) -> Vec<CustomChannelView> {
+    records
+        .iter()
+        .map(|record| {
+            let referenced = routes
+                .iter()
+                .filter(|route| {
+                    route
+                        .targets
+                        .iter()
+                        .any(|target| target.provider_id == record.id)
+                })
+                .count();
+            view_from_record(record, referenced)
+        })
+        .collect()
+}
+
+/// Build the public views for already-updated custom channel records.
+pub(crate) fn custom_channel_views_for_records(
+    db: &SqliteDbState,
+    records: &[CustomChannelRecord],
+) -> Result<Vec<CustomChannelView>, String> {
+    let routes = model_router::list_model_routes(db)?;
+    Ok(views_for_records(records, &routes))
+}
+
+/// Apply the same add/remove tag operation to several custom channels.
+///
+/// Missing ids are skipped without failing. Every existing targeted channel is
+/// returned as an updated view; records are only rewritten when their tags
+/// actually changed.
+pub fn bulk_manage_custom_channel_tags(
+    db: &SqliteDbState,
+    channel_ids: &[String],
+    add_tags: &[String],
+    remove_tags: &[String],
+) -> Result<Vec<CustomChannelView>, String> {
+    let records = db.with_conn(|conn| {
+        bulk_manage_custom_channel_tags_in_conn(conn, channel_ids, add_tags, remove_tags)
+    })?;
+    custom_channel_views_for_records(db, &records)
 }
 
 pub fn delete_custom_channel(
@@ -3345,6 +3474,7 @@ mod tests {
             transform_options: None,
             endpoints: None,
             model_protocols: None,
+            tags: None,
             models: None,
             auto_sync_models: None,
             auto_sync_model_pattern: None,
@@ -3365,6 +3495,7 @@ mod tests {
             transform_options: None,
             endpoints: None,
             model_protocols: None,
+            tags: None,
             models: vec![],
             auto_sync_models: None,
             auto_sync_model_pattern: None,
@@ -3458,6 +3589,202 @@ mod tests {
         assert_eq!(deleted.referenced_route_count, 1);
         assert!(get_custom_channel_record(&db, &view.id).unwrap().is_none());
         assert!(list_custom_channel_views(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_channel_tags_are_normalized_persisted_and_updated() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                tags: Some(vec![
+                    " vip ".to_string(),
+                    String::new(),
+                    "fast".to_string(),
+                    "vip".to_string(),
+                ]),
+                ..create_input("Tagged", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap();
+        assert_eq!(view.tags, vec!["vip", "fast"]);
+        let record = get_custom_channel_record(&db, &view.id).unwrap().unwrap();
+        assert_eq!(record.tags, vec!["vip", "fast"]);
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["tags"], serde_json::json!(["vip", "fast"]));
+        assert_eq!(
+            list_custom_channel_views(&db).unwrap()[0].tags,
+            vec!["vip", "fast"]
+        );
+
+        // Omitted tags keep the stored list; an empty list clears it.
+        let updated = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                name: Some("Renamed".to_string()),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.tags, vec!["vip", "fast"]);
+        let cleared = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                tags: Some(Vec::new()),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap();
+        assert!(cleared.tags.is_empty());
+        let replaced = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                tags: Some(vec![" team ".to_string(), "team".to_string()]),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap();
+        assert_eq!(replaced.tags, vec!["team"]);
+
+        // Invalid tags are rejected without modifying the stored record.
+        let error = update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                tags: Some(vec!["x".repeat(41)]),
+                ..update_only(&view.id)
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+        assert_eq!(
+            get_custom_channel_record(&db, &view.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            vec!["team"]
+        );
+        let over_limit: Vec<String> = (0..33).map(|index| format!("tag-{index}")).collect();
+        let error = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                tags: Some(over_limit),
+                ..create_input("TooMany", "openai-chat", "https://api.example.com")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+        assert_eq!(list_custom_channel_views(&db).unwrap().len(), 1);
+
+        // Legacy records without tags default to an empty list.
+        let legacy: CustomChannelRecord = serde_json::from_value(serde_json::json!({
+            "id": "custom-legacy",
+            "name": "Legacy",
+            "protocol": "openai-chat",
+            "baseUrl": "https://api.example.com",
+            "apiKey": "sk-old",
+        }))
+        .unwrap();
+        assert!(legacy.tags.is_empty());
+    }
+
+    #[test]
+    fn bulk_manage_custom_channel_tags_skips_missing_and_updates_existing() {
+        let db = test_db();
+        let first = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                tags: Some(vec!["vip".to_string(), "cn".to_string()]),
+                ..create_input("First", "openai-chat", "https://api.first.example")
+            },
+        )
+        .unwrap();
+        let second = create_custom_channel(
+            &db,
+            create_input("Second", "anthropic", "https://api.second.example"),
+        )
+        .unwrap();
+
+        let views = bulk_manage_custom_channel_tags(
+            &db,
+            &[
+                first.id.clone(),
+                "custom-missing".to_string(),
+                "  ".to_string(),
+                second.id.clone(),
+                first.id.clone(),
+            ],
+            &[" vip ".to_string(), "fast".to_string(), "fast".to_string()],
+            &["cn".to_string()],
+        )
+        .unwrap();
+        assert_eq!(views.len(), 2);
+        let first_view = views.iter().find(|view| view.id == first.id).unwrap();
+        assert_eq!(first_view.tags, vec!["vip", "fast"]);
+        let second_view = views.iter().find(|view| view.id == second.id).unwrap();
+        assert_eq!(second_view.tags, vec!["vip", "fast"]);
+        assert_eq!(
+            get_custom_channel_record(&db, &first.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            vec!["vip", "fast"]
+        );
+        assert_eq!(
+            get_custom_channel_record(&db, &second.id)
+                .unwrap()
+                .unwrap()
+                .tags,
+            vec!["vip", "fast"]
+        );
+
+        // Removing every tag clears the stored list.
+        let views = bulk_manage_custom_channel_tags(
+            &db,
+            &[first.id.clone()],
+            &[],
+            &["vip".to_string(), "fast".to_string()],
+        )
+        .unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].tags.is_empty());
+        assert!(get_custom_channel_record(&db, &first.id)
+            .unwrap()
+            .unwrap()
+            .tags
+            .is_empty());
+
+        // Filling one channel to the limit then overflowing both fails before
+        // any write happens.
+        let many: Vec<String> = (0..32).map(|index| format!("m{index}")).collect();
+        let views = bulk_manage_custom_channel_tags(
+            &db,
+            &[second.id.clone()],
+            &many,
+            &["vip".to_string(), "fast".to_string()],
+        )
+        .unwrap();
+        assert_eq!(views[0].tags.len(), 32);
+        let error = bulk_manage_custom_channel_tags(
+            &db,
+            &[first.id.clone(), second.id.clone()],
+            &["overflow".to_string()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+        assert!(get_custom_channel_record(&db, &first.id)
+            .unwrap()
+            .unwrap()
+            .tags
+            .is_empty());
+        assert_eq!(
+            get_custom_channel_record(&db, &second.id)
+                .unwrap()
+                .unwrap()
+                .tags
+                .len(),
+            32
+        );
     }
 
     #[test]

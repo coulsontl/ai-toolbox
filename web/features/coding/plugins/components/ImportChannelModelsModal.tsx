@@ -10,6 +10,7 @@ import {
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { inferImportedModelDeveloper } from '../utils/modelRouteHelpers';
+import { normalizeChannelTags } from '../utils/customChannelHelpers';
 import PluginIcon from './PluginIcon';
 import modalStyles from './PluginModals.module.less';
 import styles from './ModelRouterModals.module.less';
@@ -217,6 +218,23 @@ const ImportChannelModelsModal: React.FC<ImportChannelModelsModalProps> = ({
             <div className={modalStyles.formControl}>
               <Select<string>
                 className={styles.selectWide}
+                showSearch={{
+                  filterOption: (inputValue, option) => {
+                    const needle = inputValue.trim().toLowerCase();
+                    if (!needle) {
+                      return true;
+                    }
+                    const provider = providerById.get(String(option?.value ?? ''));
+                    if (!provider) {
+                      return String(option?.label ?? '').toLowerCase().includes(needle);
+                    }
+                    return [
+                      provider.name,
+                      provider.id,
+                      ...normalizeChannelTags(provider.tags),
+                    ].join(' ').toLowerCase().includes(needle);
+                  },
+                }}
                 value={currentProvider?.id ?? undefined}
                 options={importableProviders.map((provider) => ({
                   value: provider.id,
@@ -229,6 +247,7 @@ const ImportChannelModelsModal: React.FC<ImportChannelModelsModalProps> = ({
                   if (!provider) {
                     return null;
                   }
+                  const providerTags = normalizeChannelTags(provider.tags);
                   return (
                     <span className={styles.providerOption}>
                       <PluginIcon
@@ -246,6 +265,27 @@ const ImportChannelModelsModal: React.FC<ImportChannelModelsModalProps> = ({
                             count: provider.models.length,
                           })}
                         </span>
+                        {providerTags.length > 0 ? (
+                          <span className={styles.providerOptionTags}>
+                            {providerTags.slice(0, 2).map((tag) => (
+                              <span
+                                key={tag}
+                                className={styles.providerOptionTag}
+                                title={tag}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                            {providerTags.length > 2 ? (
+                              <span
+                                className={styles.providerOptionTagMore}
+                                title={providerTags.slice(2).join(' · ')}
+                              >
+                                +{providerTags.length - 2}
+                              </span>
+                            ) : null}
+                          </span>
+                        ) : null}
                       </span>
                     </span>
                   );

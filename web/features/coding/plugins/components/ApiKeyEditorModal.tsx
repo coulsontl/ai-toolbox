@@ -22,6 +22,7 @@ export interface ApiKeyChannelOption {
   name: string;
   source: 'plugin' | 'custom';
   enabled: boolean;
+  tags?: string[];
 }
 
 export interface ApiKeyEditorSavedResult {
@@ -66,6 +67,11 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     setSaving(false);
     setFormError(null);
   }, [apiKey, open]);
+
+  const channelById = React.useMemo(
+    () => new Map(channels.map((channel) => [channel.id, channel])),
+    [channels],
+  );
 
   const groupedOptions = React.useMemo(() => {
     const knownIds = new Set(channels.map((channel) => channel.id));
@@ -202,7 +208,24 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
                 className={styles.selectWide}
                 value={selectedChannels}
                 options={groupedOptions}
-                optionFilterProp="label"
+                showSearch={{
+                  filterOption: (inputValue, option) => {
+                    const needle = inputValue.trim().toLowerCase();
+                    if (!needle) {
+                      return true;
+                    }
+                    const optionRecord = option as {
+                      value?: string | number;
+                      label?: React.ReactNode;
+                    } | undefined;
+                    const channel = channelById.get(String(optionRecord?.value ?? ''));
+                    const label = typeof optionRecord?.label === 'string'
+                      ? optionRecord.label
+                      : '';
+                    const tags = channel?.tags ?? [];
+                    return [label, ...tags].join(' ').toLowerCase().includes(needle);
+                  },
+                }}
                 placeholder={t('plugins.apiKeys.editor.channelsPlaceholder')}
                 onChange={setSelectedChannels}
               />

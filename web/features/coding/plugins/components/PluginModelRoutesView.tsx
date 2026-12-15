@@ -45,6 +45,7 @@ import { customChannelToProviderRow, isCustomChannelProvider } from '../utils/cu
 import { formatPluginError } from '../utils/pluginFormatters';
 import { loadPluginProvidersShared } from '../utils/providerCache';
 import {
+  buildModelRouteProviderModelIds,
   countRouteChannelAvailability,
   filterModelRoutes,
   groupModelRoutesByFamily,
@@ -52,7 +53,7 @@ import {
   MODEL_DEVELOPER_BRAND,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
-  resolveModelRouteTargetChannelStatus,
+  resolveModelRouteTargetStatus,
   type ModelRouteChannelAvailability,
   type ModelRouteStatusFilter,
 } from '../utils/modelRouteHelpers';
@@ -152,6 +153,11 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     [providers],
   );
 
+  const providerModelIdsByProvider = React.useMemo(
+    () => buildModelRouteProviderModelIds(providers),
+    [providers],
+  );
+
   // Only enabled accounts can serve requests; a disabled account must not make
   // an otherwise empty channel look usable in the list or the pickers.
   const accountCountByProvider = React.useMemo(() => {
@@ -196,11 +202,13 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     disabledCustomChannelIds,
     enabledCustomChannelIds,
     enabledAccountCountByProvider: accountCountByProvider,
+    providerModelIdsByProvider,
   }), [
     accountCountByProvider,
     disabledCustomChannelIds,
     enabledCustomChannelIds,
     providerIdSet,
+    providerModelIdsByProvider,
   ]);
 
   const loadAll = React.useCallback(async (manual: boolean) => {
@@ -239,7 +247,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     ] = await Promise.allSettled([
       routesPromise,
       getPluginModelRouterSettings(),
-      hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
+      hasProviderPlugins ? loadPluginProvidersShared(manual) : Promise.resolve<PluginProviderRow[]>([]),
       listCustomChannels(),
       listPluginAccounts(),
     ]);
@@ -465,7 +473,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       .filter((route) => route.enabled && route.targets.some((target) => (
         target.enabled && (providersLoadError
           ? true
-          : resolveModelRouteTargetChannelStatus(target.providerId, channelAvailability) === 'available')
+          : resolveModelRouteTargetStatus(target, channelAvailability) === 'available')
       )))
       .map((route) => {
         const card = normalizeModelRouteCard(route.modelCard);

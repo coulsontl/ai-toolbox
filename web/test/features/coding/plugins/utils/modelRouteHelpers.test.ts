@@ -3,10 +3,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { TFunction } from 'i18next';
-import type { ModelRouteCondition, ModelRouteTargetWhen } from '../../../../../services/pluginsApi.ts';
+import type {
+  ModelRouteCondition,
+  ModelRouteTargetWhen,
+  PluginProviderModel,
+} from '../../../../../services/pluginsApi.ts';
 
 import {
   buildGlobalPricingUpsert,
+  buildModelRouteProviderModelIds,
   collectPresetModelsForDeveloper,
   collectPresetReasoningEfforts,
   computePriorityWeightPreview,
@@ -47,6 +52,7 @@ import {
   pricingDraftsEqual,
   resolveModelRouteDeveloper,
   resolveModelRouteTargetChannelStatus,
+  resolveModelRouteTargetStatus,
   sortModelRouteTargets,
   targetWhenFromDraft,
   validateModelRouteTargetWhen,
@@ -572,6 +578,203 @@ test('countRouteChannelAvailability deduplicates channels and ignores disabled r
   });
 });
 
+const providerModelFixture = (
+  id: string,
+  apiId = id,
+): PluginProviderModel => ({
+  id,
+  name: id,
+  npm: '',
+  url: '',
+  apiId,
+  context: 0,
+  input: 0,
+  output: 0,
+  reasoning: false,
+  image: false,
+  imageSaid: false,
+  inputs: [],
+  inputsSaid: false,
+  outputs: [],
+  outputsSaid: false,
+  temperature: true,
+  released: '',
+  variants: [],
+  free: false,
+  rate: 0,
+  rateWas: 0,
+  fast: false,
+  serviceTiers: [],
+  decides: false,
+  searches: false,
+  also: [],
+});
+
+test('buildModelRouteProviderModelIds collects ids and apiIds and skips errors or empty lists', () => {
+  const map = buildModelRouteProviderModelIds([
+    {
+      id: 'plugin-ready',
+      listError: '',
+      models: [
+        providerModelFixture('gpt-5', 'gpt-5-upstream'),
+        providerModelFixture('glm-4.6', ''),
+        providerModelFixture('  ', '  '),
+      ],
+    },
+    {
+      id: 'plugin-error',
+      listError: 'network failed',
+      models: [providerModelFixture('claude-4')],
+    },
+    {
+      id: 'plugin-empty',
+      listError: '',
+      models: [],
+    },
+  ]);
+
+  assert.deepEqual([...map.keys()], ['plugin-ready']);
+  assert.deepEqual(
+    [...(map.get('plugin-ready') ?? [])].sort(),
+    ['glm-4.6', 'gpt-5', 'gpt-5-upstream'],
+  );
+  assert.equal(map.has('plugin-error'), false);
+  assert.equal(map.has('plugin-empty'), false);
+});
+
+const modelAwareAvailabilityFixture = (): ModelRouteChannelAvailability => ({
+  ...channelAvailabilityFixture(),
+  providerModelIdsByProvider: new Map([
+    ['plugin-ready', new Set(['gpt-5', 'gpt-5-upstream'])],
+    ['custom-on', new Set(['deepseek-chat'])],
+  ]),
+});
+
+test('resolveModelRouteTargetStatus resolves channel status before checking the model', () => {
+  const availability = modelAwareAvailabilityFixture();
+
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-ready', targetModel: 'gpt-5' },
+      availability,
+    ),
+    'available',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-ready', targetModel: 'gpt-5-upstream' },
+      availability,
+    ),
+    'available',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'custom-on', targetModel: 'deepseek-chat' },
+      availability,
+    ),
+    'available',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-ready', targetModel: 'removed-model' },
+      availability,
+    ),
+    'model_missing',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'custom-on', targetModel: 'removed-model' },
+      availability,
+    ),
+    'model_missing',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'custom-off', targetModel: 'removed-model' },
+      availability,
+    ),
+    'channel_disabled',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-gone', targetModel: 'gpt-5' },
+      availability,
+    ),
+    'missing',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-no-accounts', targetModel: 'gpt-5' },
+      availability,
+    ),
+    'no_enabled_accounts',
+  );
+});
+
+test('resolveModelRouteTargetStatus is conservative without a model id or provider index', () => {
+  const availability = modelAwareAvailabilityFixture();
+
+  assert.equal(
+    resolveModelRouteTargetStatus({ providerId: 'plugin-ready', targetModel: '   ' }, availability),
+    'available',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus({ providerId: 'plugin-ready' }, availability),
+    'available',
+  );
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-ready', targetModel: 'removed-model' },
+      channelAvailabilityFixture(),
+    ),
+    'available',
+  );
+  // A provider omitted from the index (load error / empty custom channel) must
+  // not flag its rules as model_missing.
+  assert.equal(
+    resolveModelRouteTargetStatus(
+      { providerId: 'plugin-ready', targetModel: 'removed-model' },
+      { ...availability, providerModelIdsByProvider: new Map() },
+    ),
+    'available',
+  );
+});
+
+test('countRouteChannelAvailability marks channels with only removed-model rules unavailable', () => {
+  const availability = modelAwareAvailabilityFixture();
+
+  assert.deepEqual(
+    countRouteChannelAvailability(
+      [
+        { providerId: 'plugin-ready', targetModel: 'gpt-5', enabled: true },
+        { providerId: 'plugin-ready', targetModel: 'removed-model', enabled: true },
+        { providerId: 'custom-on', targetModel: 'removed-model', enabled: true },
+      ],
+      availability,
+    ),
+    { availableCount: 1, unavailableChannelCount: 1 },
+  );
+  // An available rule later on the same channel still wins regardless of order.
+  assert.deepEqual(
+    countRouteChannelAvailability(
+      [
+        { providerId: 'plugin-ready', targetModel: 'removed-model', enabled: true },
+        { providerId: 'plugin-ready', targetModel: 'gpt-5', enabled: true },
+      ],
+      availability,
+    ),
+    { availableCount: 1, unavailableChannelCount: 0 },
+  );
+  // Disabled rules with removed models are ignored entirely.
+  assert.deepEqual(
+    countRouteChannelAvailability(
+      [{ providerId: 'plugin-ready', targetModel: 'removed-model', enabled: false }],
+      availability,
+    ),
+    { availableCount: 0, unavailableChannelCount: 0 },
+  );
+});
+
 test('computePriorityWeightPreview excludes inactive channels from the weight share', () => {
   const targets = [
     { id: 'active-heavy', priority: 0, weight: 300, enabled: true, providerId: 'a' },
@@ -599,6 +802,51 @@ test('computePriorityWeightPreview excludes inactive channels from the weight sh
   assert.deepEqual(
     allInactive[0].entries.map((entry) => entry.percent),
     [null, null, null, null],
+  );
+});
+
+test('computePriorityWeightPreview excludes rules whose upstream model is missing', () => {
+  const availability = modelAwareAvailabilityFixture();
+  const targets = [
+    {
+      id: 'valid',
+      priority: 0,
+      weight: 100,
+      enabled: true,
+      providerId: 'plugin-ready',
+      targetModel: 'gpt-5',
+    },
+    {
+      id: 'missing',
+      priority: 0,
+      weight: 300,
+      enabled: true,
+      providerId: 'plugin-ready',
+      targetModel: 'removed-model',
+    },
+    {
+      id: 'other-channel-missing',
+      priority: 0,
+      weight: 100,
+      enabled: true,
+      providerId: 'custom-on',
+      targetModel: 'removed-model',
+    },
+  ];
+
+  const groups = computePriorityWeightPreview(
+    targets,
+    (target) => resolveModelRouteTargetStatus(target, availability) === 'available',
+  );
+
+  assert.equal(groups[0].totalEnabledWeight, 100);
+  assert.deepEqual(
+    groups[0].entries.map((entry) => [entry.target.id, entry.percent]),
+    [
+      ['valid', 100],
+      ['missing', null],
+      ['other-channel-missing', null],
+    ],
   );
 });
 

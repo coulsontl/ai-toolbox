@@ -244,6 +244,13 @@ export interface CodexOfficialAccount {
   limitWeeklyResetAt?: number;
   limitMonthlyResetAt?: number;
   resetCreditsAvailable?: number;
+  /**
+   * Active reset-card expiry timestamps (RFC3339), sorted ascending by expiry
+   * with non-expiring cards (`null`) last. When present, its length is the
+   * authoritative active card count (entries past the current time are filtered
+   * at render time); absent data falls back to `resetCreditsAvailable`.
+   */
+  resetCreditsExpiresAt?: (string | null)[];
   credits?: CodexCredits;
   lastLimitsFetchedAt?: string;
   lastError?: string;

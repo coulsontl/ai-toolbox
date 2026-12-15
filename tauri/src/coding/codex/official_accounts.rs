@@ -34,6 +34,8 @@ const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_OAUTH_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
 const CODEX_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_RESET_CREDITS_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CODEX_OAUTH_DEFAULT_PORT: u16 = 1455;
 const CODEX_OAUTH_CALLBACK_PATH: &str = "/auth/callback";
 const CODEX_DEVICE_USER_CODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
@@ -61,6 +63,13 @@ static BROWSER_OAUTH_SESSIONS: LazyLock<Mutex<HashMap<String, watch::Sender<bool
 static TEST_ENDPOINTS: LazyLock<Mutex<Option<(String, String)>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// Separate test-only override for the reset-credits endpoint. It stays unset
+/// by `set_test_endpoints` so tests that only mock usage never reach the real
+/// chatgpt.com reset-credits endpoint.
+#[cfg(test)]
+static TEST_RESET_CREDITS_ENDPOINT: LazyLock<Mutex<Option<String>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 #[cfg(test)]
 fn set_test_endpoints(usage_url: &str, token_url: &str) {
     *TEST_ENDPOINTS.lock().expect("test endpoint lock") =
@@ -68,8 +77,36 @@ fn set_test_endpoints(usage_url: &str, token_url: &str) {
 }
 
 #[cfg(test)]
+fn set_test_reset_credits_endpoint(reset_credits_url: &str) {
+    *TEST_RESET_CREDITS_ENDPOINT
+        .lock()
+        .expect("test reset credits endpoint lock") = Some(reset_credits_url.to_string());
+}
+
+#[cfg(test)]
 fn clear_test_endpoints() {
     *TEST_ENDPOINTS.lock().expect("test endpoint lock") = None;
+    *TEST_RESET_CREDITS_ENDPOINT
+        .lock()
+        .expect("test reset credits endpoint lock") = None;
+}
+
+fn codex_reset_credits_url() -> Option<String> {
+    #[cfg(test)]
+    if let Some(reset_credits_url) = TEST_RESET_CREDITS_ENDPOINT
+        .lock()
+        .expect("test reset credits endpoint lock")
+        .clone()
+    {
+        return Some(reset_credits_url);
+    }
+    #[cfg(test)]
+    if TEST_ENDPOINTS.lock().expect("test endpoint lock").is_some() {
+        // Once a test redirects the usage endpoint it must stay offline unless
+        // it explicitly configures a mock reset-credits endpoint too.
+        return None;
+    }
+    Some(CODEX_RESET_CREDITS_URL.to_string())
 }
 
 fn codex_usage_url() -> String {
@@ -225,6 +262,7 @@ pub(crate) struct UsageSnapshot {
     pub(crate) limit_weekly_reset_at: Option<i64>,
     limit_monthly_reset_at: Option<i64>,
     reset_credits_available: Option<i64>,
+    reset_credits_expires_at: Option<Vec<Option<String>>>,
     credits: Option<CodexCredits>,
 }
 
@@ -1189,6 +1227,7 @@ fn build_virtual_local_account(auth: &Value) -> CodexOfficialAccount {
         limit_weekly_reset_at: None,
         limit_monthly_reset_at: None,
         reset_credits_available: None,
+        reset_credits_expires_at: None,
         credits: None,
         last_limits_fetched_at: None,
         last_error: None,
@@ -1698,6 +1737,105 @@ fn extract_reset_credits_available(body: &Value) -> Option<i64> {
         .filter(|count| *count >= 0)
 }
 
+#[derive(Debug, Deserialize)]
+struct CodexResetCreditsResponse {
+    #[serde(default)]
+    credits: Vec<CodexResetCreditEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexResetCreditEntry {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+/// Parse `wham/rate-limit-reset-credits`. `available_count` is not trusted:
+/// only entries with `status == "available"` and an unexpired expiry count.
+/// Earliest expiry sorts first and entries without an expiry sort last.
+fn parse_codex_reset_credits(
+    raw: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<Option<String>>> {
+    let body: CodexResetCreditsResponse = serde_json::from_slice(raw).ok()?;
+    let mut expiries: Vec<Option<chrono::DateTime<chrono::Utc>>> = body
+        .credits
+        .into_iter()
+        .filter(|credit| credit.status.as_deref() == Some("available"))
+        .filter_map(|credit| match credit.expires_at {
+            None => Some(None),
+            // An unparseable expiry is shown as "no expiry" instead of being
+            // dropped: showing a credit once too often beats hiding it.
+            Some(raw) => match chrono::DateTime::parse_from_rfc3339(&raw) {
+                Ok(at) => {
+                    let at = at.with_timezone(&chrono::Utc);
+                    (at > now).then_some(Some(at))
+                }
+                Err(_) => Some(None),
+            },
+        })
+        .collect();
+    expiries.sort_by_key(|at| (at.is_none(), *at));
+    Some(
+        expiries
+            .into_iter()
+            .map(|at| at.map(|at| at.to_rfc3339()))
+            .collect(),
+    )
+}
+
+/// Best-effort fetch of reset-card expiries. Any failure returns `None` so it
+/// never breaks the main usage request.
+async fn query_codex_reset_credits(
+    db: &crate::db::SqliteDbState,
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Option<Vec<Option<String>>> {
+    let url = codex_reset_credits_url()?;
+    let client = crate::http_client::client_with_timeout(db, 8).await.ok()?;
+    let mut request = client
+        .get(url)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AI-Toolbox Codex OAuth",
+        )
+        .header("Accept", "application/json")
+        .header("OpenAI-Beta", "codex-1");
+    if let Some(account_id) = account_id
+        .map(str::trim)
+        .filter(|account_id| !account_id.is_empty())
+    {
+        request = request.header("Chatgpt-Account-Id", account_id);
+    }
+
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            log::debug!("Codex reset credits query failed: {error}");
+            return None;
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        log::debug!("Codex reset credits query failed: HTTP status {status}");
+        return None;
+    }
+    let raw = match response.bytes().await {
+        Ok(raw) => raw,
+        Err(error) => {
+            log::debug!("Failed to read Codex reset credits response: {error}");
+            return None;
+        }
+    };
+    let parsed = parse_codex_reset_credits(&raw, chrono::Utc::now());
+    if parsed.is_none() {
+        log::debug!("Failed to parse Codex reset credits response");
+    }
+    parsed
+}
+
 fn extract_codex_credits(body: &Value) -> Option<CodexCredits> {
     // Same tolerance as extract_reset_credits_available: the field can arrive
     // top-level or under a `data` wrapper, in either naming style. Narrowness
@@ -1764,17 +1902,33 @@ fn parse_usage_snapshot(body: &Value, plan_type: Option<&str>) -> UsageSnapshot 
             .and_then(parse_remaining_percent_from_rate_window)
             .map(format_percent_label),
         limit_5h_reset_at: if has_short_window {
-            short_window.and_then(|window| extract_reset_timestamp(window.value))
+            short_window.and_then(extract_reset_timestamp_unless_unused)
         } else {
             None
         },
         limit_weekly_reset_at: effective_weekly_window
-            .and_then(|window| extract_reset_timestamp(window.value)),
-        limit_monthly_reset_at: monthly_window
-            .and_then(|window| extract_reset_timestamp(window.value)),
+            .and_then(extract_reset_timestamp_unless_unused),
+        limit_monthly_reset_at: monthly_window.and_then(extract_reset_timestamp_unless_unused),
         reset_credits_available: extract_reset_credits_available(body),
+        reset_credits_expires_at: None,
         credits: extract_codex_credits(body),
     }
+}
+
+/// Upstream fills `reset_at` with "now + window length" for windows with zero
+/// usage, which would render a bogus countdown. Hide that placeholder only when
+/// the window explicitly reports `used_percent == 0.0`; windows whose zero
+/// usage was inferred (limit reached hints / remaining counts) keep theirs.
+fn extract_reset_timestamp_unless_unused(window: RateWindowRef<'_>) -> Option<i64> {
+    let reported_used_percent = window
+        .value
+        .get("used_percent")
+        .or_else(|| window.value.get("usedPercent"))
+        .and_then(Value::as_f64);
+    if reported_used_percent == Some(0.0) {
+        return None;
+    }
+    extract_reset_timestamp(window.value)
 }
 
 /// Outcome of one usage request. The HTTP status is kept so the caller can
@@ -1790,7 +1944,7 @@ impl UsageRequestError {
     }
 }
 
-async fn request_usage_snapshot(
+async fn request_usage_body_snapshot(
     db: &crate::db::SqliteDbState,
     access_token: &str,
     account_id: Option<&str>,
@@ -1838,6 +1992,31 @@ async fn request_usage_snapshot(
             message: format!("Failed to parse usage response: {error}"),
         })?;
     Ok(parse_usage_snapshot(&body, plan_type))
+}
+
+async fn request_usage_snapshot(
+    db: &crate::db::SqliteDbState,
+    access_token: &str,
+    account_id: Option<&str>,
+    plan_type: Option<&str>,
+) -> Result<UsageSnapshot, UsageRequestError> {
+    let (usage_result, reset_credits) = tokio::join!(
+        request_usage_body_snapshot(db, access_token, account_id, plan_type),
+        query_codex_reset_credits(db, access_token, account_id)
+    );
+    let mut snapshot = usage_result?;
+    match reset_credits {
+        Some(expires_at) => {
+            snapshot.reset_credits_available = Some(expires_at.len() as i64);
+            snapshot.reset_credits_expires_at = Some(expires_at);
+        }
+        None => {
+            // Keep the `wham/usage.rate_limit_reset_credits.available_count`
+            // fallback parsed above when the dedicated endpoint fails.
+            snapshot.reset_credits_expires_at = None;
+        }
+    }
+    Ok(snapshot)
 }
 
 pub(crate) async fn fetch_usage_snapshot(
@@ -1901,6 +2080,8 @@ fn build_account_content_from_auth_snapshot(
         limit_monthly_reset_at: usage_snapshot.and_then(|snapshot| snapshot.limit_monthly_reset_at),
         reset_credits_available: usage_snapshot
             .and_then(|snapshot| snapshot.reset_credits_available),
+        reset_credits_expires_at: usage_snapshot
+            .and_then(|snapshot| snapshot.reset_credits_expires_at.clone()),
         credits: usage_snapshot.and_then(|snapshot| snapshot.credits.clone()),
         last_limits_fetched_at: usage_snapshot.map(|_| now.clone()),
         last_error: None,
@@ -2037,6 +2218,15 @@ async fn persist_usage_snapshot(
                         .reset_credits_available
                         .map(|value| serde_json::json!(value))
                         .unwrap_or(Value::Null),
+                ),
+                (
+                    "reset_credits_expires_at",
+                    match &usage_snapshot.reset_credits_expires_at {
+                        Some(expires_at) => serde_json::to_value(expires_at).map_err(|error| {
+                            format!("Failed to serialize Codex reset credits: {error}")
+                        })?,
+                        None => Value::Null,
+                    },
                 ),
                 (
                     "credits",
@@ -2978,6 +3168,7 @@ fn apply_usage_snapshot_to_account(account: &mut CodexOfficialAccount, usage: &U
     account.limit_weekly_reset_at = usage.limit_weekly_reset_at;
     account.limit_monthly_reset_at = usage.limit_monthly_reset_at;
     account.reset_credits_available = usage.reset_credits_available;
+    account.reset_credits_expires_at = usage.reset_credits_expires_at.clone();
     account.credits = usage.credits.clone();
 }
 
@@ -4051,6 +4242,115 @@ mod tests {
     }
 
     #[test]
+    fn parse_codex_reset_credits_filters_and_sorts_expiries() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-04T00:00:00Z")
+            .expect("parse now")
+            .with_timezone(&chrono::Utc);
+        let raw = br#"{
+            "available_count": 9,
+            "credits": [
+                {"id":"a","status":"available","expires_at":"2026-10-20T00:00:00Z"},
+                {"id":"b","status":"available","expires_at":"2026-10-03T00:00:00Z"},
+                {"id":"c","status":"redeemed","expires_at":"2026-10-30T00:00:00Z"},
+                {"id":"d","status":"available","expires_at":null},
+                {"id":"e","status":"available","expires_at":"not-a-timestamp"},
+                {"id":"f","status":"available","expires_at":"2026-10-08T12:00:00.123+08:00"},
+                {"id":"g","status":null,"expires_at":"2026-10-10T00:00:00Z"}
+            ]
+        }"#;
+
+        let expires_at = parse_codex_reset_credits(raw, now).expect("parse reset credits");
+
+        // b is expired, c is redeemed, g has no available status. d/e sort last;
+        // f (2026-10-08T04:00:00.123Z) expires before a.
+        assert_eq!(expires_at.len(), 4);
+        assert!(expires_at[0]
+            .as_deref()
+            .expect("first expiry")
+            .starts_with("2026-10-08T04:00:00.123"));
+        assert!(expires_at[1]
+            .as_deref()
+            .expect("second expiry")
+            .starts_with("2026-10-20T00:00:00"));
+        assert_eq!(expires_at[2], None);
+        assert_eq!(expires_at[3], None);
+    }
+
+    #[test]
+    fn parse_codex_reset_credits_handles_empty_and_malformed_payloads() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            parse_codex_reset_credits(br#"{"available_count":0,"credits":[]}"#, now),
+            Some(Vec::new())
+        );
+        assert_eq!(parse_codex_reset_credits(br#"{"credits":[]}"#, now), Some(Vec::new()));
+        assert_eq!(parse_codex_reset_credits(b"<html>not json", now), None);
+        assert_eq!(parse_codex_reset_credits(br#"{"credits":"bad"}"#, now), None);
+    }
+
+    #[test]
+    fn parse_usage_snapshot_hides_placeholder_reset_for_zero_used_percent() {
+        let body = serde_json::json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 0.0,
+                    "limit_window_seconds": FIVE_HOUR_WINDOW_SECONDS,
+                    "reset_at": 111
+                },
+                "secondary_window": {
+                    "usedPercent": 0,
+                    "limit_window_seconds": WEEK_WINDOW_SECONDS,
+                    "reset_at": 222
+                }
+            },
+            "additional_rate_limits": [{
+                "rate_limit": {
+                    "monthly_window": {
+                        "used_percent": 0.0,
+                        "limit_window_seconds": 30 * 24 * 60 * 60,
+                        "reset_at": 333
+                    }
+                }
+            }]
+        });
+
+        let snapshot = parse_usage_snapshot(&body, Some("plus"));
+
+        assert_eq!(snapshot.limit_5h_text.as_deref(), Some("100%"));
+        assert_eq!(snapshot.limit_5h_reset_at, None);
+        assert_eq!(snapshot.limit_weekly_text.as_deref(), Some("100%"));
+        assert_eq!(snapshot.limit_weekly_reset_at, None);
+        assert_eq!(snapshot.limit_monthly_text.as_deref(), Some("100%"));
+        assert_eq!(snapshot.limit_monthly_reset_at, None);
+    }
+
+    #[test]
+    fn parse_usage_snapshot_keeps_reset_for_small_nonzero_used_percent() {
+        let body = serde_json::json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 0.1,
+                    "limit_window_seconds": FIVE_HOUR_WINDOW_SECONDS,
+                    "reset_at": 111
+                },
+                "secondary_window": {
+                    "used_percent": 0.4,
+                    "limit_window_seconds": WEEK_WINDOW_SECONDS,
+                    "reset_at": 222
+                }
+            }
+        });
+
+        let snapshot = parse_usage_snapshot(&body, Some("plus"));
+
+        // Both round to a 100% remaining label, but the raw usage is non-zero.
+        assert_eq!(snapshot.limit_5h_text.as_deref(), Some("100%"));
+        assert_eq!(snapshot.limit_5h_reset_at, Some(111));
+        assert_eq!(snapshot.limit_weekly_text.as_deref(), Some("100%"));
+        assert_eq!(snapshot.limit_weekly_reset_at, Some(222));
+    }
+
+    #[test]
     fn parse_usage_snapshot_uses_limit_reached_hint_when_percent_is_missing() {
         let body = serde_json::json!({
             "rate_limit": {
@@ -4118,6 +4418,7 @@ mod tests {
             limit_weekly_reset_at: None,
             limit_monthly_reset_at: None,
             reset_credits_available: None,
+            reset_credits_expires_at: None,
             credits: None,
             last_limits_fetched_at: None,
             last_error: None,
@@ -4176,6 +4477,7 @@ mod tests {
             limit_weekly_reset_at: None,
             limit_monthly_reset_at: None,
             reset_credits_available: None,
+            reset_credits_expires_at: None,
             credits: None,
             last_limits_fetched_at: None,
             last_error: None,
@@ -4323,25 +4625,38 @@ mod usage_credential_tests {
     struct MockServer {
         usage_url: String,
         token_url: String,
+        reset_credits_url: String,
         requests: Arc<std::sync::Mutex<Vec<MockRequest>>>,
         usage_count: Arc<AtomicUsize>,
         token_count: Arc<AtomicUsize>,
+        reset_credits_count: Arc<AtomicUsize>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
     impl MockServer {
         fn start(usage_replies: Vec<MockReply>, token_replies: Vec<MockReply>) -> Self {
+            Self::start_with_reset_credits(usage_replies, token_replies, Vec::new())
+        }
+
+        fn start_with_reset_credits(
+            usage_replies: Vec<MockReply>,
+            token_replies: Vec<MockReply>,
+            reset_credits_replies: Vec<MockReply>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
             let address = listener.local_addr().expect("mock address");
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             let usage_count = Arc::new(AtomicUsize::new(0));
             let token_count = Arc::new(AtomicUsize::new(0));
+            let reset_credits_count = Arc::new(AtomicUsize::new(0));
             let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let expected = usage_replies.len() + token_replies.len();
+            let expected =
+                usage_replies.len() + token_replies.len() + reset_credits_replies.len();
             let requests_thread = requests.clone();
             let usage_thread = usage_count.clone();
             let token_thread = token_count.clone();
+            let reset_credits_thread = reset_credits_count.clone();
             let stopped_thread = stopped.clone();
             let handle = std::thread::spawn(move || {
                 listener
@@ -4371,12 +4686,22 @@ mod usage_credential_tests {
                     };
                     let (status, body) = if request.path.contains("/oauth/token") {
                         let index = token_thread.fetch_add(1, Ordering::SeqCst);
-                        let reply = &token_replies[index];
-                        (reply.status, reply.body.clone())
+                        token_replies
+                            .get(index)
+                            .map(|reply| (reply.status, reply.body.clone()))
+                            .unwrap_or((500, "{}".to_string()))
+                    } else if request.path.contains("rate-limit-reset-credits") {
+                        let index = reset_credits_thread.fetch_add(1, Ordering::SeqCst);
+                        reset_credits_replies
+                            .get(index)
+                            .map(|reply| (reply.status, reply.body.clone()))
+                            .unwrap_or((500, "{}".to_string()))
                     } else {
                         let index = usage_thread.fetch_add(1, Ordering::SeqCst);
-                        let reply = &usage_replies[index];
-                        (reply.status, reply.body.clone())
+                        usage_replies
+                            .get(index)
+                            .map(|reply| (reply.status, reply.body.clone()))
+                            .unwrap_or((500, "{}".to_string()))
                     };
                     requests_thread.lock().expect("requests lock").push(request);
                     served += 1;
@@ -4390,9 +4715,13 @@ mod usage_credential_tests {
             Self {
                 usage_url: format!("http://{address}/backend-api/wham/usage"),
                 token_url: format!("http://{address}/oauth/token"),
+                reset_credits_url: format!(
+                    "http://{address}/backend-api/wham/rate-limit-reset-credits"
+                ),
                 requests,
                 usage_count,
                 token_count,
+                reset_credits_count,
                 stopped,
                 handle: Some(handle),
             }
@@ -4408,6 +4737,10 @@ mod usage_credential_tests {
 
         fn token_calls(&self) -> usize {
             self.token_count.load(Ordering::SeqCst)
+        }
+
+        fn reset_credits_calls(&self) -> usize {
+            self.reset_credits_count.load(Ordering::SeqCst)
         }
 
         fn authorization_headers(&self) -> Vec<String> {
@@ -4635,6 +4968,113 @@ mod usage_credential_tests {
             if let Ok(mut cache) = OAUTH_REFRESH_CACHE.try_lock() {
                 cache.clear();
             }
+        }
+    }
+
+    /// Reset-card expiries are fetched alongside `wham/usage` in one refresh.
+    #[tokio::test]
+    async fn usage_and_reset_credits_are_fetched_together_and_persisted() {
+        let _guard = TEST_GUARD.lock().await;
+        let env = TestEnv::new();
+        let future_expiry = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+        let reset_credits_body = serde_json::json!({
+            "available_count": 99,
+            "credits": [
+                {"id": "a", "status": "available", "expires_at": future_expiry},
+                {"id": "b", "status": "redeemed", "expires_at": future_expiry},
+                {"id": "c", "status": "available", "expires_at": null}
+            ]
+        })
+        .to_string();
+        let usage_with_fallback_count = serde_json::json!({
+            "rate_limit": {"primary_window": {
+                "used_percent": 25.0,
+                "limit_window_seconds": WEEK_WINDOW_SECONDS,
+                "reset_at": 111
+            }},
+            "rate_limit_reset_credits": {"available_count": 1}
+        })
+        .to_string();
+        let server = MockServer::start_with_reset_credits(
+            vec![reply(200, usage_with_fallback_count)],
+            Vec::new(),
+            vec![reply(200, reset_credits_body)],
+        );
+        set_test_endpoints(&server.usage_url, &server.token_url);
+        set_test_reset_credits_endpoint(&server.reset_credits_url);
+
+        let access = token("access-a", 30 * 24 * 60 * 60);
+        let account = env
+            .save_account(&auth_with(&access, "refresh-a", "account-reset"), false)
+            .await;
+        let refreshed = env.refresh(&account.id).await.expect("refresh");
+
+        assert_eq!(server.usage_calls(), 1);
+        assert_eq!(server.reset_credits_calls(), 1);
+        assert_eq!(refreshed.limit_weekly_text.as_deref(), Some("75%"));
+        assert_eq!(refreshed.reset_credits_available, Some(2));
+        assert_eq!(
+            refreshed.reset_credits_expires_at,
+            Some(vec![Some(future_expiry), None])
+        );
+
+        let reset_request = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path.contains("rate-limit-reset-credits"))
+            .expect("reset credits request");
+        assert_eq!(
+            reset_request.header("OpenAI-Beta").as_deref(),
+            Some("codex-1")
+        );
+        assert_eq!(
+            reset_request.header("Chatgpt-Account-Id").as_deref(),
+            Some("account-reset")
+        );
+        let expected_authorization = format!("Bearer {access}");
+        assert_eq!(
+            reset_request.header("Authorization").as_deref(),
+            Some(expected_authorization.as_str())
+        );
+    }
+
+    /// A failed reset-card query must not fail usage; the usage count remains.
+    #[tokio::test]
+    async fn reset_credits_failure_falls_back_to_usage_available_count() {
+        let _guard = TEST_GUARD.lock().await;
+        for reset_reply in [reply(500, "{}"), reply(200, "<html>not json")] {
+            let env = TestEnv::new();
+            let usage_with_count = serde_json::json!({
+                "rate_limit": {"primary_window": {
+                    "used_percent": 25.0,
+                    "limit_window_seconds": WEEK_WINDOW_SECONDS
+                }},
+                "rate_limit_reset_credits": {"available_count": 2}
+            })
+            .to_string();
+            let server = MockServer::start_with_reset_credits(
+                vec![reply(200, usage_with_count)],
+                Vec::new(),
+                vec![reset_reply],
+            );
+            set_test_endpoints(&server.usage_url, &server.token_url);
+            set_test_reset_credits_endpoint(&server.reset_credits_url);
+
+            let access = token("access-a", 30 * 24 * 60 * 60);
+            let account = env
+                .save_account(&auth_with(&access, "refresh-a", "account-a"), false)
+                .await;
+            let refreshed = env
+                .refresh(&account.id)
+                .await
+                .expect("usage succeeds despite reset credits failure");
+
+            assert_eq!(server.usage_calls(), 1);
+            assert_eq!(server.reset_credits_calls(), 1);
+            assert_eq!(refreshed.limit_weekly_text.as_deref(), Some("75%"));
+            assert_eq!(refreshed.reset_credits_available, Some(2));
+            assert_eq!(refreshed.reset_credits_expires_at, None);
+            assert_eq!(refreshed.last_error, None);
         }
     }
 
