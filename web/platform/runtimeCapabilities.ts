@@ -18,6 +18,8 @@ export interface RuntimeCapabilities {
   supportsLocalCliTakeover: boolean;
   defaultHideLocalCliTabs: boolean;
   publicUrl?: string | null;
+  /** Server-side directory (inside the data dir) for `dialog.save` staging files. */
+  exportStagingDir?: string | null;
   appVersion: string;
   os: string;
   arch: string;
@@ -37,6 +39,7 @@ export const DESKTOP_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   supportsLocalCliTakeover: true,
   defaultHideLocalCliTabs: false,
   publicUrl: null,
+  exportStagingDir: null,
   appVersion: '',
   os: 'unknown',
   arch: 'unknown',
@@ -56,6 +59,7 @@ export const SERVER_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   supportsLocalCliTakeover: false,
   defaultHideLocalCliTabs: true,
   publicUrl: null,
+  exportStagingDir: null,
   appVersion: '',
   os: 'linux',
   arch: 'unknown',

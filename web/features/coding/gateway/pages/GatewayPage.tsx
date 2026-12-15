@@ -18,7 +18,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import { useRuntimeStore } from '@/stores/runtimeStore';
-import { applyPublicUrl } from '@/utils/publicUrl';
+import { resolveGatewayDisplayOrigin } from '@/utils/publicUrl';
 import GatewaySettingsPanel from '@/features/settings/pages/GatewaySettingsPanel';
 import {
   checkProxyGatewayHealth,
@@ -491,7 +491,7 @@ const GatewayPage: React.FC = () => {
           </div>
         </div>
         <div className={styles.headerControls}>
-          <div className={styles.statusPill} title={applyPublicUrl(status?.base_url ?? status?.listen_host ?? '', publicUrl)}>
+          <div className={styles.statusPill} title={resolveGatewayDisplayOrigin(status, publicUrl)}>
             <span
               className={joinClassNames(styles.statusDot, status?.running && styles.statusDotRunning)}
               aria-hidden="true"

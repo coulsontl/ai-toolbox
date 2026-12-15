@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ai_toolbox_lib::db::helpers::{db_get, db_put};
@@ -40,6 +40,8 @@ const ADMIN_SETTINGS_ID: &str = "panel_admin";
 const REFRESH_SETTINGS_ID: &str = "panel_refresh_tokens";
 const BCRYPT_COST: u32 = 10;
 const MAX_USERNAME_CHARS: usize = 64;
+const MIN_PASSWORD_CHARS: usize = 8;
+const MAX_LOCKOUT_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthTiming {
@@ -95,6 +97,7 @@ struct AccessRecord {
 struct LockoutRecord {
     failures: u32,
     locked_until: Option<u64>,
+    last_failure_at: u64,
 }
 
 #[derive(Default)]
@@ -152,6 +155,7 @@ pub enum RefreshOutcome {
 pub enum ChangePasswordOutcome {
     Changed,
     InvalidCurrentPassword,
+    Locked { retry_after_secs: u64 },
     NotInitialized,
     InvalidInput(String),
 }
@@ -247,26 +251,39 @@ impl AuthState {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(raw_hash) => normalize_password_hash(raw_hash),
+            Some(raw_hash) => {
+                let normalized = normalize_password_hash(raw_hash);
+                if !is_valid_bcrypt_hash(&normalized) {
+                    log::warn!(
+                        "Skipping admin environment seed: AI_TOOLBOX_ADMIN_PASSWORD_HASH must be a valid bcrypt hash (for example $2b$10$...)"
+                    );
+                    return Ok(false);
+                }
+                normalized
+            }
             None => match seed
                 .password
                 .as_deref()
                 .filter(|value| !value.is_empty())
             {
-                Some(plain) => match bcrypt::hash(plain, BCRYPT_COST) {
-                    Ok(hash) => hash,
-                    Err(error) => {
-                        log::error!("Failed to hash AI_TOOLBOX_ADMIN_PASSWORD: {error}");
+                Some(plain) => {
+                    if plain.chars().count() < MIN_PASSWORD_CHARS {
+                        log::warn!(
+                            "Skipping admin environment seed: AI_TOOLBOX_ADMIN_PASSWORD must be at least {MIN_PASSWORD_CHARS} characters"
+                        );
                         return Ok(false);
                     }
-                },
+                    match bcrypt::hash(plain, BCRYPT_COST) {
+                        Ok(hash) => hash,
+                        Err(error) => {
+                            log::error!("Failed to hash AI_TOOLBOX_ADMIN_PASSWORD: {error}");
+                            return Ok(false);
+                        }
+                    }
+                }
                 None => return Ok(false),
             },
         };
-        if password_hash.is_empty() {
-            log::warn!("Skipping admin environment seed: password hash is empty");
-            return Ok(false);
-        }
         let now = now_rfc3339();
         let record = AdminRecord {
             username: username.to_string(),
@@ -352,17 +369,23 @@ impl AuthState {
         now: u64,
     ) -> Result<LoginOutcome, String> {
         let ip = normalize_ip(client_ip);
-        if let Some(lockout) = self.current_lockout(ip, now) {
-            return Ok(lockout);
+        if let Some(retry_after_secs) = self.lockout_retry_after(ip, now) {
+            return Ok(LoginOutcome::Locked { retry_after_secs });
         }
         let Some(admin) = self.load_admin_record()? else {
             return Ok(LoginOutcome::NotInitialized);
         };
         let username_trimmed = username.trim();
-        let valid = !username_trimmed.is_empty()
-            && username_trimmed == admin.username
-            && bcrypt::verify(password, &admin.password_hash).unwrap_or(false);
-        if !valid {
+        let username_matches = !username_trimmed.is_empty() && username_trimmed == admin.username;
+        let password_matches = if username_matches {
+            bcrypt::verify(password, &admin.password_hash).unwrap_or(false)
+        } else {
+            // Spend the same bcrypt work for unknown usernames so login
+            // timing does not reveal whether an account exists.
+            let _ = bcrypt::verify(password, dummy_password_hash());
+            false
+        };
+        if !password_matches {
             self.record_login_failure(ip, now);
             return Ok(LoginOutcome::InvalidCredentials);
         }
@@ -372,14 +395,12 @@ impl AuthState {
         Ok(LoginOutcome::Issued(session))
     }
 
-    fn current_lockout(&self, ip: IpAddr, now: u64) -> Option<LoginOutcome> {
+    fn lockout_retry_after(&self, ip: IpAddr, now: u64) -> Option<u64> {
         let mut inner = self.lock_inner();
         let entry = inner.lockouts.get(&ip)?;
         let locked_until = entry.locked_until?;
         if now < locked_until {
-            Some(LoginOutcome::Locked {
-                retry_after_secs: (locked_until - now).max(1),
-            })
+            Some((locked_until - now).max(1))
         } else {
             inner.lockouts.remove(&ip);
             None
@@ -389,14 +410,29 @@ impl AuthState {
     fn record_login_failure(&self, ip: IpAddr, now: u64) {
         let mut inner = self.lock_inner();
         let threshold = self.timing.lockout_threshold.max(1);
+        let duration = self.timing.lockout_duration_secs;
         let entry = inner.lockouts.entry(ip).or_default();
         if entry.locked_until.is_some_and(|until| until <= now) {
             *entry = LockoutRecord::default();
         }
         entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure_at = now;
         if entry.failures >= threshold {
-            entry.locked_until = Some(now.saturating_add(self.timing.lockout_duration_secs));
+            entry.locked_until = Some(now.saturating_add(duration));
         }
+        if inner.lockouts.len() > MAX_LOCKOUT_ENTRIES {
+            prune_lockouts(&mut inner.lockouts, now, duration, MAX_LOCKOUT_ENTRIES);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_login_failure_for_test(&self, ip: IpAddr, now: u64) {
+        self.record_login_failure(normalize_ip(ip), now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lockout_entry_count(&self) -> usize {
+        self.lock_inner().lockouts.len()
     }
 
     fn issue_session_locked(
@@ -539,10 +575,26 @@ impl AuthState {
 
     pub fn change_password(
         &self,
+        client_ip: IpAddr,
         session: &AuthenticatedSession,
         current_password: &str,
         new_password: &str,
     ) -> Result<ChangePasswordOutcome, String> {
+        self.change_password_at(client_ip, session, current_password, new_password, now_unix_secs())
+    }
+
+    pub(crate) fn change_password_at(
+        &self,
+        client_ip: IpAddr,
+        session: &AuthenticatedSession,
+        current_password: &str,
+        new_password: &str,
+        now: u64,
+    ) -> Result<ChangePasswordOutcome, String> {
+        let ip = normalize_ip(client_ip);
+        if let Some(retry_after_secs) = self.lockout_retry_after(ip, now) {
+            return Ok(ChangePasswordOutcome::Locked { retry_after_secs });
+        }
         let Some(admin) = self.load_admin_record()? else {
             return Ok(ChangePasswordOutcome::NotInitialized);
         };
@@ -551,12 +603,13 @@ impl AuthState {
                 "Current password is required".to_string(),
             ));
         }
-        if new_password.chars().count() < 8 {
+        if new_password.chars().count() < MIN_PASSWORD_CHARS {
             return Ok(ChangePasswordOutcome::InvalidInput(
                 "New password must be at least 8 characters".to_string(),
             ));
         }
         if !bcrypt::verify(current_password, &admin.password_hash).unwrap_or(false) {
+            self.record_login_failure(ip, now);
             return Ok(ChangePasswordOutcome::InvalidCurrentPassword);
         }
         let new_hash = bcrypt::hash(new_password, BCRYPT_COST)
@@ -575,6 +628,7 @@ impl AuthState {
         self.save_admin_record(&updated)?;
         // Keep the caller's session chain and revoke every other chain.
         let mut inner = self.lock_inner();
+        inner.lockouts.remove(&ip);
         let records = self.load_refresh_records()?;
         let retained: Vec<RefreshTokenRecord> = records
             .into_iter()
@@ -658,6 +712,56 @@ fn normalize_password_hash(raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn is_valid_bcrypt_hash(hash: &str) -> bool {
+    if !(hash.starts_with("$2a$") || hash.starts_with("$2b$") || hash.starts_with("$2y$")) {
+        return false;
+    }
+    matches!(bcrypt::verify("", hash), Ok(_))
+}
+
+fn dummy_password_hash() -> &'static str {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    DUMMY_HASH
+        .get_or_init(|| {
+            bcrypt::hash("ai-toolbox-dummy-password", BCRYPT_COST).unwrap_or_default()
+        })
+        .as_str()
+}
+
+/// Keep the in-memory lockout table bounded: drop expired records first, then
+/// evict the oldest unlocked entries when the table is still over capacity.
+fn prune_lockouts(
+    lockouts: &mut HashMap<IpAddr, LockoutRecord>,
+    now: u64,
+    lockout_duration_secs: u64,
+    max_entries: usize,
+) {
+    lockouts.retain(|_, record| {
+        record
+            .locked_until
+            .is_some_and(|until| until > now)
+            || now.saturating_sub(record.last_failure_at) < lockout_duration_secs
+    });
+    if lockouts.len() <= max_entries {
+        return;
+    }
+    let mut candidates: Vec<(IpAddr, u64, bool)> = lockouts
+        .iter()
+        .map(|(ip, record)| {
+            (
+                *ip,
+                record.last_failure_at,
+                record.locked_until.is_some_and(|until| until > now),
+            )
+        })
+        .collect();
+    candidates.sort_by_key(|(_, last_failure_at, locked)| (*locked, *last_failure_at));
+    let excess = lockouts.len().saturating_sub(max_entries);
+    for (ip, _, _) in candidates.into_iter().take(excess) {
+        lockouts.remove(&ip);
+    }
 }
 
 fn random_token_hex(num_bytes: usize) -> Result<String, String> {

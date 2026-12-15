@@ -13,6 +13,7 @@ async function writeFixture(root, overrides) {
   await mkdir(path.join(root, 'tauri', 'crates', 'rpc-macros'), { recursive: true });
   await mkdir(path.join(root, 'cli'), { recursive: true });
   const versions = {
+    packageJson: BETA_VERSION,
     tauriConfig: BETA_VERSION,
     tauriCargo: BETA_VERSION,
     tauriLock: BETA_VERSION,
@@ -25,6 +26,10 @@ async function writeFixture(root, overrides) {
     ...overrides,
   };
 
+  await writeFile(
+    path.join(root, 'package.json'),
+    `${JSON.stringify({ version: versions.packageJson }, null, 2)}\n`,
+  );
   await writeFile(
     path.join(root, 'tauri', 'tauri.conf.json'),
     `${JSON.stringify({ version: versions.tauriConfig }, null, 2)}\n`,
@@ -117,6 +122,18 @@ test('reports every manifest that missed the injected version', async (t) => {
       { expected: BETA_VERSION, actual: '1.2.4' },
     ],
   );
+});
+
+test('reports package.json when it missed the injected version', async (t) => {
+  const root = await makeFixture(t, {
+    packageJson: '1.2.4',
+  });
+
+  const mismatches = await findVersionMismatches(root, BETA_VERSION);
+
+  assert.deepEqual(mismatches, [
+    { file: 'package.json', expected: BETA_VERSION, actual: '1.2.4' },
+  ]);
 });
 
 test('reports server and rpc-macros manifests and lock entries', async (t) => {

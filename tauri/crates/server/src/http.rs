@@ -418,6 +418,7 @@ async fn panel_logout(
 
 async fn change_password(
     State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
     Extension(session): Extension<AuthenticatedSession>,
     body: Bytes,
 ) -> Response {
@@ -434,10 +435,12 @@ async fn change_password(
         .get("newPassword")
         .and_then(Value::as_str)
         .unwrap_or("");
-    match state
-        .auth
-        .change_password(&session, current_password, new_password)
-    {
+    match state.auth.change_password(
+        request_context.client_ip,
+        &session,
+        current_password,
+        new_password,
+    ) {
         Ok(ChangePasswordOutcome::Changed) => {
             json_response(StatusCode::OK, json!({ "ok": true, "changed": true }))
         }
@@ -445,6 +448,12 @@ async fn change_password(
             StatusCode::BAD_REQUEST,
             "invalid_current_password",
             "Current password is incorrect",
+        ),
+        Ok(ChangePasswordOutcome::Locked { retry_after_secs }) => json_error_with_retry(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "Too many failed attempts. Try again later.",
+            retry_after_secs,
         ),
         Ok(ChangePasswordOutcome::InvalidInput(message)) => {
             json_error(StatusCode::BAD_REQUEST, "invalid_input", message)
@@ -497,7 +506,9 @@ async fn oauth_complete_url(
 
 async fn plugin_page(
     State(state): State<AppState>,
+    Extension(request_context): Extension<ClientRequestContext>,
     OriginalUri(original_uri): OriginalUri,
+    headers: HeaderMap,
     method: Method,
 ) -> Response {
     let Some(plugin_manager) = state.app.try_state::<PluginManagerState>() else {
@@ -511,9 +522,10 @@ async fn plugin_page(
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| original_uri.path().to_string());
+    let external_origin = plugin_page_external_origin(&state, &headers, &request_context);
     let page_response = plugin_manager
         .page_server()
-        .handle_http_request(method.as_str(), &raw_path)
+        .handle_http_request(method.as_str(), &raw_path, external_origin.as_deref())
         .await;
     let status =
         StatusCode::from_u16(page_response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -538,6 +550,35 @@ async fn plugin_page(
     builder
         .body(Body::from(body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn plugin_page_external_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+    request_context: &ClientRequestContext,
+) -> Option<String> {
+    if let Some(public_url) = state
+        .config
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(public_url.trim_end_matches('/').to_string());
+    }
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if !host
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'))
+    {
+        return None;
+    }
+    let scheme = if request_context.is_https { "https" } else { "http" };
+    Some(format!("{scheme}://{host}"))
 }
 
 async fn fallback_handler(State(state): State<AppState>, request: Request) -> Response {

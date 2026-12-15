@@ -55,15 +55,42 @@ const pickFilesFromBrowser = (options: Pick<OpenDialogOptions, 'multiple' | 'fil
       }
     }
     let settled = false;
-    const cleanup = () => {
+    let focusFallbackTimer: number | null = null;
+
+    function cleanup() {
+      if (focusFallbackTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(focusFallbackTimer);
+        focusFallbackTimer = null;
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWindowFocus);
+      }
       input.remove();
-    };
-    const finish = (files: File[]) => {
+    }
+
+    function finish(files: File[]) {
       if (settled) return;
       settled = true;
       cleanup();
       resolve(files);
-    };
+    }
+
+    // Some browsers never fire `change` or `cancel` when the picker closes
+    // without a selection. Once the window regains focus, wait briefly for a
+    // late `change` event, then resolve as cancelled.
+    function handleWindowFocus() {
+      if (settled || typeof window === 'undefined') return;
+      if (focusFallbackTimer !== null) {
+        window.clearTimeout(focusFallbackTimer);
+      }
+      focusFallbackTimer = window.setTimeout(() => {
+        focusFallbackTimer = null;
+        if (!settled) {
+          finish([]);
+        }
+      }, 300);
+    }
+
     input.addEventListener('change', () => {
       finish(Array.from(input.files ?? []));
     });
@@ -71,16 +98,10 @@ const pickFilesFromBrowser = (options: Pick<OpenDialogOptions, 'multiple' | 'fil
       finish([]);
     });
     document.body.appendChild(input);
-    input.click();
-    // Safety net for browsers that never fire cancel: focus returning without
-    // a change event resolves as cancelled.
     if (typeof window !== 'undefined') {
-      window.setTimeout(() => {
-        if (!settled && !document.body.contains(input)) {
-          finish([]);
-        }
-      }, 0);
+      window.addEventListener('focus', handleWindowFocus);
     }
+    input.click();
   });
 };
 

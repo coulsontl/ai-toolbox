@@ -3,10 +3,21 @@ import test from 'node:test';
 
 import { invoke, convertFileSrc, resetWebShimCoreForTests } from '../../../platform/web-shim/core.ts';
 import { resetPanelSessionForTests } from '../../../platform/web-shim/session.ts';
-import { resetStagedSavesForTests } from '../../../platform/web-shim/download.ts';
+import {
+  allocateStagedSavePath,
+  isStagedSavePath,
+  resetStagedSavesForTests,
+  triggerFileDownload,
+} from '../../../platform/web-shim/download.ts';
+import {
+  resetCachedRuntimeCapabilities,
+  SERVER_RUNTIME_CAPABILITIES,
+  setCachedRuntimeCapabilities,
+} from '../../../platform/runtimeCapabilities.ts';
 
 const originalFetch = globalThis.fetch;
 const originalWindow = (globalThis as { window?: unknown }).window;
+const originalDocument = (globalThis as { document?: unknown }).document;
 
 interface FetchCall {
   url: string;
@@ -34,10 +45,32 @@ function stubFetch(handler: (url: string, init?: RequestInit) => Response | Prom
 test.afterEach(() => {
   globalThis.fetch = originalFetch;
   (globalThis as { window?: unknown }).window = originalWindow;
+  (globalThis as { document?: unknown }).document = originalDocument;
   resetPanelSessionForTests();
   resetWebShimCoreForTests();
   resetStagedSavesForTests();
+  resetCachedRuntimeCapabilities();
 });
+
+function installDownloadDocumentSpy(): Array<{ href: string; download: string }> {
+  const downloads: Array<{ href: string; download: string }> = [];
+  (globalThis as { document?: unknown }).document = {
+    body: {
+      appendChild: (node: { href: string; download?: string }) => {
+        downloads.push({ href: node.href, download: node.download ?? '' });
+      },
+      removeChild: () => undefined,
+    },
+    createElement: () => ({
+      href: '',
+      download: '',
+      style: {} as Record<string, string>,
+      rel: '',
+      click() {},
+    }),
+  };
+  return downloads;
+}
 
 
 test('invoke posts the command and args and unwraps data', async () => {
@@ -128,4 +161,60 @@ test('convertFileSrc encodes the path into the asset endpoint', () => {
     convertFileSrc('/tmp/ai tool/图片.png'),
     '/_rpc/asset?path=%2Ftmp%2Fai%20tool%2F%E5%9B%BE%E7%89%87.png',
   );
+});
+
+test('staged save paths use the configured exportStagingDir and trigger a download', async () => {
+  setCachedRuntimeCapabilities({
+    ...SERVER_RUNTIME_CAPABILITIES,
+    exportStagingDir: '/data/tmp/exports',
+  });
+
+  const { path, fileName } = allocateStagedSavePath('backup-2026.zip');
+
+  assert.equal(fileName, 'backup-2026.zip');
+  assert.ok(path.startsWith('/data/tmp/exports/ai-toolbox-export-'));
+  assert.ok(path.endsWith('-backup-2026.zip'));
+  assert.equal(isStagedSavePath(path), true);
+  assert.equal(isStagedSavePath('/data/tmp/exports/other.zip'), false);
+  assert.equal(isStagedSavePath('/tmp/ai-toolbox-export-1-1-abc-legacy.zip'), true);
+
+  const downloads = installDownloadDocumentSpy();
+  const calls = stubFetch(() => jsonResponse(200, { ok: true, data: path }));
+
+  const result = await invoke<string>('gateway_export_requests', { outputPath: path });
+
+  assert.equal(result, path);
+  assert.equal(calls.length, 1);
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].download, 'backup-2026.zip');
+  assert.equal(
+    downloads[0].href,
+    `/_rpc/download?path=${encodeURIComponent(path)}`,
+  );
+});
+
+test('staged save paths fall back to relative tmp/exports when the capability is absent', () => {
+  const { path, fileName } = allocateStagedSavePath('report.csv');
+
+  assert.equal(fileName, 'report.csv');
+  assert.ok(path.startsWith('tmp/exports/ai-toolbox-export-'));
+  assert.ok(path.endsWith('-report.csv'));
+  assert.equal(isStagedSavePath(path), true);
+  assert.equal(
+    isStagedSavePath('/data/tmp/exports/ai-toolbox-export-1-1-abc-file.zip'),
+    true,
+  );
+});
+
+test('triggerFileDownload downloads an arbitrary data-dir path through the RPC bridge', () => {
+  const downloads = installDownloadDocumentSpy();
+
+  triggerFileDownload('/data/backups/ai-toolbox-backup-2026.zip');
+
+  assert.equal(downloads.length, 1);
+  assert.equal(
+    downloads[0].href,
+    `/_rpc/download?path=${encodeURIComponent('/data/backups/ai-toolbox-backup-2026.zip')}`,
+  );
+  assert.equal(downloads[0].download, 'ai-toolbox-backup-2026.zip');
 });

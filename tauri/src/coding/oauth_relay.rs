@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
+
 const CALLBACK_TIMEOUT_SECS: u64 = 15;
 const PENDING_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_CALLBACK_RESPONSE_BYTES: usize = 64 * 1024;
@@ -342,12 +344,22 @@ pub async fn complete_oauth_callback_url(callback_url: &str) -> Result<String, S
         .await
         .map_err(|error| format!("Failed to replay OAuth callback on loopback: {error}"))?;
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Failed to read OAuth callback response: {error}"))?;
-    let body = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_CALLBACK_RESPONSE_BYTES)])
-        .to_string();
+    let mut body_bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|error| format!("Failed to read OAuth callback response: {error}"))?;
+        let remaining = MAX_CALLBACK_RESPONSE_BYTES.saturating_sub(body_bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(chunk.len());
+        body_bytes.extend_from_slice(&chunk[..take]);
+        if body_bytes.len() >= MAX_CALLBACK_RESPONSE_BYTES {
+            break;
+        }
+    }
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
     if !status.is_success() {
         return Err(format!(
             "OAuth callback server returned HTTP {}{}",
@@ -470,5 +482,45 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("does not match the pending OAuth flow"));
+    }
+
+    #[tokio::test]
+    async fn rejects_state_bound_to_a_different_path() {
+        let _guard = lock_registry_tests();
+        register_oauth_callback("state-path", "antigravity", 0, "/oauth-callback");
+        let error = complete_oauth_callback_url(
+            "http://localhost:1455/other-callback?code=abc&state=state-path",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("does not match the pending OAuth flow"));
+    }
+
+    #[tokio::test]
+    async fn caps_large_callback_responses_while_streaming() {
+        let _guard = lock_registry_tests();
+        let large_body = "x".repeat(MAX_CALLBACK_RESPONSE_BYTES * 2);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                large_body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            for chunk in large_body.as_bytes().chunks(8 * 1024) {
+                if stream.write_all(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        register_oauth_callback("state-large", "codex", port, "/callback");
+        let url = format!("http://localhost:{port}/callback?state=state-large");
+        let body = complete_oauth_callback_url(&url).await.expect("callback");
+        assert_eq!(body.len(), MAX_CALLBACK_RESPONSE_BYTES);
+        server.abort();
     }
 }

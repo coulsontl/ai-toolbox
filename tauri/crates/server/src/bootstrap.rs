@@ -82,6 +82,13 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
             uploads_dir.display()
         )
     })?;
+    let exports_dir = data_dir.join("tmp").join("exports");
+    fs::create_dir_all(&exports_dir).map_err(|error| {
+        format!(
+            "Failed to create export staging directory {}: {error}",
+            exports_dir.display()
+        )
+    })?;
 
     let (trusted_proxies, invalid_proxy_entries) =
         TrustedProxies::parse(&config.trusted_proxies_raw);
@@ -127,6 +134,7 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         supports_local_cli_takeover: false,
         default_hide_local_cli_tabs: true,
         public_url: config.public_url.clone(),
+        export_staging_dir: Some(exports_dir.to_string_lossy().to_string()),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -278,13 +286,9 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         Err(error) => log::warn!("[server] Failed to check panel admin state: {error}"),
     }
     if !config.allow_no_key {
-        let api_key_ready = plugin_manager.api_keys().auth_enabled()
-            && plugins::api_keys::store::list_api_keys(&db)
-                .map(|keys| keys.iter().any(|key| key.enabled))
-                .unwrap_or(false);
-        if !api_key_ready {
+        if !plugin_manager.api_keys().has_enabled_key() {
             log::warn!(
-                "[server] Gateway Fail-Closed protection is active: no enabled plugin API key is configured, so gateway requests will be rejected with HTTP 401. Create an API key in the panel or set AI_TOOLBOX_ALLOW_NO_KEY=1 to disable Fail-Closed."
+                "[server] Gateway Fail-Closed protection is active: no enabled plugin API key is configured, so non-local gateway requests will be rejected with HTTP 401. Create and enable an API key in the panel or set AI_TOOLBOX_ALLOW_NO_KEY=1 to disable Fail-Closed."
             );
         }
     }

@@ -13,9 +13,9 @@
 | 阶段 | 基础镜像 | 作用 |
 |---|---|---|
 | `web-builder` | `node:22-bookworm-slim` | 启用 corepack 按 `package.json#packageManager` 使用 pnpm，`pnpm install --frozen-lockfile` 后由 `scripts/build-web.mjs --out-dir dist-web` 构建浏览器面板静态资源。 |
-| `rust-builder` | `rust:1-bookworm` | 在构建机原生架构（`$BUILDPLATFORM`）编译 `ai-toolbox-server`（`tauri/` 工作区）与 `aitoolbox` CLI（`cli/` 独立 crate）。构建 `amd64 → arm64` 时安装 `aarch64-unknown-linux-gnu` target 与 `gcc-aarch64-linux-gnu` 工具链交叉编译，不经过 QEMU。先以空桩源码编译整棵依赖树作为缓存层，再拷真实源码与 `tauri/resources/` 并用 `touch` 刷新时间戳后重编。 |
+| `rust-builder` | `rust:1-bookworm` | 在构建机原生架构（`$BUILDPLATFORM`）编译 `ai-toolbox-server`（`tauri/` 工作区）与 `aitoolbox` CLI（`cli/` 独立 crate）。构建 `amd64 → arm64` 时安装 `aarch64-unknown-linux-gnu` target 与 `gcc-aarch64-linux-gnu` 工具链交叉编译，不经过 QEMU。先以空桩源码（含 `tauri/crates/server/src/lib.rs` 与 `tauri/build.rs` 空桩）编译整棵依赖树作为缓存层，再 COPY 真实源码 `tauri/src/`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/`、`tauri/build.rs`、`tauri/resources/`、`tauri/tauri.conf.json`、`tauri/icons/`、`cli/src/` 并用 `touch` 刷新时间戳后重编。 |
 | `bun-fetcher` | `debian:13-slim` | 按目标架构下载与 `tauri/src/plugins/bun_runtime.rs` 一致的固定版本 Bun（`1.4.2`），强制 `sha256sum -c` 校验后解压出 `bun` 二进制。 |
-| `runtime` | `debian:13-slim`（glibc 2.41） | 安装 `ca-certificates curl tzdata tini`，创建非 root 用户 `nonroot`（uid=65532, gid=65532，home `/data/home`），放入 `ai-toolbox-server`、`aitoolbox`、`bun`、`/app/ui`、`/app/LICENSE`、`/app/licenses`。 |
+| `runtime` | `debian:13-slim`（glibc 2.41） | 安装 `ca-certificates curl tzdata tini`，创建非 root 用户 `nonroot`（uid=65532, gid=65532，home `/data/home`），放入 `ai-toolbox-server`、`aitoolbox`、`bun`、`/app/ui`、`/app/LICENSE`、`/app/NOTICE`、`/app/licenses`。 |
 
 关键设计点：
 
@@ -51,7 +51,7 @@ docker compose ps
 
 - 面板地址：`http://<主机IP>:37123`
 - 网关地址：`http://<主机IP>:37123/v1`（OpenAI 兼容；部分插件/协议端点挂在 `/plugin/<id>/...`、`/anthropic` 等路径）
-- 健康检查：容器内置 `HEALTHCHECK`，执行 `/usr/local/bin/ai-toolbox-server healthcheck`（请求 `http://127.0.0.1:${AI_TOOLBOX_GATEWAY_PORT:-37123}/health`）。
+- 健康检查：容器内置 `HEALTHCHECK`，执行 `/usr/local/bin/ai-toolbox-server healthcheck`（按 `AI_TOOLBOX_HOST` 解析连接地址，`0.0.0.0`/`::` 通配地址回落到 `127.0.0.1`，具体 IP 直连该地址；请求 `/health` 并要求 HTTP 200 且 `gatewayRunning != false`）。
 
 > **数据目录权限是必须步骤**：如果把 `./data` 交给 Docker 自动创建，目录归 `root` 所有，容器内 uid 65532 将无法创建 SQLite、日志等文件而启动失败。已有数据目录升级后也要保持 `chown -R 65532:65532 data`。
 
@@ -69,8 +69,8 @@ docker compose ps
 
    ```yaml
    ports:
-     - "37123:37123"                  # 网关，可暴露公网
-     - "127.0.0.1:37124:37124"        # 面板，仅宿主本机可访问
+     - "${AI_TOOLBOX_GATEWAY_PORT:-37123}:${AI_TOOLBOX_GATEWAY_PORT:-37123}"             # 网关，可暴露公网
+     - "127.0.0.1:${AI_TOOLBOX_PANEL_PORT:-37124}:${AI_TOOLBOX_PANEL_PORT:-37124}"       # 面板，仅宿主本机可访问
    ```
 
 3. 重启：
@@ -120,22 +120,22 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 
 ### 3.1 服务端运行时变量
 
-`tauri/crates/server/src/config.rs` 是变量名与默认值的唯一事实源。`docker-compose.yml` 已把下表变量全部透传，`.env.example` 提供了可直接复制的模板。
+`tauri/crates/server/src/config.rs` 是服务端运行时变量名、解析规则与默认值的唯一事实源；`AI_TOOLBOX_DATA_DIR`、`AI_TOOLBOX_UI_DIR`、`AI_TOOLBOX_HOST`、`AI_TOOLBOX_GATEWAY_PORT`、`AI_TOOLBOX_IS_DOCKER`、`TZ` 在镜像 `Dockerfile` 的 `ENV` 中另有相同默认值；`TZ` 由镜像 `ENV` / `docker-compose.yml` 提供并被 tzdata/chrono 读取（不在 `config.rs` 中解析）；`AI_TOOLBOX_MASTER_KEY` 由 `tauri/src/host/file_credentials.rs` 读取。`docker-compose.yml` 已把下表变量全部透传，`.env.example` 提供了可直接复制的模板。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `TZ` | `Asia/Shanghai` | 进程时区，影响按天切分的日志/报表、定时任务等。非中国区部署可设 `UTC` 等。 |
-| `AI_TOOLBOX_DATA_DIR` | `/data` | 数据根目录（SQLite、日志、插件、缓存都在这里）。必须是可写目录，镜像内固定为 `/data`。 |
-| `AI_TOOLBOX_HOST` | `0.0.0.0` | 容器内监听地址。保持 `0.0.0.0`，否则宿主端口映射无法访问。 |
-| `AI_TOOLBOX_GATEWAY_PORT` | `37123` | 网关端口；单端口模式下也同时承载管理面板。 |
+| `TZ` | `Asia/Shanghai`（镜像 `ENV TZ` 与 compose 提供） | 进程时区，影响按天切分的日志/报表、定时任务等。非中国区部署可设 `UTC` 等。 |
+| `AI_TOOLBOX_DATA_DIR` | `/data`（镜像 `ENV` 与 compose 默认） | 数据根目录（SQLite、日志、插件、缓存都在这里）。必须是可写目录，镜像内固定为 `/data`。 |
+| `AI_TOOLBOX_HOST` | `0.0.0.0`（镜像 `ENV` 默认） | 容器内监听地址。保持 `0.0.0.0`，否则宿主端口映射无法访问。 |
+| `AI_TOOLBOX_GATEWAY_PORT` | `37123`（镜像 `ENV` 默认） | 网关端口；单端口模式下也同时承载管理面板。 |
 | `AI_TOOLBOX_PANEL_PORT` | 空 | 留空为单端口模式。设置后启用分端口，值必须与 `AI_TOOLBOX_GATEWAY_PORT` 不同。 |
-| `AI_TOOLBOX_UI_DIR` | `/app/ui` | 面板静态资源目录（镜像构建产物）。 |
-| `AI_TOOLBOX_PUBLIC_URL` | 空 | 对外访问地址（含协议，可带子路径），用于面板展示外部网关/MCP/插件端点。例如 `https://toolbox.example.com`。 |
-| `AI_TOOLBOX_IS_DOCKER` | `1`（镜像内设置；未设置时检测 `/.dockerenv`） | 标记 Docker 运行形态，前端据此显示 Docker 升级提示。 |
+| `AI_TOOLBOX_UI_DIR` | `/app/ui`（镜像 `ENV` 默认） | 面板静态资源目录（镜像构建产物）。 |
+| `AI_TOOLBOX_PUBLIC_URL` | 空 | 对外访问地址（含协议，可带子路径），用于面板展示外部网关/MCP/插件端点与插件页面 CSP 外部 origin。例如 `https://toolbox.example.com`。 |
+| `AI_TOOLBOX_IS_DOCKER` | `1`（镜像 `ENV`；未设置时检测 `/.dockerenv`） | 标记 Docker 运行形态，前端据此显示 Docker 升级提示。 |
 | `AI_TOOLBOX_ADMIN_USER` | 空 | 首次播种的面板管理员用户名；仅在数据库还没有管理员记录时生效。 |
-| `AI_TOOLBOX_ADMIN_PASSWORD` | 空 | 首次播种的明文密码（≥ 8 位），启动时自动转 bcrypt 哈希，库中只存哈希。 |
-| `AI_TOOLBOX_ADMIN_PASSWORD_HASH` | 空 | 首次播种的 bcrypt 哈希（支持 `user:$2b$...` 前缀）；与明文密码二选一。 |
-| `AI_TOOLBOX_ALLOW_NO_KEY` | `0`（false） | Fail-Closed 开关。`0` 时没有任何启用 API Key 会拒绝网关请求（401）；仅在完全可信内网才设 `1`。 |
+| `AI_TOOLBOX_ADMIN_PASSWORD` | 空 | 首次播种的明文密码（至少 8 位，不足 8 位会被跳过并告警），启动时自动转 bcrypt 哈希，库中只存哈希。 |
+| `AI_TOOLBOX_ADMIN_PASSWORD_HASH` | 空 | 首次播种的 bcrypt 哈希（必须以 `$2a$` / `$2b$` / `$2y$` 开头且格式、成本合法，支持 `user:$2b$...` 前缀）；无效哈希会被跳过并告警；与明文密码二选一。 |
+| `AI_TOOLBOX_ALLOW_NO_KEY` | `0`（false） | Fail-Closed 开关。`0` 时来自非回环地址的受保护网关请求必须携带有效且已启用的 API Key 并通过 IP 白名单，否则 401/403；仅在完全可信内网才设 `1`。 |
 | `AI_TOOLBOX_TRUSTED_PROXIES` | 空 | 可信反向代理白名单，逗号/分号/空格分隔的 IP 或 CIDR。只有来自白名单对端的 `X-Forwarded-For` / `X-Forwarded-Proto` 才会被信任。 |
 | `AI_TOOLBOX_CONTROL_API_MODE` | `read_only` | 容器内本机 Control API 的审批策略：`read_only`（只读）、`web_approve`（写操作在面板审批）、`auto_approve`（自动通过，风险高）。 |
 | `AI_TOOLBOX_MASTER_KEY` | 空 | 可选的无头凭据加密主密钥，64 位 hex 或 base64 编码的 32 字节。留空时自动使用/生成 `/data/plugins/keys/master.key`；填了无效值会 fail-closed 拒绝凭据读写。 |
@@ -160,9 +160,14 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 
 ### 4.1 首次初始化
 
+> ⚠️ **首次管理员注册公网暴露风险提醒**：在面板完成首次管理员注册之前，任何能访问面板端口的人都可以抢先调用 `POST /api/panel/setup` 创建管理员账号并接管整个部署。因此在首次初始化完成前不要将面板端口直接暴露到公网：
+> - 优先将端口只绑定到宿主回环，例如单端口先用 `127.0.0.1:37123:37123`（或分端口场景），或仅暴露网关端口、面板使用 `127.0.0.1:${AI_TOOLBOX_PANEL_PORT:-37124}:${AI_TOOLBOX_PANEL_PORT:-37124}`；
+> - 也可以在首次启动前通过 `AI_TOOLBOX_ADMIN_USER` + `AI_TOOLBOX_ADMIN_PASSWORD`（至少 8 位）或 `AI_TOOLBOX_ADMIN_PASSWORD_HASH` 预置管理员；
+> - 确认管理员已初始化并成功登录验证后，再对外开放面板端口（建议配合 HTTPS 反代与 `AI_TOOLBOX_TRUSTED_PROXIES`）。
+
 - 默认方式：首次打开面板（任意路径）会显示「初始化管理员账号」，填写用户名与至少 8 位密码后点击「创建管理员并进入」，该请求只能成功一次；之后再次调用返回 `already_initialized`。
-- 无人值守方式：在首次启动前通过 `AI_TOOLBOX_ADMIN_USER` + `AI_TOOLBOX_ADMIN_PASSWORD`（或 `AI_TOOLBOX_ADMIN_PASSWORD_HASH`）播种。播种只在 SQLite 中还没有 `panel_admin` 记录时执行；之后**数据库是唯一事实源**，再改环境变量不会覆盖已有管理员。
-- 修改密码：登录后进入「设置 → 通用 → 管理员账号与安全」修改密码，改密会吊销其它会话链，只保留当前会话。如果同时忘记管理员密码，只能通过恢复备份或手工清理 `settings` 中的 `panel_admin` 记录后重新初始化（操作前先备份 `/data`）。
+- 无人值守方式：在首次启动前通过 `AI_TOOLBOX_ADMIN_USER` + `AI_TOOLBOX_ADMIN_PASSWORD`（至少 8 位）或 `AI_TOOLBOX_ADMIN_PASSWORD_HASH`（合法 bcrypt 哈希）播种。播种只在 SQLite 中还没有 `panel_admin` 记录时执行；之后**数据库是唯一事实源**，再改环境变量不会覆盖已有管理员。密码过短或哈希格式无效时会跳过播种并在日志打印警告，不会写入不可用记录。
+- 修改密码：登录后进入「设置 → 通用 → 管理员账号与安全」修改密码，改密会吊销其它会话链，只保留当前会话。修改密码时当前密码错误同样计入同源 IP 失败锁定（5 次锁定 5 分钟，HTTP 429）。如果同时忘记管理员密码，只能通过恢复备份或手工清理 `settings` 中的 `panel_admin` 记录后重新初始化（操作前先备份 `/data`）。
 - Docker 模式下管理员凭据只保存在容器卷 `/data/ai-toolbox.db` 中，不会同步到桌面端。
 
 ### 4.2 会话与登录保护
@@ -170,12 +175,17 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 - 管理员密码使用 bcrypt（cost 10）存储。
 - 登录成功后设置 `ai-toolbox-panel` Cookie：`HttpOnly; SameSite=Lax; Path=/`，有效期 30 天。只有直接绝对 URI 为 `https`，或请求来自 `AI_TOOLBOX_TRUSTED_PROXIES` 白名单内且携带 `X-Forwarded-Proto: https` 时才附加 `Secure`。
 - Access Token 只保存在进程内存（2 小时 TTL），**重启容器后面板需要重新登录**；Refresh Token 在 SQLite 中只存 SHA-256 哈希（30 天 TTL），60 秒轮换宽限，宽限外重放会吊销整条会话链。
-- 同一真实客户端 IP 连续 5 次登录失败会被锁定 5 分钟（HTTP 429 + `Retry-After`）。
+- 同一真实客户端 IP 连续 5 次登录失败会被锁定 5 分钟（HTTP 429 + `Retry-After`）；不存在的用户名也会执行等时 bcrypt 校验，避免通过响应时间枚举账号。修改密码错误同样计入该 IP 的锁定；`lockouts` 内存表超过 1024 条时会自动清理过期/最旧记录。
 
 ### 4.3 Fail-Closed 网关保护
 
-- `AI_TOOLBOX_ALLOW_NO_KEY` 默认 `0`。当网关启用了 API Key 校验但没有任何**已启用**的 API Key 时，网关请求一律返回 HTTP 401，并在启动日志中打印 Fail-Closed 提示。
-- 在面板的 Plugins / API 密钥页面创建并启用第一把 Key 后保护自动解除（或按页面提示配置渠道与模型路由）。只有确实不需要网关鉴权的纯内网环境才考虑设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
+- `AI_TOOLBOX_ALLOW_NO_KEY` 默认 `0`。此时来自**非回环地址**的受保护网关请求（`/health` 的无认证探针仅限 `GET`/`HEAD`）必须携带有效且**已启用**的 API Key，并通过全局与单 Key 来源 IP 白名单：
+  - 没有任何启用的 API Key 时，非本机网关请求返回 HTTP 401（`error: invalid_api_key`），启动日志会打印 Fail-Closed 提示；
+  - 管理员在面板的 Plugins / API 密钥页面创建并启用至少一把 Key 后，远程请求只要携带该有效 Key 且通过 IP 白名单即可放行——即使桌面端的 `api_key_auth_enabled` 开关尚未手动打开（仅服务端 Fail-Closed 模式如此，桌面端行为保持不变）；
+  - 缺失/无效/停用的 Key 返回 401 `invalid_api_key`；来源 IP 不在全局或该 Key 白名单返回 403 `api_key_ip_forbidden`；
+  - 单端口网关代理会在读取最大 200 MB 请求体之前执行上述轻量预认证，避免未认证大包耗尽内存。
+- **MCP 渠道作用域**：`/mcp/plugins`（兼容别名 `/mcp/magpie/tools`）会暴露所有渠道的插件工具。当 Fail-Closed 或 API Key 认证开启时，仅允许不限制渠道的全局 Key（`allowed_channel_ids` 为空）访问；携带渠道受限 Key 的请求返回 403 `api_key_channel_forbidden`。
+- 只有确实不需要网关鉴权的纯内网环境才考虑设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 - 客户端访问网关时使用 `Authorization: Bearer <API Key>` 或对应 provider 的认证头；不同协议入口（`/v1`、`/anthropic`、`/plugin/<id>/...`）共用同一套 Key 体系。
 
 ### 4.4 IP 白名单与反向代理（`TRUSTED_PROXIES`）
@@ -188,8 +198,8 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
    - 登录失败锁定按解析后的真实客户端 IP 计数。如果没有配置可信代理，所有经反代进来的登录请求看起来都来自反代地址（如 Docker 网桥网关 IP），攻击者容易把管理员一起锁住。
    - 不要盲目填 `0.0.0.0/0` 或过宽网段，否则客户端可以伪造 `X-Forwarded-For` 绕过按 IP 的锁定与审计。例如宿主机 Nginx 反代到 Docker 容器时，用容器看到的宿主机网桥地址（常见 `172.16.0.0/12` 中的具体网桥 IP 或 Docker 网络网关地址，请用 `docker network inspect` 确认）。
 2. **插件 API Key 来源 IP 白名单**
-   - 在面板 Plugins 页的 API 密钥设置中，可为全局或单把 Key 配置允许的来源 IP / CIDR 网段，用于限制非本机来源访问 `/plugin/*`；本机 `127.0.0.1 / ::1` 始终放行，保存后热生效。
-   - 这把“允许非本机访问”开关同时决定网关是否监听非回环地址。在 Docker 分端口模式或单端口公开暴露时，请确保 API Key 校验处于开启状态。
+   - 在面板 Plugins 页的 API 密钥设置中，可为全局或单把 Key 配置允许的来源 IP / CIDR 网段，用于限制非本机来源访问网关/插件路由；本机 `127.0.0.1 / ::1` 始终放行，保存后热生效。
+   - 桌面端“允许非本机访问”开关决定网关是否监听非回环地址；服务端模式下由 `AI_TOOLBOX_HOST` + 端口决定监听（单端口内部网关始终只监听 `127.0.0.1`），并由服务端 Fail-Closed 保护远程网关请求：创建并启用 API Key 后，携带有效 Key 且通过 IP 白名单的远程请求即可通过，无需额外打开桌面端 `api_key_auth_enabled` 开关。
 3. **宿主机防火墙 / 端口绑定**
    - 分端口模式下把面板端口映射为 `127.0.0.1:37124:37124` 即可只在宿主机本地访问面板。
    - 公网部署请在反代层启用 HTTPS，并正确传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`；SSE（`/_rpc/events`）与长连接/SSE 流式响应需要关闭反代缓冲（服务端已返回 `X-Accel-Buffering: no`）。
@@ -239,7 +249,8 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 
 安全与排错要点：
 
-- 只接受 `http://localhost:<port>/...` 或 `http://127.0.0.1:<port>/...`，拒绝包含用户名密码、片段、反斜杠、NUL、`..` 路径段的 URL，并拒绝网关/Control API/面板等保留端口，禁止重定向，超时 15 秒，避免被当成 SSRF 跳板。
+- 只接受 `http://localhost:<port>/...` 或 `http://127.0.0.1:<port>/...`，拒绝包含用户名密码、片段、反斜杠、NUL、`..` 路径段的 URL，并拒绝网关/Control API/面板等保留端口，禁止重定向，超时 15 秒，响应体以流式读取并最多保留 64 KB，避免被当成 SSRF 跳板或被大响应拖垮。
+- Antigravity 与 ZCode 等流程会把 OAuth `state` 注册到进程内待完成回调表，并在流程结束/取消时注销；校验 URL 中的 `state` 若命中已注册流程，会严格比对绑定的回调端口（若已知）与回调路径，不匹配直接拒绝。
 - 等待中的回调流程有 15 分钟有效期（`PENDING_TTL`），超时后请重新发起 OAuth 登录。
 - 如果提示端口或回调路径与当前等待的流程不匹配，说明粘贴的 URL 来自旧流程或错误工具，请重新发起授权并复制最新 URL。
 - 回调 URL 只应粘贴回自己控制的面板；它包含一次性的授权码/state，不要发到聊天群或工单里。
@@ -288,6 +299,7 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 | `/data/ai-toolbox.db`（及运行期 `-wal`/`-shm`） | SQLite 主库：设置、供应商、MCP、Skills、插件清单、SSH 配置、面板管理员、会话、网关数据等。 |
 | `/data/logs/server.log` | 服务端文件日志（同时输出到容器 stderr，可 `docker compose logs` 查看）。 |
 | `/data/tmp/uploads` | RPC 上传临时目录，优雅停机时清理。 |
+| `/data/tmp/exports` | 服务端 `dialog.save()` 导出暂存目录（通过 `capabilities.exportStagingDir` 暴露给前端），`/_rpc/download` 可下载其中文件，优雅停机时清理。 |
 | `/data/plugins/` | 插件包与运行态：`packages/`、`plugin-auth.json`、`data/`、`runtime-host/`、`runtimes/bun/`（仅在回退托管下载时出现）、`agents/builtin/`、`cache/`、`test-runs/`、`extension-grants.json` 等。 |
 | `/data/plugins/keys/` | 无头凭据加密文件 `credentials.enc` 与自动生成的主密钥 `master.key`。 |
 | `/data/proxy-gateway/` | 网关运行态：`cli-proxy/<cli>/manifest.json` 与接管备份、`state/model-health.json`、`state/privacy-key`、`privacy-models/`、`request-logs/` 等。 |
@@ -298,6 +310,8 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 | `/data/config/`、`/data/xdg-data/`、`/data/state/` | `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME`。 |
 
 > 数据卷中包含管理员密码哈希、API Key、插件/官方账号凭据、SSH 私钥与加密主密钥，请限制宿主机 `./data` 目录权限（仅部署用户可读），备份文件同样按敏感数据处理。
+>
+> `/_rpc/download` 与 `/_rpc/asset` 只允许读取数据目录白名单子目录（`tmp/uploads`、`tmp/exports`、`image`、`image-studio/assets`、`backups`、`skills` 以及 `home/skill-group-*.json`），不会提供 `plugins/keys/`、`ai-toolbox.db`、`credentials.enc` 等敏感文件（返回 403）；作为 asset 返回的 `.html`/`.htm`/`.svg` 会附带 `Content-Security-Policy: sandbox`。上传文件名中的 `:`、`<`、`>`、`"`、`\`、`|`、`?`、`*` 等 Windows 非法字符会被替换为 `_`。
 
 ### 8.2 备份
 
@@ -396,15 +410,15 @@ docker compose restart
 
 **健康检查一直 unhealthy**
 
-- `healthcheck` 访问 `http://127.0.0.1:${AI_TOOLBOX_GATEWAY_PORT:-37123}/health`；确认该端口与进程实际监听端口一致（若只改了宿主侧端口映射而不改容器内端口，检查容器内默认 37123）。
+- `healthcheck` 按 `AI_TOOLBOX_HOST` 解析连接地址（`0.0.0.0`/`::` 回落 `127.0.0.1`，具体 IP 直连该地址）访问 `${AI_TOOLBOX_GATEWAY_PORT:-37123}/health`，要求 HTTP 200 且 JSON 中 `gatewayRunning != false`；确认配置与进程实际监听端口一致（若只改了宿主侧端口映射而不改容器内端口，检查容器内默认 37123）。
 - 启动大数据量恢复或首次初始化可能需要超过 `start_period`，可先看日志确认是否仍在启动；若端口冲突或数据库损坏，日志会给出明确错误。
-- 分端口模式下健康检查检查的是网关端口的 `/health`；即使面板端口正常，网关未启动也会 unhealthy，请查看 `/data/logs/server.log`。
+- 分端口模式下健康检查检查的是网关端口的 `/health`；即使面板端口正常，网关未启动（`gatewayRunning=false`）也会 unhealthy，请查看 `/data/logs/server.log`。
 
 **面板提示未初始化 / 环境变量播种没生效**
 
 - 环境变量播种只在数据库中不存在 `panel_admin` 记录时执行一次；已有管理员后修改 `AI_TOOLBOX_ADMIN_USER` / `AI_TOOLBOX_ADMIN_PASSWORD` 不会生效（这是安全设计）。
-- 用户名超过 64 字符、密码为空、bcrypt 哈希格式异常时，播种会跳过并在日志记录警告。
-- 首次打开面板即可直接走「初始化管理员账号」流程。
+- 用户名超过 64 字符、密码为空或不足 8 位、bcrypt 哈希不是合法 `$2a$/$2b$/$2y$` 格式（支持 `user:$2b$...` 前缀）时，播种会跳过并在日志记录警告，不会写入不可用管理员记录。
+- 首次打开面板即可直接走「初始化管理员账号」流程；公开暴露面板前请先完成注册或预置管理员（见 4.1 风险提醒）。
 
 **登录被锁定 `too_many_attempts`**
 
@@ -417,10 +431,12 @@ docker compose restart
 - 把反代对端 IP/CIDR 写入 `AI_TOOLBOX_TRUSTED_PROXIES`，并让反代传递 `X-Forwarded-Proto: https`。
 - 检查 `AI_TOOLBOX_PUBLIC_URL` 是否正确；如使用子路径反代，确认反代保留了路径前缀并转发到面板。
 
-**网关请求返回 401**
+**网关请求返回 401/403**
 
-- 默认 Fail-Closed：先确认面板中至少有一把**已启用**的 API Key，且请求 `Authorization: Bearer <key>` 正确。
-- 检查请求是否命中了受保护的网关路径；浏览器直接访问网关路径与 API 客户端使用 Key 的规则不同。
+- 默认 Fail-Closed：先确认面板中至少有一把**已启用**的 API Key，且请求 `Authorization: Bearer <key>` 正确；仅从非回环地址访问时才会要求 Key（本机回环请求默认放行）。
+- Fail-Closed 模式下只要存在已启用 Key，携带有效 Key 且通过 IP 白名单的远程请求即可放行，不需额外打开桌面端 `api_key_auth_enabled` 开关；缺失/无效 Key 返回 401 `invalid_api_key`，IP 不在全局或单 Key 白名单返回 403 `api_key_ip_forbidden`。
+- 请求 `/mcp/plugins` 或 `/mcp/magpie/tools` 返回 403 `api_key_channel_forbidden`：这是渠道受限的 Key，MCP 全量工具入口只允许不带渠道限制的全局 Key。
+- `/health` 仅 `GET`/`HEAD` 无需 Key，`POST /health` 属于受保护路径；单端口模式下 `/api/hello` 也会交给网关处理。
 - 检查日志是否有 `Gateway Fail-Closed protection is active` 提示；不要为了省事在公网设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 
 **远程 OAuth 回调失败**
@@ -450,5 +466,5 @@ docker compose restart
 
 - 网络受限：通过 `--build-arg HTTP_PROXY=... --build-arg HTTPS_PROXY=...` 传入代理；Bun 下载慢或 GitHub 不可达时使用 `BUN_DOWNLOAD_BASE` 指向可信镜像源，但校验和仍必须匹配固定值。
 - 目标架构不支持：`rust-builder` 只允许 `amd64 → amd64`、`amd64 → arm64`、`arm64 → arm64`，其它组合会在早期直接失败。
-- 修改了 Cargo 版本但未同步锁文件：运行 `node scripts/sync-tauri-version.mjs`（会同时更新工作区里所有 crate 的 `Cargo.toml` 与 `Cargo.lock` 条目），否则 `cargo build --locked` 会失败。
-- 注意 `.dockerignore` 保持 `tauri/resources/`、`licenses/`、`LICENSE`、`NOTICE`、`web/`、`scripts/build-web.mjs`、`package.json`、`pnpm-lock.yaml` 在构建上下文内；新增编译期 `include_str!`/`include_bytes!` 文件时同步检查 Dockerfile 的 COPY 列表。
+- 修改了 Cargo 版本但未同步锁文件：运行 `node scripts/sync-tauri-version.mjs`（会同时更新工作区里所有 crate 的 `Cargo.toml`、`Cargo.lock` 条目与根 `package.json`），否则 `cargo build --locked` 会失败；`scripts/check-versions.mjs` 会同时校验根 `package.json` 版本。
+- 注意 `.dockerignore` 保持 `tauri/resources/`、`licenses/`、`LICENSE`、`NOTICE`、`web/`、`scripts/build-web.mjs`、`package.json`、`pnpm-lock.yaml`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/` 在构建上下文内；新增编译期 `include_str!`/`include_bytes!` 文件时同步检查 Dockerfile 真实源码层的 COPY 列表（`tauri/src/`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/`、`tauri/build.rs`、`tauri/resources/`、`tauri/tauri.conf.json`、`tauri/icons/`、`cli/src/`）及对应的 `touch` 列表。

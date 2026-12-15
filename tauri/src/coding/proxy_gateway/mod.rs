@@ -28,3 +28,11 @@ pub(crate) use runtime::provider_from_record_for_test;
 pub use runtime::{
     set_internal_peer_secret, set_server_fail_closed, ProxyGatewayState,
 };
+
+pub fn server_fail_closed_enabled() -> bool {
+    runtime::server_fail_closed()
+}
+
+pub fn is_unauthenticated_probe_request(method: &str, request_target: &str) -> bool {
+    runtime::is_unauthenticated_probe_request_for(method, request_target)
+}

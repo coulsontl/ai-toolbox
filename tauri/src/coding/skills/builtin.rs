@@ -98,6 +98,20 @@ fn builtin_skill_dir(central_dir: &Path) -> PathBuf {
     central_dir.join(BUILTIN_AI_TOOLBOX_SKILL_NAME)
 }
 
+/// Headless/server builds and runs with an explicit isolated data directory
+/// must not write the built-in Skill into the host's `~/.agents/skills`.
+fn should_skip_host_builtin_sync(is_desktop_build: bool, env_data_dir: Option<&str>) -> bool {
+    !is_desktop_build
+        || env_data_dir.is_some_and(|value| !value.trim().is_empty())
+}
+
+fn should_skip_default_builtin_tool_install() -> bool {
+    should_skip_host_builtin_sync(
+        cfg!(feature = "desktop"),
+        std::env::var("AI_TOOLBOX_DATA_DIR").ok().as_deref(),
+    )
+}
+
 fn builtin_dir_matches(dir: &Path) -> bool {
     for (relative_path, expected) in embedded_files() {
         match fs::read(dir.join(relative_path)) {
@@ -370,7 +384,11 @@ async fn ensure_builtin_skills_internal(
     skill_store::upsert_skill(db, &skill).await?;
 
     if install_default_tool {
-        if let Err(error) = install_default_builtin_tool(db, &skill, &skill_dir).await {
+        if should_skip_default_builtin_tool_install() {
+            log::debug!(
+                "Skipping built-in Skill sync to Universal: headless build or isolated data directory"
+            );
+        } else if let Err(error) = install_default_builtin_tool(db, &skill, &skill_dir).await {
             log::warn!(
                 "Built-in Skill '{}' was created but could not be synced to Universal: {}",
                 skill.name,
@@ -598,6 +616,33 @@ mod tests {
             .expect("query user skill")
             .expect("user skill survives");
         assert_eq!(user.source_type, "local");
+    }
+
+    #[test]
+    fn host_builtin_sync_is_skipped_when_headless_or_isolated() {
+        assert!(!should_skip_host_builtin_sync(true, None));
+        assert!(!should_skip_host_builtin_sync(true, Some("  ")));
+        assert!(should_skip_host_builtin_sync(true, Some("/data")));
+        assert!(should_skip_host_builtin_sync(false, None));
+        assert!(should_skip_host_builtin_sync(false, Some("/data")));
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    #[tokio::test]
+    async fn headless_ensure_keeps_builtin_skill_local_without_host_sync() {
+        let (_temp, state, central_dir) = create_test_env().await;
+        ensure_builtin_skills(&state)
+            .await
+            .expect("ensure built-in skill in headless mode");
+        let skill = skill_store::get_skill_by_id(&state, BUILTIN_AI_TOOLBOX_SKILL_ID)
+            .await
+            .expect("query built-in skill")
+            .expect("built-in skill record");
+        assert!(
+            skill.enabled_tools.is_empty(),
+            "headless ensure must not install the Universal host tool"
+        );
+        assert!(central_dir.join("ai-toolbox").join("SKILL.md").is_file());
     }
 
     #[test]

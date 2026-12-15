@@ -92,6 +92,7 @@ impl RunningAcpLogin {
 impl Drop for RunningAcpLogin {
     fn drop(&mut self) {
         self.cancel();
+        crate::coding::oauth_relay::unregister_oauth_callback(&self.auth_url.state);
     }
 }
 
@@ -207,6 +208,12 @@ async fn start_acp_locked(
     };
     let flow_id = uuid::Uuid::new_v4().to_string();
     let auth_url = acp.auth_url.authorization_url.clone();
+    crate::coding::oauth_relay::register_oauth_callback(
+        &acp.auth_url.state,
+        "antigravity",
+        0,
+        "/oauth-callback",
+    );
     login_manager().pending.lock().unwrap().insert(
         flow_id.clone(),
         PendingLogin {

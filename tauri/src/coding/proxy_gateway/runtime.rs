@@ -125,6 +125,22 @@ pub(crate) fn server_fail_closed() -> bool {
     SERVER_FAIL_CLOSED.load(Ordering::SeqCst)
 }
 
+pub(crate) fn is_unauthenticated_probe_request_for(method: &str, request_target: &str) -> bool {
+    upstream::is_unauthenticated_probe_for(method, request_target)
+}
+
+/// Fixed-length constant-time byte comparison for shared secrets.
+fn constant_time_bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
+}
+
 fn parse_internal_peer_header(value: &str) -> Option<IpAddr> {
     let expected = INTERNAL_PEER_SECRET.read().ok()?.clone()?;
     let prefix_len = expected.len();
@@ -132,12 +148,7 @@ fn parse_internal_peer_header(value: &str) -> Option<IpAddr> {
     if bytes.get(prefix_len) != Some(&b':') {
         return None;
     }
-    if ring::constant_time::verify_slices_are_equal(
-        &bytes[..prefix_len],
-        expected.as_bytes(),
-    )
-    .is_err()
-    {
+    if !constant_time_bytes_equal(&bytes[..prefix_len], expected.as_bytes()) {
         return None;
     }
     let ip_text = value.get(prefix_len + 1..)?.trim();

@@ -7,6 +7,7 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { openUrl as openUrlExternal } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
+import { getCachedRuntimeCapabilities, isWebRuntime } from '@/platform/runtimeCapabilities';
 import { PRESET_MODELS_REMOTE_URL, updatePresetModels } from '@/constants/presetModels';
 import type { PresetModel } from '@/constants/presetModels';
 import {
@@ -151,6 +152,11 @@ export const openExternalUrl = async (url: string): Promise<void> => {
  * Refresh the system tray menu
  */
 export const refreshTrayMenu = async (): Promise<void> => {
+  // `refresh_tray_menu` is desktop-only; Docker/Web hosts have no tray, and
+  // callers (Skills actions, provider saves, ...) await this unconditionally.
+  if (isWebRuntime() || !getCachedRuntimeCapabilities().supportsTray) {
+    return;
+  }
   await invoke('refresh_tray_menu');
 };
 

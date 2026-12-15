@@ -13,18 +13,21 @@
 - 客户端 IP 与 HTTPS 判定：`src/trusted_proxies.rs`；未配置 `AI_TOOLBOX_TRUSTED_PROXIES` 时完全不信任 `X-Forwarded-*`，直接对端 TCP 地址即客户端 IP。
 - 单端口路由分流：`src/http.rs::fallback_handler` 把 `gateway_proxy::is_gateway_path` 命中的路径转发给内部回环网关，`/health`、`/api/*`、`/_rpc/*`、`/_plugin/*` 永远不进入网关代理。
 - 前端静态资源：`AI_TOOLBOX_UI_DIR`（默认可执行文件同目录 `ui/`；Docker 镜像为 `/app/ui`，由 `scripts/build-web.mjs --out-dir dist-web` 构建）。
-- 编译期嵌入资源（内置 Skill、模型/供应商目录、插件 agent 包、页面桥接 JS）来自 `tauri/src/**` 与 `tauri/resources/**`，修改后 Docker 构建必须重新包含这些目录。
+- 编译期嵌入资源（内置 Skill、模型/供应商目录、插件 agent 包、页面桥接 JS）来自 `tauri/src/**` 与 `tauri/resources/**`，修改后 Docker 构建的 `COPY` 列表必须包含 `tauri/src/`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/`、`tauri/build.rs`、`tauri/resources/`、`tauri/tauri.conf.json`、`tauri/icons/`、`cli/src/`，并同步 `touch` 列表。
+- 导出暂存目录：`RuntimeCapabilities.exportStagingDir` 在服务端为 `<data_dir>/tmp/exports`（启动时创建），桌面端为 `None`；`/_rpc/download` 与 `/_rpc/asset` 仅允许白名单子目录 `tmp/uploads`、`tmp/exports`、`image`、`image-studio/assets`、`backups`、`skills` 以及 `home/skill-group-*.json`，拒绝 `plugins/keys/`、`ai-toolbox.db`、`credentials.enc`，并对 HTML/SVG asset 返回 `Content-Security-Policy: sandbox`。
 
 ## 核心设计决策（Why）
 
 - **共享后端而不是复制业务逻辑**：所有 1000+ 命令通过 `ai-toolbox-rpc-macros` 在 headless 下展开为 `__rpc_*` 桥接，`src/rpc_http.rs` 只做 HTTP/SSE/上传下载适配；禁止在 server crate 里另写配置解析或业务实现。
-- **单端口模式是默认形态**：`AI_TOOLBOX_PANEL_PORT` 未设置时，面板监听 `AI_TOOLBOX_GATEWAY_PORT`（默认 37123），内部 `proxy_gateway` 绑定 `127.0.0.1:0`，面板通过每个进程随机生成的内部 peer secret（`x-ai-toolbox-internal-peer` 头）把 `/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/gemini`、`/mcp` 等网关路径反向代理到回环网关；这样公网只暴露一个端口。
-- **分端口模式**：`AI_TOOLBOX_PANEL_PORT` 与网关端口不同（相同值会被 `config.rs` 直接拒绝）时，面板监听 panel port，网关直接监听 `AI_TOOLBOX_HOST:AI_TOOLBOX_GATEWAY_PORT`；此时 server 的路由不再代理网关路径（命中网关路径返回 404），由部署方分别暴露两个端口。分端口模式下 `ai-toolbox-server healthcheck` 仍检查 `AI_TOOLBOX_GATEWAY_PORT` 的 `/health`（网关自身也有 `/health`）。
-- **Fail-Closed**：`config.allow_no_key` 默认 false；网关在没有任何启用 API Key 时一律 401，面板创建第一把启用的 Key 后恢复。只有显式 `AI_TOOLBOX_ALLOW_NO_KEY=1` 才关闭。
-- **认证边界**：管理员密码用 bcrypt(cost=10)；access token 仅存内存（2h，进程重启即失效），refresh token 在 SQLite 只存 SHA-256（30d，60s 轮换宽限，宽限外重放会吊销整条 session chain）。Cookie `ai-toolbox-panel` 为 HttpOnly + SameSite=Lax，仅当直接绝对 URI 是 https 或**可信反代**发来 `X-Forwarded-Proto: https` 时加 `Secure`。登录失败按真实客户端 IP 计数，5 次锁 5 分钟。
-- **远程 OAuth 粘贴回调**：浏览器不在服务器本机时 provider 回调 `http://localhost:<port>` 无法到达容器；`src/http.rs` 的 `POST /api/oauth/complete-url`（需面板登录）调用 `coding::oauth_relay::complete_oauth_callback_url`，严格只允许 `http://localhost|127.0.0.1:<port>/...`、拒绝凭据/片段/反斜杠/`..`/保留端口，禁用重定向并对进程内等待中的 loopback 监听器重放 GET。
-- **无头凭据存储**：桌面端用系统钥匙串，headless 用 `<data_dir>/plugins/keys/credentials.enc`（AES-256-GCM），主密钥优先 `AI_TOOLBOX_MASTER_KEY`（64 hex 或 base64 32 字节，无效值 fail-closed），否则读写时使用/生成 `<data_dir>/plugins/keys/master.key`（Unix `0600`）。
-- **Docker 镜像形态**：`Dockerfile` 以 `debian:13-slim`（glibc 2.41）为运行时，Rust 在 `rust:1-bookworm`（glibc 2.36）上原生/交叉编译（glibc 向前兼容）；amd64 构建机交叉编译 arm64 时使用 aarch64 GNU C 工具链，不经过 QEMU。非 root 用户 `nonroot`（uid/gid 65532），`/data` 为其 home 与唯一持久卷；`/usr/local/bin/bun` 预装与 `tauri/src/plugins/bun_runtime.rs` 一致的固定版本并通过构建期 SHA-256 校验，插件宿主直接把它当 system Bun 使用。`tini` 作为 PID 1 转发 SIGTERM。
+- **单端口模式是默认形态**：`AI_TOOLBOX_PANEL_PORT` 未设置时，面板监听 `AI_TOOLBOX_GATEWAY_PORT`（默认 37123），内部 `proxy_gateway` 绑定 `127.0.0.1:0`，面板通过每个进程随机生成的内部 peer secret（`x-ai-toolbox-internal-peer` 头）把 `/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/gemini`、`/mcp`、`/api/hello` 等网关路径反向代理到回环网关；这样公网只暴露一个端口。单端口代理会在读取最大 200 MB 请求体之前，对 Fail-Closed 模式下的非回环受保护请求做轻量预认证（全局/单 Key IP 白名单 + Key），并对连接与握手设置 10 秒超时。
+- **分端口模式**：`AI_TOOLBOX_PANEL_PORT` 与网关端口不同（相同值会被 `config.rs` 直接拒绝）时，面板监听 panel port，网关直接监听 `AI_TOOLBOX_HOST:AI_TOOLBOX_GATEWAY_PORT`；此时 server 的路由不再代理网关路径（命中网关路径返回 404），由部署方分别暴露两个端口。分端口模式下 `ai-toolbox-server healthcheck` 仍检查 `AI_TOOLBOX_GATEWAY_PORT` 的 `/health`（网关自身也有 `/health`）；`healthcheck` 按 `AI_TOOLBOX_HOST` 解析连接地址（通配地址回落 `127.0.0.1`，具体 IP 直连），并要求 `/health` 返回 HTTP 200 且 JSON `gatewayRunning != Some(false)`。
+- **Fail-Closed**：`config.allow_no_key` 默认 false（`set_server_fail_closed(!allow_no_key)`）。来自非回环地址的受保护网关请求需要有效且启用的 API Key、全局 IP 白名单与单 Key IP 白名单：无有效 Key 一律 401 `invalid_api_key`，IP 不允许 403 `api_key_ip_forbidden`；仅 `/health` 的 `GET`/`HEAD` 以及 GET/HEAD 探针免认证（`POST /health` 受保护）。服务端 Fail-Closed 下，只要管理员创建并启用了至少一把 Key，远程请求携带该 Key 且 IP 允许即可放行，**不依赖**桌面端 `api_key_auth_enabled` 开关（通过 `ApiKeyRuntime::authenticate_configured_key` 绕过开关；桌面端开关关闭时原有 `authenticate` 行为不变）。`/mcp/plugins`（别名 `/mcp/magpie/tools`）在 Fail-Closed 或 API Key 认证开启时只允许渠道不受限的全局 Key，受限 Key 返回 403 `api_key_channel_forbidden`。只有显式 `AI_TOOLBOX_ALLOW_NO_KEY=1` 才关闭 Fail-Closed。
+- **认证边界**：管理员密码用 bcrypt(cost=10)；access token 仅存内存（2h，进程重启即失效），refresh token 在 SQLite 只存 SHA-256（30d，60s 轮换宽限，宽限外重放会吊销整条 session chain）。Cookie `ai-toolbox-panel` 为 HttpOnly + SameSite=Lax，仅当直接绝对 URI 是 https 或**可信反代**发来 `X-Forwarded-Proto: https` 时加 `Secure`。登录失败按真实客户端 IP 计数，5 次锁 5 分钟；未知用户名也执行等时 bcrypt 校验；修改密码错误计入同源 IP 锁定（`ChangePasswordOutcome::Locked` → HTTP 429）；`lockouts` 表超过 1024 项时清理过期/最旧记录。环境变量播种校验明文密码 ≥ 8 位、bcrypt 哈希必须为合法 `$2a$/$2b$/$2y$`（格式/成本可解析），否则只 warn 并跳过，不写不可用记录。
+- **插件页面 CSP**：`page_server::handle_http_request(method, raw_path, external_origin)` 接收外部 origin；桌面端传 `None` 使用回环监听地址，服务端由 `src/http.rs` 根据 `AI_TOOLBOX_PUBLIC_URL` 或请求 `Host` + 可信代理 `is_https` 构造 `http(s)://<host>`，让 sandbox iframe 中 HTML 页面 CSP 明确列出页面自身 origin。
+- **内置 Skill 隔离**：`coding::skills::builtin::ensure_builtin_skills` 在无 `desktop` feature 构建（Server/Docker）或显式设置 `AI_TOOLBOX_DATA_DIR` 时，跳过把内置 Skill 自动同步到宿主 `~/.agents/skills`（仍写入 `<data_dir>/skills/ai-toolbox` 中央仓库），避免写数据目录以外的文件。
+- **远程 OAuth 粘贴回调**：浏览器不在服务器本机时 provider 回调 `http://localhost:<port>` 无法到达容器；`src/http.rs` 的 `POST /api/oauth/complete-url`（需面板登录）调用 `coding::oauth_relay::complete_oauth_callback_url`，严格只允许 `http://localhost|127.0.0.1:<port>/...`、拒绝凭据/片段/反斜杠/`..`/保留端口，禁用重定向、流式读取并最多保留 64 KB，对进程内等待中的 loopback 监听器重放 GET。Antigravity/ZCode 等流程会 `OAuthCallbackRegistry::register/unregister`，校验 `state` 时若命中已注册流程会严格比对端口与路径。
+- **无头凭据存储**：桌面端用系统钥匙串，headless 用 `<data_dir>/plugins/keys/credentials.enc`（AES-256-GCM），主密钥优先 `AI_TOOLBOX_MASTER_KEY`（64 hex 或 base64 32 字节，无效值 fail-closed），否则读写时使用/生成 `<data_dir>/plugins/keys/master.key`（Unix `0600`）；主密钥通过临时文件 + `sync_all` + `hard_link` 原子发布，`set`/`delete` 用进程级互斥锁串行化避免更新丢失。
+- **Docker 镜像形态**：`Dockerfile` 以 `debian:13-slim`（glibc 2.41）为运行时，Rust 在 `rust:1-bookworm`（glibc 2.36）上原生/交叉编译（glibc 向前兼容）；amd64 构建机交叉编译 arm64 时使用 aarch64 GNU C 工具链，不经过 QEMU。非 root 用户 `nonroot`（uid/gid 65532），`/data` 为其 home 与唯一持久卷；`/usr/local/bin/bun` 预装与 `tauri/src/plugins/bun_runtime.rs` 一致的固定版本并通过构建期 SHA-256 校验，插件宿主直接把它当 system Bun 使用。`tini` 作为 PID 1 转发 SIGTERM。镜像内包含 `/app/ui`、`/app/LICENSE`、`/app/NOTICE`、`/app/licenses` 与默认 `ENV`（`AI_TOOLBOX_DATA_DIR=/data`、`AI_TOOLBOX_HOST=0.0.0.0`、`AI_TOOLBOX_GATEWAY_PORT=37123`、`AI_TOOLBOX_UI_DIR=/app/ui`、`AI_TOOLBOX_IS_DOCKER=1`、`TZ=Asia/Shanghai`）；`rust-builder` 空桩层与真实源码层都包含 `tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/`（含 `lib.rs`）与 `tauri/build.rs`。
 
 ## 关键流程
 
@@ -53,14 +56,19 @@ sequenceDiagram
 
 ## 易错点与历史坑（Gotchas）
 
-- 环境变量名/默认值变化只改 `config.rs` 会导致 compose、文档与测试漂移；`src/tests.rs::config_parses_defaults_and_env_overrides` 锁定所有变量名与默认值。
+- 环境变量名/默认值变化只改 `config.rs` 会导致 compose、文档与测试漂移；`src/tests.rs::config_parses_defaults_and_env_overrides` 锁定所有变量名与默认值。`TZ` 来自镜像 `ENV`/compose（tzdata/chrono），`AI_TOOLBOX_MASTER_KEY` 由 `host/file_credentials.rs` 读取，不在 `config.rs` 中。
+- **首次管理员暴露风险**：首次初始化完成前，任何能访问面板端口的人都可以抢先调用 `/api/panel/setup` 接管部署；文档、compose 与 `.env.example` 必须保留“优先绑定 `127.0.0.1` 或提前用环境变量预置管理员，再对外开放”的醒目提醒。
+- `/_rpc/download` 与 `/_rpc/asset` 只允许白名单子目录（`tmp/uploads`、`tmp/exports`、`image`、`image-studio/assets`、`backups`、`skills`、`home/skill-group-*.json`）；禁止放宽到整个 `data_dir`，尤其不能提供 `plugins/keys/`、`ai-toolbox.db`、`credentials.enc`。HTML/HTM/SVG asset 必须带 `Content-Security-Policy: sandbox`；上传文件名需把 `:`、`< > " / \ | ? *` 等替换为 `_`。
+- **Fail-Closed 键生效闭环**：不要恢复“必须 `api_key_auth_enabled` 开关开启才认可 Key”的逻辑；服务端 Fail-Closed 必须通过 `authenticate_configured_key` 让已启用 Key 直接生效，同时保持桌面端 `server_fail_closed=false` 行为零变化。`/mcp/plugins` 必须拒绝渠道受限 Key（403 `api_key_channel_forbidden`）；`is_unauthenticated_probe_request` 的 `/health` 仅限 `GET`/`HEAD`。
+- 单端口网关代理的预认证必须在 `axum::body::to_bytes` 之前执行，防止未认证的 200 MB 请求体 DoS；`is_gateway_path` 必须包含 `/api/hello`。
+- `handle_http_request` 的 `external_origin` 不要删：headless 下传入 `None` 会让 CSP 回落到 `http://127.0.0.1:<port>/_plugin/<token>/`，在浏览器 sandbox iframe 中页面脚本会被拦截。
 - `AI_TOOLBOX_PANEL_PORT` 等于 `AI_TOOLBOX_GATEWAY_PORT` 是启动错误，不是回退到单端口；空字符串视为未设置。
 - `AI_TOOLBOX_DATA_DIR` 必须在启动最早期（`bootstrap::init_data_dir_from_env`）规范化为绝对路径并写入 `app_paths` 全局状态；相对路径基于 `current_dir` 解析。
 - 单端口模式的网关路径分流列表由 `gateway_proxy::is_gateway_path` 维护；新增 Magpie/网关根路由时必须同步，否则会被 SPA fallback 吞掉。保留面板路径（`/health`、`/api*`、`/_rpc*`、`/_plugin*`）永远不能在单端口模式被转发。
 - `trusted_proxies` 解析支持逗号/分号/空白分隔的 IP 或 CIDR；无效项只 warn 并忽略。前端 `web_approve` 映射为 `ControlApiApprovalMode::AlwaysAsk`，`auto_approve` 映射为自动通过；`AI_TOOLBOX_CONTROL_API_MODE` 每次启动都会覆盖数据库里的 approval_mode（`bootstrap.rs` 显式 save），所以不要只改数据库期望生效。
-- `AI_TOOLBOX_ADMIN_PASSWORD_HASH` 支持 `user:$2b$...` 前缀，落库前会剥掉 `user:`；环境播种只写一次，后续改 env 不会更新已存在的管理员。
+- `AI_TOOLBOX_ADMIN_PASSWORD_HASH` 支持 `user:$2b$...` 前缀，落库前会剥掉 `user:`；必须校验为合法 bcrypt 哈希（`$2a$/$2b$/$2y$` 且可由 bcrypt 解析），明文密码至少 8 位，否则跳过种子写入；环境播种只写一次，后续改 env 不会更新已存在的管理员。修改密码接口与登录共享同源 IP 失败锁定。
 - 内置 Skill / 模型目录等 `include_str!` 资源（如 `tauri/resources/builtin_skills/ai-toolbox/**`、`tauri/resources/*.json`）在编译期嵌入；Docker 构建如果漏拷 `tauri/resources/` 会直接编译失败或丢失内容。
-- Rust 工作区成员（`ai-toolbox`、`ai-toolbox-server`、`ai-toolbox-rpc-macros`）与 `cli/aitoolbox` 的版本由 `scripts/sync-tauri-version.mjs` / `scripts/set-tauri-version.mjs` 同步；漏同步 `Cargo.lock` 会让 Dockerfile 的 `cargo build --locked` 失败。发布工作流用 `scripts/check-versions.mjs` 校验全部清单。
+- Rust 工作区成员（`ai-toolbox`、`ai-toolbox-server`、`ai-toolbox-rpc-macros`）与 `cli/aitoolbox` 的版本由 `scripts/sync-tauri-version.mjs` / `scripts/set-tauri-version.mjs` 同步；漏同步 `Cargo.lock` 会让 Dockerfile 的 `cargo build --locked` 失败。发布工作流用 `scripts/check-versions.mjs` 校验全部清单（含根 `package.json`）。
 - 桌面端自动更新能力在 server 模式为 `supportsDesktopUpdater=false`；Docker 升级必须重建/拉取镜像并重启容器。
 - 不要给 `ai-toolbox-server` 添加桌面 feature 依赖（tauri/webkit/gtk 会把镜像拖成巨大且需要 X11 库）；headless feature 必须保持零 GUI 依赖。
 

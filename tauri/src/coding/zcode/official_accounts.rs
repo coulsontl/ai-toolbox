@@ -545,10 +545,29 @@ pub async fn start_zcode_official_account_oauth(
 
     LOGIN_CANCELLED.store(false, Ordering::SeqCst);
     let flow = oauth_login::start_flow(&db, &provider_id, device_mid.as_deref()).await?;
-    open_in_browser(&app, &flow.authorize_url)?;
+    let callback_state = oauth_callback_state(&flow.authorize_url);
+    if let Some(state) = callback_state.as_deref() {
+        crate::coding::oauth_relay::register_oauth_callback(state, "zcode", 0, "/");
+    }
+    let result = async {
+        open_in_browser(&app, &flow.authorize_url)?;
+        let material = wait_for_login(&db, &flow, device_mid.as_deref()).await?;
+        apply_login(&db, &app, &root_dir, &provider_id, &material).await
+    }
+    .await;
+    if let Some(state) = callback_state.as_deref() {
+        crate::coding::oauth_relay::unregister_oauth_callback(state);
+    }
+    result
+}
 
-    let material = wait_for_login(&db, &flow, device_mid.as_deref()).await?;
-    apply_login(&db, &app, &root_dir, &provider_id, &material).await
+fn oauth_callback_state(authorize_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(authorize_url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// Polls until the browser hands the flow back.

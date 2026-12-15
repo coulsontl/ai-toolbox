@@ -42,7 +42,8 @@ pub fn is_desktop_only_command(command: &str) -> bool {
         "mini_browser_list_windows" | "mini_browser_clear_profile" | "mini_browser_open_embedded" | "mini_browser_set_bounds" |
         "mini_browser_set_visible" | "mini_browser_bounds" | "check_for_updates" | "install_update" |
         "get_linux_webview_rendering" | "set_linux_webview_rendering" | "mark_deeplink_frontend_ready" | "import_from_deeplink_unified" |
-        "preview_deeplink_import" | "get_provider_share_defaults" | "refresh_tray_menu" | "take_pending_tray_navigation"
+        "preview_deeplink_import" | "get_provider_share_defaults" | "refresh_tray_menu" | "take_pending_tray_navigation" |
+        "open_app_data_dir"
     )
 }
 
@@ -1525,6 +1526,7 @@ mod tests {
             "get_linux_webview_rendering",
             "refresh_tray_menu",
             "preview_deeplink_import",
+            "open_app_data_dir",
         ] {
             assert!(is_desktop_only_command(command), "{command}");
             let error = dispatch(&app, command, json!({}))

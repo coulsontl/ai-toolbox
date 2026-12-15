@@ -88,7 +88,6 @@ const OAuthCallbackPasteHelper: React.FC<OAuthCallbackPasteHelperProps> = ({ com
         />
         <Button
           type="primary"
-          size={compact ? 'small' : 'middle'}
           loading={submitting}
           onClick={() => void handleSubmit()}
         >

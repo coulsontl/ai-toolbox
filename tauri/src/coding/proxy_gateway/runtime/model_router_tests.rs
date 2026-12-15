@@ -2523,6 +2523,7 @@ fn fail_closed_guard_requires_api_key_for_remote_gateway_routes() {
         ("POST", "/grok/v1/chat/completions"),
         ("POST", "/agent/demo/v1/messages"),
         ("GET", "/claude-desktop/v1/models"),
+        ("POST", "/health"),
         ("POST", "/mcp/plugins"),
         ("GET", "/mcp/plugins"),
     ] {
@@ -2645,16 +2646,74 @@ fn fail_closed_guard_enforces_global_and_per_key_ip_allowlists() {
         .api_keys()
         .refresh(&db)
         .expect("refresh plugin API keys");
+    assert!(
+        authorize_server_fail_closed_request_with_mode(
+            true,
+            &request,
+            &context,
+            &remote_options("192.168.31.10"),
+        )
+        .is_ok(),
+        "an enabled configured key restores fail-closed access even while the desktop switch is off"
+    );
+    let no_key = without_api_key(debug_request("POST", "/anthropic/v1/messages", body));
     let auth_disabled = authorize_server_fail_closed_request_with_mode(
         true,
-        &request,
+        &no_key,
         &context,
         &remote_options("192.168.31.10"),
     )
-    .expect_err("auth disabled");
+    .expect_err("missing key while auth switch off");
     assert_eq!(auth_disabled.status_code, 401);
     assert_eq!(
         auth_disabled.error_category.as_deref(),
         Some("invalid_api_key")
     );
+}
+
+#[tokio::test]
+async fn plugin_tools_mcp_rejects_channel_scoped_api_keys() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let (_restricted_id, restricted_secret) =
+        create_test_plugin_key(&db, "restricted", &["channel-a"], true);
+    let (_global_id, global_secret) =
+        create_test_plugin_key(&db, "global", &[], true);
+    enable_plugin_api_key_auth(&db, &context);
+
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    for path in ["/mcp/plugins", "/mcp/magpie/tools"] {
+        let restricted = with_api_key(debug_request("POST", path, body), &restricted_secret);
+        let rejected = route_request_with_options(
+            &restricted,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(rejected.status_code, 403, "{path}");
+        assert_eq!(
+            rejected.error_category.as_deref(),
+            Some("api_key_channel_forbidden"),
+            "{path}"
+        );
+        let payload: Value = serde_json::from_slice(&rejected.body).expect("json body");
+        assert_eq!(payload["error"], "api_key_channel_forbidden", "{path}");
+
+        let global = with_api_key(debug_request("POST", path, body), &global_secret);
+        let allowed = route_request_with_options(
+            &global,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(allowed.status_code, 200, "{path}");
+
+        let missing = without_api_key(debug_request("POST", path, body));
+        let unauthorized = route_request_with_options(
+            &missing,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(unauthorized.status_code, 401, "{path}");
+    }
 }

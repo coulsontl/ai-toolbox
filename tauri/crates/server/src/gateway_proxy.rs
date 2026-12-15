@@ -7,8 +7,13 @@
 //! bidirectionally on the upgraded TCP streams.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
-use ai_toolbox_lib::coding::proxy_gateway::ProxyGatewayState;
+use ai_toolbox_lib::coding::proxy_gateway::{
+    is_unauthenticated_probe_request, server_fail_closed_enabled, ProxyGatewayState,
+};
+use ai_toolbox_lib::plugins::api_keys::is_loopback_ip;
+use ai_toolbox_lib::plugins::PluginManagerState;
 use axum::body::Body;
 use axum::response::Response;
 use http::header::{CONTENT_LENGTH, HOST};
@@ -16,11 +21,13 @@ use http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 
-use crate::http::json_error;
+use crate::http::{json_error, json_response};
 use crate::state::{AppState, ClientRequestContext};
 
 pub const INTERNAL_PEER_HEADER: &str = "x-ai-toolbox-internal-peer";
 const MAX_PROXY_REQUEST_BODY_BYTES: usize = 200 * 1024 * 1024;
+const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const GATEWAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether a request path belongs to the proxy gateway surface that must be
 /// forwarded in single-port mode (and never handled by the SPA fallback).
@@ -43,6 +50,81 @@ pub fn is_gateway_path(path: &str) -> bool {
         || path == "/chat/completions"
         || path == "/responses"
         || path == "/messages"
+        || path == "/api/hello"
+}
+
+fn gateway_auth_error(status: StatusCode, error_code: &str, message: &str) -> Response {
+    json_response(
+        status,
+        serde_json::json!({
+            "error": error_code,
+            "message": message,
+        }),
+    )
+}
+
+/// Reject obviously unauthenticated non-local gateway requests before reading
+/// up to 200 MB of request body. The in-process gateway repeats the full
+/// checks; this is an early, cheap gate for server fail-closed mode.
+fn preauthorize_gateway_proxy_request(
+    state: &AppState,
+    method: &str,
+    request_target: &str,
+    headers: &HeaderMap,
+    client_ip: IpAddr,
+) -> Option<Response> {
+    if !server_fail_closed_enabled()
+        || is_loopback_ip(client_ip)
+        || is_unauthenticated_probe_request(method, request_target)
+    {
+        return None;
+    }
+    let invalid_key_message = "A valid plugin API key is required for this endpoint.";
+    let Some(manager) = state.app.try_state::<PluginManagerState>() else {
+        return Some(gateway_auth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_api_key",
+            invalid_key_message,
+        ));
+    };
+    let api_keys = manager.api_keys();
+    let header_pairs: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect();
+    let query = request_target
+        .split_once('?')
+        .map(|(_, query)| query);
+    let key = match api_keys.authenticate_configured_key(&header_pairs, query) {
+        Ok(key) => key,
+        Err(_) => {
+            return Some(gateway_auth_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+                invalid_key_message,
+            ));
+        }
+    };
+    if !api_keys.allows_global_peer(Some(client_ip)) {
+        return Some(gateway_auth_error(
+            StatusCode::FORBIDDEN,
+            "api_key_ip_forbidden",
+            "This source address is not allowed to use the gateway.",
+        ));
+    }
+    if !key.allowed_ips.is_empty() && !key.allows_ip(client_ip) {
+        return Some(gateway_auth_error(
+            StatusCode::FORBIDDEN,
+            "api_key_ip_forbidden",
+            "This API key is not allowed to connect from this IP address.",
+        ));
+    }
+    None
 }
 
 fn request_is_websocket_upgrade(headers: &HeaderMap) -> bool {
@@ -85,6 +167,21 @@ pub async fn proxy_request(state: AppState, mut req: Request<Body>) -> Response 
             client_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             is_https: false,
         });
+    let request_target = req
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let request_method = req.method().as_str().to_string();
+    if let Some(response) = preauthorize_gateway_proxy_request(
+        &state,
+        &request_method,
+        &request_target,
+        req.headers(),
+        request_context.client_ip,
+    ) {
+        return response;
+    }
 
     let is_upgrade = request_is_websocket_upgrade(req.headers());
     let downstream_upgrade = if is_upgrade {
@@ -113,9 +210,14 @@ pub async fn proxy_request(state: AppState, mut req: Request<Body>) -> Response 
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
-    let stream = match tokio::net::TcpStream::connect(gateway_addr).await {
-        Ok(stream) => stream,
-        Err(error) => {
+    let stream = match tokio::time::timeout(
+        GATEWAY_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect(gateway_addr),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
             log::warn!("[server-gateway-proxy] connect failed: {error}");
             return json_error(
                 StatusCode::BAD_GATEWAY,
@@ -123,17 +225,38 @@ pub async fn proxy_request(state: AppState, mut req: Request<Body>) -> Response 
                 "Failed to connect to the internal gateway listener",
             );
         }
+        Err(_) => {
+            log::warn!("[server-gateway-proxy] connect timed out");
+            return json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_proxy_timeout",
+                "Timed out connecting to the internal gateway listener",
+            );
+        }
     };
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
-    let (mut sender, connection) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(error) => {
+    let (mut sender, connection) = match tokio::time::timeout(
+        GATEWAY_HANDSHAKE_TIMEOUT,
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => {
             log::warn!("[server-gateway-proxy] HTTP handshake failed: {error}");
             return json_error(
                 StatusCode::BAD_GATEWAY,
                 "gateway_proxy_error",
                 "Failed to establish the internal gateway connection",
+            );
+        }
+        Err(_) => {
+            log::warn!("[server-gateway-proxy] HTTP handshake timed out");
+            return json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_proxy_timeout",
+                "Timed out establishing the internal gateway connection",
             );
         }
     };

@@ -95,6 +95,8 @@ impl TestServer {
         let data_dir = tempdir.path().join("data");
         let uploads_dir = data_dir.join("tmp").join("uploads");
         std::fs::create_dir_all(&uploads_dir).expect("create uploads dir");
+        let exports_dir = data_dir.join("tmp").join("exports");
+        std::fs::create_dir_all(&exports_dir).expect("create exports dir");
         let ui_dir = tempdir.path().join("ui");
         if !options.missing_ui {
             std::fs::create_dir_all(&ui_dir).expect("create ui dir");
@@ -116,6 +118,7 @@ impl TestServer {
             supports_local_cli_takeover: false,
             default_hide_local_cli_tabs: true,
             public_url: options.public_url.clone(),
+            export_staging_dir: Some(exports_dir.to_string_lossy().to_string()),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -578,6 +581,167 @@ fn auth_seeds_env_only_once_and_stores_bcrypt_hash() {
 }
 
 #[test]
+fn auth_seed_rejects_short_password_and_invalid_hash() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let auth = AuthState::new(db);
+    let short_password = AdminSeed {
+        username: Some("admin".to_string()),
+        password: Some("short".to_string()),
+        password_hash: None,
+    };
+    assert!(!auth.seed_admin_from_env(&short_password).unwrap());
+    assert!(!auth.is_initialized().unwrap());
+
+    for invalid_hash in [
+        "not-a-bcrypt-hash",
+        "$2b$10$too-short",
+        "$3a$10$01234567890123456789012345678901234567890123456789012",
+    ] {
+        let seed = AdminSeed {
+            username: Some("admin".to_string()),
+            password: Some("longenough".to_string()),
+            password_hash: Some(invalid_hash.to_string()),
+        };
+        assert!(
+            !auth.seed_admin_from_env(&seed).unwrap(),
+            "invalid hash must be skipped: {invalid_hash}"
+        );
+        assert!(!auth.is_initialized().unwrap());
+    }
+
+    let hash = bcrypt::hash("fromhash", 4).unwrap();
+    let valid_hash_seed = AdminSeed {
+        username: Some("admin".to_string()),
+        password: None,
+        password_hash: Some(hash),
+    };
+    assert!(auth.seed_admin_from_env(&valid_hash_seed).unwrap());
+    assert!(auth.is_initialized().unwrap());
+    match auth
+        .login(IpAddr::V4(Ipv4Addr::LOCALHOST), "admin", "fromhash")
+        .unwrap()
+    {
+        LoginOutcome::Issued(_) => {}
+        other => panic!("valid hash seed login failed: {other:?}"),
+    }
+}
+
+#[test]
+fn auth_change_password_locks_out_same_ip_and_prunes_lockouts() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let auth = AuthState::new(db);
+    match auth.setup_admin("admin", "longpassword").unwrap() {
+        SetupOutcome::Issued(_) => {}
+        other => panic!("setup failed: {other:?}"),
+    }
+    let login = match auth
+        .login(IpAddr::V4(Ipv4Addr::LOCALHOST), "admin", "longpassword")
+        .unwrap()
+    {
+        LoginOutcome::Issued(session) => session,
+        other => panic!("login failed: {other:?}"),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-panel-token",
+        HeaderValue::from_str(&login.access_token).unwrap(),
+    );
+    let session = auth.authenticate_headers(&headers).expect("authenticated");
+    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+    let now = 1_000_000u64;
+    for _ in 0..5 {
+        match auth
+            .change_password_at(ip, &session, "wrong-current", "newpassword", now)
+            .unwrap()
+        {
+            ChangePasswordOutcome::InvalidCurrentPassword => {}
+            other => panic!("wrong current password must fail: {other:?}"),
+        }
+    }
+    match auth
+        .change_password_at(ip, &session, "wrong-current", "newpassword", now + 1)
+        .unwrap()
+    {
+        ChangePasswordOutcome::Locked { retry_after_secs } => {
+            assert_eq!(retry_after_secs, 299);
+        }
+        other => panic!("change password must lock out after failures: {other:?}"),
+    }
+    match auth
+        .login_at(ip, "admin", "longpassword", now + 1)
+        .unwrap()
+    {
+        LoginOutcome::Locked { retry_after_secs } => assert_eq!(retry_after_secs, 299),
+        other => panic!("login must share the same-IP lockout: {other:?}"),
+    }
+
+    // A successful password change resets the failure counter for that IP.
+    let db2 = SqliteDbState::in_memory_for_test().unwrap();
+    let auth2 = AuthState::new(db2);
+    match auth2.setup_admin("admin", "longpassword").unwrap() {
+        SetupOutcome::Issued(_) => {}
+        other => panic!("setup failed: {other:?}"),
+    }
+    let login2 = match auth2
+        .login(IpAddr::V4(Ipv4Addr::LOCALHOST), "admin", "longpassword")
+        .unwrap()
+    {
+        LoginOutcome::Issued(session) => session,
+        other => panic!("login failed: {other:?}"),
+    };
+    let mut headers2 = HeaderMap::new();
+    headers2.insert(
+        "x-panel-token",
+        HeaderValue::from_str(&login2.access_token).unwrap(),
+    );
+    let session2 = auth2
+        .authenticate_headers(&headers2)
+        .expect("authenticated");
+    match auth2
+        .change_password_at(ip, &session2, "wrong-current", "newpassword", now)
+        .unwrap()
+    {
+        ChangePasswordOutcome::InvalidCurrentPassword => {}
+        other => panic!("wrong current password must fail: {other:?}"),
+    }
+    match auth2
+        .change_password_at(ip, &session2, "longpassword", "newpassword", now + 1)
+        .unwrap()
+    {
+        ChangePasswordOutcome::Changed => {}
+        other => panic!("correct password change failed: {other:?}"),
+    }
+    match auth2.login_at(ip, "admin", "newpassword", now + 2).unwrap() {
+        LoginOutcome::Issued(_) => {}
+        other => panic!("successful change must clear the lockout: {other:?}"),
+    }
+
+    // The in-memory lockout table stays bounded and expires old entries.
+    let db3 = SqliteDbState::in_memory_for_test().unwrap();
+    let auth3 = AuthState::new(db3);
+    for index in 0..1200u32 {
+        let candidate = IpAddr::V4(Ipv4Addr::new(
+            10,
+            (index / 65536) as u8,
+            ((index / 256) % 256) as u8,
+            (index % 256) as u8,
+        ));
+        auth3.record_login_failure_for_test(candidate, now);
+    }
+    assert!(
+        auth3.lockout_entry_count() <= 1024,
+        "lockout map must stay bounded"
+    );
+    let fresh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    auth3.record_login_failure_for_test(fresh, now + 301);
+    assert_eq!(
+        auth3.lockout_entry_count(),
+        1,
+        "expired failures should be pruned before inserting new ones"
+    );
+}
+
+#[test]
 fn auth_setup_validates_input_and_rejects_duplicate() {
     let db = SqliteDbState::in_memory_for_test().unwrap();
     let auth = AuthState::new(db);
@@ -598,6 +762,7 @@ fn auth_setup_validates_input_and_rejects_duplicate() {
         other => panic!("duplicate setup must fail: {other:?}"),
     }
     match auth.change_password(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
         &auth.authenticate_headers(&{
             let mut headers = HeaderMap::new();
             let session = match auth.login(
@@ -1524,7 +1689,7 @@ async fn router_upload_download_asset_and_path_traversal_blocked() {
     );
     assert!(headers.get(CONTENT_DISPOSITION).is_none());
 
-    let png_path = server.data_dir.join("images").join("pic.png");
+    let png_path = server.data_dir.join("image").join("pic.png");
     std::fs::create_dir_all(png_path.parent().unwrap()).unwrap();
     std::fs::write(&png_path, [0x89_u8, b'P', b'N', b'G']).unwrap();
     let (status, headers, body) = send(
@@ -1568,7 +1733,7 @@ async fn router_upload_download_asset_and_path_traversal_blocked() {
         assert_eq!(body_json(&body)["code"], "forbidden");
     }
 
-    let directory_path = server.data_dir.join("images");
+    let directory_path = server.data_dir.join("image");
     let (status, _headers, body) = send(
         &server.router,
         request_builder(
@@ -1608,6 +1773,128 @@ async fn router_upload_download_asset_and_path_traversal_blocked() {
 
 fn encode_query_value(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+#[tokio::test]
+async fn router_download_and_asset_enforce_whitelist_and_sandbox_csp() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let session = setup_panel(&server).await;
+
+    let keys_dir = server.data_dir.join("plugins").join("keys");
+    std::fs::create_dir_all(&keys_dir).unwrap();
+    let master_key = keys_dir.join("master.key");
+    std::fs::write(&master_key, [7u8; 32]).unwrap();
+    let database_file = server.data_dir.join("ai-toolbox.db");
+    assert!(database_file.is_file());
+
+    for secret_path in [&master_key, &database_file] {
+        for endpoint in ["download", "asset"] {
+            let encoded = encode_query_value(&secret_path.to_string_lossy());
+            let (status, _headers, body) = send(
+                &server.router,
+                request_builder(Method::GET, &format!("/_rpc/{endpoint}?path={encoded}"))
+                    .header(COOKIE, &session.cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{endpoint} must reject {}",
+                secret_path.display()
+            );
+            assert_eq!(body_json(&body)["code"], "forbidden");
+        }
+    }
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, "/_rpc/download?path=plugins/keys/master.key")
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["code"], "forbidden");
+
+    let export_file = server.data_dir.join("tmp").join("exports").join("foo.json");
+    std::fs::write(&export_file, br#"{"ok":true}"#).unwrap();
+    let encoded_export = encode_query_value(&export_file.to_string_lossy());
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_rpc/download?path={encoded_export}"),
+        )
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), br#"{"ok":true}"#);
+    assert!(headers.get("content-security-policy").is_none());
+
+    for (name, content) in [
+        ("page.html", "<script>alert(1)</script>"),
+        ("icon.svg", "<svg></svg>"),
+    ] {
+        let asset_path = server.data_dir.join("tmp").join("exports").join(name);
+        std::fs::write(&asset_path, content).unwrap();
+        let encoded = encode_query_value(&asset_path.to_string_lossy());
+        let (status, headers, _body) = send(
+            &server.router,
+            request_builder(Method::GET, &format!("/_rpc/asset?path={encoded}"))
+                .header(COOKIE, &session.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("sandbox"),
+            "{name}"
+        );
+    }
+
+    let home_dir = server.data_dir.join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let skill_group_file = home_dir.join("skill-group-demo.json");
+    std::fs::write(&skill_group_file, "{}").unwrap();
+    let encoded_skill_group = encode_query_value(&skill_group_file.to_string_lossy());
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_rpc/asset?path={encoded_skill_group}"),
+        )
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "skill-group export file should be allowed");
+
+    let other_home_file = home_dir.join("other.json");
+    std::fs::write(&other_home_file, "{}").unwrap();
+    let encoded_other = encode_query_value(&other_home_file.to_string_lossy());
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_rpc/asset?path={encoded_other}"),
+        )
+        .header(COOKIE, &session.cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["code"], "forbidden");
 }
 
 #[tokio::test]
@@ -1771,6 +2058,97 @@ async fn router_plugin_pages_require_auth_and_preserve_headers() {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()),
         Some("9")
+    );
+}
+
+#[tokio::test]
+async fn router_plugin_page_csp_uses_explicit_external_origin() {
+    let server = TestServer::start(TestServerOptions {
+        public_url: Some("https://toolbox.example.com/".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let session = setup_panel(&server).await;
+    let page_dir = server.tempdir.path().join("plugin-page");
+    std::fs::create_dir_all(&page_dir).unwrap();
+    let entry = page_dir.join("index.html");
+    std::fs::write(&entry, "<h1>plugin page</h1>").unwrap();
+    let token = server
+        .plugin_manager
+        .page_server()
+        .register_page("plugin-a", "default", &entry, Some(4555))
+        .unwrap();
+    let path = format!("/_plugin/{token}/index.html");
+    let (status, headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, &path)
+            .header(COOKIE, &session.cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("page CSP header");
+    assert!(
+        csp.contains(&format!("https://toolbox.example.com/_plugin/{token}/")),
+        "{csp}"
+    );
+    assert!(!csp.contains("127.0.0.1/_plugin/"), "{csp}");
+
+    // Without AI_TOOLBOX_PUBLIC_URL the request Host and trusted proxy
+    // proto determine the explicit origin.
+    let server2 = TestServer::start(TestServerOptions {
+        trusted_proxies_raw: "127.0.0.1".to_string(),
+        ..Default::default()
+    })
+    .await;
+    let session2 = setup_panel(&server2).await;
+    let token2 = server2
+        .plugin_manager
+        .page_server()
+        .register_page("plugin-a", "default", &entry, None)
+        .unwrap();
+    let path2 = format!("/_plugin/{token2}/index.html");
+    let (status, headers, _body) = send(
+        &server2.router,
+        request_builder(Method::GET, &path2)
+            .header(COOKIE, &session2.cookie)
+            .header(http::header::HOST, "panel.example.com:8443")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("page CSP header");
+    assert!(
+        csp.contains(&format!("http://panel.example.com:8443/_plugin/{token2}/")),
+        "{csp}"
+    );
+
+    let (status, headers, _body) = send(
+        &server2.router,
+        request_builder(Method::GET, &path2)
+            .header(COOKIE, &session2.cookie)
+            .header(http::header::HOST, "toolbox.example.com")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("page CSP header");
+    assert!(
+        csp.contains(&format!("https://toolbox.example.com/_plugin/{token2}/")),
+        "{csp}"
     );
 }
 
@@ -1957,6 +2335,7 @@ fn gateway_path_classifier_matches_expected_prefixes() {
         "/kimi/v1/chat/completions",
         "/gemini/v1beta/models",
         "/claude-desktop/api/hello",
+        "/api/hello",
         "/antigravity/v1/models",
         "/workbuddy/v1",
         "/codebuddy/v1",
@@ -2120,6 +2499,70 @@ async fn single_port_gateway_proxy_routing_and_fail_closed_401() {
     );
     let payload = body_json(&body);
     assert_eq!(payload["error"], "invalid_api_key");
+
+    // Pre-auth runs before the 200 MB body buffer: an endless body stream is
+    // rejected immediately instead of hanging while axum reads it.
+    let pending_body =
+        futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+    let endless_request = request_builder(Method::POST, "/anthropic/v1/messages")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, "209715200")
+        .body(Body::from_stream(pending_body))
+        .unwrap();
+    let (status, _headers, rejected_body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send(
+            &server.router,
+            with_peer(endless_request, "203.0.113.10:5000"),
+        ),
+    )
+    .await
+    .expect("fail-closed pre-auth must answer before reading the request body");
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(&rejected_body)["error"], "invalid_api_key");
+
+    // A configured enabled key restores access even while the desktop
+    // api_key_auth_enabled switch is off.
+    let (_record, secret) = ai_toolbox_lib::plugins::api_keys::store::create_api_key(
+        &server.db,
+        ai_toolbox_lib::plugins::api_keys::types::CreatePluginApiKeyInput {
+            name: "server test key".to_string(),
+            remark: None,
+            allowed_channel_ids: None,
+            allowed_ips: None,
+            enabled: Some(true),
+        },
+    )
+    .expect("create plugin API key");
+    server
+        .plugin_manager
+        .api_keys()
+        .refresh(&server.db)
+        .expect("refresh plugin API keys");
+    let keyed_body = r#"{"model":"m","messages":[]}"#;
+    let keyed_request = request_builder(Method::POST, "/anthropic/v1/messages")
+        .header(CONTENT_TYPE, "application/json")
+        .header("Authorization", format!("Bearer {secret}"))
+        .header(CONTENT_LENGTH, keyed_body.len().to_string())
+        .body(Body::from(keyed_body))
+        .unwrap();
+    let (status, _headers, response_body) = send(
+        &server.router,
+        with_peer(keyed_request, "203.0.113.10:5000"),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "configured key must pass fail-closed pre-auth: {}",
+        String::from_utf8_lossy(&response_body)
+    );
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "configured key must pass fail-closed pre-auth: {}",
+        String::from_utf8_lossy(&response_body)
+    );
 
     // Loopback effective peers still bypass Fail-Closed.
     set_server_fail_closed(false);

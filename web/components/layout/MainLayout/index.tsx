@@ -31,7 +31,8 @@ import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import { MiniBrowserButton } from '@/features/mini-browser';
 import KeepAliveOutlet from '@/components/layout/KeepAliveOutlet';
 import { PAGE_ROUTES } from '@/app/routeConfig';
-import { getRouteChrome, matchRouteEntry, resolveInitialTabPath, shouldShowRouteAppHeader } from '@/app/routeMatching';
+import { getRouteChrome, matchRouteEntry, resolveEmptyCodingTabsFallbackPath, resolveInitialTabPath, shouldShowRouteAppHeader } from '@/app/routeMatching';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import styles from './styles.module.less';
 
 import OpencodeIcon from '@/assets/opencode.svg';
@@ -58,7 +59,13 @@ const TAB_ICONS: Record<string, string> = {
 };
 
 // macOS Overlay 模式需要为交通灯按钮预留空间，Windows/Linux 使用原生标题栏
-const DRAG_BAR_HEIGHT = platform() === 'windows' || platform() === 'linux' ? 0 : 28; // px
+// Docker/Web builds run inside a normal browser (even on macOS), so no drag
+// bar should reserve space there.
+const DRAG_BAR_HEIGHT = isWebRuntime()
+  ? 0
+  : platform() === 'windows' || platform() === 'linux'
+    ? 0
+    : 28; // px
 const HEADER_HEIGHT = 56; // px
 const CONTENT_TOP_OFFSET = DRAG_BAR_HEIGHT + HEADER_HEIGHT;
 
@@ -252,6 +259,50 @@ const MainLayout: React.FC = () => {
     }
     return subTabs[0]?.key || '';
   }, [isWorkbenchPage, location.pathname, subTabs]);
+
+  // When every coding sub-tab is hidden (the Docker default view), `/` and
+  // hidden coding routes have no tab to fall back to. Land on the first
+  // visible core standalone module instead of rendering a blank workspace.
+  const emptyCodingTabsRedirectRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (subTabs.length > 0) {
+      emptyCodingTabsRedirectRef.current = null;
+      return;
+    }
+    if (isStandalonePage || isWorkbenchPage) {
+      emptyCodingTabsRedirectRef.current = null;
+      return;
+    }
+    // A tray click still resolving owns the route, same as the redirect below.
+    if (trayNavigationPendingRef.current) {
+      return;
+    }
+    // The persisted tab may be a plugin custom tab that adds a sub-tab once
+    // its lookup settles; wait instead of jumping to the fallback route.
+    if (currentSubTab?.startsWith('tab:') && !pluginCustomTabsReady) {
+      return;
+    }
+    const fallbackPath = resolveEmptyCodingTabsFallbackPath(visibleTabs);
+    if (location.pathname === fallbackPath) {
+      return;
+    }
+    // Prevent a repeated redirect from the same source route if the target
+    // bounces back before this effect's state settles.
+    if (emptyCodingTabsRedirectRef.current === location.pathname) {
+      return;
+    }
+    emptyCodingTabsRedirectRef.current = location.pathname;
+    navigate(fallbackPath, { replace: true });
+  }, [
+    currentSubTab,
+    isStandalonePage,
+    isWorkbenchPage,
+    location.pathname,
+    navigate,
+    pluginCustomTabsReady,
+    subTabs.length,
+    visibleTabs,
+  ]);
 
   // Redirect to first visible tab when current path is a hidden coding tab
   React.useEffect(() => {

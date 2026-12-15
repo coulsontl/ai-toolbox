@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -32,6 +33,16 @@ const MASTER_KEY_ENV: &str = "AI_TOOLBOX_MASTER_KEY";
 const MASTER_KEY_LEN: usize = 32;
 const FILE_MAGIC: &[u8; 8] = b"AITBCR01";
 const FILE_AAD: &[u8] = b"ai-toolbox.credentials.v1";
+
+/// Serializes process-local read-modify-write cycles on the credential store
+/// so concurrent `set`/`delete` calls cannot lose each other's updates.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_store() -> MutexGuard<'static, ()> {
+    STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Persistent encrypted `key -> secret` store rooted at an app data directory.
 #[derive(Debug, Clone)]
@@ -77,6 +88,7 @@ impl FileCredentialStore {
 
     /// Insert or replace a secret and persist the encrypted store atomically.
     pub fn set(&self, key: &str, secret: &str) -> Result<(), String> {
+        let _guard = lock_store();
         let mut credentials = self.read_credentials()?.unwrap_or_default();
         credentials.insert(key.to_string(), secret.to_string());
         self.write_credentials(&credentials)
@@ -84,6 +96,7 @@ impl FileCredentialStore {
 
     /// Remove a secret. Missing store or key is a no-op.
     pub fn delete(&self, key: &str) -> Result<(), String> {
+        let _guard = lock_store();
         let Some(mut credentials) = self.read_credentials()? else {
             return Ok(());
         };
@@ -234,15 +247,26 @@ fn decode_key_file(path: &Path, bytes: &[u8]) -> Result<[u8; MASTER_KEY_LEN], St
 }
 
 fn create_master_key_file(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid credential master key path {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
 
     let mut key = [0u8; MASTER_KEY_LEN];
     SystemRandom::new()
         .fill(&mut key)
         .map_err(|_| "Failed to generate credential master key".to_string())?;
+
+    let mut suffix = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut suffix)
+        .map_err(|_| "Failed to generate temporary master key name".to_string())?;
+    let temp_path = parent.join(format!(
+        ".master-key-{}-{}.tmp",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
 
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -252,23 +276,27 @@ fn create_master_key_file(path: &Path) -> Result<(), String> {
         options.mode(0o600);
     }
 
-    match options.open(path) {
-        Ok(mut file) => file
-            .write_all(&key)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| {
-                format!(
-                    "Failed to write credential master key {}: {error}",
-                    path.display()
-                )
-            }),
-        // Another process created the key first; its key is the source of truth.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(format!(
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+        drop(file);
+        // hard_link publishes the fully-written file atomically and refuses
+        // to replace an existing key, so concurrent processes agree on the
+        // first writer's key.
+        match fs::hard_link(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    })();
+    let _ = fs::remove_file(&temp_path);
+    write_result.map_err(|error| {
+        format!(
             "Failed to create credential master key {}: {error}",
             path.display()
-        )),
-    }
+        )
+    })
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -474,6 +502,34 @@ mod tests {
         bad_nonce[FILE_MAGIC.len()] ^= 0x80;
         fs::write(&path, &bad_nonce).unwrap();
         assert!(store.get("secret").is_err());
+    }
+
+    #[test]
+    fn concurrent_sets_do_not_lose_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let data_dir = data_dir.clone();
+                std::thread::spawn(move || {
+                    let store = FileCredentialStore::with_env_master_key(data_dir, None);
+                    for round in 0..10 {
+                        let key = format!("key-{index}-{round}");
+                        store.set(&key, "value").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let store = FileCredentialStore::with_env_master_key(data_dir, None);
+        for index in 0..8 {
+            for round in 0..10 {
+                let key = format!("key-{index}-{round}");
+                assert_eq!(store.get(&key).unwrap().as_deref(), Some("value"), "{key}");
+            }
+        }
     }
 
     #[cfg(unix)]

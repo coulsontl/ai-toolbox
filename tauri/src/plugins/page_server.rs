@@ -309,7 +309,7 @@ impl PluginPageServer {
     }
 
     async fn handle_request(&self, request: &HttpRequest) -> PageServerHttpResponse {
-        self.handle_http_request(&request.method, &request.target)
+        self.handle_http_request(&request.method, &request.target, None)
             .await
     }
 
@@ -318,10 +318,16 @@ impl PluginPageServer {
     /// Shared by the desktop loopback listener and the headless single-port
     /// server: performs token validation, path canonicalization, MIME lookup,
     /// CSP construction and the embedded `page_bridge.js` response.
+    ///
+    /// `external_origin` is the browser-visible origin (`https://host` or
+    /// `http://host`) for headless builds, where the page is embedded in a
+    /// sandboxed iframe rather than served by the desktop loopback listener.
+    /// Desktop callers pass `None` and use the loopback listener address.
     pub async fn handle_http_request(
         &self,
         method: &str,
         raw_path: &str,
+        external_origin: Option<&str>,
     ) -> PageServerHttpResponse {
         if method != "GET" && method != "HEAD" {
             return PageServerHttpResponse::text(405, "Method Not Allowed").with_allow_get();
@@ -396,7 +402,12 @@ impl PluginPageServer {
             Err(_) => return PageServerHttpResponse::text(404, "Not Found"),
         };
         let csp = if is_html(&canonical) {
-            let origin = self.origin_prefix(token).unwrap_or_default();
+            let origin = external_origin
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("{}/_plugin/{token}/", value.trim_end_matches('/')))
+                .or_else(|| self.origin_prefix(token))
+                .unwrap_or_default();
             Some(html_csp(route.service_port, &origin))
         } else if is_svg(&canonical) {
             Some(SVG_CSP.to_string())
@@ -717,6 +728,31 @@ mod tests {
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
         assert!(head.headers.contains("Content-Length: 58"));
+    }
+
+    #[tokio::test]
+    async fn headless_external_origin_replaces_loopback_origin_in_html_csp() {
+        let (_root, entry) = page_fixture();
+        let server = Arc::new(PluginPageServer::new());
+        let token = server
+            .register_page("plugin-a", "default", &entry, None)
+            .unwrap();
+        let response = server
+            .handle_http_request(
+                "GET",
+                &format!("/_plugin/{token}/index.html"),
+                Some("https://toolbox.example.com/"),
+            )
+            .await;
+        assert_eq!(response.status, 200);
+        let csp = response.csp.expect("HTML page must carry a CSP");
+        assert!(
+            csp.contains(&format!(
+                "https://toolbox.example.com/_plugin/{token}/"
+            )),
+            "{csp}"
+        );
+        assert!(!csp.contains("127.0.0.1"), "{csp}");
     }
 
     #[tokio::test]

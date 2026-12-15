@@ -9,6 +9,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import { isWebRuntime } from '../platform/runtimeCapabilities';
 import type { BackupCustomEntry, BackupFileFilterRule } from './settingsApi';
 
 /**
@@ -176,7 +177,9 @@ export interface BackupSettingsSaveOutcome {
  * @returns The full path of the created backup file
  */
 export const backupDatabase = async (backupPath: string): Promise<string> => {
-  if (!backupPath) {
+  // In the web/server runtime an empty path lets the backend use its default
+  // data-directory backups folder.
+  if (!backupPath && !isWebRuntime()) {
     throw new Error('Backup path is not configured');
   }
 

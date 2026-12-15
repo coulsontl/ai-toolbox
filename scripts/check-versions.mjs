@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Verifies that the rolling beta version reached every manifest the build
- * consumes: tauri.conf.json, the Cargo manifests + lockfile entries for the
- * desktop crate (`tauri/Cargo.toml`), the headless server crate
+ * consumes: package.json (scripts and pnpm workspace), tauri.conf.json, the
+ * Cargo manifests + lockfile entries for the desktop crate
+ * (`tauri/Cargo.toml`), the headless server crate
  * (`tauri/crates/server/Cargo.toml`), the proc-macro crate
  * (`tauri/crates/rpc-macros/Cargo.toml`) and the `aitoolbox` CLI crate
  * (`cli/Cargo.toml` + `cli/Cargo.lock`).
@@ -72,11 +73,13 @@ export function readCargoLockVersion(content, packageName) {
 
 /** Collects the version each consumer of the injected version reports. */
 export async function collectVersions(root) {
+  const packageJson = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
   const tauriConfig = JSON.parse(
     await readFile(path.join(root, 'tauri', 'tauri.conf.json'), 'utf8'),
   );
   const tauriLockContent = await readFile(path.join(root, 'tauri', 'Cargo.lock'), 'utf8');
   return {
+    'package.json': packageJson.version,
     'tauri/tauri.conf.json': tauriConfig.version,
     'tauri/Cargo.toml': readCargoTomlVersion(
       await readFile(path.join(root, 'tauri', 'Cargo.toml'), 'utf8'),

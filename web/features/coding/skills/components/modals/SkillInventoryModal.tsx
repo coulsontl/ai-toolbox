@@ -3,6 +3,8 @@ import { Button, Space, message, Modal } from 'antd';
 import { CheckOutlined, DownloadOutlined, FileSearchOutlined, FolderOpenOutlined, RobotOutlined } from '@ant-design/icons';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
+import { triggerFileDownload } from '@/platform/web-shim/download';
 import * as api from '../../services/skillsApi';
 import type { SkillInventoryPreview } from '../../types';
 import styles from './SkillInventoryModal.module.less';
@@ -33,6 +35,9 @@ export const SkillInventoryModal: React.FC<SkillInventoryModalProps> = ({ open, 
     try {
       const path = await api.exportSkillInventoryFile();
       setExportPath(path);
+      if (isWebRuntime() && path.trim()) {
+        triggerFileDownload(path);
+      }
       message.success(t('skills.inventory.exportSuccess', { path }));
       return path;
     } catch (error) {
@@ -50,6 +55,9 @@ export const SkillInventoryModal: React.FC<SkillInventoryModalProps> = ({ open, 
       if (!currentExportPath.trim()) {
         currentExportPath = await api.exportSkillInventoryFile();
         setExportPath(currentExportPath);
+        if (isWebRuntime() && currentExportPath.trim()) {
+          triggerFileDownload(currentExportPath);
+        }
       }
       const prompt = t('skills.inventory.agentPromptText', { path: currentExportPath });
       await navigator.clipboard.writeText(prompt);

@@ -70,7 +70,6 @@ RUN if [ "$TARGETARCH" = "arm64" ] && [ "$BUILDARCH" = "amd64" ]; then \
     fi
 
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
     CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
 
 # Unified build script: native build for amd64/amd64 and arm64/arm64, cross
@@ -103,6 +102,8 @@ RUN mkdir -p tauri/src tauri/crates/rpc-macros/src tauri/crates/server/src cli/s
     && printf 'fn main() {}\n' > tauri/src/main.rs \
     && : > tauri/crates/rpc-macros/src/lib.rs \
     && printf 'fn main() {}\n' > tauri/crates/server/src/main.rs \
+    && : > tauri/crates/server/src/lib.rs \
+    && printf 'fn main() {}\n' > tauri/build.rs \
     && printf 'fn main() {}\n' > cli/src/main.rs
 RUN /build/cargo-build.sh
 
@@ -115,6 +116,8 @@ RUN /build/cargo-build.sh
 # COPY preserves source mtimes older than the stub artifacts, so touch the
 # real sources before rebuilding; otherwise cargo can skip the recompilation.
 COPY tauri/src/ tauri/src/
+COPY tauri/crates/rpc-macros/src/ tauri/crates/rpc-macros/src/
+COPY tauri/crates/server/src/ tauri/crates/server/src/
 COPY tauri/build.rs tauri/
 COPY tauri/resources/ tauri/resources/
 COPY tauri/tauri.conf.json tauri/

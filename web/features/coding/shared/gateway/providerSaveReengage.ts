@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { isWebRuntime } from '../../../../platform/runtimeCapabilities';
 import type { GatewayAggregateNamingMode } from '@/services';
 import {
   canReplaySubagentExposureSelection,
@@ -185,11 +186,13 @@ export const saveProviderWithGatewayReengage = async <TResult, TStatus>({
   };
 
   // The web-only preview and the unit-test runner have no Tauri host. Keep the
-  // callback path there; every real desktop build has `__TAURI_INTERNALS__` and
-  // takes the backend-owned path.
+  // callback path there; every real desktop build has `__TAURI_INTERNALS__`,
+  // and the Docker server build maps the same backend RPC surface through its
+  // web shim, so both take the backend-owned path.
   const hasTauriHost =
     typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-  if (gatewayCliKey && hasTauriHost) {
+  const hasBackendHost = hasTauriHost || isWebRuntime();
+  if (gatewayCliKey && hasBackendHost) {
     return gatewayMode === 'aggregate'
       ? runGatewayAggregateMutation(saveWithBackendReattach)
       : saveWithBackendReattach();

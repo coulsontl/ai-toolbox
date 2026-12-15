@@ -1,6 +1,7 @@
 import React from 'react';
 import { App } from 'antd';
 import { DEEP_LINK_IMPORT_COMPLETED } from '@/constants/configEvents';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import { getProviderShareDefaults } from '@/services/deeplinkApi';
 import type { ProviderShareApp, ShareableProvider } from '@/features/shared/deepLink/providerTransfer';
 import ShareProviderModal from './ShareProviderModal';
@@ -21,6 +22,11 @@ export function useProviderSharing(sourceApp: ProviderShareApp, onImported: () =
     return () => window.removeEventListener(DEEP_LINK_IMPORT_COMPLETED, refresh);
   }, [sourceApp]);
   const shareProvider = async (selected: ShareableProvider) => {
+    // Desktop deep-link sharing produces `aitoolbox://` links that only a
+    // locally installed app can open; skip it in the Docker/Web runtime.
+    if (isWebRuntime()) {
+      return;
+    }
     const attempt = ++shareAttempt.current;
     if (selected.id && ['opencode', 'openclaw', 'pi', 'omp', 'hermes', 'dsh'].includes(sourceApp)) {
       try {
@@ -37,6 +43,8 @@ export function useProviderSharing(sourceApp: ProviderShareApp, onImported: () =
   React.useEffect(() => () => { shareAttempt.current += 1; }, []);
   return {
     shareProvider,
-    shareModal: <ShareProviderModal open={provider !== null} sourceApp={sourceApp} provider={provider} onClose={() => { shareAttempt.current += 1; setProvider(null); }} />,
+    shareModal: isWebRuntime()
+      ? null
+      : <ShareProviderModal open={provider !== null} sourceApp={sourceApp} provider={provider} onClose={() => { shareAttempt.current += 1; setProvider(null); }} />,
   };
 }

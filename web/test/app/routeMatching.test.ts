@@ -7,6 +7,7 @@ import {
   getRouteScrollKey,
   matchRouteEntry,
   normalizeRouteChrome,
+  resolveEmptyCodingTabsFallbackPath,
   resolveInitialTabPath,
   shouldShowRouteAppHeader,
 } from '../../app/routeMatching.ts';
@@ -66,6 +67,34 @@ test('resolveInitialTabPath falls back when the saved tab is missing or hidden',
     resolveInitialTabPath('/index.html', RESTORE_ROUTES, RESTORE_SUB_TABS, undefined),
     null,
   );
+});
+
+test('resolveEmptyCodingTabsFallbackPath picks the first visible core module and falls back to settings', () => {
+  assert.equal(
+    resolveEmptyCodingTabsFallbackPath(['skills', 'gateway', 'plugins']),
+    '/gateway',
+  );
+  assert.equal(
+    resolveEmptyCodingTabsFallbackPath(['skills', 'plugins', 'mcp']),
+    '/plugins',
+  );
+  assert.equal(
+    resolveEmptyCodingTabsFallbackPath(['mcp', 'skills', 'image']),
+    '/skills',
+  );
+  assert.equal(
+    resolveEmptyCodingTabsFallbackPath(['image', 'mcp']),
+    '/mcp',
+  );
+  assert.equal(
+    resolveEmptyCodingTabsFallbackPath(['ssh', 'image']),
+    '/images',
+  );
+  assert.equal(
+    resolveEmptyCodingTabsFallbackPath(['ssh', 'wsl']),
+    '/settings',
+  );
+  assert.equal(resolveEmptyCodingTabsFallbackPath([]), '/settings');
 });
 
 test('matchRouteEntry returns the longest route match', () => {

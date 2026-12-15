@@ -3076,7 +3076,7 @@ mod tests {
             assert_eq!(
                 manager
                     .page_server()
-                    .handle_http_request("GET", &session.url)
+                    .handle_http_request("GET", &session.url, None)
                     .await
                     .status,
                 200
@@ -3085,7 +3085,7 @@ mod tests {
             assert_eq!(
                 manager
                     .page_server()
-                    .handle_http_request("GET", &session.url)
+                    .handle_http_request("GET", &session.url, None)
                     .await
                     .status,
                 404

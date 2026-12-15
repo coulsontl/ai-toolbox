@@ -10,6 +10,7 @@ import ControlApiApprovalModal from '@/components/common/ControlApiApprovalModal
 import { useDeepLinkImport } from '@/features/shared/deepLink/useDeepLinkImport';
 import type { DeepLinkErrorPayload } from '@/services/deeplinkApi';
 import { useAppStore, useSettingsStore } from '@/stores';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { useThemeStore } from '@/stores/themeStore';
 import {
@@ -47,7 +48,7 @@ const antdLocales = {
  * The hook marks the frontend listener ready and drains a cold-start pending
  * request after the listeners are attached.
  */
-const DeepLinkImportMount: React.FC = () => {
+const DeepLinkImportMountContent: React.FC = () => {
   const { message } = App.useApp();
 
   const onError = React.useCallback(
@@ -60,6 +61,16 @@ const DeepLinkImportMount: React.FC = () => {
   const { request, dismiss } = useDeepLinkImport(onError);
 
   return <DeepLinkImportDialog request={request} onDismiss={dismiss} />;
+};
+
+const DeepLinkImportMount: React.FC = () => {
+  // `aitoolbox://` deep links only exist on the desktop host; the Docker/Web
+  // build has no pending request to drain and must not invoke the desktop-only
+  // listener-ready command on startup.
+  if (isWebRuntime()) {
+    return null;
+  }
+  return <DeepLinkImportMountContent />;
 };
 
 const AppInitializer: React.FC<{ children: React.ReactNode }> = ({ children }) => {

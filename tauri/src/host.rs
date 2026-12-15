@@ -55,6 +55,10 @@ pub struct RuntimeCapabilities {
     pub supports_local_cli_takeover: bool,
     pub default_hide_local_cli_tabs: bool,
     pub public_url: Option<String>,
+    /// Server-side directory for `dialog.save()` export staging files. Desktop
+    /// builds use native save dialogs and leave this `None`.
+    #[serde(default)]
+    pub export_staging_dir: Option<String>,
     pub app_version: String,
     pub os: String,
     pub arch: String,
@@ -77,6 +81,7 @@ impl RuntimeCapabilities {
             supports_local_cli_takeover: true,
             default_hide_local_cli_tabs: false,
             public_url: None,
+            export_staging_dir: None,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -563,6 +568,7 @@ mod tests {
         assert!(capabilities.supports_local_cli_takeover);
         assert!(!capabilities.default_hide_local_cli_tabs);
         assert_eq!(capabilities.public_url, None);
+        assert_eq!(capabilities.export_staging_dir, None);
         assert_eq!(capabilities.app_version, env!("CARGO_PKG_VERSION"));
 
         let value = serde_json::to_value(&capabilities).unwrap();
@@ -571,6 +577,7 @@ mod tests {
         assert_eq!(value["supportsTray"], json!(true));
         assert_eq!(value["supportsWsl"], json!(cfg!(target_os = "windows")));
         assert_eq!(value["publicUrl"], serde_json::Value::Null);
+        assert_eq!(value["exportStagingDir"], serde_json::Value::Null);
         assert_eq!(value["os"], json!(std::env::consts::OS));
         assert_eq!(value["arch"], json!(std::env::consts::ARCH));
     }

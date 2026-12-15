@@ -182,6 +182,16 @@ impl ApiKeyRuntime {
         self.auth_enabled.load(Ordering::Acquire)
     }
 
+    /// Whether at least one enabled API key is loaded. Server Fail-Closed mode
+    /// treats the first enabled key as sufficient authentication even while
+    /// the desktop `api_key_auth_enabled` switch is still off.
+    pub fn has_enabled_key(&self) -> bool {
+        match self.keys_by_secret.read() {
+            Ok(guard) => guard.values().any(|key| key.enabled),
+            Err(_) => false,
+        }
+    }
+
     /// Authenticate one request.
     ///
     /// `Ok(None)` means authentication is disabled. When it is enabled a
@@ -196,6 +206,19 @@ impl ApiKeyRuntime {
         if !self.auth_enabled.load(Ordering::Acquire) {
             return Ok(None);
         }
+        self.authenticate_configured_key(headers, query).map(Some)
+    }
+
+    /// Authenticate one request against the configured key table regardless of
+    /// the desktop `api_key_auth_enabled` switch.
+    ///
+    /// Server Fail-Closed mode uses this so creating and enabling a key is
+    /// enough to restore service without also toggling the desktop switch.
+    pub fn authenticate_configured_key(
+        &self,
+        headers: &[(String, String)],
+        query: Option<&str>,
+    ) -> Result<AuthenticatedApiKey, ApiKeyAuthError> {
         let Some(secret) = extract_api_key_from_request(headers, query) else {
             return Err(ApiKeyAuthError::InvalidOrMissing);
         };
@@ -203,7 +226,7 @@ impl ApiKeyRuntime {
             return Err(ApiKeyAuthError::InvalidOrMissing);
         };
         match guard.get(&secret) {
-            Some(key) if key.enabled => Ok(Some(key.clone())),
+            Some(key) if key.enabled => Ok(key.clone()),
             _ => Err(ApiKeyAuthError::InvalidOrMissing),
         }
     }
@@ -447,6 +470,63 @@ mod tests {
         assert!(
             key.allows_ip("203.0.113.9".parse().unwrap()),
             "a key without an allowlist accepts any address"
+        );
+    }
+
+    #[test]
+    fn configured_key_authentication_ignores_the_desktop_switch() {
+        let runtime = ApiKeyRuntime::new();
+        assert!(!runtime.has_enabled_key());
+        runtime.keys_by_secret.write().unwrap().insert(
+            "sk-atb-enabled".to_string(),
+            AuthenticatedApiKey {
+                id: "key-1".to_string(),
+                name: "Enabled".to_string(),
+                enabled: true,
+                allowed_channel_ids: HashSet::new(),
+                allowed_ips: IpAllowlist::default(),
+            },
+        );
+        runtime.keys_by_secret.write().unwrap().insert(
+            "sk-atb-disabled".to_string(),
+            AuthenticatedApiKey {
+                id: "key-2".to_string(),
+                name: "Disabled".to_string(),
+                enabled: false,
+                allowed_channel_ids: HashSet::new(),
+                allowed_ips: IpAllowlist::default(),
+            },
+        );
+        assert!(runtime.has_enabled_key());
+        assert!(!runtime.auth_enabled());
+
+        // The desktop-facing methods still short-circuit while the switch is
+        // off, so desktop behavior does not change.
+        assert_eq!(
+            runtime.authenticate(
+                &headers(&[("authorization", "Bearer sk-atb-enabled")]),
+                None,
+            ),
+            Ok(None)
+        );
+        // Server Fail-Closed uses the configured key table directly.
+        let key = runtime
+            .authenticate_configured_key(
+                &headers(&[("authorization", "Bearer sk-atb-enabled")]),
+                None,
+            )
+            .expect("configured key");
+        assert_eq!(key.id, "key-1");
+        assert_eq!(
+            runtime.authenticate_configured_key(
+                &headers(&[("authorization", "Bearer sk-atb-disabled")]),
+                None,
+            ),
+            Err(ApiKeyAuthError::InvalidOrMissing)
+        );
+        assert_eq!(
+            runtime.authenticate_configured_key(&headers(&[]), None),
+            Err(ApiKeyAuthError::InvalidOrMissing)
         );
     }
 

@@ -9,6 +9,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
+import { isWebRuntime } from '../platform/runtimeCapabilities';
 import type { ProviderShareApp, SharedConnectionFields } from '../features/shared/deepLink/providerTransfer';
 
 /** The app targeted by the deep link. */
@@ -70,8 +71,20 @@ export interface DeepLinkImportPreview {
 export const previewDeepLinkImport = (request: DeepLinkImportRequest) =>
   invoke<DeepLinkImportPreview>('preview_deeplink_import', { request });
 
-export const getProviderShareDefaults = (sourceApp: ProviderShareApp, providerId: string) =>
-  invoke<SharedConnectionFields & { credentialUnavailable: boolean }>('get_provider_share_defaults', { sourceApp, providerId });
+export const getProviderShareDefaults = async (
+  sourceApp: ProviderShareApp,
+  providerId: string,
+): Promise<SharedConnectionFields & { credentialUnavailable: boolean }> => {
+  // Deep-link sharing is a desktop concept; web hosts have no Tauri server
+  // listening for `aitoolbox://` URLs, so return empty defaults.
+  if (isWebRuntime()) {
+    return { credentialUnavailable: false };
+  }
+  return await invoke<SharedConnectionFields & { credentialUnavailable: boolean }>(
+    'get_provider_share_defaults',
+    { sourceApp, providerId },
+  );
+};
 
 /**
  * Tell the backend that the frontend listener is attached and drain the latest
@@ -79,6 +92,9 @@ export const getProviderShareDefaults = (sourceApp: ProviderShareApp, providerId
  */
 export const markDeepLinkFrontendReady =
   async (): Promise<DeepLinkImportRequest | null> => {
+    if (isWebRuntime()) {
+      return null;
+    }
     return await invoke<DeepLinkImportRequest | null>('mark_deeplink_frontend_ready');
   };
 

@@ -1744,7 +1744,7 @@ fn server_fail_closed_error(status: u16, error: &str, message: &str) -> DebugHtt
 fn is_unauthenticated_probe_request(request: &DebugHttpRequest) -> bool {
     let (path, _) = split_request_target(&request.path);
     if path == "/health" {
-        return true;
+        return matches!(request.method.as_str(), "GET" | "HEAD");
     }
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return false;
@@ -1762,6 +1762,19 @@ fn is_unauthenticated_probe_request(request: &DebugHttpRequest) -> bool {
     match_gateway_route(&request.path).is_some_and(|route| {
         is_cli_route_probe(request, &route) || is_gateway_hello_probe(request, &route)
     })
+}
+
+/// Check whether a method and request target (path plus optional query) is an
+/// unauthenticated probe exempt from server fail-closed authentication.
+pub(super) fn is_unauthenticated_probe_for(method: &str, request_target: &str) -> bool {
+    let request = DebugHttpRequest {
+        id: 0,
+        method: method.to_string(),
+        path: request_target.to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    is_unauthenticated_probe_request(&request)
 }
 
 /// Server-mode guard for every non-local gateway request.
@@ -1806,17 +1819,10 @@ pub(super) fn authorize_server_fail_closed_request_with_mode(
         ));
     };
     let api_keys = manager.api_keys();
-    if !api_keys.auth_enabled() {
-        return Err(server_fail_closed_error(
-            401,
-            "invalid_api_key",
-            invalid_key_message,
-        ));
-    }
     let (_, query) = split_request_target(&request.path);
-    let key = match api_keys.authenticate(&request.headers, query.as_deref()) {
-        Ok(Some(key)) => key,
-        Ok(None) | Err(_) => {
+    let key = match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
+        Ok(key) => key,
+        Err(_) => {
             return Err(server_fail_closed_error(
                 401,
                 "invalid_api_key",
@@ -2427,6 +2433,61 @@ fn provider_backs_model_route_target(
             .is_some_and(|reference| reference.provider_id == target.provider_id)
 }
 
+/// The plugin tools MCP server exposes every channel's tools at once, so a
+/// channel-scoped API key must not reach it. Only an unrestricted global key
+/// (empty `allowed_channel_ids`) may call `/mcp/plugins` while key
+/// authentication or server fail-closed mode is active.
+fn plugin_tools_mcp_channel_forbidden_response() -> DebugHttpResponse {
+    let mut response = json_response(
+        403,
+        "Forbidden",
+        json!({
+            "error": "api_key_channel_forbidden",
+            "message": "This API key is not allowed to access all channels.",
+        }),
+        "plugin-tools-mcp",
+        None,
+        "plugin tools MCP endpoint rejected a channel-scoped API key",
+    );
+    response.error_category = Some("api_key_channel_forbidden".to_string());
+    response
+}
+
+pub(super) fn authorize_plugin_tools_mcp_key_scope(
+    request: &DebugHttpRequest,
+    context: &GatewayRuntimeContext,
+    fail_closed: bool,
+) -> Result<(), DebugHttpResponse> {
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return Ok(());
+    };
+    let api_keys = manager.api_keys();
+    if !api_keys.auth_enabled() && !fail_closed {
+        return Ok(());
+    }
+    let (_, query) = split_request_target(&request.path);
+    let key = match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
+        Ok(key) => key,
+        Err(_) => {
+            return Err(json_response(
+                401,
+                "Unauthorized",
+                json!({
+                    "error": "invalid_api_key",
+                    "message": "A valid plugin API key is required for this endpoint.",
+                }),
+                "plugin-tools-mcp",
+                None,
+                "plugin tools MCP endpoint requested with a missing or invalid API key",
+            ));
+        }
+    };
+    if !key.allowed_channel_ids.is_empty() {
+        return Err(plugin_tools_mcp_channel_forbidden_response());
+    }
+    Ok(())
+}
+
 /// Answer `/mcp/plugins` (and its Magpie alias) in-process. The plugin tools
 /// MCP server speaks Streamable HTTP JSON-RPC; nothing here reaches a
 /// provider or counts tokens.
@@ -2451,6 +2512,13 @@ async fn route_plugin_tools_mcp(
             None,
             "plugin tools MCP server rejected a non-loopback connection",
         );
+    }
+    if let Err(response) = authorize_plugin_tools_mcp_key_scope(
+        request,
+        context,
+        super::server_fail_closed(),
+    ) {
+        return response;
     }
     let Some(manager) = context.plugin_manager.as_ref() else {
         return json_response(
@@ -2572,24 +2640,28 @@ fn authenticate_plugin_api_key(
     if plugin_route.allow_gateway_host_token && is_trusted_gateway_host_request(request, options) {
         return Ok(None);
     }
-    let auth_key = match manager
-        .api_keys()
-        .authenticate(&request.headers, plugin_route.query.as_deref())
-    {
-        Ok(key) => key,
-        Err(_) => {
-            return Err(json_response(
-                401,
-                "Unauthorized",
-                json!({
-                    "error": "invalid_api_key",
-                    "message": "A valid plugin API key is required for this endpoint.",
-                }),
-                route.route_name,
-                None,
-                "plugin API key authentication failed",
-            ));
+    let api_keys = manager.api_keys();
+    let require_configured_key = api_keys.auth_enabled()
+        || (!options.is_loopback_peer && super::server_fail_closed());
+    let auth_key = if require_configured_key {
+        match api_keys.authenticate_configured_key(&request.headers, plugin_route.query.as_deref()) {
+            Ok(key) => Some(key),
+            Err(_) => {
+                return Err(json_response(
+                    401,
+                    "Unauthorized",
+                    json!({
+                        "error": "invalid_api_key",
+                        "message": "A valid plugin API key is required for this endpoint.",
+                    }),
+                    route.route_name,
+                    None,
+                    "plugin API key authentication failed",
+                ));
+            }
         }
+    } else {
+        None
     };
     if let Some(key) = auth_key.as_ref() {
         // The model router fans out over its own targets, which are filtered
@@ -2658,7 +2730,7 @@ async fn route_plugin_request(
             );
         };
         let api_keys = manager.api_keys();
-        if !api_keys.auth_enabled() {
+        if !api_keys.auth_enabled() && !super::server_fail_closed() {
             return plugin_denied_response(
                 &route,
                 "remote_auth_required",
@@ -2976,7 +3048,7 @@ fn authorize_magpie_compat_request(
             ));
         };
         let api_keys = manager.api_keys();
-        if !api_keys.auth_enabled() {
+        if !api_keys.auth_enabled() && !super::server_fail_closed() {
             return Err(magpie_error_response(
                 403,
                 "remote_auth_required",
@@ -2999,18 +3071,26 @@ fn authorize_magpie_compat_request(
     if is_trusted_gateway_host_request(request, options) {
         return Ok(None);
     }
+    let api_keys = manager.api_keys();
+    let require_configured_key = api_keys.auth_enabled()
+        || (!options.is_loopback_peer && super::server_fail_closed());
     let (_, query) = split_request_target(&request.path);
-    let auth_key = manager
-        .api_keys()
-        .authenticate(&request.headers, query.as_deref())
-        .map_err(|_| {
-            magpie_error_response(
-                401,
-                "invalid_api_key",
-                "A valid plugin API key is required for this endpoint.",
-                None,
-            )
-        })?;
+    let auth_key = if require_configured_key {
+        Some(
+            api_keys
+                .authenticate_configured_key(&request.headers, query.as_deref())
+                .map_err(|_| {
+                    magpie_error_response(
+                        401,
+                        "invalid_api_key",
+                        "A valid plugin API key is required for this endpoint.",
+                        None,
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     if !options.is_loopback_peer {
         if let Some(key) = auth_key.as_ref() {
             if !key.allowed_ips.is_empty() && !options.peer_ip.is_some_and(|ip| key.allows_ip(ip)) {

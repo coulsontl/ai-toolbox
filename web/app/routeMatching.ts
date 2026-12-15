@@ -22,6 +22,27 @@ export interface TabPathEntry {
   path: string;
 }
 
+const EMPTY_CODING_TABS_FALLBACK_ROUTES: ReadonlyArray<{ tabKey: string; path: string }> = [
+  { tabKey: 'gateway', path: '/gateway' },
+  { tabKey: 'plugins', path: '/plugins' },
+  { tabKey: 'skills', path: '/skills' },
+  { tabKey: 'mcp', path: '/mcp' },
+  { tabKey: 'image', path: '/images' },
+];
+
+/**
+ * Resolve the landing route when no coding sub-tab is visible (the Docker /
+ * server default view hides every local CLI tab). Picks the first visible core
+ * standalone module in priority order, falling back to Settings.
+ */
+export function resolveEmptyCodingTabsFallbackPath(
+  visibleTabs: ReadonlyArray<string>,
+): string {
+  const match = EMPTY_CODING_TABS_FALLBACK_ROUTES.find((candidate) =>
+    visibleTabs.includes(candidate.tabKey));
+  return match?.path ?? '/settings';
+}
+
 /**
  * Resolve the coding tab to restore on a cold boot.
  *

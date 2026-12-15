@@ -94,6 +94,7 @@ const AdminAccountSection: React.FC = () => {
             value={currentPassword}
             onChange={(event) => setCurrentPassword(event.target.value)}
             placeholder={t('auth.admin.currentPasswordPlaceholder')}
+            aria-label={t('auth.admin.currentPasswordPlaceholder')}
             autoComplete="current-password"
             disabled={submitting}
           />
@@ -101,6 +102,7 @@ const AdminAccountSection: React.FC = () => {
             value={newPassword}
             onChange={(event) => setNewPassword(event.target.value)}
             placeholder={t('auth.admin.newPasswordPlaceholder')}
+            aria-label={t('auth.admin.newPasswordPlaceholder')}
             autoComplete="new-password"
             disabled={submitting}
           />
@@ -108,6 +110,7 @@ const AdminAccountSection: React.FC = () => {
             value={confirmPassword}
             onChange={(event) => setConfirmPassword(event.target.value)}
             placeholder={t('auth.admin.confirmPasswordPlaceholder')}
+            aria-label={t('auth.admin.confirmPasswordPlaceholder')}
             autoComplete="new-password"
             disabled={submitting}
           />

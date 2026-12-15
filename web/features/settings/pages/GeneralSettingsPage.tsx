@@ -101,6 +101,8 @@ import {
   resolveUpdateMirrorSelectValue,
 } from '@/utils/updateGithubMirror';
 import { restartApp } from '@/services/settingsApi';
+import { isWebRuntime } from '@/platform/runtimeCapabilities';
+import { triggerFileDownload } from '@/platform/web-shim/download';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import {
   buildCodingTabOrder,
@@ -204,6 +206,40 @@ const buildRestoreSuccessContent = (
     ) : null}
   </div>
 );
+
+const joinDirectoryPath = (directory: string, segment: string): string => {
+  const trimmed = directory.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) {
+    return segment;
+  }
+  const separator = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
+  return `${trimmed}${separator}${segment}`;
+};
+
+/**
+ * Default local backup folder for Docker/Web hosts when the user has not
+ * configured one: `<data_dir>/backups`, derived from the loaded data-dir info
+ * or the export staging directory when available. Empty means "let the backend
+ * fall back to its own default".
+ */
+const resolveDefaultWebBackupDir = (
+  dataDirInfo: AppDataDirInfo | null,
+  exportStagingDir?: string | null,
+): string => {
+  const effectiveDataDir = dataDirInfo?.effective?.trim();
+  if (effectiveDataDir) {
+    return joinDirectoryPath(effectiveDataDir, 'backups');
+  }
+  const stagingDir = (exportStagingDir ?? '').trim();
+  if (stagingDir) {
+    const normalized = stagingDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    const dataDir = normalized.replace(/\/tmp\/exports$/i, '');
+    if (dataDir && dataDir !== normalized) {
+      return joinDirectoryPath(dataDir, 'backups');
+    }
+  }
+  return '';
+};
 
 interface SortableTabChipProps {
   id: string;
@@ -705,14 +741,34 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         console.log('Backup uploaded as:', uploadedFilename);
       } else {
         // Local backup
-        if (!localBackupPath) {
+        const webRuntime = isWebRuntime();
+        let backupDirectory = localBackupPath.trim();
+        if (!backupDirectory && webRuntime) {
+          let resolvedDataDirInfo = dataDirInfo;
+          if (!resolvedDataDirInfo) {
+            try {
+              resolvedDataDirInfo = await getAppDataDirInfo();
+              setDataDirInfo(resolvedDataDirInfo);
+            } catch (error) {
+              console.warn('Failed to resolve data directory for default backup folder:', error);
+            }
+          }
+          backupDirectory = resolveDefaultWebBackupDir(
+            resolvedDataDirInfo,
+            capabilities.exportStagingDir,
+          );
+        }
+        if (!backupDirectory && !webRuntime) {
           message.warning(t('settings.backupSettings.noPathConfigured'));
           return;
         }
-        const filePath = await backupDatabase(localBackupPath);
+        const filePath = await backupDatabase(backupDirectory);
         const now = new Date().toISOString();
         await setLastBackupTime(now);
         message.success(t('settings.backupSettings.backupSuccess'));
+        if (webRuntime && filePath.trim()) {
+          triggerFileDownload(filePath);
+        }
         console.log('Backup saved to:', filePath);
       }
     } catch (error) {

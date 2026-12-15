@@ -243,7 +243,13 @@ fn sanitize_upload_name(raw: &str) -> String {
     let basename = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = basename
         .chars()
-        .filter(|ch| !ch.is_control() && *ch != '\0')
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, ':' | '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
         .collect();
     let trimmed = cleaned.trim();
     let mut result = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -297,7 +303,7 @@ async fn serve_confined_file(
             return json_error(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                "Requested path is outside the application data directory",
+                "Requested path is outside the allowed data directories",
             )
         }
         Err(ConfineError::NotFound) => {
@@ -328,6 +334,10 @@ async fn serve_confined_file(
         .header("X-Content-Type-Options", "nosniff");
     if attachment {
         builder = builder.header(CONTENT_DISPOSITION, content_disposition_attachment(file_name));
+    } else if is_script_capable_asset(&resolved) {
+        // HTML/SVG assets are user-controlled files inside the data dir; run
+        // them in an opaque-origin sandbox so they cannot touch the panel.
+        builder = builder.header("Content-Security-Policy", "sandbox");
     }
     match builder.body(stream_file(file)) {
         Ok(response) => response,
@@ -352,6 +362,17 @@ fn stream_file(file: tokio::fs::File) -> Body {
         }
     });
     Body::from_stream(stream)
+}
+
+fn is_script_capable_asset(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "html" | "htm" | "svg"
+            )
+        })
 }
 
 fn content_disposition_attachment(file_name: &str) -> String {
@@ -418,7 +439,56 @@ async fn resolve_confined_file(
     if !metadata.is_file() {
         return Err(ConfineError::NotFound);
     }
+    if !is_allowed_download_path(&root, &canonical).await {
+        return Err(ConfineError::Forbidden);
+    }
     Ok(canonical)
+}
+
+/// Readable subdirectories of the data directory for `/_rpc/download` and
+/// `/_rpc/asset`. The credential store (`plugins/keys`), database and other
+/// secrets outside this whitelist are never served.
+const ALLOWED_DOWNLOAD_SUBDIRS: [&str; 6] = [
+    "tmp/uploads",
+    "tmp/exports",
+    "image",
+    "image-studio/assets",
+    "backups",
+    "skills",
+];
+
+async fn is_allowed_download_path(root: &Path, canonical: &Path) -> bool {
+    for relative in ALLOWED_DOWNLOAD_SUBDIRS {
+        let allowed_root = root.join(relative);
+        let Ok(canonical_allowed_root) = tokio::fs::canonicalize(&allowed_root).await else {
+            continue;
+        };
+        if !path_is_within_lexical(root, &canonical_allowed_root) {
+            continue;
+        }
+        if path_is_within_lexical(&canonical_allowed_root, canonical) {
+            return true;
+        }
+    }
+    let home_root = root.join("home");
+    if let Ok(canonical_home) = tokio::fs::canonicalize(&home_root).await {
+        if path_is_within_lexical(root, &canonical_home) {
+            let parent_is_home = canonical
+                .parent()
+                .is_some_and(|parent| path_is_within_lexical(&canonical_home, parent));
+            if parent_is_home {
+                if let Some(file_name) = canonical.file_name().and_then(|name| name.to_str()) {
+                    if file_name.starts_with("skill-group-")
+                        && file_name.ends_with(".json")
+                        && file_name.len() > "skill-group-.json".len()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 

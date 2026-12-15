@@ -20,9 +20,15 @@
 #   否则容器会因无法写入数据目录而启动失败。
 #
 # 首次管理员：
+#   ⚠️ 首次管理员注册公网暴露风险提醒：在完成首次管理员注册（或环境变量预置管理员）之前，
+#   任何能访问面板端口的人都可以抢先调用 /api/panel/setup 创建管理员并接管部署。
+#   首次初始化前请勿把面板端口直接暴露公网：先把面板绑定到 127.0.0.1（例如单端口
+#   临时使用 "127.0.0.1:37123:37123"，或分端口只暴露网关、面板使用
+#   "127.0.0.1:${AI_TOOLBOX_PANEL_PORT:-37124}:${AI_TOOLBOX_PANEL_PORT:-37124}"），
+#   也可以提前在 .env 设置 AI_TOOLBOX_ADMIN_USER + AI_TOOLBOX_ADMIN_PASSWORD（≥8 位）
+#   或合法的 AI_TOOLBOX_ADMIN_PASSWORD_HASH（bcrypt，$2a$/$2b$/$2y$）预置管理员。
 #   默认首次打开面板时在登录页注册管理员（密码至少 8 位）；
-#   无人值守部署可在 .env 中设置 AI_TOOLBOX_ADMIN_USER / AI_TOOLBOX_ADMIN_PASSWORD，
-#   仅在数据库中还没有管理员记录时生效一次。
+#   环境变量播种仅在数据库中还没有管理员记录时生效一次。
 
 services:
   ai-toolbox:
@@ -40,8 +46,8 @@ services:
       - "${AI_TOOLBOX_GATEWAY_PORT:-37123}:${AI_TOOLBOX_GATEWAY_PORT:-37123}"
       # 分端口模式示例（取消注释，并在 .env 中设置 AI_TOOLBOX_PANEL_PORT=37124）：
       # - "${AI_TOOLBOX_PANEL_PORT:-37124}:${AI_TOOLBOX_PANEL_PORT:-37124}"
-      # 仅绑定本机回环的面板端口示例：
-      # - "127.0.0.1:37124:37124"
+      # 仅绑定本机回环的面板端口示例（首次注册管理员前强烈建议使用）：
+      # - "127.0.0.1:${AI_TOOLBOX_PANEL_PORT:-37124}:${AI_TOOLBOX_PANEL_PORT:-37124}"
     environment:
       # 报表 / 日志按天切分与定时任务使用的时区
       TZ: ${TZ:-Asia/Shanghai}
@@ -62,7 +68,11 @@ services:
       AI_TOOLBOX_ADMIN_USER: ${AI_TOOLBOX_ADMIN_USER:-}
       AI_TOOLBOX_ADMIN_PASSWORD: ${AI_TOOLBOX_ADMIN_PASSWORD:-}
       AI_TOOLBOX_ADMIN_PASSWORD_HASH: ${AI_TOOLBOX_ADMIN_PASSWORD_HASH:-}
-      # 默认 0（Fail-Closed）：没有启用的 API Key 时拒绝网关请求；仅内网可信环境可设 1
+      # 默认 0（Fail-Closed）：来自非回环地址的受保护网关请求必须携带有效且已启用的
+      # API Key 并通过全局/单 Key IP 白名单；没有启用 Key 时返回 HTTP 401。创建并启用
+      # 至少一把 Key 后，携带该 Key 且 IP 允许的远程请求即可放行（无需打开桌面端 API Key
+      # 认证开关）；/mcp/plugins 等全量工具端点只允许不带渠道限制的全局 Key。
+      # 仅在完全可信内网才设为 1。
       AI_TOOLBOX_ALLOW_NO_KEY: ${AI_TOOLBOX_ALLOW_NO_KEY:-0}
       # 容器内本机 Control API 审批策略：read_only | web_approve | auto_approve
       AI_TOOLBOX_CONTROL_API_MODE: ${AI_TOOLBOX_CONTROL_API_MODE:-read_only}
