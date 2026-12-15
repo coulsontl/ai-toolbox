@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Input, Spin, Switch, Tooltip } from 'antd';
+import { App, Checkbox, Spin, Switch, Tooltip } from 'antd';
 import {
   Boxes,
   ChevronDown,
@@ -14,7 +14,6 @@ import {
   PowerOff,
   RefreshCw,
   Route,
-  Search,
   Send,
   Settings2,
   Trash2,
@@ -46,23 +45,35 @@ import { formatPluginError } from '../utils/pluginFormatters';
 import { loadPluginProvidersShared } from '../utils/providerCache';
 import {
   buildModelRouteProviderModelIds,
+  buildModelRouteTableGridLayout,
+  collectModelRouteProviderOptions,
+  collectModelRouteTagOptions,
   countRouteChannelAvailability,
+  DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
   filterModelRoutes,
   groupModelRoutesByFamily,
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
   modelRouteDeveloperLabel,
   normalizeModelRouteCard,
+  normalizeModelRouteColumnVisibility,
   resolveModelRouteTargetStatus,
   type ModelRouteChannelAvailability,
-  type ModelRouteStatusFilter,
+  type ModelRouteColumnVisibility,
+  type ModelRouteOptionalColumnKey,
+  type ModelRouteStatusOption,
 } from '../utils/modelRouteHelpers';
 import AddPluginToCliModal from './AddPluginToCliModal';
+import ChannelColumnSettings, {
+  type TableColumnSettingItem,
+} from './ChannelColumnSettings';
+import ChannelFacetedFilter, { type FacetedFilterOption } from './ChannelFacetedFilter';
 import ImportChannelModelsModal from './ImportChannelModelsModal';
 import ModelRouteAssociationsModal from './ModelRouteAssociationsModal';
 import ModelRouteEditorModal from './ModelRouteEditorModal';
 import ModelRouterSettingsModal from './ModelRouterSettingsModal';
 import PluginIcon from './PluginIcon';
+import PluginSearchInput from './PluginSearchInput';
 import styles from './PluginModelRoutesView.module.less';
 
 interface PluginModelRoutesViewProps {
@@ -81,6 +92,23 @@ interface PluginModelRoutesViewProps {
 const NO_ACCOUNTS: PluginAccountSummary[] = [];
 
 const SEARCH_DEBOUNCE_MS = 150;
+const COLUMN_VISIBILITY_STORAGE_KEY = 'ai-toolbox:plugin-model-routes:column-visibility';
+
+function loadStoredColumnVisibility(): ModelRouteColumnVisibility {
+  try {
+    const stored = window.localStorage.getItem(COLUMN_VISIBILITY_STORAGE_KEY);
+    if (!stored) {
+      return { ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY };
+    }
+    return normalizeModelRouteColumnVisibility(JSON.parse(stored));
+  } catch {
+    return { ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY };
+  }
+}
+
+function isValidStatusFilterOption(value: string): value is ModelRouteStatusOption {
+  return value === 'enabled' || value === 'disabled';
+}
 
 const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   active,
@@ -107,7 +135,12 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [providersReloading, setProvidersReloading] = React.useState(false);
   const [searchInput, setSearchInput] = React.useState('');
   const [search, setSearch] = React.useState('');
-  const [statusFilter, setStatusFilter] = React.useState<ModelRouteStatusFilter>('all');
+  const [statusFilters, setStatusFilters] = React.useState<ModelRouteStatusOption[]>([]);
+  const [providerFilter, setProviderFilter] = React.useState('');
+  const [tagFilter, setTagFilter] = React.useState('');
+  const [columnVisibility, setColumnVisibility] = React.useState<ModelRouteColumnVisibility>(
+    () => loadStoredColumnVisibility(),
+  );
   const [collapsedDevelopers, setCollapsedDevelopers] = React.useState<Set<string>>(
     () => new Set(),
   );
@@ -145,6 +178,11 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const providerNameById = React.useMemo(
     () => new Map(providers.map((provider) => [provider.id, provider.name || provider.id])),
+    [providers],
+  );
+
+  const providerTagsById = React.useMemo(
+    () => new Map(providers.map((provider) => [provider.id, provider.tags ?? []])),
     [providers],
   );
 
@@ -430,11 +468,47 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     );
   };
 
+  const providerOptions = React.useMemo(
+    () => collectModelRouteProviderOptions(routes, providerNameById),
+    [providerNameById, routes],
+  );
+
+  const tagOptions = React.useMemo(
+    () => collectModelRouteTagOptions(routes, providerTagsById),
+    [providerTagsById, routes],
+  );
+
+  React.useEffect(() => {
+    if (
+      providerFilter
+      && !providerOptions.some((option) => option.id === providerFilter)
+    ) {
+      setProviderFilter('');
+    }
+  }, [providerFilter, providerOptions]);
+
+  React.useEffect(() => {
+    if (tagFilter && !tagOptions.some((option) => option.tag === tagFilter)) {
+      setTagFilter('');
+    }
+  }, [tagFilter, tagOptions]);
+
   const filteredRoutes = React.useMemo(() => filterModelRoutes(routes, {
     search,
-    status: statusFilter,
+    statuses: statusFilters,
+    providerId: providerFilter || undefined,
+    tag: tagFilter || undefined,
     providerNameById,
-  }), [providerNameById, routes, search, statusFilter]);
+    providerTagsById,
+  }), [
+    providerFilter,
+    providerNameById,
+    providerTagsById,
+    routes,
+    search,
+    statusFilters,
+    tagFilter,
+  ]);
 
   const groupedRoutes = React.useMemo(
     () => groupModelRoutesByFamily(filteredRoutes, providerNameById),
@@ -443,6 +517,111 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const enabledRouteCount = routes.filter((route) => route.enabled).length;
   const disabledRouteCount = routes.length - enabledRouteCount;
+
+  const statusFilterOptions = React.useMemo<FacetedFilterOption[]>(() => [
+    {
+      value: 'enabled',
+      label: t('plugins.routes.filters.statusEnabled'),
+      count: enabledRouteCount,
+    },
+    {
+      value: 'disabled',
+      label: t('plugins.routes.filters.statusDisabled'),
+      count: disabledRouteCount,
+    },
+  ], [disabledRouteCount, enabledRouteCount, t]);
+
+  const providerFilterOptions = React.useMemo<FacetedFilterOption[]>(
+    () => providerOptions.map((option) => ({
+      value: option.id,
+      label: option.label,
+      count: option.count,
+      searchText: option.searchText,
+    })),
+    [providerOptions],
+  );
+
+  const tagFilterOptions = React.useMemo<FacetedFilterOption[]>(
+    () => tagOptions.map(({ tag, count }) => ({ value: tag, label: tag, count })),
+    [tagOptions],
+  );
+
+  const tableGridLayout = React.useMemo(
+    () => buildModelRouteTableGridLayout(columnVisibility),
+    [columnVisibility],
+  );
+  const tableGridStyle = React.useMemo<React.CSSProperties>(() => ({
+    gridTemplateColumns: tableGridLayout.gridTemplateColumns,
+    minWidth: tableGridLayout.minWidth,
+  }), [tableGridLayout]);
+
+  const columnSettingItems = React.useMemo<
+    TableColumnSettingItem<ModelRouteOptionalColumnKey>[]
+  >(() => [
+    {
+      key: 'modelId',
+      label: t('plugins.routes.table.modelId'),
+      visible: columnVisibility.modelId,
+    },
+    {
+      key: 'strategy',
+      label: t('plugins.routes.table.strategy'),
+      visible: columnVisibility.strategy,
+    },
+    {
+      key: 'associatedChannels',
+      label: t('plugins.routes.table.associatedChannels'),
+      visible: columnVisibility.associatedChannels,
+    },
+    {
+      key: 'enabled',
+      label: t('plugins.routes.table.enabled'),
+      visible: columnVisibility.enabled,
+    },
+  ], [columnVisibility, t]);
+
+  const hasActiveFilters = statusFilters.length > 0
+    || providerFilter !== ''
+    || tagFilter !== '';
+
+  const handleStatusFilterChange = React.useCallback((nextValues: string[]) => {
+    setStatusFilters(nextValues.filter(isValidStatusFilterOption));
+  }, []);
+
+  const handleResetFilters = () => {
+    setStatusFilters([]);
+    setProviderFilter('');
+    setTagFilter('');
+  };
+
+  const handleColumnVisibilityChange = React.useCallback(
+    (nextVisibility: ModelRouteColumnVisibility) => {
+      setColumnVisibility(nextVisibility);
+      try {
+        window.localStorage.setItem(
+          COLUMN_VISIBILITY_STORAGE_KEY,
+          JSON.stringify(nextVisibility),
+        );
+      } catch {
+        // Storage can be unavailable; the visibility still updates in memory.
+      }
+    },
+    [],
+  );
+
+  const handleToggleColumn = React.useCallback(
+    (column: ModelRouteOptionalColumnKey) => {
+      handleColumnVisibilityChange({
+        ...columnVisibility,
+        [column]: !columnVisibility[column],
+      });
+    },
+    [columnVisibility, handleColumnVisibilityChange],
+  );
+
+  const handleResetColumns = React.useCallback(() => {
+    handleColumnVisibilityChange({ ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY });
+  }, [handleColumnVisibilityChange]);
 
   const visibleDeveloperKeys = groupedRoutes.map((group) => group.developer);
   const allVisibleDevelopersCollapsed = visibleDeveloperKeys.length > 0
@@ -818,7 +997,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
     return (
       <div key={route.id} className={styles.routeItem}>
-        <div className={styles.routeRow}>
+        <div className={styles.routeRow} style={tableGridStyle}>
           <div className={styles.selectCell}>
             <Checkbox
               checked={selectedIds.has(route.id)}
@@ -831,37 +1010,45 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
               {displayName}
             </span>
           </div>
-          <div className={styles.modelIdCell}>
-            <code className={styles.modelId} title={route.modelId}>{route.modelId}</code>
-          </div>
-          <div className={styles.strategyCell}>
-            <span className={styles.strategyName} title={strategyText}>{strategyText}</span>
-            <span className={styles.strategyMeta} title={stickyText}>{stickyText}</span>
-          </div>
-          <div className={styles.associatedCell}>
-            <Tooltip title={associationTooltip}>
-              <button
-                type="button"
-                className={styles.channelPill}
-                aria-label={`${t('plugins.routes.links.channels')}: ${
-                  providersLoadError ? '—' : availableCount
-                }`}
-                onClick={() => openAssociations(route)}
-              >
-                <Link2 size={13} className={styles.channelPillIcon} aria-hidden="true" />
-                <span>{providersLoadError ? '—' : availableCount}</span>
-              </button>
-            </Tooltip>
-          </div>
-          <div className={styles.enabledCell}>
-            <Switch
-              size="small"
-              checked={route.enabled}
-              loading={togglingId === route.id}
-              aria-label={route.enabled ? t('plugins.routes.enabled') : t('plugins.routes.disabled')}
-              onChange={(checked) => void handleToggleEnabled(route, checked)}
-            />
-          </div>
+          {columnVisibility.modelId ? (
+            <div className={styles.modelIdCell}>
+              <code className={styles.modelId} title={route.modelId}>{route.modelId}</code>
+            </div>
+          ) : null}
+          {columnVisibility.strategy ? (
+            <div className={styles.strategyCell}>
+              <span className={styles.strategyName} title={strategyText}>{strategyText}</span>
+              <span className={styles.strategyMeta} title={stickyText}>{stickyText}</span>
+            </div>
+          ) : null}
+          {columnVisibility.associatedChannels ? (
+            <div className={styles.associatedCell}>
+              <Tooltip title={associationTooltip}>
+                <button
+                  type="button"
+                  className={styles.channelPill}
+                  aria-label={`${t('plugins.routes.links.channels')}: ${
+                    providersLoadError ? '—' : availableCount
+                  }`}
+                  onClick={() => openAssociations(route)}
+                >
+                  <Link2 size={13} className={styles.channelPillIcon} aria-hidden="true" />
+                  <span>{providersLoadError ? '—' : availableCount}</span>
+                </button>
+              </Tooltip>
+            </div>
+          ) : null}
+          {columnVisibility.enabled ? (
+            <div className={styles.enabledCell}>
+              <Switch
+                size="small"
+                checked={route.enabled}
+                loading={togglingId === route.id}
+                aria-label={route.enabled ? t('plugins.routes.enabled') : t('plugins.routes.disabled')}
+                onChange={(checked) => void handleToggleEnabled(route, checked)}
+              />
+            </div>
+          ) : null}
           <div className={styles.actionsCell}>
             <Tooltip title={t('plugins.routes.edit')}>
               <button
@@ -955,58 +1142,71 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       </div>
 
       <div className={styles.filterBar}>
-        <Input
-          allowClear
+        <PluginSearchInput
           value={searchInput}
-          onChange={(event) => setSearchInput(event.target.value)}
-          prefix={<Search size={14} aria-hidden="true" />}
+          onChange={setSearchInput}
           placeholder={t('plugins.routes.searchPlaceholder')}
-          aria-label={t('plugins.routes.searchPlaceholder')}
-          className={styles.searchInput}
         />
-        <div className={styles.segmented} role="group" aria-label={t('plugins.routes.filter.label')}>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              statusFilter === 'all' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={statusFilter === 'all'}
-            onClick={() => setStatusFilter('all')}
-          >
-            <span>{t('plugins.routes.filter.all')}</span>
-            <span className={styles.segmentCount}>{routes.length}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              statusFilter === 'enabled' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={statusFilter === 'enabled'}
-            onClick={() => setStatusFilter('enabled')}
-          >
-            <span>{t('plugins.routes.filter.enabled')}</span>
-            <span className={styles.segmentCount}>{enabledRouteCount}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              statusFilter === 'disabled' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={statusFilter === 'disabled'}
-            onClick={() => setStatusFilter('disabled')}
-          >
-            <span>{t('plugins.routes.filter.disabled')}</span>
-            <span className={styles.segmentCount}>{disabledRouteCount}</span>
-          </button>
-        </div>
         {routes.length > 0 ? (
-          <div className={styles.filterActions}>
-            <span className={styles.summaryText}>
-              {t('plugins.routes.summary', {
-                developers: groupedRoutes.length,
-                models: filteredRoutes.length,
-              })}
-            </span>
+          <span className={styles.summaryText}>
+            {t('plugins.routes.summary', {
+              developers: groupedRoutes.length,
+              models: filteredRoutes.length,
+            })}
+          </span>
+        ) : null}
+        <div className={styles.filterActions}>
+          <ChannelFacetedFilter
+            title={t('plugins.routes.filters.status')}
+            options={statusFilterOptions}
+            selectedValues={statusFilters}
+            onChange={handleStatusFilterChange}
+            searchable={false}
+            clearText={t('plugins.routes.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.routes.filters.selectedCount', { count })}
+          />
+          <ChannelFacetedFilter
+            title={t('plugins.routes.filters.channels')}
+            options={providerFilterOptions}
+            selectedValues={providerFilter ? [providerFilter] : []}
+            onChange={(nextValues) => setProviderFilter(nextValues[0] ?? '')}
+            singleSelect
+            searchPlaceholder={t('plugins.routes.filters.searchChannels')}
+            emptyText={t('plugins.routes.filters.emptyChannels')}
+            clearText={t('plugins.routes.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.routes.filters.selectedCount', { count })}
+            popoverWidth={240}
+          />
+          <ChannelFacetedFilter
+            title={t('plugins.routes.filters.tags')}
+            options={tagFilterOptions}
+            selectedValues={tagFilter ? [tagFilter] : []}
+            onChange={(nextValues) => setTagFilter(nextValues[0] ?? '')}
+            singleSelect
+            searchPlaceholder={t('plugins.routes.filters.searchTags')}
+            emptyText={t('plugins.routes.filters.emptyTags')}
+            clearText={t('plugins.routes.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.routes.filters.selectedCount', { count })}
+          />
+          {hasActiveFilters ? (
+            <button
+              type="button"
+              className={styles.resetFilterButton}
+              onClick={handleResetFilters}
+            >
+              <span>{t('plugins.routes.filters.reset')}</span>
+              <X size={13} aria-hidden="true" />
+            </button>
+          ) : null}
+          <ChannelColumnSettings
+            columns={columnSettingItems}
+            onToggle={handleToggleColumn}
+            onReset={handleResetColumns}
+          />
+          {routes.length > 0 ? (
             <button
               type="button"
               className={styles.textButton}
@@ -1022,8 +1222,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                   : t('plugins.routes.collapseAll')}
               </span>
             </button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
 
       {providersLoadError ? (
@@ -1174,7 +1374,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             role="region"
             aria-label={t('plugins.routes.title')}
           >
-            <div className={styles.routeTableHeader}>
+            <div className={styles.routeTableHeader} style={tableGridStyle}>
               <span className={styles.selectAllCell}>
                 <Checkbox
                   checked={allVisibleSelected}
@@ -1184,10 +1384,18 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                 />
               </span>
               <span>{t('plugins.routes.table.name')}</span>
-              <span>{t('plugins.routes.table.modelId')}</span>
-              <span>{t('plugins.routes.table.strategy')}</span>
-              <span>{t('plugins.routes.table.associatedChannels')}</span>
-              <span>{t('plugins.routes.table.enabled')}</span>
+              {columnVisibility.modelId ? (
+                <span>{t('plugins.routes.table.modelId')}</span>
+              ) : null}
+              {columnVisibility.strategy ? (
+                <span>{t('plugins.routes.table.strategy')}</span>
+              ) : null}
+              {columnVisibility.associatedChannels ? (
+                <span>{t('plugins.routes.table.associatedChannels')}</span>
+              ) : null}
+              {columnVisibility.enabled ? (
+                <span>{t('plugins.routes.table.enabled')}</span>
+              ) : null}
               <span className={styles.tableHeaderActions}>
                 {t('plugins.routes.table.actions')}
               </span>
@@ -1199,6 +1407,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
                   <button
                     type="button"
                     className={styles.familyRow}
+                    style={{ minWidth: tableGridLayout.minWidth }}
                     aria-expanded={!collapsed}
                     onClick={() => toggleDeveloperCollapsed(group.developer)}
                   >

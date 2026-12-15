@@ -711,6 +711,95 @@ export function collectAllChannelTags(rows: readonly ChannelListRow[]): string[]
   return collectChannelTagCounts(rows).map((entry) => entry.tag);
 }
 
+/** Filterable channel status buckets. */
+export type ChannelStatusFilterValue = 'active' | 'disabled' | 'unsigned';
+
+/** Derive one row's status: custom channels follow `enabled`, plugins follow account count. */
+export function getChannelRowStatus(
+  row: Pick<ChannelListRow, 'customChannel' | 'accountCount'>,
+): ChannelStatusFilterValue {
+  if (row.customChannel) {
+    return row.customChannel.enabled ? 'active' : 'disabled';
+  }
+  return row.accountCount > 0 ? 'active' : 'unsigned';
+}
+
+/** Number of channels in each status bucket. */
+export function collectChannelStatusCounts(
+  rows: readonly ChannelListRow[],
+): Record<ChannelStatusFilterValue, number> {
+  const counts: Record<ChannelStatusFilterValue, number> = {
+    active: 0,
+    disabled: 0,
+    unsigned: 0,
+  };
+  for (const row of rows) {
+    counts[getChannelRowStatus(row)] += 1;
+  }
+  return counts;
+}
+
+/** One distinct model aggregated across channels with its supporting channel count. */
+export interface ChannelModelOption {
+  id: string;
+  label: string;
+  searchText: string;
+  count: number;
+}
+
+/**
+ * Aggregate every model exposed by the rows.
+ *
+ * IDs are trimmed and counted once per channel; `searchText` collects every
+ * distinct id / display name / upstream alias seen for that model so the
+ * filter popover can match aliases too.
+ */
+export function collectChannelModelOptions(
+  rows: readonly ChannelListRow[],
+): ChannelModelOption[] {
+  const aggregates = new Map<string, {
+    id: string;
+    count: number;
+    searchTokens: Set<string>;
+  }>();
+  for (const row of rows) {
+    const seenInRow = new Set<string>();
+    for (const model of row.provider.models ?? []) {
+      const id = model.id.trim();
+      if (!id) {
+        continue;
+      }
+      let aggregate = aggregates.get(id);
+      if (!aggregate) {
+        aggregate = { id, count: 0, searchTokens: new Set<string>() };
+        aggregates.set(id, aggregate);
+      }
+      aggregate.searchTokens.add(id);
+      const name = model.name?.trim() ?? '';
+      if (name) {
+        aggregate.searchTokens.add(name);
+      }
+      const apiId = model.apiId?.trim() ?? '';
+      if (apiId) {
+        aggregate.searchTokens.add(apiId);
+      }
+      if (!seenInRow.has(id)) {
+        seenInRow.add(id);
+        aggregate.count += 1;
+      }
+    }
+  }
+  return Array.from(aggregates.values())
+    .map((aggregate) => ({
+      id: aggregate.id,
+      label: aggregate.id,
+      searchText: Array.from(aggregate.searchTokens).join(' '),
+      count: aggregate.count,
+    }))
+    .sort((left, right) =>
+      left.id.localeCompare(right.id, undefined, { sensitivity: 'base' }));
+}
+
 /** Tags shared by every selected row, ordered by the first selected row. */
 export function computeCommonChannelTags(
   rows: readonly ChannelListRow[],
@@ -757,17 +846,32 @@ export type ChannelSourceFilter = 'all' | 'plugin' | 'custom';
 export interface ChannelFilterOptions {
   search?: string;
   source?: ChannelSourceFilter;
+  /** Match any listed status; an empty list keeps every status. */
+  statuses?: readonly ChannelStatusFilterValue[];
   /** Only keep rows carrying this exact tag (trimmed). */
   tag?: string;
+  /** Only keep rows exposing this model ID or upstream alias (trimmed). */
+  model?: string;
   /** Custom channels are always visible; empty plugin rows need this flag. */
   showEmptyPlugins?: boolean;
 }
 
+/** Whether a row exposes the model under its routing key or upstream alias. */
+function rowMatchesChannelModel(row: ChannelListRow, modelId: string): boolean {
+  return (row.provider.models ?? []).some((model) => (
+    model.id.trim() === modelId
+    || (model.apiId?.trim() ?? '') === modelId
+  ));
+}
+
 /**
- * Apply the search box, source segment, tag filter and empty-plugin visibility.
+ * Apply the search box, source segment, status/tag/model filters and
+ * empty-plugin visibility.
  *
- * Search covers the channel name/ID/spec/npm/API URL, protocol, remark, masked
- * key preview, tags and every model ID/name/upstream mapping.
+ * Selecting the `unsigned` status keeps accountless plugin rows eligible even
+ * when `showEmptyPlugins` is off, otherwise picking that filter would show an
+ * empty table. Search covers the channel name/ID/spec/npm/API URL, protocol,
+ * remark, masked key preview, tags and every model ID/name/upstream mapping.
  */
 export function filterChannelRows(
   rows: readonly ChannelListRow[],
@@ -775,7 +879,11 @@ export function filterChannelRows(
 ): ChannelListRow[] {
   const needle = options.search?.trim().toLowerCase() ?? '';
   const source = options.source ?? 'all';
+  const statusSet = new Set(options.statuses ?? []);
+  const allowEmptyPlugins = Boolean(options.showEmptyPlugins)
+    || statusSet.has('unsigned');
   const tag = options.tag?.trim() ?? '';
+  const model = options.model?.trim() ?? '';
   return rows.filter((row) => {
     const customChannel = row.customChannel;
     if (source === 'plugin' && customChannel) {
@@ -784,11 +892,17 @@ export function filterChannelRows(
     if (source === 'custom' && !customChannel) {
       return false;
     }
-    if (!customChannel && !options.showEmptyPlugins && row.accountCount === 0) {
+    if (!customChannel && !allowEmptyPlugins && row.accountCount === 0) {
+      return false;
+    }
+    if (statusSet.size > 0 && !statusSet.has(getChannelRowStatus(row))) {
       return false;
     }
     const rowTags = getChannelRowTags(row);
     if (tag && !rowTags.includes(tag)) {
+      return false;
+    }
+    if (model && !rowMatchesChannelModel(row, model)) {
       return false;
     }
     if (!needle) {
@@ -848,6 +962,108 @@ export function computeChannelStats(rows: readonly ChannelListRow[]): ChannelSta
     pluginChannels,
     customChannels,
     emptyPluginChannels,
+  };
+}
+
+// ---- accounts table column layout -----------------------------------------
+
+/** Columns the accounts table lets the user hide; channel and actions stay fixed. */
+export type ChannelOptionalColumnKey =
+  | 'source'
+  | 'tags'
+  | 'endpoints'
+  | 'account'
+  | 'status';
+
+export const CHANNEL_OPTIONAL_COLUMNS: readonly ChannelOptionalColumnKey[] = [
+  'source',
+  'tags',
+  'endpoints',
+  'account',
+  'status',
+];
+
+export type ChannelColumnVisibility = Record<ChannelOptionalColumnKey, boolean>;
+
+export const DEFAULT_CHANNEL_COLUMN_VISIBILITY: ChannelColumnVisibility = {
+  source: true,
+  tags: true,
+  endpoints: true,
+  account: true,
+  status: true,
+};
+
+/** Safely restore persisted visibility; missing or non-boolean fields show the column. */
+export function normalizeChannelColumnVisibility(raw: unknown): ChannelColumnVisibility {
+  const visibility: ChannelColumnVisibility = { ...DEFAULT_CHANNEL_COLUMN_VISIBILITY };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return visibility;
+  }
+  const source = raw as Record<string, unknown>;
+  for (const column of CHANNEL_OPTIONAL_COLUMNS) {
+    const value = source[column];
+    if (typeof value === 'boolean') {
+      visibility[column] = value;
+    }
+  }
+  return visibility;
+}
+
+const CHANNEL_TABLE_COLUMN_GAP = 10;
+const CHANNEL_TABLE_HORIZONTAL_PADDING = 28;
+const CHANNEL_TABLE_CHANNEL_MIN_WIDTH = 200;
+const CHANNEL_TABLE_ACTIONS_MIN_WIDTH = 196;
+const CHANNEL_TABLE_BULK_CHECKBOX_WIDTH = 28;
+
+const CHANNEL_TABLE_FIXED_CHANNEL_TRACK = `minmax(${CHANNEL_TABLE_CHANNEL_MIN_WIDTH}px, 1.8fr)`;
+const CHANNEL_TABLE_FIXED_ACTIONS_TRACK = 'minmax(196px, auto)';
+
+const CHANNEL_OPTIONAL_COLUMN_LAYOUT: Readonly<
+  Record<ChannelOptionalColumnKey, { track: string; minWidth: number }>
+> = {
+  source: { track: '68px', minWidth: 68 },
+  tags: { track: 'minmax(124px, 1.05fr)', minWidth: 124 },
+  endpoints: { track: '120px', minWidth: 120 },
+  account: { track: 'minmax(144px, 1.15fr)', minWidth: 144 },
+  status: { track: '68px', minWidth: 68 },
+};
+
+/**
+ * Build the accounts table grid template for the currently visible columns.
+ *
+ * Hidden columns drop out of both the track list and the minimum width, so
+ * hiding enough columns stops the table from forcing a horizontal scrollbar.
+ */
+export function buildChannelTableGridLayout(
+  visibility: ChannelColumnVisibility,
+  bulkMode: boolean,
+): { gridTemplateColumns: string; minWidth: number } {
+  const normalized = normalizeChannelColumnVisibility(visibility);
+  const tracks: string[] = [];
+  const minWidths: number[] = [];
+  if (bulkMode) {
+    tracks.push(`${CHANNEL_TABLE_BULK_CHECKBOX_WIDTH}px`);
+    minWidths.push(CHANNEL_TABLE_BULK_CHECKBOX_WIDTH);
+  }
+  tracks.push(CHANNEL_TABLE_FIXED_CHANNEL_TRACK);
+  minWidths.push(CHANNEL_TABLE_CHANNEL_MIN_WIDTH);
+  for (const column of CHANNEL_OPTIONAL_COLUMNS) {
+    if (!normalized[column]) {
+      continue;
+    }
+    const layout = CHANNEL_OPTIONAL_COLUMN_LAYOUT[column];
+    tracks.push(layout.track);
+    minWidths.push(layout.minWidth);
+  }
+  tracks.push(CHANNEL_TABLE_FIXED_ACTIONS_TRACK);
+  minWidths.push(CHANNEL_TABLE_ACTIONS_MIN_WIDTH);
+
+  const minWidth = minWidths.reduce((sum, width) => sum + width, 0)
+    + CHANNEL_TABLE_HORIZONTAL_PADDING
+    + CHANNEL_TABLE_COLUMN_GAP * Math.max(0, tracks.length - 1);
+  return {
+    gridTemplateColumns: tracks.join(' '),
+    minWidth,
   };
 }
 

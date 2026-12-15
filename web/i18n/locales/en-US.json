@@ -6755,6 +6755,18 @@
   "plugins": {
     "navLabel": "Plugins",
     "tooltip": "Plugin Center",
+    "common": {
+      "pagination": {
+        "range": "{{start}}–{{end}} of {{total}}",
+        "selected": "{{count}} selected",
+        "rowsPerPage": "Rows per page",
+        "pageIndicator": "{{page}} / {{pageCount}}",
+        "firstPage": "First page",
+        "prevPage": "Previous page",
+        "nextPage": "Next page",
+        "lastPage": "Last page"
+      }
+    },
     "page": {
       "title": "Plugin Center",
       "tabs": {
@@ -6813,7 +6825,7 @@
     },
     "installed": {
       "filter": {
-        "all": "All",
+        "type": "Type",
         "provider": "Provider channels",
         "middleware": "Gateway middleware",
         "page": "Pages",
@@ -7065,18 +7077,36 @@
       "pageTitle": "Channels & accounts",
       "subtitle": "Manage plugin channels and custom API channels: sign in, curate models, and add them to a CLI in one place.",
       "searchPlaceholder": "Search channel name, ID, base URL, protocol or model ID",
-      "sourceFilterLabel": "Channel source",
       "source": {
-        "all": "All",
         "plugin": "Plugins",
         "custom": "Custom"
+      },
+      "filters": {
+        "source": "Source",
+        "status": "Status",
+        "tags": "Tags",
+        "model": "Model",
+        "includeEmpty": "Show unsigned plugins",
+        "includeEmptyBadge": "Incl. unsigned",
+        "statusActive": "Active",
+        "statusDisabled": "Disabled",
+        "statusUnsigned": "Not signed in",
+        "searchTags": "Search tags...",
+        "searchModel": "Search models...",
+        "emptyTags": "No matching tags",
+        "emptyModel": "No matching models",
+        "clear": "Clear filter",
+        "reset": "Reset",
+        "selectedCount": "{{count}} selected"
+      },
+      "columns": {
+        "settings": "Columns",
+        "toggleTitle": "Toggle columns",
+        "reset": "Restore defaults"
       },
       "tags": {
         "label": "Tags",
         "placeholder": "Type or select tags, press Enter to confirm",
-        "filterLabel": "Filter by tag",
-        "filterPlaceholder": "Filter by tag",
-        "filterOption": "{{tag}} ({{count}})",
         "saveFailed": "Failed to save tags: {{error}}",
         "bulk": {
           "button": "Batch tags",
@@ -7095,8 +7125,6 @@
           "exit": "Exit"
         }
       },
-      "showEmptyPlugins": "Show empty plugins ({{count}})",
-      "hideEmptyPlugins": "Hide empty plugins",
       "summary": "{{channels}} channels · {{models}} models",
       "pluginLoadFailed": "Failed to load plugin channels: {{error}}",
       "filteredEmpty": "No channels match the current filters",
@@ -7501,11 +7529,19 @@
       "expandAll": "Expand all",
       "selectAll": "Select all visible model routes",
       "selectRow": "Select {{model}}",
-      "filter": {
-        "label": "Status filter",
-        "all": "All",
-        "enabled": "Enabled",
-        "disabled": "Disabled"
+      "filters": {
+        "status": "Status",
+        "statusEnabled": "Enabled",
+        "statusDisabled": "Disabled",
+        "channels": "Associated channels",
+        "tags": "Channel tags",
+        "searchChannels": "Search channels...",
+        "searchTags": "Search tags...",
+        "emptyChannels": "No matching channels",
+        "emptyTags": "No matching tags",
+        "clear": "Clear filter",
+        "reset": "Reset",
+        "selectedCount": "{{count}} selected"
       },
       "copySuccess": "Endpoint copied",
       "copyFailed": "Copy failed: {{error}}",
