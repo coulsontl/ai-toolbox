@@ -5,7 +5,14 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import type { OpenCodeAgentConfig, OpenCodeConfig, OpenCodeProvider } from '@/types/opencode';
+import type {
+  OpenCodeAgentConfig,
+  OpenCodeConfig,
+  OpenCodeProvider,
+  OpenCodeRuntimeRestartMode,
+  OpenCodeRuntimeRestartModeUpdateResult,
+  OpenCodeRuntimeStatus,
+} from '@/types/opencode';
 import type { ConfigValueMode } from '@/components/common/FetchModelsModal/types';
 
 /**
@@ -134,6 +141,35 @@ export const readCurrentOpenCodeProviders = async (): Promise<Record<string, Ope
  */
 export const saveOpenCodeConfig = async (config: OpenCodeConfig): Promise<void> => {
   await invoke('save_opencode_config', { config });
+};
+
+/**
+ * Whether an OpenCode runtime process (background service or desktop app) is
+ * currently holding the active config.
+ */
+export const getOpenCodeRuntimeStatus = async (): Promise<OpenCodeRuntimeStatus> => {
+  return await invoke<OpenCodeRuntimeStatus>('get_opencode_runtime_status');
+};
+
+/**
+ * Restart the OpenCode runtime so it reloads the config AI Toolbox just wrote.
+ */
+export const restartOpenCodeRuntime = async (): Promise<void> => {
+  await invoke('restart_opencode_runtime');
+};
+
+/**
+ * Persist what to do after writing config while an OpenCode runtime process
+ * still holds the previous config. The backend rejects unknown modes and
+ * echoes the stored one back so the store never disagrees with the database.
+ */
+export const setOpenCodeRuntimeRestartMode = async (
+  mode: OpenCodeRuntimeRestartMode,
+): Promise<OpenCodeRuntimeRestartModeUpdateResult> => {
+  return await invoke<OpenCodeRuntimeRestartModeUpdateResult>(
+    'set_opencode_runtime_restart_mode',
+    { input: { mode } },
+  );
 };
 
 export const listOpenCodeMarkdownAgents = async (): Promise<OpenCodeMarkdownAgent[]> => {

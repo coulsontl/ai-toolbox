@@ -32,6 +32,14 @@
 - 上一条只描述 JSON Agent。用户已有的官方 Markdown Agent（全局 `agent/**/*.md` / `agents/**/*.md`）必须作为独立来源读取和原地编辑：Frontmatter 管配置，正文管 Agent 指令；不能把它转换成 `agent.<name>`。同名 JSON/Markdown 配置按 OpenCode 顺序聚合展示并明确标出多来源，新增 Agent 的重名校验也必须包含 Markdown 名称。
 - JSON 与 Markdown 同名 Agent 聚合后，`default_agent` 合法性、页面候选和 model/variant 行内编辑都必须使用同一份 effective config。已有字段写回真正声明该字段的最高优先级来源；只有字段在所有来源中都不存在时，才写入最高优先级可编辑来源。修改 Markdown Frontmatter 的 `model` / `variant` 时必须完整处理 YAML `|` / `>` block scalar 续行，不能只替换字段首行。
 
+## 运行时重启提示与手动重启
+
+- OpenCode 后台服务和桌面客户端启动时读入配置并一直持有；任何改写配置的入口写盘成功后都必须调用 `useOpenCodeRuntimeNotice().notifyIfRuntimeHoldsStaleConfig()`（探测失败只 `console.error`，不得中断保存流程；调用使用 `void`，不阻塞 UI）。覆盖：`doSaveConfig`（provider / plugin / agent / other config 等所有经它保存的路径）、覆盖收藏供应商时直接调用 `saveOpenCodeConfig` 的 `saveConfig` 分支、`AuthConfigModal.onSaved`、`handleV2MigrationToggle` 成功后、`OhMyOpenAgentConfigSelector.onConfigSelected`、`OhMyOpenCodeSlimConfigSelector.onConfigSelected`、`OhMyOpenAgentSettings.onConfigApplied` / `onLegacyUpgraded` / `onLiveConfigChanged`、`OhMyOpenCodeSlimSettings.onConfigApplied` / `onLiveConfigChanged`、插件从禁用切到启用时 `OpenCodePage` 自动 apply 已应用 OMO 配置成功后、`GlobalPromptSettings.onLivePromptChanged`（仅在 apply / disable / 保存本地文件 / 编辑已应用 preset 写盘成功时触发；新建未应用、删除、排序不触发）。其中 `onLiveConfigChanged` 只在真正改写磁盘 live 配置的分支触发：清除已应用配置成功、编辑已应用配置保存成功（复制或新建不触发）、保存全局配置成功且存在已应用配置（或 `__local__` 本地桥保存会重新 apply 文件）时；不要把它挂到 `onConfigUpdated`（创建/删除也会触发）。
+- 判定放在纯函数 `utils/opencodeRuntimeNotice.ts`（**只能 type import**，供 node 单测直接加载）：`shouldPromptOpenCodeRuntimeRestart`、`resolveOpenCodeRuntimeRestartAction`、`describeOpenCodeRuntimeHolders`，完全对称于 Codex 的 `codexDaemonNotice.ts`。`AppSettings.opencode_runtime_restart_mode`（`prompt` | `auto` | `off`，默认 `prompt`）在「更多选项」用 `SettingsSelectRow` 管理，经 `setOpenCodeRuntimeRestartMode` 调用后端持久化并回显；`auto` 显示 loading toast（key `opencode-runtime-auto-restart`）后重启，`prompt` 按 `service` / `desktopApp` / 两者同时分流 `notification.info`（key `opencode-runtime-stale-config`）→ `modal.confirm` 二次确认，`off` 静默。
+- 页头 `CodingPageHeader.extraActions` 与「同步预设模型」同组放置手动「重启 OpenCode」按钮（`ReloadOutlined`、`triggerManualRestart` + `manualRestarting`、样式 `type="text" size="small" style={{ padding: 0, fontSize: 12 }}`）：探测失败 `message.error`，未运行 `message.info(notRunning)`（说明终端交互式 CLI 需手动重启），有持有者时按三类持有者弹 `modal.confirm` 后重启。`triggerManualRestart` 用 `manualRestartInFlightRef` 防重入，`manualRestarting` 覆盖探测、确认弹窗打开与重启执行全过程，直到 `onOk` 完成或 `onCancel`（取消/关闭）才释放；探测失败或未运行时也立即释放。
+- 成功提示按实际重启的持有者分流：`hasService`（或 Codex 的 `hasDaemon`）与 `hasDesktopApp` 同时为真用 `bothRestarted`，仅桌面客户端用 `desktopAppRestarted`，否则用 `restartSuccess`；Codex 的 stale 通知标题/描述同样按三态分流（含 `staleTitleBoth`）。
+- i18n 文案在 `opencode.runtime.*` 与 `opencode.settings.runtimeRestartMode*`；单测 `web/test/features/coding/opencode/utils/opencodeRuntimeNotice.test.ts` 覆盖 null/undefined/未运行、三档模式与三种持有者组合。
+
 ## 供应商列表：共享外壳 + OpenCode 式卡片（2026-10-19 迁移）
 
 页面骨架已迁到共享组件（`CodingPageHeader` / `ProviderListSection` / `providerCardVariants` / `providerCardView` / `ProviderFormSections`），本模块只保留映射与业务 handler：
@@ -132,6 +140,7 @@ sequenceDiagram
 - 至少验证：保存配置、应用 prompt、导入 provider 后托盘仍同步刷新。
 - 改 Agent 配置时至少验证：内置 Agent 模型覆盖、自定义 Agent、未知字段往返、删除 Provider/模型后的引用清理，以及 `agent` 与插件 `agents` 不混用。
 - 覆盖供应商和默认供应商删除保护运行 `web/test/features/coding/opencode/utils/providerMutations.test.ts`。
+- 改运行时重启提示、重启模式或手动重启时运行 `node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/opencode/utils/opencodeRuntimeNotice.test.ts`，并跑 `pnpm run i18n:check`。
 - 改卡片映射层时运行 `web/test/features/coding/opencode/utils/providerCardMapping.test.ts`（头部兜底、`isPrimary` 对带 `/` 与 `#variant` 的默认引用、无默认模型返回空）；再加 `pnpm run test:provider-card-layout` 与 `pnpm run test:form-modal-layout` 两道静态守卫。
 - 改“其他配置”的保存基底或 `JsonEditor` 失焦回调时运行 `web/test/features/coding/opencode/utils/openCodeOtherConfig.test.ts`；要验证真实 Monaco 失焦链路（含 issue #406 的回归）走 `pnpm test:json-editor-blur`（本地浏览器 fixture，不进 CI）。
 - 改共享连通性弹窗的「测试配置」折叠布局时运行 `pnpm test:connectivity-modal-layout`（浏览器 fixture，在 CI 链中）。它锁定：配置区默认收起、收起态模型表在首屏内、收起态表单控件不进 tab 序、摘要行不溢出、以及校验被拒时自动展开配置区。

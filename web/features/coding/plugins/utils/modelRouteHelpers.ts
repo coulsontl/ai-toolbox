@@ -406,14 +406,25 @@ export function deriveModelRouterEndpoints(
   };
 }
 
-/** Status segmented control value. */
+/** Status segmented control value (legacy single-select shape). */
 export type ModelRouteStatusFilter = 'all' | 'enabled' | 'disabled';
+
+/** Status option used by the faceted multi-select filter. */
+export type ModelRouteStatusOption = 'enabled' | 'disabled';
 
 export interface ModelRouteFilterOptions {
   search?: string;
   status?: ModelRouteStatusFilter;
+  /** Multi-select status filter; wins over `status` when non-empty. */
+  statuses?: readonly ModelRouteStatusOption[];
+  /** Keep only routes with at least one target on this channel. */
+  providerId?: string;
+  /** Keep only routes with a target channel carrying this tag. */
+  tag?: string;
   /** Channel display names keyed by plugin provider id. */
   providerNameById?: ReadonlyMap<string, string>;
+  /** Channel tags keyed by plugin provider id. */
+  providerTagsById?: ReadonlyMap<string, readonly string[]>;
 }
 
 interface SearchableModelRoute {
@@ -426,12 +437,99 @@ interface SearchableModelRoute {
   targets: ReadonlyArray<{ providerId: string; targetModel: string }>;
 }
 
+interface ModelRouteTargetChannelRef {
+  targets: ReadonlyArray<{ providerId: string }>;
+}
+
+export interface ModelRouteProviderOption {
+  id: string;
+  label: string;
+  searchText: string;
+  count: number;
+}
+
+export interface ModelRouteTagOption {
+  tag: string;
+  count: number;
+}
+
 /**
- * Apply the search box and status segment together.
+ * Aggregate every channel referenced by routes with its route count.
+ *
+ * A route increments a channel at most once even when several rules point at
+ * the same channel. The label falls back to the raw channel ID while the
+ * channel list is unavailable; options sort case-insensitively by label.
+ */
+export function collectModelRouteProviderOptions(
+  routes: ReadonlyArray<ModelRouteTargetChannelRef>,
+  providerNameById?: ReadonlyMap<string, string>,
+): ModelRouteProviderOption[] {
+  const counts = new Map<string, number>();
+  for (const route of routes) {
+    const seen = new Set<string>();
+    for (const target of route.targets) {
+      const providerId = target.providerId.trim();
+      if (!providerId || seen.has(providerId)) {
+        continue;
+      }
+      seen.add(providerId);
+      counts.set(providerId, (counts.get(providerId) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([id, count]) => {
+      const label = providerNameById?.get(id)?.trim() || id;
+      return {
+        id,
+        label,
+        searchText: label === id ? label : `${label} ${id}`,
+        count,
+      };
+    })
+    .sort((left, right) => {
+      const byLabel = left.label.localeCompare(right.label, undefined, {
+        sensitivity: 'base',
+      });
+      return byLabel !== 0 ? byLabel : left.id.localeCompare(right.id);
+    });
+}
+
+/**
+ * Aggregate distinct channel tags across every route's target channels.
+ *
+ * A tag shared by several targets of the same route counts once for that route.
+ */
+export function collectModelRouteTagOptions(
+  routes: ReadonlyArray<ModelRouteTargetChannelRef>,
+  providerTagsById: ReadonlyMap<string, readonly string[]>,
+): ModelRouteTagOption[] {
+  const counts = new Map<string, number>();
+  for (const route of routes) {
+    const seen = new Set<string>();
+    for (const target of route.targets) {
+      const tags = providerTagsById.get(target.providerId.trim()) ?? [];
+      for (const rawTag of tags) {
+        const tag = rawTag.trim();
+        if (!tag || seen.has(tag)) {
+          continue;
+        }
+        seen.add(tag);
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((left, right) => left.tag.localeCompare(right.tag));
+}
+
+/**
+ * Apply the search box, status, channel and tag filters together.
  *
  * Search covers the exposed model ID, display name, developer, model type,
- * remark, plugin provider ID, the channel display name and every upstream
- * target model ID.
+ * remark, plugin provider ID, the channel display name, channel tags and every
+ * upstream target model ID. `statuses` takes precedence over `status` when it
+ * contains at least one entry.
  */
 export function filterModelRoutes<T extends SearchableModelRoute>(
   routes: readonly T[],
@@ -439,12 +537,38 @@ export function filterModelRoutes<T extends SearchableModelRoute>(
 ): T[] {
   const needle = options.search?.trim().toLowerCase() ?? '';
   const status = options.status ?? 'all';
+  const statusSet = options.statuses && options.statuses.length > 0
+    ? new Set<ModelRouteStatusOption>(options.statuses)
+    : null;
+  const providerId = options.providerId?.trim() ?? '';
+  const tag = options.tag?.trim() ?? '';
   return routes.filter((route) => {
-    if (status === 'enabled' && !route.enabled) {
+    if (statusSet) {
+      if (route.enabled ? !statusSet.has('enabled') : !statusSet.has('disabled')) {
+        return false;
+      }
+    } else {
+      if (status === 'enabled' && !route.enabled) {
+        return false;
+      }
+      if (status === 'disabled' && route.enabled) {
+        return false;
+      }
+    }
+    if (
+      providerId
+      && !route.targets.some((target) => target.providerId.trim() === providerId)
+    ) {
       return false;
     }
-    if (status === 'disabled' && route.enabled) {
-      return false;
+    if (tag) {
+      const hasTag = route.targets.some((target) => (
+        (options.providerTagsById?.get(target.providerId.trim()) ?? [])
+          .some((rawTag) => rawTag.trim() === tag)
+      ));
+      if (!hasTag) {
+        return false;
+      }
     }
     if (!needle) {
       return true;
@@ -461,10 +585,109 @@ export function filterModelRoutes<T extends SearchableModelRoute>(
         target.providerId,
         target.targetModel,
         options.providerNameById?.get(target.providerId) ?? '',
+        ...(options.providerTagsById?.get(target.providerId.trim()) ?? []),
       );
     }
     return parts.join(' ').toLowerCase().includes(needle);
   });
+}
+
+// ---- table columns ----------------------------------------------------------
+
+/** Optional route table columns; select, name and actions stay fixed. */
+export type ModelRouteOptionalColumnKey =
+  | 'modelId'
+  | 'strategy'
+  | 'associatedChannels'
+  | 'enabled';
+
+export const MODEL_ROUTE_OPTIONAL_COLUMNS: readonly ModelRouteOptionalColumnKey[] = [
+  'modelId',
+  'strategy',
+  'associatedChannels',
+  'enabled',
+];
+
+export type ModelRouteColumnVisibility = Record<ModelRouteOptionalColumnKey, boolean>;
+
+export const DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY: ModelRouteColumnVisibility = {
+  modelId: true,
+  strategy: true,
+  associatedChannels: true,
+  enabled: true,
+};
+
+/** Safely restore persisted visibility; missing or non-boolean fields stay visible. */
+export function normalizeModelRouteColumnVisibility(
+  raw: unknown,
+): ModelRouteColumnVisibility {
+  const visibility: ModelRouteColumnVisibility = {
+    ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return visibility;
+  }
+  const source = raw as Record<string, unknown>;
+  for (const column of MODEL_ROUTE_OPTIONAL_COLUMNS) {
+    const value = source[column];
+    if (typeof value === 'boolean') {
+      visibility[column] = value;
+    }
+  }
+  return visibility;
+}
+
+const MODEL_ROUTE_TABLE_COLUMN_GAP = 10;
+const MODEL_ROUTE_TABLE_HORIZONTAL_PADDING = 24;
+const MODEL_ROUTE_TABLE_SELECT_TRACK = '24px';
+const MODEL_ROUTE_TABLE_SELECT_MIN_WIDTH = 24;
+const MODEL_ROUTE_TABLE_NAME_TRACK = 'minmax(140px, 1.15fr)';
+const MODEL_ROUTE_TABLE_NAME_MIN_WIDTH = 140;
+const MODEL_ROUTE_TABLE_ACTIONS_TRACK = '72px';
+const MODEL_ROUTE_TABLE_ACTIONS_MIN_WIDTH = 72;
+
+const MODEL_ROUTE_OPTIONAL_COLUMN_LAYOUT: Readonly<
+  Record<ModelRouteOptionalColumnKey, { track: string; minWidth: number }>
+> = {
+  modelId: { track: 'minmax(160px, 1.35fr)', minWidth: 160 },
+  strategy: { track: 'minmax(120px, 0.9fr)', minWidth: 120 },
+  associatedChannels: { track: 'minmax(82px, 0.55fr)', minWidth: 82 },
+  enabled: { track: '48px', minWidth: 48 },
+};
+
+/**
+ * Build the route table grid template for the currently visible columns.
+ *
+ * Hidden columns drop out of both the track list and the minimum width so
+ * hiding columns visibly shrinks the table instead of keeping a scrollbar.
+ */
+export function buildModelRouteTableGridLayout(
+  visibility: ModelRouteColumnVisibility,
+): { gridTemplateColumns: string; minWidth: number } {
+  const normalized = normalizeModelRouteColumnVisibility(visibility);
+  const tracks: string[] = [MODEL_ROUTE_TABLE_SELECT_TRACK, MODEL_ROUTE_TABLE_NAME_TRACK];
+  const minWidths: number[] = [
+    MODEL_ROUTE_TABLE_SELECT_MIN_WIDTH,
+    MODEL_ROUTE_TABLE_NAME_MIN_WIDTH,
+  ];
+  for (const column of MODEL_ROUTE_OPTIONAL_COLUMNS) {
+    if (!normalized[column]) {
+      continue;
+    }
+    const layout = MODEL_ROUTE_OPTIONAL_COLUMN_LAYOUT[column];
+    tracks.push(layout.track);
+    minWidths.push(layout.minWidth);
+  }
+  tracks.push(MODEL_ROUTE_TABLE_ACTIONS_TRACK);
+  minWidths.push(MODEL_ROUTE_TABLE_ACTIONS_MIN_WIDTH);
+
+  const minWidth = minWidths.reduce((sum, width) => sum + width, 0)
+    + MODEL_ROUTE_TABLE_HORIZONTAL_PADDING
+    + MODEL_ROUTE_TABLE_COLUMN_GAP * Math.max(0, tracks.length - 1);
+  return {
+    gridTemplateColumns: tracks.join(' '),
+    minWidth,
+  };
 }
 
 export interface ModelRouteWeightedTarget {

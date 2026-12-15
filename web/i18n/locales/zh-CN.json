@@ -3204,6 +3204,42 @@
       "disabled": "已恢复 OpenCode V1 配置",
       "customizeDisabledReason": "已启用 V2 配置迁移，配置文件位置由迁移管理；请先在「更多选项」中关闭迁移再修改",
       "activeHint": "已启用 V2 配置迁移：保存时会自动转换为 V2 格式，关闭开关即可恢复 V1。"
+    },
+    "runtime": {
+      "manualRestart": "重启 OpenCode",
+      "notRunning": "未检测到运行中的 OpenCode 后台服务或桌面客户端。如果你在终端运行交互式 OpenCode CLI，请手动重启该进程以载入新配置。",
+      "probeFailed": "无法检测 OpenCode 运行状态：{{error}}",
+      "staleTitle": "OpenCode 后台服务仍在运行",
+      "staleDescription": "配置已写入，但 OpenCode 后台服务仍持有修改前的配置。需要重启该服务，下次打开 OpenCode 才会生效。",
+      "staleTitleDesktop": "OpenCode 桌面客户端仍在运行",
+      "staleDescriptionDesktop": "配置已写入，但 OpenCode 桌面客户端仍持有修改前的配置。重启客户端后才会生效。",
+      "staleTitleBoth": "OpenCode 后台服务和桌面客户端仍在运行",
+      "staleDescriptionBoth": "配置已写入，但 OpenCode 后台服务和桌面客户端都仍持有修改前的配置。重启后两者都会使用新配置。",
+      "restart": "重启后台服务",
+      "restartDesktopApp": "重启 OpenCode 客户端",
+      "restartBoth": "重启后台服务与客户端",
+      "dismiss": "稍后再说",
+      "restartConfirmTitle": "重启 OpenCode 后台服务？",
+      "restartConfirmTitleDesktop": "重启 OpenCode 桌面客户端？",
+      "restartConfirmTitleBoth": "重启 OpenCode 后台服务和桌面客户端？",
+      "restartConfirmDescription": "重启会中断该服务中正在进行的 OpenCode 对话或终端。确认后新配置立即生效。",
+      "restartConfirmDescriptionDesktop": "这会重启 OpenCode 桌面客户端，客户端内正在进行的对话会中断。重启后新配置立即生效。",
+      "restartConfirmDescriptionBoth": "这会重启 OpenCode 后台服务和桌面客户端，正在进行的对话或终端会中断。重启后新配置立即生效。",
+      "restartSuccess": "OpenCode 后台服务已重启，新配置已生效",
+      "restartFailed": "重启 OpenCode 失败：{{error}}",
+      "desktopAppRestarted": "OpenCode 桌面客户端已重启，新配置已生效",
+      "bothRestarted": "OpenCode 后台服务和桌面客户端已重启，新配置已生效",
+      "autoRestarting": "正在重启 OpenCode 以载入新配置…"
+    },
+    "settings": {
+      "runtimeRestartMode": "应用配置后的重启方式",
+      "runtimeRestartModeHint": "OpenCode 的后台服务和桌面客户端启动时会读入一份配置并一直持有。写入新配置时这些进程若仍在运行，这里决定如何处理。默认「提示后我再决定」。",
+      "runtimeRestartModePrompt": "提示后我再决定",
+      "runtimeRestartModeAuto": "自动重启，不询问",
+      "runtimeRestartModeOff": "不提示也不重启",
+      "runtimeRestartModePromptSaved": "已改为：写入后提示你重启",
+      "runtimeRestartModeAutoSaved": "已改为：写入后自动重启，无需确认",
+      "runtimeRestartModeOffSaved": "已改为：写入后不再提示，也不会自动重启"
     }
   },
   "claudecode": {
@@ -3982,12 +4018,21 @@
       "restartSuccess": "后台服务已重启，新配置已生效",
       "restartFailed": "重启后台服务失败：{{error}}",
       "staleTitleDesktop": "ChatGPT 客户端仍在运行",
+      "staleTitleBoth": "Codex 后台服务和 ChatGPT 客户端仍在运行",
       "staleDescriptionDesktop": "配置已写入，但 ChatGPT 客户端自带的 Codex 服务仍持有切换前的供应商。重启客户端后才会生效。",
       "staleDescriptionBoth": "配置已写入，但 Codex 后台服务和 ChatGPT 客户端都仍持有切换前的供应商。重启后两者都会使用新配置。",
       "restartConfirmDescriptionDesktop": "这会重启 ChatGPT 客户端，客户端内正在进行的对话会中断。重启后新配置立即生效。",
       "restartDesktopApp": "重启 ChatGPT 客户端",
       "desktopAppRestarted": "ChatGPT 客户端已重启，新配置已生效",
-      "autoRestarting": "正在重启 Codex 进程以载入新配置…"
+      "bothRestarted": "Codex 后台服务和 ChatGPT 客户端已重启，新配置已生效",
+      "autoRestarting": "正在重启 Codex 进程以载入新配置…",
+      "manualRestart": "重启 Codex",
+      "notRunning": "未检测到运行中的 Codex 后台服务或 ChatGPT 客户端。如果你在终端运行交互式 Codex CLI，请手动重启该进程以载入新配置。",
+      "probeFailed": "无法检测 Codex 运行状态：{{error}}",
+      "restartConfirmTitleDesktop": "重启 ChatGPT 客户端？",
+      "restartConfirmTitleBoth": "重启 Codex 后台服务和 ChatGPT 客户端？",
+      "restartConfirmDescriptionBoth": "这会重启 Codex 后台服务和 ChatGPT 客户端，两者中正在进行的对话会中断。重启后新配置立即生效。",
+      "restartBoth": "重启后台服务与客户端"
     }
   },
   "geminicli": {
@@ -6753,6 +6798,18 @@
   "plugins": {
     "navLabel": "插件",
     "tooltip": "插件中心",
+    "common": {
+      "pagination": {
+        "range": "第 {{start}}–{{end}} 条，共 {{total}} 条",
+        "selected": "已选 {{count}} 项",
+        "rowsPerPage": "每页",
+        "pageIndicator": "{{page}} / {{pageCount}}",
+        "firstPage": "首页",
+        "prevPage": "上一页",
+        "nextPage": "下一页",
+        "lastPage": "末页"
+      }
+    },
     "page": {
       "title": "插件中心",
       "tabs": {
@@ -6811,7 +6868,7 @@
     },
     "installed": {
       "filter": {
-        "all": "全部",
+        "type": "类型",
         "provider": "渠道 Provider",
         "middleware": "网关中间件",
         "page": "页面",
@@ -7063,18 +7120,36 @@
       "pageTitle": "渠道与账号",
       "subtitle": "管理插件渠道与自定义 API 渠道：登录账号、维护模型，并一键添加到 CLI。",
       "searchPlaceholder": "搜索渠道名、ID、Base URL、协议或模型 ID",
-      "sourceFilterLabel": "渠道来源",
       "source": {
-        "all": "全部",
         "plugin": "插件",
         "custom": "自定义"
+      },
+      "filters": {
+        "source": "来源",
+        "status": "状态",
+        "tags": "标签",
+        "model": "模型",
+        "includeEmpty": "显示无账号插件",
+        "includeEmptyBadge": "含无账号",
+        "statusActive": "已启用",
+        "statusDisabled": "已停用",
+        "statusUnsigned": "未登录",
+        "searchTags": "搜索标签...",
+        "searchModel": "搜索模型...",
+        "emptyTags": "没有匹配的标签",
+        "emptyModel": "没有匹配的模型",
+        "clear": "清除筛选",
+        "reset": "重置",
+        "selectedCount": "已选 {{count}} 项"
+      },
+      "columns": {
+        "settings": "列设置",
+        "toggleTitle": "切换显示列",
+        "reset": "恢复默认"
       },
       "tags": {
         "label": "标签",
         "placeholder": "输入或选择标签，回车确认",
-        "filterLabel": "按标签筛选",
-        "filterPlaceholder": "按标签筛选",
-        "filterOption": "{{tag}} ({{count}})",
         "saveFailed": "保存标签失败：{{error}}",
         "bulk": {
           "button": "批量标签",
@@ -7093,8 +7168,6 @@
           "exit": "退出"
         }
       },
-      "showEmptyPlugins": "显示无账号插件（{{count}}）",
-      "hideEmptyPlugins": "隐藏无账号插件",
       "summary": "{{channels}} 个渠道 · {{models}} 个模型",
       "pluginLoadFailed": "插件渠道加载失败：{{error}}",
       "filteredEmpty": "没有匹配的渠道",
@@ -7499,11 +7572,19 @@
       "expandAll": "全部展开",
       "selectAll": "全选当前可见模型路由",
       "selectRow": "选择 {{model}}",
-      "filter": {
-        "label": "状态筛选",
-        "all": "全部",
-        "enabled": "已启用",
-        "disabled": "已停用"
+      "filters": {
+        "status": "状态",
+        "statusEnabled": "已启用",
+        "statusDisabled": "已停用",
+        "channels": "关联渠道",
+        "tags": "渠道标签",
+        "searchChannels": "搜索渠道...",
+        "searchTags": "搜索标签...",
+        "emptyChannels": "没有匹配的渠道",
+        "emptyTags": "没有匹配的标签",
+        "clear": "清除筛选",
+        "reset": "重置",
+        "selectedCount": "已选 {{count}} 项"
       },
       "copySuccess": "已复制入口地址",
       "copyFailed": "复制失败：{{error}}",

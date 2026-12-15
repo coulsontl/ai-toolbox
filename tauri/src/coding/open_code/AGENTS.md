@@ -44,8 +44,22 @@ sequenceDiagram
   Cmd-->>App: emit wsl-sync-request-opencode
 ```
 
+## 运行时持有者检测与彻底重启
+
+- 入口在 `runtime_status.rs`（命令 `get_opencode_runtime_status` / `restart_opencode_runtime`，与 Codex 的 `daemon_status.rs` 对齐），只覆盖本机 Windows / macOS / Linux，不处理 WSL 进程。
+- 两类持有者（`holders` 顺序固定 `service` 在前、`desktopApp` 在后；`running = !holders.is_empty()`）：
+  - `Service`：OpenCode 2.x 后台共享服务。用 `resolve_local_cli_by_command_name("opencode")` 定位本地 CLI 后执行 `opencode service status`（10s 超时、`kill_on_drop(true)`）；仅当退出码为 0 且 stdout trim 后是 `http://` / `https://` 开头的 URL 才算运行。找不到 CLI、老版 1.x 不认识 `service` 子命令、输出 `stopped` 或帮助文案都静默忽略。
+  - `DesktopApp`：Electron 桌面客户端，覆盖 Prod / Beta / Dev 三个渠道（Windows 镜像 `OpenCode.exe` / `OpenCode Beta.exe` / `OpenCode Dev.exe`；macOS 进程名 `OpenCode` / `OpenCode Beta` / `OpenCode Dev`、bundle id `ai.opencode.desktop` / `.beta` / `.dev`；Linux 进程名 `ai.opencode.desktop` / `ai.opencode.desktop.beta` / `ai.opencode.desktop.dev`，以及历史 Electron 42 兼容名 `opencode-desktop`）。Windows 用带 `CREATE_NO_WINDOW` 和超时的 `powershell.exe -NoProfile -NonInteractive -Command` 调 `Get-CimInstance Win32_Process` 查询三个镜像名并输出 `ProcessId|Name|ExecutablePath`，**只保留文件名命中渠道且同目录存在 `resources/app.asar` 的真实 Electron 进程**（`is_windows_desktop_executable`）；macOS 用带超时的 `pgrep -x <name>`；Linux 纯 Rust 扫描 `/proc/<pid>/exe` 并用 `linux_desktop_exe_matches` 匹配文件名（含去掉 ` (deleted)` 后缀），不再用受 15 字节 `comm` 截断影响的 `pgrep -x`。
+- 彻底重启顺序：先收集并停掉桌面客户端 → 再 `opencode service restart`（60s 超时）→ 最后重新拉起已记录的桌面客户端。若此前已停掉桌面客户端，即使 service 重启失败也要先拉起桌面客户端再返回聚合错误。
+  - Windows：终止前已从 `Get-CimInstance` 结果筛出真实桌面端进程，用其 `exe_path`（按路径去重）作为拉起目标；仅当该路径不再满足 `is_windows_desktop_executable` 时，按渠道回退到 `%LOCALAPPDATA%` 候选列表中**第一个**满足该判据的安装路径（避免同时启动两份 Prod）。停止时**禁止 `taskkill /IM OpenCode.exe`**（大小写不敏感会误杀 `opencode.exe` CLI 服务），改为对每个筛选出的 PID 执行带 `CREATE_NO_WINDOW` 和超时的 `taskkill /PID <pid> /T /F`；**不以 `taskkill` 退出码作为成功判据**（`/T` 常返回 128 但主进程已死），而是以 250ms 间隔轮询 `running_windows_desktop_processes().is_empty()`（8s 超时）；超时立即报错中止，绝不向半死进程重新拉起。拉起用 `Command::new(exe)` + `Stdio::null()`，**不能加 `CREATE_NO_WINDOW`**，否则 GUI 窗口不显示。
+  - macOS：记录命中的渠道 bundle id，按进程名依次 `osascript -e 'tell application "<name>" to quit'`（3s 超时后轮询 4s）→ `pkill -x`（2s 超时后轮询 3s）→ `pkill -9 -x`（2s 超时后轮询 1s），任一步未退出即报错中止；拉起用 `open -b <bundle_id>`。
+  - Linux：纯 Rust 遍历 `/proc/<pid>/exe` 收集桌面端 `(pid, exe_path)` 并跳过当前进程；对捕获 PID 直接 `libc::kill(pid, SIGTERM)` 后以 `running_linux_desktop_processes().is_empty()` 轮询 4s → 对残留 PID 发送 `SIGKILL` 轮询 1s；拉起前去掉 `exe_path` 可能的 ` (deleted)` 后缀并去重，再用 `setsid <exe>`（`Stdio::null()`）脱离进程组，避免 AI Toolbox 退出时带走客户端。
+- `opencode_runtime_restart_mode` 设置（`settings/types.rs` + `adapter.rs`）只接受白名单 `"prompt" | "auto" | "off"`，默认 `prompt`；adapter 读取时未知或缺失值回退 `prompt`，`set_opencode_runtime_restart_mode` 写入时拒绝未知值（`未知的重启模式: <mode>`）。
+
 ## 易错点与历史坑（Gotchas）
 
+- **Windows 桌面端探测/终止严禁只按镜像名（Blocker B1 历史坑）**：Windows 下 `tasklist /FI "IMAGENAME eq OpenCode.exe"`、WMI `Name='OpenCode.exe'` 和 `taskkill /IM OpenCode.exe` 均**大小写不敏感**，而 OpenCode 后台服务跑的是 `@opencode/cli` 的 `opencode.exe` CLI，会与 Prod 桌面端 `OpenCode.exe` 重名。曾经因此把在跑的 CLI 服务误判为桌面客户端、弹窗错走 both 文案，并用 `taskkill /IM` 误杀 CLI，重启后还会把 `opencode.exe` 当桌面端无参数 spawn。正确做法：必须用 `is_windows_desktop_executable` 同时校验文件名命中渠道**且**同目录存在 `resources/app.asar`（electron-builder 打包的物理铁证，裸 CLI 二进制绝无此文件），只对筛出的真实桌面端 PID 逐个 `taskkill /PID <pid> /T /F`，并用其真实 `exe_path` 拉起；回归测试见 `windows_desktop_executable_requires_resources_app_asar`、`parse_windows_desktop_processes_filters_out_cli_binaries`。
+- **Linux 桌面端探测不能依赖 `pgrep -x ai.opencode.desktop`（15 字节 `comm` 截断历史坑）**：`ai.opencode.desktop` 长 19 字节，超过 Linux `/proc/<pid>/comm` 的 15 字节上限，`pgrep -x` 按 `comm` 匹配永远命不中。正确做法是纯 Rust 扫描 `/proc/<pid>/exe` 的符号链接，取文件名去掉 ` (deleted)` 后缀后匹配 `LINUX_DESKTOP_PROCESS_NAMES`（`linux_desktop_exe_matches`），终止用 `libc::kill` 按 PID 发 `SIGTERM`/`SIGKILL`。
 - 官方卡片分享只读取选中 provider 的 API-key 认证，不能复用会 fallback 到 OAuth access 的连通性 `resolve_auth_credential`。默认 URL/SDK/模型从本地 cache/bundled metadata 补齐；用户当前配置优先，分享不触发远端刷新。
 - 凭据来源是 `auth.json` **与** `opencode.db` 的 `credential` 表合并：OpenCode 2.x 只在数据库迁移时把 `auth.json` 一次性导入 `credential` 表，之后 CLI 登录/切换只写数据库。`read_auth_map` 先读 `auth.json` 再用数据库条目覆盖（同一 integration 以数据库为准）；数据库内按 `active DESC, time_created DESC, id DESC` 取第一条，对应官方 `resolveConnections(...)[0]`。`value` 是 JSON：`key` → API key、`oauth` → access/refresh、`external` → 无可读密钥。数据目录统一走 `session_manager::resolve_opencode_data_root`（含 XDG_DATA_HOME 与 WSL Direct），不要重新拼 `~/.local/share/opencode`。编辑仍写 `auth.json`，页面在 V2 模式提示用户执行 `opencode auth login`。
 
@@ -91,6 +105,7 @@ sequenceDiagram
 
 ## 最小验证
 
+- 运行时探测/重启与设置：`cd tauri && cargo test --lib open_code::runtime_status --jobs 2`、`cargo test --lib settings --jobs 2`、`cargo check --tests --jobs 2`。
 - 至少验证：自定义配置路径、环境变量路径、默认路径三种来源中至少两种。
 - 至少验证：应用 prompt 后本地 `AGENTS.md` 被正确改写，并触发 WSL 同步事件。
 - 至少验证：从 tray 切换主模型或小模型后，配置文件里仍是完整 `provider_id/model_id`，且页面/托盘选中态一致。

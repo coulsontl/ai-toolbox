@@ -13,6 +13,7 @@ import {
   ThunderboltOutlined,
   FileTextOutlined,
   MessageOutlined,
+  ReloadOutlined,
 } from '@ant-design/icons';
 
 import { useTranslation } from 'react-i18next';
@@ -41,7 +42,7 @@ import { readOpenCodeConfigWithResult, saveOpenCodeConfig, getOpenCodeConfigPath
 import { listOhMyOpenAgentConfigs, applyOhMyOpenAgentConfig } from '@/services/ohMyOpenAgentApi';
 import { listOhMyOpenCodeSlimConfigs } from '@/services/ohMyOpenCodeSlimApi';
 import { refreshTrayMenu, fetchRemotePresetModels, hasAllApiHubExtension } from '@/services/appApi';
-import type { OpenCodeConfig, OpenCodeModel, OpenCodeModelVariant, OpenCodePluginEntry, OpenCodeProvider } from '@/types/opencode';
+import type { OpenCodeConfig, OpenCodeModel, OpenCodeModelVariant, OpenCodePluginEntry, OpenCodeProvider, OpenCodeRuntimeRestartMode } from '@/types/opencode';
 import {
   PRESET_MODELS,
   findPresetModelById,
@@ -77,6 +78,7 @@ import JsonEditor from '@/components/common/JsonEditor';
 import FileConfigPreviewModal from '@/components/common/FileConfigPreviewModal';
 import AuthConfigModal from '@/components/common/AuthConfigModal';
 import ConnectivityTestModal from '../components/ConnectivityTestModal';
+import { useOpenCodeRuntimeNotice } from '../hooks/useOpenCodeRuntimeNotice';
 import { useRefreshStore } from '@/stores';
 import { useSettingsStore } from '@/stores';
 import type { OpenCodeAllApiHubProvider } from '@/services/opencodeApi';
@@ -87,6 +89,7 @@ import SectionSidebarLayout, {
   type SidebarSectionMarker,
 } from '@/components/layout/SectionSidebarLayout/SectionSidebarLayout';
 import SidebarSettingsModal, {
+  SettingsSelectRow,
   SettingsToggleRow,
 } from '@/components/common/SidebarSettingsModal';
 import CliManualPathSetting from '@/components/common/CliManualPathSetting';
@@ -305,6 +308,11 @@ const buildFetchedOpenCodeModel = (
 const OpenCodePage: React.FC = () => {
   const { t } = useTranslation();
   const { shareProvider, shareModal } = useProviderSharing('opencode', () => loadConfig());
+  const {
+    notifyIfRuntimeHoldsStaleConfig,
+    triggerManualRestart,
+    manualRestarting,
+  } = useOpenCodeRuntimeNotice();
   const { openCodeConfigRefreshKey, omoConfigRefreshKey, omosConfigRefreshKey, incrementOpenCodeConfigRefresh, incrementOmoConfigRefresh, incrementOmosConfigRefresh } = useRefreshStore();
   const {
     sidebarHiddenByPage,
@@ -315,6 +323,8 @@ const OpenCodePage: React.FC = () => {
     setOpencodeUseLegacyOhMyConfig,
     opencodeDualWriteReasoningVariant,
     setOpencodeDualWriteReasoningVariant,
+    opencodeRuntimeRestartMode,
+    setOpenCodeRuntimeRestartMode,
   } = useSettingsStore();
   const [loading, setLoading] = React.useState(false);
   const [config, setConfig] = React.useState<OpenCodeConfig | null>(null);
@@ -329,6 +339,7 @@ const OpenCodePage: React.FC = () => {
   const [previewModalOpen, setPreviewModalOpen] = React.useState(false);
   const [previewData, setPreviewDataLocal] = React.useState<OpenCodePreviewData | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = React.useState(false);
+  const [savingOpenCodeRuntimeRestartMode, setSavingOpenCodeRuntimeRestartMode] = React.useState(false);
   const [v2MigrationEnabled, setV2MigrationEnabled] = React.useState(false);
   // Starts true: the mode is probed asynchronously after mount, and a false
   // start paints the "migration is off" banner for one frame on every load —
@@ -718,6 +729,7 @@ const OpenCodePage: React.FC = () => {
           try {
             await applyOhMyOpenAgentConfig(appliedConfig.id);
             console.log('Auto-applied omo config:', appliedConfig.name);
+            void notifyIfRuntimeHoldsStaleConfig();
           } catch (error) {
             console.error('Failed to auto-apply omo config:', error);
           }
@@ -726,7 +738,7 @@ const OpenCodePage: React.FC = () => {
       prevOmoPluginEnabledRef.current = omoPluginEnabled;
     };
     autoApplyConfig();
-  }, [omoPluginEnabled, omoConfigs]);
+  }, [omoPluginEnabled, omoConfigs, notifyIfRuntimeHoldsStaleConfig]);
 
   // Load unified models (combining custom providers and official auth providers)
   React.useEffect(() => {
@@ -883,6 +895,7 @@ const OpenCodePage: React.FC = () => {
       await saveOpenCodeConfig(newConfig);
       setConfig(newConfig);
       message.success(t('common.success'));
+      void notifyIfRuntimeHoldsStaleConfig();
     } catch {
       message.error(t('common.error'));
       throw new Error('Save failed');
@@ -1673,6 +1686,7 @@ const OpenCodePage: React.FC = () => {
         saveConfig: async (nextConfig) => {
           await saveOpenCodeConfig(nextConfig);
           setConfig(nextConfig);
+          void notifyIfRuntimeHoldsStaleConfig();
         },
         backupPreviousProvider: (previousProvider) => upsertFavoriteProvider(
           buildFavoriteProviderStorageKey('opencode', rawProviderId),
@@ -2156,11 +2170,36 @@ const OpenCodePage: React.FC = () => {
         console.error('Failed to refresh OpenCode tray after config migration:', error);
       }
       message.success(t(actualMode ? 'opencode.v2Migration.enabled' : 'opencode.v2Migration.disabled'));
+      void notifyIfRuntimeHoldsStaleConfig();
     } catch (error: unknown) {
       console.error('Failed to change OpenCode V2 config mode:', error);
       message.error(error instanceof Error ? error.message : t('common.error'));
     } finally {
       setV2MigrationLoading(false);
+    }
+  };
+
+  const handleOpenCodeRuntimeRestartModeChange = async (
+    mode: OpenCodeRuntimeRestartMode,
+  ) => {
+    if (mode === opencodeRuntimeRestartMode) {
+      return;
+    }
+    setSavingOpenCodeRuntimeRestartMode(true);
+    try {
+      await setOpenCodeRuntimeRestartMode(mode);
+      const confirmationKey = mode === 'auto'
+        ? 'opencode.settings.runtimeRestartModeAutoSaved'
+        : mode === 'off'
+          ? 'opencode.settings.runtimeRestartModeOffSaved'
+          : 'opencode.settings.runtimeRestartModePromptSaved';
+      message.success(t(confirmationKey));
+    } catch (error) {
+      console.error('Failed to update OpenCode runtime restart mode:', error);
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      message.error(errorMsg || t('common.error'));
+    } finally {
+      setSavingOpenCodeRuntimeRestartMode(false);
     }
   };
 
@@ -2315,16 +2354,28 @@ const OpenCodePage: React.FC = () => {
                 }}
                 onMoreOptions={() => setSettingsModalOpen(true)}
                 extraActions={(
-                  <Button
-                    type="text"
-                    size="small"
-                    icon={<CloudSyncOutlined />}
-                    onClick={handleRefreshModelsCache}
-                    loading={refreshingModels}
-                    style={{ padding: 0, fontSize: 12 }}
-                  >
-                    {t('opencode.syncModels')}
-                  </Button>
+                  <Space size="small">
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<CloudSyncOutlined />}
+                      onClick={handleRefreshModelsCache}
+                      loading={refreshingModels}
+                      style={{ padding: 0, fontSize: 12 }}
+                    >
+                      {t('opencode.syncModels')}
+                    </Button>
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      onClick={() => void triggerManualRestart()}
+                      loading={manualRestarting}
+                      style={{ padding: 0, fontSize: 12 }}
+                    >
+                      {t('opencode.runtime.manualRestart')}
+                    </Button>
+                  </Space>
                 )}
               />
               {/* The hint + V2 state are one block: both state how the page
@@ -2444,6 +2495,7 @@ const OpenCodePage: React.FC = () => {
                             message.success(t('opencode.ohMyOpenCode.configSelected'));
                             // 当在快速切换框中选择配置时，触发设置列表刷新
                             setOhMyOpenAgentSettingsRefreshKey((prev) => prev + 1);
+                            void notifyIfRuntimeHoldsStaleConfig();
                           }}
                         />
                       </div>
@@ -2462,6 +2514,7 @@ const OpenCodePage: React.FC = () => {
                           disabled={false}
                           onConfigSelected={() => {
                             message.success(t('opencode.ohMyOpenCode.configSelected'));
+                            void notifyIfRuntimeHoldsStaleConfig();
                           }}
                         />
                       </div>
@@ -2530,16 +2583,21 @@ const OpenCodePage: React.FC = () => {
 	                  onConfigApplied={() => {
                     // 当配置被应用时，触发 Selector 刷新以更新选中状态
                     setOhMyOpenAgentRefreshKey((prev) => prev + 1);
+                    void notifyIfRuntimeHoldsStaleConfig();
                   }}
                   onConfigUpdated={() => {
                     // 当配置被创建/更新/删除时，触发 Selector 刷新
                     setOhMyOpenAgentRefreshKey((prev) => prev + 1);
+                  }}
+                  onLiveConfigChanged={() => {
+                    void notifyIfRuntimeHoldsStaleConfig();
                   }}
                   onLegacyUpgraded={() => {
                     loadConfig();
                     incrementOpenCodeConfigRefresh();
                     setOhMyOpenAgentRefreshKey((prev) => prev + 1);
                     setOhMyOpenAgentSettingsRefreshKey((prev) => prev + 1);
+                    void notifyIfRuntimeHoldsStaleConfig();
                   }}
                 />
               </div>
@@ -2562,10 +2620,14 @@ const OpenCodePage: React.FC = () => {
 	                  allowClearAppliedConfig={opencodeAllowClearAppliedOhMyConfig}
 	                  onConfigApplied={() => {
                     message.success(t('opencode.ohMyOpenCode.configSelected'));
+                    void notifyIfRuntimeHoldsStaleConfig();
                   }}
                   onConfigUpdated={() => {
                     // 配置更新后刷新
                     loadConfig();
+                  }}
+                  onLiveConfigChanged={() => {
+                    void notifyIfRuntimeHoldsStaleConfig();
                   }}
                 />
               </div>
@@ -2681,6 +2743,9 @@ const OpenCodePage: React.FC = () => {
                 onUpdated={() => {
                   loadConfig();
                   incrementOpenCodeConfigRefresh();
+                }}
+                onLivePromptChanged={() => {
+                  void notifyIfRuntimeHoldsStaleConfig();
                 }}
               />
             </div>
@@ -2963,6 +3028,7 @@ const OpenCodePage: React.FC = () => {
               }}
               onCancel={() => setAuthModalOpen(false)}
               onSaved={async () => {
+                void notifyIfRuntimeHoldsStaleConfig();
                 // 改完凭据要重查官方渠道列表——它是按 auth.json 的键派生的。
                 const data = await getOpenCodeAuthProviders();
                 setAuthProvidersData(data);
@@ -2999,6 +3065,32 @@ const OpenCodePage: React.FC = () => {
               <CliManualPathSetting
                 commandName="opencode"
                 labelKey="subModules.opencode"
+              />
+              <SettingsSelectRow
+                title={t('opencode.settings.runtimeRestartMode')}
+                hint={t('opencode.settings.runtimeRestartModeHint')}
+                value={opencodeRuntimeRestartMode}
+                disabled={savingOpenCodeRuntimeRestartMode}
+                selectWidth={220}
+                options={[
+                  {
+                    value: 'prompt',
+                    label: t('opencode.settings.runtimeRestartModePrompt'),
+                  },
+                  {
+                    value: 'auto',
+                    label: t('opencode.settings.runtimeRestartModeAuto'),
+                  },
+                  {
+                    value: 'off',
+                    label: t('opencode.settings.runtimeRestartModeOff'),
+                  },
+                ]}
+                onChange={(mode) => {
+                  void handleOpenCodeRuntimeRestartModeChange(
+                    mode as OpenCodeRuntimeRestartMode,
+                  );
+                }}
               />
               <SettingsToggleRow
                 title={t('opencode.v2Migration.title')}

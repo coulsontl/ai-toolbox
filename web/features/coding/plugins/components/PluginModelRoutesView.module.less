@@ -52,49 +52,36 @@
   display: flex;
   min-width: 0;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
+  flex-wrap: nowrap;
+  gap: 8px;
   padding: 4px 0 8px;
   background: var(--pl-bg);
 }
 
-.searchInput {
-  width: 240px;
-  max-width: 100%;
-}
-
-.segmented {
+.resetFilterButton {
   display: inline-flex;
+  height: 28px;
+  min-height: 28px;
   flex: 0 0 auto;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pl-border);
-  border-radius: var(--pl-radius-control);
-  background: var(--pl-surface);
-}
-
-.segmentButton {
-  display: inline-flex;
-  min-height: 30px;
-  align-items: center;
-  gap: 6px;
-  padding: 0 10px;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 9px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--pl-radius-tag);
   background: transparent;
   color: var(--pl-text-secondary);
   cursor: pointer;
   font: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   transition:
     color 150ms var(--pl-ease),
-    background-color 150ms var(--pl-ease),
-    border-color 150ms var(--pl-ease);
+    background-color 150ms var(--pl-ease);
 
   &:hover {
+    background: var(--pl-surface-hover);
     color: var(--pl-text-primary);
   }
 
@@ -104,47 +91,18 @@
   }
 }
 
-.segmentButtonActive {
-  border-color: var(--pl-accent-border);
-  background: var(--pl-accent-bg);
-  color: var(--pl-accent-text);
-
-  &:hover {
-    color: var(--pl-accent-text);
-  }
-}
-
-.segmentCount {
-  display: inline-flex;
-  min-width: 17px;
-  height: 17px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-muted);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-  line-height: 1;
-}
-
-.segmentButtonActive .segmentCount {
-  background: var(--pl-accent-bg-hover);
-  color: var(--pl-accent-text);
-}
-
 .filterActions {
   display: flex;
   min-width: 0;
+  flex: 0 0 auto;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
   margin-left: auto;
 }
 
 .summaryText {
+  flex: 0 0 auto;
   color: var(--pl-text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -277,6 +235,7 @@
 
 .textButton {
   display: inline-flex;
+  height: 28px;
   min-height: 28px;
   align-items: center;
   justify-content: center;
@@ -537,15 +496,6 @@
 .routeTableHeader,
 .routeRow {
   display: grid;
-  min-width: 760px;
-  grid-template-columns:
-    24px
-    minmax(140px, 1.15fr)
-    minmax(160px, 1.35fr)
-    minmax(120px, 0.9fr)
-    minmax(82px, 0.55fr)
-    48px
-    72px;
   align-items: center;
   gap: 10px;
 }
@@ -579,7 +529,6 @@
 .familyRow {
   display: flex;
   width: 100%;
-  min-width: 760px;
   min-height: 34px;
   align-items: center;
   gap: 8px;
@@ -820,11 +769,20 @@
   }
 }
 
-@media (max-width: 760px) {
-  .searchInput {
-    width: 100%;
+/* Once the minimum 96px search box no longer fits beside the summary and
+   action cluster, let the filter bar wrap instead of overflowing. The sidebar
+   auto-collapses at 860px, so the expanded range needs its own bound. */
+@media (max-width: 790px), (min-width: 861px) and (max-width: 940px) {
+  .filterBar {
+    flex-wrap: wrap;
   }
 
+  .filterActions {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 760px) {
   .filterActions,
   .headerActions {
     margin-left: 0;
@@ -832,7 +790,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .segmentButton,
+  .resetFilterButton,
   .iconButton,
   .actionButton,
   .textButton,

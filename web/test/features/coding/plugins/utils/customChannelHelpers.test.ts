@@ -19,10 +19,14 @@ import type {
 } from '../../../../../services/pluginsApi.ts';
 import {
   appendCustomChannelApiKeys,
+  buildChannelTableGridLayout,
   canDeleteCustomChannelApiKeys,
   canDisableCustomChannelApiKey,
+  CHANNEL_OPTIONAL_COLUMNS,
   CHANNEL_SCHEDULE_STRATEGIES,
   collectAllChannelTags,
+  collectChannelModelOptions,
+  collectChannelStatusCounts,
   collectChannelTagCounts,
   collectPresetModelsForProtocol,
   computeChannelStats,
@@ -32,6 +36,7 @@ import {
   customChannelKeyStrategyShortLabel,
   customChannelModelAliasLabel,
   customChannelToProviderRow,
+  DEFAULT_CHANNEL_COLUMN_VISIBILITY,
   defaultEndpointPathForProtocol,
   diffBulkChannelTags,
   filterChannelRows,
@@ -39,6 +44,7 @@ import {
   filterFetchedCustomChannelModels,
   findBlockingModelProtocolsForEndpointRemoval,
   formatCustomChannelKeyPreview,
+  getChannelRowStatus,
   getChannelRowTags,
   getCustomChannelOrigin,
   isBlankHeaderOverride,
@@ -48,6 +54,7 @@ import {
   maskCustomChannelApiKey,
   mergeCustomChannelModels,
   mergeDetectedChannelEndpoints,
+  normalizeChannelColumnVisibility,
   normalizeChannelTags,
   normalizeCustomChannelModel,
   normalizeReasoningEffortMapping,
@@ -61,6 +68,7 @@ import {
   validateCustomChannelEndpointOverride,
   validateCustomChannelModelProtocol,
   validateReasoningEffortMapping,
+  type ChannelColumnVisibility,
   type ChannelListRow,
 } from '../../../../../features/coding/plugins/utils/customChannelHelpers.ts';
 
@@ -1022,4 +1030,334 @@ test('model protocol validation enforces model, uniqueness and endpoint availabi
     }),
     null,
   );
+});
+
+// ---- channel status, model aggregation and table layout --------------------
+
+test('getChannelRowStatus buckets custom and plugin rows and counts them', () => {
+  const rows = [
+    channelRow({ channel: channelFixture({ id: 'custom-on', enabled: true }) }),
+    channelRow({ channel: channelFixture({ id: 'custom-off', enabled: false }) }),
+    channelRow({ provider: { id: 'plugin-on' }, accountCount: 2 }),
+    channelRow({ provider: { id: 'plugin-empty' }, accountCount: 0 }),
+  ];
+
+  assert.equal(getChannelRowStatus(rows[0]), 'active');
+  assert.equal(getChannelRowStatus(rows[1]), 'disabled');
+  assert.equal(getChannelRowStatus(rows[2]), 'active');
+  assert.equal(getChannelRowStatus(rows[3]), 'unsigned');
+  assert.deepEqual(collectChannelStatusCounts(rows), {
+    active: 2,
+    disabled: 1,
+    unsigned: 1,
+  });
+  assert.deepEqual(collectChannelStatusCounts([]), {
+    active: 0,
+    disabled: 0,
+    unsigned: 0,
+  });
+});
+
+test('collectChannelModelOptions aggregates models per channel and builds alias search text', () => {
+  const rows = [
+    channelRow({
+      provider: {
+        id: 'p-1',
+        models: [
+          pluginModelFixture({ id: 'gpt-4o', name: 'GPT 4o', apiId: 'openai/gpt-4o' }),
+          pluginModelFixture({ id: ' gpt-4o ', name: 'Duplicate alias', apiId: 'dup/gpt-4o' }),
+          pluginModelFixture({ id: 'claude-3', name: 'Claude 3', apiId: 'claude-3' }),
+          pluginModelFixture({ id: '   ', name: 'Blank', apiId: 'blank' }),
+        ],
+      },
+      accountCount: 1,
+    }),
+    channelRow({
+      channel: channelFixture({
+        models: [
+          { id: 'claude-3', name: 'Claude 别名', apiId: 'anthropic/claude-3' },
+          { id: 'deepseek-chat', name: 'DeepSeek Chat', apiId: 'deepseek-chat' },
+        ],
+      }),
+    }),
+  ];
+
+  const options = collectChannelModelOptions(rows);
+  assert.deepEqual(options.map((option) => option.id), [
+    'claude-3',
+    'deepseek-chat',
+    'gpt-4o',
+  ]);
+  assert.deepEqual(options.map((option) => option.label), [
+    'claude-3',
+    'deepseek-chat',
+    'gpt-4o',
+  ]);
+  assert.deepEqual(options.map((option) => option.count), [2, 1, 1]);
+
+  const claude = options.find((option) => option.id === 'claude-3');
+  for (const token of ['claude-3', 'Claude 3', 'Claude 别名', 'anthropic/claude-3']) {
+    assert.equal(claude?.searchText.includes(token), true, `missing ${token}`);
+  }
+  const gpt = options.find((option) => option.id === 'gpt-4o');
+  for (const token of [
+    'gpt-4o',
+    'GPT 4o',
+    'openai/gpt-4o',
+    'Duplicate alias',
+    'dup/gpt-4o',
+  ]) {
+    assert.equal(gpt?.searchText.includes(token), true, `missing ${token}`);
+  }
+  // The repeated id in one channel adds its alias text but counts the channel once.
+  assert.equal(gpt?.searchText.split(' ').filter((token) => token === 'gpt-4o').length, 1);
+  assert.equal(claude?.searchText.split(' ').filter((token) => token === 'claude-3').length, 1);
+
+  const ordered = collectChannelModelOptions([
+    channelRow({
+      provider: {
+        id: 'p-order',
+        models: [
+          pluginModelFixture({ id: 'zeta' }),
+          pluginModelFixture({ id: 'Alpha' }),
+        ],
+      },
+      accountCount: 1,
+    }),
+  ]);
+  assert.deepEqual(ordered.map((option) => option.id), ['Alpha', 'zeta']);
+  assert.deepEqual(collectChannelModelOptions([]), []);
+});
+
+const statusAndModelRows = (): ChannelListRow[] => [
+  channelRow({
+    channel: channelFixture({
+      id: 'custom-active',
+      enabled: true,
+      tags: ['生产'],
+      models: [{ id: 'shared-model', name: 'Shared', apiId: 'upstream/shared' }],
+    }),
+  }),
+  channelRow({
+    channel: channelFixture({
+      id: 'custom-disabled',
+      enabled: false,
+      tags: ['备用'],
+      models: [{ id: 'disabled-model', name: 'Disabled', apiId: 'disabled-model' }],
+    }),
+  }),
+  channelRow({
+    provider: {
+      id: 'plugin-active',
+      tags: ['生产'],
+      models: [pluginModelFixture({ id: 'shared-model', name: 'Shared', apiId: 'upstream/shared' })],
+    },
+    accountCount: 2,
+  }),
+  channelRow({
+    provider: {
+      id: 'plugin-unsigned',
+      tags: ['备用'],
+      models: [pluginModelFixture({ id: 'unsigned-model', name: 'Unsigned', apiId: 'unsigned-model' })],
+    },
+    accountCount: 0,
+  }),
+];
+
+test('filterChannelRows supports multi-select statuses and reveals unsigned plugins', () => {
+  const rows = statusAndModelRows();
+
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['unsigned'] }).map((row) => row.provider.id),
+    ['plugin-unsigned'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['active'] }).map((row) => row.provider.id),
+    ['custom-active', 'plugin-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['active'], showEmptyPlugins: true })
+      .map((row) => row.provider.id),
+    ['custom-active', 'plugin-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['disabled', 'unsigned'] })
+      .map((row) => row.provider.id),
+    ['custom-disabled', 'plugin-unsigned'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['active', 'unsigned'] })
+      .map((row) => row.provider.id),
+    ['custom-active', 'plugin-active', 'plugin-unsigned'],
+  );
+  // No status selection keeps the old empty-plugin gate.
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: [] }).map((row) => row.provider.id),
+    ['custom-active', 'custom-disabled', 'plugin-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['unsigned'], source: 'custom' }),
+    [],
+  );
+});
+
+test('filterChannelRows matches a single model by id or upstream alias', () => {
+  const rows = statusAndModelRows();
+
+  assert.deepEqual(
+    filterChannelRows(rows, { model: 'shared-model' }).map((row) => row.provider.id),
+    ['custom-active', 'plugin-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { model: 'upstream/shared' }).map((row) => row.provider.id),
+    ['custom-active', 'plugin-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { model: '  upstream/shared  ' }).map((row) => row.provider.id),
+    ['custom-active', 'plugin-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { model: 'disabled-model' }).map((row) => row.provider.id),
+    ['custom-disabled'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { model: 'unsigned-model' }).map((row) => row.provider.id),
+    [],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { model: 'unsigned-model', statuses: ['unsigned'] })
+      .map((row) => row.provider.id),
+    ['plugin-unsigned'],
+  );
+  assert.deepEqual(filterChannelRows(rows, { model: 'missing-model' }), []);
+});
+
+test('filterChannelRows combines status, tag, model, source and search filters', () => {
+  const rows = statusAndModelRows();
+
+  assert.deepEqual(
+    filterChannelRows(rows, {
+      source: 'custom',
+      statuses: ['active'],
+      tag: '生产',
+      model: 'shared-model',
+    }).map((row) => row.provider.id),
+    ['custom-active'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, {
+      statuses: ['disabled', 'unsigned'],
+      tag: '备用',
+    }).map((row) => row.provider.id),
+    ['custom-disabled', 'plugin-unsigned'],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, { statuses: ['unsigned'], tag: '生产' }),
+    [],
+  );
+  assert.deepEqual(
+    filterChannelRows(rows, {
+      statuses: ['active', 'unsigned'],
+      model: 'upstream/shared',
+      search: 'plugin-active',
+    }).map((row) => row.provider.id),
+    ['plugin-active'],
+  );
+});
+
+test('normalizeChannelColumnVisibility restores booleans and defaults the rest', () => {
+  assert.deepEqual(
+    CHANNEL_OPTIONAL_COLUMNS,
+    ['source', 'tags', 'endpoints', 'account', 'status'],
+  );
+  assert.deepEqual(
+    normalizeChannelColumnVisibility(null),
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+  );
+  assert.deepEqual(
+    normalizeChannelColumnVisibility('garbage'),
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+  );
+  assert.deepEqual(
+    normalizeChannelColumnVisibility([false]),
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+  );
+  assert.deepEqual(
+    normalizeChannelColumnVisibility({}),
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+  );
+  assert.deepEqual(
+    normalizeChannelColumnVisibility({
+      source: false,
+      tags: true,
+      endpoints: 'no',
+      account: false,
+      status: 0,
+      extra: false,
+    }),
+    {
+      source: false,
+      tags: true,
+      endpoints: true,
+      account: false,
+      status: true,
+    },
+  );
+  assert.deepEqual(DEFAULT_CHANNEL_COLUMN_VISIBILITY, {
+    source: true,
+    tags: true,
+    endpoints: true,
+    account: true,
+    status: true,
+  });
+});
+
+test('buildChannelTableGridLayout derives tracks and minWidth from visible columns', () => {
+  const allVisible = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, false);
+  assert.equal(
+    allVisible.gridTemplateColumns,
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(allVisible.minWidth, 1008);
+
+  const bulk = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, true);
+  assert.equal(
+    bulk.gridTemplateColumns,
+    '28px minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(bulk.minWidth, 1008 + 28 + 10);
+
+  const compact = buildChannelTableGridLayout({
+    source: false,
+    tags: false,
+    endpoints: false,
+    account: false,
+    status: false,
+  }, false);
+  assert.equal(
+    compact.gridTemplateColumns,
+    'minmax(200px, 1.8fr) minmax(196px, auto)',
+  );
+  assert.equal(compact.minWidth, 200 + 196 + 28 + 10);
+
+  const partial = buildChannelTableGridLayout({
+    source: false,
+    tags: true,
+    endpoints: false,
+    account: true,
+    status: false,
+  }, false);
+  assert.equal(
+    partial.gridTemplateColumns,
+    'minmax(200px, 1.8fr) minmax(124px, 1.05fr) minmax(144px, 1.15fr) minmax(196px, auto)',
+  );
+  assert.equal(partial.minWidth, 200 + 124 + 144 + 196 + 28 + 30);
+  assert.ok(partial.minWidth < allVisible.minWidth);
+
+  const malformed = buildChannelTableGridLayout(
+    { tags: 'no' } as unknown as ChannelColumnVisibility,
+    false,
+  );
+  assert.equal(malformed.gridTemplateColumns, allVisible.gridTemplateColumns);
+  assert.equal(malformed.minWidth, allVisible.minWidth);
 });

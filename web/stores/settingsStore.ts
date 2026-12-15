@@ -28,7 +28,11 @@ import {
   setCodexPreserveOfficialAuthOnSwitch as setCodexPreserveOfficialAuthOnSwitchApi,
   setCodexDaemonRestartMode as setCodexDaemonRestartModeApi,
 } from '@/services/codexApi';
+import {
+  setOpenCodeRuntimeRestartMode as setOpenCodeRuntimeRestartModeApi,
+} from '@/services/opencodeApi';
 import type { CodexDaemonRestartMode } from '@/types/codex';
+import type { OpenCodeRuntimeRestartMode } from '@/types/opencode';
 import {
   DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE,
   normalizeAntigravityProcessRestartMode,
@@ -142,6 +146,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   opencodeUseLegacyOhMyConfig: boolean;
   opencodeOmoUpgradeConfirmed: boolean;
   opencodeDualWriteReasoningVariant: boolean;
+  /** What to do after writing config while an OpenCode runtime process still holds the old config. */
+  opencodeRuntimeRestartMode: OpenCodeRuntimeRestartMode;
 
   // Codex options
   codexPreserveOfficialAuthOnSwitch: boolean;
@@ -205,6 +211,7 @@ interface SettingsState extends KeepAwakeSettingsState {
   setOpencodeUseLegacyOhMyConfig: (enabled: boolean) => Promise<void>;
   setOpencodeOmoUpgradeConfirmed: (confirmed: boolean) => Promise<void>;
   setOpencodeDualWriteReasoningVariant: (enabled: boolean) => Promise<void>;
+  setOpenCodeRuntimeRestartMode: (mode: OpenCodeRuntimeRestartMode) => Promise<void>;
   setCodexPreserveOfficialAuthOnSwitch: (enabled: boolean) => Promise<void>;
   setCodexDaemonRestartMode: (mode: CodexDaemonRestartMode) => Promise<void>;
   setCodexUnifiedSessionHistoryEnabled: (enabled: boolean) => void;
@@ -308,6 +315,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   opencodeUseLegacyOhMyConfig: false,
   opencodeOmoUpgradeConfirmed: false,
   opencodeDualWriteReasoningVariant: false,
+  opencodeRuntimeRestartMode: 'prompt',
   codexPreserveOfficialAuthOnSwitch: false,
   codexDaemonRestartMode: 'prompt',
   codexUnifiedSessionHistoryEnabled: false,
@@ -365,6 +373,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         opencodeUseLegacyOhMyConfig: settings.opencode_use_legacy_oh_my_config ?? false,
         opencodeOmoUpgradeConfirmed: settings.opencode_omo_upgrade_confirmed ?? false,
         opencodeDualWriteReasoningVariant: settings.opencode_dual_write_reasoning_variant ?? false,
+        opencodeRuntimeRestartMode: settings.opencode_runtime_restart_mode ?? 'prompt',
         codexPreserveOfficialAuthOnSwitch: settings.codex_preserve_official_auth_on_switch ?? false,
         codexDaemonRestartMode: settings.codex_daemon_restart_mode ?? 'prompt',
         codexUnifiedSessionHistoryEnabled: settings.codex_unified_session_history_enabled ?? false,
@@ -678,6 +687,13 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
       opencode_dual_write_reasoning_variant: enabled,
     };
     await saveSettings(newSettings);
+  },
+
+  setOpenCodeRuntimeRestartMode: async (mode) => {
+    // Backend persists and echoes the value back; no optimistic flip, so a
+    // rejected mode cannot leave the store disagreeing with the database.
+    const result = await setOpenCodeRuntimeRestartModeApi(mode);
+    set({ opencodeRuntimeRestartMode: result.mode });
   },
 
   setCodexPreserveOfficialAuthOnSwitch: async (enabled) => {

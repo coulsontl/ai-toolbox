@@ -65,6 +65,8 @@ interface OhMyOpenAgentSettingsProps {
   onConfigApplied?: (config: OhMyOpenAgentConfig) => void;
   onConfigUpdated?: () => void; // 新增：配置更新/创建/删除后的回调
   onLegacyUpgraded?: () => void;
+  /** Called after an action rewrote the live runtime config file on disk. */
+  onLiveConfigChanged?: () => void;
 }
 
 const OhMyOpenAgentSettings: React.FC<OhMyOpenAgentSettingsProps> = ({
@@ -77,6 +79,7 @@ const OhMyOpenAgentSettings: React.FC<OhMyOpenAgentSettingsProps> = ({
   onConfigApplied,
   onConfigUpdated,
   onLegacyUpgraded,
+  onLiveConfigChanged,
 }) => {
   const { t } = useTranslation();
   const { omoConfigRefreshKey, incrementOmoConfigRefresh } = useRefreshStore();
@@ -222,6 +225,7 @@ const OhMyOpenAgentSettings: React.FC<OhMyOpenAgentSettingsProps> = ({
           if (onConfigUpdated) {
             onConfigUpdated();
           }
+          onLiveConfigChanged?.();
         } catch (error) {
           console.error('Failed to clear Oh My OpenAgent applied config:', error);
           message.error(t('opencode.ohMyOpenCode.clearAppliedError'));
@@ -298,6 +302,12 @@ const OhMyOpenAgentSettings: React.FC<OhMyOpenAgentSettingsProps> = ({
 
       // Check if this is a __local__ config (temporary config from local file)
       const isLocalConfig = editingConfig?.id === LOCAL_CONFIG_ID;
+      // Updating the applied config (or saving the local-file bridge, which
+      // re-applies the file) rewrites the live runtime config; creating or
+      // copying a record does not.
+      const rewritesLiveConfig = isLocalConfig
+        ? Boolean(editingConfig?.isApplied)
+        : Boolean(editingConfig && !isCopyMode && editingConfig.isApplied);
 
       if (isLocalConfig) {
         // Save local config to database using saveOhMyOpenAgentLocalConfig
@@ -338,6 +348,9 @@ const OhMyOpenAgentSettings: React.FC<OhMyOpenAgentSettingsProps> = ({
       await refreshTrayMenu();
       if (onConfigUpdated) {
         onConfigUpdated();
+      }
+      if (rewritesLiveConfig) {
+        onLiveConfigChanged?.();
       }
     } catch (error) {
       console.error('Failed to save config:', error);
@@ -445,6 +458,9 @@ const OhMyOpenAgentSettings: React.FC<OhMyOpenAgentSettingsProps> = ({
         loadConfigs();
         incrementOmoConfigRefresh();
         await refreshTrayMenu();
+      }
+      if (isLocalConfig || configs.some((config) => config.isApplied)) {
+        onLiveConfigChanged?.();
       }
     } catch (error) {
       console.error('Failed to save global config:', error);

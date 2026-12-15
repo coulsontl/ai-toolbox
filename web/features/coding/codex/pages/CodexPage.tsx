@@ -1,6 +1,6 @@
 import React from 'react';
 import { Typography, Button, Space, message, Modal, Collapse, Descriptions, Checkbox, Drawer, Input, Badge, Tooltip } from 'antd';
-import { AppstoreOutlined, SyncOutlined, ClearOutlined, ExclamationCircleOutlined, LinkOutlined, DatabaseOutlined, ImportOutlined, FileTextOutlined, CopyOutlined, MessageOutlined, BulbOutlined } from '@ant-design/icons';
+import { AppstoreOutlined, SyncOutlined, ClearOutlined, ExclamationCircleOutlined, LinkOutlined, DatabaseOutlined, ImportOutlined, FileTextOutlined, CopyOutlined, MessageOutlined, BulbOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -316,7 +316,11 @@ function renderTokenPreview(
 const CodexPage: React.FC = () => {
   const { t } = useTranslation();
   const { isActive } = useKeepAlive();
-  const { notifyIfDaemonHoldsStaleConfig } = useCodexDaemonNotice();
+  const {
+    notifyIfDaemonHoldsStaleConfig,
+    triggerManualRestart,
+    manualRestarting,
+  } = useCodexDaemonNotice();
   const {
     sidebarHiddenByPage,
     setSidebarHidden,
@@ -1457,8 +1461,11 @@ const CodexPage: React.FC = () => {
 
     await loadConfig(true);
     await refreshTrayMenu();
+    if (provider.isApplied) {
+      void notifyIfDaemonHoldsStaleConfig();
+    }
     return savedProvider;
-  }, [applyGatewayCliStatus, gatewayCliStatus, loadConfig, loadFavoriteProviders]);
+  }, [applyGatewayCliStatus, gatewayCliStatus, loadConfig, loadFavoriteProviders, notifyIfDaemonHoldsStaleConfig]);
 
   const modelModalProvider = React.useMemo(
     () => providers.find((provider) => provider.id === modelModalProviderId) ?? null,
@@ -2333,6 +2340,9 @@ const CodexPage: React.FC = () => {
       setIsCopyMode(false);
       await loadConfig();
       await refreshTrayMenu();
+      if (isLocalTemp || (editingProvider && !isCopyMode && editingProvider.isApplied)) {
+        void notifyIfDaemonHoldsStaleConfig();
+      }
     } catch (error) {
       console.error('Failed to save provider:', error);
       const errorMsg = error instanceof Error ? error.message : String(error);
@@ -2413,6 +2423,9 @@ const CodexPage: React.FC = () => {
       setProviderModalOpen(false);
       await loadConfig();
       await refreshTrayMenu();
+      if (existingProvider.isApplied) {
+        void notifyIfDaemonHoldsStaleConfig();
+      }
     } catch (error) {
       console.error('Failed to update provider:', error);
       const errorMsg = error instanceof Error ? error.message : String(error);
@@ -2442,6 +2455,8 @@ const CodexPage: React.FC = () => {
           ? t('codex.settings.preserveOfficialAuthOnSwitchEnabled')
           : t('codex.settings.preserveOfficialAuthOnSwitchDisabled'),
       );
+      // The backend re-projects the applied provider, rewriting live config.
+      void notifyIfDaemonHoldsStaleConfig();
     } catch (error) {
       // Store only updates after the backend succeeds; no local optimistic flip to undo.
       console.error('Failed to update Codex auth preservation setting:', error);
@@ -2772,6 +2787,18 @@ const CodexPage: React.FC = () => {
           onOpenFolder={handleOpenFolder}
           onRefresh={handleRefreshPage}
           onMoreOptions={() => setSettingsModalOpen(true)}
+          extraActions={(
+            <Button
+              type="text"
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => void triggerManualRestart()}
+              loading={manualRestarting}
+              style={{ padding: 0, fontSize: 12 }}
+            >
+              {t('codex.daemon.manualRestart')}
+            </Button>
+          )}
         />
 
         {/* Provider List */}
@@ -2899,6 +2926,9 @@ const CodexPage: React.FC = () => {
             collapseKey="codex-prompt"
             defaultExpanded={promptExpandNonce > 0}
             onUpdated={loadConfig}
+            onLivePromptChanged={() => {
+              void notifyIfDaemonHoldsStaleConfig();
+            }}
           />
         </div>
 
@@ -3115,6 +3145,7 @@ const CodexPage: React.FC = () => {
           onCancel={() => setCommonConfigModalOpen(false)}
           onSuccess={() => {
             setCommonConfigModalOpen(false);
+            void notifyIfDaemonHoldsStaleConfig();
           }}
           isLocalProvider={providers.some((provider) => provider.id === CODEX_LOCAL_PROVIDER_ID)}
           gatewaySaveLocked={gatewayTakeoverActive}
@@ -3124,8 +3155,14 @@ const CodexPage: React.FC = () => {
           open={rootDirectoryModalOpen}
           {...getRootDirectoryModalProps(rootPathInfo)}
           onCancel={() => setRootDirectoryModalOpen(false)}
-          onSubmit={handleSaveRootDirectory}
-          onReset={handleResetRootDirectory}
+          onSubmit={async (rootDir) => {
+            await handleSaveRootDirectory(rootDir);
+            void notifyIfDaemonHoldsStaleConfig();
+          }}
+          onReset={async () => {
+            await handleResetRootDirectory();
+            void notifyIfDaemonHoldsStaleConfig();
+          }}
         />
 
         <CodexScratchResidueModal

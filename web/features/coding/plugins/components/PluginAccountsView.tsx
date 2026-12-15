@@ -3,8 +3,6 @@ import {
   App,
   Checkbox,
   Dropdown,
-  Input,
-  Select,
   Spin,
   Switch,
   Tooltip,
@@ -12,6 +10,7 @@ import {
 } from 'antd';
 import {
   ArrowLeftRight,
+  Check,
   CircleAlert,
   KeyRound,
   MoreHorizontal,
@@ -20,7 +19,6 @@ import {
   Plug,
   Plus,
   RefreshCw,
-  Search,
   Send,
   Settings2,
   SlidersHorizontal,
@@ -28,6 +26,7 @@ import {
   Tag as TagIcon,
   Trash2,
   TriangleAlert,
+  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
@@ -47,21 +46,29 @@ import {
   type RegisteredPluginPanel,
 } from '@/services';
 import {
+  buildChannelTableGridLayout,
   collectAllChannelTags,
+  collectChannelModelOptions,
+  collectChannelStatusCounts,
   collectChannelTagCounts,
   computeChannelStats,
   countEnabledCustomChannelApiKeys,
   customChannelKeyStrategyShortLabel,
   customChannelToProviderRow,
+  DEFAULT_CHANNEL_COLUMN_VISIBILITY,
   filterChannelRows,
   formatCustomChannelKeyPreview,
   getChannelRowTags,
   getCustomChannelOrigin,
   maskCustomChannelApiKey,
+  normalizeChannelColumnVisibility,
   resolveCustomChannelSupportedProtocols,
   resolvePluginProviderSupportedProtocols,
+  type ChannelColumnVisibility,
   type ChannelListRow,
+  type ChannelOptionalColumnKey,
   type ChannelSourceFilter,
+  type ChannelStatusFilterValue,
 } from '../utils/customChannelHelpers';
 import {
   formatPluginError,
@@ -73,8 +80,19 @@ import {
   loadPluginProvidersShared,
   refreshPluginProvidersShared,
 } from '../utils/providerCache';
+import {
+  DEFAULT_PLUGIN_TABLE_PAGE_SIZE,
+  normalizePluginTablePageSize,
+  paginateItems,
+  type PluginTablePageSize,
+} from '../utils/tablePagination';
 import AddPluginToCliModal from './AddPluginToCliModal';
 import ChannelBulkTagsModal from './ChannelBulkTagsModal';
+import ChannelColumnSettings, {
+  type TableColumnSettingItem,
+} from './ChannelColumnSettings';
+import ChannelFacetedFilter, { type FacetedFilterOption } from './ChannelFacetedFilter';
+import facetedStyles from './ChannelFacetedFilter.module.less';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
@@ -84,8 +102,10 @@ import CustomChannelTestModal from './CustomChannelTestModal';
 import CustomChannelTransformModal from './CustomChannelTransformModal';
 import EndpointProtocolBadges from './EndpointProtocolBadges';
 import PluginIcon from './PluginIcon';
+import PluginSearchInput from './PluginSearchInput';
 import PluginProviderDetailDrawer from './PluginProviderDetailDrawer';
 import PluginProviderTestModal from './PluginProviderTestModal';
+import PluginTablePagination from './PluginTablePagination';
 import styles from './PluginAccountsView.module.less';
 
 interface PluginAccountsViewProps {
@@ -110,6 +130,34 @@ interface PluginAccountsViewProps {
 }
 
 const SEARCH_DEBOUNCE_MS = 150;
+const COLUMN_VISIBILITY_STORAGE_KEY = 'ai-toolbox:plugin-accounts:column-visibility';
+const PAGE_SIZE_STORAGE_KEY = 'ai-toolbox:plugin-accounts:page-size';
+
+function loadStoredColumnVisibility(): ChannelColumnVisibility {
+  try {
+    const stored = window.localStorage.getItem(COLUMN_VISIBILITY_STORAGE_KEY);
+    if (!stored) {
+      return { ...DEFAULT_CHANNEL_COLUMN_VISIBILITY };
+    }
+    return normalizeChannelColumnVisibility(JSON.parse(stored));
+  } catch {
+    return { ...DEFAULT_CHANNEL_COLUMN_VISIBILITY };
+  }
+}
+
+function loadStoredPageSize(): PluginTablePageSize {
+  try {
+    return normalizePluginTablePageSize(
+      window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY),
+    );
+  } catch {
+    return DEFAULT_PLUGIN_TABLE_PAGE_SIZE;
+  }
+}
+
+function isValidStatusFilterValue(value: string): value is ChannelStatusFilterValue {
+  return value === 'active' || value === 'disabled' || value === 'unsigned';
+}
 
 const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   active,
@@ -140,7 +188,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [searchInput, setSearchInput] = React.useState('');
   const [search, setSearch] = React.useState('');
   const [sourceFilter, setSourceFilter] = React.useState<ChannelSourceFilter>('all');
+  const [statusFilter, setStatusFilter] = React.useState<ChannelStatusFilterValue[]>([]);
   const [tagFilter, setTagFilter] = React.useState('');
+  const [modelFilter, setModelFilter] = React.useState('');
+  const [columnVisibility, setColumnVisibility] = React.useState<ChannelColumnVisibility>(
+    () => loadStoredColumnVisibility(),
+  );
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState<PluginTablePageSize>(
+    () => loadStoredPageSize(),
+  );
   const [showEmptyPlugins, setShowEmptyPlugins] = React.useState(false);
   const [bulkMode, setBulkMode] = React.useState(false);
   const [selectedChannelIds, setSelectedChannelIds] = React.useState<Set<string>>(
@@ -346,6 +403,23 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
   const tagCounts = React.useMemo(() => collectChannelTagCounts(rows), [rows]);
   const allTags = React.useMemo(() => collectAllChannelTags(rows), [rows]);
+  const statusCounts = React.useMemo(() => collectChannelStatusCounts(rows), [rows]);
+
+  // Only aggregate models from rows the table can actually show: accountless
+  // plugin rows stay hidden unless the user opts in, the unsigned status is
+  // selected, or account loading failed (which keeps every plugin row visible).
+  const visibleModelScopeRows = React.useMemo(
+    () => (
+      !showEmptyPlugins && !accountsLoadFailed && !statusFilter.includes('unsigned')
+        ? rows.filter((row) => row.customChannel !== null || row.accountCount > 0)
+        : rows
+    ),
+    [accountsLoadFailed, rows, showEmptyPlugins, statusFilter],
+  );
+  const modelOptions = React.useMemo(
+    () => collectChannelModelOptions(visibleModelScopeRows),
+    [visibleModelScopeRows],
+  );
 
   React.useEffect(() => {
     if (tagFilter && !tagCounts.some((entry) => entry.tag === tagFilter)) {
@@ -353,26 +427,203 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     }
   }, [tagCounts, tagFilter]);
 
+  React.useEffect(() => {
+    if (modelFilter && !modelOptions.some((entry) => entry.id === modelFilter)) {
+      setModelFilter('');
+    }
+  }, [modelFilter, modelOptions]);
+
+  const sourceFilterOptions = React.useMemo<FacetedFilterOption[]>(() => [
+    {
+      value: 'plugin',
+      label: t('plugins.accounts.source.plugin'),
+      count: stats.pluginChannels,
+    },
+    {
+      value: 'custom',
+      label: t('plugins.accounts.source.custom'),
+      count: stats.customChannels,
+    },
+  ], [stats.customChannels, stats.pluginChannels, t]);
+
+  const statusFilterOptions = React.useMemo<FacetedFilterOption[]>(() => [
+    {
+      value: 'active',
+      label: t('plugins.accounts.filters.statusActive'),
+      count: statusCounts.active,
+    },
+    {
+      value: 'disabled',
+      label: t('plugins.accounts.filters.statusDisabled'),
+      count: statusCounts.disabled,
+    },
+    {
+      value: 'unsigned',
+      label: t('plugins.accounts.filters.statusUnsigned'),
+      count: statusCounts.unsigned,
+    },
+  ], [statusCounts, t]);
+
+  const tagFilterOptions = React.useMemo<FacetedFilterOption[]>(
+    () => tagCounts.map(({ tag, count }) => ({ value: tag, label: tag, count })),
+    [tagCounts],
+  );
+
+  const modelFilterOptions = React.useMemo<FacetedFilterOption[]>(
+    () => modelOptions.map((option) => ({
+      value: option.id,
+      label: option.label,
+      count: option.count,
+      searchText: option.searchText,
+    })),
+    [modelOptions],
+  );
+
   const filteredRows = React.useMemo(() => filterChannelRows(rows, {
     search,
     source: sourceFilter,
+    statuses: statusFilter,
     tag: tagFilter || undefined,
+    model: modelFilter || undefined,
     showEmptyPlugins: showEmptyPlugins || accountsLoadFailed,
-  }), [accountsLoadFailed, rows, search, showEmptyPlugins, sourceFilter, tagFilter]);
+  }), [
+    accountsLoadFailed,
+    modelFilter,
+    rows,
+    search,
+    showEmptyPlugins,
+    sourceFilter,
+    statusFilter,
+    tagFilter,
+  ]);
+
+  const paginated = React.useMemo(
+    () => paginateItems(filteredRows, page, pageSize),
+    [filteredRows, page, pageSize],
+  );
+
+  // Keep the stored page valid when the filtered list shrinks (e.g. deletion).
+  React.useEffect(() => {
+    if (paginated.page !== page) {
+      setPage(paginated.page);
+    }
+  }, [page, paginated.page]);
+
+  // Filtering narrows the list; jump back to the first page. Declared after the
+  // clamp effect so this update wins when both fire in the same commit.
+  React.useEffect(() => {
+    setPage(1);
+  }, [modelFilter, search, showEmptyPlugins, sourceFilter, statusFilter, tagFilter]);
 
   const filteredStats = React.useMemo(
     () => computeChannelStats(filteredRows),
     [filteredRows],
   );
 
+  const tableGridLayout = React.useMemo(
+    () => buildChannelTableGridLayout(columnVisibility, bulkMode),
+    [bulkMode, columnVisibility],
+  );
+  const tableGridStyle = React.useMemo<React.CSSProperties>(() => ({
+    gridTemplateColumns: tableGridLayout.gridTemplateColumns,
+    minWidth: tableGridLayout.minWidth,
+  }), [tableGridLayout]);
+
+  const hasActiveFacetFilters = sourceFilter !== 'all'
+    || statusFilter.length > 0
+    || tagFilter !== ''
+    || modelFilter !== ''
+    || showEmptyPlugins;
+
+  const handleColumnVisibilityChange = React.useCallback(
+    (nextVisibility: ChannelColumnVisibility) => {
+      setColumnVisibility(nextVisibility);
+      try {
+        window.localStorage.setItem(
+          COLUMN_VISIBILITY_STORAGE_KEY,
+          JSON.stringify(nextVisibility),
+        );
+      } catch {
+        // Storage can be unavailable; the visibility still updates in memory.
+      }
+    },
+    [],
+  );
+
+  const handlePageSizeChange = React.useCallback((nextPageSize: PluginTablePageSize) => {
+    setPageSize(nextPageSize);
+    setPage(1);
+    try {
+      window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(nextPageSize));
+    } catch {
+      // Storage can be unavailable; the page size still updates in memory.
+    }
+  }, []);
+
+  const columnSettingItems = React.useMemo<
+    TableColumnSettingItem<ChannelOptionalColumnKey>[]
+  >(() => [
+    {
+      key: 'source',
+      label: t('plugins.accounts.table.source'),
+      visible: columnVisibility.source,
+    },
+    {
+      key: 'tags',
+      label: t('plugins.accounts.table.tags'),
+      visible: columnVisibility.tags,
+    },
+    {
+      key: 'endpoints',
+      label: t('plugins.accounts.table.endpoints'),
+      visible: columnVisibility.endpoints,
+    },
+    {
+      key: 'account',
+      label: t('plugins.accounts.table.account'),
+      visible: columnVisibility.account,
+    },
+    {
+      key: 'status',
+      label: t('plugins.accounts.table.status'),
+      visible: columnVisibility.status,
+    },
+  ], [columnVisibility, t]);
+
+  const handleToggleColumn = React.useCallback(
+    (column: ChannelOptionalColumnKey) => {
+      handleColumnVisibilityChange({
+        ...columnVisibility,
+        [column]: !columnVisibility[column],
+      });
+    },
+    [columnVisibility, handleColumnVisibilityChange],
+  );
+
+  const handleResetColumns = React.useCallback(() => {
+    handleColumnVisibilityChange({ ...DEFAULT_CHANNEL_COLUMN_VISIBILITY });
+  }, [handleColumnVisibilityChange]);
+
+  const handleStatusFilterChange = React.useCallback((nextValues: string[]) => {
+    setStatusFilter(nextValues.filter(isValidStatusFilterValue));
+  }, []);
+
+  const handleResetFacetFilters = () => {
+    setSourceFilter('all');
+    setStatusFilter([]);
+    setTagFilter('');
+    setModelFilter('');
+    setShowEmptyPlugins(false);
+  };
+
   const selectedRows = React.useMemo(
     () => rows.filter((row) => selectedChannelIds.has(row.provider.id)),
     [rows, selectedChannelIds],
   );
-  const allFilteredSelected = filteredRows.length > 0
-    && filteredRows.every((row) => selectedChannelIds.has(row.provider.id));
-  const someFilteredSelected = !allFilteredSelected
-    && filteredRows.some((row) => selectedChannelIds.has(row.provider.id));
+  const allPageSelected = paginated.pageItems.length > 0
+    && paginated.pageItems.every((row) => selectedChannelIds.has(row.provider.id));
+  const somePageSelected = !allPageSelected
+    && paginated.pageItems.some((row) => selectedChannelIds.has(row.provider.id));
 
   React.useEffect(() => {
     if (bulkTagsOpen && selectedRows.length === 0) {
@@ -686,10 +937,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     });
   };
 
-  const handleToggleFilteredSelection = (checked: boolean) => {
+  const handleTogglePageSelection = (checked: boolean) => {
     setSelectedChannelIds((current) => {
       const next = new Set(current);
-      for (const row of filteredRows) {
+      for (const row of paginated.pageItems) {
         if (checked) {
           next.add(row.provider.id);
         } else {
@@ -984,7 +1235,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return (
       <div
         key={provider.id}
-        className={`${styles.tableRow} ${bulkMode ? styles.tableRowBulk : ''}`}
+        className={styles.tableRow}
+        style={tableGridStyle}
         onClick={(event) => handleRowClick(event, activateRow)}
       >
         {bulkMode ? (
@@ -1025,132 +1277,142 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           </button>
         </div>
 
-        <div className={styles.sourceCell}>
-          <span className={`${styles.sourceBadge} ${
-            isCustom ? styles.sourceBadgeCustom : ''
-          }`}>
-            {sourceLabel}
-          </span>
-        </div>
-
-        <div className={styles.tagsCell}>
-          {rowTags.length === 0 ? (
-            <span className={styles.cellMuted}>-</span>
-          ) : (
-            <div className={styles.tagChipList}>
-              {rowTags.slice(0, 2).map((tag) => {
-                const isActive = tagFilter === tag;
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={`${styles.tagChip} ${
-                      isActive ? styles.tagChipActive : ''
-                    }`}
-                    title={tag}
-                    aria-pressed={isActive}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setTagFilter((current) => (current === tag ? '' : tag));
-                    }}
-                  >
-                    {tag}
-                  </button>
-                );
-              })}
-              {rowTags.length > 2 ? (
-                <Tooltip title={rowTags.join(' · ')}>
-                  <span
-                    className={styles.tagChipMore}
-                    onClick={(event) => event.stopPropagation()}
-                  >
-                    +{rowTags.length - 2}
-                  </span>
-                </Tooltip>
-              ) : null}
-            </div>
-          )}
-        </div>
-
-        <div className={styles.endpointCell}>
-          <EndpointProtocolBadges
-            protocols={supportedProtocols}
-            primaryProtocol={customChannel ? customChannel.protocol : undefined}
-            overrides={customChannel?.endpoints ?? []}
-            onActivate={customChannel
-              ? () => setEndpointsChannel(customChannel)
-              : undefined}
-            activateLabel={customChannel
-              ? t('plugins.accounts.custom.endpointsModal.title', {
-                name: customChannel.name,
-              })
-              : undefined}
-          />
-        </div>
-
-        <div className={styles.accountCell}>
-          {customChannel ? (
-            <div className={styles.cellStack}>
-              <span
-                className={styles.keyPreview}
-                title={customChannel.apiKeyPreviews.length > 0
-                  ? customChannel.apiKeyPreviews.join(', ')
-                  : undefined}
-              >
-                {customKeyPreview
-                  || (customChannel.hasApiKey
-                    ? t('plugins.accounts.custom.keyPresent')
-                    : t('plugins.accounts.noKey'))}
-              </span>
-              {customChannel.disabledApiKeys.length > 0 ? (
-                <span className={styles.cellPrimary}>
-                  {t('plugins.accounts.custom.enabledKeyStrategy', {
-                    enabled: enabledKeyCount,
-                    total: customChannel.keyCount,
-                    strategy: customChannelKeyStrategyShortLabel(
-                      t,
-                      customChannel.keyStrategy,
-                    ),
-                  })}
-                </span>
-              ) : customChannel.keyCount > 1 ? (
-                <span className={styles.cellMeta}>
-                  {t('plugins.accounts.custom.keyCountStrategy', {
-                    count: customChannel.keyCount,
-                    strategy: customChannelKeyStrategyShortLabel(t, customChannel.keyStrategy),
-                  })}
-                </span>
-              ) : null}
-              {customChannel.remark ? (
-                <span className={styles.cellMeta} title={customChannel.remark}>
-                  {customChannel.remark}
-                </span>
-              ) : null}
-            </div>
-          ) : renderPluginAccountCell(provider, accountCount)}
-        </div>
-
-        <div className={styles.statusCell}>
-          {customChannel ? (
-            <Switch
-              size="small"
-              checked={customChannel.enabled}
-              loading={togglingChannelId === customChannel.id}
-              aria-label={t('plugins.accounts.custom.enabledToggle', {
-                name: customChannel.name,
-              })}
-              onChange={(checked) => void handleToggleCustomChannel(customChannel, checked)}
-            />
-          ) : (
-            <span className={`${styles.statusPill} ${
-              accountCount > 0 ? styles.statusPillOn : ''
+        {columnVisibility.source ? (
+          <div className={styles.sourceCell}>
+            <span className={`${styles.sourceBadge} ${
+              isCustom ? styles.sourceBadgeCustom : ''
             }`}>
-              {accountCount > 0
-                ? t('plugins.accounts.statusSignedIn')
-                : t('plugins.accounts.statusSignedOut')}
+              {sourceLabel}
             </span>
-          )}
-        </div>
+          </div>
+        ) : null}
+
+        {columnVisibility.tags ? (
+          <div className={styles.tagsCell}>
+            {rowTags.length === 0 ? (
+              <span className={styles.cellMuted}>-</span>
+            ) : (
+              <div className={styles.tagChipList}>
+                {rowTags.slice(0, 2).map((tag) => {
+                  const isActive = tagFilter === tag;
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      className={`${styles.tagChip} ${
+                        isActive ? styles.tagChipActive : ''
+                      }`}
+                      title={tag}
+                      aria-pressed={isActive}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setTagFilter((current) => (current === tag ? '' : tag));
+                      }}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+                {rowTags.length > 2 ? (
+                  <Tooltip title={rowTags.join(' · ')}>
+                    <span
+                      className={styles.tagChipMore}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      +{rowTags.length - 2}
+                    </span>
+                  </Tooltip>
+                ) : null}
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {columnVisibility.endpoints ? (
+          <div className={styles.endpointCell}>
+            <EndpointProtocolBadges
+              protocols={supportedProtocols}
+              primaryProtocol={customChannel ? customChannel.protocol : undefined}
+              overrides={customChannel?.endpoints ?? []}
+              onActivate={customChannel
+                ? () => setEndpointsChannel(customChannel)
+                : undefined}
+              activateLabel={customChannel
+                ? t('plugins.accounts.custom.endpointsModal.title', {
+                  name: customChannel.name,
+                })
+                : undefined}
+            />
+          </div>
+        ) : null}
+
+        {columnVisibility.account ? (
+          <div className={styles.accountCell}>
+            {customChannel ? (
+              <div className={styles.cellStack}>
+                <span
+                  className={styles.keyPreview}
+                  title={customChannel.apiKeyPreviews.length > 0
+                    ? customChannel.apiKeyPreviews.join(', ')
+                    : undefined}
+                >
+                  {customKeyPreview
+                    || (customChannel.hasApiKey
+                      ? t('plugins.accounts.custom.keyPresent')
+                      : t('plugins.accounts.noKey'))}
+                </span>
+                {customChannel.disabledApiKeys.length > 0 ? (
+                  <span className={styles.cellPrimary}>
+                    {t('plugins.accounts.custom.enabledKeyStrategy', {
+                      enabled: enabledKeyCount,
+                      total: customChannel.keyCount,
+                      strategy: customChannelKeyStrategyShortLabel(
+                        t,
+                        customChannel.keyStrategy,
+                      ),
+                    })}
+                  </span>
+                ) : customChannel.keyCount > 1 ? (
+                  <span className={styles.cellMeta}>
+                    {t('plugins.accounts.custom.keyCountStrategy', {
+                      count: customChannel.keyCount,
+                      strategy: customChannelKeyStrategyShortLabel(t, customChannel.keyStrategy),
+                    })}
+                  </span>
+                ) : null}
+                {customChannel.remark ? (
+                  <span className={styles.cellMeta} title={customChannel.remark}>
+                    {customChannel.remark}
+                  </span>
+                ) : null}
+              </div>
+            ) : renderPluginAccountCell(provider, accountCount)}
+          </div>
+        ) : null}
+
+        {columnVisibility.status ? (
+          <div className={styles.statusCell}>
+            {customChannel ? (
+              <Switch
+                size="small"
+                checked={customChannel.enabled}
+                loading={togglingChannelId === customChannel.id}
+                aria-label={t('plugins.accounts.custom.enabledToggle', {
+                  name: customChannel.name,
+                })}
+                onChange={(checked) => void handleToggleCustomChannel(customChannel, checked)}
+              />
+            ) : (
+              <span className={`${styles.statusPill} ${
+                accountCount > 0 ? styles.statusPillOn : ''
+              }`}>
+                {accountCount > 0
+                  ? t('plugins.accounts.statusSignedIn')
+                  : t('plugins.accounts.statusSignedOut')}
+              </span>
+            )}
+          </div>
+        ) : null}
 
         <div
           className={styles.actionsCell}
@@ -1330,89 +1592,109 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       </div>
 
       <div className={styles.filterBar}>
-        <Input
-          allowClear
+        <PluginSearchInput
           value={searchInput}
-          onChange={(event) => setSearchInput(event.target.value)}
-          prefix={<Search size={14} aria-hidden="true" />}
+          onChange={setSearchInput}
           placeholder={t('plugins.accounts.searchPlaceholder')}
-          aria-label={t('plugins.accounts.searchPlaceholder')}
-          className={styles.searchInput}
         />
-        <div className={styles.segmented} role="group" aria-label={t('plugins.accounts.sourceFilterLabel')}>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              sourceFilter === 'all' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={sourceFilter === 'all'}
-            onClick={() => setSourceFilter('all')}
-          >
-            <span>{t('plugins.accounts.source.all')}</span>
-            <span className={styles.segmentCount}>{stats.channels}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              sourceFilter === 'plugin' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={sourceFilter === 'plugin'}
-            onClick={() => setSourceFilter('plugin')}
-          >
-            <span>{t('plugins.accounts.source.plugin')}</span>
-            <span className={styles.segmentCount}>{stats.pluginChannels}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              sourceFilter === 'custom' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={sourceFilter === 'custom'}
-            onClick={() => setSourceFilter('custom')}
-          >
-            <span>{t('plugins.accounts.source.custom')}</span>
-            <span className={styles.segmentCount}>{stats.customChannels}</span>
-          </button>
-        </div>
-        {tagCounts.length > 0 ? (
-          <Select<string>
-            allowClear
-            showSearch={{ optionFilterProp: 'label' }}
-            value={tagFilter || undefined}
-            className={styles.tagFilterSelect}
-            popupMatchSelectWidth={false}
-            placeholder={t('plugins.accounts.tags.filterPlaceholder')}
-            aria-label={t('plugins.accounts.tags.filterLabel')}
-            options={tagCounts.map(({ tag, count }) => ({
-              value: tag,
-              label: t('plugins.accounts.tags.filterOption', { tag, count }),
-            }))}
-            onChange={(value) => setTagFilter(value ?? '')}
-          />
-        ) : null}
-        {stats.emptyPluginChannels > 0 && !accountsLoadFailed ? (
-          <button
-            type="button"
-            className={`${styles.emptyToggle} ${
-              showEmptyPlugins ? styles.emptyToggleActive : ''
-            }`}
-            aria-pressed={showEmptyPlugins}
-            onClick={() => setShowEmptyPlugins((current) => !current)}
-          >
-            {showEmptyPlugins
-              ? t('plugins.accounts.hideEmptyPlugins')
-              : t('plugins.accounts.showEmptyPlugins', {
-                count: stats.emptyPluginChannels,
-              })}
-          </button>
-        ) : null}
+        <span className={styles.summaryText}>
+          {t('plugins.accounts.summary', {
+            channels: filteredStats.channels,
+            models: filteredStats.models,
+          })}
+        </span>
         <div className={styles.filterActions}>
-          <span className={styles.summaryText}>
-            {t('plugins.accounts.summary', {
-              channels: filteredStats.channels,
-              models: filteredStats.models,
-            })}
-          </span>
+          <ChannelFacetedFilter
+            title={t('plugins.accounts.filters.source')}
+            options={sourceFilterOptions}
+            selectedValues={sourceFilter === 'all' ? [] : [sourceFilter]}
+            onChange={(nextValues) =>
+              setSourceFilter((nextValues[0] as ChannelSourceFilter) ?? 'all')}
+            singleSelect
+            searchable={false}
+            clearText={t('plugins.accounts.filters.clear')}
+          />
+          <ChannelFacetedFilter
+            title={t('plugins.accounts.filters.status')}
+            options={statusFilterOptions}
+            selectedValues={statusFilter}
+            onChange={handleStatusFilterChange}
+            searchable={false}
+            clearText={t('plugins.accounts.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.accounts.filters.selectedCount', { count })}
+            extraActiveBadge={
+              showEmptyPlugins && statusFilter.length === 0
+                ? t('plugins.accounts.filters.includeEmptyBadge')
+                : undefined
+            }
+            footer={
+              stats.emptyPluginChannels > 0 && !accountsLoadFailed ? (
+                <button
+                  type="button"
+                  className={facetedStyles.optionButton}
+                  aria-pressed={showEmptyPlugins}
+                  onClick={() => setShowEmptyPlugins((current) => !current)}
+                >
+                  <span
+                    className={`${facetedStyles.checkbox}${
+                      showEmptyPlugins ? ` ${facetedStyles.checkboxChecked}` : ''
+                    }`}
+                    aria-hidden="true"
+                  >
+                    {showEmptyPlugins ? <Check size={11} aria-hidden="true" /> : null}
+                  </span>
+                  <span className={facetedStyles.optionLabel}>
+                    {t('plugins.accounts.filters.includeEmpty')}
+                  </span>
+                  <span className={facetedStyles.optionCount}>
+                    {stats.emptyPluginChannels}
+                  </span>
+                </button>
+              ) : undefined
+            }
+          />
+          <ChannelFacetedFilter
+            title={t('plugins.accounts.filters.tags')}
+            options={tagFilterOptions}
+            selectedValues={tagFilter ? [tagFilter] : []}
+            onChange={(nextValues) => setTagFilter(nextValues[0] ?? '')}
+            singleSelect
+            searchPlaceholder={t('plugins.accounts.filters.searchTags')}
+            emptyText={t('plugins.accounts.filters.emptyTags')}
+            clearText={t('plugins.accounts.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.accounts.filters.selectedCount', { count })}
+          />
+          <ChannelFacetedFilter
+            title={t('plugins.accounts.filters.model')}
+            options={modelFilterOptions}
+            selectedValues={modelFilter ? [modelFilter] : []}
+            onChange={(nextValues) => setModelFilter(nextValues[0] ?? '')}
+            singleSelect
+            searchPlaceholder={t('plugins.accounts.filters.searchModel')}
+            emptyText={t('plugins.accounts.filters.emptyModel')}
+            clearText={t('plugins.accounts.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.accounts.filters.selectedCount', { count })}
+            monospaceOptions
+            popoverWidth={280}
+          />
+          {hasActiveFacetFilters ? (
+            <button
+              type="button"
+              className={styles.resetFilterButton}
+              onClick={handleResetFacetFilters}
+            >
+              <span>{t('plugins.accounts.filters.reset')}</span>
+              <X size={13} aria-hidden="true" />
+            </button>
+          ) : null}
+          <ChannelColumnSettings
+            columns={columnSettingItems}
+            onToggle={handleToggleColumn}
+            onReset={handleResetColumns}
+          />
           {filteredRows.length > 0 ? (
             <button
               type="button"
@@ -1436,9 +1718,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           aria-label={t('plugins.accounts.tags.bulk.button')}
         >
           <Checkbox
-            checked={allFilteredSelected}
-            indeterminate={someFilteredSelected}
-            onChange={(event) => handleToggleFilteredSelection(event.target.checked)}
+            checked={allPageSelected}
+            indeterminate={somePageSelected}
+            onChange={(event) => handleTogglePageSelection(event.target.checked)}
           >
             {t('plugins.accounts.tags.bulk.selectAll')}
           </Checkbox>
@@ -1516,30 +1798,53 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       ) : null}
 
       {filteredRows.length > 0 ? (
-        <div className={styles.tableScroll} role="region" aria-label={t('plugins.accounts.providersTitle')}>
-          <div className={`${styles.tableHeader} ${bulkMode ? styles.tableHeaderBulk : ''}`}>
-            {bulkMode ? (
-              <span className={styles.bulkCheckboxCell}>
-                <Checkbox
-                  checked={allFilteredSelected}
-                  indeterminate={someFilteredSelected}
-                  aria-label={t('plugins.accounts.tags.bulk.selectAll')}
-                  onChange={(event) => handleToggleFilteredSelection(event.target.checked)}
-                />
+        <>
+          <div className={styles.tableScroll} role="region" aria-label={t('plugins.accounts.providersTitle')}>
+            <div className={styles.tableHeader} style={tableGridStyle}>
+              {bulkMode ? (
+                <span className={styles.bulkCheckboxCell}>
+                  <Checkbox
+                    checked={allPageSelected}
+                    indeterminate={somePageSelected}
+                    aria-label={t('plugins.accounts.tags.bulk.selectAll')}
+                    onChange={(event) => handleTogglePageSelection(event.target.checked)}
+                  />
+                </span>
+              ) : null}
+              <span>{t('plugins.accounts.table.channel')}</span>
+              {columnVisibility.source ? (
+                <span>{t('plugins.accounts.table.source')}</span>
+              ) : null}
+              {columnVisibility.tags ? (
+                <span>{t('plugins.accounts.table.tags')}</span>
+              ) : null}
+              {columnVisibility.endpoints ? (
+                <span>{t('plugins.accounts.table.endpoints')}</span>
+              ) : null}
+              {columnVisibility.account ? (
+                <span>{t('plugins.accounts.table.account')}</span>
+              ) : null}
+              {columnVisibility.status ? (
+                <span>{t('plugins.accounts.table.status')}</span>
+              ) : null}
+              <span className={styles.tableHeaderActions}>
+                {t('plugins.accounts.table.actions')}
               </span>
-            ) : null}
-            <span>{t('plugins.accounts.table.channel')}</span>
-            <span>{t('plugins.accounts.table.source')}</span>
-            <span>{t('plugins.accounts.table.tags')}</span>
-            <span>{t('plugins.accounts.table.endpoints')}</span>
-            <span>{t('plugins.accounts.table.account')}</span>
-            <span>{t('plugins.accounts.table.status')}</span>
-            <span className={styles.tableHeaderActions}>
-              {t('plugins.accounts.table.actions')}
-            </span>
+            </div>
+            {paginated.pageItems.map(renderRow)}
           </div>
-          {filteredRows.map(renderRow)}
-        </div>
+          <PluginTablePagination
+            page={paginated.page}
+            pageCount={paginated.pageCount}
+            pageSize={pageSize}
+            startIndex={paginated.startIndex}
+            endIndex={paginated.endIndex}
+            total={paginated.total}
+            selectedCount={bulkMode ? selectedRows.length : 0}
+            onPageChange={setPage}
+            onPageSizeChange={handlePageSizeChange}
+          />
+        </>
       ) : null}
 
       <PluginProviderDetailDrawer

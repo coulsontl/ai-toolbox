@@ -12,6 +12,9 @@ import type {
 import {
   buildGlobalPricingUpsert,
   buildModelRouteProviderModelIds,
+  buildModelRouteTableGridLayout,
+  collectModelRouteProviderOptions,
+  collectModelRouteTagOptions,
   collectPresetModelsForDeveloper,
   collectPresetReasoningEfforts,
   computePriorityWeightPreview,
@@ -22,6 +25,7 @@ import {
   createEmptyModelRouteTargetWhenDraft,
   decideGlobalPricingMutation,
   DEFAULT_MODEL_ROUTE_CARD,
+  DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
   deriveModelRouterEndpoints,
   draftFromTargetWhen,
   EMPTY_MODEL_ROUTE_PRICING_DRAFT,
@@ -43,9 +47,11 @@ import {
   MODEL_ROUTE_CONDITION_FIELD_KEYS,
   MODEL_ROUTE_DAILY_TIME_PATTERN,
   MODEL_ROUTE_HEADER_SUGGESTIONS,
+  MODEL_ROUTE_OPTIONAL_COLUMNS,
   MODEL_ROUTE_REASONING_EFFORTS,
   MODEL_ROUTE_REQUEST_FORMATS,
   normalizeModelRouteCard,
+  normalizeModelRouteColumnVisibility,
   normalizePricingDraftValue,
   presetModelToRouteFields,
   pricingDraftFromResolved,
@@ -368,6 +374,252 @@ test('filterModelRoutes applies the enabled and disabled status segments', () =>
     ['off'],
   );
   assert.equal(filterModelRoutes(routes, { status: 'all' }).length, 2);
+});
+
+test('collectModelRouteProviderOptions counts each channel once per route and sorts by label', () => {
+  const routes = [
+    { targets: [{ providerId: 'beta' }, { providerId: 'beta' }] },
+    { targets: [{ providerId: 'alpha' }, { providerId: 'beta' }] },
+    { targets: [{ providerId: 'gamma' }, { providerId: '  ' }] },
+  ];
+  const providerNameById = new Map([
+    ['beta', 'Beta Channel'],
+    ['alpha', 'alpha relay'],
+  ]);
+
+  const options = collectModelRouteProviderOptions(routes, providerNameById);
+
+  assert.deepEqual(
+    options.map((option) => [option.id, option.label, option.count]),
+    [
+      ['alpha', 'alpha relay', 1],
+      ['beta', 'Beta Channel', 2],
+      ['gamma', 'gamma', 1],
+    ],
+  );
+  assert.equal(options[0].searchText, 'alpha relay alpha');
+  assert.equal(options[2].searchText, 'gamma');
+  assert.deepEqual(collectModelRouteProviderOptions([]), []);
+});
+
+test('collectModelRouteTagOptions counts a tag once per route across target channels', () => {
+  const routes = [
+    { targets: [{ providerId: 'p1' }, { providerId: 'p2' }] },
+    { targets: [{ providerId: 'p2' }] },
+    { targets: [{ providerId: 'missing' }] },
+  ];
+  const providerTagsById = new Map([
+    ['p1', ['fast', '国模']],
+    ['p2', ['国模', ' stable ', '']],
+  ]);
+
+  const options = collectModelRouteTagOptions(routes, providerTagsById);
+
+  assert.deepEqual(
+    Object.fromEntries(options.map((option) => [option.tag, option.count])),
+    { fast: 1, stable: 2, 国模: 2 },
+  );
+  assert.deepEqual(
+    collectModelRouteTagOptions(
+      [{ targets: [{ providerId: 'p' }] }],
+      new Map([['p', ['beta', 'alpha']]]),
+    ).map((option) => option.tag),
+    ['alpha', 'beta'],
+  );
+  assert.deepEqual(
+    collectModelRouteTagOptions([{ targets: [{ providerId: 'p' }] }], new Map()),
+    [],
+  );
+});
+
+test('filterModelRoutes supports multi-select statuses, channel and tag filters', () => {
+  const routes = [
+    {
+      id: 'both',
+      modelId: 'm-both',
+      displayName: '',
+      enabled: true,
+      targets: [
+        { providerId: 'p1', targetModel: 't1' },
+        { providerId: 'p2', targetModel: 't2' },
+      ],
+    },
+    {
+      id: 'off',
+      modelId: 'm-off',
+      displayName: '',
+      enabled: false,
+      targets: [{ providerId: 'p2', targetModel: 't3' }],
+    },
+    {
+      id: 'other',
+      modelId: 'm-other',
+      displayName: '',
+      enabled: false,
+      targets: [{ providerId: 'p3', targetModel: 't4' }],
+    },
+  ];
+  const providerNameById = new Map([
+    ['p1', '国模渠道'],
+    ['p2', '备用'],
+    ['p3', '其他'],
+  ]);
+  const providerTagsById = new Map([
+    ['p1', ['国模', 'fast']],
+    ['p2', ['国模']],
+    ['p3', ['极速']],
+  ]);
+
+  assert.deepEqual(
+    filterModelRoutes(routes, { statuses: ['enabled'] }).map((route) => route.id),
+    ['both'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { statuses: ['disabled'] }).map((route) => route.id),
+    ['off', 'other'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { statuses: ['enabled', 'disabled'] }).map((route) => route.id),
+    ['both', 'off', 'other'],
+  );
+  // An empty multi-select falls back to the legacy single status option.
+  assert.deepEqual(
+    filterModelRoutes(routes, { status: 'disabled', statuses: [] }).map((route) => route.id),
+    ['off', 'other'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { providerId: 'p2' }).map((route) => route.id),
+    ['both', 'off'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { tag: 'fast', providerTagsById }).map((route) => route.id),
+    ['both'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { tag: '国模', providerTagsById }).map((route) => route.id),
+    ['both', 'off'],
+  );
+  // Combined filters are ANDed together.
+  assert.deepEqual(
+    filterModelRoutes(routes, {
+      statuses: ['disabled'],
+      providerId: 'p2',
+      tag: '国模',
+      providerTagsById,
+    }).map((route) => route.id),
+    ['off'],
+  );
+  // Search matches channel tags as well, with or without the channel name.
+  assert.deepEqual(
+    filterModelRoutes(routes, {
+      search: '极速',
+      providerNameById,
+      providerTagsById,
+    }).map((route) => route.id),
+    ['other'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { search: '极速', providerNameById }).map((route) => route.id),
+    [],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { search: '国模', providerNameById, providerTagsById })
+      .map((route) => route.id),
+    ['both', 'off'],
+  );
+});
+
+test('filterModelRoutes trims target provider ids when matching a channel filter', () => {
+  const routes = [
+    {
+      id: 'padded-target',
+      modelId: 'm-padded',
+      displayName: '',
+      enabled: true,
+      targets: [{ providerId: '  p2  ', targetModel: 't1' }],
+    },
+    {
+      id: 'plain-target',
+      modelId: 'm-plain',
+      displayName: '',
+      enabled: true,
+      targets: [{ providerId: 'p3', targetModel: 't2' }],
+    },
+  ];
+
+  assert.deepEqual(
+    filterModelRoutes(routes, { providerId: 'p2' }).map((route) => route.id),
+    ['padded-target'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { providerId: '  p3  ' }).map((route) => route.id),
+    ['plain-target'],
+  );
+});
+
+test('normalizeModelRouteColumnVisibility restores defaults for missing or invalid fields', () => {
+  assert.deepEqual(
+    normalizeModelRouteColumnVisibility(null),
+    DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
+  );
+  assert.deepEqual(
+    normalizeModelRouteColumnVisibility([]),
+    DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
+  );
+  assert.deepEqual(
+    normalizeModelRouteColumnVisibility({
+      modelId: false,
+      strategy: 'yes',
+      associatedChannels: true,
+    }),
+    {
+      modelId: false,
+      strategy: true,
+      associatedChannels: true,
+      enabled: true,
+    },
+  );
+  assert.equal(
+    normalizeModelRouteColumnVisibility({ enabled: false }).enabled,
+    false,
+  );
+});
+
+test('buildModelRouteTableGridLayout includes visible tracks and shrinks minWidth', () => {
+  assert.deepEqual(
+    [...MODEL_ROUTE_OPTIONAL_COLUMNS],
+    ['modelId', 'strategy', 'associatedChannels', 'enabled'],
+  );
+
+  const full = buildModelRouteTableGridLayout(DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY);
+  assert.equal(
+    full.gridTemplateColumns,
+    '24px minmax(140px, 1.15fr) minmax(160px, 1.35fr) minmax(120px, 0.9fr) '
+      + 'minmax(82px, 0.55fr) 48px 72px',
+  );
+  assert.equal(full.minWidth, 730);
+
+  const compact = buildModelRouteTableGridLayout({
+    ...DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
+    modelId: false,
+    enabled: false,
+  });
+  assert.equal(
+    compact.gridTemplateColumns,
+    '24px minmax(140px, 1.15fr) minmax(120px, 0.9fr) minmax(82px, 0.55fr) 72px',
+  );
+  assert.equal(compact.minWidth, 24 + 140 + 120 + 82 + 72 + 24 + 4 * 10);
+  assert.ok(compact.minWidth < full.minWidth);
+
+  const minimal = buildModelRouteTableGridLayout({
+    modelId: false,
+    strategy: false,
+    associatedChannels: false,
+    enabled: false,
+  });
+  assert.equal(minimal.gridTemplateColumns, '24px minmax(140px, 1.15fr) 72px');
+  assert.equal(minimal.minWidth, 24 + 140 + 72 + 24 + 2 * 10);
+  assert.ok(minimal.minWidth < compact.minWidth);
 });
 
 test('sortModelRouteTargets orders by priority asc, then weight desc, keeping ties stable', () => {

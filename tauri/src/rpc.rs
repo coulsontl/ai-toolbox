@@ -248,7 +248,9 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "fetch_remote_preset_models" | "load_cached_preset_models" | "get_opencode_config_path" | "get_opencode_v2_config_mode" |
         "set_opencode_v2_config_mode" | "get_opencode_config_path_info" | "read_opencode_config" | "get_opencode_preview" |
         "save_opencode_auth_config" | "save_opencode_config" | "list_opencode_markdown_agents" | "save_opencode_markdown_agent" |
-        "delete_opencode_markdown_agent" | "get_opencode_common_config" | "save_opencode_common_config" | "fetch_provider_models" |
+        "delete_opencode_markdown_agent" | "get_opencode_common_config" | "save_opencode_common_config" |
+        "get_opencode_runtime_status" | "restart_opencode_runtime" | "set_opencode_runtime_restart_mode" |
+        "fetch_provider_models" |
         "get_opencode_free_models" | "get_provider_models" | "get_opencode_unified_models" | "get_opencode_auth_providers" |
         "get_opencode_auth_config_path" | "backup_opencode_config" | "test_provider_model_connectivity" | "list_opencode_favorite_plugins" |
         "add_opencode_favorite_plugin" | "delete_opencode_favorite_plugin" | "list_opencode_favorite_providers" | "upsert_opencode_favorite_provider" |
@@ -1336,6 +1338,9 @@ async fn coding_file_clis_b(
         "delete_opencode_markdown_agent" => invoke_rpc!(crate::coding::open_code::__rpc_delete_opencode_markdown_agent, app, args),
         "get_opencode_common_config" => invoke_rpc!(crate::coding::open_code::__rpc_get_opencode_common_config, app, args),
         "save_opencode_common_config" => invoke_rpc!(crate::coding::open_code::__rpc_save_opencode_common_config, app, args),
+        "get_opencode_runtime_status" => invoke_rpc!(crate::coding::open_code::__rpc_get_opencode_runtime_status, app, args),
+        "restart_opencode_runtime" => invoke_rpc!(crate::coding::open_code::__rpc_restart_opencode_runtime, app, args),
+        "set_opencode_runtime_restart_mode" => invoke_rpc!(crate::coding::open_code::__rpc_set_opencode_runtime_restart_mode, app, args),
         "fetch_provider_models" => invoke_rpc!(crate::coding::open_code::__rpc_fetch_provider_models, app, args),
         "get_opencode_free_models" => invoke_rpc!(crate::coding::open_code::__rpc_get_opencode_free_models, app, args),
         "get_provider_models" => invoke_rpc!(crate::coding::open_code::__rpc_get_provider_models, app, args),

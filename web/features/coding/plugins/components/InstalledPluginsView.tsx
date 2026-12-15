@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Dropdown, Input, Modal, Spin, Tooltip } from 'antd';
+import { App, Checkbox, Dropdown, Modal, Spin, Tooltip } from 'antd';
 import {
   ArrowDownAZ,
   ArrowUpAZ,
@@ -26,6 +26,7 @@ import {
   Trash2,
   Users,
   Wrench,
+  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
@@ -73,9 +74,13 @@ import {
   resolveInstalledPluginListing,
   resolveInstalledPluginName,
 } from '../utils/installedPluginMarket';
+import ChannelFacetedFilter, {
+  type FacetedFilterOption,
+} from './ChannelFacetedFilter';
 import ExtensionGrantsModal from './ExtensionGrantsModal';
 import PluginIcon from './PluginIcon';
 import PluginMarketDetailModal from './PluginMarketDetailModal';
+import PluginSearchInput from './PluginSearchInput';
 import styles from './InstalledPluginsView.module.less';
 
 type PluginFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'extension';
@@ -267,6 +272,38 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     }
     return next;
   }, [plugins]);
+
+  // Literal t() calls per option: the i18n scanner only sees static keys.
+  const typeFilterOptions = React.useMemo<FacetedFilterOption[]>(
+    () => [
+      {
+        value: 'provider',
+        label: t('plugins.installed.filter.provider'),
+        count: counts.provider,
+      },
+      {
+        value: 'middleware',
+        label: t('plugins.installed.filter.middleware'),
+        count: counts.middleware,
+      },
+      {
+        value: 'page',
+        label: t('plugins.installed.filter.page'),
+        count: counts.page,
+      },
+      {
+        value: 'agent',
+        label: t('plugins.installed.filter.agent'),
+        count: counts.agent,
+      },
+      {
+        value: 'extension',
+        label: t('plugins.installed.filter.extension'),
+        count: counts.extension,
+      },
+    ],
+    [counts, t],
+  );
 
   // Extensions run inside the webview / Node reader path, so an install made
   // only of them must not be told that Bun is missing.
@@ -637,15 +674,6 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     return feature;
   };
 
-  const filterLabels: Record<PluginFilter, string> = {
-    all: t('plugins.installed.filter.all'),
-    provider: t('plugins.installed.filter.provider'),
-    middleware: t('plugins.installed.filter.middleware'),
-    page: t('plugins.installed.filter.page'),
-    agent: t('plugins.installed.filter.agent'),
-    extension: t('plugins.installed.filter.extension'),
-  };
-
   const uninstallBuiltinAgent =
     uninstallTarget?.sourceType === 'builtin' && uninstallTarget?.kind === 'agent';
 
@@ -702,28 +730,31 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   return (
     <div className={styles.view}>
       <div className={styles.toolbar}>
-        <div className={styles.segmented}>
-          {(['all', 'provider', 'middleware', 'page', 'agent', 'extension'] as PluginFilter[]).map((key) => (
-            <button
-              key={key}
-              type="button"
-              className={`${styles.segmentButton} ${filter === key ? styles.segmentButtonActive : ''}`}
-              onClick={() => setFilter(key)}
-            >
-              <span>{filterLabels[key]}</span>
-              <span className={styles.segmentCount}>{counts[key]}</span>
-            </button>
-          ))}
-        </div>
+        <PluginSearchInput
+          value={search}
+          onChange={setSearch}
+          placeholder={t('plugins.installed.searchPlaceholder')}
+        />
         <div className={styles.toolbarActions}>
-          <Input
-            allowClear
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            prefix={<Search size={14} aria-hidden="true" />}
-            placeholder={t('plugins.installed.searchPlaceholder')}
-            className={styles.searchInput}
+          <ChannelFacetedFilter
+            title={t('plugins.installed.filter.type')}
+            options={typeFilterOptions}
+            selectedValues={filter === 'all' ? [] : [filter]}
+            onChange={(nextValues) => setFilter((nextValues[0] as PluginFilter) ?? 'all')}
+            singleSelect
+            searchable={false}
+            clearText={t('plugins.installed.clearFilters')}
           />
+          {filter !== 'all' ? (
+            <button
+              type="button"
+              className={styles.resetFilterButton}
+              onClick={() => setFilter('all')}
+            >
+              <span>{t('common.reset')}</span>
+              <X size={13} aria-hidden="true" />
+            </button>
+          ) : null}
           <Tooltip
             title={
               sortDirection === 'asc'

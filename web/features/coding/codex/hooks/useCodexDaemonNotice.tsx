@@ -10,7 +10,7 @@
  * direct-apply path, the official-account path and the gateway paths.
  */
 
-import { useCallback } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { App, Button, Space } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { getCodexDaemonStatus, restartCodexDaemon } from '@/services/codexApi';
@@ -28,19 +28,23 @@ export const useCodexDaemonNotice = () => {
   const codexDaemonRestartMode = useSettingsStore(
     (state) => state.codexDaemonRestartMode,
   );
+  const [manualRestarting, setManualRestarting] = useState(false);
+  const manualRestartInFlightRef = useRef(false);
 
   /**
    * Run the restart and report the outcome. Shared by the confirmed (manual)
    * and `auto` paths so the two cannot report differently.
    */
   const runRestart = useCallback(
-    async (hasDesktopApp: boolean): Promise<boolean> => {
+    async (holders: { hasDaemon: boolean; hasDesktopApp: boolean }): Promise<boolean> => {
       try {
         await restartCodexDaemon();
         message.success(
-          hasDesktopApp
-            ? t('codex.daemon.desktopAppRestarted')
-            : t('codex.daemon.restartSuccess'),
+          holders.hasDaemon && holders.hasDesktopApp
+            ? t('codex.daemon.bothRestarted')
+            : holders.hasDesktopApp
+              ? t('codex.daemon.desktopAppRestarted')
+              : t('codex.daemon.restartSuccess'),
         );
         return true;
       } catch (error) {
@@ -100,7 +104,7 @@ export const useCodexDaemonNotice = () => {
         duration: 0,
       });
       try {
-        await runRestart(hasDesktopApp);
+        await runRestart({ hasDaemon, hasDesktopApp });
       } finally {
         // Destroy only the loading toast; the outcome message has its own
         // (implicit) key and must survive this call.
@@ -125,9 +129,11 @@ export const useCodexDaemonNotice = () => {
     const notificationKey = 'codex-daemon-stale-config';
     notification.info({
       key: notificationKey,
-      message: hasDesktopApp && !hasDaemon
-        ? t('codex.daemon.staleTitleDesktop')
-        : t('codex.daemon.staleTitle'),
+      message: hasDaemon && hasDesktopApp
+        ? t('codex.daemon.staleTitleBoth')
+        : hasDesktopApp
+          ? t('codex.daemon.staleTitleDesktop')
+          : t('codex.daemon.staleTitle'),
       description,
       duration: 0,
       btn: (
@@ -143,31 +149,108 @@ export const useCodexDaemonNotice = () => {
             size="small"
             onClick={() => {
               modal.confirm({
-                title: t('codex.daemon.restartConfirmTitle'),
-                content: hasDesktopApp
-                  ? t('codex.daemon.restartConfirmDescriptionDesktop')
-                  : t('codex.daemon.restartConfirmDescription'),
-                okText: hasDesktopApp
-                  ? t('codex.daemon.restartDesktopApp')
-                  : t('codex.daemon.restart'),
+                title: hasDaemon && hasDesktopApp
+                  ? t('codex.daemon.restartConfirmTitleBoth')
+                  : hasDesktopApp
+                    ? t('codex.daemon.restartConfirmTitleDesktop')
+                    : t('codex.daemon.restartConfirmTitle'),
+                content: hasDaemon && hasDesktopApp
+                  ? t('codex.daemon.restartConfirmDescriptionBoth')
+                  : hasDesktopApp
+                    ? t('codex.daemon.restartConfirmDescriptionDesktop')
+                    : t('codex.daemon.restartConfirmDescription'),
+                okText: hasDaemon && hasDesktopApp
+                  ? t('codex.daemon.restartBoth')
+                  : hasDesktopApp
+                    ? t('codex.daemon.restartDesktopApp')
+                    : t('codex.daemon.restart'),
                 cancelText: t('common.cancel'),
                 onOk: async () => {
                   // Drop the prompt either way; the outcome arrives as a
                   // message, so leaving it up would contradict the toast.
                   notification.destroy(notificationKey);
-                  await runRestart(hasDesktopApp);
+                  await runRestart({ hasDaemon, hasDesktopApp });
                 },
               });
             }}
           >
-            {hasDesktopApp
-              ? t('codex.daemon.restartDesktopApp')
-              : t('codex.daemon.restart')}
+            {hasDaemon && hasDesktopApp
+              ? t('codex.daemon.restartBoth')
+              : hasDesktopApp
+                ? t('codex.daemon.restartDesktopApp')
+                : t('codex.daemon.restart')}
           </Button>
         </Space>
       ),
     });
   }, [codexDaemonRestartMode, modal, notification, runRestart, t]);
 
-  return { notifyIfDaemonHoldsStaleConfig };
+  /**
+   * Probe and ask the user to confirm a manual restart of Codex, regardless of
+   * the configured post-apply mode.
+   */
+  const triggerManualRestart = useCallback(async () => {
+    if (manualRestartInFlightRef.current) {
+      return;
+    }
+    manualRestartInFlightRef.current = true;
+    setManualRestarting(true);
+
+    let status = null;
+    try {
+      status = await getCodexDaemonStatus();
+    } catch (error) {
+      console.error('Failed to probe Codex config holders:', error);
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      message.error(t('codex.daemon.probeFailed', { error: errorMessage }));
+      manualRestartInFlightRef.current = false;
+      setManualRestarting(false);
+      return;
+    }
+    if (!status?.running) {
+      message.info(t('codex.daemon.notRunning'));
+      manualRestartInFlightRef.current = false;
+      setManualRestarting(false);
+      return;
+    }
+    const { hasDaemon, hasDesktopApp } = describeCodexDaemonHolders(
+      status.holders ?? [],
+    );
+    modal.confirm({
+      title: hasDaemon && hasDesktopApp
+        ? t('codex.daemon.restartConfirmTitleBoth')
+        : hasDesktopApp
+          ? t('codex.daemon.restartConfirmTitleDesktop')
+          : t('codex.daemon.restartConfirmTitle'),
+      content: hasDaemon && hasDesktopApp
+        ? t('codex.daemon.restartConfirmDescriptionBoth')
+        : hasDesktopApp
+          ? t('codex.daemon.restartConfirmDescriptionDesktop')
+          : t('codex.daemon.restartConfirmDescription'),
+      okText: hasDaemon && hasDesktopApp
+        ? t('codex.daemon.restartBoth')
+        : hasDesktopApp
+          ? t('codex.daemon.restartDesktopApp')
+          : t('codex.daemon.restart'),
+      cancelText: t('common.cancel'),
+      onOk: async () => {
+        try {
+          await runRestart({ hasDaemon, hasDesktopApp });
+        } finally {
+          manualRestartInFlightRef.current = false;
+          setManualRestarting(false);
+        }
+      },
+      onCancel: () => {
+        manualRestartInFlightRef.current = false;
+        setManualRestarting(false);
+      },
+    });
+  }, [message, modal, runRestart, t]);
+
+  return {
+    notifyIfDaemonHoldsStaleConfig,
+    triggerManualRestart,
+    manualRestarting,
+  };
 };

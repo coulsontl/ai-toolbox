@@ -117,3 +117,34 @@ export interface OpenCodeConfig {
   // Preserve unknown fields from config file
   [key: string]: unknown;
 }
+
+/**
+ * What to do after writing config while an OpenCode runtime process is still
+ * holding the previous config.
+ *
+ * - `prompt`: show the restart notification (default).
+ * - `auto`: restart without asking, then report the outcome.
+ * - `off`: neither prompt nor restart; the user restarts OpenCode themselves.
+ */
+export type OpenCodeRuntimeRestartMode = 'prompt' | 'auto' | 'off';
+
+/**
+ * `service` is the OpenCode background service; `desktopApp` is the OpenCode
+ * desktop client. Both hold the config they read at startup, so a config write
+ * stays invisible until they restart.
+ */
+export type OpenCodeConfigHolder = 'service' | 'desktopApp';
+
+/** State of the processes holding the OpenCode config. */
+export interface OpenCodeRuntimeStatus {
+  running: boolean;
+  /** Every holder found; empty when nothing is running. */
+  holders: OpenCodeConfigHolder[];
+  /** URL of the running background service, when available. */
+  serviceUrl?: string | null;
+}
+
+/** Response returned by `set_opencode_runtime_restart_mode`. */
+export interface OpenCodeRuntimeRestartModeUpdateResult {
+  mode: OpenCodeRuntimeRestartMode;
+}

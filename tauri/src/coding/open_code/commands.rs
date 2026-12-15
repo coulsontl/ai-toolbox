@@ -1705,6 +1705,51 @@ pub async fn save_opencode_common_config(
 }
 
 // ============================================================================
+// OpenCode Runtime Restart Mode Commands
+// ============================================================================
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodeRuntimeRestartModeInput {
+    pub mode: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodeRuntimeRestartModeUpdateResult {
+    pub mode: String,
+}
+
+/// Persist what to do after applying an OpenCode provider while a local
+/// runtime (background service or desktop app) still holds the previous config:
+/// `prompt` shows the restart notification, `auto` restarts without asking,
+/// `off` does neither.
+#[ai_toolbox_rpc_macros::command]
+pub async fn set_opencode_runtime_restart_mode(
+    state: crate::host::State<'_, SqliteDbState>,
+    input: OpenCodeRuntimeRestartModeInput,
+) -> Result<OpenCodeRuntimeRestartModeUpdateResult, String> {
+    // Reject unknown values instead of silently persisting something the
+    // frontend cannot interpret; the reader would fall back to `prompt` and the
+    // user's choice would appear to be forgotten.
+    if !matches!(input.mode.as_str(), "prompt" | "auto" | "off") {
+        return Err(format!("未知的重启模式: {}", input.mode));
+    }
+
+    let db = state.db();
+    let mut settings = crate::settings::store::load_settings_from_sqlite_state(&db)?;
+    if settings.opencode_runtime_restart_mode == input.mode {
+        return Ok(OpenCodeRuntimeRestartModeUpdateResult {
+            mode: input.mode,
+        });
+    }
+    settings.opencode_runtime_restart_mode = input.mode.clone();
+    crate::settings::store::save_settings_to_sqlite_state(&db, &settings)?;
+
+    Ok(OpenCodeRuntimeRestartModeUpdateResult { mode: input.mode })
+}
+
+// ============================================================================
 // Free Models Commands
 // ============================================================================
 
