@@ -197,6 +197,7 @@ import {
   codexCatalogRowKey,
   findCodexCatalogRowIndex,
   importModelsIntoCatalog,
+  reconcileCodexAutoReviewModelOverride,
   removeCodexCatalogModels,
   reorderCodexCatalogModels,
   resolveCodexDefaultReasoningEffort,
@@ -1524,28 +1525,41 @@ const CodexPage: React.FC = () => {
     }
     try {
       const models = getCodexProviderCatalogModels(modelModalProvider);
-      const currentDefault = extractCodexModel(
-        parseCodexSettingsConfig(modelModalProvider.settingsConfig).config,
-      ) || '';
+      const settings = parseCodexSettingsConfig(modelModalProvider.settingsConfig);
+      const currentDefault = extractCodexModel(settings.config) || '';
+      const currentAutoReview = resolveCodexAutoReviewModelOverride(settings);
       const editedRowModel = modelModalRowKey
         ? models.find((item) => codexCatalogRowKey(item) === modelModalRowKey)?.model.trim() ?? ''
         : '';
+      const nextEditedRowModel = model.model.trim();
       const nextModels = upsertCodexCatalogModel(models, model, modelModalRowKey || undefined);
       // Renaming the row that config.toml points at must keep that pointer valid;
       // a provider with no default model adopts its first catalog row.
       let nextDefault = currentDefault;
       if (editedRowModel && currentDefault === editedRowModel) {
-        nextDefault = model.model.trim();
+        nextDefault = nextEditedRowModel;
       }
       if (!nextDefault) {
         nextDefault = nextModels[0]?.model.trim() ?? '';
       }
       // The main model's reasoning level follows the same config.toml pointer as
       // `model`: project it when this row is (or becomes) the main model.
-      const editedPrimaryModel = Boolean(nextDefault) && nextDefault === model.model.trim();
+      const editedPrimaryModel = Boolean(nextDefault) && nextDefault === nextEditedRowModel;
       const primaryModelChanged = nextDefault !== currentDefault;
+      const nextAutoReview = editedRowModel && editedRowModel !== nextEditedRowModel
+        ? reconcileCodexAutoReviewModelOverride({
+            currentOverride: currentAutoReview,
+            nextModels,
+            renamedFrom: editedRowModel,
+            renamedTo: nextEditedRowModel,
+            defaultModel: nextDefault,
+          })
+        : currentAutoReview;
       await persistProviderCatalog(modelModalProvider, nextModels, {
         defaultModel: nextDefault,
+        ...(nextAutoReview !== currentAutoReview
+          ? { autoReviewModelOverride: nextAutoReview }
+          : {}),
         ...(editedPrimaryModel || primaryModelChanged
           ? { defaultReasoningEffort: resolveCodexDefaultReasoningEffort(nextModels, nextDefault) }
           : {}),
@@ -1565,13 +1579,23 @@ const CodexPage: React.FC = () => {
     try {
       const models = getCodexProviderCatalogModels(provider);
       const deletedModel = models.find((item) => codexCatalogRowKey(item) === modelRowKey)?.model.trim() ?? '';
-      const currentDefault = extractCodexModel(parseCodexSettingsConfig(provider.settingsConfig).config) || '';
+      const settings = parseCodexSettingsConfig(provider.settingsConfig);
+      const currentDefault = extractCodexModel(settings.config) || '';
+      const currentAutoReview = resolveCodexAutoReviewModelOverride(settings);
       const nextModels = removeCodexCatalogModels(models, [modelRowKey]);
       const nextDefault = currentDefault === deletedModel
         ? (nextModels[0]?.model.trim() ?? '')
         : currentDefault;
+      const nextAutoReview = reconcileCodexAutoReviewModelOverride({
+        currentOverride: currentAutoReview,
+        nextModels,
+        defaultModel: nextDefault,
+      });
       await persistProviderCatalog(provider, nextModels, {
         defaultModel: nextDefault,
+        ...(nextAutoReview !== currentAutoReview
+          ? { autoReviewModelOverride: nextAutoReview }
+          : {}),
         ...(nextDefault !== currentDefault
           ? { defaultReasoningEffort: resolveCodexDefaultReasoningEffort(nextModels, nextDefault) }
           : {}),
@@ -1693,15 +1717,23 @@ const CodexPage: React.FC = () => {
           const removedModels = models
             .filter((item) => selectedRowKeys.includes(codexCatalogRowKey(item)))
             .map((item) => item.model.trim());
-          const currentDefault = extractCodexModel(
-            parseCodexSettingsConfig(provider.settingsConfig).config,
-          ) || '';
+          const settings = parseCodexSettingsConfig(provider.settingsConfig);
+          const currentDefault = extractCodexModel(settings.config) || '';
+          const currentAutoReview = resolveCodexAutoReviewModelOverride(settings);
           const nextModels = removeCodexCatalogModels(models, selectedRowKeys);
           const nextDefault = removedModels.includes(currentDefault)
             ? (nextModels[0]?.model.trim() ?? '')
             : currentDefault;
+          const nextAutoReview = reconcileCodexAutoReviewModelOverride({
+            currentOverride: currentAutoReview,
+            nextModels,
+            defaultModel: nextDefault,
+          });
           await persistProviderCatalog(provider, nextModels, {
             defaultModel: nextDefault,
+            ...(nextAutoReview !== currentAutoReview
+              ? { autoReviewModelOverride: nextAutoReview }
+              : {}),
             ...(nextDefault !== currentDefault
               ? { defaultReasoningEffort: resolveCodexDefaultReasoningEffort(nextModels, nextDefault) }
               : {}),
@@ -1765,12 +1797,20 @@ const CodexPage: React.FC = () => {
         result.orderedModelIds,
         (modelId) => findPresetModelById(modelId, getCodexProviderSdkType(fetchModelsProvider)),
       );
-      const currentDefault = extractCodexModel(
-        parseCodexSettingsConfig(fetchModelsProvider.settingsConfig).config,
-      ) || '';
+      const settings = parseCodexSettingsConfig(fetchModelsProvider.settingsConfig);
+      const currentDefault = extractCodexModel(settings.config) || '';
+      const currentAutoReview = resolveCodexAutoReviewModelOverride(settings);
       const nextDefault = currentDefault || (models[0]?.model.trim() ?? '');
+      const nextAutoReview = reconcileCodexAutoReviewModelOverride({
+        currentOverride: currentAutoReview,
+        nextModels: models,
+        defaultModel: nextDefault,
+      });
       await persistProviderCatalog(fetchModelsProvider, models, {
         defaultModel: nextDefault,
+        ...(nextAutoReview !== currentAutoReview
+          ? { autoReviewModelOverride: nextAutoReview }
+          : {}),
         ...(nextDefault !== currentDefault
           ? { defaultReasoningEffort: resolveCodexDefaultReasoningEffort(models, nextDefault) }
           : {}),
@@ -1799,15 +1839,23 @@ const CodexPage: React.FC = () => {
       const rowKeys = models
         .filter((item) => failedModels.has(item.model.trim()))
         .map((item) => codexCatalogRowKey(item));
-      const currentDefault = extractCodexModel(
-        parseCodexSettingsConfig(provider.settingsConfig).config,
-      ) || '';
+      const settings = parseCodexSettingsConfig(provider.settingsConfig);
+      const currentDefault = extractCodexModel(settings.config) || '';
+      const currentAutoReview = resolveCodexAutoReviewModelOverride(settings);
       const nextModels = removeCodexCatalogModels(models, rowKeys);
       const nextDefault = failedModels.has(currentDefault)
         ? (nextModels[0]?.model.trim() ?? '')
         : currentDefault;
+      const nextAutoReview = reconcileCodexAutoReviewModelOverride({
+        currentOverride: currentAutoReview,
+        nextModels,
+        defaultModel: nextDefault,
+      });
       await persistProviderCatalog(provider, nextModels, {
         defaultModel: nextDefault,
+        ...(nextAutoReview !== currentAutoReview
+          ? { autoReviewModelOverride: nextAutoReview }
+          : {}),
         ...(nextDefault !== currentDefault
           ? { defaultReasoningEffort: resolveCodexDefaultReasoningEffort(nextModels, nextDefault) }
           : {}),

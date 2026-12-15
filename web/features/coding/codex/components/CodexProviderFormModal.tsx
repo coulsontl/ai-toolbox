@@ -66,6 +66,7 @@ import TomlEditor from '@/components/common/TomlEditor';
 import { getDefaultModelsApiType } from '@/components/common/FetchModelsModal/request';
 import { parse as parseToml } from 'smol-toml';
 import { useCodexConfigState, type CodexAuxiliaryModelsState } from '../hooks/useCodexConfigState';
+import { reconcileCodexAutoReviewModelOverride } from '../utils/codexCatalogModels';
 import { normalizeCodexRequiresOpenaiAuthMode } from '../utils/codexSettingsConfig';
 import {
   patchCodexMemoriesModels,
@@ -411,6 +412,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
     handleProviderCategoryChange,
     setCodexCatalogModels,
     setCodexAuxiliaryModels,
+    setCodexAutoReviewModelOverride,
     resetFromSettingsConfig,
     getFinalSettingsConfig,
   } = useCodexConfigState({
@@ -889,6 +891,14 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
     // Built-in channel presets still seed the initial catalog; editing now
     // happens on the provider card.
     setCodexCatalogModels(catalogModels);
+    const nextAutoReview = reconcileCodexAutoReviewModelOverride({
+      currentOverride: codexAutoReviewModelOverride,
+      nextModels: catalogModels,
+      defaultModel: nextModel,
+    });
+    if (nextAutoReview === null) {
+      setCodexAutoReviewModelOverride('');
+    }
   };
 
   const shouldConfirmOpenAiBaseUrlV1 = (

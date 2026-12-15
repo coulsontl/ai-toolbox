@@ -944,19 +944,26 @@ fn provider_from_record_inner(
                 auth_strategy,
                 is_full_url,
                 sort_index: provider.sort_index,
-                model_mapping: UpstreamModelMapping {
-                    default_model: codex_model_from_config(config_toml),
-                    rewrite_rules: model_rewrite_rules_from_meta(&meta),
-                    auto_review_model: codex_auto_review_model_from_settings(&settings).or_else(
-                        || {
+                model_mapping: {
+                    let default_model = codex_model_from_config(config_toml);
+                    let auto_review_model =
+                        codex_auto_review_model_from_settings(&settings).or_else(|| {
                             settings
                                 .get("modelCatalog")
                                 .and_then(codex_auto_review_model_from_catalog)
-                        },
-                    ),
-                    auxiliary_models: codex_auxiliary_models_from_settings(&settings),
-                    native_memory_models: codex_native_memory_models_from_config(config_toml),
-                    ..UpstreamModelMapping::default()
+                        });
+                    UpstreamModelMapping {
+                        default_model: default_model.clone(),
+                        rewrite_rules: model_rewrite_rules_from_meta(&meta),
+                        auto_review_model: validate_codex_auto_review_model(
+                            auto_review_model,
+                            &settings,
+                            default_model.as_deref(),
+                        ),
+                        auxiliary_models: codex_auxiliary_models_from_settings(&settings),
+                        native_memory_models: codex_native_memory_models_from_config(config_toml),
+                        ..UpstreamModelMapping::default()
+                    }
                 },
                 meta,
 
@@ -2308,6 +2315,38 @@ fn codex_auto_review_model_from_catalog(catalog: &Value) -> Option<String> {
     None
 }
 
+/// Ignore a stale `auto_review_model` when the provider maintains a non-empty
+/// `modelCatalog`: the override must name a catalog model or the provider's own
+/// default model, otherwise failover falls back to `default_model`.
+fn validate_codex_auto_review_model(
+    auto_review_model: Option<String>,
+    settings: &Value,
+    default_model: Option<&str>,
+) -> Option<String> {
+    let model = auto_review_model?;
+    let catalog_models: std::collections::BTreeSet<String> = settings
+        .get("modelCatalog")
+        .and_then(|catalog| catalog.get("models"))
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|item| item.get("model").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if catalog_models.is_empty()
+        || catalog_models.contains(&model)
+        || default_model == Some(model.as_str())
+    {
+        return Some(model);
+    }
+    None
+}
+
 /// Parse the provider's per-task auxiliary routes. Unknown tasks and malformed
 /// entries are ignored: the field is user intent, and a typo must not break the
 /// whole provider channel.
@@ -3061,6 +3100,9 @@ base_url = "https://api.deepseek.com/v1"
                             {
                                 "model": "deepseek-v4-flash",
                                 "autoReviewModelOverride": "catalog-review-model"
+                            },
+                            {
+                                "model": "catalog-review-model"
                             }
                         ]
                     },
@@ -3100,6 +3142,12 @@ base_url = "https://api.deepseek.com/v1"
                             {
                                 "model": "deepseek-v4-flash",
                                 "autoReviewModelOverride": "catalog-review-model"
+                            },
+                            {
+                                "model": "top-level-review"
+                            },
+                            {
+                                "model": "catalog-review-model"
                             }
                         ]
                     },
@@ -3139,6 +3187,9 @@ base_url = "https://api.deepseek.com/v1"
                             {
                                 "model": "deepseek-v4-flash",
                                 "auto_review_model_override": "catalog-from-blank-top"
+                            },
+                            {
+                                "model": "catalog-from-blank-top"
                             }
                         ]
                     },
@@ -3183,6 +3234,80 @@ base_url = "https://api.deepseek.com/v1"
         .unwrap()
         .unwrap();
         assert_eq!(blank_only.model_mapping.auto_review_model, None);
+    }
+
+    #[test]
+    fn codex_provider_ignores_dangling_auto_review_override_in_non_empty_catalog() {
+        let result = provider_from_record(
+            GatewayCliKey::Codex,
+            serde_json::json!({
+                "id": "codex-dangling-review",
+                "name": "Codex Dangling Review",
+                "category": "custom",
+                "settings_config": serde_json::json!({
+                    "auth": {"OPENAI_API_KEY": "test-key"},
+                    "autoReviewModelOverride": "deleted-review-model",
+                    "modelCatalog": {
+                        "models": [
+                            { "model": "deepseek-v4-flash" }
+                        ]
+                    },
+                    "config": r#"
+model = "deepseek-v4-flash"
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://api.deepseek.com/v1"
+"#
+                }).to_string(),
+                "is_disabled": false
+            }),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            result.model_mapping.default_model.as_deref(),
+            Some("deepseek-v4-flash")
+        );
+        // Failover falls back to default_model instead of sending the deleted id.
+        assert_eq!(result.model_mapping.auto_review_model, None);
+    }
+
+    #[test]
+    fn codex_provider_keeps_auto_review_override_matching_default_model() {
+        let result = provider_from_record(
+            GatewayCliKey::Codex,
+            serde_json::json!({
+                "id": "codex-default-review",
+                "name": "Codex Default Review",
+                "category": "custom",
+                "settings_config": serde_json::json!({
+                    "auth": {"OPENAI_API_KEY": "test-key"},
+                    "autoReviewModelOverride": "default-main",
+                    "modelCatalog": {
+                        "models": [
+                            { "model": "deepseek-v4-flash" }
+                        ]
+                    },
+                    "config": r#"
+model = "default-main"
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://api.deepseek.com/v1"
+"#
+                }).to_string(),
+                "is_disabled": false
+            }),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            result.model_mapping.auto_review_model.as_deref(),
+            Some("default-main")
+        );
     }
 
     #[test]

@@ -3087,7 +3087,20 @@ fn remove_model_from_settings(cli: &str, settings: &mut Map<String, Value>, mode
                 }
             }
         }
-        "codex" | "grok" | "kimi" => {
+        "codex" => {
+            if let Some(models) = settings
+                .get_mut("modelCatalog")
+                .and_then(|catalog| catalog.get_mut("models"))
+                .and_then(Value::as_array_mut)
+            {
+                models.retain(|model| {
+                    model.get("model").and_then(Value::as_str) != Some(model_id)
+                        && model.get("key").and_then(Value::as_str) != Some(model_id)
+                });
+            }
+            clear_codex_auto_review_override_if_removed(settings, model_id);
+        }
+        "grok" | "kimi" => {
             if let Some(models) = settings
                 .get_mut("modelCatalog")
                 .and_then(|catalog| catalog.get_mut("models"))
@@ -3115,6 +3128,46 @@ fn remove_model_from_settings(cli: &str, settings: &mut Map<String, Value>, mode
             }
         }
         _ => {}
+    }
+}
+
+/// Remove a Codex provider-level auto-review override that pointed at the
+/// deleted model. The merge layer cannot delete an omitted key, so the field is
+/// written as an explicit `null`.
+fn clear_codex_auto_review_override_if_removed(
+    settings: &mut Map<String, Value>,
+    removed_model_id: &str,
+) {
+    let alias_still_present = settings
+        .get("modelCatalog")
+        .and_then(|catalog| catalog.get("models"))
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|model| {
+                model
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(removed_model_id)
+                    || model
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(removed_model_id)
+            })
+        });
+    if alias_still_present {
+        return;
+    }
+    for key in ["autoReviewModelOverride", "auto_review_model_override"] {
+        if settings
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(removed_model_id)
+        {
+            settings.insert(key.to_string(), Value::Null);
+        }
     }
 }
 
@@ -4289,6 +4342,83 @@ mod tests {
         // The merge layer cannot delete an omitted key, so "no default" is an
         // explicit null rather than a removed field.
         assert_eq!(settings.get("defaultModelKey"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn deleting_a_codex_model_clears_its_auto_review_override() {
+        let mut settings = json!({
+            "config": "model = \"keep-model\"",
+            "modelCatalog": {"models": [
+                {"model": "keep-model"},
+                {"model": "review-model"}
+            ]},
+            "autoReviewModelOverride": " review-model "
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        remove_model_from_settings("codex", &mut settings, "review-model");
+
+        assert_eq!(settings.get("autoReviewModelOverride"), Some(&Value::Null));
+        assert_eq!(
+            settings["modelCatalog"]["models"],
+            json!([{"model": "keep-model"}])
+        );
+
+        let mut snake_case = json!({
+            "modelCatalog": {"models": [{"model": "review-model"}]},
+            "auto_review_model_override": "review-model"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        remove_model_from_settings("codex", &mut snake_case, "review-model");
+        assert_eq!(
+            snake_case.get("auto_review_model_override"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[test]
+    fn deleting_another_codex_model_keeps_the_auto_review_override() {
+        let mut settings = json!({
+            "modelCatalog": {"models": [
+                {"model": "keep-model"},
+                {"model": "review-model"}
+            ]},
+            "autoReviewModelOverride": "review-model"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        remove_model_from_settings("codex", &mut settings, "keep-model");
+
+        assert_eq!(
+            settings.get("autoReviewModelOverride"),
+            Some(&json!("review-model"))
+        );
+    }
+
+    #[test]
+    fn deleting_a_codex_model_keeps_override_while_same_id_alias_row_remains() {
+        let mut settings = json!({
+            "modelCatalog": {"models": [
+                {"model": "review-model", "displayName": "Alias"}
+            ]},
+            "autoReviewModelOverride": "review-model"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        clear_codex_auto_review_override_if_removed(&mut settings, "review-model");
+
+        assert_eq!(
+            settings.get("autoReviewModelOverride"),
+            Some(&json!("review-model"))
+        );
     }
 
     #[test]

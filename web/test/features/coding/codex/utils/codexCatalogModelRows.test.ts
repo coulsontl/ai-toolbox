@@ -8,6 +8,8 @@ import {
   codexCatalogRowKey,
   findCodexCatalogRowIndex,
   fromCodexCatalogModelFormValues,
+  importModelsIntoCatalog,
+  reconcileCodexAutoReviewModelOverride,
   removeCodexCatalogModels,
   reorderCodexCatalogModels,
   resolveCodexDefaultReasoningEffort,
@@ -157,4 +159,220 @@ test('an unset image choice preserves the stored explicit flag', () => {
 
   const cleared = fromCodexCatalogModelFormValues({ model: 'm', imageSupport: 'auto' }, base);
   assert.equal(cleared.supportsImage, undefined);
+});
+
+test('auto-review reconciliation treats an empty override as unset', () => {
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({ currentOverride: undefined, nextModels: rows }),
+    undefined,
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({ currentOverride: '   ', nextModels: rows }),
+    undefined,
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({ currentOverride: '', nextModels: [] }),
+    undefined,
+  );
+});
+
+test('auto-review reconciliation follows a renamed model', () => {
+  const singleRow: CodexCatalogModel[] = [{ model: 'gpt-5.5', displayName: 'GPT-5.5' }];
+  const renamed = upsertCodexCatalogModel(
+    singleRow,
+    { model: ' gpt-5.5-turbo ', displayName: 'GPT-5.5 Turbo' },
+    codexCatalogRowKey(singleRow[0]),
+  );
+
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: ' gpt-5.5 ',
+      nextModels: renamed,
+      renamedFrom: ' gpt-5.5 ',
+      renamedTo: ' gpt-5.5-turbo ',
+    }),
+    'gpt-5.5-turbo',
+  );
+});
+
+test('auto-review reconciliation keeps the override when another row is renamed', () => {
+  const renamedOther = upsertCodexCatalogModel(
+    rows,
+    { model: 'deepseek-v4-pro', displayName: 'DeepSeek Pro' },
+    codexCatalogRowKey(rows[2]),
+  );
+
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'gpt-5.5',
+      nextModels: renamedOther,
+      renamedFrom: 'deepseek-v4-flash',
+      renamedTo: 'deepseek-v4-pro',
+    }),
+    'gpt-5.5',
+  );
+});
+
+test('auto-review reconciliation keeps the override while another alias of the same model remains', () => {
+  const renamedAlias = upsertCodexCatalogModel(
+    rows,
+    { model: 'gpt-5.5-turbo', displayName: 'GPT-5.5 Fast' },
+    codexCatalogRowKey(rows[1]),
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'gpt-5.5',
+      nextModels: renamedAlias,
+      renamedFrom: 'gpt-5.5',
+      renamedTo: 'gpt-5.5-turbo',
+    }),
+    'gpt-5.5',
+  );
+
+  const deletedAlias = removeCodexCatalogModels(rows, [codexCatalogRowKey(rows[0])]);
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'gpt-5.5',
+      nextModels: deletedAlias,
+    }),
+    'gpt-5.5',
+  );
+});
+
+test('auto-review reconciliation clears after the last matching row is deleted or removed', () => {
+  const singleModel: CodexCatalogModel[] = [{ model: 'glm-5.3', displayName: 'GLM 5.3' }];
+  const afterDelete = removeCodexCatalogModels(singleModel, [codexCatalogRowKey(singleModel[0])]);
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'glm-5.3',
+      nextModels: afterDelete,
+      defaultModel: '',
+    }),
+    null,
+  );
+
+  const afterBatchDelete = removeCodexCatalogModels(rows, [
+    codexCatalogRowKey(rows[0]),
+    codexCatalogRowKey(rows[1]),
+  ]);
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'gpt-5.5',
+      nextModels: afterBatchDelete,
+      defaultModel: 'deepseek-v4-flash',
+    }),
+    null,
+  );
+
+  const afterFetchRemove = importModelsIntoCatalog(
+    rows,
+    [],
+    ['deepseek-v4-flash'],
+    ['gpt-5.5'],
+    () => undefined,
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'deepseek-v4-flash',
+      nextModels: afterFetchRemove,
+      defaultModel: 'gpt-5.5',
+    }),
+    null,
+  );
+
+  const connectivityRowKeys = rows
+    .filter((item) => item.model.trim() === 'gpt-5.5')
+    .map((item) => codexCatalogRowKey(item));
+  const afterConnectivityRemove = removeCodexCatalogModels(rows, connectivityRowKeys);
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'gpt-5.5',
+      nextModels: afterConnectivityRemove,
+      defaultModel: 'deepseek-v4-flash',
+    }),
+    null,
+  );
+});
+
+test('auto-review reconciliation keeps an uncataloged override while it is still the primary model', () => {
+  const renamedOther = upsertCodexCatalogModel(
+    rows,
+    { model: 'deepseek-v4-pro', displayName: 'DeepSeek Pro' },
+    codexCatalogRowKey(rows[2]),
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'legacy-primary',
+      nextModels: renamedOther,
+      renamedFrom: 'deepseek-v4-flash',
+      renamedTo: 'deepseek-v4-pro',
+      defaultModel: ' legacy-primary ',
+    }),
+    'legacy-primary',
+  );
+
+  const deletedOther = removeCodexCatalogModels(rows, [codexCatalogRowKey(rows[2])]);
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'legacy-primary',
+      nextModels: deletedOther,
+      defaultModel: 'legacy-primary',
+    }),
+    'legacy-primary',
+  );
+});
+
+test('auto-review reconciliation clears an uncataloged override when the primary switches or the catalog empties', () => {
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'legacy-primary',
+      nextModels: rows,
+      defaultModel: 'gpt-5.5',
+    }),
+    null,
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'legacy-primary',
+      nextModels: [],
+      defaultModel: '',
+    }),
+    null,
+  );
+});
+
+test('auto-review reconciliation handles whole-table replacement and empty targets', () => {
+  const replacement: CodexCatalogModel[] = [{ model: 'gpt-5.5', displayName: 'GPT-5.5' }];
+
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'glm-5.3',
+      nextModels: replacement,
+    }),
+    null,
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'gpt-5.5',
+      nextModels: replacement,
+    }),
+    'gpt-5.5',
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'glm-5.3',
+      nextModels: [],
+      defaultModel: '',
+    }),
+    null,
+  );
+  assert.equal(
+    reconcileCodexAutoReviewModelOverride({
+      currentOverride: 'glm-5.3',
+      nextModels: [{ model: 'glm-5.3-next' }],
+      renamedFrom: 'glm-5.3',
+      renamedTo: '   ',
+    }),
+    null,
+  );
 });

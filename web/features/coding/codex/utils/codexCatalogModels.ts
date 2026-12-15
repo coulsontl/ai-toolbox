@@ -379,6 +379,54 @@ export function resolveCodexDefaultReasoningEffort(
   return row.defaultReasoningLevel?.trim() || CODEX_FALLBACK_REASONING_EFFORT;
 }
 
+export interface ReconcileCodexAutoReviewModelOverrideOptions {
+  currentOverride?: string | null;
+  nextModels: CodexCatalogModel[];
+  /** Previous upstream model id of an edited row. */
+  renamedFrom?: string;
+  /** New upstream model id of an edited row. */
+  renamedTo?: string;
+  /** Effective primary model id after the catalog change. */
+  defaultModel?: string;
+}
+
+/**
+ * Reconcile the provider-level auto-review override after a catalog edit.
+ *
+ * Returns `undefined` when no override is configured, the existing override
+ * while any row still uses that upstream model id (aliases with different
+ * display names share one id) or while it still equals the effective primary
+ * model, the new id when the matched row was renamed, or `null` when the
+ * override points at a model that no longer exists after a deletion, removal,
+ * or whole-table replacement.
+ */
+export function reconcileCodexAutoReviewModelOverride({
+  currentOverride,
+  nextModels,
+  renamedFrom,
+  renamedTo,
+  defaultModel,
+}: ReconcileCodexAutoReviewModelOverrideOptions): string | null | undefined {
+  const currentModelId = currentOverride?.trim();
+  if (!currentModelId) {
+    return undefined;
+  }
+
+  if (nextModels.some((item) => item.model.trim() === currentModelId)) {
+    return currentModelId;
+  }
+
+  if (renamedFrom?.trim() === currentModelId) {
+    return renamedTo?.trim() || null;
+  }
+
+  if (defaultModel?.trim() === currentModelId) {
+    return currentModelId;
+  }
+
+  return null;
+}
+
 /** Three-state image-input choice: unset (auto), explicit true, explicit false. */
 export type CodexImageSupportValue = 'auto' | 'supports' | 'rejects';
 

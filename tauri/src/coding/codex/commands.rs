@@ -2720,12 +2720,16 @@ fn extract_provider_settings_for_storage(
         "auth": auth_value,
         "config": normalized_config_toml,
     });
-    if let Some(model_catalog) = normalize_codex_model_catalog_for_storage(settings_object) {
+    let model_catalog = normalize_codex_model_catalog_for_storage(settings_object);
+    let catalog_models = codex_catalog_model_ids(model_catalog.as_ref());
+    if let Some(model_catalog) = model_catalog {
         provider_settings["modelCatalog"] = model_catalog;
     }
-    if let Some(auto_review_model_override) =
-        resolve_codex_auto_review_model_override(settings_object)
-    {
+    if let Some(auto_review_model_override) = validate_codex_auto_review_model_override(
+        resolve_codex_auto_review_model_override(settings_object),
+        &catalog_models,
+        &normalized_config_toml,
+    ) {
         provider_settings["autoReviewModelOverride"] =
             serde_json::Value::String(auto_review_model_override);
     }
@@ -2786,6 +2790,45 @@ fn resolve_codex_auto_review_model_override(
         }
     }
 
+    None
+}
+
+/// Collect the non-empty model ids declared in a Codex `modelCatalog`.
+fn codex_catalog_model_ids(model_catalog: Option<&Value>) -> BTreeSet<String> {
+    model_catalog
+        .and_then(|catalog| catalog.get("models"))
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|item| item.get("model").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve the effective provider-level auto-review override.
+///
+/// A non-empty `modelCatalog` defines the models the provider offers, so an
+/// override that names neither a catalog model nor the config.toml top-level
+/// default `model` is stale (the model was deleted, renamed, or refreshed) and
+/// must be ignored. An empty catalog keeps the legacy behavior where an
+/// override alone can still seed the default model.
+fn validate_codex_auto_review_model_override(
+    auto_review_model_override: Option<String>,
+    catalog_models: &BTreeSet<String>,
+    config_toml: &str,
+) -> Option<String> {
+    let override_model = auto_review_model_override?;
+    if catalog_models.is_empty() || catalog_models.contains(&override_model) {
+        return Some(override_model);
+    }
+    if extract_codex_top_level_model(config_toml).as_deref() == Some(override_model.as_str()) {
+        return Some(override_model);
+    }
     None
 }
 
@@ -3680,8 +3723,6 @@ fn codex_catalog_model_specs(
     config_toml: &str,
 ) -> Vec<CodexCatalogModelSpec> {
     let settings_object = provider_settings_config.as_object();
-    let auto_review_model_override =
-        settings_object.and_then(|object| resolve_codex_auto_review_model_override(object));
     let models = provider_settings_config
         .get("modelCatalog")
         .and_then(|catalog| catalog.get("models"))
@@ -3773,13 +3814,28 @@ fn codex_catalog_model_specs(
                 model: model.to_string(),
                 display_name,
                 context_window,
-                auto_review_model_override: auto_review_model_override.clone(),
+                auto_review_model_override: None,
                 reasoning_levels,
                 default_reasoning_level,
                 service_tiers,
                 input_modalities,
             });
         }
+    }
+
+    // A non-empty catalog is the source of truth for the provider's models: a
+    // stale override left behind by a deleted or renamed model must not leak
+    // into the generated catalog. Validate after collecting `seen_models` so
+    // the check uses the exact model set the catalog publishes.
+    let auto_review_model_override = settings_object.and_then(|object| {
+        validate_codex_auto_review_model_override(
+            resolve_codex_auto_review_model_override(object),
+            &seen_models,
+            config_toml,
+        )
+    });
+    for spec in specs.iter_mut() {
+        spec.auto_review_model_override = auto_review_model_override.clone();
     }
 
     // Auto-review override is provider-level and is read from the *current*
@@ -6756,10 +6812,14 @@ approval_policy = "never"
             }
         });
 
-        let specs = codex_catalog_model_specs(&settings, "model_context_window = 256000");
+        let specs = codex_catalog_model_specs(
+            &settings,
+            "model = \"gpt-5.5\"\nmodel_context_window = 256000",
+        );
 
-        // No default model in config.toml, so the provider-level override itself
-        // is also seeded as a catalog entry to keep auto-review resolvable.
+        // The default model is missing from the mapping, so the provider-level
+        // override's model is seeded as a catalog entry to keep auto-review
+        // resolvable.
         assert_eq!(specs.len(), 4);
         assert_eq!(specs[0].model, "deepseek-v4-flash");
         assert_eq!(specs[0].display_name.as_deref(), Some("DeepSeek Flash"));
@@ -7529,7 +7589,7 @@ wire_api = "chat"
     #[test]
     fn codex_model_catalog_appends_default_model_when_missing_from_mapping() {
         let settings = json!({
-            "autoReviewModelOverride": "reviewer-model",
+            "autoReviewModelOverride": "mapped-a",
             "modelCatalog": {
                 "models": [
                     {
@@ -7552,26 +7612,26 @@ wire_api = "chat"
         assert_eq!(specs[0].model, "mapped-a");
         assert_eq!(
             specs[0].auto_review_model_override.as_deref(),
-            Some("reviewer-model")
+            Some("mapped-a")
         );
         assert_eq!(specs[1].model, "mapped-b");
         assert_eq!(
             specs[1].auto_review_model_override.as_deref(),
-            Some("reviewer-model")
+            Some("mapped-a")
         );
         assert_eq!(specs[2].model, "default-main");
         assert_eq!(specs[2].display_name, None);
         assert_eq!(specs[2].context_window, None);
         assert_eq!(
             specs[2].auto_review_model_override.as_deref(),
-            Some("reviewer-model")
+            Some("mapped-a")
         );
     }
 
     #[test]
     fn codex_model_catalog_does_not_duplicate_default_model_already_in_mapping() {
         let settings = json!({
-            "autoReviewModelOverride": "reviewer-model",
+            "autoReviewModelOverride": "mapped-b",
             "modelCatalog": {
                 "models": [
                     {
@@ -7594,9 +7654,85 @@ wire_api = "chat"
         assert_eq!(specs[0].context_window, Some(64_000));
         assert_eq!(
             specs[0].auto_review_model_override.as_deref(),
-            Some("reviewer-model")
+            Some("mapped-b")
         );
         assert_eq!(specs[1].model, "mapped-b");
+    }
+
+    #[test]
+    fn codex_model_catalog_drops_stale_auto_review_override_for_non_empty_catalog() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let settings = json!({
+            "autoReviewModelOverride": "deleted-review-model",
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "mapped-a",
+                        "displayName": "Mapped A"
+                    }
+                ]
+            }
+        });
+        let config_toml = "model = \"default-main\"\nmodel_provider = \"custom\"";
+
+        let specs = codex_catalog_model_specs(&settings, config_toml);
+
+        // A stale override must neither leak into existing rows nor seed an
+        // extra entry for the default model.
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].model, "mapped-a");
+        assert_eq!(specs[0].auto_review_model_override, None);
+
+        let rendered =
+            prepare_codex_config_with_model_catalog(temp_dir.path(), Some(&settings), config_toml)
+                .unwrap();
+        let doc: DocumentMut = rendered.parse().unwrap();
+        assert_eq!(
+            doc["model_catalog_json"].as_str(),
+            Some(AI_TOOLBOX_CODEX_MODEL_CATALOG_FILENAME)
+        );
+        let catalog_text = std::fs::read_to_string(
+            temp_dir
+                .path()
+                .join(AI_TOOLBOX_CODEX_MODEL_CATALOG_FILENAME),
+        )
+        .unwrap();
+        let catalog: Value = serde_json::from_str(&catalog_text).unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["slug"].as_str(), Some("mapped-a"));
+        assert!(models[0].get("auto_review_model_override").is_none());
+    }
+
+    #[test]
+    fn codex_model_catalog_keeps_auto_review_override_matching_default_model() {
+        let settings = json!({
+            "autoReviewModelOverride": "default-main",
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "mapped-a",
+                        "displayName": "Mapped A"
+                    }
+                ]
+            }
+        });
+
+        let specs = codex_catalog_model_specs(&settings, "model = \"default-main\"");
+
+        // The default model is not listed in the catalog but still resolves the
+        // override, so it is kept and seeded into the generated catalog.
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].model, "mapped-a");
+        assert_eq!(
+            specs[0].auto_review_model_override.as_deref(),
+            Some("default-main")
+        );
+        assert_eq!(specs[1].model, "default-main");
+        assert_eq!(
+            specs[1].auto_review_model_override.as_deref(),
+            Some("default-main")
+        );
     }
 
     /// Build a `(site_id, label, settings_config)` triple for aggregate tests.
@@ -8869,7 +9005,7 @@ wire_api = "chat"
     fn prepare_codex_config_with_model_catalog_writes_relative_pointer() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let settings = json!({
-            "autoReviewModelOverride": "gpt-5.5",
+            "autoReviewModelOverride": "deepseek-v4-flash",
             "modelCatalog": {
                 "models": [
                     {
@@ -8912,7 +9048,7 @@ wire_api = "chat"
         );
         assert_eq!(
             catalog["models"][0]["auto_review_model_override"].as_str(),
-            Some("gpt-5.5")
+            Some("deepseek-v4-flash")
         );
         assert!(catalog["models"][0].get("model_messages").is_some());
         // kimi-k2 is unknown to the preset models, so the entry falls back to
@@ -8927,7 +9063,7 @@ wire_api = "chat"
         assert!(catalog["models"][1].get("max_context_window").is_none());
         assert_eq!(
             catalog["models"][1]["auto_review_model_override"].as_str(),
-            Some("gpt-5.5")
+            Some("deepseek-v4-flash")
         );
     }
 
@@ -11278,7 +11414,7 @@ approval_policy = "never"
 model_provider = "custom"
 model = "deepseek-v4-flash"
 "#,
-            "autoReviewModelOverride": "gpt-5.5",
+            "autoReviewModelOverride": "deepseek-v4-flash",
             "modelCatalog": {
                 "models": [
                     {
@@ -11327,7 +11463,7 @@ model = "deepseek-v4-flash"
 
         assert_eq!(
             provider_settings.pointer("/autoReviewModelOverride"),
-            Some(&json!("gpt-5.5"))
+            Some(&json!("deepseek-v4-flash"))
         );
         assert_eq!(
             provider_settings.pointer("/modelCatalog/models/0"),
@@ -11370,6 +11506,64 @@ model = "deepseek-v4-flash"
         assert!(provider_settings
             .pointer("/modelCatalog/models/3")
             .is_none());
+    }
+
+    #[test]
+    fn extract_provider_settings_for_storage_clears_dangling_auto_review_override() {
+        let dangling = json!({
+            "auth": {},
+            "config": "model_provider = \"custom\"\nmodel = \"deepseek-v4-flash\"\n",
+            "autoReviewModelOverride": "removed-review-model",
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "deepseek-v4-flash",
+                        "displayName": "DeepSeek Flash"
+                    }
+                ]
+            }
+        });
+
+        let provider_settings =
+            extract_provider_settings_for_storage(&dangling, None).unwrap();
+        assert!(provider_settings.get("autoReviewModelOverride").is_none());
+        assert_eq!(
+            provider_settings.pointer("/modelCatalog/models/0/model"),
+            Some(&json!("deepseek-v4-flash"))
+        );
+
+        let valid_catalog_model = json!({
+            "auth": {},
+            "config": "model_provider = \"custom\"\n",
+            "autoReviewModelOverride": "kimi-k2",
+            "modelCatalog": {
+                "models": [
+                    { "model": "deepseek-v4-flash" },
+                    { "model": "kimi-k2" }
+                ]
+            }
+        });
+        let provider_settings =
+            extract_provider_settings_for_storage(&valid_catalog_model, None).unwrap();
+        assert_eq!(
+            provider_settings.get("autoReviewModelOverride"),
+            Some(&json!("kimi-k2"))
+        );
+
+        let valid_default_model = json!({
+            "auth": {},
+            "config": "model_provider = \"custom\"\nmodel = \"default-main\"\n",
+            "autoReviewModelOverride": "default-main",
+            "modelCatalog": {
+                "models": [{ "model": "deepseek-v4-flash" }]
+            }
+        });
+        let provider_settings =
+            extract_provider_settings_for_storage(&valid_default_model, None).unwrap();
+        assert_eq!(
+            provider_settings.get("autoReviewModelOverride"),
+            Some(&json!("default-main"))
+        );
     }
 
     #[test]

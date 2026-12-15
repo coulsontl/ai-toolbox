@@ -2382,6 +2382,21 @@ fn patch_takeover_settings(
         "codex" => {
             let catalog = profiles.iter().map(codex_catalog_entry).collect::<Vec<_>>();
             settings["modelCatalog"] = json!({ "models": catalog });
+            let available_models: std::collections::HashSet<&str> =
+                profiles.iter().map(|profile| profile.id.as_str()).collect();
+            if let Some(settings_object) = settings.as_object_mut() {
+                for key in ["autoReviewModelOverride", "auto_review_model_override"] {
+                    let is_dangling = settings_object
+                        .get(key)
+                        .is_some_and(|value| match value.as_str() {
+                            Some(current) => !available_models.contains(current.trim()),
+                            None => true,
+                        });
+                    if is_dangling {
+                        settings_object.remove(key);
+                    }
+                }
+            }
         }
         "grok" => {
             // The channel-level `baseUrl` stays on the provider; catalog rows
@@ -3610,6 +3625,37 @@ mod tests {
             settings["modelCatalog"]["models"][1]["displayName"],
             "beta-model"
         );
+    }
+
+    #[test]
+    fn patching_codex_takeover_models_clears_dangling_auto_review_override() {
+        let profiles = sample_profiles();
+        let mut settings = json!({
+            "modelCatalog": { "models": [{ "model": "retired-model" }] },
+            "autoReviewModelOverride": "retired-model",
+            "auto_review_model_override": "retired-model"
+        });
+        patch_takeover_settings("codex", &mut settings, &profiles);
+        assert!(settings.get("autoReviewModelOverride").is_none());
+        assert!(settings.get("auto_review_model_override").is_none());
+
+        let mut kept = json!({
+            "autoReviewModelOverride": " beta-model ",
+            "auto_review_model_override": "alpha-model"
+        });
+        patch_takeover_settings("codex", &mut kept, &profiles);
+        assert_eq!(kept["autoReviewModelOverride"], json!(" beta-model "));
+        assert_eq!(kept["auto_review_model_override"], json!("alpha-model"));
+    }
+
+    #[test]
+    fn patching_codex_takeover_models_clears_override_when_profiles_are_empty() {
+        let mut settings = json!({
+            "autoReviewModelOverride": "alpha-model"
+        });
+        patch_takeover_settings("codex", &mut settings, &[]);
+        assert!(settings.get("autoReviewModelOverride").is_none());
+        assert_eq!(settings["modelCatalog"], json!({ "models": [] }));
     }
 
     #[test]
