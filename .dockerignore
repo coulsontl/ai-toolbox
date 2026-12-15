@@ -26,6 +26,9 @@ tauri/binaries
 *.local
 
 # Files not needed inside the image
+# Frontend tests are not shipped and reference files outside the web-builder
+# context (scripts/, tauri/resources/), so exclude them from the image.
+web/test
 docs
 data
 bucket

@@ -37,7 +37,9 @@ COPY tsconfig.json tsconfig.node.json vite.config.ts index.html ./
 COPY public ./public
 COPY scripts/build-web.mjs ./scripts/build-web.mjs
 COPY web ./web
-RUN node ./scripts/build-web.mjs --out-dir dist-web
+# web/test is not part of the image and references files outside this context;
+# remove it so tsc --noEmit succeeds even if .dockerignore is bypassed.
+RUN rm -rf web/test && node ./scripts/build-web.mjs --out-dir dist-web
 
 # ── Stage 2: Rust binaries (headless server + CLI) ─────────────────────────
 # The runtime image is debian:13-slim (glibc 2.41). Building with bookworm
