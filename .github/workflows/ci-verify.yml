@@ -50,7 +50,7 @@ jobs:
         run: pnpm run i18n:check
 
       - name: Check version consistency
-        run: node scripts/check-versions.mjs
+        run: node scripts/check-versions.mjs "$(node -p "require('./package.json').version")"
 
   desktop-cross-platform-check:
     name: Desktop Check (${{ matrix.os }})

@@ -576,6 +576,341 @@ jobs:
           echo "Listing bundles in tauri/target..."
           find tauri/target -maxdepth 4 -type f \( -name "*.msi" -o -name "*.dmg" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" -o -name "*.sig" \) 2>/dev/null || true
 
+  docker-build:
+    name: Build Docker Image (${{ matrix.arch }})
+    needs: create-release
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          # Public repositories get native ARM64 runners for free, so the
+          # arm64 leg runs natively without QEMU or cross-compilation. If this
+          # repository ever becomes private, switch this runner back to
+          # ubuntu-latest and let the Dockerfile's built-in aarch64
+          # cross-compilation handle arm64.
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Keep this aligned with the desktop `build` job: the Docker image must
+      # carry the same rolling beta version as the release artifacts.
+      - name: Inject rolling beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/set-tauri-version.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Verify injected beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/check-versions.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Update models.dev.json from models.dev
+        run: node scripts/update-models.mjs
+        continue-on-error: true
+
+      - name: Resolve image registries
+        id: meta
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD || secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO }}
+        run: |
+          set -euo pipefail
+          GHCR_IMAGE="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/ai-toolbox"
+
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_PASSWORD" ]; then
+            DOCKERHUB_ENABLED=true
+            DOCKERHUB_IMAGE="docker.io/$(printf '%s' "$DOCKERHUB_USERNAME" | tr '[:upper:]' '[:lower:]')/$(printf '%s' "${DOCKERHUB_REPO:-ai-toolbox}" | tr '[:upper:]' '[:lower:]')"
+          else
+            DOCKERHUB_ENABLED=false
+            DOCKERHUB_IMAGE=""
+            echo "::notice::DOCKERHUB_USERNAME or DOCKERHUB_PASSWORD (legacy DOCKERHUB_TOKEN accepted) is not configured; skipping Docker Hub push and publishing to GHCR only."
+          fi
+
+          {
+            echo "ghcr_image=${GHCR_IMAGE}"
+            echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
+            echo "dockerhub_image=${DOCKERHUB_IMAGE}"
+            echo "push_images<<PUSH_IMAGES_EOF"
+            echo "$GHCR_IMAGE"
+            if [ "$DOCKERHUB_ENABLED" = "true" ]; then
+              echo "$DOCKERHUB_IMAGE"
+            fi
+            echo "PUSH_IMAGES_EOF"
+            echo "image_outputs<<IMAGE_OUTPUTS_EOF"
+            if [ "$DOCKERHUB_ENABLED" = "true" ]; then
+              echo "type=image,\"name=${GHCR_IMAGE},${DOCKERHUB_IMAGE}\",push-by-digest=true,name-canonical=true,push=true"
+            else
+              echo "type=image,\"name=${GHCR_IMAGE}\",push-by-digest=true,name-canonical=true,push=true"
+            fi
+            echo "IMAGE_OUTPUTS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD || secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.platform }} image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          labels: |
+            org.opencontainers.image.title=AI Toolbox
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.create-release.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: ${{ steps.meta.outputs.image_outputs }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Save image digest
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest for ${ARCH}: ${IMAGE_DIGEST:-<empty>}"
+            exit 1
+          fi
+          mkdir -p digests
+          printf '%s\n' "$IMAGE_DIGEST" > "digests/${ARCH}"
+          echo "${ARCH}: ${IMAGE_DIGEST}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          retention-days: 1
+
+  docker-merge:
+    name: Merge and Push Multi-Arch Docker Manifest
+    needs: [create-release, test, docker-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Validate image digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            digest_file="digests/${arch}"
+            if [ ! -f "$digest_file" ]; then
+              echo "::error::Missing digest file: ${digest_file}"
+              exit 1
+            fi
+            digest="$(tr -d '\r\n' < "$digest_file")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid digest in ${digest_file}: ${digest}"
+              exit 1
+            fi
+          done
+          echo "Validated digests for linux/amd64 and linux/arm64"
+
+      - name: Resolve release tags and target registries
+        id: tags
+        shell: bash
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD || secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO }}
+        run: |
+          set -euo pipefail
+          GHCR_IMAGE="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/ai-toolbox"
+
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_PASSWORD" ]; then
+            DOCKERHUB_ENABLED=true
+            DOCKERHUB_IMAGE="docker.io/$(printf '%s' "$DOCKERHUB_USERNAME" | tr '[:upper:]' '[:lower:]')/$(printf '%s' "${DOCKERHUB_REPO:-ai-toolbox}" | tr '[:upper:]' '[:lower:]')"
+          else
+            DOCKERHUB_ENABLED=false
+            DOCKERHUB_IMAGE=""
+            echo "::notice::DOCKERHUB_USERNAME or DOCKERHUB_PASSWORD (legacy DOCKERHUB_TOKEN accepted) is not configured; skipping Docker Hub push and publishing to GHCR only."
+          fi
+
+          if [ "${{ github.event_name }}" = "push" ]; then
+            IFS=. read -r MAJOR MINOR _PATCH <<< "$VERSION"
+            if [ -z "${MAJOR:-}" ] || [ -z "${MINOR:-}" ]; then
+              echo "::error::Cannot derive major/minor tags from version: ${VERSION}"
+              exit 1
+            fi
+            IMAGE_TAGS=("$VERSION" "v$VERSION" "$MAJOR.$MINOR" "$MAJOR" "latest")
+          else
+            # Rolling beta releases move `<version>` and `beta` only; `latest`
+            # must stay on the last stable release.
+            IMAGE_TAGS=("$VERSION" "beta")
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "ghcr_image=${GHCR_IMAGE}"
+            echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
+            echo "dockerhub_image=${DOCKERHUB_IMAGE}"
+            echo "tags<<DOCKER_TAGS_EOF"
+            printf '%s\n' "${IMAGE_TAGS[@]}"
+            echo "DOCKER_TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Target tags: ${IMAGE_TAGS[*]}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.tags.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD || secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish multi-arch manifest to GHCR
+        shell: bash
+        env:
+          IMAGE: ${{ steps.tags.outputs.ghcr_image }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(tr -d '\r\n' < digests/amd64)"
+          ARM64_DIGEST="$(tr -d '\r\n' < digests/arm64)"
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            TAG_ARGS+=(--tag "${IMAGE}:${tag}")
+          done <<< "$IMAGE_TAGS"
+          docker buildx imagetools create "${TAG_ARGS[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+          inspect_output="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}")"
+          printf '%s\n' "$inspect_output"
+          for platform in linux/amd64 linux/arm64; do
+            if ! grep -q "$platform" <<< "$inspect_output"; then
+              echo "::error::${IMAGE}:${VERSION} is missing platform ${platform}"
+              exit 1
+            fi
+          done
+
+      - name: Publish multi-arch manifest to Docker Hub
+        if: steps.tags.outputs.dockerhub_enabled == 'true'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.tags.outputs.dockerhub_image }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(tr -d '\r\n' < digests/amd64)"
+          ARM64_DIGEST="$(tr -d '\r\n' < digests/arm64)"
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            TAG_ARGS+=(--tag "${IMAGE}:${tag}")
+          done <<< "$IMAGE_TAGS"
+          docker buildx imagetools create "${TAG_ARGS[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+          inspect_output="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}")"
+          printf '%s\n' "$inspect_output"
+          for platform in linux/amd64 linux/arm64; do
+            if ! grep -q "$platform" <<< "$inspect_output"; then
+              echo "::error::${IMAGE}:${VERSION} is missing platform ${platform}"
+              exit 1
+            fi
+          done
+
+      - name: Write release summary
+        shell: bash
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
+          GHCR_IMAGE: ${{ steps.tags.outputs.ghcr_image }}
+          DOCKERHUB_ENABLED: ${{ steps.tags.outputs.dockerhub_enabled }}
+          DOCKERHUB_IMAGE: ${{ steps.tags.outputs.dockerhub_image }}
+        run: |
+          set -euo pipefail
+          TAGS_ONE_LINE="$(printf '%s' "$IMAGE_TAGS" | tr '\n' ' ' | sed 's/ *$//')"
+          {
+            echo "## Published Docker Images (${VERSION})"
+            echo ""
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- Tags: \`${TAGS_ONE_LINE// /, }\`"
+            echo ""
+            echo "### GHCR"
+            echo ""
+            echo '```bash'
+            while IFS= read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "docker pull ${GHCR_IMAGE}:${tag}"
+            done <<< "$IMAGE_TAGS"
+            echo '```'
+            echo ""
+            echo "### Docker Hub"
+            echo ""
+            if [ "$DOCKERHUB_ENABLED" = "true" ]; then
+              echo '```bash'
+              while IFS= read -r tag; do
+                [ -n "$tag" ] || continue
+                echo "docker pull ${DOCKERHUB_IMAGE}:${tag}"
+              done <<< "$IMAGE_TAGS"
+              echo '```'
+            else
+              echo "Docker Hub push was skipped because \`DOCKERHUB_USERNAME\` or \`DOCKERHUB_PASSWORD\` is not configured."
+              echo ""
+              echo "To publish to Docker Hub too, configure repository secrets \`DOCKERHUB_USERNAME\` and \`DOCKERHUB_PASSWORD\` (Docker Hub Personal Access Token; legacy \`DOCKERHUB_TOKEN\` is accepted as a fallback; optional repository variable \`DOCKERHUB_REPO\`, default \`ai-toolbox\`) and re-run the release."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   update-homebrew-cask:
     name: Update Homebrew Cask
     runs-on: ubuntu-latest

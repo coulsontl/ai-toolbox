@@ -55,7 +55,56 @@ docker compose ps
 
 > **数据目录权限是必须步骤**：如果把 `./data` 交给 Docker 自动创建，目录归 `root` 所有，容器内 uid 65532 将无法创建 SQLite、日志等文件而启动失败。已有数据目录升级后也要保持 `chown -R 65532:65532 data`。
 
-### 2.2 分端口（把面板和网关分开暴露）
+不想在本地从源码构建时，可以直接拉取预构建多架构镜像，见 2.2。
+
+### 2.2 直接拉取预构建镜像（GHCR / Docker Hub）
+
+GitHub Actions 发版时会自动构建并发布 `linux/amd64` 与 `linux/arm64` 多架构镜像（实现与 Secret 配置见 2.5）：
+
+- GHCR（始终可用）：`ghcr.io/coulsontl/ai-toolbox`
+- Docker Hub（配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_PASSWORD` 后可用，同时兼容旧 Secret 名 `DOCKERHUB_TOKEN`）：`<DOCKERHUB_USERNAME>/ai-toolbox`（或 `DOCKERHUB_REPO` 指定的仓库名）
+
+使用预构建镜像时，数据目录权限与 `.env` 准备步骤与本地构建完全相同：
+
+```bash
+# 1. 准备数据目录并交给容器内 nonroot 用户
+mkdir -p data
+sudo chown -R 65532:65532 data
+
+# 2. 准备环境变量（按需编辑 .env）
+cp .env.example .env
+
+# 3. 将 docker-compose.yml 中的 image: ai-toolbox:local 改为目标镜像，
+#    并注释掉 build: 段，例如：
+#      image: ghcr.io/coulsontl/ai-toolbox:latest
+#      # image: <DOCKERHUB_USERNAME>/ai-toolbox:latest
+#      # image: ghcr.io/coulsontl/ai-toolbox:beta
+
+# 4. 拉取并启动（Docker 会按当前主机架构自动选择 amd64 / arm64 镜像）
+docker compose pull
+docker compose up -d
+```
+
+也可以单独拉取或核对架构清单：
+
+```bash
+docker pull ghcr.io/coulsontl/ai-toolbox:latest
+# Docker Hub 启用后：
+docker pull <DOCKERHUB_USERNAME>/ai-toolbox:latest
+
+docker buildx imagetools inspect ghcr.io/coulsontl/ai-toolbox:latest
+```
+
+镜像 Tag 规则：
+
+| 发布类型 | 触发方式 | 镜像 Tag |
+|---|---|---|
+| 正式版 | 推送 `vX.Y.Z` tag | `X.Y.Z`、`vX.Y.Z`、`X.Y`、`X`、`latest`（例如 `1.2.6` 会生成 `1.2.6`、`v1.2.6`、`1.2`、`1`、`latest`） |
+| 滚动 Beta 版 | 手动运行 `release.yml`（`workflow_dispatch`） | `<version>`、`beta`（例如 `1.2.7-beta.3`、`beta`） |
+
+滚动 Beta 版本绝不会写入 `latest` 或任何正式版 tag，`latest` 始终指向最新正式版。GHCR 与 Docker Hub（启用时）发布完全相同的 tag 与多架构 manifest list。
+
+### 2.3 分端口（把面板和网关分开暴露）
 
 适用于只想暴露网关端口给公网、面板只留在内网或本机的场景：
 
@@ -85,7 +134,7 @@ docker compose ps
 - 面板在 `http://<主机IP>:37124`（或仅宿主 `http://127.0.0.1:37124`），由管理员登录保护；
 - 分端口模式下 server 不再把网关路径从面板端口转发到网关，面板路由上的网关路径会返回 404，这是预期行为。
 
-### 2.3 多架构构建与镜像分发
+### 2.4 多架构构建与镜像分发
 
 本地 `docker compose build` 默认按当前宿主架构构建。需要同时产出 `linux/amd64` 与 `linux/arm64` 镜像时：
 
@@ -113,6 +162,21 @@ Bun 的 asset 名与 SHA-256 必须与 `tauri/src/plugins/bun_runtime.rs` 保持
 | `arm64` | `bun-linux-aarch64.zip` | `54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7` |
 
 镜像内默认 `BUN_VERSION=1.4.2`；升级应用导致 Bun 版本变化时，需要同步修改 `bun_runtime.rs` 的版本/校验值、`Dockerfile` 与文档。
+
+### 2.5 GitHub Actions 自动发布与 Docker Hub Secret 配置
+
+`.github/workflows/release.yml` 在正式版 tag 推送（`v*`，排除 beta）与手动 `workflow_dispatch` 滚动 beta 时自动构建并推送多架构 Docker 镜像：
+
+1. `docker-build` 与桌面端 `build` / `test` 并行启动，按 matrix 原生构建 `linux/amd64`（`ubuntu-latest`）与 `linux/arm64`（`ubuntu-24.04-arm`；公开仓库免费原生 ARM64 runner，无需 QEMU 或交叉编译），以 `push-by-digest` 方式分别推送到 GHCR 与启用时的 Docker Hub，并上传 digest artifact。
+2. `docker-merge` 等待双架构构建完成且 `test` 通过后运行，使用 `docker buildx imagetools create` 把两个架构的 digest 合并为多架构 manifest list，按 2.2 的规则打上全部 tags，并通过 `docker buildx imagetools inspect` 确认包含 `linux/amd64` 与 `linux/arm64`；Actions Summary 会输出本次发布的全部 `docker pull` 命令。
+3. GHCR 使用 GitHub 内置 `GITHUB_TOKEN`（需要 workflow 的 `packages: write` 权限）自动登录并推送，无需额外配置。
+4. 推送到 Docker Hub 需要在仓库 `Settings → Secrets and variables → Actions` 中配置：
+
+   - Secret `DOCKERHUB_USERNAME`：Docker Hub 用户名（用于镜像名时会转为小写）。
+   - Secret `DOCKERHUB_PASSWORD`：Docker Hub Personal Access Token（建议授予 Read & Write 权限，不要使用登录密码）；同时兼容旧 Secret 名 `DOCKERHUB_TOKEN`（两者任选其一，工作流优先读取 `DOCKERHUB_PASSWORD`）。
+   - 可选 Variable `DOCKERHUB_REPO`：Docker Hub 仓库名，默认 `ai-toolbox`。
+
+   两个 Secret 任一缺失时工作流不会失败：自动跳过 Docker Hub 登录与推送，仅发布到 GHCR，并在日志中打印 notice；补齐 Secret 后重新发版即可同时发布到 `docker.io/<username>/<repo>`。
 
 ---
 
@@ -362,7 +426,7 @@ docker compose up -d
 
 ### 9.1 升级
 
-- 使用远程镜像：
+- 使用预构建远程镜像（先将 `docker-compose.yml` 的 `image:` 指向目标镜像并注释 `build:` 段，见 2.2）：
 
   ```bash
   # 升级前先备份 /data
@@ -466,5 +530,5 @@ docker compose restart
 
 - 网络受限：通过 `--build-arg HTTP_PROXY=... --build-arg HTTPS_PROXY=...` 传入代理；Bun 下载慢或 GitHub 不可达时使用 `BUN_DOWNLOAD_BASE` 指向可信镜像源，但校验和仍必须匹配固定值。
 - 目标架构不支持：`rust-builder` 只允许 `amd64 → amd64`、`amd64 → arm64`、`arm64 → arm64`，其它组合会在早期直接失败。
-- 修改了 Cargo 版本但未同步锁文件：运行 `node scripts/sync-tauri-version.mjs`（会同时更新工作区里所有 crate 的 `Cargo.toml`、`Cargo.lock` 条目与根 `package.json`），否则 `cargo build --locked` 会失败；`scripts/check-versions.mjs` 会同时校验根 `package.json` 版本。
+- 修改了 Cargo 版本但未同步锁文件：运行 `node scripts/sync-tauri-version.mjs`（会同时更新工作区里所有 crate 的 `Cargo.toml`、`Cargo.lock` 条目与根 `package.json`），否则 `cargo build --locked` 会失败；`scripts/check-versions.mjs <expected-version>` 校验 `tauri/tauri.conf.json` 与全部 Tauri/Cargo 清单及锁文件条目，PR CI 会以根 `package.json` 的版本作为期望值核对。
 - 注意 `.dockerignore` 保持 `tauri/resources/`、`licenses/`、`LICENSE`、`NOTICE`、`web/`、`scripts/build-web.mjs`、`package.json`、`pnpm-lock.yaml`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/` 在构建上下文内；新增编译期 `include_str!`/`include_bytes!` 文件时同步检查 Dockerfile 真实源码层的 COPY 列表（`tauri/src/`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/`、`tauri/build.rs`、`tauri/resources/`、`tauri/tauri.conf.json`、`tauri/icons/`、`cli/src/`）及对应的 `touch` 列表。

@@ -35,6 +35,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # 默认使用本地源码构建（上方 build 段）。
+    # 如需直接拉取预构建多架构镜像（linux/amd64 / linux/arm64），可注释上方
+    # build 段并把 image 改为以下任一镜像，再执行 docker compose pull && docker compose up -d：
+    #   image: ghcr.io/coulsontl/ai-toolbox:latest      # GHCR 正式版（也支持 :beta、:<version>）
+    #   image: <DOCKERHUB_USERNAME>/ai-toolbox:latest   # Docker Hub 正式版（滚动测试版用 :beta）
     image: ai-toolbox:local
     container_name: ai-toolbox
     restart: unless-stopped
