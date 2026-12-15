@@ -21,7 +21,7 @@ pub use messages::{
 };
 pub(crate) use system_messages::{
     downgrade_instruction_message, instruction_hoist_plan, normalize_chat_system_messages,
-    placement_for_api_format,
+    placement_for_api_format, standalone_command_sessions_snapshot,
 };
 pub use thinking_config::{budget_tokens_to_reasoning_effort, reasoning_effort_to_budget_tokens};
 pub use tool_schema::{

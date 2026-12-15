@@ -31,7 +31,7 @@
 //! annotations) preserves instruction order, everything else keeps the historical
 //! merge-everything-to-head behavior.
 
-use super::super::llm::{ApiFormat, Message};
+use super::super::llm::{ApiFormat, Message, MessageContent};
 use super::super::types::AiProtocol;
 use serde_json::{json, Value};
 
@@ -117,6 +117,49 @@ fn chat_system_message_text(message: &Value) -> Option<String> {
     }
 }
 
+/// Whether the whole text is exactly one Codex `<command_sessions>` status
+/// snapshot.
+///
+/// Codex 0.174+ appends a `developer` message carrying this wrapper whenever a
+/// background command changes state. Matching the whole text keeps a message
+/// that also contains real instructions (for example permissions) in the
+/// instruction slot.
+pub(crate) fn is_command_sessions_snapshot(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("<command_sessions>")
+        .and_then(|rest| rest.strip_suffix("</command_sessions>"))
+        .is_some_and(|body| !body.contains("command_sessions>"))
+}
+
+/// Returns the snapshot text when the message content is a standalone
+/// command-sessions snapshot with no other text or media alongside it.
+pub(crate) fn standalone_command_sessions_snapshot(content: &MessageContent) -> Option<&str> {
+    match content {
+        MessageContent::Text(text) => is_command_sessions_snapshot(text).then_some(text.as_str()),
+        MessageContent::Parts(parts) => {
+            let mut snapshot = None;
+            for part in parts {
+                if part.image_url.is_some()
+                    || part.document.is_some()
+                    || !part.transformer_metadata.is_empty()
+                {
+                    return None;
+                }
+                let text = part.text.as_deref()?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if snapshot.is_some() || !is_command_sessions_snapshot(text) {
+                    return None;
+                }
+                snapshot = Some(text);
+            }
+            snapshot
+        }
+        MessageContent::Empty => None,
+    }
+}
+
 /// Whether a Chat message opens a tool batch that its following `tool` messages
 /// answer.
 fn has_non_empty_tool_calls(message: &Value) -> bool {
@@ -124,6 +167,62 @@ fn has_non_empty_tool_calls(message: &Value) -> bool {
         .get("tool_calls")
         .and_then(Value::as_array)
         .is_some_and(|calls| !calls.is_empty())
+}
+
+/// Text of a Chat instruction message when the message is a standalone
+/// `<command_sessions>` snapshot.
+fn standalone_chat_command_sessions_snapshot(message: &Value) -> Option<&str> {
+    match message.get("content")? {
+        Value::String(text) => is_command_sessions_snapshot(text).then_some(text.as_str()),
+        Value::Array(parts) => {
+            let mut snapshot = None;
+            for part in parts {
+                let is_text_part = matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                );
+                if !is_text_part || part.get("image_url").is_some() {
+                    return None;
+                }
+                let text = part.get("text").and_then(Value::as_str)?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if snapshot.is_some() || !is_command_sessions_snapshot(text) {
+                    return None;
+                }
+                snapshot = Some(text);
+            }
+            snapshot
+        }
+        _ => None,
+    }
+}
+
+/// Keeps a standalone command-sessions snapshot where it appeared instead of
+/// hoisting it into the head system prompt.
+fn place_chat_command_sessions_snapshot(rest: &mut Vec<Value>, text: &str) -> bool {
+    let Some(previous) = rest.last_mut() else {
+        return false;
+    };
+    if previous.get("role").and_then(Value::as_str) == Some("tool") {
+        let Some(Value::String(content)) = previous.get_mut("content") else {
+            return false;
+        };
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(text);
+        return true;
+    }
+    if has_non_empty_tool_calls(previous) {
+        return false;
+    }
+    rest.push(json!({
+        "role": "user",
+        "content": text
+    }));
+    true
 }
 
 /// Rewrites OpenAI Chat `messages[]` so instruction content sits at a consistent
@@ -167,6 +266,13 @@ pub(crate) fn normalize_chat_system_messages(
 
         let hoist = placement == InstructionPlacement::MergeToHead || in_leading_run;
         if hoist {
+            // A standalone Codex command-sessions snapshot stays where it
+            // appeared; hoisting it into the head rewrites the cached prefix.
+            if let Some(snapshot) = standalone_chat_command_sessions_snapshot(&message) {
+                if place_chat_command_sessions_snapshot(&mut rest, snapshot) {
+                    continue;
+                }
+            }
             match chat_system_message_text(&message) {
                 Some(text) => {
                     if !text.trim().is_empty() {
@@ -219,8 +325,13 @@ pub(crate) fn downgrade_instruction_message(message: Message) -> Message {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::llm::MessageContent;
+    use super::super::super::llm::{ImageUrl, MessageContent, MessageContentPart};
     use super::*;
+
+    const COMMAND_RUNNING: &str =
+        "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
+    const COMMAND_NONE: &str =
+        "<command_sessions>\nCurrent command sessions for this thread.\nNone.\n</command_sessions>";
 
     fn text_message(role: &str, content: &str) -> Message {
         Message {
@@ -413,5 +524,187 @@ mod tests {
 
         let untouched = downgrade_instruction_message(text_message("assistant", "hi"));
         assert_eq!(untouched.role, "assistant");
+    }
+
+    #[test]
+    fn command_sessions_snapshot_matches_only_a_whole_message() {
+        assert!(is_command_sessions_snapshot(COMMAND_RUNNING));
+        assert!(is_command_sessions_snapshot(&format!(
+            "\n  {COMMAND_NONE}  \n"
+        )));
+        assert!(!is_command_sessions_snapshot(&format!(
+            "{COMMAND_RUNNING}\nPermissions: read-only"
+        )));
+        assert!(!is_command_sessions_snapshot(&format!(
+            "{COMMAND_RUNNING}\n\nPermissions: read-only\n\n{COMMAND_NONE}"
+        )));
+        assert!(!is_command_sessions_snapshot(
+            "<command_sessions>\ntruncated"
+        ));
+    }
+
+    #[test]
+    fn standalone_command_sessions_snapshot_requires_a_single_text_block() {
+        assert_eq!(
+            standalone_command_sessions_snapshot(&MessageContent::Text(
+                COMMAND_RUNNING.to_string()
+            )),
+            Some(COMMAND_RUNNING)
+        );
+        assert_eq!(
+            standalone_command_sessions_snapshot(&MessageContent::Text(format!(
+                "{COMMAND_RUNNING}\nPermissions: read-only"
+            ))),
+            None
+        );
+        let text_part = |text: &str| MessageContentPart {
+            part_type: "text".to_string(),
+            text: Some(text.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            standalone_command_sessions_snapshot(&MessageContent::Parts(vec![
+                text_part("  "),
+                text_part(COMMAND_RUNNING),
+            ])),
+            Some(COMMAND_RUNNING)
+        );
+        assert_eq!(
+            standalone_command_sessions_snapshot(&MessageContent::Parts(vec![
+                text_part(COMMAND_RUNNING),
+                text_part("Permissions: read-only"),
+            ])),
+            None
+        );
+        let mut image_part = text_part(COMMAND_RUNNING);
+        image_part.image_url = Some(ImageUrl {
+            url: "https://example.com/a.png".to_string(),
+            detail: None,
+        });
+        assert_eq!(
+            standalone_command_sessions_snapshot(&MessageContent::Parts(vec![image_part])),
+            None
+        );
+        assert_eq!(
+            standalone_command_sessions_snapshot(&MessageContent::Empty),
+            None
+        );
+    }
+
+    #[test]
+    fn chat_normalize_appends_command_sessions_snapshot_to_tool_result_content() {
+        let messages = vec![
+            json!({"role": "system", "content": "You are Codex."}),
+            json!({"role": "user", "content": "build"}),
+            json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": "{}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "developer", "content": COMMAND_RUNNING}),
+            json!({
+                "role": "system",
+                "content": [{"type": "text", "text": COMMAND_NONE}]
+            }),
+        ];
+
+        let normalized =
+            normalize_chat_system_messages(messages, InstructionPlacement::MergeToHead);
+        assert_eq!(normalized.len(), 4);
+        assert_eq!(normalized[0]["role"], "system");
+        assert_eq!(normalized[0]["content"], "You are Codex.");
+        assert_eq!(normalized[3]["role"], "tool");
+        assert_eq!(
+            normalized[3]["content"],
+            format!("ok\n\n{COMMAND_RUNNING}\n\n{COMMAND_NONE}")
+        );
+    }
+
+    #[test]
+    fn chat_normalize_inserts_command_sessions_snapshot_as_user_after_non_tool() {
+        let messages = vec![
+            json!({"role": "system", "content": "You are Codex."}),
+            json!({"role": "user", "content": "build"}),
+            json!({"role": "assistant", "content": "working"}),
+            json!({"role": "developer", "content": COMMAND_RUNNING}),
+        ];
+
+        let normalized =
+            normalize_chat_system_messages(messages, InstructionPlacement::MergeToHead);
+        assert_eq!(normalized.len(), 4);
+        assert_eq!(normalized[0]["content"], "You are Codex.");
+        assert_eq!(normalized[2]["role"], "assistant");
+        assert_eq!(
+            normalized[3],
+            json!({"role": "user", "content": COMMAND_RUNNING})
+        );
+    }
+
+    #[test]
+    fn chat_normalize_keeps_unplaceable_command_sessions_in_system() {
+        // Leading snapshot before any conversation.
+        let leading = normalize_chat_system_messages(
+            vec![
+                json!({"role": "developer", "content": COMMAND_RUNNING}),
+                json!({"role": "system", "content": "You are Codex."}),
+                json!({"role": "user", "content": "build"}),
+            ],
+            InstructionPlacement::MergeToHead,
+        );
+        assert_eq!(leading.len(), 2);
+        assert_eq!(
+            leading[0]["content"],
+            format!("{COMMAND_RUNNING}\n\nYou are Codex.")
+        );
+        assert_eq!(leading[1]["role"], "user");
+
+        // Snapshot between a tool call and its result is not inserted there.
+        let between = normalize_chat_system_messages(
+            vec![
+                json!({"role": "system", "content": "You are Codex."}),
+                json!({"role": "user", "content": "build"}),
+                json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "exec_command", "arguments": "{}"}
+                    }]
+                }),
+                json!({"role": "developer", "content": COMMAND_RUNNING}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            ],
+            InstructionPlacement::MergeToHead,
+        );
+        assert_eq!(between.len(), 4);
+        assert_eq!(
+            between[0]["content"],
+            format!("You are Codex.\n\n{COMMAND_RUNNING}")
+        );
+        assert_eq!(between[3]["role"], "tool");
+        assert_eq!(between[3]["content"], "ok");
+
+        // Mixed with real instructions stays in the system prompt.
+        let mixed = normalize_chat_system_messages(
+            vec![
+                json!({"role": "system", "content": "You are Codex."}),
+                json!({"role": "user", "content": "build"}),
+                json!({"role": "assistant", "content": "working"}),
+                json!({
+                    "role": "developer",
+                    "content": format!("{COMMAND_RUNNING}\nPermissions: read-only")
+                }),
+            ],
+            InstructionPlacement::MergeToHead,
+        );
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(
+            mixed[0]["content"],
+            format!("You are Codex.\n\n{COMMAND_RUNNING}\nPermissions: read-only")
+        );
     }
 }

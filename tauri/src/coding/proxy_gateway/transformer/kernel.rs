@@ -340,6 +340,42 @@ pub fn convert_response_value_with_context(
     Ok(converted)
 }
 
+/// Send each `content_block_stop` frame of a converted Anthropic SSE stream
+/// together with the next frame instead of on its own.
+///
+/// OpenAI-style upstreams report usage only when the response completes, so a
+/// converted stream can emit the last block's stop long before the terminal
+/// `message_delta` carrying real usage. Holding stops until the next frame
+/// keeps the stop right before `message_delta` (as in native Anthropic
+/// streams) while earlier stops still flush as soon as the next block starts.
+fn push_stream_output(
+    target: AiProtocol,
+    frame: Vec<u8>,
+    held: &mut VecDeque<Vec<u8>>,
+    pending: &mut VecDeque<Result<Vec<u8>, String>>,
+) {
+    if target == AiProtocol::AnthropicMessages
+        && (frame.starts_with(b"event: content_block_stop\n")
+            || frame.starts_with(b"event: content_block_stop\r\n"))
+    {
+        held.push_back(frame);
+        return;
+    }
+    while let Some(stopped) = held.pop_front() {
+        pending.push_back(Ok(stopped));
+    }
+    pending.push_back(Ok(frame));
+}
+
+fn drain_held_stream_output(
+    held: &mut VecDeque<Vec<u8>>,
+    pending: &mut VecDeque<Result<Vec<u8>, String>>,
+) {
+    while let Some(stopped) = held.pop_front() {
+        pending.push_back(Ok(stopped));
+    }
+}
+
 pub fn convert_sse_stream(
     route: ConversionRoute,
     inner: ConversionByteStream,
@@ -360,6 +396,7 @@ pub fn convert_sse_stream_with_context(
         inner: ConversionByteStream,
         kernel: StreamKernel,
         pending: VecDeque<Result<Vec<u8>, String>>,
+        held_block_stops: VecDeque<Vec<u8>>,
         source_finished: bool,
     }
 
@@ -367,10 +404,12 @@ pub fn convert_sse_stream_with_context(
         inner,
         kernel: StreamKernel::with_context(route, context.unwrap_or_default()),
         pending: VecDeque::new(),
+        held_block_stops: VecDeque::new(),
         source_finished: false,
     };
+    let target = route.target;
 
-    Box::pin(stream::unfold(state, |mut state| async move {
+    Box::pin(stream::unfold(state, move |mut state| async move {
         loop {
             if let Some(output) = state.pending.pop_front() {
                 return Some((output, state));
@@ -381,20 +420,37 @@ pub fn convert_sse_stream_with_context(
             match state.inner.next().await {
                 Some(Ok(chunk)) => {
                     for output in state.kernel.push_chunk(&chunk) {
-                        state.pending.push_back(Ok(output));
+                        push_stream_output(
+                            target,
+                            output,
+                            &mut state.held_block_stops,
+                            &mut state.pending,
+                        );
                     }
                 }
                 Some(Err(error)) => {
                     state.source_finished = true;
                     for output in state.kernel.fail(&error) {
-                        state.pending.push_back(Ok(output));
+                        push_stream_output(
+                            target,
+                            output,
+                            &mut state.held_block_stops,
+                            &mut state.pending,
+                        );
                     }
+                    drain_held_stream_output(&mut state.held_block_stops, &mut state.pending);
                 }
                 None => {
                     state.source_finished = true;
                     for output in state.kernel.finish() {
-                        state.pending.push_back(Ok(output));
+                        push_stream_output(
+                            target,
+                            output,
+                            &mut state.held_block_stops,
+                            &mut state.pending,
+                        );
                     }
+                    drain_held_stream_output(&mut state.held_block_stops, &mut state.pending);
                 }
             }
         }

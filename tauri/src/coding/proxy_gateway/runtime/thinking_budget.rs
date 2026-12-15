@@ -58,16 +58,30 @@ pub(super) fn rectify_thinking_budget(body: &[u8]) -> Option<Vec<u8>> {
 
 /// Detect upstreams that refuse `thinking: {"type": "disabled"}` (e.g.
 /// MiniMax-M3.1-Flash rejecting Claude Code auto-mode classifier requests,
-/// cc-switch f5ab4dfa).
+/// cc-switch f5ab4dfa; Claude adaptive-thinking-only models, cc-switch
+/// a0df1eabe; OpenRouter's "Reasoning is mandatory ... cannot be disabled"
+/// wording, cc-switch 3a2559217).
 pub(super) fn should_rectify_thinking_disabled(status_code: u16, response_body: &[u8]) -> bool {
     if !(400..500).contains(&status_code) {
         return false;
     }
     let message = extract_error_text(response_body);
     let lower = message.to_ascii_lowercase();
-    lower.contains("thinking")
+    let requires_adaptive = lower.contains("requires adaptive thinking");
+    // Some Claude-compatible APIs describe the accepted modes without echoing
+    // the rejected value. The rectifier still only removes explicit disabled
+    // thinking.
+    if requires_adaptive && lower.contains("omit thinking or use") {
+        return true;
+    }
+    let mentions_thinking = lower.contains("thinking") || lower.contains("reasoning");
+    mentions_thinking
         && lower.contains("disabled")
-        && (lower.contains("not allowed") || lower.contains("requires adaptive thinking"))
+        && (lower.contains("not allowed")
+            || requires_adaptive
+            || lower.contains("mandatory")
+            || lower.contains("cannot be disabled")
+            || lower.contains("can not be disabled"))
 }
 
 /// Drop `thinking` when and only when `thinking.type == "disabled"`, letting
@@ -159,5 +173,38 @@ mod tests {
         .to_string()
         .into_bytes();
         assert!(rectify_thinking_disabled(&adaptive_body).is_none());
+    }
+
+    #[test]
+    fn detects_openrouter_mandatory_reasoning_rejection() {
+        let err = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Reasoning is mandatory for this endpoint and cannot be disabled.","error_type":"invalid_request"}}"#;
+        assert!(should_rectify_thinking_disabled(400, err));
+        assert!(!should_rectify_thinking_budget(400, err));
+    }
+
+    #[test]
+    fn detects_claude_adaptive_thinking_required_rejections() {
+        let opus = br#"{"type":"error","error":{"type":"invalid_request_error","message":"claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort"}}"#;
+        assert!(should_rectify_thinking_disabled(400, opus));
+
+        let sonnet = br#"{"type":"error","error":{"type":"invalid_request_error","message":"claude-sonnet-5-5 requires adaptive thinking or thinking.type=between_tools; omit thinking or use one of those modes"}}"#;
+        assert!(should_rectify_thinking_disabled(400, sonnet));
+    }
+
+    #[test]
+    fn skips_unrelated_thinking_and_reasoning_rejections() {
+        for message in [
+            "Anthropic model requires adaptive thinking and cannot honor a forced tool_choice",
+            "To use forced tool_choice, omit thinking or use tool_choice auto",
+            "reasoning is disabled for this account",
+        ] {
+            let body = json!({"error": {"message": message}})
+                .to_string()
+                .into_bytes();
+            assert!(
+                !should_rectify_thinking_disabled(400, &body),
+                "{message:?} must not trigger the disabled-thinking rectifier"
+            );
+        }
     }
 }

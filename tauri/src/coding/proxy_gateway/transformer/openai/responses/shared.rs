@@ -1798,16 +1798,36 @@ pub(super) fn part_annotations(part: &Value) -> Vec<Value> {
 }
 
 pub(super) fn responses_reasoning_text(item: &Value) -> Option<String> {
-    item.get("summary")
+    let summary = item
+        .get("summary")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|summary| summary.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("")
+        .into_iter()
+        .flatten()
+        .filter_map(|summary| summary.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    if !summary.is_empty() {
+        return Some(summary);
+    }
+
+    // DeepSeek and other plaintext Responses backends place plain-text reasoning
+    // in `content` rather than `summary`.
+    let content = item
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("reasoning_text" | "summary_text" | "text")
+            )
+            .then(|| part.get("text").and_then(Value::as_str))
+            .flatten()
         })
-        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    (!content.is_empty()).then_some(content)
 }
 
 pub(super) fn responses_usage_to_llm(usage: Option<&Value>) -> Usage {

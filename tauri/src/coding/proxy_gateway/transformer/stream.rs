@@ -1134,7 +1134,7 @@ impl SourceStreamState {
                     vec![UnifiedStreamEvent::TextDelta(text.to_string())]
                 })
                 .unwrap_or_default(),
-            "response.reasoning_summary_text.delta" => value
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => value
                 .get("delta")
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())

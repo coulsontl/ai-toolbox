@@ -13,8 +13,8 @@ use super::super::shared::tool_media::{
     inline_image_data, plan_tool_result_blocks, ToolImage, ToolImageScope, ToolResultBlock,
 };
 use super::super::shared::{
-    normalize_function_parameters_owned, stop_to_anthropic_value, tool_arguments_value,
-    tool_choice_to_anthropic,
+    normalize_function_parameters_owned, standalone_command_sessions_snapshot,
+    stop_to_anthropic_value, tool_arguments_value, tool_choice_to_anthropic,
 };
 use super::super::traits::OutboundTransformer;
 use super::super::types::AiProtocol;
@@ -67,6 +67,14 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         // requests pass through), so this path only serves Chat/Responses/Gemini
         // sources, whose instruction content is stable across turns.
         if message.role == "system" || message.role == "developer" {
+            // A standalone Codex command-sessions snapshot stays where it
+            // appeared; hoisting it into `system` rewrites the cached prefix.
+            if let Some(snapshot) = standalone_command_sessions_snapshot(&message.content) {
+                if place_anthropic_command_sessions_snapshot(&mut messages, snapshot) {
+                    index += 1;
+                    continue;
+                }
+            }
             match &message.content {
                 MessageContent::Text(text) if !text.is_empty() => system_chunks.push(text.clone()),
                 MessageContent::Parts(parts) => {
@@ -305,6 +313,56 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         body["tool_choice"] = tool_choice;
     }
     Ok(body)
+}
+
+/// Keeps a standalone Codex command-sessions snapshot where it appeared and
+/// reports whether it was placed.
+///
+/// After a tool result it goes inside that result so the tool-use/tool-result
+/// pair stays intact; otherwise it becomes a user text message. A snapshot
+/// before any message or directly after a tool call is left to the caller.
+fn place_anthropic_command_sessions_snapshot(messages: &mut Vec<Value>, text: &str) -> bool {
+    let Some(last) = messages.last_mut() else {
+        return false;
+    };
+    if !anthropic_block_ids(last, "tool_use", "id").is_empty() {
+        return false;
+    }
+    let last_is_tool_result = last
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block.get("type"))
+        .and_then(Value::as_str)
+        == Some("tool_result");
+    if last_is_tool_result {
+        let Some(block) = last
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .and_then(|blocks| blocks.last_mut())
+        else {
+            return false;
+        };
+        return match block.get_mut("content") {
+            Some(Value::String(content)) => {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(text);
+                true
+            }
+            Some(Value::Array(content)) => {
+                content.push(json!({ "type": "text", "text": text }));
+                true
+            }
+            _ => false,
+        };
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": text }]
+    }));
+    true
 }
 
 /// A tool-result continuation may keep thinking enabled only when the

@@ -245,7 +245,7 @@ fn check_anthropic_lossy_items(
             let Some(block_type) = part.get("type").and_then(Value::as_str) else {
                 continue;
             };
-            if is_anthropic_content_block_lossy_for_non_anthropic(block_type) {
+            if is_anthropic_content_block_lossy_for_non_anthropic(part, block_type) {
                 issues.push(LossyConversionIssue {
                     path: format!("/messages/{message_index}/content/{part_index}"),
                     message: format!(
@@ -276,7 +276,16 @@ fn check_anthropic_lossy_tools(value: Option<&Value>, issues: &mut Vec<LossyConv
     }
 }
 
-fn is_anthropic_content_block_lossy_for_non_anthropic(block_type: &str) -> bool {
+fn is_anthropic_content_block_lossy_for_non_anthropic(part: &Value, block_type: &str) -> bool {
+    if block_type == "document" {
+        let plain_text_document = part.pointer("/source/type").and_then(Value::as_str)
+            == Some("text")
+            && part
+                .pointer("/source/data")
+                .and_then(Value::as_str)
+                .is_some();
+        return !plain_text_document;
+    }
     matches!(
         block_type,
         "server_tool_use"
@@ -284,7 +293,6 @@ fn is_anthropic_content_block_lossy_for_non_anthropic(block_type: &str) -> bool 
             | "web_search_tool_result"
             | "mcp_tool_use"
             | "mcp_tool_result"
-            | "document"
     )
 }
 
@@ -697,6 +705,66 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].path, "/messages/0/content/0");
         assert!(issues[0].message.contains("document"));
+    }
+
+    #[test]
+    fn allows_anthropic_plain_text_document_blocks_outside_anthropic() {
+        let plain_text_request = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "title": "app.log",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": "boot ok"
+                        }
+                    },
+                    {"type": "text", "text": "summarize"}
+                ]
+            }]
+        });
+        for target in [
+            AiProtocol::OpenAiChat,
+            AiProtocol::OpenAiResponses,
+            AiProtocol::GeminiNative,
+        ] {
+            let issues = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::AnthropicMessages, target),
+                &plain_text_request,
+            );
+            assert!(issues.is_empty(), "{target:?}: {issues:?}");
+        }
+
+        for source in [
+            json!({"type": "base64", "media_type": "application/pdf", "data": "ZGF0YQ=="}),
+            json!({"type": "url", "url": "https://example.com/manual.pdf"}),
+            json!({"type": "text", "media_type": "text/plain"}),
+        ] {
+            let request = json!({
+                "model": "claude-sonnet",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "document", "source": source}]
+                }]
+            });
+            for target in [
+                AiProtocol::OpenAiChat,
+                AiProtocol::OpenAiResponses,
+                AiProtocol::GeminiNative,
+            ] {
+                let issues = check_lossy_conversion(
+                    ConversionRoute::new(AiProtocol::AnthropicMessages, target),
+                    &request,
+                );
+                assert_eq!(issues.len(), 1, "{source} -> {target:?}");
+                assert_eq!(issues[0].path, "/messages/0/content/0");
+                assert!(issues[0].message.contains("document"));
+            }
+        }
     }
 
     #[test]

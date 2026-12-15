@@ -1944,6 +1944,370 @@ fn anthropic_target_merges_every_system_message_into_top_level_system() {
 }
 
 #[test]
+fn responses_to_anthropic_keeps_command_sessions_snapshots_out_of_system_prompt() {
+    // Codex 0.174+ appends a developer `<command_sessions>` snapshot each time
+    // a background command changes state; hoisting it into `system` rewrites
+    // the cached prefix on every turn.
+    const RUNNING: &str = "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
+    const NONE: &str =
+        "<command_sessions>\nCurrent command sessions for this thread.\nNone.\n</command_sessions>";
+    let message = |role: &str, text: &str| {
+        json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text", "text": text}]
+        })
+    };
+    let call = |id: &str| {
+        json!({
+            "type": "function_call",
+            "call_id": id,
+            "name": "exec_command",
+            "arguments": "{}"
+        })
+    };
+    let output = |id: &str, output: Value| {
+        json!({
+            "type": "function_call_output",
+            "call_id": id,
+            "output": output
+        })
+    };
+    let steps = [
+        vec![
+            message("developer", "Permissions: read-only"),
+            message("user", "build"),
+        ],
+        // String-shaped tool_result: snapshot is appended to its content text.
+        vec![
+            call("c1"),
+            output("c1", json!("ok")),
+            message("developer", RUNNING),
+        ],
+        // Array-shaped tool_result: snapshot becomes a trailing text block.
+        vec![
+            call("c2"),
+            output(
+                "c2",
+                json!([
+                    {"type": "input_text", "text": "ok"},
+                    {"type": "input_text", "text": "more"}
+                ]),
+            ),
+            message("developer", NONE),
+        ],
+        // Snapshot after a user message becomes user text.
+        vec![
+            call("c3"),
+            output("c3", json!("ok")),
+            message("user", "hurry"),
+            message("developer", RUNNING),
+        ],
+        // Snapshot after an assistant message without tool_use becomes user text.
+        vec![
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Stopped."}]
+            }),
+            message("developer", NONE),
+        ],
+    ];
+
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let mut input = Vec::new();
+    let mut previous: Vec<Value> = Vec::new();
+    let mut previous_system: Option<Value> = None;
+    for step in &steps {
+        input.extend(step.iter().cloned());
+        let converted = convert_request_value(
+            route,
+            json!({
+                "model": "claude-sonnet-5-5",
+                "instructions": "base",
+                "input": input
+            }),
+        )
+        .unwrap();
+        assert_eq!(converted["system"], "base\n\nPermissions: read-only");
+        if let Some(previous_system) = &previous_system {
+            assert_eq!(&converted["system"], previous_system);
+        }
+        previous_system = Some(converted["system"].clone());
+        let messages = converted["messages"].as_array().unwrap().clone();
+        assert_eq!(&messages[..previous.len()], &previous[..]);
+        previous = messages;
+    }
+
+    assert_eq!(
+        previous[2]["content"],
+        json!([{
+            "type": "tool_result",
+            "tool_use_id": "c1",
+            "content": format!("ok\n\n{RUNNING}")
+        }])
+    );
+    assert_eq!(
+        previous[4]["content"],
+        json!([{
+            "type": "tool_result",
+            "tool_use_id": "c2",
+            "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": "more"},
+                {"type": "text", "text": NONE}
+            ]
+        }])
+    );
+    assert_eq!(
+        previous[6]["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": "c3", "content": "ok"},
+            {"type": "text", "text": "hurry"},
+            {"type": "text", "text": RUNNING}
+        ])
+    );
+    assert_eq!(previous[7]["role"], "assistant");
+    assert_eq!(
+        previous[8]["content"],
+        json!([{"type": "text", "text": NONE}])
+    );
+    let history = json!(previous).to_string();
+    assert_eq!(history.matches("<command_sessions>").count(), 4);
+}
+
+#[test]
+fn responses_to_anthropic_hoists_mixed_or_leading_command_sessions_into_system() {
+    const RUNNING: &str = "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+
+    // Snapshot before any conversation has no history position to stay at.
+    let leading = convert_request_value(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": RUNNING}
+                ]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "build"}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(leading["system"], format!("base\n\n{RUNNING}"));
+    assert_eq!(leading["messages"].as_array().unwrap().len(), 1);
+
+    // Snapshot sharing a developer message with other instruction parts is
+    // not a standalone snapshot.
+    let mixed_parts = convert_request_value(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "build"}
+                ]},
+                {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": RUNNING},
+                    {"type": "input_text", "text": "Permissions: read-only"}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_parts["system"],
+        format!("base\n\n{RUNNING}\n\nPermissions: read-only")
+    );
+    assert_eq!(
+        mixed_parts["messages"][2]["content"],
+        json!([{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}])
+    );
+
+    // Snapshot concatenated with an instruction in a single text part is also
+    // not a standalone snapshot.
+    let mixed_text = convert_request_value(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "build"}
+                ]},
+                {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": format!("{RUNNING}\n\nPermissions: read-only")}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_text["system"],
+        format!("base\n\n{RUNNING}\n\nPermissions: read-only")
+    );
+
+    // Direct IR: a snapshot between an assistant tool_use and its tool result
+    // must not split the pair, so it falls back into the system prompt.
+    use crate::coding::proxy_gateway::transformer::llm::Request;
+    let direct = AnthropicOutbound
+        .request_from_llm(Request {
+            model: "claude-sonnet-5-5".to_string(),
+            messages: vec![
+                Message {
+                    role: "system".to_string(),
+                    content: MessageContent::Text("base".to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: MessageContent::Text("build".to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "assistant".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        tool_type: TOOL_TYPE_FUNCTION.to_string(),
+                        function: FunctionCall {
+                            name: "exec_command".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Message {
+                    role: "developer".to_string(),
+                    content: MessageContent::Text(RUNNING.to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "tool".to_string(),
+                    tool_call_id: Some("c1".to_string()),
+                    content: MessageContent::Text("ok".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(direct["system"], format!("base\n\n{RUNNING}"));
+    let messages = direct["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(
+        messages[2]["content"],
+        json!([{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}])
+    );
+}
+
+#[test]
+fn responses_to_chat_keeps_command_sessions_snapshots_out_of_system_prompt() {
+    const RUNNING: &str = "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
+    const NONE: &str =
+        "<command_sessions>\nCurrent command sessions for this thread.\nNone.\n</command_sessions>";
+    let message = |role: &str, text: &str| {
+        json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text", "text": text}]
+        })
+    };
+    let call = |id: &str| {
+        json!({
+            "type": "function_call",
+            "call_id": id,
+            "name": "exec_command",
+            "arguments": "{}"
+        })
+    };
+    let output = |id: &str| {
+        json!({
+            "type": "function_call_output",
+            "call_id": id,
+            "output": "ok"
+        })
+    };
+    let steps = [
+        vec![
+            message("developer", "Permissions: read-only"),
+            message("user", "build"),
+        ],
+        vec![call("c1"), output("c1"), message("developer", RUNNING)],
+        vec![call("c2"), output("c2")],
+        vec![
+            call("c3"),
+            output("c3"),
+            message("user", "hurry"),
+            message("developer", NONE),
+        ],
+        vec![call("c4"), output("c4"), message("developer", RUNNING)],
+        vec![message("user", "stop")],
+        vec![
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Stopped."}]
+            }),
+            message("developer", NONE),
+            message("user", "continue"),
+        ],
+    ];
+
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+    let mut input = Vec::new();
+    let mut previous: Vec<Value> = Vec::new();
+    for step in &steps {
+        input.extend(step.iter().cloned());
+        let converted = convert_request_value(
+            route,
+            json!({
+                "model": "deepseek-v4.1-flash",
+                "instructions": "You are Codex.",
+                "input": input
+            }),
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap().clone();
+        assert_eq!(
+            messages[0]["content"],
+            "You are Codex.\n\nPermissions: read-only"
+        );
+        if !previous.is_empty() {
+            assert_eq!(&messages[..previous.len()], &previous[..]);
+            assert_eq!(
+                serde_json::to_string(&messages[..previous.len()]).unwrap(),
+                serde_json::to_string(&previous).unwrap()
+            );
+        }
+        previous = messages;
+    }
+
+    assert_eq!(previous.len(), 16);
+    assert!(previous[1..]
+        .iter()
+        .all(|message| message["role"].as_str() != Some("system")));
+    assert_eq!(previous[3]["role"], "tool");
+    assert_eq!(previous[3]["content"], format!("ok\n\n{RUNNING}"));
+    assert_eq!(previous[7]["content"], "ok");
+    assert_eq!(previous[9], json!({"role": "user", "content": NONE}));
+    assert_eq!(previous[11]["content"], format!("ok\n\n{RUNNING}"));
+    assert_eq!(previous[14], json!({"role": "user", "content": NONE}));
+    let history = json!(previous).to_string();
+    assert_eq!(history.matches("<command_sessions>").count(), 4);
+}
+
+#[test]
 fn openai_responses_instruction_parts_convert_to_system_text() {
     let converted = convert_request_value(
         ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
@@ -14719,4 +15083,445 @@ fn gemini_response_omits_empty_response_id_and_model_version() {
     .unwrap();
     assert_eq!(populated["responseId"], "chat-1");
     assert_eq!(populated["modelVersion"], "model-a");
+}
+
+fn anthropic_stream_with_paused_tail(
+    route: ConversionRoute,
+    before: Vec<String>,
+    after: Vec<String>,
+) -> (String, String) {
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let upstream = stream::unfold(
+        (
+            before
+                .into_iter()
+                .collect::<std::collections::VecDeque<_>>(),
+            after.into_iter().collect::<std::collections::VecDeque<_>>(),
+            released,
+            false,
+        ),
+        |(mut before, mut after, mut released, mut release_seen)| async move {
+            if let Some(chunk) = before.pop_front() {
+                return Some((
+                    Ok::<Vec<u8>, String>(chunk.into_bytes()),
+                    (before, after, released, release_seen),
+                ));
+            }
+            if !release_seen {
+                let _ = (&mut released).await;
+                release_seen = true;
+            }
+            let chunk = after.pop_front()?;
+            Some((
+                Ok(chunk.into_bytes()),
+                (before, after, released, release_seen),
+            ))
+        },
+    );
+    let mut output = convert_sse_stream(route, Box::pin(upstream));
+    let mut before_bytes = Vec::new();
+    loop {
+        match futures_util::FutureExt::now_or_never(output.next()) {
+            Some(Some(Ok(chunk))) => before_bytes.extend(chunk),
+            Some(Some(Err(error))) => panic!("converted stream returned an error: {error}"),
+            Some(None) | None => break,
+        }
+    }
+    release.send(()).expect("release paused upstream tail");
+    let after_bytes = crate::host::async_runtime::block_on(async move {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = output.next().await {
+            bytes.extend(chunk.expect("converted stream chunk"));
+        }
+        bytes
+    });
+    (
+        String::from_utf8(before_bytes).expect("before output should be utf8"),
+        String::from_utf8(after_bytes).expect("after output should be utf8"),
+    )
+}
+
+fn sse_event_types(output: &str) -> Vec<String> {
+    sse_data_values(output)
+        .into_iter()
+        .filter_map(|value| {
+            value
+                .get("type")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .collect()
+}
+
+fn assert_held_stop_anthropic_tail(before_output: &str, after_output: &str, label: &str) {
+    let before_values = sse_data_values(before_output);
+    assert!(
+        before_values.iter().any(|value| {
+            value["type"] == "content_block_delta"
+                && value.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta")
+        }),
+        "{label}: content must stream before usage arrives: {before_output}"
+    );
+    assert!(
+        before_values
+            .iter()
+            .all(|value| value["type"] != "content_block_stop"),
+        "{label}: last block stop must wait for usage: {before_output}"
+    );
+    let after_values = sse_data_values(after_output);
+    let after_types = after_values
+        .iter()
+        .filter_map(|value| value["type"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        after_types,
+        ["content_block_stop", "message_delta", "message_stop"],
+        "{label}: stop must be followed by the usage message_delta"
+    );
+    assert_eq!(
+        after_values[1]["delta"]["stop_reason"], "end_turn",
+        "{label}"
+    );
+    assert_eq!(after_values[1]["usage"]["input_tokens"], 100, "{label}");
+    assert_eq!(after_values[1]["usage"]["output_tokens"], 20, "{label}");
+    assert_eq!(
+        after_values[1]["usage"]["cache_read_input_tokens"], 900,
+        "{label}"
+    );
+}
+
+#[test]
+fn anthropic_plain_text_document_converts_to_chat_responses_and_gemini() {
+    let source = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "title": "app.log",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": "boot ok"
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "filename": "notes.txt",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": "line\n"
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "JVBERi0xLjQK"
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/manual.pdf"
+                        }
+                    },
+                    {"type": "text", "text": "Read the log."}
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_doc",
+                    "name": "read_file",
+                    "input": {"path": "app.log"}
+                }]
+            },
+            {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_doc",
+                    "content": [{
+                        "type": "document",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": "line one"
+                        }
+                    }]
+                }]
+            }
+        ]
+    });
+
+    let titled = "<document title=\"app.log\">\nboot ok\n</document>";
+    let filename_titled = "<document title=\"notes.txt\">\nline\n</document>";
+    let untitled = "<document>\nline one\n</document>";
+
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat),
+        source.clone(),
+    )
+    .unwrap();
+    let chat_user_texts = chat["messages"][0]["content"]
+        .as_array()
+        .expect("chat user content parts")
+        .iter()
+        .map(|part| part["text"].as_str().expect("chat text part"))
+        .collect::<Vec<_>>();
+    assert_eq!(chat_user_texts, [titled, filename_titled, "Read the log."]);
+    assert_eq!(chat["messages"][2]["role"], "tool");
+    assert_eq!(chat["messages"][2]["content"], untitled);
+    let chat_text = chat.to_string();
+    assert!(!chat_text.contains("JVBERi0xLjQK"));
+    assert!(!chat_text.contains("manual.pdf"));
+
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        source.clone(),
+    )
+    .unwrap();
+    let responses_user_texts = responses["input"][0]["content"]
+        .as_array()
+        .expect("responses user content parts")
+        .iter()
+        .map(|part| {
+            assert_eq!(part["type"], "input_text");
+            part["text"].as_str().expect("responses text part")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        responses_user_texts,
+        [titled, filename_titled, "Read the log."]
+    );
+    assert_eq!(responses["input"][2]["type"], "function_call_output");
+    assert_eq!(responses["input"][2]["output"], untitled);
+    let responses_text = responses.to_string();
+    assert!(!responses_text.contains("JVBERi0xLjQK"));
+    assert!(!responses_text.contains("manual.pdf"));
+
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+        source,
+    )
+    .unwrap();
+    let gemini_user_texts = gemini["contents"][0]["parts"]
+        .as_array()
+        .expect("gemini user content parts")
+        .iter()
+        .map(|part| part["text"].as_str().expect("gemini text part"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        gemini_user_texts,
+        [titled, filename_titled, "Read the log."]
+    );
+    assert_eq!(
+        gemini["contents"][2]["parts"][0]["functionResponse"]["response"]["result"],
+        untitled
+    );
+    let gemini_text = gemini.to_string();
+    assert!(!gemini_text.contains("JVBERi0xLjQK"));
+    assert!(!gemini_text.contains("manual.pdf"));
+}
+
+#[test]
+fn anthropic_sse_holds_last_block_stop_until_usage_message_delta() {
+    let chat_before = vec![
+        r#"data: {"id":"chatcmpl_hold","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant","content":"It is noon."}}]}
+
+"#
+        .to_string(),
+        r#"data: {"id":"chatcmpl_hold","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+"#
+        .to_string(),
+    ];
+    let chat_after = vec![
+        r#"data: {"id":"chatcmpl_hold","model":"model-a","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":900}}}
+
+"#
+        .to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let (before_output, after_output) = anthropic_stream_with_paused_tail(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        chat_before.clone(),
+        chat_after,
+    );
+    assert_held_stop_anthropic_tail(&before_output, &after_output, "chat");
+
+    let responses_before = vec![
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hold\",\"model\":\"model-a\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\n".to_string(),
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n".to_string(),
+        "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n".to_string(),
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"It is noon.\"}\n\n".to_string(),
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"It is noon.\"}\n\n".to_string(),
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"It is noon.\",\"annotations\":[]}]}}\n\n".to_string(),
+    ];
+    let responses_after = vec![
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_hold\",\"model\":\"model-a\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"It is noon.\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":900},\"output_tokens\":20}}}\n\n".to_string(),
+    ];
+    let (before_output, after_output) = anthropic_stream_with_paused_tail(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        responses_before,
+        responses_after,
+    );
+    assert_held_stop_anthropic_tail(&before_output, &after_output, "responses");
+
+    // Residual held stops are flushed on EOF before the terminal frames.
+    let (eof_output, eof_errors) = collect_stream_chunks(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        chat_before[..]
+            .iter()
+            .cloned()
+            .map(|chunk| Ok(chunk.into_bytes()))
+            .collect(),
+    );
+    assert!(eof_errors.is_empty());
+    assert_eq!(
+        sse_event_types(&eof_output),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+
+    // Residual held stops are flushed before an upstream error frame.
+    let mut error_chunks = chat_before
+        .iter()
+        .cloned()
+        .map(|chunk| Ok(chunk.into_bytes()))
+        .collect::<Vec<_>>();
+    error_chunks.push(Err("upstream reset".to_string()));
+    let (error_output, error_errors) = collect_stream_chunks(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        error_chunks,
+    );
+    assert!(error_errors.is_empty());
+    assert_eq!(
+        sse_event_types(&error_output),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "error",
+        ]
+    );
+    assert!(error_output.contains("upstream reset"));
+}
+
+#[test]
+fn deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_replays() {
+    let reasoning_item = json!({
+        "id": "fixture_reasoning",
+        "type": "reasoning",
+        "summary": [],
+        "content": [
+            {"type": "reasoning_text", "text": "Need to call lookup."}
+        ]
+    });
+    let response = json!({
+        "id": "resp_deepseek",
+        "status": "completed",
+        "model": "deepseek-flash",
+        "output": [
+            reasoning_item,
+            {
+                "type": "function_call",
+                "id": "call_lookup",
+                "name": "lookup",
+                "arguments": "{}"
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 2}
+    });
+
+    let anthropic = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        response.clone(),
+    )
+    .unwrap();
+    let thinking = anthropic["content"][0].clone();
+    assert_eq!(thinking["type"], "thinking");
+    assert_eq!(thinking["thinking"], "Need to call lookup.");
+    assert!(thinking.get("signature").is_none());
+    assert_eq!(anthropic["content"][1]["type"], "tool_use");
+
+    let chat = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        response,
+    )
+    .unwrap();
+    assert_eq!(
+        chat["choices"][0]["message"]["reasoning_content"],
+        "Need to call lookup."
+    );
+
+    let stream_output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        [
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_deepseek_stream\",\"model\":\"deepseek-flash\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}\n\n",
+            "event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Need to call lookup.\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Need to call lookup.\"}]}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek_stream\",\"model\":\"deepseek-flash\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+        ]
+        .concat(),
+    );
+    let stream_values = sse_data_values(&stream_output);
+    let thinking_delta = stream_values
+        .iter()
+        .find(|value| {
+            value["type"] == "content_block_delta"
+                && value.pointer("/delta/type").and_then(Value::as_str) == Some("thinking_delta")
+        })
+        .unwrap_or_else(|| panic!("thinking_delta missing: {stream_output}"));
+    assert_eq!(thinking_delta["delta"]["thinking"], "Need to call lookup.");
+
+    let replay = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "deepseek-flash",
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        thinking,
+                        {"type": "tool_use", "id": "call_lookup", "name": "lookup", "input": {}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_lookup", "content": "lookup result"}
+                    ]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(replay["input"][0]["type"], "reasoning");
+    assert_eq!(
+        replay["input"][0]["summary"],
+        json!([{"type": "summary_text", "text": "Need to call lookup."}])
+    );
+    assert!(replay["input"][0].get("encrypted_content").is_none());
+    assert_eq!(replay["input"][1]["type"], "function_call");
+    assert_eq!(replay["input"][1]["call_id"], "call_lookup");
+    assert_eq!(replay["input"][2]["type"], "function_call_output");
+    assert_eq!(replay["input"][2]["output"], "lookup result");
 }

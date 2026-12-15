@@ -266,6 +266,36 @@ fn anthropic_reasoning_effort(body: &Value) -> Option<&'static str> {
     }
 }
 
+/// Render an Anthropic plain-text `document` block (`source.type = "text"`)
+/// as prompt text for upstreams that have no text-document part.
+///
+/// Claude Code sends attached text files (`.log`, `.txt`, ...) this way, with
+/// the full body in `source.data`. The title (file name) is kept so the model
+/// can still tell which file it is reading. Other document sources (base64
+/// PDF, URL) return `None` and keep their protocol-specific handling.
+fn anthropic_text_document_as_text(block: &Value) -> Option<String> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let data = source.get("data").and_then(Value::as_str)?;
+    let title = block
+        .get("title")
+        .or_else(|| block.get("filename"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty());
+    let open = match title {
+        Some(title) => format!("<document title=\"{title}\">\n"),
+        None => "<document>\n".to_string(),
+    };
+    let separator = if data.ends_with('\n') || data.is_empty() {
+        ""
+    } else {
+        "\n"
+    };
+    Some(format!("{open}{data}{separator}</document>"))
+}
+
 fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &mut Vec<Message>) {
     let role = message
         .get("role")
@@ -346,6 +376,16 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
                             url: image_url,
                             detail: None,
                         }),
+                        cache_control: part.get("cache_control").cloned(),
+                        ..Default::default()
+                    });
+                }
+            }
+            Some("document") => {
+                if let Some(text) = anthropic_text_document_as_text(part) {
+                    llm_parts.push(MessageContentPart {
+                        part_type: "text".to_string(),
+                        text: Some(text),
                         cache_control: part.get("cache_control").cloned(),
                         ..Default::default()
                     });
@@ -487,6 +527,12 @@ fn anthropic_content_part_to_llm(part: &Value) -> Option<MessageContentPart> {
                 .get("text")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
+            cache_control: part.get("cache_control").cloned(),
+            ..Default::default()
+        }),
+        Some("document") => anthropic_text_document_as_text(part).map(|text| MessageContentPart {
+            part_type: "text".to_string(),
+            text: Some(text),
             cache_control: part.get("cache_control").cloned(),
             ..Default::default()
         }),

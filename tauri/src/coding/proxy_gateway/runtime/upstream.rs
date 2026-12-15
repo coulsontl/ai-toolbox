@@ -19859,9 +19859,13 @@ fn inject_opencode_go_headers(
 fn opencode_go_session_id(request: &DebugHttpRequest, upstream_body: Option<&[u8]>) -> String {
     for header in [
         "x-opencode-session",
-        "session_id",
-        "x-session-id",
         "x-claude-code-session-id",
+        "session_id",
+        "session-id",
+        "x-session-id",
+        "x-openai-conversation-id",
+        "conversation_id",
+        "conversation-id",
     ] {
         if let Some(value) = header_value_ci(&request.headers, header)
             .map(str::trim)
@@ -19870,46 +19874,86 @@ fn opencode_go_session_id(request: &DebugHttpRequest, upstream_body: Option<&[u8
             return value.to_string();
         }
     }
-    if let Some(body) = upstream_body.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+    let request_body = serde_json::from_slice::<Value>(&request.body).ok();
+    let upstream_body_value =
+        upstream_body.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    // Stable session/cache metadata from the original request body is checked
+    // before the transformed upstream body, because conversions can drop
+    // `prompt_cache_key`.
+    for body in [request_body.as_ref(), upstream_body_value.as_ref()]
+        .into_iter()
+        .flatten()
     {
-        if let Some(hint) = gateway_session_id_hint(request, &body) {
+        if let Some(hint) = gateway_session_id_hint(request, body) {
             return hint;
         }
-        let mut seed = Vec::new();
-        if let Some(system) = body.get("system").or_else(|| body.get("instructions")) {
-            let mut stripped = system.clone();
-            strip_cache_control_recursive(&mut stripped);
-            if let Ok(bytes) = serde_json::to_vec(&stripped) {
-                seed.extend_from_slice(&bytes);
-            }
-        }
-        let first_user = body
-            .get("messages")
-            .or_else(|| body.get("input"))
-            .and_then(Value::as_array)
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-            });
-        if let Some(user_msg) = first_user {
-            let mut stripped = user_msg.clone();
-            strip_cache_control_recursive(&mut stripped);
-            if let Ok(bytes) = serde_json::to_vec(&stripped) {
-                seed.push(0);
-                seed.extend_from_slice(&bytes);
-            }
-        }
-        if !seed.is_empty() {
-            let digest = Sha256::digest(&seed);
-            let mut hex = String::with_capacity(32);
-            for byte in &digest[..16] {
-                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-            }
-            return format!("ses_{hex}");
+        if let Some(metadata_id) = stable_session_metadata_id(body) {
+            return metadata_id;
         }
     }
+    let fallback_bodies = [upstream_body_value.as_ref(), request_body.as_ref()];
+    // Hash only the first user message so volatile `system`/`instructions`
+    // changes do not drift the session id.
+    if let Some(seed) = fallback_bodies
+        .iter()
+        .flatten()
+        .find_map(|body| first_user_message_seed(body))
+    {
+        return session_id_from_seed(&seed);
+    }
+    if let Some(seed) = fallback_bodies
+        .iter()
+        .flatten()
+        .find_map(|body| system_instructions_seed(body))
+    {
+        return session_id_from_seed(&seed);
+    }
     format!("ses_{}", uuid::Uuid::new_v4().simple())
+}
+
+fn stable_session_metadata_id(body: &Value) -> Option<String> {
+    for pointer in ["/prompt_cache_key", "/metadata/user_id"] {
+        if let Some(value) = body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn first_user_message_seed(body: &Value) -> Option<Vec<u8>> {
+    let first_user = body
+        .get("messages")
+        .or_else(|| body.get("input"))
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
+        })?;
+    let mut stripped = first_user.clone();
+    strip_cache_control_recursive(&mut stripped);
+    serde_json::to_vec(&stripped).ok()
+}
+
+fn system_instructions_seed(body: &Value) -> Option<Vec<u8>> {
+    let system = body.get("system").or_else(|| body.get("instructions"))?;
+    let mut stripped = system.clone();
+    strip_cache_control_recursive(&mut stripped);
+    serde_json::to_vec(&stripped).ok()
+}
+
+fn session_id_from_seed(seed: &[u8]) -> String {
+    let digest = Sha256::digest(seed);
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    format!("ses_{hex}")
 }
 
 fn strip_cache_control_recursive(value: &mut Value) {
@@ -29945,6 +29989,56 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         );
     }
 
+    /// Official OpenAI rejects a compaction item carried over from another
+    /// provider by naming its `cmp_` id, without ever saying "compaction".
+    /// The retry must replace compaction items as well as stripping reasoning,
+    /// or it resends the same rejected item (cc-switch `34b2d9603`).
+    #[test]
+    fn responses_encrypted_content_rectifier_replaces_compaction_when_official_names_cmp_item() {
+        let error = br#"{"error":{"type":"invalid_request_error","code":null,"message":"The encrypted content for item cmp_0b7a29ad463f84d9016b1a6dd17a9887d08f94a9e705348116 could not be verified. Reason: Encrypted content item_id did not match the target item id."}}"#;
+        let detected =
+            detect_responses_encrypted_content_error(400, error).expect("official cmp_ rejection");
+        assert!(detected.strip_reasoning);
+        assert!(
+            detected.replace_compaction,
+            "naming a cmp_ item must replace compaction items on the official target"
+        );
+
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "inspect"}]},
+                {"type": "compaction", "id": "cmp_0b7a29ad463f84d9016b1a6dd17a9887d08f94a9e705348116",
+                 "encrypted_content": "gAAAA-elsewhere"},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA"}
+            ]
+        }))
+        .unwrap();
+        let rectified = build_responses_encrypted_content_rectified_body(&body, &detected)
+            .unwrap()
+            .expect("compaction and reasoning items should be rewritten");
+        let value = serde_json::from_slice::<Value>(&rectified).unwrap();
+        let input = value["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(
+            input[1]["content"][0]["text"],
+            json!(codex_remote_compaction::OPAQUE_COMPACTION_NOTE)
+        );
+        assert!(!value.to_string().contains("gAAAA-elsewhere"));
+
+        // Naming a reasoning item must stay reasoning-only.
+        let reasoning_error = br#"{"error":{"message":"The encrypted content for item rs_0b7a could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}"#;
+        let detected = detect_responses_encrypted_content_error(400, reasoning_error)
+            .expect("official rs_ rejection");
+        assert!(detected.strip_reasoning);
+        assert!(
+            !detected.replace_compaction,
+            "naming a reasoning item must keep compaction items"
+        );
+    }
+
     #[test]
     fn responses_encrypted_content_rectifier_replaces_unreadable_compaction_items() {
         let own_capsule =
@@ -30355,6 +30449,70 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             br#"{"error":{"message":"Invalid request"}}"#
         ));
         assert!(!should_rectify_encrypted_reasoning_state(500, error));
+    }
+
+    #[test]
+    fn responses_encrypted_content_rectifier_recognizes_bedrock_and_cross_account_reasoning_rejections(
+    ) {
+        let bedrock = br#"{"error":{"message":"invalid encrypted reasoning","type":"invalid_request_error","param":null,"code":"validation_error"}}"#;
+        let detected =
+            detect_responses_encrypted_content_error(400, bedrock).expect("bedrock rejection");
+        assert!(detected.strip_reasoning);
+        assert!(!detected.strip_item_ids);
+        assert!(detected.should_cache_cipher);
+
+        let litellm_wrapped = br#"{"error":{"message":"litellm.BadRequestError: BedrockException - {\"error\":{\"message\":\"invalid encrypted reasoning\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"validation_error\"}}","type":null,"param":null,"code":"400"}}"#;
+        let detected = detect_responses_encrypted_content_error(400, litellm_wrapped)
+            .expect("litellm wrapped rejection");
+        assert!(detected.strip_reasoning);
+        assert!(!detected.strip_item_ids);
+        assert!(detected.should_cache_cipher);
+
+        let plain_text = b"litellm.BadRequestError: BedrockException\n{\"error\":{\"message\":\"invalid encrypted reasoning\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"validation_error\"}}";
+        let detected = detect_responses_encrypted_content_error(400, plain_text)
+            .expect("plain text rejection");
+        assert!(detected.strip_reasoning);
+        assert!(!detected.strip_item_ids);
+        assert!(detected.should_cache_cipher);
+
+        let cross_account = br#"{"error":{"message":"encrypted reasoning was created for a different account or provider","type":"invalid_request_error","code":"validation_error"}}"#;
+        let detected = detect_responses_encrypted_content_error(400, cross_account)
+            .expect("cross-account rejection");
+        assert!(detected.strip_reasoning);
+        assert!(!detected.strip_item_ids);
+        assert!(detected.should_cache_cipher);
+
+        // Azure's resource-specific rejection still wins and strips item ids.
+        let azure = br#"{"error":{"message":"The encrypted content was created under a different Azure OpenAI resource","type":"invalid_request_error"}}"#;
+        let detected =
+            detect_responses_encrypted_content_error(400, azure).expect("azure rejection");
+        assert!(detected.strip_item_ids);
+
+        let generic_validation = br#"{"error":{"message":"max_output_tokens must be positive","type":"invalid_request_error","param":null,"code":"validation_error"}}"#;
+        assert!(detect_responses_encrypted_content_error(400, generic_validation).is_none());
+        assert!(detect_responses_encrypted_content_error(
+            400,
+            b"litellm.BadRequestError: BedrockException\nmodel not found"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn thinking_signature_rectifier_matches_bedrock_and_cross_account_encrypted_reasoning() {
+        let cross_account = br#"{"error":{"message":"encrypted reasoning was created for a different account or provider","type":"invalid_request_error","code":"validation_error"}}"#;
+        assert!(should_rectify_encrypted_reasoning_state(400, cross_account));
+        assert!(should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"invalid encrypted reasoning","type":"invalid_request_error","param":null,"code":"validation_error"}}"#
+        ));
+        assert!(should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"litellm.BadRequestError: BedrockException - {\"error\":{\"message\":\"invalid encrypted reasoning\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"validation_error\"}}","type":null,"param":null,"code":"400"}}"#
+        ));
+        assert!(!should_rectify_encrypted_reasoning_state(
+            400,
+            br#"{"error":{"message":"max_output_tokens must be positive","type":"invalid_request_error","param":null,"code":"validation_error"}}"#
+        ));
     }
 
     #[test]
@@ -32486,6 +32644,82 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             h2.map.get("x-opencode-session")
         );
         assert!(h1.map.contains_key("user-agent"));
+    }
+
+    #[test]
+    fn opencode_go_session_id_prefers_stable_headers_and_request_body_metadata() {
+        let session_id_header =
+            debug_request_with_headers(b"{}", vec![("session-id", "sess_from_header")]);
+        assert_eq!(
+            opencode_go_session_id(&session_id_header, None),
+            "sess_from_header"
+        );
+
+        let conversation_header = debug_request_with_headers(
+            b"{}",
+            vec![("x-openai-conversation-id", "conv_from_header")],
+        );
+        assert_eq!(
+            opencode_go_session_id(&conversation_header, None),
+            "conv_from_header"
+        );
+
+        // Original request.body keeps its stable cache key/metadata even when
+        // the converted upstream body no longer carries `prompt_cache_key`.
+        let converted_upstream = br#"{"model":"claude-sonnet","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}"#;
+        let cache_key_request = debug_request_with_headers(
+            br#"{"model":"gpt-5","prompt_cache_key":"cache_key_1","messages":[{"role":"user","content":"hi"}]}"#,
+            Vec::new(),
+        );
+        assert_eq!(
+            opencode_go_session_id(&cache_key_request, Some(converted_upstream)),
+            "cache_key_1"
+        );
+
+        let metadata_user_request = debug_request_with_headers(
+            br#"{"model":"gpt-5","metadata":{"user_id":"user_42"}}"#,
+            Vec::new(),
+        );
+        assert_eq!(
+            opencode_go_session_id(&metadata_user_request, Some(converted_upstream)),
+            "user_42"
+        );
+
+        let mut opencode_go = provider_for_cli(GatewayCliKey::Claude);
+        opencode_go.meta.provider_type = Some("opencode-go".to_string());
+        let header_request = debug_request_with_headers(
+            br#"{"prompt_cache_key":"cache_key_header"}"#,
+            vec![("session-id", "hdr_session")],
+        );
+        let headers =
+            build_upstream_headers(&header_request, &opencode_go, Some(converted_upstream))
+                .unwrap();
+        assert_eq!(
+            headers
+                .map
+                .get("x-opencode-session")
+                .and_then(|v| v.to_str().ok()),
+            Some("hdr_session")
+        );
+    }
+
+    #[test]
+    fn opencode_go_session_id_hash_fallback_ignores_volatile_system_with_first_user() {
+        let request = debug_request_with_headers(b"{}", Vec::new());
+        let upstream_a = br#"{"system":"system prompt version a","messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]}"#;
+        let upstream_b = br#"{"system":"system prompt version b changed","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#;
+        let first = opencode_go_session_id(&request, Some(upstream_a));
+        let second = opencode_go_session_id(&request, Some(upstream_b));
+        assert!(first.starts_with("ses_"));
+        assert_eq!(first, second);
+
+        // Without any user message, system/instructions remain the stable seed.
+        let upstream_system_a = br#"{"system":"stable system","messages":[]}"#;
+        let upstream_system_b = br#"{"instructions":"stable system","messages":[]}"#;
+        let system_first = opencode_go_session_id(&request, Some(upstream_system_a));
+        let system_second = opencode_go_session_id(&request, Some(upstream_system_b));
+        assert!(system_first.starts_with("ses_"));
+        assert_eq!(system_first, system_second);
     }
 
     #[test]

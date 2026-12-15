@@ -271,8 +271,17 @@ pub(in crate::coding::proxy_gateway::runtime) fn detect_responses_opaque_state_e
     rejection.replace_compaction = rejection
         .message
         .as_deref()
-        .is_some_and(|message| message.to_ascii_lowercase().contains("compaction"));
+        .is_some_and(message_names_compaction);
     Some(rejection)
+}
+
+/// Whether a rejection message names compaction state: either by the item
+/// type or by the `cmp_` id official OpenAI uses when it cannot verify a
+/// compaction item carried over from another provider (cc-switch
+/// `34b2d9603`).
+fn message_names_compaction(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("compaction") || lower.contains("item cmp_")
 }
 
 pub(in crate::coding::proxy_gateway::runtime) fn detect_responses_opaque_state_error_body_inner(
@@ -431,6 +440,18 @@ pub(in crate::coding::proxy_gateway::runtime) fn message_reports_unreadable_encr
     let verification_failed = lower.contains("could not be verified");
     let decryption_failed = lower.contains("could not be decrypted");
     (mentions_encrypted_content && (verification_failed || decryption_failed))
+        // Bedrock rejects ciphertext issued by another provider with the bare
+        // wording "invalid encrypted reasoning" under a generic
+        // `validation_error` code. LiteLLM wraps the same body inside its own
+        // JSON message or as plain text ("litellm.BadRequestError:
+        // BedrockException - {...}").
+        || lower.contains("invalid encrypted reasoning")
+        // Cross-account/cross-provider rejections phrase the same unreadable
+        // state as "created for/under a different account/provider". Azure's
+        // "different ... resource" wording is matched earlier by the caller.
+        || (mentions_encrypted_content
+            && (lower.contains("created for a different")
+                || lower.contains("created under a different")))
         // OpenAI rejects state signed for another caller. The wording names
         // `encrypted_content`/`reasoning` but not a verification failure.
         || (lower.contains("was not issued to this caller")
