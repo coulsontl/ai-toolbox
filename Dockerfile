@@ -37,9 +37,16 @@ COPY tsconfig.json tsconfig.node.json vite.config.ts index.html ./
 COPY public ./public
 COPY scripts/build-web.mjs ./scripts/build-web.mjs
 COPY web ./web
+COPY tauri/icons/tray/macos/statusbar_template@3x.png ./tauri/icons/tray/macos/statusbar_template@3x.png
+# public/tray-icon.png is a git symlink to the icon above. It dangles inside the
+# Linux container and a Windows checkout materializes it as a text placeholder,
+# so replace it with a real PNG copy before building.
 # web/test is not part of the image and references files outside this context;
 # remove it so tsc --noEmit succeeds even if .dockerignore is bypassed.
-RUN rm -rf web/test && node ./scripts/build-web.mjs --out-dir dist-web
+RUN rm -rf web/test \
+    && rm -f public/tray-icon.png \
+    && cp tauri/icons/tray/macos/statusbar_template@3x.png public/tray-icon.png \
+    && node ./scripts/build-web.mjs --out-dir dist-web
 
 # ── Stage 2: Rust binaries (headless server + CLI) ─────────────────────────
 # The runtime image is debian:13-slim (glibc 2.41). Building with bookworm
