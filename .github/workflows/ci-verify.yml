@@ -123,9 +123,22 @@ jobs:
           echo "ai-toolbox-server dependency tree has no GUI crates."
 
   docker-build-and-smoke:
-    name: Docker Build, Smoke and linux/arm64 Cross Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    name: Docker Build and Smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          # Public repositories get native ARM64 runners for free, so the
+          # arm64 leg runs natively without QEMU or serial cross-compilation,
+          # and both architectures run the full container smoke suite.
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -133,15 +146,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build linux/amd64 image
+      - name: Build ${{ matrix.platform }} image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           tags: ai-toolbox:ci
           load: true
           push: false
+          cache-from: type=gha,scope=ci-docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.arch }}
 
       - name: Start container and wait until healthy
         shell: bash
@@ -219,13 +234,3 @@ jobs:
         if: always()
         shell: bash
         run: docker rm -f ai-toolbox-ci >/dev/null 2>&1 || true
-
-      - name: Cross-compile linux/arm64 rust-builder stage
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker buildx build \
-            --platform linux/arm64 \
-            --target rust-builder \
-            --output type=cacheonly \
-            .
