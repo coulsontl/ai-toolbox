@@ -10,7 +10,7 @@ import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutline
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { useWSLSync } from '@/features/settings/hooks/useWSLSync';
-import { useSkillsSyncFilter } from '@/features/settings/hooks/useSkillsSyncFilter';
+import { useSyncScopeFilter } from '@/features/settings/hooks/useSyncScopeFilter';
 import { useSettingsStore } from '@/stores';
 import {
   isBuiltInDefaultMappingName,
@@ -24,12 +24,13 @@ import {
   wslOpenTerminal,
   wslOpenFolder,
   wslGetDistroState,
+  wslSetMcpSyncFilter,
   wslSetSkillsSyncFilter,
 } from '@/services/wslSyncApi';
 import { DEFAULT_SSH_DIRECTORY_EXCLUDES } from '@/types/sshsync';
-import type { SkillsSyncMode } from '@/types/sshsync';
+import type { SyncScopeMode } from '@/types/sshsync';
 import type { FileMapping, WslDirectModuleStatus } from '@/types/wslsync';
-import SyncSkillsScopePanel from './SyncSkillsScopePanel';
+import SyncScopePanel, { SyncScopeTabLabel } from './SyncScopePanel';
 
 const { Text } = Typography;
 
@@ -134,22 +135,27 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
   const [activeModuleTab, setActiveModuleTab] = useState<string>(visibleModuleKeys[0] || 'all');
 
   const {
-    skillsFilterEnabled,
+    syncScopeEnabled,
     skillsSyncMode,
     skillsSyncIds,
-    skillsFilterSaving,
-    setSkillsFilterEnabled,
+    skillsScopeSaving,
+    mcpSyncMode,
+    mcpSyncIds,
+    mcpScopeSaving,
+    setSyncScopeEnabled,
     setSkillsScope,
-  } = useSkillsSyncFilter({
+    setMcpScope,
+  } = useSyncScopeFilter({
     config,
-    persist: wslSetSkillsSyncFilter,
-    onPersistError: (error) => {
+    persistSkills: wslSetSkillsSyncFilter,
+    persistMcp: wslSetMcpSyncFilter,
+    onPersistError: (error, kind) => {
       const detail = error instanceof Error ? error.message : String(error);
-      message.error(
-        detail
-          ? `${t('settings.syncSkills.saveFailed')}: ${detail}`
-          : t('settings.syncSkills.saveFailed'),
-      );
+      const prefix =
+        kind === 'skills'
+          ? t('settings.syncScope.skills.saveFailed')
+          : t('settings.syncScope.mcp.saveFailed');
+      message.error(detail ? `${prefix}: ${detail}` : prefix);
     },
   });
 
@@ -247,13 +253,15 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
     }
   }, [config, form, open]);
 
-  // Fall back to a visible tab if the Skills tab disappears (for example when
-  // the custom Skills scope switch is turned off by an external config event).
+  const isScopeTabActive = activeModuleTab === 'skills' || activeModuleTab === 'mcp';
+
+  // Fall back to a visible tab if a scope tab disappears (for example when
+  // the custom Skills/MCP scope switch is turned off by an external config event).
   useEffect(() => {
-    if (!skillsFilterEnabled && activeModuleTab === 'skills') {
+    if (!syncScopeEnabled && (activeModuleTab === 'skills' || activeModuleTab === 'mcp')) {
       setActiveModuleTab(firstVisibleModuleTab);
     }
-  }, [activeModuleTab, firstVisibleModuleTab, skillsFilterEnabled]);
+  }, [activeModuleTab, firstVisibleModuleTab, syncScopeEnabled]);
 
   // Detect WSL when modal opens
   const detectWSL = useCallback(async () => {
@@ -311,10 +319,12 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
         enabled: checked,
         distro,
         // Keep the latest local values; the config snapshot may not have been
-        // reloaded yet after a single-field Skills filter patch.
-        skillsSyncFilterEnabled: skillsFilterEnabled,
+        // reloaded yet after a single-field Skills/MCP filter patch.
+        skillsSyncFilterEnabled: syncScopeEnabled,
         skillsSyncMode,
         skillsSyncIds,
+        mcpSyncMode,
+        mcpSyncIds,
       });
     } catch (error) {
       console.error('Failed to save enabled state:', error);
@@ -330,9 +340,11 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
         ...config,
         enabled,
         distro: value,
-        skillsSyncFilterEnabled: skillsFilterEnabled,
+        skillsSyncFilterEnabled: syncScopeEnabled,
         skillsSyncMode,
         skillsSyncIds,
+        mcpSyncMode,
+        mcpSyncIds,
       });
       // Check if new distro is available
       setDistroStatus('checking');
@@ -350,17 +362,20 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
     }
   };
 
-  const handleSkillsFilterEnabledChange = (checked: boolean) => {
-    setSkillsFilterEnabled(checked);
+  const handleSyncScopeEnabledChange = (checked: boolean) => {
+    setSyncScopeEnabled(checked);
     if (checked) {
       setActiveModuleTab('skills');
-    } else if (activeModuleTab === 'skills') {
+    } else if (activeModuleTab === 'skills' || activeModuleTab === 'mcp') {
       setActiveModuleTab(firstVisibleModuleTab);
     }
   };
 
-  const handleSkillsScopeChange = (nextMode: SkillsSyncMode, nextSkillIds: string[]) =>
+  const handleSkillsScopeChange = (nextMode: SyncScopeMode, nextSkillIds: string[]) =>
     setSkillsScope(nextMode, nextSkillIds);
+
+  const handleMcpScopeChange = (nextMode: SyncScopeMode, nextMcpIds: string[]) =>
+    setMcpScope(nextMode, nextMcpIds);
 
   const handleSyncNow = async () => {
     try {
@@ -464,13 +479,6 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
     }
     return null;
   };
-
-  const skillsSyncModeTagLabel =
-    skillsSyncMode === 'include'
-      ? t('settings.syncSkills.tabTagInclude', { count: skillsSyncIds.length })
-      : skillsSyncMode === 'exclude'
-        ? t('settings.syncSkills.tabTagExclude', { count: skillsSyncIds.length })
-        : t('settings.syncSkills.tabTagAll');
 
   // Render mapping list for a specific module or all
   const renderMappingList = (mappings: FileMapping[], moduleFilter: string) => {
@@ -700,18 +708,18 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
               </Space>
             </div>
 
-            {/* Custom Skills sync scope switch */}
+            {/* Custom Skills/MCP sync scope switch */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-              <Text>{t('settings.syncSkills.customScopeSwitchLabel')}</Text>
+              <Text>{t('settings.syncScope.customScopeSwitchLabel')}</Text>
               <Switch
-                aria-label={t('settings.syncSkills.customScopeSwitchLabel')}
-                checked={skillsFilterEnabled}
-                onChange={handleSkillsFilterEnabledChange}
+                aria-label={t('settings.syncScope.customScopeSwitchLabel')}
+                checked={syncScopeEnabled}
+                onChange={handleSyncScopeEnabledChange}
                 disabled={!enabled}
               />
             </div>
             <Text type="secondary" style={{ fontSize: 12, marginBottom: 16, display: 'block' }}>
-              {t('settings.syncSkills.customScopeSwitchHint')}
+              {t('settings.syncScope.customScopeSwitchHint')}
             </Text>
 
             {/* File Mappings with Tabs */}
@@ -722,7 +730,7 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
                 activeKey={activeModuleTab}
                 onChange={setActiveModuleTab}
                 tabBarExtraContent={
-                  activeModuleTab !== 'skills' && (config?.fileMappings?.length ?? 0) > 0 ? (
+                  !isScopeTabActive && (config?.fileMappings?.length ?? 0) > 0 ? (
                     <Button
                       type="link"
                       size="small"
@@ -741,30 +749,47 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
                     label: `${t('settings.wsl.allMappings')} (${config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)).length || 0})`,
                     children: renderMappingList(config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)) || [], 'all'),
                   },
-                  ...(skillsFilterEnabled
+                  ...(syncScopeEnabled
                     ? [
                         {
                           key: 'skills',
                           label: (
-                            <Space size={4}>
-                              <span>{t('settings.syncSkills.tabLabel')}</span>
-                              <Tag
-                                color={skillsSyncMode === 'all' ? 'default' : 'blue'}
-                                style={{ marginRight: 0 }}
-                              >
-                                {skillsSyncModeTagLabel}
-                              </Tag>
-                            </Space>
+                            <SyncScopeTabLabel
+                              kind="skills"
+                              mode={skillsSyncMode}
+                              selectedCount={skillsSyncIds.length}
+                            />
                           ),
                           children: (
-                            <SyncSkillsScopePanel
+                            <SyncScopePanel
+                              kind="skills"
                               open={open}
                               disabled={!enabled}
                               mode={skillsSyncMode}
-                              skillIds={skillsSyncIds}
-                              saving={skillsFilterSaving}
+                              selectedIds={skillsSyncIds}
+                              saving={skillsScopeSaving}
                               onChange={handleSkillsScopeChange}
-                              targetLabel="wsl"
+                            />
+                          ),
+                        },
+                        {
+                          key: 'mcp',
+                          label: (
+                            <SyncScopeTabLabel
+                              kind="mcp"
+                              mode={mcpSyncMode}
+                              selectedCount={mcpSyncIds.length}
+                            />
+                          ),
+                          children: (
+                            <SyncScopePanel
+                              kind="mcp"
+                              open={open}
+                              disabled={!enabled}
+                              mode={mcpSyncMode}
+                              selectedIds={mcpSyncIds}
+                              saving={mcpScopeSaving}
+                              onChange={handleMcpScopeChange}
                             />
                           ),
                         },
@@ -800,9 +825,11 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
               />
             </div>
 
-            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', borderLeft: '2px solid var(--color-border)', paddingLeft: 8, marginTop: 8 }}>
-              {t('settings.wsl.autoSyncHint')}
-            </div>
+            {!isScopeTabActive && (
+              <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', borderLeft: '2px solid var(--color-border)', paddingLeft: 8, marginTop: 8 }}>
+                {t('settings.wsl.autoSyncHint')}
+              </div>
+            )}
 
             {/* Sync Status - left-right layout */}
             <div style={{ marginTop: 24, padding: 12, background: 'var(--color-bg-elevated)', borderRadius: 4 }}>

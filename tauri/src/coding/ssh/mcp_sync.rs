@@ -14,6 +14,10 @@ use super::sync::{read_remote_file, write_remote_file};
 use super::types::{SSHFileMapping, SyncProgress};
 use crate::coding::mcp::command_normalize;
 use crate::coding::mcp::mcp_store;
+use crate::coding::mcp::sync_filter::{
+    excluded_mcp_server_names_for_remote_sync, filter_mcp_servers_for_remote_sync,
+    normalize_skills_sync_mode, McpSyncFilter,
+};
 use crate::coding::runtime_location;
 use crate::db::helpers::db_list;
 use crate::db::schema::{DbTable, SyncEntityKind};
@@ -56,6 +60,12 @@ pub async fn sync_mcp_to_ssh(
         config.sync_mcp, config.sync_skills, config.active_connection_id
     );
 
+    let mcp_filter = McpSyncFilter {
+        enabled: config.skills_sync_filter_enabled,
+        mode: config.mcp_sync_mode.clone(),
+        server_ids: config.mcp_sync_ids.clone(),
+    };
+
     // 收集所有错误
     let mut all_errors: Vec<String> = vec![];
 
@@ -73,15 +83,20 @@ pub async fn sync_mcp_to_ssh(
     );
 
     // 1. Claude Code: directly modify remote ~/.claude.json
-    let servers = mcp_store::get_mcp_servers(state).await?;
-    let claude_servers: Vec<_> = servers
-        .iter()
+    let all_servers = mcp_store::get_mcp_servers(state).await?;
+    let selected_servers = filter_mcp_servers_for_remote_sync(&all_servers, &mcp_filter);
+    let selected_server_count = selected_servers.len();
+    let claude_servers: Vec<_> = selected_servers
+        .into_iter()
         .filter(|s| s.enabled_tools.contains(&"claude_code".to_string()))
         .collect();
     info!(
-        "MCP SSH sync server summary: total_servers={}, claude_servers={}",
-        servers.len(),
-        claude_servers.len()
+        "MCP SSH sync server summary: total_servers={}, selected_servers={}, claude_servers={}, filter_enabled={}, filter_mode={}",
+        all_servers.len(),
+        selected_server_count,
+        claude_servers.len(),
+        mcp_filter.enabled,
+        normalize_skills_sync_mode(Some(&mcp_filter.mode))
     );
 
     if let Err(e) = sync_mcp_to_ssh_claude(state, session, &claude_servers).await {
@@ -110,6 +125,7 @@ pub async fn sync_mcp_to_ssh(
     );
 
     // 2. OpenCode/Codex/Gemini CLI: sync config files via file mappings
+    let excluded_names = excluded_mcp_server_names_for_remote_sync(&all_servers, &mcp_filter);
     match get_file_mappings(state).await {
         Ok(file_mappings) => {
             let mcp_mappings: Vec<_> = file_mappings
@@ -117,8 +133,9 @@ pub async fn sync_mcp_to_ssh(
                 .filter(|m| m.enabled && is_mapped_mcp_config_file(&m.id))
                 .collect();
             info!(
-                "MCP SSH sync file mapping summary: eligible_mappings={}",
-                mcp_mappings.len()
+                "MCP SSH sync file mapping summary: eligible_mappings={}, excluded_servers={}",
+                mcp_mappings.len(),
+                excluded_names.len()
             );
 
             if !mcp_mappings.is_empty() {
@@ -165,7 +182,8 @@ pub async fn sync_mcp_to_ssh(
                     );
                 }
 
-                // Post-process: strip cmd /c from synced MCP config files
+                // Post-process: prune excluded MCP servers and strip cmd /c
+                // from synced remote MCP config copies.
                 let synced_paths: std::collections::HashSet<String> = synced_files
                     .iter()
                     .filter_map(|s| s.split(" -> ").nth(1).map(|p| p.to_string()))
@@ -175,15 +193,16 @@ pub async fn sync_mcp_to_ssh(
                         && is_mapped_mcp_config_file(&mapping.id)
                         && synced_paths.contains(&mapping.remote_path)
                     {
-                        if let Err(e) = strip_cmd_c_from_remote_mcp_file(
+                        if let Err(e) = post_process_remote_mcp_file(
                             session,
                             &mapping.remote_path,
                             &mapping.module,
+                            &excluded_names,
                         )
                         .await
                         {
                             log::warn!(
-                                "Failed to strip cmd /c from {}: {}",
+                                "Failed to post-process {}: {}",
                                 mapping.remote_path,
                                 e
                             );
@@ -360,54 +379,71 @@ fn is_mapped_mcp_config_file(mapping_id: &str) -> bool {
             | "claude-desktop-config"
             | "zcode-cli-config"
             | "omo-native-mcp"
+            | "workbuddy-mcp"
+            | "codebuddy-mcp"
     )
 }
 
-/// Strip cmd /c from remote MCP config file after sync
-async fn strip_cmd_c_from_remote_mcp_file(
+/// Post-process a synced remote MCP config copy: prune excluded server entries
+/// first (the shared filter applies to file-mapping targets too), then strip
+/// Windows-only `cmd /c` wrappers. One remote read, at most one write.
+async fn post_process_remote_mcp_file(
     session: &SshSession,
     remote_path: &str,
     module: &str,
+    excluded_names: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     let content = read_remote_file(session, remote_path).await?;
     if content.trim().is_empty() {
         return Ok(());
     }
 
+    let pruned = command_normalize::prune_excluded_mcp_servers(
+        &content,
+        module,
+        remote_path,
+        excluded_names,
+    )?;
+
     // SSH target is an independent Linux box (no /mnt, no Windows exes), so
     // commands are left unchanged — only the cmd /c wrapper is stripped.
     let identity = |s: &str| s.to_string();
 
     let processed = match module {
-        "opencode" => command_normalize::process_opencode_json(&content, false, &identity)?,
+        "opencode" => command_normalize::process_opencode_json(&pruned, false, &identity)?,
         "codex" => {
             if remote_path.ends_with(".toml") {
-                command_normalize::process_codex_toml(&content, false, &identity)?
+                command_normalize::process_codex_toml(&pruned, false, &identity)?
             } else {
-                return Ok(());
+                pruned.clone()
             }
         }
         // OmO Native keeps MCP servers in `~/.omo/agent/mcp.json` under
         // `mcpServers` — the same Claude-shaped stdio config as Pi.
         "geminicli" | "pi" | "oh_my_pi" | "claude_desktop" | "omo_native" => {
-            command_normalize::process_claude_json(&content, false, &identity)?
+            command_normalize::process_claude_json(&pruned, false, &identity)?
         }
-        // Kimi carries MCP servers in mcp.json (standard mcpServers JSON);
-        // config.toml is synced by the kimi-config mapping, not this path.
-        "kimi" => command_normalize::process_claude_json(&content, false, &identity)?,
+        // Kimi / WorkBuddy / CodeBuddy carry MCP servers in standard
+        // `mcpServers` JSON.
+        "kimi" | "workbuddy" | "codebuddy" => {
+            command_normalize::process_claude_json(&pruned, false, &identity)?
+        }
         // Hermes mcp_servers lives in YAML; dsh uses the cordis patch DSL
         // (also YAML). Both carry `cmd /c` on Windows and need it stripped
         // for the Linux SSH target.
-        "hermes" => command_normalize::process_hermes_yaml_mcp_servers(&content, &identity)?,
-        "dsh" => command_normalize::process_cordis_patch_yaml(&content, &identity)?,
+        "hermes" => command_normalize::process_hermes_yaml_mcp_servers(&pruned, &identity)?,
+        "dsh" => command_normalize::process_cordis_patch_yaml(&pruned, &identity)?,
         // ZCode keeps Claude-shaped stdio servers under `mcp.servers`.
-        "zcode" => command_normalize::process_zcode_json(&content, false, &identity)?,
-        _ => return Ok(()),
+        "zcode" => command_normalize::process_zcode_json(&pruned, false, &identity)?,
+        // Grok has no cmd /c wrapper, but its pruned content still must be
+        // written back when a server was removed.
+        "grok" => pruned.clone(),
+        _ => pruned.clone(),
     };
 
     if processed != content {
         write_remote_file(session, remote_path, &processed).await?;
-        info!("Stripped cmd /c from remote MCP config: {}", remote_path);
+        info!("Post-processed remote MCP config: {}", remote_path);
     }
 
     Ok(())
@@ -449,5 +485,15 @@ mod tests {
         assert!(!is_mapped_mcp_config_file("omo-native-models"));
         assert!(!is_mapped_mcp_config_file("omo-native-auth"));
         assert!(!is_mapped_mcp_config_file("omo-native-prompt"));
+    }
+
+    #[test]
+    fn recognizes_workbuddy_and_codebuddy_mcp_config_files() {
+        assert!(is_mapped_mcp_config_file("workbuddy-mcp"));
+        assert!(is_mapped_mcp_config_file("codebuddy-mcp"));
+        assert!(!is_mapped_mcp_config_file("workbuddy-models"));
+        assert!(!is_mapped_mcp_config_file("codebuddy-models"));
+        assert!(!is_mapped_mcp_config_file("codebuddy-settings"));
+        assert!(!is_mapped_mcp_config_file("codebuddy-prompt"));
     }
 }

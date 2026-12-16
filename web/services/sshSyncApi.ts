@@ -12,6 +12,7 @@ import type {
   SSHStatusResult,
   SSHSyncConfig,
   SkillsSyncMode,
+  SyncScopeMode,
   SyncResult,
 } from '@/types/sshsync';
 
@@ -46,6 +47,16 @@ export const sshSetSkillsSyncFilter = async (
   skillIds: string[],
 ): Promise<void> => {
   await invoke('ssh_set_skills_sync_filter', { enabled, mode, skillIds });
+};
+
+/**
+ * Patch the MCP sync scope without saving the whole SSH sync config.
+ */
+export const sshSetMcpSyncFilter = async (
+  mode: SyncScopeMode,
+  serverIds: string[],
+): Promise<void> => {
+  await invoke('ssh_set_mcp_sync_filter', { mode, serverIds });
 };
 
 /**

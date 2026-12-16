@@ -4,7 +4,7 @@
 
 import type { SkillsSyncMode } from './sshsync';
 
-export type { SkillsSyncMode } from './sshsync';
+export type { SyncScopeMode, SkillsSyncMode } from './sshsync';
 
 /**
  * Single file mapping for WSL sync
@@ -42,12 +42,16 @@ export interface WSLSyncConfig {
   syncMcp: boolean;
   /** Sync Skills to WSL (default: true) */
   syncSkills: boolean;
-  /** Whether the custom Skills sync scope is enabled */
+  /** Whether the custom Skills/MCP sync scope is enabled */
   skillsSyncFilterEnabled: boolean;
   /** Skills sync scope mode: all | include | exclude */
   skillsSyncMode: SkillsSyncMode;
   /** Selected Skill ids for include/exclude mode */
   skillsSyncIds: string[];
+  /** MCP sync scope mode: all | include | exclude */
+  mcpSyncMode: SkillsSyncMode;
+  /** Selected MCP server ids for include/exclude mode */
+  mcpSyncIds: string[];
   fileMappings: FileMapping[];
   lastSyncTime?: string;
   lastSyncStatus: string; // "success" | "error" | "never"

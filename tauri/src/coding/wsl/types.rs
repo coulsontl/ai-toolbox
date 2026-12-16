@@ -90,8 +90,9 @@ pub struct WSLSyncConfig {
     /// Warnings from the most recent Skills sync run (kept foreign paths, etc.)
     #[serde(default)]
     pub last_sync_warnings: Vec<String>,
-    /// Whether Skills sync filtering is active. When disabled, every managed
-    /// Skill is synced regardless of `skills_sync_mode`.
+    /// Whether the custom Skills/MCP sync scope switch is active. When
+    /// disabled, every managed Skill is synced regardless of `skills_sync_mode`
+    /// and every MCP server is synced regardless of `mcp_sync_mode`.
     #[serde(default)]
     pub skills_sync_filter_enabled: bool,
     /// Skills sync filter mode: `all` | `include` | `exclude`.
@@ -101,6 +102,13 @@ pub struct WSLSyncConfig {
     /// prefixes such as `builtin:ai-toolbox`.
     #[serde(default)]
     pub skills_sync_ids: Vec<String>,
+    /// MCP sync filter mode: `all` | `include` | `exclude`. Gated by
+    /// `skills_sync_filter_enabled`.
+    #[serde(default = "crate::coding::skills::sync_filter::default_skills_sync_mode")]
+    pub mcp_sync_mode: String,
+    /// MCP server IDs selected by `include` / `exclude`.
+    #[serde(default)]
+    pub mcp_sync_ids: Vec<String>,
     #[serde(default)]
     pub module_statuses: Vec<WslDirectModuleStatus>,
 }
@@ -120,6 +128,8 @@ impl Default for WSLSyncConfig {
             skills_sync_filter_enabled: false,
             skills_sync_mode: crate::coding::skills::sync_filter::default_skills_sync_mode(),
             skills_sync_ids: vec![],
+            mcp_sync_mode: crate::coding::skills::sync_filter::default_skills_sync_mode(),
+            mcp_sync_ids: vec![],
             module_statuses: vec![],
         }
     }

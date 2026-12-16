@@ -677,6 +677,245 @@ pub fn process_cordis_patch_yaml(
     Ok(super::yaml_sync::rewrite_unquoted_tag(&text, "!js", "!!js"))
 }
 
+// ============================================================================
+// Remote MCP config copy pruning (SSH/WSL sync filtering)
+// ============================================================================
+
+/// Remove MCP server entries whose names are in `excluded_names` from a remote
+/// MCP config copy. Only the remote copy is ever touched; callers upload the
+/// local source file first and then rewrite the target.
+///
+/// Returns the input unchanged when there is nothing to remove, so configs
+/// whose format/comments must stay intact are not needlessly rewritten.
+pub fn prune_excluded_mcp_servers(
+    content: &str,
+    module: &str,
+    file_path: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    if excluded_names.is_empty() || content.trim().is_empty() {
+        return Ok(content.to_string());
+    }
+
+    match module {
+        "geminicli" | "pi" | "oh_my_pi" | "claude_desktop" | "omo_native" | "kimi"
+        | "workbuddy" | "codebuddy" => {
+            prune_json_mcp_servers(content, module, excluded_names)
+        }
+        "opencode" => prune_opencode_mcp_servers(content, excluded_names),
+        "zcode" => prune_zcode_mcp_servers(content, excluded_names),
+        "codex" | "grok" => {
+            if file_path.ends_with(".toml") {
+                prune_toml_mcp_servers(content, excluded_names)
+            } else {
+                Ok(content.to_string())
+            }
+        }
+        "hermes" => prune_hermes_mcp_servers(content, excluded_names),
+        "dsh" => prune_dsh_mcp_servers(content, excluded_names),
+        _ => Ok(content.to_string()),
+    }
+}
+
+fn prune_json_mcp_servers(
+    content: &str,
+    module: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let mut root: Value = json5::from_str(content)
+        .map_err(|e| format!("Failed to parse MCP JSON ({}): {}", module, e))?;
+
+    let mut removed = false;
+    if let Some(mcp_servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+        for name in excluded_names {
+            if mcp_servers.remove(name).is_some() {
+                removed = true;
+            }
+        }
+    }
+
+    if !removed {
+        return Ok(content.to_string());
+    }
+    serde_json::to_string_pretty(&root).map_err(|e| format!("Failed to serialize JSON: {}", e))
+}
+
+fn prune_opencode_mcp_servers(
+    content: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let mut root: Value =
+        json5::from_str(content).map_err(|e| format!("Failed to parse OpenCode JSON: {}", e))?;
+
+    let mut removed = false;
+    if let Some(mcp) = root.get_mut("mcp").and_then(|v| v.as_object_mut()) {
+        // OpenCode 2.x nests servers under `mcp.servers`; 1.x keeps them
+        // directly under `mcp` alongside reserved `enabled`/`disabled` flags.
+        let has_nested_servers = matches!(mcp.get("servers"), Some(Value::Object(_)));
+        let servers = if has_nested_servers {
+            mcp.get_mut("servers").and_then(|v| v.as_object_mut())
+        } else {
+            Some(&mut *mcp)
+        };
+        if let Some(servers) = servers {
+            for name in excluded_names {
+                if !has_nested_servers && (name == "enabled" || name == "disabled") {
+                    continue;
+                }
+                if servers.remove(name).is_some() {
+                    removed = true;
+                }
+            }
+        }
+    }
+
+    if !removed {
+        return Ok(content.to_string());
+    }
+    serde_json::to_string_pretty(&root).map_err(|e| format!("Failed to serialize JSON: {}", e))
+}
+
+fn prune_zcode_mcp_servers(
+    content: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let mut root: Value =
+        json5::from_str(content).map_err(|e| format!("Failed to parse ZCode JSON: {}", e))?;
+
+    let mut removed = false;
+    if let Some(servers) = root
+        .get_mut("mcp")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(|v| v.as_object_mut())
+    {
+        for name in excluded_names {
+            if servers.remove(name).is_some() {
+                removed = true;
+            }
+        }
+    }
+
+    if !removed {
+        return Ok(content.to_string());
+    }
+    serde_json::to_string_pretty(&root).map_err(|e| format!("Failed to serialize JSON: {}", e))
+}
+
+fn prune_toml_mcp_servers(
+    content: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("Failed to parse MCP TOML: {}", e))?;
+
+    let mut removed = false;
+    if let Some(mcp_servers) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
+        for name in excluded_names {
+            if mcp_servers.remove(name).is_some() {
+                removed = true;
+            }
+        }
+    }
+
+    if !removed {
+        return Ok(content.to_string());
+    }
+    Ok(doc.to_string())
+}
+
+fn prune_hermes_mcp_servers(
+    content: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    // Heal duplicate top-level sections before parsing, matching
+    // `process_hermes_yaml_mcp_servers`.
+    let healed = super::yaml_sync::deduplicate_top_level_keys(content);
+    let value: serde_yaml::Value = serde_yaml::from_str(&healed)
+        .map_err(|e| format!("Failed to parse Hermes config.yaml: {}", e))?;
+    let root: Value = serde_json::to_value(&value)
+        .map_err(|e| format!("Failed to convert Hermes config.yaml: {}", e))?;
+
+    let Some(mcp_servers) = root.get("mcp_servers").and_then(|v| v.as_object()) else {
+        return Ok(content.to_string());
+    };
+    let mut new_servers = mcp_servers.clone();
+    let mut removed = false;
+    for name in excluded_names {
+        if new_servers.remove(name).is_some() {
+            removed = true;
+        }
+    }
+    if !removed {
+        return Ok(content.to_string());
+    }
+
+    super::yaml_sync::replace_yaml_section(&healed, "mcp_servers", &Value::Object(new_servers))
+}
+
+fn prune_dsh_mcp_servers(
+    content: &str,
+    excluded_names: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    // Keep `!!js` expressions: serde_yaml resolves that standard tag away, so
+    // parse the `!js` spelling instead and restore `!!js` when writing back.
+    let normalized = super::yaml_sync::rewrite_unquoted_tag(content, "!!js", "!js");
+    let value: serde_yaml::Value = serde_yaml::from_str(&normalized)
+        .map_err(|e| format!("Failed to parse cordis.patch.yml: {}", e))?;
+    let array = value
+        .as_sequence()
+        .ok_or_else(|| "cordis.patch.yml must be a YAML array".to_string())?;
+
+    let mut changed = false;
+    let mut new_array: Vec<Value> = Vec::with_capacity(array.len());
+    for op in array {
+        let json_op = super::yaml_sync::yaml_to_json_lossless(op.clone());
+        let Some(insert_list) = json_op.get("insert").and_then(|v| v.as_array()) else {
+            new_array.push(json_op);
+            continue;
+        };
+        let original_insert_len = insert_list.len();
+        let mut new_insert: Vec<Value> = Vec::with_capacity(original_insert_len);
+        for entry in insert_list {
+            let is_excluded_mcp = entry.get("name").and_then(|v| v.as_str()) == Some(DSH_MCP_PACKAGE)
+                && entry
+                    .get("config")
+                    .and_then(|config| config.get("serverName"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|server_name| excluded_names.contains(server_name));
+            if is_excluded_mcp {
+                changed = true;
+                continue;
+            }
+            new_insert.push(entry.clone());
+        }
+
+        let insert_only_op = json_op
+            .as_object()
+            .map(|object| object.len() == 1)
+            .unwrap_or(false);
+        if original_insert_len > 0 && new_insert.is_empty() && insert_only_op {
+            continue;
+        }
+
+        let mut new_op = json_op;
+        if let Some(object) = new_op.as_object_mut() {
+            object.insert("insert".to_string(), Value::Array(new_insert));
+        }
+        new_array.push(new_op);
+    }
+
+    if !changed {
+        return Ok(content.to_string());
+    }
+
+    let yaml = super::yaml_sync::json_to_yaml_lossless(Value::Array(new_array));
+    let text = serde_yaml::to_string(&yaml)
+        .map_err(|e| format!("Failed to serialize cordis.patch.yml: {e}"))?;
+    Ok(super::yaml_sync::rewrite_unquoted_tag(&text, "!js", "!!js"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +1161,292 @@ args = ["-y", "pkg"]
             doc["mcp_servers"]["fs"]["command"].as_str(),
             Some("/mnt/c/Users/x/.fastctx/bin/fastctx.exe")
         );
+    }
+
+    fn excluded_names(names: &[&str]) -> std::collections::HashSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_returns_input_unchanged_for_empty_excluded_set() {
+        let raw = r#"{"mcpServers":{"drop":{"command":"npx"},"keep":{"command":"npx"}}}"#;
+        assert_eq!(
+            prune_excluded_mcp_servers(raw, "geminicli", "settings.json", &excluded_names(&[]))
+                .unwrap(),
+            raw
+        );
+        assert_eq!(
+            prune_excluded_mcp_servers("  \n", "hermes", "config.yaml", &excluded_names(&["drop"]))
+                .unwrap(),
+            "  \n"
+        );
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_returns_input_unchanged_when_no_entry_removed() {
+        // Comments and non-pretty formatting must survive when nothing is removed.
+        let raw = "{\n  // comment kept\n  \"mcpServers\": {\n    \"keep\": {\"command\": \"npx\"}\n  }\n}";
+        let excluded = excluded_names(&["missing"]);
+        for module in ["claude_desktop", "opencode", "zcode", "geminicli", "unknown_module"] {
+            assert_eq!(
+                prune_excluded_mcp_servers(raw, module, "config.json", &excluded).unwrap(),
+                raw,
+                "module={module}"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_does_not_rewrite_dsh_without_removals() {
+        let raw = "- insert:\n  - name: \"@deepseek-ai/dsh-mcp-client\"\n    config:\n      serverName: keep\n      command: npx\n  - name: \"@other/plugin\"\n    config:\n      token: !!js process.env.TOKEN\n";
+        assert_eq!(
+            prune_excluded_mcp_servers(
+                raw,
+                "dsh",
+                "cordis.patch.yml",
+                &excluded_names(&["missing"])
+            )
+            .unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_prunes_json_mcpservers_and_keeps_manual_entries() {
+        let raw = r#"{
+          "theme": "dark",
+          "mcpServers": {
+            "drop": {"command": "npx", "args": ["-y", "drop"]},
+            "keep": {"command": "npx", "args": ["-y", "keep"]},
+            "manual": {"command": "node", "args": ["manual.js"]}
+          }
+        }"#;
+        for module in [
+            "geminicli",
+            "pi",
+            "oh_my_pi",
+            "claude_desktop",
+            "omo_native",
+            "kimi",
+            "workbuddy",
+            "codebuddy",
+        ] {
+            let processed =
+                prune_excluded_mcp_servers(raw, module, "mcp.json", &excluded_names(&["drop"]))
+                    .unwrap();
+            let value: Value = serde_json::from_str(&processed).unwrap();
+            assert!(value["mcpServers"].get("drop").is_none(), "module={module}");
+            assert!(value["mcpServers"].get("keep").is_some(), "module={module}");
+            assert!(
+                value["mcpServers"].get("manual").is_some(),
+                "module={module}"
+            );
+            assert_eq!(value["theme"], "dark", "module={module}");
+        }
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_handles_opencode_v1_servers_under_mcp() {
+        let raw = r#"{"mcp":{"enabled":true,"disabled":false,"keep":{"type":"local","command":["npx"]},"drop":{"type":"local","command":["npx"]}}}"#;
+        let processed = prune_excluded_mcp_servers(
+            raw,
+            "opencode",
+            "opencode.json",
+            &excluded_names(&["drop", "enabled"]),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&processed).unwrap();
+        assert!(value["mcp"].get("drop").is_none());
+        assert!(value["mcp"].get("keep").is_some());
+        assert_eq!(value["mcp"]["enabled"], json!(true));
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_handles_opencode_v2_nested_servers() {
+        let raw = r#"{"mcp":{"servers":{"keep":{"type":"local","command":["npx"]},"drop":{"type":"local","command":["npx"]}}}}"#;
+        let processed = prune_excluded_mcp_servers(
+            raw,
+            "opencode",
+            "opencode.json",
+            &excluded_names(&["drop"]),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&processed).unwrap();
+        assert!(value["mcp"]["servers"].get("drop").is_none());
+        assert!(value["mcp"]["servers"].get("keep").is_some());
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_prunes_zcode_nested_servers() {
+        let raw = r#"{"hooks":{"x":1},"mcp":{"servers":{"keep":{"type":"stdio","command":"npx"},"drop":{"type":"stdio","command":"npx"}}}}"#;
+        let processed = prune_excluded_mcp_servers(
+            raw,
+            "zcode",
+            "config.json",
+            &excluded_names(&["drop"]),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&processed).unwrap();
+        assert!(value["mcp"]["servers"].get("drop").is_none());
+        assert!(value["mcp"]["servers"].get("keep").is_some());
+        assert_eq!(value["hooks"]["x"], json!(1));
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_prunes_codex_and_grok_toml_preserving_comments() {
+        let raw = r#"# keep this comment
+model = "gpt-5"
+
+[mcp_servers.keep]
+command = "npx"
+args = ["-y", "keep"]
+
+[mcp_servers.drop]
+command = "npx"
+args = ["-y", "drop"]
+"#;
+        for module in ["codex", "grok"] {
+            let processed = prune_excluded_mcp_servers(
+                raw,
+                module,
+                "/home/u/.codex/config.toml",
+                &excluded_names(&["drop"]),
+            )
+            .unwrap();
+            assert!(processed.contains("# keep this comment"), "module={module}");
+            assert!(processed.contains("[mcp_servers.keep]"), "module={module}");
+            assert!(
+                !processed.contains("[mcp_servers.drop]"),
+                "module={module}"
+            );
+            assert!(
+                processed.contains("model = \"gpt-5\""),
+                "module={module}"
+            );
+            let doc: toml_edit::DocumentMut = processed.parse().unwrap();
+            assert!(doc["mcp_servers"].get("drop").is_none(), "module={module}");
+            assert!(doc["mcp_servers"].get("keep").is_some(), "module={module}");
+        }
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_skips_codex_and_grok_non_toml_files() {
+        let raw = r#"{"mcp_servers":{"drop":{"command":"npx"}}}"#;
+        for module in ["codex", "grok"] {
+            assert_eq!(
+                prune_excluded_mcp_servers(
+                    raw,
+                    module,
+                    "config.json",
+                    &excluded_names(&["drop"])
+                )
+                .unwrap(),
+                raw,
+                "module={module}"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_prunes_hermes_yaml_and_heals_duplicate_sections() {
+        let raw = r#"# top comment
+model:
+  default: test
+mcp_servers:
+  keep:
+    command: npx
+  drop:
+    command: npx
+mcp_servers:
+  keep:
+    command: npx
+  drop:
+    command: npx
+"#;
+        let processed = prune_excluded_mcp_servers(
+            raw,
+            "hermes",
+            "config.yaml",
+            &excluded_names(&["drop"]),
+        )
+        .unwrap();
+        assert_eq!(processed.matches("mcp_servers:").count(), 1);
+        assert!(processed.contains("keep:"));
+        assert!(!processed.contains("drop:"));
+        assert!(processed.contains("model:"));
+        assert!(processed.contains("default: test"));
+        assert!(processed.contains("# top comment"));
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_does_not_rewrite_hermes_without_removals() {
+        let raw = "mcp_servers:\n  keep:\n    command: npx\n\n# trailing comment\n";
+        assert_eq!(
+            prune_excluded_mcp_servers(
+                raw,
+                "hermes",
+                "config.yaml",
+                &excluded_names(&["missing"])
+            )
+            .unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_prunes_dsh_and_preserves_plugins_and_js_tags() {
+        let raw = r#"- insert:
+    - name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: keep
+        command: npx
+    - name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: drop
+        command: npx
+- insert:
+    - name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: only-drop
+        command: npx
+- insert:
+    - name: "@other/plugin"
+      config:
+        token: !!js process.env.TOKEN
+"#;
+        let processed = prune_excluded_mcp_servers(
+            raw,
+            "dsh",
+            "cordis.patch.yml",
+            &excluded_names(&["drop", "only-drop"]),
+        )
+        .unwrap();
+        assert!(processed.contains("serverName: keep"));
+        assert!(!processed.contains("serverName: drop"));
+        assert!(!processed.contains("serverName: only-drop"));
+        assert!(processed.contains("@other/plugin"));
+        assert!(processed.contains("!!js"));
+        assert!(processed.contains("process.env.TOKEN"));
+        assert_eq!(processed.matches("insert:").count(), 2);
+    }
+
+    #[test]
+    fn prune_excluded_mcp_servers_keeps_dsh_op_with_extra_keys() {
+        let raw = r#"- insert:
+    - name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: drop
+        command: npx
+  override: true
+"#;
+        let processed = prune_excluded_mcp_servers(
+            raw,
+            "dsh",
+            "cordis.patch.yml",
+            &excluded_names(&["drop"]),
+        )
+        .unwrap();
+        assert!(!processed.contains("serverName: drop"));
+        assert!(processed.contains("override: true"));
     }
 }

@@ -285,7 +285,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "set_openclaw_agents_defaults" | "get_openclaw_env" | "set_openclaw_env" | "get_openclaw_tools" |
         "set_openclaw_tools" | "list_openclaw_all_api_hub_providers" | "resolve_openclaw_all_api_hub_providers" | "open_openclaw_web_ui" |
         "launch_openclaw_gateway" | "wsl_detect" | "wsl_check_distro" | "wsl_get_distro_state" |
-        "wsl_get_config" | "wsl_save_config" | "wsl_set_skills_sync_filter" | "wsl_add_file_mapping" | "wsl_update_file_mapping" |
+        "wsl_get_config" | "wsl_save_config" | "wsl_set_skills_sync_filter" | "wsl_set_mcp_sync_filter" | "wsl_add_file_mapping" | "wsl_update_file_mapping" |
         "wsl_delete_file_mapping" | "wsl_reset_file_mappings" | "wsl_sync" | "wsl_get_status" |
         "wsl_test_path" | "wsl_get_default_mappings" | "wsl_open_terminal" | "wsl_open_folder"
     ) {
@@ -824,6 +824,7 @@ async fn image_ssh(
         "ssh_save_config" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_save_config, app, args),
         "ssh_set_claude_root_permission_fix" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_set_claude_root_permission_fix, app, args),
         "ssh_set_skills_sync_filter" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_set_skills_sync_filter, app, args),
+        "ssh_set_mcp_sync_filter" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_set_mcp_sync_filter, app, args),
         "ssh_list_connections" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_list_connections, app, args),
         "ssh_create_connection" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_create_connection, app, args),
         "ssh_update_connection" => invoke_rpc!(crate::coding::ssh::__rpc_ssh_update_connection, app, args),
@@ -1482,6 +1483,7 @@ async fn coding_file_clis_b(
         "wsl_get_config" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_get_config, app, args),
         "wsl_save_config" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_save_config, app, args),
         "wsl_set_skills_sync_filter" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_set_skills_sync_filter, app, args),
+        "wsl_set_mcp_sync_filter" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_set_mcp_sync_filter, app, args),
         "wsl_add_file_mapping" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_add_file_mapping, app, args),
         "wsl_update_file_mapping" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_update_file_mapping, app, args),
         "wsl_delete_file_mapping" => invoke_rpc!(crate::coding::wsl::__rpc_wsl_delete_file_mapping, app, args),

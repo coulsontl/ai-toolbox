@@ -149,8 +149,9 @@ pub struct SSHSyncConfig {
     /// mode in the uploaded settings copy to `auto`.
     #[serde(default)]
     pub claude_root_permission_fix: bool,
-    /// Whether Skills sync filtering is active. When disabled, every managed
-    /// Skill is synced regardless of `skills_sync_mode`.
+    /// Whether the custom Skills/MCP sync scope switch is active. When
+    /// disabled, every managed Skill is synced regardless of `skills_sync_mode`
+    /// and every MCP server is synced regardless of `mcp_sync_mode`.
     #[serde(default)]
     pub skills_sync_filter_enabled: bool,
     /// Skills sync filter mode: `all` | `include` | `exclude`.
@@ -160,6 +161,13 @@ pub struct SSHSyncConfig {
     /// prefixes such as `builtin:ai-toolbox`.
     #[serde(default)]
     pub skills_sync_ids: Vec<String>,
+    /// MCP sync filter mode: `all` | `include` | `exclude`. Gated by
+    /// `skills_sync_filter_enabled`.
+    #[serde(default = "crate::coding::skills::sync_filter::default_skills_sync_mode")]
+    pub mcp_sync_mode: String,
+    /// MCP server IDs selected by `include` / `exclude`.
+    #[serde(default)]
+    pub mcp_sync_ids: Vec<String>,
     #[serde(default)]
     pub module_statuses: Vec<WslDirectModuleStatus>,
 }
@@ -181,6 +189,8 @@ impl Default for SSHSyncConfig {
             skills_sync_filter_enabled: false,
             skills_sync_mode: crate::coding::skills::sync_filter::default_skills_sync_mode(),
             skills_sync_ids: vec![],
+            mcp_sync_mode: crate::coding::skills::sync_filter::default_skills_sync_mode(),
+            mcp_sync_ids: vec![],
             module_statuses: vec![],
         }
     }

@@ -239,6 +239,41 @@ pub async fn wsl_set_skills_sync_filter(
     Ok(())
 }
 
+/// Patch the MCP sync filter fields without rewriting the rest of the WSL
+/// config (`skills_sync_*`, file mappings, or `last_sync_warnings` /
+/// `last_sync_status`). The shared scope switch is `skills_sync_filter_enabled`.
+fn update_wsl_mcp_sync_filter_record(
+    state: &SqliteDbState,
+    mode: &str,
+    server_ids: &[String],
+) -> Result<(), String> {
+    let normalized_mode = crate::coding::skills::sync_filter::validate_skills_sync_mode(mode)?;
+    let normalized_server_ids =
+        crate::coding::skills::sync_filter::normalize_skills_sync_ids(server_ids);
+    patch_wsl_config_record(
+        state,
+        &[
+            ("mcp_sync_mode", serde_json::json!(normalized_mode)),
+            ("mcp_sync_ids", serde_json::json!(normalized_server_ids)),
+        ],
+    )
+}
+
+/// Patch the MCP sync filter preferences without saving the whole WSL sync
+/// config and without triggering a sync. Editing the selection mid-way must
+/// not immediately push (or prune) WSL MCP configs.
+#[ai_toolbox_rpc_macros::command]
+pub async fn wsl_set_mcp_sync_filter(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    mode: String,
+    server_ids: Vec<String>,
+) -> Result<(), String> {
+    update_wsl_mcp_sync_filter_record(&state, &mode, &server_ids)?;
+    let _ = app.emit("wsl-config-changed", ());
+    Ok(())
+}
+
 // ============================================================================
 // File Mapping Commands
 // ============================================================================
@@ -3269,6 +3304,105 @@ mod tests {
             config.skills_sync_ids,
             vec!["builtin:ai-toolbox".to_string()]
         );
+    }
+
+    #[test]
+    fn patching_mcp_sync_filter_roundtrips_and_preserves_diagnostics_and_skills_filter() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::patch_wsl_config_record(
+            &state,
+            &[
+                ("enabled", serde_json::json!(true)),
+                ("distro", serde_json::json!("Ubuntu-22.04")),
+                ("last_sync_status", serde_json::json!("success")),
+                ("last_sync_warnings", serde_json::json!(["kept warning"])),
+                ("skills_sync_filter_enabled", serde_json::json!(true)),
+                ("skills_sync_mode", serde_json::json!("exclude")),
+                ("skills_sync_ids", serde_json::json!(["skill-a"])),
+            ],
+        )
+        .unwrap();
+
+        super::update_wsl_mcp_sync_filter_record(
+            &state,
+            " exclude ",
+            &[
+                " server-a ".to_string(),
+                "".to_string(),
+                "server-b".to_string(),
+                "server-b".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let config = super::load_wsl_config(&state).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.distro, "Ubuntu-22.04");
+        assert_eq!(config.last_sync_status, "success");
+        assert_eq!(
+            config.last_sync_warnings,
+            vec!["kept warning".to_string()]
+        );
+        assert!(config.skills_sync_filter_enabled);
+        assert_eq!(config.skills_sync_mode, "exclude");
+        assert_eq!(config.skills_sync_ids, vec!["skill-a".to_string()]);
+        assert_eq!(config.mcp_sync_mode, "exclude");
+        assert_eq!(
+            config.mcp_sync_ids,
+            vec!["server-a".to_string(), "server-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn invalid_mcp_sync_filter_mode_is_rejected_without_mutating_record() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::patch_wsl_config_record(
+            &state,
+            &[
+                ("mcp_sync_mode", serde_json::json!("include")),
+                ("mcp_sync_ids", serde_json::json!(["server-a"])),
+            ],
+        )
+        .unwrap();
+
+        let error = super::update_wsl_mcp_sync_filter_record(
+            &state,
+            "bogus",
+            &["server-b".to_string()],
+        )
+        .expect_err("invalid mode must be rejected");
+        assert!(error.contains("bogus"));
+
+        let config = super::load_wsl_config(&state).unwrap();
+        assert_eq!(config.mcp_sync_mode, "include");
+        assert_eq!(config.mcp_sync_ids, vec!["server-a".to_string()]);
+    }
+
+    #[test]
+    fn saving_wsl_config_does_not_overwrite_mcp_sync_filter() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::save_wsl_config_record(&state, &super::WSLSyncConfig::default()).unwrap();
+        super::update_wsl_mcp_sync_filter_record(
+            &state,
+            "exclude",
+            &["server-a".to_string()],
+        )
+        .unwrap();
+
+        let stale_config = super::WSLSyncConfig {
+            enabled: true,
+            distro: "Debian".to_string(),
+            mcp_sync_mode: "all".to_string(),
+            mcp_sync_ids: vec![],
+            ..super::WSLSyncConfig::default()
+        };
+        super::save_wsl_config_record(&state, &stale_config).unwrap();
+
+        let config = super::load_wsl_config(&state).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.distro, "Debian");
+        assert_eq!(config.mcp_sync_mode, "exclude");
+        assert_eq!(config.mcp_sync_ids, vec!["server-a".to_string()]);
     }
 
     #[test]

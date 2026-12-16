@@ -12,6 +12,7 @@ import type {
   WSLStatusResult,
   FileMapping,
   SkillsSyncMode,
+  SyncScopeMode,
   SyncResult,
 } from '@/types/wslsync';
 
@@ -60,6 +61,16 @@ export const wslSetSkillsSyncFilter = async (
   skillIds: string[],
 ): Promise<void> => {
   await invoke('wsl_set_skills_sync_filter', { enabled, mode, skillIds });
+};
+
+/**
+ * Patch the MCP sync scope without saving the whole WSL sync config.
+ */
+export const wslSetMcpSyncFilter = async (
+  mode: SyncScopeMode,
+  serverIds: string[],
+): Promise<void> => {
+  await invoke('wsl_set_mcp_sync_filter', { mode, serverIds });
 };
 
 /**

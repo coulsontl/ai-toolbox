@@ -10,7 +10,7 @@ import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutline
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { useSSHSync } from '@/features/settings/hooks/useSSHSync';
-import { useSkillsSyncFilter } from '@/features/settings/hooks/useSkillsSyncFilter';
+import { useSyncScopeFilter } from '@/features/settings/hooks/useSyncScopeFilter';
 import {
   isBuiltInDefaultMappingName,
   translateDefaultMappingName,
@@ -25,15 +25,16 @@ import {
   sshDeleteConnection,
   sshSetActiveConnection,
   sshSetClaudeRootPermissionFix,
+  sshSetMcpSyncFilter,
   sshSetSkillsSyncFilter,
 } from '@/services/sshSyncApi';
 import { useSettingsStore } from '@/stores';
 import { DEFAULT_SSH_DIRECTORY_EXCLUDES } from '@/types/sshsync';
-import type { SSHConnection, SSHFileMapping, SSHConnectionResult, SkillsSyncMode } from '@/types/sshsync';
+import type { SSHConnection, SSHFileMapping, SSHConnectionResult, SyncScopeMode } from '@/types/sshsync';
 import type { WslDirectModuleStatus } from '@/types/wslsync';
 import { SSHConnectionModal } from './SSHConnectionModal';
 import { SSHFileMappingModal } from './SSHFileMappingModal';
-import SyncSkillsScopePanel from './SyncSkillsScopePanel';
+import SyncScopePanel, { SyncScopeTabLabel } from './SyncScopePanel';
 
 const { Text } = Typography;
 
@@ -147,22 +148,27 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
   const [testing, setTesting] = useState(false);
 
   const {
-    skillsFilterEnabled,
+    syncScopeEnabled,
     skillsSyncMode,
     skillsSyncIds,
-    skillsFilterSaving,
-    setSkillsFilterEnabled,
+    skillsScopeSaving,
+    mcpSyncMode,
+    mcpSyncIds,
+    mcpScopeSaving,
+    setSyncScopeEnabled,
     setSkillsScope,
-  } = useSkillsSyncFilter({
+    setMcpScope,
+  } = useSyncScopeFilter({
     config,
-    persist: sshSetSkillsSyncFilter,
-    onPersistError: (error) => {
+    persistSkills: sshSetSkillsSyncFilter,
+    persistMcp: sshSetMcpSyncFilter,
+    onPersistError: (error, kind) => {
       const detail = error instanceof Error ? error.message : String(error);
-      message.error(
-        detail
-          ? `${t('settings.syncSkills.saveFailed')}: ${detail}`
-          : t('settings.syncSkills.saveFailed'),
-      );
+      const prefix =
+        kind === 'skills'
+          ? t('settings.syncScope.skills.saveFailed')
+          : t('settings.syncScope.mcp.saveFailed');
+      message.error(detail ? `${prefix}: ${detail}` : prefix);
     },
   });
 
@@ -327,13 +333,15 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
     }
   }, [config]);
 
-  // Fall back to a visible tab if the Skills tab disappears (for example when
-  // the custom Skills scope switch is turned off by an external config event).
+  const isScopeTabActive = activeModuleTab === 'skills' || activeModuleTab === 'mcp';
+
+  // Fall back to a visible tab if a scope tab disappears (for example when
+  // the custom Skills/MCP scope switch is turned off by an external config event).
   useEffect(() => {
-    if (!skillsFilterEnabled && activeModuleTab === 'skills') {
+    if (!syncScopeEnabled && (activeModuleTab === 'skills' || activeModuleTab === 'mcp')) {
       setActiveModuleTab(firstVisibleModuleTab);
     }
-  }, [activeModuleTab, firstVisibleModuleTab, skillsFilterEnabled]);
+  }, [activeModuleTab, firstVisibleModuleTab, syncScopeEnabled]);
 
   // Handle enabled switch change
   const handleEnabledChange = async (checked: boolean) => {
@@ -346,26 +354,31 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
         // Keep the latest local value; the config snapshot may not have been
         // reloaded yet after the single-field permission-fix patch.
         claudeRootPermissionFix,
-        skillsSyncFilterEnabled: skillsFilterEnabled,
+        skillsSyncFilterEnabled: syncScopeEnabled,
         skillsSyncMode,
         skillsSyncIds,
+        mcpSyncMode,
+        mcpSyncIds,
       });
     } catch (error) {
       console.error('Failed to save enabled state:', error);
     }
   };
 
-  const handleSkillsFilterEnabledChange = (checked: boolean) => {
-    setSkillsFilterEnabled(checked);
+  const handleSyncScopeEnabledChange = (checked: boolean) => {
+    setSyncScopeEnabled(checked);
     if (checked) {
       setActiveModuleTab('skills');
-    } else if (activeModuleTab === 'skills') {
+    } else if (activeModuleTab === 'skills' || activeModuleTab === 'mcp') {
       setActiveModuleTab(firstVisibleModuleTab);
     }
   };
 
-  const handleSkillsScopeChange = (nextMode: SkillsSyncMode, nextSkillIds: string[]) =>
+  const handleSkillsScopeChange = (nextMode: SyncScopeMode, nextSkillIds: string[]) =>
     setSkillsScope(nextMode, nextSkillIds);
+
+  const handleMcpScopeChange = (nextMode: SyncScopeMode, nextMcpIds: string[]) =>
+    setMcpScope(nextMode, nextMcpIds);
 
   const handleClaudeRootPermissionFixChange = async (checked: boolean) => {
     const previousValue = claudeRootPermissionFix;
@@ -571,13 +584,6 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
 
   // Get active connection info
   const activeConnection = config?.connections.find(c => c.id === activeConnectionId);
-
-  const skillsSyncModeTagLabel =
-    skillsSyncMode === 'include'
-      ? t('settings.syncSkills.tabTagInclude', { count: skillsSyncIds.length })
-      : skillsSyncMode === 'exclude'
-        ? t('settings.syncSkills.tabTagExclude', { count: skillsSyncIds.length })
-        : t('settings.syncSkills.tabTagAll');
 
   // Render mapping list
   const renderMappingList = (mappings: SSHFileMapping[], moduleFilter: string) => {
@@ -862,18 +868,18 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
             </div>
           )}
 
-          {/* C2. Custom Skills sync scope switch */}
+          {/* C2. Custom Skills/MCP sync scope switch */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-            <Text>{t('settings.syncSkills.customScopeSwitchLabel')}</Text>
+            <Text>{t('settings.syncScope.customScopeSwitchLabel')}</Text>
             <Switch
-              aria-label={t('settings.syncSkills.customScopeSwitchLabel')}
-              checked={skillsFilterEnabled}
-              onChange={handleSkillsFilterEnabledChange}
+              aria-label={t('settings.syncScope.customScopeSwitchLabel')}
+              checked={syncScopeEnabled}
+              onChange={handleSyncScopeEnabledChange}
               disabled={!enabled}
             />
           </div>
           <Text type="secondary" style={{ fontSize: 12, marginBottom: 16, display: 'block' }}>
-            {t('settings.syncSkills.customScopeSwitchHint')}
+            {t('settings.syncScope.customScopeSwitchHint')}
           </Text>
 
           {/* D. File Mappings with Tabs */}
@@ -884,7 +890,7 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
               activeKey={activeModuleTab}
               onChange={setActiveModuleTab}
               tabBarExtraContent={
-                activeModuleTab !== 'skills' && (config?.fileMappings?.length ?? 0) > 0 ? (
+                !isScopeTabActive && (config?.fileMappings?.length ?? 0) > 0 ? (
                   <Button
                     type="link"
                     size="small"
@@ -903,30 +909,47 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
                   label: `${t('settings.ssh.allMappings')} (${config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)).length || 0})`,
                   children: renderMappingList(config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)) || [], 'all'),
                 },
-                ...(skillsFilterEnabled
+                ...(syncScopeEnabled
                   ? [
                       {
                         key: 'skills',
                         label: (
-                          <Space size={4}>
-                            <span>{t('settings.syncSkills.tabLabel')}</span>
-                            <Tag
-                              color={skillsSyncMode === 'all' ? 'default' : 'blue'}
-                              style={{ marginRight: 0 }}
-                            >
-                              {skillsSyncModeTagLabel}
-                            </Tag>
-                          </Space>
+                          <SyncScopeTabLabel
+                            kind="skills"
+                            mode={skillsSyncMode}
+                            selectedCount={skillsSyncIds.length}
+                          />
                         ),
                         children: (
-                          <SyncSkillsScopePanel
+                          <SyncScopePanel
+                            kind="skills"
                             open={open}
                             disabled={!enabled}
                             mode={skillsSyncMode}
-                            skillIds={skillsSyncIds}
-                            saving={skillsFilterSaving}
+                            selectedIds={skillsSyncIds}
+                            saving={skillsScopeSaving}
                             onChange={handleSkillsScopeChange}
-                            targetLabel="ssh"
+                          />
+                        ),
+                      },
+                      {
+                        key: 'mcp',
+                        label: (
+                          <SyncScopeTabLabel
+                            kind="mcp"
+                            mode={mcpSyncMode}
+                            selectedCount={mcpSyncIds.length}
+                          />
+                        ),
+                        children: (
+                          <SyncScopePanel
+                            kind="mcp"
+                            open={open}
+                            disabled={!enabled}
+                            mode={mcpSyncMode}
+                            selectedIds={mcpSyncIds}
+                            saving={mcpScopeSaving}
+                            onChange={handleMcpScopeChange}
                           />
                         ),
                       },
@@ -948,9 +971,11 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
             />
           </div>
 
-          <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', borderLeft: '2px solid var(--color-border)', paddingLeft: 8, marginTop: 8 }}>
-            {t('settings.ssh.autoSyncHint')}
-          </div>
+          {!isScopeTabActive && (
+            <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', borderLeft: '2px solid var(--color-border)', paddingLeft: 8, marginTop: 8 }}>
+              {t('settings.ssh.autoSyncHint')}
+            </div>
+          )}
 
           {/* E. Sync Status */}
           <div style={{ marginTop: 24, padding: 12, background: 'var(--color-bg-elevated)', borderRadius: 4 }}>

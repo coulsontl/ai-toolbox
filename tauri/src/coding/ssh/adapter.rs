@@ -101,6 +101,25 @@ pub fn config_from_db_value(
                 })
                 .unwrap_or_default(),
         ),
+        mcp_sync_mode: normalize_skills_sync_mode(
+            value
+                .get("mcp_sync_mode")
+                .or_else(|| value.get("mcpSyncMode"))
+                .and_then(|v| v.as_str()),
+        ),
+        mcp_sync_ids: normalize_skills_sync_ids(
+            &value
+                .get("mcp_sync_ids")
+                .or_else(|| value.get("mcpSyncIds"))
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        ),
         module_statuses: vec![],
     }
 }
@@ -117,6 +136,8 @@ pub fn config_to_db_value(config: &SSHSyncConfig) -> Value {
         "skills_sync_filter_enabled": config.skills_sync_filter_enabled,
         "skills_sync_mode": config.skills_sync_mode,
         "skills_sync_ids": config.skills_sync_ids,
+        "mcp_sync_mode": config.mcp_sync_mode,
+        "mcp_sync_ids": config.mcp_sync_ids,
     })
 }
 
@@ -544,6 +565,80 @@ mod tests {
         assert_eq!(
             reloaded.skills_sync_ids,
             vec!["builtin:ai-toolbox".to_string(), "skill-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn ssh_config_mcp_sync_filter_defaults_to_all_mode() {
+        let defaults = SSHSyncConfig::default();
+        assert_eq!(defaults.mcp_sync_mode, "all");
+        assert!(defaults.mcp_sync_ids.is_empty());
+
+        let config = config_from_db_value(
+            json!({
+                "enabled": true,
+                "active_connection_id": "conn-1",
+            }),
+            vec![],
+            vec![],
+        );
+        assert_eq!(config.mcp_sync_mode, "all");
+        assert!(config.mcp_sync_ids.is_empty());
+    }
+
+    #[test]
+    fn ssh_config_reads_mcp_sync_filter_from_both_casing_styles() {
+        for (mode_key, ids_key) in [
+            ("mcp_sync_mode", "mcp_sync_ids"),
+            ("mcpSyncMode", "mcpSyncIds"),
+        ] {
+            let config = config_from_db_value(
+                json!({
+                    mode_key: " exclude ",
+                    ids_key: [" server-a ", "", "server-b", "server-b"],
+                }),
+                vec![],
+                vec![],
+            );
+            assert_eq!(config.mcp_sync_mode, "exclude", "key {mode_key}");
+            assert_eq!(
+                config.mcp_sync_ids,
+                vec!["server-a".to_string(), "server-b".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_config_invalid_mcp_sync_mode_falls_back_to_all() {
+        let config = config_from_db_value(
+            json!({
+                "mcp_sync_mode": "unknown-mode",
+                "mcp_sync_ids": ["server-a"],
+            }),
+            vec![],
+            vec![],
+        );
+        assert_eq!(config.mcp_sync_mode, "all");
+    }
+
+    #[test]
+    fn ssh_config_mcp_sync_filter_roundtrips_through_db_value() {
+        let config = SSHSyncConfig {
+            skills_sync_filter_enabled: true,
+            mcp_sync_mode: "include".to_string(),
+            mcp_sync_ids: vec!["server-a".to_string(), "server-b".to_string()],
+            ..SSHSyncConfig::default()
+        };
+
+        let value = config_to_db_value(&config);
+        assert_eq!(value["mcp_sync_mode"], "include");
+        assert_eq!(value["mcp_sync_ids"], json!(["server-a", "server-b"]));
+
+        let reloaded = config_from_db_value(value, vec![], vec![]);
+        assert_eq!(reloaded.mcp_sync_mode, "include");
+        assert_eq!(
+            reloaded.mcp_sync_ids,
+            vec!["server-a".to_string(), "server-b".to_string()]
         );
     }
 

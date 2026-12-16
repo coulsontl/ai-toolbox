@@ -10,9 +10,12 @@ import type { WslDirectModuleStatus } from './wslsync';
 export type SSHAuthMethod = 'key' | 'password' | 'none';
 
 /**
- * Skills sync scope mode shared by SSH and WSL sync
+ * Scope mode shared by SSH and WSL sync for Skills and MCP filters
  */
 export type SkillsSyncMode = 'all' | 'include' | 'exclude';
+
+/** Backwards-compatible alias describing a generic include/exclude scope. */
+export type SyncScopeMode = SkillsSyncMode;
 
 export interface SSHConnection {
   id: string;
@@ -73,6 +76,8 @@ export interface SSHSyncConfig {
   skillsSyncFilterEnabled: boolean;
   skillsSyncMode: SkillsSyncMode;
   skillsSyncIds: string[];
+  mcpSyncMode: SkillsSyncMode;
+  mcpSyncIds: string[];
   moduleStatuses: WslDirectModuleStatus[];
 }
 

@@ -317,6 +317,40 @@ pub async fn ssh_set_skills_sync_filter(
     Ok(())
 }
 
+/// Patch the MCP sync filter fields without rewriting the rest of the SSH
+/// config (`skills_sync_*`, file mappings, session, or sync diagnostics). The
+/// shared scope switch is `skills_sync_filter_enabled`.
+fn update_ssh_mcp_sync_filter_record(
+    state: &SqliteDbState,
+    mode: &str,
+    server_ids: &[String],
+) -> Result<(), String> {
+    let normalized_mode = crate::coding::skills::sync_filter::validate_skills_sync_mode(mode)?;
+    let normalized_server_ids =
+        crate::coding::skills::sync_filter::normalize_skills_sync_ids(server_ids);
+    patch_ssh_config_record(
+        state,
+        &[
+            ("mcp_sync_mode", serde_json::json!(normalized_mode)),
+            ("mcp_sync_ids", serde_json::json!(normalized_server_ids)),
+        ],
+    )
+}
+
+/// Patch the MCP sync filter preferences without saving the whole SSH sync
+/// config, touching Skills filter fields, or reconnecting the session.
+#[ai_toolbox_rpc_macros::command]
+pub async fn ssh_set_mcp_sync_filter(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    mode: String,
+    server_ids: Vec<String>,
+) -> Result<(), String> {
+    update_ssh_mcp_sync_filter_record(&state, &mode, &server_ids)?;
+    let _ = app.emit("ssh-config-changed", ());
+    Ok(())
+}
+
 // ============================================================================
 // SSH Connection Commands
 // ============================================================================
@@ -3380,6 +3414,115 @@ mod tests {
             record["skills_sync_ids"],
             serde_json::json!(["builtin:ai-toolbox"])
         );
+    }
+
+    #[test]
+    fn patching_mcp_sync_filter_roundtrips_and_preserves_diagnostics_and_skills_filter() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::patch_ssh_config_record(
+            &state,
+            &[
+                ("enabled", serde_json::json!(true)),
+                ("active_connection_id", serde_json::json!("connection-1")),
+                ("last_sync_status", serde_json::json!("success")),
+                ("last_sync_warnings", serde_json::json!(["kept warning"])),
+                ("skills_sync_filter_enabled", serde_json::json!(true)),
+                ("skills_sync_mode", serde_json::json!("exclude")),
+                ("skills_sync_ids", serde_json::json!(["skill-a"])),
+            ],
+        )
+        .unwrap();
+
+        super::update_ssh_mcp_sync_filter_record(
+            &state,
+            " include ",
+            &[
+                " server-a ".to_string(),
+                "".to_string(),
+                "server-b".to_string(),
+                "server-b".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let record = super::load_ssh_config_record(&state).unwrap().unwrap();
+        assert_eq!(record["enabled"], true);
+        assert_eq!(record["active_connection_id"], "connection-1");
+        assert_eq!(record["last_sync_status"], "success");
+        assert_eq!(
+            record["last_sync_warnings"],
+            serde_json::json!(["kept warning"])
+        );
+        assert_eq!(record["skills_sync_filter_enabled"], true);
+        assert_eq!(record["skills_sync_mode"], "exclude");
+        assert_eq!(record["skills_sync_ids"], serde_json::json!(["skill-a"]));
+        assert_eq!(record["mcp_sync_mode"], "include");
+        assert_eq!(
+            record["mcp_sync_ids"],
+            serde_json::json!(["server-a", "server-b"])
+        );
+
+        let reloaded = super::adapter::config_from_db_value(record, vec![], vec![]);
+        assert_eq!(reloaded.mcp_sync_mode, "include");
+        assert_eq!(
+            reloaded.mcp_sync_ids,
+            vec!["server-a".to_string(), "server-b".to_string()]
+        );
+        assert_eq!(reloaded.last_sync_warnings, vec!["kept warning".to_string()]);
+        assert_eq!(reloaded.last_sync_status, "success");
+        assert_eq!(reloaded.skills_sync_mode, "exclude");
+    }
+
+    #[test]
+    fn invalid_mcp_sync_filter_mode_is_rejected_without_mutating_record() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::patch_ssh_config_record(
+            &state,
+            &[
+                ("mcp_sync_mode", serde_json::json!("include")),
+                ("mcp_sync_ids", serde_json::json!(["server-a"])),
+            ],
+        )
+        .unwrap();
+
+        let error = super::update_ssh_mcp_sync_filter_record(
+            &state,
+            "bogus",
+            &["server-b".to_string()],
+        )
+        .expect_err("invalid mode must be rejected");
+        assert!(error.contains("bogus"));
+
+        let record = super::load_ssh_config_record(&state).unwrap().unwrap();
+        assert_eq!(record["mcp_sync_mode"], "include");
+        assert_eq!(record["mcp_sync_ids"], serde_json::json!(["server-a"]));
+    }
+
+    #[test]
+    fn saving_ssh_config_does_not_overwrite_mcp_sync_filter() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::save_ssh_config_record(&state, &super::SSHSyncConfig::default()).unwrap();
+        super::update_ssh_mcp_sync_filter_record(
+            &state,
+            "exclude",
+            &["server-a".to_string()],
+        )
+        .unwrap();
+
+        let stale_config = super::SSHSyncConfig {
+            enabled: true,
+            active_connection_id: "connection-2".to_string(),
+            mcp_sync_mode: "all".to_string(),
+            mcp_sync_ids: vec![],
+            ..super::SSHSyncConfig::default()
+        };
+        super::save_ssh_config_record(&state, &stale_config).unwrap();
+
+        let record = super::load_ssh_config_record(&state).unwrap().unwrap();
+        assert_eq!(record["enabled"], true);
+        assert_eq!(record["active_connection_id"], "connection-2");
+        assert_eq!(record["mcp_sync_mode"], "exclude");
+        assert_eq!(record["mcp_sync_ids"], serde_json::json!(["server-a"]));
     }
 
     fn build_mapping(

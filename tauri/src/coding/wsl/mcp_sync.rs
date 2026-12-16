@@ -15,6 +15,10 @@ use super::sync::{read_wsl_file, windows_to_wsl_path, write_wsl_file};
 use super::types::{FileMapping, SyncProgress, WSLSyncConfig};
 use crate::coding::mcp::command_normalize;
 use crate::coding::mcp::mcp_store;
+use crate::coding::mcp::sync_filter::{
+    excluded_mcp_server_names_for_remote_sync, filter_mcp_servers_for_remote_sync,
+    normalize_skills_sync_mode, McpSyncFilter,
+};
 use crate::coding::runtime_location;
 use crate::db::helpers::{db_get, db_list};
 use crate::db::schema::{DbTable, SyncEntityKind};
@@ -111,6 +115,16 @@ pub(super) async fn run_mcp_sync_pass(
 ) -> Result<McpSyncPass, String> {
     let direct_modules = runtime_location::get_wsl_direct_modules_async(state.db()).await?;
 
+    // Read the latest persisted config here rather than trusting a caller's
+    // snapshot: full sync receives a frontend-provided config that may predate
+    // the MCP filter patch.
+    let config = get_wsl_config(state).await?;
+    let mcp_filter = McpSyncFilter {
+        enabled: config.skills_sync_filter_enabled,
+        mode: config.mcp_sync_mode.clone(),
+        server_ids: config.mcp_sync_ids.clone(),
+    };
+
     // 收集所有错误
     let mut all_errors: Vec<String> = vec![];
     let mut all_warnings: Vec<String> = vec![];
@@ -129,11 +143,21 @@ pub(super) async fn run_mcp_sync_pass(
     );
 
     // 1. Claude Code: directly modify WSL ~/.claude.json
-    let servers = mcp_store::get_mcp_servers(state).await?;
-    let claude_servers: Vec<_> = servers
-        .iter()
+    let all_servers = mcp_store::get_mcp_servers(state).await?;
+    let selected_servers = filter_mcp_servers_for_remote_sync(&all_servers, &mcp_filter);
+    let selected_server_count = selected_servers.len();
+    let claude_servers: Vec<_> = selected_servers
+        .into_iter()
         .filter(|s| s.enabled_tools.contains(&"claude_code".to_string()))
         .collect();
+    info!(
+        "MCP WSL sync server summary: total_servers={}, selected_servers={}, claude_servers={}, filter_enabled={}, filter_mode={}",
+        all_servers.len(),
+        selected_server_count,
+        claude_servers.len(),
+        mcp_filter.enabled,
+        normalize_skills_sync_mode(Some(&mcp_filter.mode))
+    );
 
     if !direct_modules.contains("claude") {
         if let Err(e) = sync_mcp_to_wsl_claude(state, distro, &claude_servers).await {
@@ -162,9 +186,15 @@ pub(super) async fn run_mcp_sync_pass(
     );
 
     // 2. OpenCode/Codex/Grok/Gemini CLI/Kimi/Pi: sync config files via file mappings
+    let excluded_names = excluded_mcp_server_names_for_remote_sync(&all_servers, &mcp_filter);
     match get_file_mappings(state).await {
         Ok(file_mappings) => {
             let mcp_mappings = filter_mcp_file_mappings(file_mappings, &direct_modules);
+            info!(
+                "MCP WSL sync file mapping summary: eligible_mappings={}, excluded_servers={}",
+                mcp_mappings.len(),
+                excluded_names.len()
+            );
 
             if !mcp_mappings.is_empty() {
                 let resolved = resolve_dynamic_paths_with_db(&state.db(), mcp_mappings).await;
@@ -193,7 +223,8 @@ pub(super) async fn run_mcp_sync_pass(
                     );
                 }
 
-                // Post-process: strip cmd /c from synced MCP config files (WSL is Linux, doesn't need it)
+                // Post-process: prune excluded MCP servers and strip cmd /c
+                // from synced WSL MCP config copies.
                 // Only process files that actually contain MCP server configurations
                 let synced_paths: std::collections::HashSet<String> = synced_files
                     .iter()
@@ -204,12 +235,17 @@ pub(super) async fn run_mcp_sync_pass(
                         && is_mapped_mcp_config_file(&mapping.id)
                         && synced_paths.contains(&mapping.wsl_path)
                     {
-                        if let Err(e) = strip_cmd_c_from_wsl_mcp_file(
+                        if let Err(e) = post_process_wsl_mcp_file(
                             distro,
                             &mapping.wsl_path,
                             &mapping.module,
+                            &excluded_names,
                         ) {
-                            log::warn!("Failed to strip cmd /c from {}: {}", mapping.wsl_path, e);
+                            log::warn!(
+                                "Failed to post-process {}: {}",
+                                mapping.wsl_path,
+                                e
+                            );
                         }
                     }
                 }
@@ -392,6 +428,8 @@ fn is_mapped_mcp_config_file(mapping_id: &str) -> bool {
             | "dsh-profile-patch"
             | "zcode-cli-config"
             | "omo-native-mcp"
+            | "workbuddy-mcp"
+            | "codebuddy-mcp"
     )
 }
 
@@ -406,14 +444,29 @@ fn filter_mcp_file_mappings(
         .collect()
 }
 
-/// Strip cmd /c from WSL MCP config file after sync.
+/// Post-process a synced WSL MCP config copy: prune excluded server entries
+/// first (the shared filter applies to file-mapping targets too), then strip
+/// Windows-only `cmd /c` wrappers and convert Windows paths for WSL. One file
+/// read, at most one write.
 /// Selects the correct parser based on file extension rather than module name,
 /// so that JSON files are not accidentally parsed as TOML.
-fn strip_cmd_c_from_wsl_mcp_file(distro: &str, wsl_path: &str, module: &str) -> Result<(), String> {
+fn post_process_wsl_mcp_file(
+    distro: &str,
+    wsl_path: &str,
+    module: &str,
+    excluded_names: &HashSet<String>,
+) -> Result<(), String> {
     let content = read_wsl_file(distro, wsl_path)?;
     if content.trim().is_empty() {
         return Ok(());
     }
+
+    let pruned = command_normalize::prune_excluded_mcp_servers(
+        &content,
+        module,
+        wsl_path,
+        excluded_names,
+    )?;
 
     // Convert Windows full-path (or ~/%APPDATA%, expanded on host) stdio
     // commands to /mnt/c/... so WSL can spawn the Windows exe. Bare command
@@ -421,43 +474,45 @@ fn strip_cmd_c_from_wsl_mcp_file(distro: &str, wsl_path: &str, module: &str) -> 
     let to_wsl = |s: &str| windows_to_wsl_path(s).unwrap_or_else(|_| s.to_string());
 
     let processed = match module {
-        "opencode" => command_normalize::process_opencode_json(&content, false, &to_wsl)?,
+        "opencode" => command_normalize::process_opencode_json(&pruned, false, &to_wsl)?,
         "codex" => {
             // Determine parser by file extension: only .toml files use TOML parser
             if wsl_path.ends_with(".toml") {
-                command_normalize::process_codex_toml(&content, false, &to_wsl)?
+                command_normalize::process_codex_toml(&pruned, false, &to_wsl)?
             } else {
                 // JSON files in codex module (e.g. auth.json) should not be processed
-                return Ok(());
+                pruned.clone()
             }
         }
         // Grok carries MCP servers in config.toml with the same mcp_servers /
         // stdio structure as Codex, but never wraps cmd /c. Reuse the Codex TOML
         // parser: the cmd /c strip is a no-op for Grok, and the path transform
         // converts any Windows full-path command to /mnt for the WSL target.
-        "grok" => command_normalize::process_codex_toml(&content, false, &to_wsl)?,
-        // Kimi carries MCP servers in mcp.json (standard mcpServers JSON);
-        // config.toml is synced by the kimi-config mapping, not this path.
-        "kimi" => command_normalize::process_claude_json(&content, false, &to_wsl)?,
+        "grok" => command_normalize::process_codex_toml(&pruned, false, &to_wsl)?,
+        // Kimi / WorkBuddy / CodeBuddy carry MCP servers in standard
+        // `mcpServers` JSON.
+        "kimi" | "workbuddy" | "codebuddy" => {
+            command_normalize::process_claude_json(&pruned, false, &to_wsl)?
+        }
         // OmO Native keeps MCP servers in `~/.omo/agent/mcp.json` under
         // `mcpServers` — the same Claude-shaped stdio config as Pi.
         "geminicli" | "pi" | "oh_my_pi" | "omo_native" => {
-            command_normalize::process_claude_json(&content, false, &to_wsl)?
+            command_normalize::process_claude_json(&pruned, false, &to_wsl)?
         }
         // Hermes mcp_servers lives in YAML; dsh uses the cordis patch DSL
         // (also YAML). Both carry `cmd /c` on Windows and need it stripped
         // for the Linux-side WSL target.
-        "hermes" => command_normalize::process_hermes_yaml_mcp_servers(&content, &to_wsl)?,
-        "dsh" => command_normalize::process_cordis_patch_yaml(&content, &to_wsl)?,
+        "hermes" => command_normalize::process_hermes_yaml_mcp_servers(&pruned, &to_wsl)?,
+        "dsh" => command_normalize::process_cordis_patch_yaml(&pruned, &to_wsl)?,
         // ZCode keeps Claude-shaped stdio servers under `mcp.servers`.
-        "zcode" => command_normalize::process_zcode_json(&content, false, &to_wsl)?,
-        _ => return Ok(()),
+        "zcode" => command_normalize::process_zcode_json(&pruned, false, &to_wsl)?,
+        _ => pruned.clone(),
     };
 
     // Only write back if content changed
     if processed != content {
         write_wsl_file(distro, wsl_path, &processed)?;
-        info!("Stripped cmd /c from WSL MCP config: {}", wsl_path);
+        info!("Post-processed WSL MCP config: {}", wsl_path);
     }
 
     Ok(())
@@ -505,6 +560,16 @@ mod tests {
         assert!(!is_mapped_mcp_config_file("omo-native-models"));
         assert!(!is_mapped_mcp_config_file("omo-native-auth"));
         assert!(!is_mapped_mcp_config_file("omo-native-prompt"));
+    }
+
+    #[test]
+    fn recognizes_workbuddy_and_codebuddy_mcp_config_files() {
+        assert!(is_mapped_mcp_config_file("workbuddy-mcp"));
+        assert!(is_mapped_mcp_config_file("codebuddy-mcp"));
+        assert!(!is_mapped_mcp_config_file("workbuddy-models"));
+        assert!(!is_mapped_mcp_config_file("codebuddy-models"));
+        assert!(!is_mapped_mcp_config_file("codebuddy-settings"));
+        assert!(!is_mapped_mcp_config_file("codebuddy-prompt"));
     }
 
     #[test]

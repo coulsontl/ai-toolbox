@@ -370,6 +370,8 @@ export function useWSLSync() {
         skillsSyncFilterEnabled: false,
         skillsSyncMode: 'all',
         skillsSyncIds: [],
+        mcpSyncMode: 'all',
+        mcpSyncIds: [],
         fileMappings: defaultMappings,
         moduleStatuses: [],
         lastSyncStatus: 'never',
