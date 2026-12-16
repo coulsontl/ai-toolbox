@@ -10335,6 +10335,352 @@ fn responses_namespace_tool_name_collisions_fail_closed() {
     assert!(error.to_string().contains("namespace tool"));
 }
 
+fn responses_anthropic_tool_uses(request: &Value) -> Vec<&Value> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_use")
+        .collect()
+}
+
+#[test]
+fn responses_to_anthropic_empty_tools_wraps_custom_tool_call_input_as_object() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let patch =
+        "*** Begin Patch\n*** Update File: main.py\n@@\n-print(1)\n+print(2)\n*** End Patch";
+    let input = json!([
+        {
+            "type": "custom_tool_call",
+            "call_id": "call_patch",
+            "name": "apply_patch",
+            "input": patch
+        },
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_patch",
+            "output": "patched"
+        },
+        {
+            "type": "custom_tool_call",
+            "call_id": "call_numeric",
+            "name": "apply_patch",
+            "input": "123"
+        },
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_numeric",
+            "output": "ok"
+        },
+        {
+            "type": "custom_tool_call",
+            "call_id": "call_empty",
+            "name": "apply_patch",
+            "input": ""
+        },
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_empty",
+            "output": "ok"
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "continue"}]
+        }
+    ]);
+
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [],
+            "input": input.clone()
+        }),
+    )
+    .unwrap();
+    assert!(context.is_empty());
+    assert!(
+        request.get("tools").is_none(),
+        "empty tools must not declare Anthropic tools: {request}"
+    );
+
+    let tool_uses = responses_anthropic_tool_uses(&request);
+    assert_eq!(tool_uses.len(), 3, "{request}");
+    let tool_use = |id: &str| {
+        tool_uses
+            .iter()
+            .find(|block| block["id"] == id)
+            .copied()
+            .unwrap_or_else(|| panic!("missing tool_use {id}: {request}"))
+    };
+    assert_eq!(tool_use("call_patch")["name"], "apply_patch");
+    assert_eq!(tool_use("call_patch")["input"], json!({"input": patch}));
+    assert_eq!(tool_use("call_numeric")["input"], json!({"input": "123"}));
+    assert_eq!(tool_use("call_empty")["input"], json!({"input": ""}));
+    for block in &tool_uses {
+        assert_eq!(block["name"], "apply_patch");
+        assert!(
+            block["input"].is_object(),
+            "tool_use.input must be an object: {block}"
+        );
+        assert!(
+            block["input"]
+                .get("input")
+                .and_then(Value::as_str)
+                .is_some(),
+            "custom input must stay under the wrapped input field: {block}"
+        );
+    }
+
+    let (declared, declared_context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch"
+            }],
+            "input": input
+        }),
+    )
+    .unwrap();
+    assert!(!declared_context.is_empty());
+    assert!(declared["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty()));
+    assert_eq!(
+        request["messages"], declared["messages"],
+        "empty-tools history must match the declared custom-tool round"
+    );
+}
+
+#[test]
+fn responses_to_anthropic_empty_tools_keeps_namespace_and_long_tool_names() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let long_name = format!("long_{}", "x".repeat(80));
+    let input = json!([
+        {
+            "type": "custom_tool_call",
+            "call_id": "call_ns_custom",
+            "namespace": "mcp__files",
+            "name": "write_file",
+            "input": "file body"
+        },
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_ns_custom",
+            "output": "ok"
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_ns_function",
+            "namespace": "mcp__files",
+            "name": "list_files",
+            "arguments": "{\"path\":\".\"}"
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_ns_function",
+            "output": "[\"a\"]"
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_long",
+            "name": long_name.clone(),
+            "arguments": "{\"value\":1}"
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_long",
+            "output": "ok"
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "continue"}]
+        }
+    ]);
+
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [],
+            "input": input.clone()
+        }),
+    )
+    .unwrap();
+    assert!(context.is_empty());
+    assert!(
+        request.get("tools").is_none(),
+        "empty tools must not declare Anthropic tools: {request}"
+    );
+
+    let tool_uses = responses_anthropic_tool_uses(&request);
+    assert_eq!(tool_uses.len(), 3, "{request}");
+    let tool_use = |id: &str| {
+        tool_uses
+            .iter()
+            .find(|block| block["id"] == id)
+            .copied()
+            .unwrap_or_else(|| panic!("missing tool_use {id}: {request}"))
+    };
+    assert_eq!(tool_use("call_ns_custom")["name"], "mcp__files__write_file");
+    assert_eq!(
+        tool_use("call_ns_custom")["input"],
+        json!({"input": "file body"})
+    );
+    assert_eq!(
+        tool_use("call_ns_function")["name"],
+        "mcp__files__list_files"
+    );
+    assert_eq!(tool_use("call_ns_function")["input"], json!({"path": "."}));
+    let long_wire_name = tool_use("call_long")["name"]
+        .as_str()
+        .expect("long wire name");
+    assert!(
+        long_wire_name.len() <= 64,
+        "Anthropic tool names cap at 64 bytes: {long_wire_name}"
+    );
+    assert_ne!(long_wire_name, long_name);
+    assert_eq!(tool_use("call_long")["input"], json!({"value": 1}));
+
+    let (declared, declared_context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "mcp__files",
+                    "tools": [
+                        {"type": "custom", "name": "write_file", "description": "Write a file"},
+                        {
+                            "type": "function",
+                            "name": "list_files",
+                            "parameters": {"type": "object"}
+                        }
+                    ]
+                },
+                {
+                    "type": "function",
+                    "name": long_name,
+                    "parameters": {"type": "object"}
+                }
+            ],
+            "input": input
+        }),
+    )
+    .unwrap();
+    assert!(!declared_context.is_empty());
+    let declared_names = responses_anthropic_tool_uses(&declared)
+        .into_iter()
+        .filter_map(|block| block["name"].as_str())
+        .collect::<Vec<_>>();
+    let empty_names = tool_uses
+        .iter()
+        .filter_map(|block| block["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(empty_names, declared_names);
+    assert_eq!(request["messages"], declared["messages"]);
+}
+
+#[test]
+fn responses_to_anthropic_declared_custom_tool_does_not_double_wrap_input() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let patch = "*** Begin Patch\n*** End Patch";
+    let (request, context) = convert_request_value_with_context(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: patch"
+                }
+            }],
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": patch
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "patched"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(!context.is_empty());
+    assert!(request["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "apply_patch")));
+
+    let tool_uses = responses_anthropic_tool_uses(&request);
+    assert_eq!(tool_uses.len(), 1, "{request}");
+    assert_eq!(tool_uses[0]["name"], "apply_patch");
+    assert_eq!(tool_uses[0]["input"], json!({"input": patch}));
+    assert!(
+        !tool_uses[0]["input"]["input"].is_object(),
+        "custom input must not be wrapped twice: {request}"
+    );
+}
+
+#[test]
+fn responses_compact_to_anthropic_wraps_custom_tool_call_input_as_object() {
+    let patch =
+        "*** Begin Patch\n*** Update File: main.py\n@@\n-print(1)\n+print(2)\n*** End Patch";
+    let (converted, context) = convert_responses_compact_request_value_to_target(
+        AiProtocol::AnthropicMessages,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [],
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": patch
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "patched"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "compact this"}]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(context.is_empty());
+    assert!(
+        converted.get("tools").is_none(),
+        "empty tools must not declare Anthropic tools: {converted}"
+    );
+    let tool_uses = responses_anthropic_tool_uses(&converted);
+    assert_eq!(tool_uses.len(), 1, "{converted}");
+    assert_eq!(tool_uses[0]["id"], "call_patch");
+    assert_eq!(tool_uses[0]["name"], "apply_patch");
+    assert_eq!(tool_uses[0]["input"], json!({"input": patch}));
+    assert!(tool_uses[0]["input"].is_object());
+}
+
 fn anthropic_codex_mixed_request() -> Value {
     json!({
         "model": "claude-sonnet-5-5",

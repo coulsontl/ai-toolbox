@@ -284,23 +284,6 @@ pub fn request_requires_codex_tool_context(body: &Value) -> bool {
         || input_has_item_types(body, &["tool_search_output", "additional_tools"])
 }
 
-/// Whether the Anthropic conversion needs the full Codex tool context.
-///
-/// Anthropic has no equivalent of the Responses custom tool IR extension, and
-/// the registry also owns long-name disambiguation, so every request that
-/// declares tools takes this path. Requests without declarations only need it
-/// when history carries a search result, an `additional_tools` carrier, or a
-/// `tool_search_call` whose `execution` must be validated.
-pub fn request_requires_anthropic_codex_tool_context(body: &Value) -> bool {
-    body.get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty())
-        || input_has_item_types(
-            body,
-            &["tool_search_call", "tool_search_output", "additional_tools"],
-        )
-}
-
 pub fn build_namespace_tool_context_from_request(
     body: &Value,
 ) -> Result<CodexToolContext, ProtocolConversionError> {
@@ -403,6 +386,25 @@ pub fn rewrite_responses_request_for_chat_context(
     if context.is_empty() {
         return body;
     }
+    if let Some(input) = body.get_mut("input") {
+        rewrite_responses_input_item_for_chat(input, context);
+    }
+    body
+}
+
+/// Rewrite Responses history for an Anthropic target using the Codex identity
+/// mapping.
+///
+/// Unlike the Chat variant this never short-circuits on an empty context:
+/// Anthropic has no Responses custom-tool extension, so even a request without
+/// tool declarations (for example a compaction turn whose `tools` is empty)
+/// must still rewrite historical `custom_tool_call` / `custom_tool_call_output`
+/// items into function calls carrying `{"input": ...}`, and apply namespace
+/// flattening and long-name disambiguation.
+pub fn rewrite_responses_request_for_anthropic_context(
+    mut body: Value,
+    context: &CodexToolContext,
+) -> Value {
     if let Some(input) = body.get_mut("input") {
         rewrite_responses_input_item_for_chat(input, context);
     }

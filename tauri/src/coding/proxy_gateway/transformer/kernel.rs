@@ -5,8 +5,8 @@ use super::llm::estimate_prompt_tokens;
 use super::openai::chat::{OpenAiChatInbound, OpenAiChatOutbound};
 use super::openai::codex_tools::{
     apply_codex_tool_context_to_chat_request, build_codex_tool_context_from_request,
-    build_namespace_tool_context_from_request, request_requires_anthropic_codex_tool_context,
-    request_requires_codex_tool_context, rewrite_response_with_codex_tool_context,
+    build_namespace_tool_context_from_request, request_requires_codex_tool_context,
+    rewrite_response_with_codex_tool_context, rewrite_responses_request_for_anthropic_context,
     rewrite_responses_request_for_chat_context, rewrite_responses_request_for_namespace_context,
     rewrite_responses_tool_choice_for_codex_context, validate_responses_namespace_tool_names,
     CodexToolContext,
@@ -251,13 +251,11 @@ pub fn convert_request_value_with_context(
             },
         ));
     }
-    if route.source == AiProtocol::OpenAiResponses
-        && route.target == AiProtocol::AnthropicMessages
-        && request_requires_anthropic_codex_tool_context(&value)
+    if route.source == AiProtocol::OpenAiResponses && route.target == AiProtocol::AnthropicMessages
     {
         let codex_tool_context = build_codex_tool_context_from_request(&value)?;
         let request_for_anthropic =
-            rewrite_responses_request_for_chat_context(value.clone(), &codex_tool_context);
+            rewrite_responses_request_for_anthropic_context(value, &codex_tool_context);
         let request_for_anthropic = rewrite_responses_tool_choice_for_codex_context(
             request_for_anthropic,
             &codex_tool_context,

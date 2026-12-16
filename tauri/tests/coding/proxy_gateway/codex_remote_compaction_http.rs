@@ -75,6 +75,12 @@ fn chat_compaction_gateway(upstream_url: &str) -> RunningGateway {
     RunningGateway::new_for_api_format(upstream_url, "custom", BodyLogging::Disabled, "openai_chat")
 }
 
+/// The same gateway pointed at an Anthropic-speaking upstream, where a
+/// compaction turn is summarized through Responses -> Anthropic conversion.
+fn anthropic_compaction_gateway(upstream_url: &str) -> RunningGateway {
+    RunningGateway::new_for_api_format(upstream_url, "custom", BodyLogging::Disabled, "anthropic")
+}
+
 /// Serves the native attempt every Responses-target compaction turn makes
 /// first, and returns the summarizing retry the Gateway sends once that attempt
 /// is refused.
@@ -1440,6 +1446,123 @@ async fn a_refused_native_attempt_retries_the_summary_without_tool_choice() {
             .unwrap()
             .starts_with(CAPSULE_PREFIX),
         "the Gateway must seal the retried summary: {completed}"
+    );
+
+    upstream.await.unwrap();
+}
+
+/// An Anthropic target is summarized in one request (it cannot serve v2
+/// natively), and the empty-tools summary request still wraps historical
+/// `custom_tool_call` input as an object before reaching `/v1/messages`.
+#[tokio::test]
+async fn an_anthropic_target_compacts_history_containing_custom_tool_call() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let patch =
+        "*** Begin Patch
+*** Update File: main.py
+@@
+-print(1)
++print(2)
+*** End Patch";
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_upstream(&listener).await;
+        let body = read_mock_request(&mut socket, "/v1/messages").await;
+        assert!(
+            body.get("tools").is_none(),
+            "a converted summary target must not receive tools: {body}"
+        );
+        let tool_uses = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_use")
+            .collect::<Vec<_>>();
+        assert_eq!(tool_uses.len(), 1, "{body}");
+        assert_eq!(tool_uses[0]["name"], "apply_patch");
+        assert!(
+            tool_uses[0]["input"].is_object(),
+            "Anthropic tool_use.input must be an object: {}",
+            tool_uses[0]
+        );
+        assert_eq!(tool_uses[0]["input"], json!({"input": patch}));
+
+        let reply = json!({
+            "id": "msg_compact_anthropic",
+            "type": "message",
+            "role": "assistant",
+            "model": "fixture-model",
+            "content": [{"type": "text", "text": SUMMARY_TEXT}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 21, "output_tokens": 9}
+        });
+        write_mock_reply(&mut socket, 200, &serde_json::to_vec(&reply).unwrap(), false).await;
+        assert_no_further_upstream_request(
+            &listener,
+            "an Anthropic summary target is converted, never probed natively",
+        )
+        .await;
+    });
+
+    let gateway = anthropic_compaction_gateway(&upstream_url);
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&json!({
+            "model": "fixture-model",
+            "stream": true,
+            "instructions": "You are a coding agent running in the Codex CLI.",
+            "parallel_tool_calls": true,
+            "tools": [],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "fix main.py"}]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": patch
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "patch applied"
+                },
+                { "type": "compaction_trigger" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+
+    let events = sse_events(&bytes);
+    let completed = completed_response(&events);
+    let output = completed["output"].as_array().unwrap();
+    assert_eq!(
+        output.len(),
+        1,
+        "Codex installs the returned item as the whole history: {completed}"
+    );
+    assert_eq!(output[0]["type"], "compaction");
+    assert!(
+        output[0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(CAPSULE_PREFIX),
+        "{completed}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("Ship the compaction passthrough"),
+        "the summary reached the client in the clear: {}",
+        String::from_utf8_lossy(&bytes)
     );
 
     upstream.await.unwrap();

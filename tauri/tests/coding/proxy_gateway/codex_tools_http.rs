@@ -380,6 +380,112 @@ async fn responses_to_anthropic_function_only_long_name_roundtrips() {
 }
 
 #[tokio::test]
+async fn responses_to_anthropic_empty_tools_wraps_custom_tool_call_as_object() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = RunningGateway::new_for_api_format(
+        &upstream_url,
+        "custom",
+        BodyLogging::Disabled,
+        "anthropic",
+    );
+
+    let patch =
+        "*** Begin Patch\n*** Update File: main.py\n@@\n-print(1)\n+print(2)\n*** End Patch";
+    let reply_text = "Summary from the mocked Anthropic upstream.";
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_upstream(&listener).await;
+        let forwarded = read_mock_request(&mut socket, "/v1/messages").await;
+        assert!(
+            forwarded.get("tools").is_none(),
+            "empty tools must not be declared upstream: {forwarded}"
+        );
+        let tool_uses = forwarded["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_use")
+            .collect::<Vec<_>>();
+        assert_eq!(tool_uses.len(), 1, "{forwarded}");
+        assert_eq!(tool_uses[0]["name"], "apply_patch");
+        assert!(
+            tool_uses[0]["input"].is_object(),
+            "Anthropic tool_use.input must be an object: {}",
+            tool_uses[0]
+        );
+        assert_eq!(tool_uses[0]["input"], json!({"input": patch}));
+
+        let reply = json!({
+            "id": "msg_empty_tools",
+            "type": "message",
+            "role": "assistant",
+            "model": "fixture-model",
+            "content": [{"type": "text", "text": reply_text}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        write_mock_reply(&mut socket, 200, &serde_json::to_vec(&reply).unwrap(), false).await;
+    });
+
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&json!({
+            "model": "fixture-model",
+            "stream": false,
+            "tools": [],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "fix main.py"}]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": patch
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "patch applied"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Produce the continuation summary now."
+                    }]
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    upstream.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+
+    let text = body["output"]
+        .as_array()
+        .expect("responses output")
+        .iter()
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        text.contains(&reply_text),
+        "response text must reach Codex: {body}"
+    );
+}
+
+#[tokio::test]
 async fn responses_to_anthropic_sse_restores_codex_items() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let upstream_url = format!("http://{}", listener.local_addr().unwrap());

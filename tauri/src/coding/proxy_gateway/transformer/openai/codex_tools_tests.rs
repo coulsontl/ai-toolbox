@@ -332,7 +332,7 @@ fn history_rewrites_do_not_touch_nested_tool_output_payloads() {
 }
 
 #[test]
-fn request_predicates_cover_carriers_and_anthropic_custom() {
+fn request_predicates_cover_codex_carriers_and_empty_context_anthropic_rewrite() {
     let function_only = json!({
         "tools": [{
             "type": "function",
@@ -340,21 +340,12 @@ fn request_predicates_cover_carriers_and_anthropic_custom() {
             "parameters": {"type": "object"}
         }]
     });
-    // Anthropic has no custom-tool IR extension and owns long-name
-    // disambiguation, so every declared tool set uses the full context.
     assert!(!request_requires_codex_tool_context(&function_only));
-    assert!(request_requires_anthropic_codex_tool_context(
-        &function_only
-    ));
-
-    let empty_tools = json!({"tools": []});
-    assert!(!request_requires_anthropic_codex_tool_context(&empty_tools));
 
     let custom_only = json!({
         "tools": [{"type": "custom", "name": "apply_patch"}]
     });
     assert!(!request_requires_codex_tool_context(&custom_only));
-    assert!(request_requires_anthropic_codex_tool_context(&custom_only));
 
     let custom_with_carrier = json!({
         "tools": [{"type": "custom", "name": "apply_patch"}],
@@ -366,15 +357,11 @@ fn request_predicates_cover_carriers_and_anthropic_custom() {
         "tools": [{"type": "namespace", "name": "ns", "tools": []}]
     });
     assert!(request_requires_codex_tool_context(&namespace));
-    assert!(request_requires_anthropic_codex_tool_context(&namespace));
 
     let search_output = json!({
         "input": [{"type": "tool_search_output", "call_id": "c", "tools": []}]
     });
     assert!(request_requires_codex_tool_context(&search_output));
-    assert!(request_requires_anthropic_codex_tool_context(
-        &search_output
-    ));
 
     let search_call_only = json!({
         "input": [{
@@ -385,9 +372,84 @@ fn request_predicates_cover_carriers_and_anthropic_custom() {
         }]
     });
     assert!(!request_requires_codex_tool_context(&search_call_only));
-    assert!(request_requires_anthropic_codex_tool_context(
-        &search_call_only
-    ));
+
+    // Anthropic has no custom-tool IR extension, so even an empty context
+    // (tools: [] and no carriers) still rewrites history: custom calls become
+    // function calls with {"input": ...}, namespace names flatten, and long
+    // names are disambiguated. The Chat entry point keeps its no-op contract.
+    let empty_context = CodexToolContext::default();
+    assert!(empty_context.is_empty());
+    let long_name = format!("long_{}", "x".repeat(80));
+    let patch = "*** Begin Patch\n*** End Patch";
+    let original = json!({
+        "tools": [],
+        "input": [
+            {
+                "type": "custom_tool_call",
+                "call_id": "call_patch",
+                "name": "apply_patch",
+                "input": patch
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_patch",
+                "output": "patched"
+            },
+            {
+                "type": "custom_tool_call",
+                "call_id": "call_ns_custom",
+                "namespace": "ns",
+                "name": "write",
+                "input": "file body"
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_ns_fn",
+                "namespace": "ns",
+                "name": "run",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_long",
+                "name": long_name.clone(),
+                "arguments": "{}"
+            }
+        ]
+    });
+
+    let chat_noop = rewrite_responses_request_for_chat_context(original.clone(), &empty_context);
+    assert_eq!(chat_noop, original);
+
+    let rewritten = rewrite_responses_request_for_anthropic_context(original, &empty_context);
+    assert_eq!(rewritten["tools"], json!([]));
+    let input = rewritten["input"].as_array().expect("rewritten input");
+    assert_eq!(input[0]["type"], "function_call");
+    assert_eq!(input[0]["name"], "apply_patch");
+    assert!(input[0].get("namespace").is_none());
+    assert_eq!(
+        input[0]["arguments"],
+        serde_json::to_string(&json!({"input": patch})).unwrap()
+    );
+    assert_eq!(input[1]["type"], "function_call_output");
+    assert_eq!(input[1]["call_id"], "call_patch");
+    assert_eq!(input[1]["output"], "patched");
+
+    assert_eq!(input[2]["type"], "function_call");
+    assert_eq!(input[2]["name"], "ns__write");
+    assert!(input[2].get("namespace").is_none());
+    assert_eq!(
+        input[2]["arguments"],
+        serde_json::to_string(&json!({"input": "file body"})).unwrap()
+    );
+
+    assert_eq!(input[3]["type"], "function_call");
+    assert_eq!(input[3]["name"], "ns__run");
+
+    assert_eq!(input[4]["type"], "function_call");
+    let rewritten_long = input[4]["name"].as_str().expect("long name");
+    assert_eq!(rewritten_long, disambiguated_tool_name(&long_name, 0));
+    assert!(rewritten_long.len() <= CHAT_TOOL_NAME_MAX_LEN);
 }
 
 #[test]

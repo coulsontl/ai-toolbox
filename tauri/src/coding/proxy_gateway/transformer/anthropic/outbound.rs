@@ -2,6 +2,7 @@ use super::super::error::ProtocolConversionError;
 use super::super::llm::{Message, MessageContent, MessageContentPart, Request, ToolCall};
 use super::super::llm::{
     TOOL_TYPE_ANTHROPIC_NATIVE, TOOL_TYPE_ANTHROPIC_WEB_SEARCH, TOOL_TYPE_FUNCTION,
+    TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
 use super::super::shared::signature::{decode_signature_for, SignatureProvider};
 use super::super::shared::thinking_config::{
@@ -938,11 +939,28 @@ fn message_content_part_to_anthropic(part: &MessageContentPart) -> Option<Value>
 }
 
 fn tool_call_to_anthropic(tool_call: &ToolCall) -> Value {
+    // A Responses custom tool carries raw free-text input (for example an
+    // `apply_patch` body) that is not JSON. Anthropic `tool_use.input` must be
+    // a JSON object, so expose it under the same `input` field the wrapped tool
+    // declaration uses. Ordinary function calls keep their existing
+    // parse/repair/fallback contract through `tool_arguments_value`.
+    let tool_input = if tool_call.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL
+        || tool_call.response_custom_tool_call.is_some()
+    {
+        let raw_input = tool_call
+            .response_custom_tool_call
+            .as_ref()
+            .map(|custom| custom.input.as_str())
+            .unwrap_or(tool_call.function.arguments.as_str());
+        json!({ "input": raw_input })
+    } else {
+        tool_arguments_value(&tool_call.function.arguments)
+    };
     let mut value = json!({
         "type": "tool_use",
         "id": normalize_anthropic_tool_use_id(&tool_call.id),
         "name": tool_call.function.name,
-        "input": tool_arguments_value(&tool_call.function.arguments)
+        "input": tool_input
     });
     if let Some(cache_control) = &tool_call.cache_control {
         value["cache_control"] = cache_control.clone();
@@ -1026,6 +1044,79 @@ mod tests {
             "example.com"
         );
         assert_eq!(roundtripped["tools"][0]["user_location"]["country"], "US");
+    }
+
+    #[test]
+    fn tool_call_to_anthropic_wraps_responses_custom_tool_input_as_object() {
+        use super::super::super::llm::{FunctionCall, ResponseCustomToolCall};
+
+        let raw_input = "*** Begin Patch\n*** End Patch";
+        let custom_call = ToolCall {
+            id: "call_patch".to_string(),
+            tool_type: TOOL_TYPE_RESPONSES_CUSTOM_TOOL.to_string(),
+            function: FunctionCall {
+                name: "apply_patch".to_string(),
+                arguments: raw_input.to_string(),
+            },
+            response_custom_tool_call: Some(ResponseCustomToolCall {
+                call_id: "call_patch".to_string(),
+                name: "apply_patch".to_string(),
+                input: raw_input.to_string(),
+            }),
+            index: 0,
+            ..Default::default()
+        };
+
+        let block = tool_call_to_anthropic(&custom_call);
+        assert_eq!(block["type"], "tool_use");
+        assert_eq!(block["id"], "call_patch");
+        assert_eq!(block["name"], "apply_patch");
+        assert_eq!(block["input"], json!({"input": raw_input}));
+
+        // A custom tool type without the native record falls back to the raw
+        // function arguments, still wrapped so Anthropic receives an object.
+        let custom_without_native = ToolCall {
+            response_custom_tool_call: None,
+            ..custom_call
+        };
+        let fallback = tool_call_to_anthropic(&custom_without_native);
+        assert_eq!(fallback["input"], json!({"input": raw_input}));
+
+        // Ordinary function calls keep parse/repair/fallback semantics.
+        let malformed_function = ToolCall {
+            id: "call_read".to_string(),
+            tool_type: TOOL_TYPE_FUNCTION.to_string(),
+            function: FunctionCall {
+                name: "Read".to_string(),
+                arguments: "{\"path\":\"a\"".to_string(),
+            },
+            response_custom_tool_call: None,
+            index: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            tool_call_to_anthropic(&malformed_function)["input"],
+            json!("{\"path\":\"a\"")
+        );
+        let numeric_custom = ToolCall {
+            id: "call_numeric".to_string(),
+            tool_type: TOOL_TYPE_RESPONSES_CUSTOM_TOOL.to_string(),
+            function: FunctionCall {
+                name: "apply_patch".to_string(),
+                arguments: "123".to_string(),
+            },
+            response_custom_tool_call: Some(ResponseCustomToolCall {
+                call_id: "call_numeric".to_string(),
+                name: "apply_patch".to_string(),
+                input: "123".to_string(),
+            }),
+            index: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            tool_call_to_anthropic(&numeric_custom)["input"],
+            json!({"input": "123"})
+        );
     }
 
     #[test]
