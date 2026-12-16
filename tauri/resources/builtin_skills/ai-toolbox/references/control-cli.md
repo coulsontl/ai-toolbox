@@ -307,7 +307,7 @@ aitoolbox gateway settings [--json-body <path|->]
 ```bash
 aitoolbox route list
 aitoolbox route get <id|modelId>
-aitoolbox route create --model-id <modelId> [--display-name <name>] [--developer <vendor>] [--model-type chat|embedding|rerank|image] [--remark <text>] [--strategy default|adaptive|weighted_round_robin|failover] [--sticky-mode default|disabled|prefer_previous_channel] [--enabled true|false] [--json-body <path|->]
+aitoolbox route create --model-id <modelId> [--display-name <name>] [--developer <vendor>] [--model-type chat|embedding|rerank|image] [--remark <text>] [--strategy default|adaptive|weighted_round_robin|failover] [--sticky-mode default|disabled|prefer_previous_channel|prefer_previous_within_priority] [--enabled true|false] [--json-body <path|->]
 aitoolbox route update <id> [--model-id <modelId>] [--display-name <name>] [--developer <vendor>] [--model-type <type>] [--remark <text>] [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--enabled true|false] [--json-body <path|->]
 aitoolbox route enable <id>
 aitoolbox route disable <id>
@@ -350,6 +350,7 @@ aitoolbox route settings [--strategy <STRATEGY>] [--sticky-mode <MODE>] [--stick
   - `request_header.<Name>`：`eq` / `ne` / `contains` / `not_contains` / `start_with` / `end_with`，值必须是非空字符串；header 名大小写不敏感。
 - 条件里的敏感请求头（`request_header.Authorization`、`request_header.X-Api-Key`、`Cookie` 等由 `is_secret_header_name` 判定）在**所有** model-routes 响应中，其 `value` 一律替换为 `***`；普通头（如 `request_header.User-Agent`）保持明文。写入（create/update/import/set-when）只要 `when` 里出现 `***` 就在授权前直接 400——不能把 GET 的脱敏结果回写，保持原值应省略条件或显式重发。
 - `route settings` 不带任何参数时是 GET，返回 `loadBalancerStrategy` / `stickyMode` / `stickyTtlSecs` / `endpointUrl` / `gatewayRunning`；带 `--strategy`、`--sticky-mode`、`--sticky-ttl` 或 `--json-body` 时是 PUT 局部更新（未提供的字段保留）。`stickyTtlSecs` 必须是正整数，后端会 clamp 到 60–86400。
+- `--sticky-mode` 可选值：`disabled`（忽略粘性）、`prefer_previous_channel`（跨优先级把上次成功渠道置顶，全局默认）、`prefer_previous_within_priority`（仅在所属优先级内保持粘性，健康的高优先级渠道恢复后自动回切）；路由级还接受 `default` 表示继承全局策略。冷却渠道永远排在同请求所有健康渠道之后（跨优先级）。
 - 模型路由不维护独立价格副本：路由的 `modelCard` 只描述模型能力（上下文长度、模态、推理档位等）。查询或修改某模型的实际价格统一走 `aitoolbox pricing`（见 §2.11），不要在 route 记录里塞价格字段。
 - 把模型路由接到 CLI：`aitoolbox plugin link-cli model-router --json-body <path|->`，其中 `providerId` 为 `model-router`、`pluginSpec` 为 `builtin:model-router`。没有已启用且至少有一个当前可用 target 的路由时，`link-cli` 会报错。
 

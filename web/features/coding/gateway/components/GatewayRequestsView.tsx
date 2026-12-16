@@ -1080,12 +1080,20 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                             duration: formatDuration(attempt.duration_ms),
                           })
                       : null;
+                  const attemptErrorMessage = !attempt.success ? attempt.error_message : null;
                   return (
                     <div
                       key={`${attempt.provider_id ?? 'unknown'}-${index}`}
                       className={styles.attemptTimelineItem}
                     >
-                      <strong>{providerDisplayName(t, attempt.provider_id, attempt.provider_name)}</strong>
+                      <div className={styles.attemptTimelineHeader}>
+                        <strong>{providerDisplayName(t, attempt.provider_id, attempt.provider_name)}</strong>
+                        {attempt.sticky_hit === true && (
+                          <span className={styles.attemptStickyBadge}>
+                            {t('gateway.page.requests.attemptStickyHit')}
+                          </span>
+                        )}
+                      </div>
                       <small>
                         {t('gateway.page.requests.attemptDetail', {
                           index: index + 1,
@@ -1096,6 +1104,11 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                         })}
                       </small>
                       {attemptTimingText && <small>{attemptTimingText}</small>}
+                      {attemptErrorMessage?.trim() && (
+                        <small className={styles.attemptErrorMessage} title={attemptErrorMessage}>
+                          {attemptErrorMessage}
+                        </small>
+                      )}
                     </div>
                   );
                 })}

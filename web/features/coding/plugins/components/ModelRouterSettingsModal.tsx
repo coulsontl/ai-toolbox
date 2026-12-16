@@ -114,6 +114,10 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
       value: 'prefer_previous_channel',
       label: t('plugins.routes.sticky.preferPreviousChannelOption'),
     },
+    {
+      value: 'prefer_previous_within_priority',
+      label: t('plugins.routes.sticky.preferPreviousWithinPriorityOption'),
+    },
     { value: 'disabled', label: t('plugins.routes.sticky.disabled') },
   ], [t]);
 
@@ -180,7 +184,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
     <Modal
       open={open}
       title={t('plugins.routes.settings.title')}
-      width={520}
+      width={620}
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
@@ -266,6 +270,7 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
             <div className={modalStyles.formControl}>
               <Select<ModelRouterDefaultStickyMode>
                 className={styles.selectWide}
+                popupMatchSelectWidth={false}
                 value={stickyMode}
                 options={stickyOptions}
                 onChange={setStickyMode}

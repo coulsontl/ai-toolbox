@@ -525,6 +525,37 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+
+  .attemptErrorMessage {
+    color: var(--color-status-error);
+  }
+}
+
+.attemptTimelineHeader {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+
+  strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.attemptStickyBadge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 28%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+  color: var(--color-primary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .detailStack {

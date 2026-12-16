@@ -311,6 +311,100 @@ fn setup_with_settings(
     (dir, db, context)
 }
 
+fn setup_with_paths(
+    rows: Vec<PluginProviderRow>,
+    configure: impl FnOnce(&mut ProxyGatewaySettings),
+) -> (tempfile::TempDir, SqliteDbState, GatewayRuntimeContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            DbTable::Settings,
+            "app",
+            &json!({"proxy_mode": "direct"}),
+        )
+    })
+    .expect("save app settings");
+    let manager = crate::plugins::PluginManager::new(db.clone(), dir.path().join("app-data"));
+    manager.gateway().seed_provider_rows_for_test(rows);
+    let mut settings = ProxyGatewaySettings {
+        request_log_enabled: false,
+        metrics_enabled: false,
+        ..ProxyGatewaySettings::default()
+    };
+    configure(&mut settings);
+    let paths = crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(dir.path());
+    let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths))
+        .with_plugin_manager(manager);
+    (dir, db, context)
+}
+
+fn install_route_with_sticky_mode(
+    db: &SqliteDbState,
+    model_id: &str,
+    strategy: &str,
+    sticky_mode: &str,
+    targets: Vec<ModelRouteTargetInput>,
+) -> PluginModelRouteRecord {
+    let mut input = PluginModelRouteUpsertInput {
+        model_id: model_id.to_string(),
+        targets: Some(targets),
+        ..PluginModelRouteUpsertInput::default()
+    };
+    input.load_balancer_strategy = Some(strategy.to_string());
+    input.sticky_mode = Some(sticky_mode.to_string());
+    upsert_model_route(db, input).expect("install model route")
+}
+
+fn gateway_backend_error_body() -> DebugHttpResponse {
+    json_response(
+        502,
+        "Bad Gateway",
+        json!({"error": {"message": "upstream overloaded"}}),
+        "test",
+        None,
+        "simulated upstream 502",
+    )
+}
+
+fn record_observability(
+    context: &GatewayRuntimeContext,
+    request: &DebugHttpRequest,
+    response: &DebugHttpResponse,
+) {
+    let started_at = chrono::Utc::now();
+    let ended_at = chrono::Utc::now();
+    super::observability::record_gateway_observability(
+        request,
+        response,
+        context,
+        started_at,
+        ended_at,
+    );
+}
+
+fn read_only_request_detail(
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+) -> crate::coding::proxy_gateway::types::GatewayRequestLogDetail {
+    let logs = crate::coding::proxy_gateway::usage_stats::request_logs(
+        db,
+        &crate::coding::proxy_gateway::types::GatewayRequestLogFilters::default(),
+        0,
+        10,
+        true,
+    )
+    .expect("request logs");
+    let item = logs.data.first().expect("request log row");
+    crate::coding::proxy_gateway::request_log::get_request_log_detail(
+        context.paths.as_ref().expect("gateway paths"),
+        &item.trace_id,
+    )
+    .expect("read request detail")
+    .expect("jsonl request detail")
+}
+
 /// A direct custom channel pointing at the mock upstream.
 fn create_test_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
     custom_channels::create_custom_channel(
@@ -2935,5 +3029,443 @@ fn model_router_sticky_session_moves_off_a_target_whose_model_was_removed() {
             "channel-b".to_string(),
             "channel-b".to_string(),
         ]
+    );
+}
+
+// ---- failover attempt observability ----------------------------------------
+
+#[test]
+fn model_router_failover_records_failed_and_successful_attempts() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(gateway_backend_error_body())
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert!(response.failover);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 2);
+
+    let failed = &response.provider_attempts[0];
+    assert_eq!(failed.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(failed.status_code, Some(502));
+    assert!(!failed.success);
+    assert_eq!(failed.error_category.as_deref(), Some("upstream_5xx"));
+    assert!(
+        failed
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("upstream overloaded"),
+        "the upstream error message is surfaced: {:?}",
+        failed.error_message
+    );
+    assert_eq!(failed.attempt_count, 1);
+    assert_eq!(failed.total_attempt_count, 1);
+    assert!(failed.started_at.is_some());
+    assert!(failed.duration_ms.is_some());
+    assert_eq!(failed.sticky_hit, None);
+
+    let succeeded = &response.provider_attempts[1];
+    assert_eq!(succeeded.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(succeeded.status_code, Some(200));
+    assert!(succeeded.success);
+    assert_eq!(succeeded.error_category, None);
+    assert_eq!(succeeded.attempt_count, 1);
+    assert_eq!(succeeded.total_attempt_count, 2);
+    assert_eq!(succeeded.sticky_hit, None);
+}
+
+#[test]
+fn model_router_failover_attempts_persist_to_jsonl_detail() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![provider_row("channel-a"), provider_row("channel-b")],
+        |settings| {
+            settings.request_log_enabled = true;
+            settings.store_request_body = true;
+            settings.store_response_body = true;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(gateway_backend_error_body())
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let request = chat_request(Some("session-jsonl"));
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 200);
+    record_observability(&context, &request, &response);
+
+    let detail = read_only_request_detail(&db, &context);
+    assert_eq!(detail.summary.attempt_count, 1);
+    assert_eq!(detail.summary.total_attempt_count, 2);
+    assert!(detail.summary.failover);
+    assert_eq!(detail.provider_attempts.len(), 2);
+    assert_eq!(
+        detail.provider_attempts[0].error_category.as_deref(),
+        Some("upstream_5xx")
+    );
+    assert!(detail.provider_attempts[0]
+        .error_message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("upstream overloaded"));
+    assert_eq!(detail.provider_attempts[0].sticky_hit, None);
+    assert_eq!(detail.provider_attempts[0].total_attempt_count, 1);
+    assert!(detail.provider_attempts[1].success);
+    assert_eq!(detail.provider_attempts[1].status_code, Some(200));
+    assert_eq!(detail.provider_attempts[1].total_attempt_count, 2);
+}
+
+#[test]
+fn model_router_sticky_hit_is_recorded_on_the_attempt() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![provider_row("channel-a"), provider_row("channel-b")],
+        |settings| {
+            settings.request_log_enabled = true;
+            settings.store_request_body = true;
+            settings.store_response_body = true;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let first = send_chat(&context, Some("sticky-hit-session"));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(first.provider_attempts[0].sticky_hit, None);
+
+    let request = chat_request(Some("sticky-hit-session"));
+    let second = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(second.status_code, 200);
+    assert_eq!(second.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(second.attempt_count, 1);
+    assert_eq!(second.provider_attempts.len(), 1);
+    assert_eq!(second.provider_attempts[0].sticky_hit, Some(true));
+
+    record_observability(&context, &request, &second);
+    let detail = read_only_request_detail(&db, &context);
+    assert_eq!(detail.provider_attempts.len(), 1);
+    assert_eq!(detail.provider_attempts[0].sticky_hit, Some(true));
+}
+
+#[test]
+fn model_router_transport_failure_then_success_records_both_attempts() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Err((
+                        "channel-a connection refused".to_string(),
+                        GatewayFailureKind::Connection,
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 2);
+
+    let failed = &response.provider_attempts[0];
+    assert_eq!(failed.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(failed.status_code, Some(502));
+    assert!(!failed.success);
+    assert_eq!(failed.error_category.as_deref(), Some("connection"));
+    assert!(failed
+        .error_message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("channel-a connection refused"));
+    assert_eq!(failed.attempt_count, 1);
+    assert_eq!(failed.total_attempt_count, 1);
+
+    let succeeded = &response.provider_attempts[1];
+    assert_eq!(succeeded.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(succeeded.status_code, Some(200));
+    assert!(succeeded.success);
+    assert_eq!(succeeded.attempt_count, 1);
+    assert_eq!(succeeded.total_attempt_count, 2);
+}
+
+#[test]
+fn model_router_all_targets_failing_returns_every_attempt() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        move |_provider_id, _upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(gateway_backend_error_body()) })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 502);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert!(response.provider_attempts.iter().all(|attempt| !attempt.success));
+    assert_eq!(response.provider_attempts[0].provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.provider_attempts[0].total_attempt_count, 1);
+    assert_eq!(response.provider_attempts[1].provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.provider_attempts[1].total_attempt_count, 2);
+}
+
+#[test]
+fn model_router_prefer_previous_within_priority_returns_to_the_primary_when_healthy() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route_with_sticky_mode(
+        &db,
+        "smart-model",
+        "failover",
+        "prefer_previous_within_priority",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let a_failures = Arc::new(AtomicUsize::new(0));
+    let counter = a_failures.clone();
+    let _guard = install_test_sender(move |provider_id, upstream_model_id, _protocol, _base_url| {
+        log.lock().unwrap().push(provider_id.clone());
+        let fail_once = provider_id == "channel-a"
+            && counter.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if fail_once {
+                Ok(gateway_backend_error_body())
+            } else {
+                Ok(ok_response(&provider_id, &upstream_model_id))
+            }
+        })
+    });
+
+    let first = send_chat(&context, Some("sticky-return-session"));
+    assert_eq!(first.status_code, 200);
+    assert_eq!(first.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(first.attempt_count, 2);
+
+    let second = send_chat(&context, Some("sticky-return-session"));
+    assert_eq!(second.status_code, 200);
+    assert_eq!(
+        second.provider_id.as_deref(),
+        Some("channel-a"),
+        "a healthy primary should win back over the sticky lower-priority backup"
+    );
+    assert_eq!(second.attempt_count, 1);
+    assert!(!second.failover);
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec![
+            "channel-a".to_string(),
+            "channel-b".to_string(),
+            "channel-a".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn model_router_cooling_primary_is_skipped_for_a_healthy_lower_priority_channel() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![provider_row("channel-a"), provider_row("channel-b")],
+        |settings| {
+            // Two 502s (2 points each) must enter cooling so the regression
+            // exercises the cross-priority ordering.
+            settings.model_failure_score_threshold = 4;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempted.clone();
+    let _guard = install_test_sender(move |provider_id, upstream_model_id, _protocol, _base_url| {
+        log.lock().unwrap().push(provider_id.clone());
+        Box::pin(async move {
+            if provider_id == "channel-a" {
+                Ok(gateway_backend_error_body())
+            } else {
+                Ok(ok_response(&provider_id, &upstream_model_id))
+            }
+        })
+    });
+
+    for _ in 0..2 {
+        let response = send_chat(&context, None);
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+        assert_eq!(response.attempt_count, 2);
+    }
+
+    let response = send_chat(&context, Some("fresh-session-after-cooling"));
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(
+        response.attempt_count, 1,
+        "the cooling primary must not be contacted when a healthy lower-priority channel exists"
+    );
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert_eq!(response.provider_attempts[0].sticky_hit, None);
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec![
+            "channel-a".to_string(),
+            "channel-b".to_string(),
+            "channel-a".to_string(),
+            "channel-b".to_string(),
+            "channel-b".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn model_router_channel_resolve_failure_counts_as_attempt_and_marks_failover() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-b")]);
+    let missing_channel = ModelRouteTargetInput {
+        id: Some("target-missing".to_string()),
+        plugin_spec: Some("builtin:custom-channel".to_string()),
+        provider_id: "custom-missing-channel".to_string(),
+        target_model: "vendor-model".to_string(),
+        priority: Some(0),
+        weight: Some(100),
+        ..ModelRouteTargetInput::default()
+    };
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            missing_channel.clone(),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let _guard = install_test_sender(
+        |provider_id, upstream_model_id, _protocol, _base_url| {
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert!(response.failover, "a skipped resolve is still a failover attempt");
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 2);
+
+    let failed = &response.provider_attempts[0];
+    assert_eq!(
+        failed.provider_id.as_deref(),
+        Some("custom-missing-channel")
+    );
+    assert_eq!(
+        failed.error_category.as_deref(),
+        Some("channel_resolve_failed")
+    );
+    assert!(!failed.success);
+    assert_eq!(failed.status_code, None);
+    assert_eq!(failed.attempt_count, 1);
+    assert_eq!(failed.total_attempt_count, 1);
+    assert!(failed
+        .error_message
+        .as_deref()
+        .is_some_and(|message| !message.trim().is_empty()));
+
+    let succeeded = &response.provider_attempts[1];
+    assert_eq!(succeeded.provider_id.as_deref(), Some("channel-b"));
+    assert!(succeeded.success);
+    assert_eq!(succeeded.attempt_count, 1);
+    assert_eq!(succeeded.total_attempt_count, 2);
+
+    let (_dir2, db2, context2) = setup(Vec::new());
+    install_route(&db2, "smart-model", "failover", vec![missing_channel]);
+    let response = send_chat(&context2, None);
+    assert_eq!(response.status_code, 502);
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert_eq!(response.provider_attempts[0].total_attempt_count, 1);
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("channel_resolve_failed")
     );
 }

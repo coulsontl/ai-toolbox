@@ -616,6 +616,7 @@
         "transportHint": "The transport this request actually used. A refused or downgraded handshake did not use WebSocket.",
         "attemptTiming": "Start {{start}} · took {{duration}}",
         "attemptTimingWithWait": "Start {{start}} · took {{duration}} · waited {{wait}}",
+        "attemptStickyHit": "Session sticky",
         "livePhase": {
           "connecting": "Connecting",
           "waiting": "Waiting",
@@ -7979,7 +7980,9 @@
         "default": "Follow global default",
         "disabled": "Off",
         "preferPreviousChannel": "Prefer last successful channel",
-        "preferPreviousChannelOption": "On (prefer last successful channel)"
+        "preferPreviousChannelOption": "On (prefer last successful channel)",
+        "preferPreviousWithinPriority": "Same-priority sticky",
+        "preferPreviousWithinPriorityOption": "Same priority only (return to primary when healthy)"
       },
       "channels": {
         "countTooltip": "{{enabled}} enabled of {{total}} rules"
@@ -8034,7 +8037,7 @@
         "strategy": "Load balancing",
         "sticky": "Session stickiness",
         "strategyHelp": "**Follow global default** uses the value from Default routing settings.\n\n- **Adaptive**: pick an upstream from recent success rate and latency.\n- **Weighted round-robin**: split traffic by a fixed weight ratio.\n- **Priority failover**: prefer lower priority numbers and fall back only when they are unavailable.",
-        "stickyHelp": "When **on**, a session prefers the channel that last succeeded, reducing context drift.\n\n- When **off**, every request picks an upstream independently.\n- Stickiness only affects channel choice, not priority.",
+        "stickyHelp": "**Follow global default** uses the mode from Default routing settings.\n\n- **Prefer last successful channel**: keep using the last successful channel across priorities to maximize Prompt cache hits; after failing over to a backup channel, the session stays on the backup until stickiness expires or that channel cools down.\n- **Same-priority sticky**: keep stickiness only within the same priority; once a higher-priority primary channel is healthy again (or its cooldown ends), the next request automatically returns to the primary.\n- **Off**: each request independently selects a route by priority and load-balancing strategy.",
         "targetsTitle": "Upstream orchestration",
         "targetsHint": "Priority starts at 0; lower numbers win. Within one priority, traffic is split by weight.",
         "targetChannel": "Channel",
@@ -8217,7 +8220,7 @@
         "ttlRange": "Sticky TTL must be between 60 and 86400 seconds",
         "ttlHelp": "Applies only when session stickiness is on. Stored in seconds; allowed range 60–86400.",
         "strategyHelp": "Routes without their own strategy use this load-balancing policy.\n\n- **Adaptive**: success rate and latency.\n- **Weighted round-robin**: fixed weight ratio.\n- **Priority failover**: fall back by priority.",
-        "stickyHelp": "Routes without their own stickiness mode use this policy.\n\n- **Prefer last successful channel**: keep a session on its previous channel.\n- **Off**: choose per request.",
+        "stickyHelp": "Routes without their own stickiness mode use this policy.\n\n- **Prefer last successful channel**: keep using the last successful channel across priorities to maximize Prompt cache hits; after failing over to a backup channel, the session stays on the backup until stickiness expires or that channel cools down.\n- **Same-priority sticky**: keep stickiness only within the same priority; once a higher-priority primary channel is healthy again (or its cooldown ends), the next request automatically returns to the primary.\n- **Off**: each request independently selects a route by priority and load-balancing strategy.",
         "quick15": "15 min",
         "quick30": "30 min",
         "quick60": "1 hour",

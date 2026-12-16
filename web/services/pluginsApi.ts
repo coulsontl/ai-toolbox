@@ -989,12 +989,14 @@ export type ModelRouterDefaultLoadBalancerStrategy =
 export type ModelRouteStickyMode =
   | 'default'
   | 'disabled'
-  | 'prefer_previous_channel';
+  | 'prefer_previous_channel'
+  | 'prefer_previous_within_priority';
 
 /** Session stickiness the router falls back to when a route says `default`. */
 export type ModelRouterDefaultStickyMode =
   | 'disabled'
-  | 'prefer_previous_channel';
+  | 'prefer_previous_channel'
+  | 'prefer_previous_within_priority';
 
 /** How the conditions under one upstream rule combine. */
 export type ModelRouteConditionLogic = 'and' | 'or';

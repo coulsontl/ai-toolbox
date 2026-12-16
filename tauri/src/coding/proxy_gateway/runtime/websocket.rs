@@ -576,6 +576,7 @@ pub(super) async fn handle_upgrade_with_limit(
                 started_at: Some(attempt_started_at),
                 duration_ms: Some(upstream::duration_millis(attempt_started.elapsed())),
                 retry_wait_ms: attempt_retry_wait.map(upstream::duration_millis),
+                sticky_hit: None,
             });
             match connected {
                 Ok((upstream_socket, upstream_headers, upstream_url)) => {
@@ -1115,6 +1116,7 @@ impl PendingTurn {
             started_at: Some(self.started_at),
             duration_ms: Some(upstream::duration_millis(self.started.elapsed())),
             retry_wait_ms: None,
+            sticky_hit: None,
         }];
         // `finish` consumes the turn, so a completed WebSocket turn notifies at
         // most once, matching the HTTP path. Skipped/blocked turns have no

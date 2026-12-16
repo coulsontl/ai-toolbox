@@ -575,6 +575,10 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
       value: 'prefer_previous_channel',
       label: t('plugins.routes.sticky.preferPreviousChannelOption'),
     },
+    {
+      value: 'prefer_previous_within_priority',
+      label: t('plugins.routes.sticky.preferPreviousWithinPriorityOption'),
+    },
     { value: 'disabled', label: t('plugins.routes.sticky.disabled') },
   ], [t]);
 
@@ -857,6 +861,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
               </span>
               <Select<ModelRouteStickyMode>
                 className={styles.selectFull}
+                popupMatchSelectWidth={false}
                 value={stickyMode}
                 options={stickyOptions}
                 onChange={setStickyMode}

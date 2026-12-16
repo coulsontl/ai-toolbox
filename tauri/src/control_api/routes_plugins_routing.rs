@@ -1995,6 +1995,45 @@ mod tests {
     }
 
     #[test]
+    fn prefer_previous_within_priority_sticky_mode_passes_route_and_settings_updates() {
+        let current = PluginModelRouterSettings {
+            load_balancer_strategy: "adaptive".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: 1800,
+            endpoint_url: "http://127.0.0.1:37123/plugin/model-router/v1".to_string(),
+            gateway_running: true,
+        };
+        let input = parse_router_settings_input(
+            &current,
+            &json!({"stickyMode": "prefer_previous_within_priority"}),
+        )
+        .unwrap();
+        assert_eq!(input.sticky_mode, "prefer_previous_within_priority");
+
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let create = json!({
+            "modelId": "sticky-within-priority-model",
+            "stickyMode": "prefer_previous_within_priority",
+            "targets": [{
+                "providerId": "channel-a",
+                "targetModel": "vendor-a",
+            }],
+        });
+        let input: PluginModelRouteUpsertInput = parse_json_input(&create, "model route").unwrap();
+        let created = model_router::upsert_model_route(&db, input).unwrap();
+        assert_eq!(created.sticky_mode, "prefer_previous_within_priority");
+
+        let update = json!({
+            "id": created.id,
+            "modelId": created.model_id,
+            "stickyMode": "prefer_previous_within_priority",
+        });
+        let input: PluginModelRouteUpsertInput = parse_json_input(&update, "model route").unwrap();
+        let updated = model_router::upsert_model_route(&db, input).unwrap();
+        assert_eq!(updated.sticky_mode, "prefer_previous_within_priority");
+    }
+
+    #[test]
     fn model_route_create_requires_a_model_id_and_no_id() {
         let error = serde_json::from_value::<PluginModelRouteUpsertInput>(json!({
             "id": "route-1",

@@ -1092,25 +1092,37 @@ fn emit_failover_event_if_needed(
     previous_response: Option<&DebugHttpResponse>,
     response: &DebugHttpResponse,
 ) {
+    let previous_provider = previous_response.and_then(|previous| {
+        previous
+            .provider_id
+            .clone()
+            .map(|provider_id| (provider_id, previous.provider_name.clone()))
+    });
+    emit_failover_event(context, cli_key, previous_provider, response);
+}
+
+fn emit_failover_event(
+    context: &GatewayRuntimeContext,
+    cli_key: GatewayCliKey,
+    previous_provider: Option<(String, Option<String>)>,
+    response: &DebugHttpResponse,
+) {
     if !response.failover {
         return;
     }
     let Some(app_handle) = context.app_handle.as_ref() else {
         return;
     };
-    let Some(previous_response) = previous_response else {
+    let Some((from_provider_id, from_provider_name)) = previous_provider else {
         return;
     };
-    let (Some(from_provider_id), Some(to_provider_id)) = (
-        previous_response.provider_id.clone(),
-        response.provider_id.clone(),
-    ) else {
+    let Some(to_provider_id) = response.provider_id.clone() else {
         return;
     };
     let payload = GatewayFailoverEvent {
         cli_key,
         from_provider_id,
-        from_provider_name: previous_response.provider_name.clone(),
+        from_provider_name,
         to_provider_id,
         to_provider_name: response.provider_name.clone(),
     };
@@ -4636,7 +4648,7 @@ async fn forward_model_router_targets(
                 None => true,
             }
     });
-    let targets = manager.model_router().select_targets_matching(
+    let targets = manager.model_router().select_targets_matching_with_meta(
         &route_record,
         &policy,
         session_key.as_deref(),
@@ -4706,16 +4718,17 @@ async fn forward_model_router_targets(
     let raw_request_path = request.path.split('?').next().unwrap_or_default();
     let wants_count_tokens = raw_request_path.ends_with("/count_tokens");
 
-    enum ModelRouterFailure {
-        Transport(UpstreamProvider, String, GatewayForwardError),
-        Http(DebugHttpResponse),
-    }
-
     let mut attempt_count = 0_u32;
-    let mut last_failure: Option<ModelRouterFailure> = None;
+    let mut provider_attempts: Vec<GatewayProviderAttempt> = Vec::new();
+    let mut last_failure_response: Option<DebugHttpResponse> = None;
+    let mut last_failure_provider: Option<(String, Option<String>)> = None;
     let mut unsupported_count_tokens: Option<(String, AiProtocol)> = None;
-    for target in targets {
+    for selected in targets {
+        let target = selected.target;
+        let sticky_hit = selected.sticky_hit.then_some(true);
         let plugin_spec = target.plugin_spec.trim();
+        let resolve_started_at = Utc::now();
+        let resolve_started = Instant::now();
         let endpoint = match custom_channels::resolve_channel_endpoint(
             Some(manager),
             db,
@@ -4728,8 +4741,33 @@ async fn forward_model_router_targets(
         .await
         {
             Ok(endpoint) => endpoint,
-            Err(_) => {
+            Err(error) => {
+                attempt_count += 1;
                 manager.model_router().record_failure(&target.id);
+                let error_message = sanitize_attempt_error_text(context, &error);
+                log::warn!(
+                    "Model route target '{}' (channel '{}', model '{}') failed to resolve its channel: {}",
+                    target.id,
+                    target.provider_id,
+                    target.target_model,
+                    error_message,
+                );
+                provider_attempts.push(GatewayProviderAttempt {
+                    provider_id: Some(target.provider_id.clone()),
+                    provider_name: None,
+                    upstream_model_id: Some(target.target_model.clone()),
+                    status_code: None,
+                    success: false,
+                    error_category: Some("channel_resolve_failed".to_string()),
+                    error_message: Some(error_message),
+                    attempt_count: 1,
+                    total_attempt_count: attempt_count,
+                    started_at: Some(resolve_started_at),
+                    duration_ms: Some(duration_millis(resolve_started.elapsed())),
+                    retry_wait_ms: None,
+                    sticky_hit,
+                });
+                last_failure_provider = Some((target.provider_id.clone(), None));
                 if let Some(live) = live {
                     live.note_retrying();
                 }
@@ -4817,6 +4855,8 @@ async fn forward_model_router_targets(
             );
         }
         manager.model_router().record_attempt(&target.id);
+        let attempt_started_at = Utc::now();
+        let attempt_started = Instant::now();
         let result = send_model_router_target_request(
             context,
             request,
@@ -4842,27 +4882,58 @@ async fn forward_model_router_targets(
                 // Keep the client's original spelling (`[1m]` included) so the
                 // Anthropic response rewrite echoes what Claude Code asked for.
                 response.requested_model = Some(requested_model.clone());
-                response.upstream_model_id = Some(upstream_model_id);
+                response.upstream_model_id = Some(upstream_model_id.clone());
                 response.attempt_count = attempt_count;
-                response.provider_attempt_count = attempt_count;
+                response.provider_attempt_count = 1;
                 response.failover = attempt_count > 1;
+                let timing = AttemptTiming::finish(attempt_started_at, attempt_started, None);
                 if let Some(failure_kind) = classify_status_failure(response.status_code) {
                     let category = model_health::classify_failure(failure_kind).category;
                     response.error_category = Some(category.to_string());
                     manager.model_router().record_failure(&target.id);
                     let changed = record_health_failure(context, &health_key, failure_kind);
                     save_health_registry_if_needed(context, changed);
+                    let error_message = extract_attempt_error_summary(&response, context);
+                    provider_attempts.push(GatewayProviderAttempt {
+                        provider_id: Some(provider.id.clone()),
+                        provider_name: Some(provider.name.clone()),
+                        upstream_model_id: Some(upstream_model_id.clone()),
+                        status_code: Some(response.status_code),
+                        success: false,
+                        error_category: response.error_category.clone(),
+                        error_message: error_message.clone(),
+                        attempt_count: 1,
+                        total_attempt_count: attempt_count,
+                        started_at: Some(timing.started_at),
+                        duration_ms: Some(timing.duration_ms),
+                        retry_wait_ms: timing.retry_wait_ms,
+                        sticky_hit,
+                    });
                     if should_retry_status_or_kind(
                         Some(response.status_code),
                         failure_kind,
                         &retryable_status_codes,
                     ) {
-                        last_failure = Some(ModelRouterFailure::Http(response));
+                        log::warn!(
+                            "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed with status {} ({}): {}",
+                            route_record.model_id,
+                            target.id,
+                            provider.id,
+                            provider.name,
+                            upstream_model_id,
+                            response.status_code,
+                            category,
+                            error_message.as_deref().unwrap_or("no upstream error message"),
+                        );
+                        last_failure_provider =
+                            Some((provider.id.clone(), Some(provider.name.clone())));
+                        last_failure_response = Some(response);
                         if let Some(live) = live {
                             live.note_retrying();
                         }
                         continue;
                     }
+                    response.provider_attempts = provider_attempts;
                     return response;
                 }
                 manager.model_router().record_success(
@@ -4873,6 +4944,28 @@ async fn forward_model_router_targets(
                 );
                 let changed = record_health_success(context, &health_key);
                 save_health_registry_if_needed(context, changed);
+                emit_failover_event(
+                    context,
+                    route.cli_key,
+                    last_failure_provider.clone(),
+                    &response,
+                );
+                provider_attempts.push(GatewayProviderAttempt {
+                    provider_id: Some(provider.id.clone()),
+                    provider_name: Some(provider.name.clone()),
+                    upstream_model_id: Some(upstream_model_id.clone()),
+                    status_code: Some(response.status_code),
+                    success: true,
+                    error_category: None,
+                    error_message: None,
+                    attempt_count: 1,
+                    total_attempt_count: attempt_count,
+                    started_at: Some(timing.started_at),
+                    duration_ms: Some(timing.duration_ms),
+                    retry_wait_ms: timing.retry_wait_ms,
+                    sticky_hit,
+                });
+                response.provider_attempts = provider_attempts;
                 return response;
             }
             Err(error)
@@ -4881,25 +4974,87 @@ async fn forward_model_router_targets(
                     GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
                 ) =>
             {
-                return local_request_schema_failure_response(
+                let category = if error.message.starts_with("privacy_") {
+                    "privacy_request_blocked"
+                } else {
+                    "request_schema"
+                };
+                let error_message = sanitize_attempt_error_text(context, &error.message);
+                let timing = AttemptTiming::finish(attempt_started_at, attempt_started, None);
+                provider_attempts.push(GatewayProviderAttempt {
+                    provider_id: Some(provider.id.clone()),
+                    provider_name: Some(provider.name.clone()),
+                    upstream_model_id: Some(upstream_model_id.clone()),
+                    status_code: Some(400),
+                    success: false,
+                    error_category: Some(category.to_string()),
+                    error_message: Some(error_message),
+                    attempt_count: 1,
+                    total_attempt_count: attempt_count,
+                    started_at: Some(timing.started_at),
+                    duration_ms: Some(timing.duration_ms),
+                    retry_wait_ms: timing.retry_wait_ms,
+                    sticky_hit,
+                });
+                let mut response = local_request_schema_failure_response(
                     route,
                     &provider,
                     &requested_model,
                     &upstream_model_id,
                     error,
                     attempt_count,
-                    attempt_count,
+                    1,
                     attempt_count > 1,
                 );
+                response.provider_attempts = provider_attempts;
+                return response;
             }
             Err(error) => {
                 manager.model_router().record_failure(&target.id);
                 let changed = record_health_failure(context, &health_key, error.kind);
                 save_health_registry_if_needed(context, changed);
-                last_failure = Some(ModelRouterFailure::Transport(
-                    provider,
+                let category = model_health::classify_failure(error.kind).category;
+                let raw_message = error
+                    .upstream_response_body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+                    .and_then(|value| json_error_message(&value))
+                    .unwrap_or_else(|| error.message.clone());
+                let error_message = sanitize_attempt_error_text(context, &raw_message);
+                let timing = AttemptTiming::finish(attempt_started_at, attempt_started, None);
+                provider_attempts.push(GatewayProviderAttempt {
+                    provider_id: Some(provider.id.clone()),
+                    provider_name: Some(provider.name.clone()),
+                    upstream_model_id: Some(upstream_model_id.clone()),
+                    status_code: Some(502),
+                    success: false,
+                    error_category: Some(category.to_string()),
+                    error_message: Some(error_message.clone()),
+                    attempt_count: 1,
+                    total_attempt_count: attempt_count,
+                    started_at: Some(timing.started_at),
+                    duration_ms: Some(timing.duration_ms),
+                    retry_wait_ms: timing.retry_wait_ms,
+                    sticky_hit,
+                });
+                log::warn!(
+                    "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed before a response was available ({}): {}",
+                    route_record.model_id,
+                    target.id,
+                    provider.id,
+                    provider.name,
                     upstream_model_id,
+                    category,
+                    error_message,
+                );
+                last_failure_provider = Some((provider.id.clone(), Some(provider.name.clone())));
+                last_failure_response = Some(model_router_transport_failure_response(
+                    route,
+                    &provider,
+                    &requested_model,
+                    &upstream_model_id,
                     error,
+                    category,
                 ));
                 if let Some(live) = live {
                     live.note_retrying();
@@ -4908,68 +5063,45 @@ async fn forward_model_router_targets(
         }
     }
 
-    match last_failure {
-        Some(ModelRouterFailure::Http(mut response)) => {
-            response.requested_model = Some(requested_model.clone());
-            response.attempt_count = attempt_count;
-            response.provider_attempt_count = attempt_count;
-            response.failover = attempt_count > 1;
-            // The response already carries the metadata from the success path;
-            // re-applying keeps both `last_failure` arms explicit.
-            apply_billing_meta(&mut response);
-            response
-        }
-        Some(ModelRouterFailure::Transport(provider, upstream_model_id, error)) => {
-            let category = model_health::classify_failure(error.kind).category;
-            let mut response = json_response(
-                502,
-                "Bad Gateway",
-                json!({
-                    "error": "upstream_forward_failed",
-                    "message": error.message,
-                }),
-                route.route_name,
-                None,
-                "every model route channel failed before a response was available",
-            );
-            response.cli_key = Some(route.cli_key);
-            response.provider_id = Some(provider.id.clone());
-            response.provider_name = Some(provider.name.clone());
-            response.requested_model = Some(requested_model.clone());
-            response.upstream_model_id = Some(upstream_model_id);
-            response.upstream_request_body = error.upstream_request_body;
-            response.target_protocol = Some(provider.target_protocol);
-            response.upstream_response_body = error.upstream_response_body;
-            response.upstream_response_body_bytes = error.upstream_response_body_bytes;
-            response.error_category = Some(category.to_string());
-            response.attempt_count = attempt_count;
-            response.provider_attempt_count = attempt_count;
-            response.failover = attempt_count > 1;
-            apply_billing_meta(&mut response);
-            response
-        }
-        None => {
-            if let Some((provider_id, protocol)) = unsupported_count_tokens {
-                plugin_failure_response(
-                    route,
-                    501,
-                    "unsupported_endpoint",
-                    &format!(
-                        "Model route target '{}' uses {} protocol and does not support /v1/messages/count_tokens.",
-                        provider_id,
-                        protocol.as_str()
-                    ),
-                )
-            } else {
-                plugin_failure_response(
-                    route,
-                    502,
-                    "model_router_targets_unavailable",
-                    "No model route channel could be resolved for this request",
-                )
-            }
-        }
+    if let Some(mut response) = last_failure_response {
+        response.requested_model = Some(requested_model.clone());
+        response.attempt_count = attempt_count;
+        response.provider_attempt_count = 1;
+        response.failover = attempt_count > 1;
+        // The response already carries the metadata from the failure path;
+        // re-applying keeps the final return explicit.
+        apply_billing_meta(&mut response);
+        response.provider_attempts = provider_attempts;
+        return response;
     }
+
+    let mut response = if let Some((provider_id, protocol)) = unsupported_count_tokens {
+        plugin_failure_response(
+            route,
+            501,
+            "unsupported_endpoint",
+            &format!(
+                "Model route target '{}' uses {} protocol and does not support /v1/messages/count_tokens.",
+                provider_id,
+                protocol.as_str()
+            ),
+        )
+    } else {
+        plugin_failure_response(
+            route,
+            502,
+            "model_router_targets_unavailable",
+            "No model route channel could be resolved for this request",
+        )
+    };
+    if !provider_attempts.is_empty() {
+        response.requested_model = Some(requested_model.clone());
+        response.attempt_count = attempt_count;
+        response.provider_attempt_count = 1;
+        response.failover = attempt_count > 1;
+        response.provider_attempts = provider_attempts;
+    }
+    response
 }
 
 /// Send one already-resolved model route attempt. Tests replace the transport
@@ -7019,6 +7151,21 @@ async fn forward_to_upstream(
                 live,
             )
             .await;
+            if attempt_count > 0 || !provider_attempts.is_empty() {
+                let prior_attempt_count = attempt_count;
+                let mut merged_attempts = std::mem::take(&mut provider_attempts);
+                for attempt in response.provider_attempts.iter_mut() {
+                    attempt.total_attempt_count = attempt
+                        .total_attempt_count
+                        .saturating_add(prior_attempt_count);
+                }
+                merged_attempts.append(&mut response.provider_attempts);
+                response.provider_attempts = merged_attempts;
+                response.attempt_count = response
+                    .attempt_count
+                    .saturating_add(prior_attempt_count);
+                response.failover = true;
+            }
             if attempted_provider_count > 0 {
                 response.failover = true;
             }
@@ -7360,6 +7507,7 @@ async fn forward_to_upstream(
                                             attempt_started,
                                             attempt_retry_wait,
                                         ),
+                                        context,
                                     ));
                                     let mut terminal = terminal;
                                     terminal.provider_attempts = provider_attempts;
@@ -7388,6 +7536,7 @@ async fn forward_to_upstream(
                                         attempt_started,
                                         attempt_retry_wait,
                                     ),
+                                    context,
                                 ));
                                 last_failure_response = Some(failure_response);
                                 if can_retry_current_provider(
@@ -7427,6 +7576,7 @@ async fn forward_to_upstream(
                                 attempt_started,
                                 attempt_retry_wait,
                             ),
+                            context,
                         ));
                         response.provider_attempts = provider_attempts;
                         return response;
@@ -7477,6 +7627,7 @@ async fn forward_to_upstream(
                                     attempt_started,
                                     attempt_retry_wait,
                                 ),
+                                context,
                             ));
                             last_failure_response = Some(response);
                             // A hard quota 429 cannot recover on this provider:
@@ -7586,6 +7737,7 @@ async fn forward_to_upstream(
                             attempt_started,
                             attempt_retry_wait,
                         ),
+                        context,
                     ));
                     response.provider_attempts = provider_attempts;
                     return response;
@@ -7656,6 +7808,7 @@ async fn forward_to_upstream(
                             attempt_started,
                             attempt_retry_wait,
                         ),
+                        context,
                     ));
                     last_failure_response = Some(response);
                     if can_retry_current_provider(
@@ -13594,9 +13747,116 @@ fn local_request_schema_failure_response(
     response
 }
 
+const ATTEMPT_ERROR_SUMMARY_MAX_CHARS: usize = 240;
+
+fn truncate_attempt_error_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{prefix}...")
+}
+
+/// Mask credential-looking fragments that the privacy policy may leave alone
+/// (for example when privacy is disabled). Keeps the bearer/basic and `sk-`
+/// conventions used elsewhere in the gateway.
+fn redact_attempt_credential_fragments(text: &str) -> String {
+    let redacted = crate::plugins::bun_host::redact_secrets(text);
+    let mut output: Vec<String> = Vec::new();
+    let mut mask_next = false;
+    for token in redacted.split_whitespace() {
+        if mask_next {
+            mask_next = false;
+            output.push("***".to_string());
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower == "bearer" || lower == "basic" {
+            mask_next = true;
+            output.push(token.to_string());
+        } else if lower.starts_with("sk-")
+            || lower.starts_with("sk_")
+            || lower.starts_with("xai-")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("ghu_")
+            || lower.starts_with("ghs_")
+            || lower.starts_with("ghr_")
+            || lower.starts_with("github_pat_")
+        {
+            output.push("***".to_string());
+        } else {
+            output.push(token.to_string());
+        }
+    }
+    output.join(" ")
+}
+
+fn sanitize_attempt_error_text(context: &GatewayRuntimeContext, text: &str) -> String {
+    let privacy_redacted = context.privacy.redact_log_text(text);
+    let credential_redacted = redact_attempt_credential_fragments(&privacy_redacted);
+    truncate_attempt_error_chars(credential_redacted.trim(), ATTEMPT_ERROR_SUMMARY_MAX_CHARS)
+}
+
+fn json_error_message(value: &Value) -> Option<String> {
+    [
+        "/error/message",
+        "/errors/0/message",
+        "/errors/message",
+        "/message",
+        "/detail",
+    ]
+    .iter()
+    .find_map(|pointer| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Best-effort upstream error summary for one failed provider attempt.
+///
+/// Reads the upstream snapshot first, then the client-facing body, tries the
+/// common JSON error envelopes, and falls back to compressed UTF-8 text or the
+/// response note. The result is redacted, collapsed to a single line and
+/// capped at [`ATTEMPT_ERROR_SUMMARY_MAX_CHARS`] characters.
+fn extract_attempt_error_summary(
+    response: &DebugHttpResponse,
+    context: &GatewayRuntimeContext,
+) -> Option<String> {
+    if response.error_category.is_none() {
+        return None;
+    }
+    let raw_body = response
+        .upstream_response_body
+        .as_deref()
+        .filter(|body| !body.iter().all(u8::is_ascii_whitespace))
+        .unwrap_or(response.body.as_slice());
+    let extracted = serde_json::from_slice::<Value>(raw_body)
+        .ok()
+        .and_then(|value| json_error_message(&value))
+        .or_else(|| {
+            std::str::from_utf8(raw_body)
+                .ok()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let note = response.note.trim();
+            (!note.is_empty()).then(|| note.to_string())
+        })?;
+    let sanitized = sanitize_attempt_error_text(context, &extracted);
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
 fn provider_attempt_log(
     response: &DebugHttpResponse,
     timing: AttemptTiming,
+    context: &GatewayRuntimeContext,
 ) -> GatewayProviderAttempt {
     GatewayProviderAttempt {
         provider_id: response.provider_id.clone(),
@@ -13605,17 +13865,46 @@ fn provider_attempt_log(
         status_code: Some(response.status_code),
         success: (200..400).contains(&response.status_code) && response.error_category.is_none(),
         error_category: response.error_category.clone(),
-        error_message: response
-            .error_category
-            .as_ref()
-            .map(|_| response.note.clone())
-            .filter(|message| !message.trim().is_empty()),
+        error_message: extract_attempt_error_summary(response, context),
         attempt_count: response.provider_attempt_count.max(1),
         total_attempt_count: response.attempt_count.max(1),
         started_at: Some(timing.started_at),
         duration_ms: Some(timing.duration_ms),
         retry_wait_ms: timing.retry_wait_ms,
+        sticky_hit: None,
     }
+}
+
+fn model_router_transport_failure_response(
+    route: &GatewayRoute,
+    provider: &UpstreamProvider,
+    requested_model: &str,
+    upstream_model_id: &str,
+    error: GatewayForwardError,
+    category: &str,
+) -> DebugHttpResponse {
+    let mut response = json_response(
+        502,
+        "Bad Gateway",
+        json!({
+            "error": "upstream_forward_failed",
+            "message": error.message,
+        }),
+        route.route_name,
+        None,
+        "every model route channel failed before a response was available",
+    );
+    response.cli_key = Some(route.cli_key);
+    response.provider_id = Some(provider.id.clone());
+    response.provider_name = Some(provider.name.clone());
+    response.requested_model = Some(requested_model.to_string());
+    response.upstream_model_id = Some(upstream_model_id.to_string());
+    response.upstream_request_body = error.upstream_request_body;
+    response.target_protocol = Some(provider.target_protocol);
+    response.upstream_response_body = error.upstream_response_body;
+    response.upstream_response_body_bytes = error.upstream_response_body_bytes;
+    response.error_category = Some(category.to_string());
+    response
 }
 
 fn should_stream_response(

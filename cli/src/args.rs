@@ -827,7 +827,7 @@ pub struct RouteFields {
     /// Load-balancer strategy: default, adaptive, weighted_round_robin or failover
     #[arg(long)]
     pub strategy: Option<String>,
-    /// Sticky mode: default, disabled or prefer_previous_channel
+    /// Sticky mode: default, disabled, prefer_previous_channel or prefer_previous_within_priority
     #[arg(long)]
     pub sticky_mode: Option<String>,
     /// Whether the route is enabled
@@ -904,7 +904,7 @@ pub enum RouteCommand {
         /// Load-balancer strategy: adaptive, weighted_round_robin or failover
         #[arg(long)]
         strategy: Option<String>,
-        /// Sticky mode: disabled or prefer_previous_channel
+        /// Sticky mode: disabled, prefer_previous_channel or prefer_previous_within_priority
         #[arg(long)]
         sticky_mode: Option<String>,
         /// Sticky binding TTL in seconds

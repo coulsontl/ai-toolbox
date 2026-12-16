@@ -1833,6 +1833,9 @@ pub struct GatewayProviderAttempt {
     /// retry interval). `None` when the attempt followed immediately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_wait_ms: Option<u64>,
+    /// Whether this attempt's channel was chosen via model-router session stickiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_hit: Option<bool>,
 }
 
 /// One native/hosted tool seen on a request, recorded for the detail dialog.

@@ -55,8 +55,17 @@ const MAX_STICKY_TTL_SECS: u64 = 86_400;
 const LOAD_BALANCER_STRATEGIES: &[&str] = &["adaptive", "weighted_round_robin", "failover"];
 const ROUTE_LOAD_BALANCER_STRATEGIES: &[&str] =
     &["default", "adaptive", "weighted_round_robin", "failover"];
-const STICKY_MODES: &[&str] = &["disabled", "prefer_previous_channel"];
-const ROUTE_STICKY_MODES: &[&str] = &["default", "disabled", "prefer_previous_channel"];
+const STICKY_MODES: &[&str] = &[
+    "disabled",
+    "prefer_previous_channel",
+    "prefer_previous_within_priority",
+];
+const ROUTE_STICKY_MODES: &[&str] = &[
+    "default",
+    "disabled",
+    "prefer_previous_channel",
+    "prefer_previous_within_priority",
+];
 const POLICY_INHERIT: &str = "default";
 const MODEL_ROUTE_TYPES: &[&str] = &["chat", "embedding", "rerank", "image"];
 const DEFAULT_MODEL_TYPE: &str = "chat";
@@ -418,7 +427,7 @@ fn normalize_route_sticky_mode(value: Option<&str>) -> Result<String, String> {
         Ok(value)
     } else {
         Err(format!(
-            "Invalid model route sticky mode '{value}'; expected default, disabled or prefer_previous_channel"
+            "Invalid model route sticky mode '{value}'; expected default, disabled, prefer_previous_channel or prefer_previous_within_priority"
         ))
     }
 }
@@ -1295,10 +1304,18 @@ impl ModelRouterRuntime {
 
     /// Ordered fallback chain for one route.
     ///
-    /// A live sticky entry hoists its channel to the front without disturbing
-    /// the order of the remaining candidates. The rest are grouped by
-    /// `priority` ascending; inside each group healthy channels come before
-    /// cooling ones and each subgroup is ordered by the effective strategy.
+    /// Sticky selection depends on the effective sticky mode:
+    /// - `prefer_previous_channel` hoists a live sticky channel to the front of
+    ///   the whole chain (across priority layers).
+    /// - `prefer_previous_within_priority` only hoists the sticky channel to
+    ///   the front of its own priority layer, so a healthy higher-priority
+    ///   channel still wins and a failed-over session returns to it.
+    /// - `disabled` ignores sticky state entirely.
+    ///
+    /// Remaining candidates are grouped by `priority` ascending. Across all
+    /// layers, healthy channels come first (ordered by the effective strategy),
+    /// then cooling channels as the final fallback (also ordered by priority
+    /// and the effective strategy).
     pub fn select_targets<F>(
         &self,
         route: &PluginModelRouteRecord,
@@ -1323,28 +1340,58 @@ impl ModelRouterRuntime {
         route: &PluginModelRouteRecord,
         policy: &ModelRouterPolicy,
         session_key: Option<&str>,
-        mut target_matcher: M,
+        target_matcher: M,
         cooldown_checker: F,
     ) -> Vec<ModelRouteTarget>
     where
         M: FnMut(&ModelRouteTarget) -> bool,
         F: Fn(&ModelRouteTarget) -> bool,
     {
-        let mut candidates: Vec<ModelRouteTarget> = route
+        self.select_targets_matching_with_meta(
+            route,
+            policy,
+            session_key,
+            target_matcher,
+            cooldown_checker,
+        )
+        .into_iter()
+        .map(|selected| selected.target)
+        .collect()
+    }
+
+    /// Same as [`Self::select_targets_matching`], additionally reporting
+    /// whether each target was chosen through a live sticky session entry.
+    pub fn select_targets_matching_with_meta<M, F>(
+        &self,
+        route: &PluginModelRouteRecord,
+        policy: &ModelRouterPolicy,
+        session_key: Option<&str>,
+        mut target_matcher: M,
+        cooldown_checker: F,
+    ) -> Vec<SelectedModelRouteTarget>
+    where
+        M: FnMut(&ModelRouteTarget) -> bool,
+        F: Fn(&ModelRouteTarget) -> bool,
+    {
+        let candidates: Vec<ModelRouteTarget> = route
             .targets
             .iter()
             .filter(|target| target.enabled && target_matcher(target))
             .cloned()
             .collect();
         if candidates.is_empty() {
-            return candidates;
+            return Vec::new();
         }
 
         let mut state = self.lock();
         let now = Instant::now();
 
-        let mut sticky_target = None;
-        if policy.effective_sticky_mode(route) == "prefer_previous_channel" {
+        let sticky_mode = policy.effective_sticky_mode(route);
+        let mut sticky_target_id = None;
+        if matches!(
+            sticky_mode,
+            "prefer_previous_channel" | "prefer_previous_within_priority"
+        ) {
             if let Some(session_key) = session_key.map(str::trim).filter(|key| !key.is_empty()) {
                 let key = (session_key.to_string(), route.model_id.trim().to_string());
                 let expired = state
@@ -1354,17 +1401,11 @@ impl ModelRouterRuntime {
                 if expired {
                     state.sticky.remove(&key);
                 }
-                if let Some(target_id) = state.sticky.get(&key).map(|entry| entry.target_id.clone())
+                if let Some(target_id) =
+                    state.sticky.get(&key).map(|entry| entry.target_id.clone())
                 {
-                    if let Some(index) = candidates.iter().position(|target| target.id == target_id)
-                    {
-                        let target = candidates.remove(index);
-                        if cooldown_checker(&target) {
-                            // A cooling channel is not worth pinning to.
-                            candidates.insert(index, target);
-                        } else {
-                            sticky_target = Some(target);
-                        }
+                    if candidates.iter().any(|target| target.id == target_id) {
+                        sticky_target_id = Some(target_id);
                     }
                 }
             }
@@ -1375,23 +1416,75 @@ impl ModelRouterRuntime {
         for target in candidates {
             priorities.entry(target.priority).or_default().push(target);
         }
-        let mut ordered = Vec::new();
-        if let Some(sticky) = sticky_target {
-            ordered.push(sticky);
+
+        let mut ordered: Vec<SelectedModelRouteTarget> = Vec::new();
+        if sticky_mode == "prefer_previous_channel" {
+            if let Some(target_id) = sticky_target_id.as_deref() {
+                'pin: for group in priorities.values_mut() {
+                    let Some(index) = group.iter().position(|target| target.id == target_id)
+                    else {
+                        continue;
+                    };
+                    if !cooldown_checker(&group[index]) {
+                        let target = group.remove(index);
+                        ordered.push(SelectedModelRouteTarget {
+                            target,
+                            sticky_hit: true,
+                        });
+                    }
+                    break 'pin;
+                }
+            }
         }
+
+        let mut cooling_layers: Vec<(i32, Vec<ModelRouteTarget>)> = Vec::new();
         for (priority, group) in priorities {
-            let (healthy, cooling): (Vec<_>, Vec<_>) = group
+            let (mut healthy, cooling): (Vec<_>, Vec<_>) = group
                 .into_iter()
                 .partition(|target| !cooldown_checker(target));
-            ordered.extend(order_group(
-                &mut state, &route.id, priority, false, strategy, healthy,
-            ));
-            ordered.extend(order_group(
-                &mut state, &route.id, priority, true, strategy, cooling,
-            ));
+            if sticky_mode == "prefer_previous_within_priority" {
+                if let Some(target_id) = sticky_target_id.as_deref() {
+                    if let Some(index) = healthy.iter().position(|target| target.id == target_id) {
+                        let target = healthy.remove(index);
+                        ordered.push(SelectedModelRouteTarget {
+                            target,
+                            sticky_hit: true,
+                        });
+                    }
+                }
+            }
+            ordered.extend(
+                order_group(&mut state, &route.id, priority, false, strategy, healthy)
+                    .into_iter()
+                    .map(|target| SelectedModelRouteTarget {
+                        target,
+                        sticky_hit: false,
+                    }),
+            );
+            cooling_layers.push((priority, cooling));
+        }
+        // Cooling channels are the last-resort fallback across every priority
+        // layer: a healthy lower-priority channel always beats a cooling
+        // higher-priority one.
+        for (priority, cooling) in cooling_layers {
+            ordered.extend(
+                order_group(&mut state, &route.id, priority, true, strategy, cooling)
+                    .into_iter()
+                    .map(|target| SelectedModelRouteTarget {
+                        target,
+                        sticky_hit: false,
+                    }),
+            );
         }
         ordered
     }
+}
+
+/// One selected route target plus whether stickiness picked it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedModelRouteTarget {
+    pub target: ModelRouteTarget,
+    pub sticky_hit: bool,
 }
 
 fn effective_weight(target: &ModelRouteTarget) -> u32 {
@@ -1571,7 +1664,7 @@ fn normalize_global_sticky_mode(value: &str) -> Result<String, String> {
         Ok(value)
     } else {
         Err(format!(
-            "Invalid model router sticky mode '{value}'; expected disabled or prefer_previous_channel"
+            "Invalid model router sticky mode '{value}'; expected disabled, prefer_previous_channel or prefer_previous_within_priority"
         ))
     }
 }
@@ -2880,6 +2973,194 @@ mod tests {
                 .map(|target| target.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["b", "a"]
+        );
+    }
+
+    fn selected_ids(selected: &[SelectedModelRouteTarget]) -> Vec<(&str, bool)> {
+        selected
+            .iter()
+            .map(|item| (item.target.id.as_str(), item.sticky_hit))
+            .collect()
+    }
+
+    #[test]
+    fn cooling_targets_sort_behind_healthy_ones_across_priority_layers() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "cross-priority-cooling",
+            vec![
+                stored_target("primary", "channel-primary", 100, 0),
+                stored_target("backup", "channel-backup", 100, 1),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "disabled".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        let selected = runtime.select_targets_matching_with_meta(
+            &route,
+            &policy,
+            None,
+            |_| true,
+            |target| target.id == "primary",
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![("backup", false), ("primary", false)],
+            "a healthy lower-priority channel must beat a cooling higher-priority one"
+        );
+    }
+
+    #[test]
+    fn prefer_previous_channel_pins_across_priorities_and_marks_sticky_hit() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-across-priorities",
+            vec![
+                stored_target("primary", "channel-primary", 100, 0),
+                stored_target("backup", "channel-backup", 100, 1),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_channel".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        runtime.record_success(Some("session"), &route.model_id, "backup", policy.sticky_ttl());
+        let selected = runtime.select_targets_matching_with_meta(
+            &route,
+            &policy,
+            Some("session"),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![("backup", true), ("primary", false)]
+        );
+    }
+
+    #[test]
+    fn prefer_previous_within_priority_returns_to_higher_priority_when_healthy() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-within-priority-return",
+            vec![
+                stored_target("primary", "channel-primary", 100, 0),
+                stored_target("backup", "channel-backup", 100, 1),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_within_priority".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        runtime.record_success(Some("session"), &route.model_id, "backup", policy.sticky_ttl());
+        let selected = runtime.select_targets_matching_with_meta(
+            &route,
+            &policy,
+            Some("session"),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![("primary", false), ("backup", true)],
+            "a healthy higher-priority channel wins and sticky still marks the backup"
+        );
+    }
+
+    #[test]
+    fn prefer_previous_within_priority_pins_within_same_priority_group() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-within-priority-group",
+            vec![
+                stored_target("a", "channel-a", 100, 0),
+                stored_target("b", "channel-b", 100, 0),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_within_priority".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        runtime.record_success(Some("session"), &route.model_id, "b", policy.sticky_ttl());
+        let selected = runtime.select_targets_matching_with_meta(
+            &route,
+            &policy,
+            Some("session"),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![("b", true), ("a", false)]
+        );
+    }
+
+    #[test]
+    fn prefer_previous_within_priority_uses_sticky_backup_while_primary_cooling() {
+        let runtime = ModelRouterRuntime::new();
+        let route = stored_route(
+            "sticky-within-priority-cooling-primary",
+            vec![
+                stored_target("primary", "channel-primary", 100, 0),
+                stored_target("backup-1", "channel-backup-1", 100, 1),
+                stored_target("backup-2", "channel-backup-2", 100, 1),
+            ],
+        );
+        let policy = ModelRouterPolicy {
+            load_balancer_strategy: "failover".to_string(),
+            sticky_mode: "prefer_previous_within_priority".to_string(),
+            sticky_ttl_secs: 1800,
+        };
+        runtime.record_success(
+            Some("session"),
+            &route.model_id,
+            "backup-2",
+            policy.sticky_ttl(),
+        );
+        let selected = runtime.select_targets_matching_with_meta(
+            &route,
+            &policy,
+            Some("session"),
+            |_| true,
+            |target| target.id == "primary",
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![
+                ("backup-2", true),
+                ("backup-1", false),
+                ("primary", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn prefer_previous_within_priority_is_accepted_by_sticky_mode_normalizers() {
+        assert_eq!(
+            normalize_global_sticky_mode(" Prefer_Previous_Within_Priority ").unwrap(),
+            "prefer_previous_within_priority"
+        );
+        assert_eq!(
+            normalize_route_sticky_mode(Some("prefer_previous_within_priority")).unwrap(),
+            "prefer_previous_within_priority"
+        );
+        let settings = PluginSettings {
+            model_router_sticky_mode: "prefer_previous_within_priority".to_string(),
+            ..PluginSettings::default()
+        };
+        assert_eq!(
+            ModelRouterPolicy::from_settings(&settings).sticky_mode,
+            "prefer_previous_within_priority"
+        );
+        // The default stays `prefer_previous_channel`.
+        assert_eq!(
+            ModelRouterPolicy::from_settings(&PluginSettings::default()).sticky_mode,
+            "prefer_previous_channel"
         );
     }
 

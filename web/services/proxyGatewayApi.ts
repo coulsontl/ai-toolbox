@@ -596,6 +596,8 @@ export interface GatewayProviderAttempt {
   duration_ms?: number | null;
   /** Wait performed before this attempt, if any. */
   retry_wait_ms?: number | null;
+  /** Whether this attempt's channel was selected via model-router session stickiness. */
+  sticky_hit?: boolean | null;
 }
 
 /**

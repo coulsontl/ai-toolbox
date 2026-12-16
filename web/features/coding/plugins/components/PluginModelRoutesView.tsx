@@ -435,6 +435,9 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     if (mode === 'prefer_previous_channel') {
       return t('plugins.routes.sticky.preferPreviousChannel');
     }
+    if (mode === 'prefer_previous_within_priority') {
+      return t('plugins.routes.sticky.preferPreviousWithinPriority');
+    }
     return t('plugins.routes.sticky.default');
   };
 
