@@ -15,6 +15,10 @@ use crate::host::{AppHandle, Emitter};
 use crate::db::SqliteDbState;
 
 use super::bun_host::auth::{self, PluginAccountSummary};
+use super::channel_usage::cache as usage_cache;
+use super::channel_usage::http::UsageHttpClient;
+use super::channel_usage::types::ChannelQuotaRecord;
+use super::channel_usage::{refresh_channel_usage_with_client, MAX_USAGE_REFRESH_CONCURRENCY};
 use super::custom_channels::{self, CustomChannelRecord, SyncCustomChannelModelsInput};
 use super::gateway_bridge::PluginProviderRow;
 use super::store;
@@ -103,6 +107,7 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
 
     maybe_auto_update_plugins(manager, app).await;
     maybe_auto_sync_custom_channel_models(manager, app).await;
+    maybe_auto_refresh_custom_channel_usage(manager, app).await;
 }
 
 /// Whether a custom channel's periodic model sync is due.
@@ -245,6 +250,130 @@ async fn maybe_auto_sync_custom_channel_models(
     if added_total > 0 {
         if let Some(app) = app {
             let _ = app.emit("config-changed", "custom-channels");
+        }
+    }
+}
+
+/// Whether a custom channel's periodic usage/balance refresh is due.
+///
+/// Disabled channels, channels without an enabled usage config, and channels
+/// with `auto_refresh_minutes == 0` are never due. A missing cache record or
+/// unparseable timestamp means "never queried" and is due immediately;
+/// otherwise the most recent `last_attempt_at` (falling back to the cache
+/// record's `updated_at`) decides.
+pub(super) fn custom_channel_usage_refresh_due(
+    record: &CustomChannelRecord,
+    cached: Option<&ChannelQuotaRecord>,
+    now: DateTime<Utc>,
+) -> bool {
+    if !record.enabled {
+        return false;
+    }
+    let Some(config) = record.usage_query.as_ref() else {
+        return false;
+    };
+    if !config.enabled || config.auto_refresh_minutes == 0 {
+        return false;
+    }
+    let Some(cached) = cached else {
+        return true;
+    };
+    let last_attempt = cached
+        .entries
+        .iter()
+        .filter_map(|entry| DateTime::parse_from_rfc3339(entry.last_attempt_at.trim()).ok())
+        .map(|value| value.with_timezone(&Utc))
+        .max()
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(cached.updated_at.trim())
+                .ok()
+                .map(|value| value.with_timezone(&Utc))
+        });
+    let Some(last_attempt) = last_attempt else {
+        return true;
+    };
+    now.signed_duration_since(last_attempt)
+        >= chrono::Duration::minutes(i64::from(config.auto_refresh_minutes))
+}
+
+/// Run one due usage/balance refresh pass for custom channels.
+///
+/// Reads only SQLite and the local quota cache first; with no due candidates
+/// this returns before creating an HTTP client or touching the network.
+async fn maybe_auto_refresh_custom_channel_usage(
+    manager: &PluginManagerState,
+    app: Option<&AppHandle>,
+) {
+    let records = match custom_channels::list_custom_channel_records(manager.db()) {
+        Ok(records) => records,
+        Err(error) => {
+            log::warn!("custom channel usage refresh could not read channels: {error}");
+            return;
+        }
+    };
+    let cached_records = match usage_cache::list_channel_quotas(manager.paths()) {
+        Ok(records) => records,
+        Err(error) => {
+            log::warn!("custom channel usage refresh could not read quota cache: {error}");
+            Vec::new()
+        }
+    };
+    let cached_by_channel: HashMap<&str, &ChannelQuotaRecord> = cached_records
+        .iter()
+        .map(|record| (record.channel_id.as_str(), record))
+        .collect();
+    let now = Utc::now();
+    let due: Vec<CustomChannelRecord> = records
+        .iter()
+        .filter(|record| {
+            custom_channel_usage_refresh_due(
+                record,
+                cached_by_channel.get(record.id.as_str()).copied(),
+                now,
+            )
+        })
+        .cloned()
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let client = match UsageHttpClient::from_db(manager.db()).await {
+        Ok(client) => client,
+        Err(error) => {
+            log::warn!("custom channel usage refresh could not build an HTTP client: {error}");
+            return;
+        }
+    };
+    let mut updated_count = 0usize;
+    for chunk in due.chunks(MAX_USAGE_REFRESH_CONCURRENCY) {
+        let futures = chunk.iter().map(|record| {
+            let client = client.clone();
+            async move {
+                refresh_channel_usage_with_client(
+                    manager.db(),
+                    manager.paths(),
+                    &client,
+                    record,
+                    None,
+                )
+                .await
+            }
+        });
+        for (record, result) in chunk.iter().zip(futures_util::future::join_all(futures).await) {
+            match result {
+                Ok(_) => updated_count += 1,
+                Err(error) => {
+                    log::warn!(
+                        "custom channel usage refresh failed for '{}': {error}",
+                        record.id
+                    );
+                }
+            }
+        }
+    }
+    if updated_count > 0 {
+        if let Some(app) = app {
+            let _ = app.emit("config-changed", "custom-channel-quotas");
         }
     }
 }
@@ -998,6 +1127,7 @@ mod tests {
             remark: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            usage_query: None,
         }
     }
 
@@ -1038,5 +1168,124 @@ mod tests {
         record.auto_sync_models = true;
         record.enabled = false;
         assert!(!custom_channel_auto_sync_due(&record, now));
+    }
+
+    fn usage_refresh_channel(
+        config_enabled: bool,
+        auto_refresh_minutes: u32,
+    ) -> CustomChannelRecord {
+        use crate::plugins::channel_usage::types::CustomChannelUsageQueryConfig;
+        let mut record = auto_sync_channel();
+        record.id = "custom-usage-auto".to_string();
+        record.auto_sync_models = false;
+        record.usage_query = Some(CustomChannelUsageQueryConfig {
+            enabled: config_enabled,
+            template_id: "deepseek".to_string(),
+            auto_refresh_minutes,
+            ..Default::default()
+        });
+        record
+    }
+
+    fn cached_usage_record(last_attempt: Option<&str>, updated_at: &str) -> ChannelQuotaRecord {
+        use crate::plugins::channel_usage::types::ChannelKeyQuotaSnapshot;
+        let entries = match last_attempt {
+            Some(last_attempt) => vec![ChannelKeyQuotaSnapshot {
+                key_ref: "0123456789abcdef".to_string(),
+                last_attempt_at: last_attempt.to_string(),
+                ..Default::default()
+            }],
+            None => Vec::new(),
+        };
+        ChannelQuotaRecord {
+            channel_id: "custom-usage-auto".to_string(),
+            account_scope: false,
+            entries,
+            updated_at: updated_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn custom_channel_usage_refresh_due_respects_config_and_cache_timestamps() {
+        let now = DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let record = usage_refresh_channel(true, 30);
+        assert!(
+            custom_channel_usage_refresh_due(&record, None, now),
+            "no cached record means never queried"
+        );
+
+        let recent = cached_usage_record(
+            Some(&(now - chrono::Duration::minutes(29)).to_rfc3339()),
+            &now.to_rfc3339(),
+        );
+        assert!(!custom_channel_usage_refresh_due(&record, Some(&recent), now));
+
+        let due = cached_usage_record(
+            Some(&(now - chrono::Duration::minutes(30)).to_rfc3339()),
+            &now.to_rfc3339(),
+        );
+        assert!(custom_channel_usage_refresh_due(&record, Some(&due), now));
+
+        // Falls back to the record timestamp when there are no entries.
+        let no_entries = cached_usage_record(
+            None,
+            &(now - chrono::Duration::minutes(31)).to_rfc3339(),
+        );
+        assert!(custom_channel_usage_refresh_due(&record, Some(&no_entries), now));
+
+        // Unparseable timestamps are treated as never queried.
+        let bad_timestamp = cached_usage_record(Some("not-a-date"), "bad");
+        assert!(custom_channel_usage_refresh_due(&record, Some(&bad_timestamp), now));
+
+        let disabled_config = usage_refresh_channel(false, 30);
+        assert!(!custom_channel_usage_refresh_due(&disabled_config, None, now));
+
+        let zero_interval = usage_refresh_channel(true, 0);
+        assert!(!custom_channel_usage_refresh_due(&zero_interval, None, now));
+
+        let mut disabled_channel = usage_refresh_channel(true, 30);
+        disabled_channel.enabled = false;
+        assert!(!custom_channel_usage_refresh_due(&disabled_channel, None, now));
+
+        let mut no_config = auto_sync_channel();
+        no_config.usage_query = None;
+        assert!(!custom_channel_usage_refresh_due(&no_config, None, now));
+    }
+
+    #[tokio::test]
+    async fn auto_usage_refresh_without_candidates_does_not_create_network_state() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = PluginManager::new(db, root.path().to_path_buf());
+        custom_channels::create_custom_channel(
+            manager.db(),
+            custom_channels::CustomChannelCreateInput {
+                name: "No Usage Config".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://api.example.com".to_string(),
+                api_key: "sk-test-1234567890".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models: Vec::new(),
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                usage_query: None,
+                enabled: Some(true),
+                remark: None,
+            },
+        )
+        .expect("create channel");
+        maybe_auto_refresh_custom_channel_usage(&manager, None).await;
+        assert!(
+            !manager.paths().custom_channel_quotas_path().exists(),
+            "no candidate must not write cache or make requests"
+        );
     }
 }

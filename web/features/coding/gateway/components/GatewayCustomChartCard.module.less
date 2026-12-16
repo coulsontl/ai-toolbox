@@ -1,0 +1,243 @@
+/* Custom chart card: same shell as the statistics chart panels
+   (GatewayStatisticsView.module.less `.chartPanel` / `.panelHeader` /
+   `.chartBody`) so dashboard widgets keep one card language. */
+.chartCard {
+  /* Chart series palette derived from theme tokens so light and dark surfaces
+     both stay readable without hardcoded colours. */
+  --gw-chart-secondary: var(--color-status-warning);
+  --gw-stacked-input: var(--ant-color-primary);
+  --gw-stacked-output: var(--color-status-success);
+  --gw-stacked-cache-read: var(--color-status-warning);
+  --gw-stacked-cache-creation: color-mix(
+    in srgb,
+    var(--ant-color-primary) 50%,
+    var(--color-status-error)
+  );
+  --gw-dim-1: var(--ant-color-primary);
+  --gw-dim-2: var(--color-status-success);
+  --gw-dim-3: var(--color-status-warning);
+  --gw-dim-4: color-mix(in srgb, var(--ant-color-primary) 55%, var(--color-status-success));
+  --gw-dim-5: color-mix(in srgb, var(--ant-color-primary) 55%, var(--color-status-warning));
+  --gw-dim-6: color-mix(in srgb, var(--ant-color-primary) 50%, var(--color-status-error));
+  --gw-dim-7: color-mix(in srgb, var(--color-status-success) 55%, var(--color-status-warning));
+  --gw-dim-8: color-mix(in srgb, var(--ant-color-primary) 40%, var(--color-text-tertiary));
+  --gw-dim-other: var(--color-text-tertiary);
+
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--color-border-card);
+  border-radius: 16px;
+  background: var(--color-bg-container);
+  box-shadow: var(--shadow-card-sm);
+}
+
+.panelHeader {
+  display: flex;
+  min-width: 0;
+  min-height: 56px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.panelHeading {
+  display: inline-flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.panelIcon {
+  flex: 0 0 auto;
+  color: var(--ant-color-primary);
+}
+
+.panelTitleText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panelSubtitle {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.panelControls {
+  display: inline-flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.metricSelect {
+  width: 128px;
+  flex: 0 0 auto;
+}
+
+.headerActions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.chartBody {
+  height: 220px;
+  min-width: 0;
+  padding: 12px 20px 10px;
+}
+
+.donutLayout {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+
+.donutChart {
+  height: 100%;
+  min-width: 0;
+  flex: 0 0 44%;
+}
+
+.donutLegend {
+  display: flex;
+  min-width: 0;
+  max-height: 100%;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+}
+
+.legendItem {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.legendDot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 2px;
+}
+
+.legendLabel {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.legendValue {
+  flex: 0 0 auto;
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chartLegendText {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.tooltipCard {
+  min-width: 140px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-card-sm);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tooltipTitle {
+  max-width: 240px;
+  margin: 0 0 4px;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tooltipRows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tooltipRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tooltipDot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 2px;
+}
+
+.tooltipName {
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+
+.tooltipValue {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tooltipShare {
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .panelHeader {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .panelControls {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .chartBody {
+    height: 200px;
+    padding: 12px 10px 8px;
+  }
+}

@@ -336,6 +336,7 @@ fn create_test_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
             auto_sync_model_pattern: None,
             enabled: None,
             remark: None,
+            usage_query: None,
         },
     )
     .expect("create custom channel")
@@ -2803,6 +2804,7 @@ fn model_router_skips_a_custom_channel_whose_model_was_removed() {
             auto_sync_model_pattern: None,
             enabled: None,
             remark: None,
+            usage_query: None,
         },
     )
     .expect("remove the routed model from the custom channel");

@@ -461,6 +461,7 @@ struct SandboxRunPrep {
     fields: Vec<TaskFieldDef>,
     domains: Vec<String>,
     declares_notify: bool,
+    declares_channels_quota_write: bool,
     notify_allowed: bool,
 }
 
@@ -517,6 +518,7 @@ fn prepare_sandbox_run(
                     record.domains.clone()
                 },
                 declares_notify: script.declares_notify,
+                declares_channels_quota_write: false,
                 notify_allowed: record.notify_allowed && script.notify_allowed,
             })
         }
@@ -551,6 +553,10 @@ fn prepare_sandbox_run(
                     .permissions
                     .iter()
                     .any(|permission| permission == "tasks:notify"),
+                declares_channels_quota_write: plugin
+                    .permissions
+                    .iter()
+                    .any(|permission| permission == "channels:quota:write"),
                 notify_allowed: record.notify_allowed,
             })
         }
@@ -686,6 +692,8 @@ async fn dispatch_runner(
                 initial_storage: storage.clone(),
                 domains: prep.domains,
                 declares_notify: prep.declares_notify,
+                declares_channels_quota_write: prep.declares_channels_quota_write,
+                manager: Some(manager.clone()),
                 notify_allowed: prep.notify_allowed,
                 proxy_url,
                 timeout_secs: record.timeout_secs,

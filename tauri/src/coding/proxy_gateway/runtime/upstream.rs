@@ -34798,6 +34798,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("create custom channel")
@@ -35261,6 +35262,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("create custom channel")
@@ -35287,6 +35289,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("disable the first key");
@@ -35363,6 +35366,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("create custom channel")
@@ -35432,6 +35436,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("create mapped custom channel")
@@ -35833,6 +35838,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("create custom channel")

@@ -409,6 +409,88 @@ export const saveGatewayUsageRange = async (range: GatewayUsageRangeValue): Prom
   await invoke('save_gateway_usage_range', { range });
 };
 
+/** Widget kinds the gateway dashboard knows how to render. */
+export type GatewayDashboardWidgetKind =
+  | 'overview'
+  | 'trend_bar'
+  | 'trend_line'
+  | 'trend_stacked_tokens'
+  | 'trend_composed'
+  | 'dimension_donut'
+  | 'dimension_rank_bar'
+  | 'breakdown_table'
+  | 'activity_heatmap'
+  | 'channel_quotas'
+  | 'plugin_widget'
+  | 'plugin_panel';
+
+/** Data sources a dashboard widget may bind to. */
+export type GatewayDashboardWidgetSource =
+  | 'trends'
+  | 'providers'
+  | 'models'
+  | 'projects'
+  | 'clis'
+  | 'heatmap_365d'
+  | 'channel_quotas';
+
+/** Metrics a dashboard widget may display. */
+export type GatewayDashboardWidgetMetric =
+  | 'tokens'
+  | 'cost'
+  | 'requests'
+  | 'cache_hit_rate'
+  | 'avg_latency_ms'
+  | 'success_rate'
+  | 'sessions';
+
+/** Secondary metrics supported by composed widgets. */
+export type GatewayDashboardWidgetSecondaryMetric = 'cost' | 'requests';
+
+/** Grid width of one dashboard widget. */
+export type GatewayDashboardWidgetSpan = 'full' | 'half';
+
+/** Built-in dashboard slots a dashboard widget may replace. */
+export type GatewayDashboardReplacesSlot = 'overview' | 'trend' | 'breakdown' | 'heatmap';
+
+/** One widget configured on the gateway dashboard's custom canvas. */
+export interface GatewayDashboardWidgetConfig {
+  id: string;
+  title?: string | null;
+  kind: GatewayDashboardWidgetKind;
+  source?: GatewayDashboardWidgetSource | null;
+  metric?: GatewayDashboardWidgetMetric | null;
+  secondaryMetric?: GatewayDashboardWidgetSecondaryMetric | null;
+  span: GatewayDashboardWidgetSpan;
+  topN?: number | null;
+  height?: number | null;
+  allowMetricSwitch: boolean;
+  hidden: boolean;
+  replacesSlot?: GatewayDashboardReplacesSlot | null;
+  pluginId?: string | null;
+  widgetId?: string | null;
+}
+
+/** User-customized gateway dashboard layout persisted in the settings row. */
+export interface GatewayDashboardLayout {
+  version: number;
+  widgets: GatewayDashboardWidgetConfig[];
+}
+
+/** Read the persisted gateway dashboard canvas layout. */
+export const getGatewayDashboardLayout = (): Promise<GatewayDashboardLayout> =>
+  invoke<GatewayDashboardLayout>('get_gateway_dashboard_layout');
+
+/** Validate, normalize and persist the gateway dashboard canvas layout. */
+export const saveGatewayDashboardLayout = (
+  layout: GatewayDashboardLayout,
+): Promise<GatewayDashboardLayout> =>
+  invoke<GatewayDashboardLayout>('save_gateway_dashboard_layout', { layout });
+
+/** Replace the persisted layout with the default four-block layout. */
+export const resetGatewayDashboardLayout = (): Promise<GatewayDashboardLayout> =>
+  invoke<GatewayDashboardLayout>('reset_gateway_dashboard_layout');
+
 /**
  * Take a tray navigation request (target route) left while the window was
  * being rebuilt in lightweight mode, so the freshly mounted page can act on

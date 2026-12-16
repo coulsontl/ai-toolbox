@@ -91,6 +91,9 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
     // needs; `apiKeys` / `disabledApiKeys` themselves are the credentials.
     if normalized.is_empty()
         || normalized == "hasapikey"
+        || normalized == "hasoverrideapikey"
+        || normalized == "hasaccesstoken"
+        || normalized == "requiresaccesstoken"
         || normalized == "apikeyenv"
         || normalized.ends_with("apikeyenv")
         || normalized == "apikeypreview"
@@ -237,7 +240,15 @@ pub fn redact_text(text: &str) -> String {
             return caps[0].to_string();
         }
         let value = &caps[5];
-        if value.chars().all(|ch| ch.is_ascii_digit()) {
+        // Usage-query templates keep `{{apiKey}}` / `{{accessToken}}`
+        // placeholders readable; the value group stops before the closing
+        // braces, so inspect the remainder of the source text as well.
+        let value_end = caps.get(5).map_or(0, |matched| matched.end());
+        let placeholder = value.starts_with("{{")
+            && text
+                .get(value_end..)
+                .is_some_and(|rest| rest.starts_with("}}"));
+        if placeholder || value.chars().all(|ch| ch.is_ascii_digit()) {
             return caps[0].to_string();
         }
         format!(
@@ -251,6 +262,13 @@ pub fn redact_text(text: &str) -> String {
     let text = mask_url_userinfo(&text);
     URL_QUERY_SECRET_RE
         .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let matched = &caps[0];
+            let value = &matched[caps[1].len()..];
+            // Usage-query templates keep `{{apiKey}}` / `{{accessToken}}`
+            // placeholders readable; they are not credentials.
+            if value.starts_with("{{") && value.ends_with("}}") {
+                return matched.to_string();
+            }
             format!("{}{}", &caps[1], REDACTED)
         })
         .into_owned()
@@ -827,6 +845,52 @@ mod tests {
         assert_eq!(value["keyStrategy"], "round_robin");
         assert_eq!(value["hasApiKey"], true);
         assert_eq!(value["apiKeyEnv"], "DEMO_KEY_REF");
+    }
+
+    #[test]
+    fn usage_query_metadata_survives_redaction_and_placeholders_stay_readable() {
+        let mut value = json!({
+            "usageQuery": {
+                "hasOverrideApiKey": true,
+                "hasAccessToken": true,
+                "overrideApiKeyPreview": "sk-u...9999",
+                "accessTokenPreview": "tok-...8888",
+                "baseUrl": "https://relay-user:relay-pass@relay.example.com",
+                "pathConfig": {
+                    "url": "{{baseUrl}}/usage?key={{apiKey}}&token={{accessToken}}&api_key=real-secret",
+                    "headers": {
+                        "Authorization": "Bearer sk-header-secret-1234",
+                        "X-Trace": "visible"
+                    }
+                }
+            },
+            "requiresAccessToken": true,
+        });
+
+        redact_value(&mut value);
+
+        let usage_query = &value["usageQuery"];
+        assert_eq!(usage_query["hasOverrideApiKey"], true);
+        assert_eq!(usage_query["hasAccessToken"], true);
+        assert_eq!(usage_query["overrideApiKeyPreview"], "sk-u...9999");
+        assert_eq!(usage_query["accessTokenPreview"], "tok-...8888");
+        assert_eq!(usage_query["baseUrl"], "https://***@relay.example.com");
+        assert_eq!(
+            usage_query["pathConfig"]["url"],
+            "{{baseUrl}}/usage?key={{apiKey}}&token={{accessToken}}&api_key=***"
+        );
+        assert_eq!(usage_query["pathConfig"]["headers"]["Authorization"], REDACTED);
+        assert_eq!(usage_query["pathConfig"]["headers"]["X-Trace"], "visible");
+        assert_eq!(value["requiresAccessToken"], true);
+        let text = value.to_string();
+        for secret in [
+            "relay-user",
+            "relay-pass",
+            "sk-header-secret-1234",
+            "real-secret",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
     }
 
     #[test]

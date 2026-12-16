@@ -163,8 +163,9 @@ export const shouldAcceptPluginPageBridgeMessage = (
 };
 
 /**
- * AI Toolbox extension task methods belong to static entry pages and extension
- * tabs; a plugin's own service UI must not drive scheduled tasks.
+ * AI Toolbox extension task and channel-quota methods belong to static entry
+ * pages and extension tabs; a plugin's own service UI must not drive scheduled
+ * tasks or the channel quota bridge.
  */
 export const isPluginPageExtensionTaskBridgeAllowed = (inServiceMode: boolean): boolean =>
   !inServiceMode;

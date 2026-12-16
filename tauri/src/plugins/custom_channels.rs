@@ -20,7 +20,7 @@ use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use crate::host::{AppHandle, Emitter, State};
+use crate::host::{AppHandle, Emitter, Manager, State};
 
 use crate::coding::open_code::models_api::{
     self, ApiType, ConnectivityApiFormat, ConnectivityTestRequest, FetchModelsRequest,
@@ -43,6 +43,7 @@ use crate::plugins::paths::PluginPaths;
 use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::types::{normalize_channel_tags, normalize_channel_tags_lenient};
 use crate::plugins::PluginManagerState;
+use super::channel_usage::types::{CustomChannelUsageQueryConfig, CustomChannelUsageQueryView};
 
 /// Plugin spec every custom channel is published under.
 pub const CUSTOM_CHANNEL_PLUGIN_SPEC: &str = "builtin:custom-channel";
@@ -224,6 +225,10 @@ pub struct CustomChannelRecord {
     /// RFC3339 timestamp of the last completed auto-sync, managed by the backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_auto_sync_at: Option<String>,
+    /// Optional usage/balance query configuration (built-in adapter or
+    /// declarative JSON-path expression). Legacy records deserialize as None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_query: Option<CustomChannelUsageQueryConfig>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -311,6 +316,10 @@ pub struct CustomChannelView {
     /// RFC3339 timestamp of the last completed auto-sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_auto_sync_at: Option<String>,
+    /// Sanitized usage/balance query configuration; credentials are reduced to
+    /// booleans and masked previews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_query: Option<CustomChannelUsageQueryView>,
     pub enabled: bool,
     pub remark: String,
     pub referenced_route_count: usize,
@@ -352,6 +361,9 @@ pub struct CustomChannelCreateInput {
     /// Optional regex filter applied to fetched model ids.
     #[serde(default)]
     pub auto_sync_model_pattern: Option<String>,
+    /// Optional initial usage/balance query configuration.
+    #[serde(default)]
+    pub usage_query: Option<CustomChannelUsageQueryConfig>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -407,6 +419,10 @@ pub struct CustomChannelUpdateInput {
     /// Optional regex filter applied to fetched model ids.
     #[serde(default)]
     pub auto_sync_model_pattern: Option<String>,
+    /// Optional usage/balance query configuration. Omitted keeps the stored
+    /// configuration unchanged (including stored credentials).
+    #[serde(default)]
+    pub usage_query: Option<CustomChannelUsageQueryConfig>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -1859,6 +1875,28 @@ fn write_custom_channel(db: &SqliteDbState, record: &CustomChannelRecord) -> Res
     db.with_conn(|conn| write_custom_channel_in_conn(conn, record))
 }
 
+/// Replace a custom channel's usage/query config and return the sanitized view.
+pub(crate) fn set_custom_channel_usage_query(
+    db: &SqliteDbState,
+    id: &str,
+    usage_query: Option<CustomChannelUsageQueryConfig>,
+) -> Result<CustomChannelView, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Custom channel id cannot be empty".to_string());
+    }
+    let mut record = get_custom_channel_record(db, id)?
+        .ok_or_else(|| format!("Custom channel '{id}' was not found"))?;
+    record.usage_query = usage_query;
+    write_custom_channel(db, &record)?;
+    let stored = get_custom_channel_record(db, id)?
+        .ok_or_else(|| format!("Custom channel '{id}' disappeared after write"))?;
+    Ok(view_from_record(
+        &stored,
+        referenced_route_count(db, &stored.id)?,
+    ))
+}
+
 /// How many model routes currently target this channel. Computed live so the
 /// delete confirmation can warn before the reference is broken.
 pub fn referenced_route_count(db: &SqliteDbState, provider_id: &str) -> Result<usize, String> {
@@ -1912,6 +1950,10 @@ fn view_from_record(
         auto_sync_models: record.auto_sync_models,
         auto_sync_model_pattern: record.auto_sync_model_pattern.clone(),
         last_auto_sync_at: record.last_auto_sync_at.clone(),
+        usage_query: record
+            .usage_query
+            .as_ref()
+            .map(CustomChannelUsageQueryView::from_config),
         enabled: record.enabled,
         remark: record.remark.clone(),
         referenced_route_count,
@@ -1948,6 +1990,14 @@ fn build_create_record(
         input.model_protocols.unwrap_or_default(),
         &effective_protocols,
     )?;
+    let usage_query = match input.usage_query {
+        Some(config) => Some(super::channel_usage::normalize_usage_config_for_channel(
+            db,
+            Some(&base_url),
+            config,
+        )?),
+        None => None,
+    };
     Ok(CustomChannelRecord {
         id: format!(
             "{CUSTOM_CHANNEL_ID_PREFIX}{}",
@@ -1974,6 +2024,7 @@ fn build_create_record(
             input.auto_sync_model_pattern.as_deref().unwrap_or_default(),
         )?,
         last_auto_sync_at: None,
+        usage_query,
         enabled: input.enabled.unwrap_or(true),
         remark: input.remark.unwrap_or_default().trim().to_string(),
         created_at: String::new(),
@@ -2079,6 +2130,14 @@ fn apply_update(
     }
     if let Some(pattern) = input.auto_sync_model_pattern {
         record.auto_sync_model_pattern = validate_model_filter_pattern(&pattern)?;
+    }
+    if let Some(usage_query) = input.usage_query {
+        let normalized = super::channel_usage::normalize_usage_config_for_channel(
+            db,
+            Some(&record.base_url),
+            usage_query,
+        )?;
+        record.usage_query = Some(normalized);
     }
     if let Some(enabled) = input.enabled {
         record.enabled = enabled;
@@ -3391,7 +3450,27 @@ pub fn plugins_update_custom_channel<R: crate::host::Runtime>(
     db: State<'_, SqliteDbState>,
     input: CustomChannelUpdateInput,
 ) -> Result<CustomChannelView, String> {
+    let channel_id = input.id.trim().to_string();
     let view = update_custom_channel(db.inner(), input)?;
+    if let Some(manager) = app.try_state::<PluginManagerState>() {
+        if let Ok(Some(record)) = get_custom_channel_record(db.inner(), &channel_id) {
+            let mut valid_keys = record.effective_api_keys();
+            if let Some(extra_key) = record
+                .usage_query
+                .as_ref()
+                .and_then(|config| config.api_key.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                valid_keys.push(extra_key.to_string());
+            }
+            if let Err(error) =
+                super::channel_usage::cache::prune_channel_keys(manager.paths(), &channel_id, &valid_keys)
+            {
+                log::warn!("failed to prune custom channel quota keys after update: {error}");
+            }
+        }
+    }
     let _ = app.emit("config-changed", "window");
     let _ = app.emit("config-changed", "custom-channels");
     Ok(view)
@@ -3404,6 +3483,13 @@ pub fn plugins_delete_custom_channel<R: crate::host::Runtime>(
     id: String,
 ) -> Result<DeleteCustomChannelResult, String> {
     let result = delete_custom_channel(db.inner(), &id)?;
+    if let Some(manager) = app.try_state::<PluginManagerState>() {
+        if let Err(error) =
+            super::channel_usage::cache::clear_channel(manager.paths(), &result.id)
+        {
+            log::warn!("failed to clear custom channel quota cache: {error}");
+        }
+    }
     let _ = app.emit("config-changed", "window");
     let _ = app.emit("config-changed", "custom-channels");
     Ok(result)
@@ -3480,6 +3566,7 @@ mod tests {
             auto_sync_model_pattern: None,
             enabled: None,
             remark: None,
+            usage_query: None,
         }
     }
 
@@ -3501,6 +3588,7 @@ mod tests {
             auto_sync_model_pattern: None,
             enabled: None,
             remark: None,
+            usage_query: None,
         }
     }
 
@@ -3881,6 +3969,57 @@ mod tests {
         let record = get_custom_channel_record(&db, &view.id).unwrap().unwrap();
         assert_eq!(record.api_key, "sk-test-1234567890");
         assert_eq!(record.name, "Renamed");
+    }
+
+    #[test]
+    fn update_preserves_usage_query_and_views_sanitize_its_secrets() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                usage_query: Some(CustomChannelUsageQueryConfig {
+                    enabled: true,
+                    mode: "builtin".to_string(),
+                    template_id: "deepseek".to_string(),
+                    api_key: Some("sk-override-1234567890".to_string()),
+                    access_token: Some("token-account-1234567890".to_string()),
+                    ..Default::default()
+                }),
+                ..create_input("Channel", "openai-chat", "https://api.example.com")
+            },
+        )
+        .expect("create with usage query");
+        let usage_query_view = view.usage_query.as_ref().expect("sanitized usage query");
+        assert!(usage_query_view.has_override_api_key);
+        assert!(usage_query_view.has_access_token);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("sk-override-1234567890"));
+        assert!(!serialized.contains("token-account-1234567890"));
+
+        update_custom_channel(
+            &db,
+            CustomChannelUpdateInput {
+                name: Some("Renamed".to_string()),
+                ..update_only(&view.id)
+            },
+        )
+        .expect("update without usage_query keeps it");
+        let record = get_custom_channel_record(&db, &view.id).unwrap().unwrap();
+        assert_eq!(
+            record
+                .usage_query
+                .as_ref()
+                .and_then(|config| config.api_key.as_deref()),
+            Some("sk-override-1234567890")
+        );
+
+        let cleared = set_custom_channel_usage_query(&db, &view.id, None).expect("clear usage");
+        assert!(cleared.usage_query.is_none());
+        assert!(get_custom_channel_record(&db, &view.id)
+            .unwrap()
+            .unwrap()
+            .usage_query
+            .is_none());
     }
 
     #[test]

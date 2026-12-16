@@ -106,6 +106,12 @@ impl PluginPaths {
         self.root().join("extension-grants.json")
     }
 
+    /// `<app_data>/plugins/custom-channel-quotas.json` — cached usage/balance
+    /// snapshots for custom channels (disposable local state, not backed up).
+    pub fn custom_channel_quotas_path(&self) -> PathBuf {
+        self.root().join("custom-channel-quotas.json")
+    }
+
     /// `<app_data>/plugins/extension-process-grants.json` — remembered
     /// executable approvals of host extensions.
     pub fn extension_process_grants_path(&self) -> PathBuf {
@@ -307,6 +313,10 @@ mod tests {
         assert_eq!(
             paths.extension_process_grants_path(),
             root.join("extension-process-grants.json")
+        );
+        assert_eq!(
+            paths.custom_channel_quotas_path(),
+            root.join("custom-channel-quotas.json")
         );
         assert_eq!(
             paths.webview_profiles_dir(),

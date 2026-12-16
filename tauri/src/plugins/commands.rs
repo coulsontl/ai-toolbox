@@ -34,8 +34,8 @@ use super::types::{
     InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginAccountMetaRecord,
     PluginKind, PluginPageSession, PluginProviderOptionValue, PluginSettings, PluginToolDto,
     PluginToolsSummaryDto, PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult,
-    ReaderRuntimePathProbe, RegisteredPluginAction, RegisteredPluginPage, RegisteredPluginPanel,
-    RegisteredPluginReader, RegisteredPluginTab,
+    ReaderRuntimePathProbe, RegisteredPluginAction, RegisteredPluginGatewayWidget,
+    RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader, RegisteredPluginTab,
 };
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
@@ -693,6 +693,34 @@ pub async fn plugins_close_tab(
     tab_id: String,
 ) -> Result<(), String> {
     page_bridge::close_tab(manager.inner(), &plugin_id, &tab_id)
+}
+
+// ---- gateway dashboard widgets (`aiToolbox.gatewayWidgets`) ----------------
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_list_gateway_widgets(
+    manager: State<'_, PluginManagerState>,
+) -> Result<Vec<RegisteredPluginGatewayWidget>, String> {
+    page_bridge::list_registered_gateway_widgets(manager.db(), manager.paths())
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_open_gateway_widget(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    widget_id: String,
+) -> Result<PluginPageSession, String> {
+    let manager = manager.inner().clone();
+    page_bridge::open_gateway_widget(&manager, &plugin_id, &widget_id).await
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_close_gateway_widget(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    widget_id: String,
+) -> Result<(), String> {
+    page_bridge::close_gateway_widget(manager.inner(), &plugin_id, &widget_id)
 }
 
 // ---- extension file/sqlite grants (`aiToolbox.fsRoots`) --------------------

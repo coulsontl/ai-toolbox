@@ -9,9 +9,10 @@
  *    `references/control-cli.md` §5, and every `/v1/plugins/tasks` endpoint the
  *    router actually dispatches must appear there with the same method/path.
  * 2. Every method of the extension namespaces on `window.aiToolbox`
- *    (`fs`, `sqlite`, `net`, `webview`, `tray`, `tasks`) must be mentioned in
- *    `references/plugins.md`.
- * 3. Every permission scope the plugin runtime checks must be documented in
+ *    (`fs`, `sqlite`, `net`, `webview`, `tray`, `tasks`, `process`,
+ *    `channels`, `gateway`) must be mentioned in `references/plugins.md`.
+ * 3. Every permission scope the plugin runtime checks — including nested
+ *    scopes such as `channels:quota:read` — must be documented in
  *    `references/plugins.md` §8.2.
  * 4. Every `fields[].type` value and every `TaskRunner` variant must be
  *    documented in `references/plugins.md` §8.8.
@@ -39,7 +40,17 @@ const CLI_DOC = 'tauri/resources/builtin_skills/ai-toolbox/references/control-cl
 const PLUGINS_DOC = 'tauri/resources/builtin_skills/ai-toolbox/references/plugins.md';
 const SKILL_DOC = 'tauri/resources/builtin_skills/ai-toolbox/SKILL.md';
 
-const BRIDGE_NAMESPACES = ['fs', 'sqlite', 'net', 'webview', 'tray', 'tasks', 'process'];
+const BRIDGE_NAMESPACES = [
+  'fs',
+  'sqlite',
+  'net',
+  'webview',
+  'tray',
+  'tasks',
+  'process',
+  'channels',
+  'gateway',
+];
 const PERMISSION_PREFIXES = new Set([
   'storage',
   'fs',
@@ -51,6 +62,8 @@ const PERMISSION_PREFIXES = new Set([
   'process',
   'usage',
   'providers',
+  'channels',
+  'gateway',
 ]);
 
 function fail(file, line, text, what, fix) {
@@ -286,14 +299,23 @@ function missingBridgeMethods(api, docSource) {
   return missing;
 }
 
+function parsePermissionScopes(source) {
+  const scopes = new Set();
+  for (const match of source.matchAll(/"([a-z]+(?::[a-z]+)+)"/g)) {
+    const scope = match[1];
+    if (PERMISSION_PREFIXES.has(scope.slice(0, scope.indexOf(':')))) {
+      scopes.add(scope);
+    }
+  }
+  return [...scopes].sort();
+}
+
 async function collectPermissionScopes() {
   const scopes = new Set();
   for (const file of await collectRustFiles(pluginsRoot)) {
     const source = await readText(file);
-    for (const match of source.matchAll(/"([a-z]+):([a-z]+)"/g)) {
-      if (PERMISSION_PREFIXES.has(match[1])) {
-        scopes.add(`${match[1]}:${match[2]}`);
-      }
+    for (const scope of parsePermissionScopes(source)) {
+      scopes.add(scope);
     }
   }
   return [...scopes].sort();
@@ -414,18 +436,39 @@ function runSelfTests() {
       register: () => call('z'),
       onTrigger(fn) {},
     },
+    channels: {
+      listQuotas: () => call('q'),
+      reportQuota: (channelId, payload) => call('r'),
+    },
+    gateway: {
+      getSummary: (params) => call('extension.gateway.summary', params),
+      onFilterChange(fn) {},
+      resize(height) {},
+    },
   };
 `;
   const bridge = parseBridgeApi(fixtureBridge);
   assert(bridge.fs.includes('listGrants'), 'bridge parser must read fs methods');
   assert(bridge.fs.includes('ghostFsMethod'), 'bridge parser must read every fs method');
   assert(bridge.tasks.includes('onTrigger'), 'bridge parser must read method-shorthand keys');
+  assert(
+    bridge.channels.join('|') === 'listQuotas|reportQuota',
+    'bridge parser must read every channels method',
+  );
+  assert(
+    bridge.gateway.join('|') === 'getSummary|onFilterChange|resize',
+    'bridge parser must read every gateway method',
+  );
   const bridgeDoc = [
     '#### 任务 Bridge（`window.aiToolbox.tasks`）',
     '| `register(spec)` | yes |',
     '| `onTrigger(fn)` | yes |',
     '#### 文件 API（`aiToolbox.fs`）',
     '| `list` | yes |',
+    '#### 渠道额度 API（`aiToolbox.channels`）',
+    '| `listQuotas()` | yes |',
+    '#### 网关统计 API（`aiToolbox.gateway`）',
+    '| `getSummary(params)` | yes |',
   ].join('\n');
   assert(
     missingBridgeMethods({ tasks: ['register', 'ghostBridgeMethod'] }, bridgeDoc).some(
@@ -441,16 +484,56 @@ function runSelfTests() {
     missingBridgeMethods({ tasks: ['list'] }, bridgeDoc).length === 1,
     'a method documented only in another namespace section must be flagged',
   );
-
   assert(
-    missingPermissionScopes(['tasks:notify', 'ghost:scope'], '`tasks:notify`').join('|') ===
-      'ghost:scope',
+    missingBridgeMethods({ channels: ['listQuotas'] }, bridgeDoc).length === 0,
+    'a documented channels method must pass',
+  );
+  assert(
+    missingBridgeMethods({ channels: ['ghostQuotaMethod'] }, bridgeDoc).some(
+      item => item.namespace === 'channels' && item.method === 'ghostQuotaMethod',
+    ),
+    'an undocumented aiToolbox.channels method must be flagged',
+  );
+  assert(
+    missingBridgeMethods({ gateway: ['getSummary'] }, bridgeDoc).length === 0,
+    'a documented gateway method must pass',
+  );
+  assert(
+    missingBridgeMethods({ gateway: ['ghostGatewayMethod'] }, bridgeDoc).some(
+      item => item.namespace === 'gateway' && item.method === 'ghostGatewayMethod',
+    ),
+    'an undocumented aiToolbox.gateway method must be flagged',
+  );
+
+  const fixtureScopes = `
+    const read = "channels:quota:read";
+    const write = "channels:quota:write";
+    const tasks = "tasks:read";
+    const gateway = "gateway:stats:read";
+    const ignored = "ghost:scope:read";
+  `;
+  assert(
+    parsePermissionScopes(fixtureScopes).join('|') ===
+      'channels:quota:read|channels:quota:write|gateway:stats:read|tasks:read',
+    'permission parser must read nested scopes and ignore unknown prefixes',
+  );
+  assert(
+    missingPermissionScopes(
+      ['tasks:notify', 'channels:quota:write', 'ghost:scope:read'],
+      '`tasks:notify` `channels:quota:write`',
+    ).join('|') === 'ghost:scope:read',
     'an undocumented permission scope must be flagged',
   );
   assert(
-    missingPermissionScopes(['tasks:read', 'tasks:manage'], '`tasks:read` `tasks:manage`').length ===
-      0,
+    missingPermissionScopes(
+      ['tasks:read', 'tasks:manage', 'channels:quota:read', 'channels:quota:write'],
+      '`tasks:read` `tasks:manage` `channels:quota:read` `channels:quota:write`',
+    ).length === 0,
     'documented permission scopes must pass',
+  );
+  assert(
+    missingPermissionScopes(['gateway:stats:read'], '`gateway:stats:read`').length === 0,
+    'a documented gateway permission scope must pass',
   );
 
   const fixtureTypes = `

@@ -250,6 +250,18 @@ impl PluginPageServer {
                     (entry_file, None),
                 );
             }
+            // Gateway dashboard widgets use the shared token table too, under a
+            // `gateway-widget:` scope, and never carry a service port.
+            for widget in &record.gateway_widgets {
+                let entry_file = std::path::Path::new(&widget.entry_file)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| widget.entry_file.clone());
+                expected.insert(
+                    (record.id.clone(), format!("gateway-widget:{}", widget.id)),
+                    (entry_file, None),
+                );
+            }
         }
         let mut state = self.state.lock().unwrap();
         state.routes.retain(|_, route| {
@@ -1107,6 +1119,60 @@ mod tests {
         // Disabling the plugin revokes every tab token too.
         let second = server
             .register_page("plugin-a", "tab:board", &entry, None)
+            .unwrap();
+        store::set_plugin_enabled(&db, "plugin-a", false).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert_eq!(
+            request(address, "GET", &format!("/_plugin/{second}/index.html"))
+                .await
+                .status,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_widget_tokens_survive_a_sync_and_are_revoked_with_the_plugin() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let (_root, entry) = page_fixture();
+        let server = Arc::new(PluginPageServer::new());
+        let token = server
+            .register_page("plugin-a", "gateway-widget:usage-card", &entry, None)
+            .unwrap();
+        let address = server.ensure_started().await.unwrap();
+
+        let record = InstalledPluginRecord {
+            id: "plugin-a".to_string(),
+            package_name: "plugin-a".to_string(),
+            enabled: true,
+            gateway_widgets: vec![crate::plugins::types::PluginGatewayWidgetManifest {
+                id: "usage-card".to_string(),
+                entry_file: "index.html".to_string(),
+                ..crate::plugins::types::PluginGatewayWidgetManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(&db, &record).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert_eq!(
+            request(address, "GET", &format!("/_plugin/{token}/index.html"))
+                .await
+                .status,
+            200
+        );
+
+        let mut updated = record.clone();
+        updated.gateway_widgets[0].entry_file = "renamed.html".to_string();
+        store::upsert_installed_plugin(&db, &updated).unwrap();
+        server.sync_enabled_plugins(&db).unwrap();
+        assert_eq!(
+            request(address, "GET", &format!("/_plugin/{token}/index.html"))
+                .await
+                .status,
+            404
+        );
+
+        let second = server
+            .register_page("plugin-a", "gateway-widget:usage-card", &entry, None)
             .unwrap();
         store::set_plugin_enabled(&db, "plugin-a", false).unwrap();
         server.sync_enabled_plugins(&db).unwrap();

@@ -13,11 +13,11 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 | 菜单动作 | `magpie.actions` | 宿主菜单 + 插件页面 Bridge | 从渠道/Agent 菜单打开插件页面并携带动作 |
 | 内嵌面板 | `magpie.panels` | 宿主页面插槽 + 沙箱 iframe | 在渠道或设置页里嵌入轻量信息面板 |
 | CLI Agent 插件（`magpie.agent`） | `magpie.agent`（包内入口 JS，或单文件 `*.agent.js` / `*.agent.mjs`） | 按需 `rquickjs` 只读沙箱，不依赖 Bun | 把 AI Toolbox 未原生接入的 CLI 接入供应商/模型/网关接管；声明 `sessions` 后还提供会话浏览与用量采集，并可与 `aiToolbox.readers` 组合 |
-| 扩展插件（Extension，`kind: "extension"`） | `aiToolbox.tabs[]` + `aiToolbox.readers[]` + `aiToolbox.tray` + `aiToolbox.tasks[]` | Tab / 托盘 / sandbox·event 任务：宿主进程内，不依赖 Bun；host 任务按需启动 Bun；Reader：短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 自定义全屏顶栏工作台 Tab；系统托盘快捷菜单（静态清单 + 运行时覆盖）；插件定时任务（`sandbox` / `event` / `host` 三种 runner）；私有 KV/文件、授权目录读写、只读 SQLite、域名白名单 HTTP、隔离原生子 Webview；只读枚举与读取 CLI 的本地会话转录、标签目录（覆盖内置 CLI 与声明了目录会话根的动态 `agent:<id>`） |
+| 扩展插件（Extension，`kind: "extension"`） | `aiToolbox.tabs[]` + `aiToolbox.gatewayWidgets[]` + `aiToolbox.readers[]` + `aiToolbox.tray` + `aiToolbox.tasks[]` | Tab / 网关组件 / 托盘 / sandbox·event 任务：宿主进程内，不依赖 Bun；host 任务按需启动 Bun；Reader：短命 sidecar worker（`node` / `bun` / `binary`），单作业串行 | 自定义全屏顶栏工作台 Tab；网关首页自定义画布组件（`gatewayWidgets`，配合 `window.aiToolbox.gateway` 只读统计 Bridge 与筛选同步）；系统托盘快捷菜单（静态清单 + 运行时覆盖）；插件定时任务（`sandbox` / `event` / `host` 三种 runner）；私有 KV/文件、授权目录读写、只读 SQLite、域名白名单 HTTP、隔离原生子 Webview；只读枚举与读取 CLI 的本地会话转录、标签目录（覆盖内置 CLI 与声明了目录会话根的动态 `agent:<id>`） |
 | 插件工具（MCP） | Provider 插件入口导出的 `tool` 钩子 | 按需 Bun 宿主 + 网关 MCP 服务端 | 把插件工具通过 Streamable HTTP MCP 提供给任意 Agent |
 | 复合插件 | 上述任意组合 | 按需组合 | Provider + 页面、Provider + 中间件 + 工具等 |
 
-纯页面、纯 panel、纯扩展插件（`aiToolbox.tabs` / `aiToolbox.tray` / `aiToolbox.tasks`，以及 `runtime` 为 `node` / `binary` 的 `aiToolbox.readers`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。`aiToolbox.tasks` 中只有 `runner: "host"` 的任务会在到期或手动触发时按需调用 Bun；纯 `sandbox` / `event` 任务既不启动也不下载 Bun。
+纯页面、纯 panel、纯扩展插件（`aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.tray` / `aiToolbox.tasks`，以及 `runtime` 为 `node` / `binary` 的 `aiToolbox.readers`）、`magpie.agent` CLI Agent 插件和只读 `rquickjs` 中间件不依赖 Bun。Provider 插件、异步 `magpie.hooks`、插件 `tool` 钩子、`runtime: "bun"` 的 Reader，以及声明了 `service` 且包含宿主入口的页面才会按需启动 Bun。`aiToolbox.tasks` 中只有 `runner: "host"` 的任务会在到期或手动触发时按需调用 Bun；纯 `sandbox` / `event` 任务既不启动也不下载 Bun。
 
 ## 2. 安装、市场与 CLI 接入
 
@@ -720,13 +720,14 @@ Bridge 会自动设置：
 | `hasAgent` | `magpie.agent` 非空 | 是（rquickjs agent 沙箱），不列入 `unsupportedFeatures` |
 | `hasReaders` | `aiToolbox.readers` 至少一条合法声明 | 是（Reader sidecar 路由） |
 | `hasTabs` | `aiToolbox.tabs` 至少一条合法声明 | 是（自定义顶栏工作台 Tab） |
+| `hasGatewayWidgets` | `aiToolbox.gatewayWidgets` 至少一条合法声明 | 是（网关首页自定义画布组件） |
 | `hasTray` | `aiToolbox.tray.items` 至少一条合法声明 | 是（系统托盘快捷菜单） |
 | `hasPrivacyModels` | `magpie.privacyModels` 非空 | 合法 launcher 已消费；无法解析为 launcher 的声明列入 `unsupportedFeatures` |
 | `unsupportedFeatures` | 本版本不消费的能力名，固定顺序 `replaces` / `privacyModels` | 只读提示 |
 
 - 安装成功但存在 `unsupportedFeatures` 时，插件中心会显示明确 warning；这是提示而非静默失效。
 - 如果包**只**声明了未消费的能力、又没有 provider/middleware/hooks/page/panel 入口，安装会失败，并在错误信息里逐项点名这些能力，而不是笼统报「不是插件」。
-- `hooks` / `panels` / `actions` / `agent` / `tabs` / `readers` / `tray` / 合法的 `privacyModels` launcher 已接入；不要把它们误写成不支持。
+- `hooks` / `panels` / `actions` / `agent` / `tabs` / `gatewayWidgets` / `readers` / `tray` / 合法的 `privacyModels` launcher 已接入；不要把它们误写成不支持。
 
 ### 5.10 页面服务（`service`）与 Magpie 兼容根路由
 
@@ -830,7 +831,7 @@ export default async function plugin(input) {
 | `capabilities` | `discover` / `stat` / `read` 的非空子集，至少 1 个；`range_read` 不写进清单，只能由 worker 在 `initialize` 响应里声明 |
 | `supports` | 至少 1 项；`sourceKind` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；`tools` 声明该来源可服务的工具键，省略或空数组表示不限制 |
 
-只有 `aiToolbox.readers`（或 `aiToolbox.tabs` / `aiToolbox.tray`）、没有 provider / middleware / hooks / agent 入口的包会被识别为 `PluginKind::Extension`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。自定义顶栏 Tab 与系统托盘菜单的完整清单、Bridge API 见 §8。
+只有 `aiToolbox.readers`（或 `aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.tray`）、没有 provider / middleware / hooks / agent 入口的包会被识别为 `PluginKind::Extension`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。自定义顶栏 Tab、网关首页组件与系统托盘菜单的完整清单、Bridge API 见 §8。
 
 ### 7.2 协议 v1
 
@@ -1439,15 +1440,15 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 
 示例假设 `~/.my-cli/sessions/*.jsonl` 是扁平目录，每条消息/用量行是一个 JSON 对象，用量行带 `type: "usage"`。真实实现还应处理嵌套目录（`listFiles` 原生不递归；`listFilesPage` 默认递归，可用 `recursive:false` 只取直接子项）、跨切片的不完整行、解析失败的行，以及用量记录的稳定 `recordId`。
 
-## 8. 编写扩展插件（`aiToolbox.tabs` / `aiToolbox.readers` / `aiToolbox.tray` / `aiToolbox.tasks`）
+## 8. 编写扩展插件（`aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.readers` / `aiToolbox.tray` / `aiToolbox.tasks`）
 
-扩展插件（`kind: "extension"`）把「自定义顶栏工作台 Tab」「只读数据源读取器」「系统托盘快捷菜单」与「插件定时任务」统一到同一插件类型：`aiToolbox.tabs` 注册全屏工作台页面，`aiToolbox.readers` 声明可选的只读 sidecar 读取器（协议见 §7），`aiToolbox.tray` 在系统托盘挂一个插件自己的快捷菜单，`aiToolbox.tasks` 声明由宿主调度的定时/手动任务（§8.8）。Tab 页面由宿主本机静态服务托管在沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用宿主能力；它不能直接访问文件系统、数据库或网络。
+扩展插件（`kind: "extension"`）把「自定义顶栏工作台 Tab」「网关首页自定义画布组件」「只读数据源读取器」「系统托盘快捷菜单」与「插件定时任务」统一到同一插件类型：`aiToolbox.tabs` 注册全屏工作台页面，`aiToolbox.gatewayWidgets` 注册可嵌入网关首页自定义画布的 HTML 组件（§8.4.7），`aiToolbox.readers` 声明可选的只读 sidecar 读取器（协议见 §7），`aiToolbox.tray` 在系统托盘挂一个插件自己的快捷菜单，`aiToolbox.tasks` 声明由宿主调度的定时/手动任务（§8.8）。Tab 与组件页面由宿主本机静态服务托管在沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用宿主能力；它不能直接访问文件系统、数据库或网络。
 
 分类规则：
 
-- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.readers`、非空 `aiToolbox.tray.items` 或合法 `aiToolbox.tasks`，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
-- 包仍有 provider / middleware / hooks / agent → 保留原 kind；`tabs` / `readers` / `tray` / `tasks` 作为附加能力继续生效。
-- 纯 Extension 包不启动 Bun；只有 `runtime: "bun"` 的 reader 在作业启动时、或 `runner: "host"` 的任务到期/手动触发时才按需启动 Bun。非法 tab / reader / tray / task 条目会被跳过并记录；如果包没有其它可用能力，安装失败并逐项点名错误。
+- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.gatewayWidgets`、`aiToolbox.readers`、非空 `aiToolbox.tray.items` 或合法 `aiToolbox.tasks`，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
+- 包仍有 provider / middleware / hooks / agent → 保留原 kind；`tabs` / `gatewayWidgets` / `readers` / `tray` / `tasks` 作为附加能力继续生效。
+- 纯 Extension 包不启动 Bun；只有 `runtime: "bun"` 的 reader 在作业启动时、或 `runner: "host"` 的任务到期/手动触发时才按需启动 Bun。非法 tab / gatewayWidgets / reader / tray / task 条目会被跳过并记录；如果包没有其它可用能力，安装失败并逐项点名错误。
 
 ### 8.1 清单与字段约束
 
@@ -1467,6 +1468,17 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
         "keepAlive": true
       }
     ],
+    "gatewayWidgets": [
+      {
+        "id": "usage-card",
+        "title": "Usage card",
+        "titles": { "zh": "用量卡片" },
+        "entry": "widget/index.html",
+        "replaces": ["trend"],
+        "defaultSpan": "half",
+        "defaultHeight": 260
+      }
+    ],
     "permissions": [
       "storage:kv",
       "storage:files",
@@ -1475,7 +1487,8 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
       "sqlite:read",
       "net:fetch",
       "webview:embed",
-      "tray:menu"
+      "tray:menu",
+      "gateway:stats:read"
     ],
     "fsRoots": [
       {
@@ -1519,6 +1532,17 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `icon` / `iconFile` | 可选；包内相对路径；`svg` / `png` / `jpg` / `jpeg` / `webp` / `ico` 且不超过 256 KiB 时由宿主转成 `data:` URL，否则只保留插件图标 |
 | `keepAlive` | 布尔，默认 `true`；为 `true` 时宿主切换 Tab 可保留页面状态，为 `false` 时允许离开后卸载（实际保留策略由宿主前端执行） |
 
+`aiToolbox.gatewayWidgets[]`：
+
+| 字段 | 约束 |
+| --- | --- |
+| `id` | 必填；`^[a-z0-9][a-z0-9-]{0,39}$`；插件内唯一；最多 32 个组件；重复或非法条目逐条跳过并记录 |
+| `title` / `titles` | `title` 为空时回退插件显示名；`titles` 是语言代码到标题的映射 |
+| `entry` / `entryFile` | 必填；包内相对路径，正斜杠；必须是存在的 `.html` / `.htm`；拒绝绝对路径、`..`、反斜杠、NUL 与 symlink 逃逸（复用页面入口校验） |
+| `replaces` | 可选字符串数组；只允许 `overview` / `trend` / `breakdown` / `heatmap`；按首见顺序去重；出现非法项时该条目被跳过并记录错误 |
+| `defaultSpan` | 可选；仅 `"full"`（默认）或 `"half"` |
+| `defaultHeight` | 可选整数像素高度，默认 `220`，夹紧到 `80..=960` |
+
 `aiToolbox.fsRoots[]`：
 
 | 字段 | 约束 |
@@ -1559,8 +1583,11 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 | `tasks:notify` | 沙箱任务通过 `ctx.notify.send` 发送系统通知 | 通知渠道与模板由用户在任务设置中启用；预览运行只写日志、不真正发送 |
 | `tasks:read` | `window.aiToolbox.tasks` 的 `list` / `get` / `getRuns` | 只返回本插件自己的任务；全部只读 |
 | `tasks:manage` | `register` / `update` / `unregister` / `runNow` / `stop`（并蕴含 `tasks:read`） | 写操作；单插件动态任务上限 32 条；`unregister` 只允许删除动态任务 |
+| `channels:quota:read` | `window.aiToolbox.channels.listQuotas()` 读取已登录插件账号与自定义渠道的额度快照 | 只读；插件必须已启用；只返回脱敏快照，不含插件账号凭据或自定义渠道 Key |
+| `channels:quota:write` | `window.aiToolbox.channels.reportQuota(channelId, payload)` 写入本插件上报的自定义渠道额度快照 | 写操作；插件必须已启用；目标自定义渠道必须存在；`source` 固定为 `plugin` + 本插件 id；payload ≤ 256 KiB、最多 64 条 item；沙箱任务需额外声明该权限 |
+| `gateway:stats:read` | `window.aiToolbox.gateway` 的只读网关统计方法（`getSummary` / `getTrends` / `getProviderStats` / `getModelStats` / `getProjectStats` / `getSummaryByCli` / `getTools`） | 只读；插件必须已启用；与网关首页统计使用同一套 SQLite 统计口径；不返回凭据、请求明细或配置；`onFilterChange` / `resize` 不需要额外权限 |
 
-`storage:*`、`usage:*` 与 `providers:list` 沿用普通页面 Bridge；Tab 页面和普通页面使用同一套权限校验。
+`storage:*`、`usage:*`、`providers:list`、`channels:quota:*` 与 `gateway:stats:read` 沿用普通页面 Bridge；Tab 页面、网关组件页面和普通页面使用同一套权限校验。
 
 ### 8.3 目录授权：声明式与运行时选择
 
@@ -1608,7 +1635,7 @@ Tab 页面先加载宿主注入的 Bridge，再等待握手完成：
 <script>
   (async () => {
     await aiToolbox.ready; // 同 window.magpie.ready
-    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray / process
+    // 现在可以调用 aiToolbox.fs / sqlite / net / webview / tray / tasks / channels / gateway / process
   })();
 </script>
 ```
@@ -1820,6 +1847,77 @@ console.log(result.exitCode, result.stdout);
 - 记住的组合持久化在 `<app_data>/plugins/extension-process-grants.json`（Windows 默认 `%APPDATA%/com.ai-toolbox/plugins/`），按 `(pluginId, canonical exe, args, cwd)` 去重；`ProcessGrant`（Rust `ExtensionProcessGrant`）形如 `{ id, pluginId, executablePath, args, cwd, label, grantedAt }`，`cwd` 是批准时解析出的 canonical 工作目录（缺省即可执行文件父目录）。
 - `listGrants()` 返回当前插件的全部进程授权；`revokeGrant(grantId)` 返回 `{ revoked: boolean }`，撤销后同一组合下次调用会重新弹窗。
 - 禁用插件保留授权，但启动/执行调用会被拒绝；卸载时只有显式「清除数据」才会一并删除该插件的进程授权。
+
+#### 8.4.6 渠道额度 API（`aiToolbox.channels`）
+
+扩展 Tab / 普通页面可以通过 `window.aiToolbox.channels` 读取脱敏后的渠道额度快照，或为自定义渠道上报本插件抓取到的额度。每次调用都由 Rust 重新读取插件记录，校验插件已启用并声明对应权限；权限不足、插件禁用或目标不存在时 Promise 以 `Error` reject。
+
+| 方法 | 权限 | 参数与返回 |
+| --- | --- | --- |
+| `listQuotas()` | `channels:quota:read` | 返回 `{ pluginAccounts, customChannels }`：`pluginAccounts` 是已登录插件账号的脱敏摘要，`customChannels` 是 `ChannelQuotaRecord[]`（按渠道分组，含 `channelId` / `accountScope` / `entries[]` / `updatedAt`；`entries[].source` 为 `builtin` / `path` / `plugin`，`sourcePluginId` 只在 `source = "plugin"` 时有值）。只返回仓库里已缓存且渠道仍存在的快照，不向供应商发起请求，也不启动 Bun |
+| `reportQuota(channelId, payload)` | `channels:quota:write` | 为存在的自定义渠道保存一条本插件上报的额度快照并返回 `ChannelKeyQuotaSnapshot`；成功后广播 `config-changed`（`custom-channel-quotas`）。`source` 永远是 `plugin`、`sourcePluginId` 永远是当前插件 id，payload 里的 `source` / `sourcePluginId` 会被忽略 |
+
+`reportQuota` 的 `payload`（JSON 对象，序列化后 ≤ 256 KiB）字段：
+
+| 字段 | 约束 |
+| --- | --- |
+| `accountScope` | 可选布尔，默认 `false`；为 `true` 时快照按账号级存储（`keyRef` 固定为 `__account__`） |
+| `keyRef` | 可选字符串：`__account__` 或 16 位 hex 的 SHA-256 前缀；省略时按账号级处理 |
+| `keyPreview` | 可选字符串，≤ 64 字符；未带掩码符号（`...` / `•` / `*`）时宿主会再掩码，绝不保存原始 Key |
+| `plan` / `error` | 可选字符串：`plan` ≤ 256 字符，`error` ≤ 1024 字符 |
+| `ok` | 可选布尔，默认 `true`；为 `false` 时不保存 `items`，并将 `error` 记为失败原因 |
+| `items` | `ok` 为真时最多 64 条；每条 `{ kind: "balance" \| "window" \| "text", label?, remaining?, used?, total?, unit?, percent?, resetsAt?, display?, isValid?, invalidMessage?, extra? }`；数值必须有限且绝对值 ≤ 1e15，`percent` clamp 到 0–100，`resetsAt` 必须是 RFC3339，文本长度均有上限（`display` 512、`extra` 512、`label` 256、`unit` 32） |
+
+```js
+await aiToolbox.ready;
+
+// 读取所有已缓存额度（需要 channels:quota:read）
+const { pluginAccounts, customChannels } = await aiToolbox.channels.listQuotas();
+
+// 为某个自定义渠道上报本插件抓到的余额（需要 channels:quota:write）
+await aiToolbox.channels.reportQuota("custom-1234", {
+  keyRef: "0123456789abcdef",
+  keyPreview: "sk-a...1234",
+  plan: "Relay",
+  items: [{ kind: "balance", label: "Balance", remaining: 3.5, unit: "USD", display: "$3.50" }],
+});
+```
+
+权限必须在 `package.json` 的 `aiToolbox.permissions`（或 `magpie.permissions`）声明；`channels:quota:read` 与 `channels:quota:write` 相互独立，只读页面不要申请写权限。轮询刷新由插件自己的定时任务或页面逻辑触发，宿主不会为插件自动周期查询。
+
+#### 8.4.7 网关统计 API（`aiToolbox.gateway`）
+
+网关首页自定义画布上的插件组件（`aiToolbox.gatewayWidgets`）除了普通页面 Bridge 外，还可以通过 `window.aiToolbox.gateway` 读取网关统计。每次调用都由 Rust 重新读取插件记录，校验插件存在、已启用并声明 `gateway:stats:read`；底层直接调用网关首页统计使用的 `usage_stats` 查询（同一份 SQLite 明细与日 rollup、同一套时间窗与 `cliKey` 过滤、同一个本地会话用量开关），因此组件展示与网关统计页保持 100% 同口径。组件页面托管在本机静态服务的 `gateway-widget:<widgetId>` token 作用域下，插件禁用或卸载时 token 立即吊销。
+
+| 方法 | 权限 | 参数 | 返回 |
+| --- | --- | --- | --- |
+| `getSummary(params?)` | `gateway:stats:read` | 可选 `{ cliKey?, startDate?, endDate? }`（日期为 Unix 秒；`cliKey` 为内置工具 key 或精确的 `agent:<id>`） | 与 `proxy_gateway_usage_summary` 相同的 `GatewayUsageSummary`（`total_requests` / `total_cost_usd` / `total_tokens` / `success_rate` 等） |
+| `getTrends(params?)` | `gateway:stats:read` | 同上 | `GatewayUsageTrendPoint[]`，按时间桶升序；口径同 `proxy_gateway_usage_trends` |
+| `getProviderStats(params?)` | `gateway:stats:read` | 同上 | `GatewayProviderStats[]`；口径同 `proxy_gateway_provider_stats` |
+| `getModelStats(params?)` | `gateway:stats:read` | 同上 | `GatewayModelStats[]`；口径同 `proxy_gateway_model_stats` |
+| `getProjectStats(params?)` | `gateway:stats:read` | 同上 | `GatewayProjectStats[]`；口径同 `proxy_gateway_project_stats`（仅本地会话用量带项目路径） |
+| `getSummaryByCli(params?)` | `gateway:stats:read` | 可选 `{ startDate?, endDate? }` | `GatewayUsageSummaryByCli[]`；口径同 `proxy_gateway_usage_summary_by_cli` |
+| `getTools()` | `gateway:stats:read` | — | `{ builtIn: string[], dynamic: GatewayDynamicUsageTool[] }`：`builtIn` 为全部内置用量工具 key（含 `agent` 汇总桶），`dynamic` 为已安装/有历史的动态插件 CLI（`key` 为 `agent:<id>`，附 `agent_id` / `name` / `zh_name` / `en_name` / `installed` / `has_usage`） |
+| `onFilterChange(fn)` | — | 回调 `fn({ cliKey, preset, startDate, endDate, refreshSeq })` | 无返回值；监听父窗口推送的 `gatewayFilter` 事件。宿主记住最近一次 filter，若 `onFilterChange` 晚于事件注册会立即补发一次 |
+| `resize(height)` | — | 目标高度（CSS 像素） | 无返回值；向父窗口发送 `{ magpie: 1, event: "size", data: { height } }`，让网关组件框架按内容自适应高度 |
+
+```js
+await aiToolbox.ready;
+// 需要 package.json 的 aiToolbox.permissions 声明 gateway:stats:read
+const [summary, tools] = await Promise.all([
+  aiToolbox.gateway.getSummary({ cliKey: "claude" }),
+  aiToolbox.gateway.getTools(),
+]);
+aiToolbox.gateway.onFilterChange(({ cliKey, startDate, endDate, refreshSeq }) => {
+  // 宿主筛选变化时按同一 filter 重新拉取；refreshSeq 变化表示手动刷新
+  console.log(cliKey, startDate, endDate, refreshSeq);
+});
+aiToolbox.gateway.resize(280);
+```
+
+- `params` 可直接传 `{ cliKey, startDate, endDate }` 或省略/null；`cliKey` 非法时 Promise 以 `Error` reject。
+- 这些方法与宿主命令 `plugins_page_bridge_gateway_stats` 对应（`action` 分别为 `summary` / `trends` / `providerStats` / `modelStats` / `projectStats` / `summaryByCli` / `tools`）；组件列表与会话由 `plugins_list_gateway_widgets` / `plugins_open_gateway_widget` / `plugins_close_gateway_widget` 提供。
+- 插件组件页面不直接访问 SQLite 或网络，同样只能通过 `window.aiToolbox` 调用宿主能力；`gateway:stats:read` 只读，不返回请求正文、凭据或渠道密钥。
 
 ### 8.5 系统托盘快捷菜单（`aiToolbox.tray` 与 `window.aiToolbox.tray`）
 
@@ -2179,6 +2277,7 @@ console.log(await aiToolbox.tray.getItems());
 | `ctx.storage.delete(key)` | `async` → `void` | 删除键 |
 | `ctx.storage.keys()` | `async` → `string[]` | 列出键 |
 | `ctx.notify.send(title, body, data?)` | `async` → `{ sent, channels?, errors?, reason?, preview? }` | 发送通知；见 §8.8.6 |
+| `ctx.channels.reportQuota(channelId, payload)` | `async` → `{ reported, preview, snapshot? }` | 仅当插件声明 `channels:quota:write` 时注入；为存在的自定义渠道保存本插件上报的额度快照（`source` 固定 `plugin` + 本插件 id，payload 规则同 §8.4.6）。必须是插件自有任务（`pluginId` 非空）；试跑/预览只校验 payload 并写日志，不落盘、返回 `preview: true`；payload ≤ 256 KiB |
 | `ctx.crypto.md5(value)` | `string` | MD5 十六进制 |
 | `ctx.crypto.sha1(value)` | `string` | SHA-1 十六进制 |
 | `ctx.crypto.sha256(value)` | `string` | SHA-256 十六进制 |
@@ -2198,6 +2297,7 @@ console.log(await aiToolbox.tray.getItems());
 - `303` 与非 `GET`/`HEAD` 的 `301`/`302` 会改为 `GET` 并丢弃请求体；每一跳都重新做协议、allow-list 与 SSRF 校验。
 - `ctx.storage` 的 key 必须 1–128 字符；单任务最多 256 个键、总大小 256 KiB；底层文件是 AES-256-GCM 密文。只有本次运行确实写入/删除过（`storageDirty`）才在运行结束后落盘。
 - `ctx.log` / `console.*` 的每一行都会经过共享 `redact_secrets` 脱敏，总输出上限 64 KiB；**它只能兜底常见凭据形态，不能替代你避免打印 `ctx.form` 里的自定义 secret**。
+- `ctx.channels` 只在插件声明 `channels:quota:write` 时注入（未声明时 `ctx.channels` 为 `undefined`）。`reportQuota` 只接受插件自有任务（脚本/无插件任务会报错），目标渠道不存在会失败；试跑预览返回 `{ reported: true, preview: true }` 且不写缓存文件。
 
 #### 8.8.6 返回值、状态与通知
 

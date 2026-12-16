@@ -6,6 +6,9 @@ import assert from 'node:assert/strict';
 import type { TFunction } from 'i18next';
 
 import type {
+  ChannelKeyQuotaSnapshot,
+  ChannelQuotaItem,
+  ChannelQuotaRecord,
   ChannelScheduleStrategy,
   CustomBodyOverride,
   CustomChannelEndpointOverride,
@@ -13,8 +16,11 @@ import type {
   CustomChannelView,
   CustomHeaderOverride,
   DetectedCustomChannelEndpoint,
+  PluginAccountSummary,
   PluginProviderModel,
   PluginProviderRow,
+  PluginUsage,
+  PluginUsageWindow,
   ReasoningEffortMappingRule,
 } from '../../../../../services/pluginsApi.ts';
 import {
@@ -29,6 +35,7 @@ import {
   collectChannelStatusCounts,
   collectChannelTagCounts,
   collectPresetModelsForProtocol,
+  computeChannelKeyRef,
   computeChannelStats,
   computeCommonChannelTags,
   countEnabledCustomChannelApiKeys,
@@ -43,7 +50,13 @@ import {
   filterCustomChannelModels,
   filterFetchedCustomChannelModels,
   findBlockingModelProtocolsForEndpointRemoval,
+  formatChannelQuotaCurrency,
+  formatChannelQuotaItemDisplay,
+  formatChannelQuotaKeyPreview,
+  formatChannelQuotaNumber,
+  formatChannelQuotaPercent,
   formatCustomChannelKeyPreview,
+  getChannelQuotaItemPercent,
   getChannelRowStatus,
   getChannelRowTags,
   getCustomChannelOrigin,
@@ -52,6 +65,7 @@ import {
   isMeaningfulBodyOverride,
   isMeaningfulHeaderOverride,
   maskCustomChannelApiKey,
+  matchChannelQuotaEntryForKey,
   mergeCustomChannelModels,
   mergeDetectedChannelEndpoints,
   normalizeChannelColumnVisibility,
@@ -65,6 +79,9 @@ import {
   resolveCustomChannelSupportedProtocols,
   resolvePluginProviderSupportedProtocols,
   sanitizeHeaderOverrides,
+  summarizeChannelQuotaSnapshot,
+  summarizeCustomChannelQuota,
+  summarizePluginChannelQuota,
   validateCustomChannelEndpointOverride,
   validateCustomChannelModelProtocol,
   validateReasoningEffortMapping,
@@ -1268,7 +1285,7 @@ test('filterChannelRows combines status, tag, model, source and search filters',
 test('normalizeChannelColumnVisibility restores booleans and defaults the rest', () => {
   assert.deepEqual(
     CHANNEL_OPTIONAL_COLUMNS,
-    ['source', 'tags', 'endpoints', 'account', 'status'],
+    ['source', 'tags', 'endpoints', 'account', 'quota', 'status'],
   );
   assert.deepEqual(
     normalizeChannelColumnVisibility(null),
@@ -1292,6 +1309,7 @@ test('normalizeChannelColumnVisibility restores booleans and defaults the rest',
       tags: true,
       endpoints: 'no',
       account: false,
+      quota: false,
       status: 0,
       extra: false,
     }),
@@ -1300,6 +1318,7 @@ test('normalizeChannelColumnVisibility restores booleans and defaults the rest',
       tags: true,
       endpoints: true,
       account: false,
+      quota: false,
       status: true,
     },
   );
@@ -1308,6 +1327,7 @@ test('normalizeChannelColumnVisibility restores booleans and defaults the rest',
     tags: true,
     endpoints: true,
     account: true,
+    quota: true,
     status: true,
   });
 });
@@ -1316,22 +1336,23 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
   const allVisible = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, false);
   assert.equal(
     allVisible.gridTemplateColumns,
-    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 68px minmax(196px, auto)',
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
   );
-  assert.equal(allVisible.minWidth, 1008);
+  assert.equal(allVisible.minWidth, 1150);
 
   const bulk = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, true);
   assert.equal(
     bulk.gridTemplateColumns,
-    '28px minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 68px minmax(196px, auto)',
+    '28px minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
   );
-  assert.equal(bulk.minWidth, 1008 + 28 + 10);
+  assert.equal(bulk.minWidth, 1150 + 28 + 10);
 
   const compact = buildChannelTableGridLayout({
     source: false,
     tags: false,
     endpoints: false,
     account: false,
+    quota: false,
     status: false,
   }, false);
   assert.equal(
@@ -1345,6 +1366,7 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
     tags: true,
     endpoints: false,
     account: true,
+    quota: false,
     status: false,
   }, false);
   assert.equal(
@@ -1354,10 +1376,620 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
   assert.equal(partial.minWidth, 200 + 124 + 144 + 196 + 28 + 30);
   assert.ok(partial.minWidth < allVisible.minWidth);
 
+  const withoutQuota = buildChannelTableGridLayout({
+    ...DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    quota: false,
+  }, false);
+  assert.equal(
+    withoutQuota.gridTemplateColumns,
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(withoutQuota.minWidth, 1008);
+  assert.equal(allVisible.minWidth - withoutQuota.minWidth, 132 + 10);
+
   const malformed = buildChannelTableGridLayout(
     { tags: 'no' } as unknown as ChannelColumnVisibility,
     false,
   );
   assert.equal(malformed.gridTemplateColumns, allVisible.gridTemplateColumns);
   assert.equal(malformed.minWidth, allVisible.minWidth);
+});
+
+const quotaT = ((key: string, options?: Record<string, unknown>) => {
+  if (!options) {
+    return key;
+  }
+  const params = Object.entries(options)
+    .map(([name, value]) => `${name}=${String(value)}`)
+    .join(',');
+  return `${key}(${params})`;
+}) as unknown as TFunction;
+
+const quotaItemFixture = (patch: Partial<ChannelQuotaItem>): ChannelQuotaItem => ({
+  kind: 'balance',
+  ...patch,
+});
+
+const quotaSnapshotFixture = (
+  patch: Partial<ChannelKeyQuotaSnapshot> = {},
+): ChannelKeyQuotaSnapshot => ({
+  keyRef: '0123456789abcdef',
+  keyPreview: 'sk-1...abcd',
+  source: 'builtin',
+  plan: null,
+  items: [],
+  ok: true,
+  stale: false,
+  error: null,
+  updatedAt: '2026-01-01T00:00:00Z',
+  lastAttemptAt: '2026-01-01T00:00:00Z',
+  ...patch,
+});
+
+const quotaRecordFixture = (
+  patch: Partial<ChannelQuotaRecord> = {},
+): ChannelQuotaRecord => ({
+  channelId: 'custom-deepseek',
+  accountScope: false,
+  entries: [],
+  updatedAt: '2026-01-01T00:00:00Z',
+  ...patch,
+});
+
+const usageWindowFixture = (
+  patch: Partial<PluginUsageWindow> = {},
+): PluginUsageWindow => ({
+  name: '5h',
+  used: 10,
+  resetsAt: '',
+  resetSecs: 0,
+  display: '',
+  amount: 0,
+  limit: 0,
+  unit: '',
+  span: 0,
+  model: '',
+  models: [],
+  notModels: [],
+  family: '',
+  pool: '',
+  aside: false,
+  runsOutAt: '',
+  runsOut: 0,
+  credits: false,
+  balance: null,
+  ...patch,
+});
+
+const pluginUsageFixture = (patch: Partial<PluginUsage> = {}): PluginUsage => ({
+  plan: '',
+  until: '',
+  renew: '',
+  balance: '',
+  error: '',
+  user: '',
+  signIn: '',
+  resets: null,
+  windows: [],
+  ...patch,
+});
+
+const pluginAccountFixture = (
+  patch: Partial<PluginAccountSummary> = {},
+): PluginAccountSummary => ({
+  account: 'acct',
+  provider: 'claude',
+  authType: 'oauth',
+  hasAccess: true,
+  hasRefresh: true,
+  hasKey: false,
+  displayName: '主账号',
+  enabled: true,
+  sortIndex: 0,
+  quota: null,
+  ...patch,
+});
+
+test('quota formatting helpers mirror backend formatting rules', () => {
+  assert.equal(formatChannelQuotaNumber(12), '12');
+  assert.equal(formatChannelQuotaNumber(12.5), '12.5');
+  assert.equal(formatChannelQuotaNumber(12.34567), '12.3457');
+  assert.equal(formatChannelQuotaNumber(Number.NaN), '—');
+  assert.equal(formatChannelQuotaPercent(42.5), '42.5%');
+  assert.equal(formatChannelQuotaCurrency(1.5, 'USD'), '$1.50');
+  assert.equal(formatChannelQuotaCurrency(12.3, 'cny'), '¥12.30');
+  assert.equal(formatChannelQuotaCurrency(2, 'EUR'), '€2.00');
+  assert.equal(formatChannelQuotaCurrency(2, 'GBP'), '£2.00');
+  assert.equal(formatChannelQuotaCurrency(3.5, 'JPY'), '3.50 JPY');
+  assert.equal(formatChannelQuotaCurrency(3.5, null), '3.50');
+  assert.equal(formatChannelQuotaCurrency(Number.POSITIVE_INFINITY, 'USD'), '—');
+});
+
+test('quota item helpers prefer normalized display and validate windows', () => {
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'window',
+      label: '5h',
+      percent: 42,
+      display: '42% used',
+    })),
+    '42% used',
+  );
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'balance',
+      remaining: 12.5,
+      unit: 'USD',
+    })),
+    '$12.50',
+  );
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'window',
+      percent: 37.5,
+    })),
+    '37.5%',
+  );
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'window',
+      used: 1,
+      total: 4,
+    })),
+    '25%',
+  );
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'text',
+      display: 'expired',
+    })),
+    'expired',
+  );
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'balance',
+      isValid: false,
+      invalidMessage: 'malformed amount',
+      display: '$1.00',
+    })),
+    'malformed amount',
+  );
+  assert.equal(
+    formatChannelQuotaItemDisplay(quotaItemFixture({
+      kind: 'balance',
+      isValid: false,
+    })),
+    '—',
+  );
+
+  assert.equal(
+    getChannelQuotaItemPercent(quotaItemFixture({ kind: 'window', percent: 55 })),
+    55,
+  );
+  assert.equal(
+    getChannelQuotaItemPercent(quotaItemFixture({ kind: 'window', percent: 140 })),
+    100,
+  );
+  assert.equal(
+    getChannelQuotaItemPercent(quotaItemFixture({ kind: 'window', used: 3, total: 4 })),
+    75,
+  );
+  assert.equal(
+    getChannelQuotaItemPercent(quotaItemFixture({ kind: 'window', isValid: false, percent: 90 })),
+    null,
+  );
+  assert.equal(
+    getChannelQuotaItemPercent(quotaItemFixture({ kind: 'balance', remaining: 10 })),
+    null,
+  );
+});
+
+test('formatChannelQuotaKeyPreview mirrors backend preview truncation', () => {
+  assert.equal(formatChannelQuotaKeyPreview('sk-1234567890ab'), 'sk-1...90ab');
+  assert.equal(formatChannelQuotaKeyPreview('short'), '••••');
+  assert.equal(formatChannelQuotaKeyPreview('12345678'), '••••');
+  assert.equal(formatChannelQuotaKeyPreview('123456789'), '1234...6789');
+  assert.equal(formatChannelQuotaKeyPreview('  sk-live-a1b2  '), 'sk-l...a1b2');
+});
+
+test('computeChannelKeyRef matches the backend SHA-256 prefix', async () => {
+  assert.equal(await computeChannelKeyRef('abc'), 'ba7816bf8f01cfea');
+  assert.equal(await computeChannelKeyRef('sk-live-a1b2'), '09a1a54f694aebd3');
+});
+
+test('matchChannelQuotaEntryForKey prefers keyRef and falls back to preview', () => {
+  const byRef = quotaSnapshotFixture({
+    keyRef: 'abcdef0123456789',
+    keyPreview: 'sk-a...1111',
+    plan: 'matched-ref',
+  });
+  const byPreview = quotaSnapshotFixture({
+    keyRef: 'ffffffffffffffff',
+    keyPreview: 'sk-b...2222',
+    plan: 'matched-preview',
+  });
+  const map = new Map([['sk-aaaa1111', 'abcdef0123456789']]);
+  assert.equal(
+    matchChannelQuotaEntryForKey('sk-aaaa1111', map, [byPreview, byRef])?.plan,
+    'matched-ref',
+  );
+  assert.equal(
+    matchChannelQuotaEntryForKey('sk-bbbb2222', map, [byPreview, byRef])?.plan,
+    'matched-preview',
+  );
+  assert.equal(
+    matchChannelQuotaEntryForKey('sk-cccc3333', map, [byPreview, byRef]),
+    null,
+  );
+});
+
+test('summarizeChannelQuotaSnapshot handles balance, windows, stale and errors', () => {
+  const balance = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      plan: 'Pro',
+      items: [
+        quotaItemFixture({
+          kind: 'balance',
+          label: '余额',
+          remaining: 12,
+          unit: 'USD',
+          display: '$12.00',
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(balance.level, 'normal');
+  assert.equal(balance.primaryText, '$12.00');
+  assert.equal(balance.secondaryText, '');
+  assert.ok(balance.tooltipLines.some((line) => line.includes('sk-1...abcd')));
+  assert.ok(balance.tooltipLines.includes('plugins.accounts.quota.planLine(plan=Pro)'));
+
+  const warning = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      items: [
+        quotaItemFixture({ kind: 'window', label: '5h', percent: 75, display: '75%' }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(warning.level, 'warning');
+  assert.equal(warning.primaryText, '5h 75%');
+
+  const balanceWithErrorWindow = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      items: [
+        quotaItemFixture({ kind: 'balance', display: '$4.00' }),
+        quotaItemFixture({ kind: 'window', label: '7d', percent: 95 }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(balanceWithErrorWindow.level, 'error');
+  assert.equal(balanceWithErrorWindow.primaryText, '$4.00');
+
+  const stale = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      stale: true,
+      error: 'timeout',
+      items: [quotaItemFixture({ kind: 'balance', display: '$9.00' })],
+    }),
+    quotaT,
+  );
+  assert.equal(stale.level, 'warning');
+  assert.equal(stale.stale, true);
+  assert.equal(stale.primaryText, '$9.00');
+  assert.equal(stale.secondaryText, 'plugins.accounts.quota.stale');
+  assert.ok(stale.tooltipLines.includes(
+    'plugins.accounts.quota.staleReason(error=timeout)',
+  ));
+  assert.ok(stale.tooltipLines.includes(
+    'plugins.accounts.quota.staleUpdatedAt(time=2026-01-01T00:00:00Z)',
+  ));
+
+  const error = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      ok: false,
+      error: 'invalid token',
+      items: [],
+    }),
+    quotaT,
+  );
+  assert.equal(error.level, 'error');
+  assert.equal(error.primaryText, 'plugins.accounts.quota.errorShort');
+  assert.ok(error.tooltipLines.includes(
+    'plugins.accounts.quota.errorLine(error=invalid token)',
+  ));
+
+  const staleWithoutOldValue = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      ok: false,
+      stale: true,
+      error: 'forbidden',
+    }),
+    quotaT,
+  );
+  assert.equal(staleWithoutOldValue.level, 'error');
+  assert.equal(staleWithoutOldValue.primaryText, 'plugins.accounts.quota.errorShort');
+
+  const invalidItem = summarizeChannelQuotaSnapshot(
+    quotaSnapshotFixture({
+      items: [
+        quotaItemFixture({ kind: 'balance', display: '$5.00' }),
+        quotaItemFixture({
+          kind: 'balance',
+          isValid: false,
+          invalidMessage: 'bad number',
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(invalidItem.level, 'warning');
+  assert.equal(invalidItem.primaryText, '$5.00');
+  assert.ok(invalidItem.tooltipLines.some((line) => line.includes('bad number')));
+});
+
+test('summarizeCustomChannelQuota handles single-key, account and multi-key records', () => {
+  const empty = summarizeCustomChannelQuota(null, quotaT);
+  assert.equal(empty.level, 'empty');
+  assert.equal(empty.entryCount, 0);
+  assert.equal(summarizeCustomChannelQuota(quotaRecordFixture(), quotaT).level, 'empty');
+
+  const single = summarizeCustomChannelQuota(
+    quotaRecordFixture({
+      entries: [
+        quotaSnapshotFixture({
+          keyRef: 'aaaaaaaaaaaaaaaa',
+          keyPreview: 'sk-a...1111',
+          items: [quotaItemFixture({ kind: 'balance', display: '$18.00' })],
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(single.level, 'normal');
+  assert.equal(single.primaryText, '$18.00');
+  assert.equal(single.secondaryText, '');
+  assert.equal(single.entryCount, 1);
+
+  const account = summarizeCustomChannelQuota(
+    quotaRecordFixture({
+      accountScope: true,
+      entries: [
+        quotaSnapshotFixture({
+          keyRef: '__account__',
+          keyPreview: '',
+          items: [
+            quotaItemFixture({ kind: 'window', label: '5h', percent: 40 }),
+            quotaItemFixture({ kind: 'window', label: '7d', percent: 80 }),
+          ],
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(account.level, 'warning');
+  assert.equal(account.primaryText, '7d 80%');
+  assert.ok(account.tooltipLines[0].startsWith('plugins.accounts.quota.accountLabel'));
+  assert.equal(account.secondaryText, '');
+
+  const multi = summarizeCustomChannelQuota(
+    quotaRecordFixture({
+      entries: [
+        quotaSnapshotFixture({
+          keyRef: '1111111111111111',
+          keyPreview: 'sk-a...1111',
+          items: [
+            quotaItemFixture({
+              kind: 'balance',
+              remaining: 10,
+              unit: 'USD',
+              display: '$10.00',
+            }),
+          ],
+        }),
+        quotaSnapshotFixture({
+          keyRef: '2222222222222222',
+          keyPreview: 'sk-b...2222',
+          stale: true,
+          error: 'network timeout',
+          items: [
+            quotaItemFixture({
+              kind: 'balance',
+              remaining: 5.5,
+              unit: 'USD',
+              display: '$5.50',
+            }),
+          ],
+        }),
+        quotaSnapshotFixture({
+          keyRef: '3333333333333333',
+          keyPreview: 'sk-c...3333',
+          ok: false,
+          error: 'unauthorized',
+          items: [],
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(multi.primaryText, '$15.50');
+  assert.equal(
+    multi.secondaryText,
+    'plugins.accounts.quota.keyCount(count=3) · plugins.accounts.quota.abnormalCount(count=1) · plugins.accounts.quota.stale',
+  );
+  assert.equal(multi.level, 'warning');
+  assert.equal(multi.stale, true);
+  assert.equal(multi.entryCount, 3);
+  assert.ok(multi.tooltipLines.some((line) => line.startsWith('sk-a...1111 · $10.00')));
+  assert.ok(multi.tooltipLines.some((line) => line.startsWith('sk-b...2222 · $5.50')));
+  assert.ok(multi.tooltipLines.some((line) => line.startsWith('sk-c...3333 · plugins.accounts.quota.errorShort')));
+  assert.ok(multi.tooltipLines.some((line) => line.includes('network timeout')));
+  assert.ok(multi.tooltipLines.some((line) => line.includes('unauthorized')));
+
+  const mixedCurrencies = summarizeCustomChannelQuota(
+    quotaRecordFixture({
+      entries: [
+        quotaSnapshotFixture({
+          keyRef: '1111111111111111',
+          items: [quotaItemFixture({ kind: 'balance', remaining: 10, unit: 'USD' })],
+        }),
+        quotaSnapshotFixture({
+          keyRef: '2222222222222222',
+          items: [quotaItemFixture({ kind: 'balance', remaining: 20, unit: 'CNY' })],
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(mixedCurrencies.primaryText, '$10.00 · ¥20.00');
+  assert.equal(mixedCurrencies.level, 'normal');
+
+  const allFailed = summarizeCustomChannelQuota(
+    quotaRecordFixture({
+      entries: [
+        quotaSnapshotFixture({ keyRef: '1111111111111111', ok: false, error: 'boom-1' }),
+        quotaSnapshotFixture({ keyRef: '2222222222222222', ok: false, error: 'boom-2' }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(allFailed.level, 'error');
+  assert.equal(allFailed.primaryText, 'plugins.accounts.quota.errorShort');
+  assert.equal(
+    allFailed.secondaryText,
+    'plugins.accounts.quota.keyCount(count=2) · plugins.accounts.quota.abnormalCount(count=2)',
+  );
+
+  const windowOnlyMulti = summarizeCustomChannelQuota(
+    quotaRecordFixture({
+      entries: [
+        quotaSnapshotFixture({
+          keyRef: '1111111111111111',
+          items: [quotaItemFixture({ kind: 'window', label: '5h', percent: 30 })],
+        }),
+        quotaSnapshotFixture({
+          keyRef: '2222222222222222',
+          items: [quotaItemFixture({ kind: 'window', label: '7d', percent: 65 })],
+        }),
+      ],
+    }),
+    quotaT,
+  );
+  assert.equal(windowOnlyMulti.primaryText, '7d 65%');
+  assert.equal(windowOnlyMulti.level, 'normal');
+});
+
+test('summarizePluginChannelQuota picks the tightest account and lists all accounts', () => {
+  assert.equal(summarizePluginChannelQuota([], quotaT).level, 'empty');
+
+  const balanceOnly = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'primary',
+        displayName: '主账号',
+        quota: pluginUsageFixture({ balance: '¥42.00', plan: 'Pro' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(balanceOnly.primaryText, '¥42.00');
+  assert.equal(balanceOnly.level, 'normal');
+  assert.ok(balanceOnly.tooltipLines.includes(
+    'plugins.accounts.quota.balanceLabel: ¥42.00',
+  ));
+
+  const tightest = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'primary',
+        displayName: '主账号',
+        quota: pluginUsageFixture({
+          windows: [
+            usageWindowFixture({ name: '5h', used: 82 }),
+            usageWindowFixture({ name: '7d', used: 15 }),
+          ],
+        }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(tightest.primaryText, '5h 82%');
+  assert.equal(tightest.level, 'warning');
+  assert.ok(tightest.tooltipLines.includes('5h · 82%'));
+  assert.ok(tightest.tooltipLines.includes('7d · 15%'));
+
+  const multi = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'primary',
+        displayName: '主账号',
+        quota: pluginUsageFixture({
+          windows: [usageWindowFixture({ name: '5h', used: 20 })],
+        }),
+      }),
+      pluginAccountFixture({
+        account: 'backup',
+        displayName: '备用',
+        quota: pluginUsageFixture({
+          windows: [usageWindowFixture({ name: '5h', used: 78 })],
+        }),
+      }),
+      pluginAccountFixture({
+        account: 'idle',
+        displayName: '未查询',
+        quota: null,
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(multi.primaryText, '5h 78%');
+  assert.equal(multi.level, 'warning');
+  assert.equal(multi.secondaryText, 'plugins.accounts.quota.accountCount(count=3)');
+  assert.equal(multi.entryCount, 2);
+  assert.ok(multi.tooltipLines.includes('主账号 · 5h 20%'));
+  assert.ok(multi.tooltipLines.includes('备用 · 5h 78%'));
+  assert.ok(multi.tooltipLines.includes(
+    '未查询 · plugins.accounts.quota.notQueried',
+  ));
+
+  const errored = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'primary',
+        displayName: '主账号',
+        quota: pluginUsageFixture({
+          error: 'token expired',
+          windows: [],
+        }),
+      }),
+      pluginAccountFixture({
+        account: 'backup',
+        displayName: '备用',
+        quota: pluginUsageFixture({
+          windows: [usageWindowFixture({ name: '5h', used: 10 })],
+        }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(errored.level, 'error');
+  assert.equal(errored.primaryText, 'plugins.accounts.quota.errorShort');
+  assert.ok(errored.tooltipLines.includes(
+    'plugins.accounts.quota.errorLine(error=token expired)',
+  ));
+
+  const allEmpty = summarizePluginChannelQuota(
+    [
+      pluginAccountFixture({
+        account: 'primary',
+        quota: pluginUsageFixture({ plan: 'Pro' }),
+      }),
+    ],
+    quotaT,
+  );
+  assert.equal(allEmpty.level, 'empty');
+  assert.equal(allEmpty.primaryText, '');
+  assert.ok(allEmpty.tooltipLines.includes('主账号 · plugins.accounts.quota.emptyShort'));
 });

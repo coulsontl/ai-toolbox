@@ -26,6 +26,10 @@ use super::error::{ApiError, ApiResult};
 use super::redact::{contains_redacted, is_secret_header_name, redact_value, REDACTED};
 use super::routes::approve_write;
 use super::ServerContext;
+use crate::plugins::channel_usage::{
+    self, DetectCustomChannelUsageInput, RefreshCustomChannelUsageInput,
+    SaveCustomChannelUsageConfigInput, UsageConfigPatchInput,
+};
 use crate::plugins::custom_channels::{
     self, CustomChannelCreateInput, CustomChannelRecord, CustomChannelUpdateInput,
     CustomChannelView, DetectCustomChannelEndpointsInput, FetchCustomChannelModelsInput,
@@ -493,6 +497,13 @@ async fn custom_channels_routes(
     match (method, segments.len(), second, third) {
         (&Method::GET, 2, _, _) => list_custom_channels(context),
         (&Method::POST, 2, _, _) => create_custom_channel(context, body).await,
+        // Fixed collection sub-paths (`usage-templates` / `quotas`) must match
+        // before the `:id` arms so they can never be read as a channel id.
+        (&Method::GET, 3, Some("usage-templates"), _) => list_usage_templates(),
+        (&Method::GET, 3, Some("quotas"), _) => list_custom_channel_quotas(context),
+        (_, 3, Some("usage-templates" | "quotas"), _) => {
+            Err(routing_route_error(method, segments))
+        }
         (&Method::GET, 3, Some(id), _) => get_custom_channel(context, id),
         (&Method::PATCH, 3, Some(id), _) => update_custom_channel(context, id, body).await,
         (&Method::DELETE, 3, Some(id), _) => delete_custom_channel(context, id).await,
@@ -504,6 +515,15 @@ async fn custom_channels_routes(
         }
         (&Method::POST, 4, Some(id), Some("detect-endpoints")) => {
             detect_custom_channel_endpoints(context, id, body).await
+        }
+        (&Method::PUT, 4, Some(id), Some("usage-config")) => {
+            save_custom_channel_usage_config(context, id, body).await
+        }
+        (&Method::POST, 4, Some(id), Some("refresh-usage")) => {
+            refresh_custom_channel_usage(context, id, body).await
+        }
+        (&Method::POST, 4, Some(id), Some("detect-usage")) => {
+            detect_custom_channel_usage(context, id, body).await
         }
         _ => Err(routing_route_error(method, segments)),
     }
@@ -681,16 +701,130 @@ async fn detect_custom_channel_endpoints(
     Ok(redacted(serde_json::to_value(result)?))
 }
 
-fn find_custom_channel_record(context: &ServerContext, id: &str) -> ApiResult<CustomChannelRecord> {
-    custom_channels::get_custom_channel_record(&context.db, id)
+/// `GET /v1/plugins/custom-channels/usage-templates` (L0).
+fn list_usage_templates() -> ApiResult<Value> {
+    let templates = channel_usage::plugins_list_custom_channel_usage_templates()
+        .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(templates)?))
+}
+
+/// `GET /v1/plugins/custom-channels/quotas` (L0): cached sanitized snapshots.
+fn list_custom_channel_quotas(context: &ServerContext) -> ApiResult<Value> {
+    let quotas = channel_usage::plugins_list_custom_channel_quotas(manager_state(context))
+        .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(quotas)?))
+}
+
+/// `PUT /v1/plugins/custom-channels/:id/usage-config` (L1).
+///
+/// The patch is validated for masked credentials before approval, then saved
+/// through the existing channel_usage command so normalization, secret
+/// preservation, cache pruning and event broadcasts stay in one place.
+async fn save_custom_channel_usage_config(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    let existing = find_custom_channel_record(context, &id)?;
+    let patch = parse_usage_config_patch(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.custom_channel.usage_config",
+        format!(
+            "Update usage query settings for custom channel '{}' ({id})",
+            existing.name
+        ),
+        Some(id.clone()),
+        false,
+    )
+    .await?;
+    // The approval can take a while; the channel may have been deleted meanwhile.
+    find_custom_channel_record(context, &id)?;
+    let view = channel_usage::plugins_save_custom_channel_usage_config(
+        context.app.clone(),
+        manager_state(context),
+        db_state(context),
+        SaveCustomChannelUsageConfigInput {
+            channel_id: id,
+            patch,
+        },
+    )
+    .map_err(command_error)?;
+    public_custom_channel_value(view)
+}
+
+/// `POST /v1/plugins/custom-channels/:id/refresh-usage` (L0).
+///
+/// Refreshes the cached quota snapshot with the stored config/credentials and
+/// never writes channel configuration, so it opens no approval dialog.
+async fn refresh_custom_channel_usage(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    find_custom_channel_record(context, &id)?;
+    let key_ref = parse_refresh_usage_body(body)?;
+    let record = channel_usage::plugins_refresh_custom_channel_usage(
+        context.app.clone(),
+        manager_state(context),
+        db_state(context),
+        RefreshCustomChannelUsageInput {
+            channel_id: id,
+            key_ref,
+        },
+    )
+    .await
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(record)?))
+}
+
+/// `POST /v1/plugins/custom-channels/:id/detect-usage` (L0).
+///
+/// Like `fetch-models` / `test`, detection uses only the stored channel URL
+/// and credentials: connection overrides in the body are rejected.
+async fn detect_custom_channel_usage(
+    context: &ServerContext,
+    id: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = id.trim().to_string();
+    find_custom_channel_record(context, &id)?;
+    validate_fetch_models_body(body)?;
+    let result = channel_usage::plugins_detect_custom_channel_usage(
+        db_state(context),
+        DetectCustomChannelUsageInput {
+            channel_id: id,
+            base_url: None,
+            api_key: None,
+        },
+    )
+    .await
+    .map_err(command_error)?;
+    Ok(redacted(serde_json::to_value(result)?))
+}
+
+fn require_custom_channel_record(
+    db: &crate::db::SqliteDbState,
+    id: &str,
+) -> ApiResult<CustomChannelRecord> {
+    custom_channels::get_custom_channel_record(db, id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Custom channel '{id}' was not found")))
+}
+
+fn find_custom_channel_record(context: &ServerContext, id: &str) -> ApiResult<CustomChannelRecord> {
+    require_custom_channel_record(&context.db, id)
 }
 
 /// Shape one `CustomChannelView` for the control plane.
 ///
 /// Plaintext keys are deliberately absent. Disabled keys only survive as
 /// masked previews, and credential-shaped `set` header values are masked.
+/// `usageQuery` is the already-sanitized view (booleans + masked previews);
+/// credential-shaped `pathConfig.headers` values are masked to `***` here.
 pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> {
     let disabled_key_count = view.disabled_api_keys.len();
     let disabled_api_key_previews = view
@@ -702,7 +836,15 @@ pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> 
     mask_secret_header_overrides(&mut header_overrides);
     let body_overrides = serde_json::to_value(&view.body_overrides)?;
     let transform_options = serde_json::to_value(&view.transform_options)?;
-    Ok(redacted(json!({
+    let usage_query = match view.usage_query.as_ref() {
+        Some(query) => {
+            let mut value = serde_json::to_value(query)?;
+            mask_usage_query_secret_headers(&mut value);
+            Some(value)
+        }
+        None => None,
+    };
+    let mut payload = json!({
         "id": view.id,
         "name": view.name,
         "protocol": view.protocol,
@@ -726,7 +868,29 @@ pub fn public_custom_channel_value(view: CustomChannelView) -> ApiResult<Value> 
         "referencedRouteCount": view.referenced_route_count,
         "createdAt": view.created_at,
         "updatedAt": view.updated_at,
-    })))
+    });
+    if let Some(usage_query) = usage_query {
+        payload["usageQuery"] = usage_query;
+    }
+    Ok(redacted(payload))
+}
+
+/// Masks credential-shaped header values inside a serialized usage query view.
+/// Placeholder templates such as `{{apiKey}}` live inside header values too,
+/// so the whole value is replaced with `***` (same rule as `headerOverrides`).
+fn mask_usage_query_secret_headers(value: &mut Value) {
+    let Some(headers) = value
+        .get_mut("pathConfig")
+        .and_then(|path_config| path_config.get_mut("headers"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for (name, header_value) in headers.iter_mut() {
+        if is_secret_header_name(name) {
+            *header_value = Value::String(REDACTED.to_string());
+        }
+    }
 }
 
 fn mask_secret_header_overrides(value: &mut Value) {
@@ -934,6 +1098,103 @@ fn reject_masked_custom_channel_body(object: &Map<String, Value>) -> ApiResult<(
         }
     }
     Ok(())
+}
+
+const USAGE_CONFIG_PATCH_FIELDS: &[&str] = &[
+    "enabled",
+    "mode",
+    "templateId",
+    "baseUrl",
+    "apiKey",
+    "accessToken",
+    "userId",
+    "pathConfig",
+    "timeoutSecs",
+    "autoRefreshMinutes",
+];
+
+/// Parses the `PUT /v1/plugins/custom-channels/:id/usage-config` patch body.
+///
+/// Runs before approval so a masked read (`***`) or an empty/unknown-only body
+/// never opens a desktop prompt.
+fn parse_usage_config_patch(body: &Value) -> ApiResult<UsageConfigPatchInput> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+    if !USAGE_CONFIG_PATCH_FIELDS
+        .iter()
+        .any(|field| object.contains_key(*field))
+    {
+        return Err(ApiError::bad_request(
+            "Provide at least one usage query config field",
+        ));
+    }
+    reject_masked_usage_config_body(object)?;
+    serde_json::from_value(body.clone()).map_err(|error| {
+        ApiError::bad_request(format!("Invalid usage query config payload: {error}"))
+    })
+}
+
+/// Rejects `***` echoed back into credential fields of a usage config patch.
+///
+/// `apiKey` / `accessToken` and credential-shaped `pathConfig.headers` values
+/// are masked on read; omitting a secret keeps the stored value, while an
+/// empty string clears it.
+fn reject_masked_usage_config_body(object: &Map<String, Value>) -> ApiResult<()> {
+    let masked_error = || {
+        ApiError::bad_request(
+            "Credential fields must not contain the redaction placeholder '***'; omit the field to keep the stored value",
+        )
+    };
+    for key in ["apiKey", "accessToken"] {
+        if object
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.contains(REDACTED))
+        {
+            return Err(masked_error());
+        }
+    }
+    if let Some(headers) = object
+        .get("pathConfig")
+        .and_then(|path_config| path_config.get("headers"))
+        .and_then(Value::as_object)
+    {
+        for (name, value) in headers {
+            if is_secret_header_name(name)
+                && value
+                    .as_str()
+                    .is_some_and(|text| text.contains(REDACTED))
+            {
+                return Err(masked_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Accepts `{}`/null or `{ "keyRef": "<ref>" }`; unknown keys are rejected.
+fn parse_refresh_usage_body(body: &Value) -> ApiResult<Option<String>> {
+    let object = match body {
+        Value::Null => return Ok(None),
+        Value::Object(object) => object,
+        _ => return Err(ApiError::bad_request("Request body must be a JSON object")),
+    };
+    for key in object.keys() {
+        if key != "keyRef" {
+            return Err(ApiError::bad_request(format!(
+                "Unknown field '{key}'; only 'keyRef' is accepted"
+            )));
+        }
+    }
+    match object.get("keyRef") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_string()))
+        }
+        Some(_) => Err(ApiError::bad_request("'keyRef' must be a string")),
+    }
 }
 
 fn validate_fetch_models_body(body: &Value) -> ApiResult<()> {
@@ -1194,6 +1455,12 @@ pub(crate) fn command_error(message: String) -> ApiError {
         "is required",
         "was not found",
         "does not exist",
+        // channel_usage configuration / refresh validation errors.
+        "usage template",
+        "usage query configuration",
+        "usage query mode",
+        "path configuration",
+        "no active api key",
     ]
     .iter()
     .any(|needle| lowered.contains(needle));
@@ -1219,7 +1486,8 @@ fn is_known_routing_path(segments: &[String]) -> bool {
                 "plugins",
                 "custom-channels",
                 _,
-                "fetch-models" | "test" | "detect-endpoints"
+                "fetch-models" | "test" | "detect-endpoints" | "usage-config"
+                    | "refresh-usage" | "detect-usage"
             ]
     )
 }
@@ -1248,6 +1516,9 @@ fn routing_route_error(method: &Method, segments: &[String]) -> ApiError {
 mod tests {
     use super::*;
     use crate::coding::proxy_gateway::types::CustomHeaderOverride;
+    use crate::plugins::channel_usage::types::{
+        CustomChannelUsagePathConfig, CustomChannelUsageQueryConfig, CustomChannelUsageQueryView,
+    };
     use crate::plugins::custom_channels::{
         CustomChannelEndpointOverride, CustomChannelModel, CustomChannelModelProtocol,
     };
@@ -1315,6 +1586,7 @@ mod tests {
             referenced_route_count: 1,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
+            usage_query: None,
         }
     }
 
@@ -2223,5 +2495,279 @@ mod tests {
             ]),
         );
         assert_eq!(error.status, 404);
+    }
+
+    #[test]
+    fn custom_channel_usage_routes_are_reserved_and_method_checked() {
+        for parts in [
+            vec!["plugins", "custom-channels", "usage-templates"],
+            vec!["plugins", "custom-channels", "quotas"],
+            vec!["plugins", "custom-channels", "custom-1", "usage-config"],
+            vec!["plugins", "custom-channels", "custom-1", "refresh-usage"],
+            vec!["plugins", "custom-channels", "custom-1", "detect-usage"],
+        ] {
+            let path = segments(&parts);
+            assert!(is_routing_route(&path), "/{} must stay reserved", parts.join("/"));
+            assert!(is_known_routing_path(&path), "/{} must be known", parts.join("/"));
+            assert_eq!(
+                routing_route_error(&Method::DELETE, &path).status,
+                405,
+                "/{} must report 405 on a wrong method",
+                parts.join("/")
+            );
+        }
+        for parts in [
+            vec!["plugins", "custom-channels", "custom-1", "usage-config", "extra"],
+            vec!["plugins", "custom-channels", "custom-1", "usage"],
+            vec!["plugins", "custom-channels", "usage-templates", "extra"],
+        ] {
+            let error = routing_route_error(&Method::GET, &segments(&parts));
+            assert_eq!(error.status, 404, "/{} must be 404", parts.join("/"));
+        }
+    }
+
+    #[test]
+    fn usage_config_patch_parses_and_rejects_masked_credentials() {
+        let patch = parse_usage_config_patch(&json!({
+            "enabled": true,
+            "mode": "path",
+            "templateId": "deepseek",
+            "baseUrl": "https://relay.example.com",
+            "apiKey": "sk-real-usage-key",
+            "accessToken": "real-access-token",
+            "userId": "7",
+            "timeoutSecs": 15,
+            "autoRefreshMinutes": 30,
+            "pathConfig": {
+                "url": "{{baseUrl}}/usage?key={{apiKey}}",
+                "method": "get",
+                "headers": {
+                    "Authorization": "Bearer {{apiKey}}",
+                    "X-Trace": "visible"
+                },
+                "extractExpr": "data.remaining"
+            }
+        }))
+        .unwrap();
+        assert_eq!(patch.enabled, Some(true));
+        assert_eq!(patch.mode.as_deref(), Some("path"));
+        assert_eq!(patch.template_id.as_deref(), Some("deepseek"));
+        assert_eq!(patch.api_key.as_deref(), Some("sk-real-usage-key"));
+        assert_eq!(patch.access_token.as_deref(), Some("real-access-token"));
+        assert_eq!(patch.timeout_secs, Some(15));
+        assert_eq!(patch.auto_refresh_minutes, Some(30));
+        let path_config = patch.path_config.expect("path config parsed");
+        assert_eq!(
+            path_config.headers.get("Authorization").map(String::as_str),
+            Some("Bearer {{apiKey}}")
+        );
+
+        for body in [
+            json!({"apiKey": "***"}),
+            json!({"accessToken": "Bearer ***"}),
+            json!({"apiKey": "sk-***-tail"}),
+            json!({
+                "pathConfig": {
+                    "headers": {"Authorization": "Bearer ***"}
+                }
+            }),
+            json!({
+                "pathConfig": {
+                    "headers": {"X-Api-Key": "***"}
+                }
+            }),
+            json!({
+                "pathConfig": {
+                    "headers": {"Cookie": "***"}
+                }
+            }),
+        ] {
+            let error = parse_usage_config_patch(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+            assert!(error.message.contains("***"), "{}", error.message);
+        }
+
+        // Non-secret headers are not credential fields and stay unaffected.
+        let patch = parse_usage_config_patch(&json!({
+            "pathConfig": {
+                "headers": {"X-Trace": "***"}
+            }
+        }))
+        .unwrap();
+        assert!(patch.path_config.is_some());
+
+        for body in [
+            json!([]),
+            json!("patch"),
+            json!({}),
+            json!({"unknown": true}),
+            json!({"enabled": "yes"}),
+            json!({"timeoutSecs": "15"}),
+            json!({"timeoutSecs": -1}),
+            json!({"pathConfig": {"headers": "not-an-object"}}),
+        ] {
+            let error = parse_usage_config_patch(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn refresh_usage_body_accepts_only_an_optional_key_ref() {
+        assert_eq!(parse_refresh_usage_body(&Value::Null).unwrap(), None);
+        assert_eq!(parse_refresh_usage_body(&json!({})).unwrap(), None);
+        assert_eq!(parse_refresh_usage_body(&json!({"keyRef": null})).unwrap(), None);
+        assert_eq!(parse_refresh_usage_body(&json!({"keyRef": "  "})).unwrap(), None);
+        assert_eq!(
+            parse_refresh_usage_body(&json!({"keyRef": " 0123456789abcdef "})).unwrap(),
+            Some("0123456789abcdef".to_string())
+        );
+        assert_eq!(
+            parse_refresh_usage_body(&json!({"keyRef": "__account__"})).unwrap(),
+            Some("__account__".to_string())
+        );
+
+        for body in [
+            json!([]),
+            json!("keyRef"),
+            json!({"keyRef": 42}),
+            json!({"keyRef": true}),
+            json!({"baseUrl": "https://evil.example.com"}),
+            json!({"apiKey": "sk-injected"}),
+            json!({"channelId": "custom-1"}),
+            json!({"keyRef": "0123456789abcdef", "extra": true}),
+        ] {
+            let error = parse_refresh_usage_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn detect_usage_body_reuses_the_connection_override_guard() {
+        assert!(validate_fetch_models_body(&Value::Null).is_ok());
+        assert!(validate_fetch_models_body(&json!({})).is_ok());
+        assert!(validate_fetch_models_body(&json!({"baseUrl": null, "apiKey": null})).is_ok());
+        for body in [
+            json!({"baseUrl": "https://evil.example.com"}),
+            json!({"apiKey": "sk-injected"}),
+            json!([]),
+        ] {
+            let error = validate_fetch_models_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn public_channel_view_sanitizes_usage_query_credentials() {
+        let mut view = channel_view();
+        let config = CustomChannelUsageQueryConfig {
+            enabled: true,
+            mode: "path".to_string(),
+            template_id: String::new(),
+            base_url: Some("https://relay-user:relay-pass@relay.example.com".to_string()),
+            api_key: Some("sk-usage-override-secret-9999".to_string()),
+            access_token: Some("tok-usage-account-secret-8888".to_string()),
+            user_id: Some("9".to_string()),
+            path_config: Some(CustomChannelUsagePathConfig {
+                url: "{{baseUrl}}/usage?key={{apiKey}}&user={{userId}}".to_string(),
+                method: "GET".to_string(),
+                headers: std::collections::HashMap::from([
+                    (
+                        "Authorization".to_string(),
+                        "Bearer sk-header-secret-1234".to_string(),
+                    ),
+                    ("X-Key".to_string(), "short-xkey-secret".to_string()),
+                    ("X-Trace".to_string(), "visible".to_string()),
+                ]),
+                body: None,
+                extract_expr: "data.remaining".to_string(),
+            }),
+            timeout_secs: 10,
+            auto_refresh_minutes: 0,
+        };
+        view.usage_query = Some(CustomChannelUsageQueryView::from_config(&config));
+        let value = public_custom_channel_value(view).unwrap();
+
+        let usage_query = &value["usageQuery"];
+        assert_eq!(usage_query["hasOverrideApiKey"], true);
+        assert_eq!(usage_query["hasAccessToken"], true);
+        assert_eq!(usage_query["overrideApiKeyPreview"], "sk-u...9999");
+        assert_eq!(usage_query["accessTokenPreview"], "tok-...8888");
+        assert_eq!(usage_query["baseUrl"], "https://***@relay.example.com");
+        assert_eq!(
+            usage_query["pathConfig"]["url"],
+            "{{baseUrl}}/usage?key={{apiKey}}&user={{userId}}"
+        );
+        assert_eq!(usage_query["pathConfig"]["headers"]["Authorization"], "***");
+        assert_eq!(usage_query["pathConfig"]["headers"]["X-Key"], "***");
+        assert_eq!(usage_query["pathConfig"]["headers"]["X-Trace"], "visible");
+
+        let text = value.to_string();
+        for secret in [
+            "sk-usage-override-secret-9999",
+            "tok-usage-account-secret-8888",
+            "sk-header-secret-1234",
+            "short-xkey-secret",
+            "relay-pass",
+            "relay-user",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+
+        let mut view = channel_view();
+        view.usage_query = None;
+        let value = public_custom_channel_value(view).unwrap();
+        assert!(value.get("usageQuery").is_none());
+    }
+
+    #[test]
+    fn backend_validation_errors_map_usage_errors_to_bad_request() {
+        for message in [
+            "Select a built-in usage template",
+            "Unknown usage template 'missing'",
+            "Path query mode requires a path configuration",
+            "Channel has no usage query configuration",
+            "Channel has no active API key for usage query",
+            "Usage query mode must be 'builtin' or 'path'",
+        ] {
+            assert_eq!(command_error(message.to_string()).status, 400, "{message}");
+        }
+        assert_eq!(
+            command_error("Key reference not found for this channel".to_string()).status,
+            404
+        );
+    }
+
+    #[test]
+    fn require_custom_channel_record_returns_404_for_missing_ids() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let error = require_custom_channel_record(&db, "custom-missing").unwrap_err();
+        assert_eq!(error.status, 404);
+        assert!(error.message.contains("custom-missing"), "{}", error.message);
+
+        let created = custom_channels::create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                name: "Usage Channel".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://api.example.com".to_string(),
+                api_key: "sk-channel-secret-1234".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models: Vec::new(),
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                usage_query: None,
+                enabled: Some(true),
+                remark: None,
+            },
+        )
+        .expect("create custom channel");
+        let found = require_custom_channel_record(&db, &created.id).expect("existing channel");
+        assert_eq!(found.id, created.id);
     }
 }

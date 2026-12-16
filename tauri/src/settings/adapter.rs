@@ -1,7 +1,9 @@
 use super::types::{
-    default_backup_file_filter_rules, default_sidebar_hidden_by_page, AppSettings,
-    BackupCustomEntry, BackupEncryptionConfig, BackupFileFilterRule, GatewayUsageRangeSelection,
-    S3Config, SessionContentFilter, SessionDetailFilters, SessionRoleFilter, WebDAVConfig,
+    default_backup_file_filter_rules, default_gateway_dashboard_layout,
+    default_sidebar_hidden_by_page, normalize_gateway_dashboard_layout, AppSettings,
+    BackupCustomEntry, BackupEncryptionConfig, BackupFileFilterRule, GatewayDashboardLayout,
+    GatewayUsageRangeSelection, S3Config, SessionContentFilter, SessionDetailFilters,
+    SessionRoleFilter, WebDAVConfig,
 };
 /**
  * Settings Adapter Layer
@@ -122,6 +124,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         provider_last_used: get_string_map(&value, "provider_last_used"),
         provider_view_modes: get_string_map(&value, "provider_view_modes"),
         gateway_usage_range: get_gateway_usage_range(&value),
+        gateway_dashboard_layout: get_gateway_dashboard_layout(&value),
     }
 }
 
@@ -243,6 +246,20 @@ fn get_gateway_usage_range(value: &Value) -> GatewayUsageRangeSelection {
         start_date: block.get("start_date").and_then(|v| v.as_i64()),
         end_date: block.get("end_date").and_then(|v| v.as_i64()),
     }
+}
+
+/// Read the persisted gateway dashboard layout, tolerating legacy rows without
+/// the key and hand-edited/corrupt values by falling back to the default
+/// four-block layout.
+fn get_gateway_dashboard_layout(value: &Value) -> GatewayDashboardLayout {
+    let Some(raw) = value.get("gateway_dashboard_layout") else {
+        return default_gateway_dashboard_layout();
+    };
+    let Ok(layout) = serde_json::from_value::<GatewayDashboardLayout>(raw.clone()) else {
+        return default_gateway_dashboard_layout();
+    };
+    normalize_gateway_dashboard_layout(layout)
+        .unwrap_or_else(|_| default_gateway_dashboard_layout())
 }
 
 fn get_string_map(value: &Value, key: &str) -> HashMap<String, String> {

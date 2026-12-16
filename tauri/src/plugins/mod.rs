@@ -17,6 +17,7 @@ pub mod api_keys;
 pub mod background_tasks;
 pub mod bun_host;
 pub mod bun_runtime;
+pub mod channel_usage;
 pub mod cli_integration;
 pub mod commands;
 pub mod credential_schedule;
@@ -433,10 +434,17 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_page_bridge_save_image,
         commands::plugins_page_bridge_kv,
         commands::plugins_page_bridge_files,
+        page_bridge::plugins_page_bridge_channels_list_quotas,
+        page_bridge::plugins_page_bridge_channels_report_quota,
+        page_bridge::plugins_page_bridge_gateway_stats,
         // Extension tabs, file/sqlite grants, allow-listed net and webviews
         commands::plugins_list_tabs,
         commands::plugins_open_tab,
         commands::plugins_close_tab,
+        // Gateway dashboard widgets (`aiToolbox.gatewayWidgets`)
+        commands::plugins_list_gateway_widgets,
+        commands::plugins_open_gateway_widget,
+        commands::plugins_close_gateway_widget,
         commands::plugins_extension_list_grants,
         commands::plugins_extension_list_declared_roots,
         commands::plugins_extension_approve_declared_root,
@@ -486,6 +494,12 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         custom_channels::plugins_sync_custom_channel_models,
         custom_channels::plugins_test_custom_channel_model,
         custom_channels::plugins_detect_custom_channel_endpoints,
+        channel_usage::plugins_list_custom_channel_usage_templates,
+        channel_usage::plugins_list_custom_channel_quotas,
+        channel_usage::plugins_save_custom_channel_usage_config,
+        channel_usage::plugins_refresh_custom_channel_usage,
+        channel_usage::plugins_test_custom_channel_usage,
+        channel_usage::plugins_detect_custom_channel_usage,
         provider_test::plugins_test_provider_model,
         test_runs::plugins_list_test_runs,
         model_router::plugins_model_routes_upsert,

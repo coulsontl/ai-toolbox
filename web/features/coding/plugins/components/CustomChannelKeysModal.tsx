@@ -1,10 +1,22 @@
 import React from 'react';
 import { App, Checkbox, Input, Modal, Switch, Tooltip } from 'antd';
-import { Copy, Eraser, Eye, EyeOff, Play, Plus, Trash2 } from 'lucide-react';
+import {
+  Copy,
+  Eraser,
+  Eye,
+  EyeOff,
+  Play,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Wallet,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
+  refreshCustomChannelUsage,
   testCustomChannelModel,
   updateCustomChannel,
+  type ChannelQuotaRecord,
   type CustomChannelView,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
@@ -13,9 +25,14 @@ import {
   appendCustomChannelApiKeys,
   canDeleteCustomChannelApiKeys,
   canDisableCustomChannelApiKey,
+  computeChannelKeyRef,
   countEnabledCustomChannelApiKeys,
   maskCustomChannelApiKey,
+  matchChannelQuotaEntryForKey,
   parseCustomChannelApiKeys,
+  summarizeChannelQuotaSnapshot,
+  summarizeCustomChannelQuota,
+  type ChannelQuotaLevel,
 } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import styles from './CustomChannelModals.module.less';
@@ -25,6 +42,9 @@ interface CustomChannelKeysModalProps {
   channel: CustomChannelView | null;
   onClose: () => void;
   onSaved: (channel: CustomChannelView) => void;
+  quotaRecord?: ChannelQuotaRecord | null;
+  usageEnabled?: boolean;
+  onQuotaChanged?: (record: ChannelQuotaRecord) => void;
 }
 
 interface KeyTestState {
@@ -39,6 +59,9 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
   channel,
   onClose,
   onSaved,
+  quotaRecord = null,
+  usageEnabled = false,
+  onQuotaChanged,
 }) => {
   const { t } = useTranslation();
   const { message } = App.useApp();
@@ -54,6 +77,10 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
   const [importText, setImportText] = React.useState('');
   const [importError, setImportError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [quotaState, setQuotaState] = React.useState<ChannelQuotaRecord | null>(quotaRecord);
+  const [keyRefByKey, setKeyRefByKey] = React.useState<Record<string, string>>({});
+  const [refreshingQuotaKeys, setRefreshingQuotaKeys] = React.useState<Set<string>>(new Set());
+  const [refreshingAllQuota, setRefreshingAllQuota] = React.useState(false);
 
   React.useEffect(() => {
     if (!open) {
@@ -74,7 +101,45 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
     setImportText('');
     setImportError(null);
     setBusy(false);
-  }, [channel, open]);
+    setQuotaState(quotaRecord);
+    setRefreshingQuotaKeys(new Set());
+    setRefreshingAllQuota(false);
+  }, [channel, open, quotaRecord]);
+
+  React.useEffect(() => {
+    setQuotaState(quotaRecord ?? null);
+  }, [quotaRecord]);
+
+  React.useEffect(() => {
+    if (!open || !channel) {
+      setKeyRefByKey({});
+      return;
+    }
+    let cancelled = false;
+    const keys = (channel.apiKeys ?? []).filter((key) => key.trim() !== '');
+    void Promise.all(keys.map(async (key) => {
+      try {
+        const keyRef = await computeChannelKeyRef(key);
+        return [key, keyRef] as const;
+      } catch {
+        return null;
+      }
+    })).then((results) => {
+      if (cancelled) {
+        return;
+      }
+      const next: Record<string, string> = {};
+      for (const entry of results) {
+        if (entry) {
+          next[entry[0]] = entry[1];
+        }
+      }
+      setKeyRefByKey(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, channel]);
 
   const modelOptions = (channel?.models ?? []).map((model) => ({ value: model.id }));
   const enabledKeyCount = countEnabledCustomChannelApiKeys(apiKeys, disabledApiKeys);
@@ -85,6 +150,104 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
   const resolvedApiId = channel?.models.find(
     (model) => model.id === testModelId.trim(),
   )?.apiId || testModelId.trim();
+
+  const isAccountScope = quotaState?.accountScope === true
+    || channel?.usageQuery?.templateId === 'newapi_account'
+    || (channel?.usageQuery?.templateId === 'aihubmix'
+      && Boolean(channel?.usageQuery?.hasAccessToken));
+  const hasOverrideApiKey = Boolean(channel?.usageQuery?.hasOverrideApiKey);
+  const canRefreshPerKey = usageEnabled && !isAccountScope && !hasOverrideApiKey;
+  const accountQuotaSummary = isAccountScope && quotaState
+    ? summarizeCustomChannelQuota(quotaState, t)
+    : null;
+  const keyRefLookup = React.useMemo(
+    () => new Map(Object.entries(keyRefByKey)),
+    [keyRefByKey],
+  );
+  const quotaLevelClass = (level: ChannelQuotaLevel): string => {
+    if (level === 'error') {
+      return styles.keyQuotaError;
+    }
+    if (level === 'warning') {
+      return styles.keyQuotaWarning;
+    }
+    return '';
+  };
+  const renderQuotaTooltip = (lines: string[]) => (
+    <div>
+      {lines.map((line, index) => (
+        <div key={`${line}-${index}`}>{line}</div>
+      ))}
+    </div>
+  );
+
+  const applyQuotaRecord = (record: ChannelQuotaRecord) => {
+    setQuotaState(record);
+    onQuotaChanged?.(record);
+  };
+
+  const handleRefreshAllQuota = async () => {
+    if (!channel || refreshingAllQuota) {
+      return;
+    }
+    setRefreshingAllQuota(true);
+    try {
+      const record = await refreshCustomChannelUsage({ channelId: channel.id });
+      applyQuotaRecord(record);
+      const failedCount = record.entries.filter((entry) => !entry.ok).length;
+      if (failedCount > 0) {
+        message.warning(t('plugins.accounts.custom.keysModal.quotaRefreshPartial', {
+          count: failedCount,
+        }));
+      } else {
+        message.success(t('plugins.accounts.custom.keysModal.quotaRefreshSuccess'));
+      }
+    } catch (error) {
+      message.error(t('plugins.accounts.custom.keysModal.quotaRefreshFailed', {
+        error: formatPluginError(error),
+      }));
+    } finally {
+      setRefreshingAllQuota(false);
+    }
+  };
+
+  const handleRefreshKeyQuota = async (keyRef: string) => {
+    if (!channel || !keyRef || refreshingQuotaKeys.has(keyRef)) {
+      return;
+    }
+    setRefreshingQuotaKeys((current) => {
+      const next = new Set(current);
+      next.add(keyRef);
+      return next;
+    });
+    try {
+      const record = await refreshCustomChannelUsage({
+        channelId: channel.id,
+        keyRef,
+      });
+      applyQuotaRecord(record);
+      const entry = record.entries.find((item) => item.keyRef === keyRef);
+      if (entry && !entry.ok && entry.error) {
+        message.error(t('plugins.accounts.custom.keysModal.keyQuotaRefreshFailed', {
+          error: entry.error,
+        }));
+      } else if (entry?.stale) {
+        message.warning(t('plugins.accounts.custom.keysModal.keyQuotaRefreshStale'));
+      } else {
+        message.success(t('plugins.accounts.custom.keysModal.keyQuotaRefreshSuccess'));
+      }
+    } catch (error) {
+      message.error(t('plugins.accounts.custom.keysModal.keyQuotaRefreshFailed', {
+        error: formatPluginError(error),
+      }));
+    } finally {
+      setRefreshingQuotaKeys((current) => {
+        const next = new Set(current);
+        next.delete(keyRef);
+        return next;
+      });
+    }
+  };
 
   const persistKeys = async (
     nextKeys: string[],
@@ -342,6 +505,21 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
             />
           </label>
           <span className={styles.toolbarSpacer} />
+          {usageEnabled && !isAccountScope ? (
+            <button
+              type="button"
+              className={styles.actionButton}
+              disabled={busy || refreshingAllQuota}
+              onClick={() => void handleRefreshAllQuota()}
+            >
+              <RefreshCw
+                size={14}
+                className={refreshingAllQuota ? styles.spinningIcon : undefined}
+                aria-hidden="true"
+              />
+              <span>{t('plugins.accounts.custom.keysModal.refreshAllQuota')}</span>
+            </button>
+          ) : null}
           {someSelected ? (
             <button
               type="button"
@@ -401,13 +579,43 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
           ) : null}
         </div>
 
-        <span className={styles.sectionHint}>
-          {t('plugins.accounts.custom.keysModal.summary', {
-            enabled: enabledKeyCount,
-            total: apiKeys.length,
-          })}
-          {hasTestModel ? '' : ` ${t('plugins.accounts.custom.keysModal.noModelHint')}`}
-        </span>
+        <div className={styles.keysHintGroup}>
+          <span className={styles.sectionHint}>
+            {t('plugins.accounts.custom.keysModal.summary', {
+              enabled: enabledKeyCount,
+              total: apiKeys.length,
+            })}
+            {hasTestModel ? '' : ` ${t('plugins.accounts.custom.keysModal.noModelHint')}`}
+          </span>
+          {isAccountScope && usageEnabled ? (
+            <span className={styles.keysAccountQuota}>
+              <Wallet size={12} aria-hidden="true" />
+              <span className={styles.keyQuotaLabel}>
+                {t('plugins.accounts.custom.keysModal.accountQuotaLabel')}
+              </span>
+              {accountQuotaSummary ? (
+                <>
+                  <Tooltip title={renderQuotaTooltip(accountQuotaSummary.tooltipLines)}>
+                    <span className={`${styles.keyQuotaValue} ${
+                      quotaLevelClass(accountQuotaSummary.level)
+                    }`}>
+                      {accountQuotaSummary.primaryText}
+                    </span>
+                  </Tooltip>
+                  {accountQuotaSummary.secondaryText ? (
+                    <span className={styles.keyQuotaMeta}>
+                      {accountQuotaSummary.secondaryText}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <span className={styles.keyQuotaMuted}>
+                  {t('plugins.accounts.custom.keysModal.quotaNotQueried')}
+                </span>
+              )}
+            </span>
+          ) : null}
+        </div>
 
         {importOpen ? (
           <div className={styles.inlinePanel}>
@@ -494,6 +702,26 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
                 key,
               );
               const isRevealed = revealed.has(key);
+              const keyRef = keyRefLookup.get(key) ?? '';
+              const quotaEntry = quotaState && !isAccountScope
+                ? matchChannelQuotaEntryForKey(key, keyRefLookup, quotaState.entries)
+                : null;
+              const quotaSummary = quotaEntry
+                ? summarizeChannelQuotaSnapshot(quotaEntry, t)
+                : null;
+              const isRefreshingKey = keyRef !== ''
+                && refreshingQuotaKeys.has(keyRef);
+              const quotaMetaParts = quotaSummary
+                ? [
+                  quotaEntry?.plan?.trim(),
+                  quotaSummary.secondaryText,
+                ].filter((part): part is string => Boolean(part))
+                : [];
+              const refreshQuotaTitle = hasOverrideApiKey
+                ? t('plugins.accounts.custom.keysModal.quotaOverrideActive')
+                : !keyRef
+                  ? t('plugins.accounts.custom.keysModal.quotaKeyRefUnavailable')
+                  : t('plugins.accounts.custom.keysModal.refreshQuota');
               return (
                 <div key={key} className={styles.testRow}>
                   <span className={styles.checkboxCell}>
@@ -509,9 +737,60 @@ const CustomChannelKeysModal: React.FC<CustomChannelKeysModalProps> = ({
                     <code className={styles.keyValue}>
                       {isRevealed ? key : maskCustomChannelApiKey(key)}
                     </code>
+                    {usageEnabled && !isAccountScope ? (
+                      quotaSummary ? (
+                        <Tooltip title={renderQuotaTooltip(quotaSummary.tooltipLines)}>
+                          <span className={styles.keyQuotaLine}>
+                            <span className={`${styles.keyQuotaValue} ${
+                              quotaLevelClass(quotaSummary.level)
+                            }`}>
+                              {quotaSummary.primaryText}
+                            </span>
+                            {quotaMetaParts.length > 0 ? (
+                              <span className={styles.keyQuotaMeta}>
+                                {quotaMetaParts.join(' · ')}
+                              </span>
+                            ) : null}
+                          </span>
+                        </Tooltip>
+                      ) : (
+                        <span className={styles.keyQuotaLine}>
+                          <span className={styles.keyQuotaMuted}>
+                            {hasOverrideApiKey
+                              ? t('plugins.accounts.custom.keysModal.quotaOverrideActive')
+                              : t('plugins.accounts.custom.keysModal.quotaNotQueried')}
+                          </span>
+                        </span>
+                      )
+                    ) : null}
                   </span>
                   <span>{renderStatus(key)}</span>
                   <span className={styles.testRowActions}>
+                    {usageEnabled && !isAccountScope ? (
+                      <Tooltip title={refreshQuotaTitle}>
+                        <span className={styles.keyToggleWrap}>
+                          <button
+                            type="button"
+                            className={styles.rowIconButton}
+                            aria-label={t('plugins.accounts.custom.keysModal.refreshQuota')}
+                            disabled={
+                              busy
+                              || !canRefreshPerKey
+                              || !keyRef
+                              || isRefreshingKey
+                              || refreshingAllQuota
+                            }
+                            onClick={() => void handleRefreshKeyQuota(keyRef)}
+                          >
+                            <RefreshCw
+                              size={14}
+                              className={isRefreshingKey ? styles.spinningIcon : undefined}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </span>
+                      </Tooltip>
+                    ) : null}
                     <Tooltip title={t('plugins.accounts.custom.keysModal.test')}>
                       <button
                         type="button"

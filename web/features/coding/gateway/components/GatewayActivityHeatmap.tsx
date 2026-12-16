@@ -22,6 +22,9 @@ interface GatewayActivityHeatmapProps {
   loading: boolean;
   metric: GatewayUsageMetric;
   onMetricChange: (metric: GatewayUsageMetric) => void;
+  title?: string | null;
+  allowMetricSwitch?: boolean;
+  headerActions?: React.ReactNode;
 }
 
 const HEATMAP_LEVELS = [0, 1, 2, 3, 4] as const;
@@ -33,6 +36,9 @@ const GatewayActivityHeatmap: React.FC<GatewayActivityHeatmapProps> = ({
   loading,
   metric,
   onMetricChange,
+  title,
+  allowMetricSwitch = true,
+  headerActions,
 }) => {
   const { t, i18n } = useTranslation();
   const containerRef = React.useRef<HTMLDivElement | null>(null);
@@ -117,18 +123,23 @@ const GatewayActivityHeatmap: React.FC<GatewayActivityHeatmapProps> = ({
     <section className={styles.heatmapPanel}>
       <div className={styles.panelHeader}>
         <div className={styles.panelTitle}>
-          <span>{t('gateway.page.statistics.heatmap.title')}</span>
+          <span>{title?.trim() || t('gateway.page.statistics.heatmap.title')}</span>
           <span className={styles.panelSubtitle}>{t('gateway.page.statistics.heatmap.subtitle')}</span>
         </div>
-        <ManagementSegmented<GatewayUsageMetric>
-          value={metric}
-          options={GATEWAY_USAGE_METRICS.map((value) => ({
-            value,
-            label: gatewayMetricLabel(t, value),
-          }))}
-          onChange={onMetricChange}
-          ariaLabel={t('gateway.page.statistics.metrics.label')}
-        />
+        <div className={styles.panelHeaderEnd}>
+          {allowMetricSwitch ? (
+            <ManagementSegmented<GatewayUsageMetric>
+              value={metric}
+              options={GATEWAY_USAGE_METRICS.map((value) => ({
+                value,
+                label: gatewayMetricLabel(t, value),
+              }))}
+              onChange={onMetricChange}
+              ariaLabel={t('gateway.page.statistics.metrics.label')}
+            />
+          ) : null}
+          {headerActions}
+        </div>
       </div>
 
       <div className={styles.heatmapBody} ref={containerRef}>

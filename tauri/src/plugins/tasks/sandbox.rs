@@ -90,6 +90,8 @@ pub struct SandboxInput {
     pub initial_storage: BTreeMap<String, String>,
     pub domains: Vec<String>,
     pub declares_notify: bool,
+    pub declares_channels_quota_write: bool,
+    pub manager: Option<crate::plugins::PluginManagerState>,
     pub notify_allowed: bool,
     pub proxy_url: String,
     pub timeout_secs: u32,
@@ -112,6 +114,8 @@ impl Default for SandboxInput {
             initial_storage: BTreeMap::new(),
             domains: Vec::new(),
             declares_notify: false,
+            declares_channels_quota_write: false,
+            manager: None,
             notify_allowed: true,
             proxy_url: String::new(),
             timeout_secs: 60,
@@ -167,6 +171,8 @@ struct SandboxHost {
     plugin_id: String,
     domains: Vec<String>,
     declares_notify: bool,
+    declares_channels_quota_write: bool,
+    manager: Option<crate::plugins::PluginManagerState>,
     notify_allowed: bool,
     proxy_url: String,
     timeout: Duration,
@@ -253,6 +259,50 @@ impl SandboxHost {
             .lock()
             .map(|guard| (guard.dirty, guard.map.clone()))
             .unwrap_or_else(|_| (false, BTreeMap::new()))
+    }
+
+    /// `ctx.channels.reportQuota(channelId, payload)` host half. Preview runs
+    /// validate permission/payload shape but never touch the cache on disk.
+    fn channels_report_quota(&self, channel_id: &str, payload_json: &str) -> Result<Value, String> {
+        if !self.declares_channels_quota_write {
+            return Err(
+                "This task does not declare the 'channels:quota:write' permission".to_string(),
+            );
+        }
+        let plugin_id = self.plugin_id.trim();
+        if plugin_id.is_empty() {
+            return Err("Channel quota reporting requires a plugin-owned task".to_string());
+        }
+        if payload_json.len() > crate::plugins::channel_usage::cache::MAX_PLUGIN_QUOTA_REPORT_BYTES {
+            return Err("The quota report payload is too large".to_string());
+        }
+        let payload: Value = serde_json::from_str(payload_json)
+            .map_err(|_| "The quota report payload is not valid JSON".to_string())?;
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return Err("Custom channel id cannot be empty".to_string());
+        }
+        if self.preview_mode {
+            self.append_log(
+                "info",
+                &format!(
+                    "Preview quota report for channel {channel_id} (not written, {} bytes)",
+                    payload_json.len()
+                ),
+            );
+            return Ok(json!({ "reported": true, "preview": true }));
+        }
+        let manager = self
+            .manager
+            .as_ref()
+            .ok_or_else(|| "Channel quota reporting is not available in this context".to_string())?;
+        let snapshot = crate::plugins::page_bridge::channels_report_quota(
+            manager,
+            plugin_id,
+            channel_id,
+            &payload,
+        )?;
+        Ok(json!({ "reported": true, "preview": false, "snapshot": snapshot }))
     }
 
     async fn sleep_ms(&self, ms: u64) -> Result<(), String> {
@@ -725,6 +775,7 @@ const JS_BOOTSTRAP: &str = r#"
   const hostStorageDel = globalThis.__host_storage_del;
   const hostStorageKeys = globalThis.__host_storage_keys;
   const hostCrypto = globalThis.__host_crypto;
+  const hostChannelsReport = globalThis.__host_channels_report;
   delete globalThis.__host_http;
   delete globalThis.__host_sleep;
   delete globalThis.__host_notify;
@@ -734,6 +785,7 @@ const JS_BOOTSTRAP: &str = r#"
   delete globalThis.__host_storage_del;
   delete globalThis.__host_storage_keys;
   delete globalThis.__host_crypto;
+  delete globalThis.__host_channels_report;
 
   function printable(value) {
     if (typeof value === 'string') return value;
@@ -864,9 +916,18 @@ const JS_BOOTSTRAP: &str = r#"
     randomHex: (length = 16) => unwrapSync(hostCrypto('randomHex', String(length), '')),
   });
 
+  const channelsHelper = Object.freeze({
+    async reportQuota(channelId, payload = {}) {
+      const raw = hostChannelsReport(String(channelId || ''), JSON.stringify(payload ?? {}));
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.__err) throw new Error(parsed.__err);
+      return parsed;
+    },
+  });
+
   globalThis.__buildCtx = (metaJson) => {
     const meta = JSON.parse(metaJson);
-    return {
+    const clientCtx = {
       form: Object.freeze({ ...(meta.form || {}) }),
       task: Object.freeze({ ...(meta.task || {}) }),
       http: httpHelper,
@@ -876,6 +937,10 @@ const JS_BOOTSTRAP: &str = r#"
       sleep: (ms) => doSleep(ms),
       log: (...args) => logLine('log', args),
     };
+    if (meta.channelsQuota === true) {
+      clientCtx.channels = channelsHelper;
+    }
+    return clientCtx;
   };
 })();
 "#;
@@ -950,6 +1015,8 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
         plugin_id: input.plugin_id.clone().unwrap_or_default(),
         domains: input.domains.clone(),
         declares_notify: input.declares_notify,
+        declares_channels_quota_write: input.declares_channels_quota_write,
+        manager: input.manager.clone(),
         notify_allowed: input.notify_allowed,
         proxy_url: input.proxy_url.clone(),
         timeout,
@@ -965,6 +1032,7 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
     };
 
     let meta_json = serde_json::to_string(&json!({
+        "channelsQuota": input.declares_channels_quota_write,
         "form": input.form_values,
         "task": {
             "id": input.task_id,
@@ -1260,6 +1328,21 @@ async fn run_in_quickjs(
             .map_err(|error| error.to_string())?;
             globals
                 .set("__host_notify", notify)
+                .map_err(|error| error.to_string())?;
+
+            let channels_report_host = host.clone();
+            let channels_report = Function::new(
+                js.clone(),
+                move |channel_id: String, payload_json: String| -> String {
+                    match channels_report_host.channels_report_quota(&channel_id, &payload_json) {
+                        Ok(value) => value.to_string(),
+                        Err(error) => json!({ "__err": error }).to_string(),
+                    }
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            globals
+                .set("__host_channels_report", channels_report)
                 .map_err(|error| error.to_string())?;
 
             js.eval::<(), _>(JS_BOOTSTRAP)

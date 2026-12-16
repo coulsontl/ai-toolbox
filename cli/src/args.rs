@@ -995,6 +995,31 @@ pub enum ChannelCommand {
         #[arg(long)]
         api_id: Option<String>,
     },
+    /// List the built-in usage query templates
+    UsageTemplates,
+    /// List cached custom-channel quota snapshots
+    Quotas,
+    /// Update a custom channel's usage query configuration
+    UsageConfig {
+        id: String,
+        /// Usage query config patch JSON (file path, inline JSON, or - for stdin)
+        #[arg(long, value_name = "PATH|JSON|-")]
+        json_body: Option<String>,
+        /// Read the usage query config patch from this file (or - for stdin)
+        #[arg(long, value_name = "PATH|-", conflicts_with = "json_body")]
+        file: Option<String>,
+    },
+    /// Refresh a custom channel's cached usage/quotas from the upstream
+    RefreshUsage {
+        id: String,
+        /// Refresh only this key reference (sha256 prefix or __account__)
+        #[arg(long, value_name = "KEY_REF")]
+        key_ref: Option<String>,
+    },
+    /// Detect the best built-in usage template for a custom channel
+    DetectUsage {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -2290,6 +2315,121 @@ mod tests {
 
         // The channel id is a required positional argument.
         assert!(Cli::try_parse_from(["aitoolbox", "channel", "detect-endpoints"]).is_err());
+    }
+
+    #[test]
+    fn parses_channel_usage_commands() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "channel", "usage-templates"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::UsageTemplates
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "channel", "quotas"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::Quotas
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "usage-config",
+            "custom-1",
+            "--json-body",
+            "config.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::UsageConfig {
+                    ref id,
+                    json_body: Some(ref body),
+                    file: None,
+                }
+            } if id == "custom-1" && body == "config.json"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "usage-config",
+            "custom-1",
+            "--file",
+            "-",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::UsageConfig {
+                    ref id,
+                    json_body: None,
+                    file: Some(ref file),
+                }
+            } if id == "custom-1" && file == "-"
+        ));
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "usage-config",
+            "custom-1",
+            "--json-body",
+            "a.json",
+            "--file",
+            "b.json",
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "refresh-usage",
+            "custom-1",
+            "--key-ref",
+            "0123456789abcdef",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::RefreshUsage {
+                    ref id,
+                    key_ref: Some(ref key_ref),
+                }
+            } if id == "custom-1" && key_ref == "0123456789abcdef"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "channel", "refresh-usage", "custom-1"])
+            .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::RefreshUsage {
+                    ref id,
+                    key_ref: None,
+                }
+            } if id == "custom-1"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "channel", "detect-usage", "custom-1"])
+            .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::DetectUsage { ref id }
+            } if id == "custom-1"
+        ));
+
+        assert!(Cli::try_parse_from(["aitoolbox", "channel", "usage-config"]).is_err());
+        assert!(Cli::try_parse_from(["aitoolbox", "channel", "refresh-usage"]).is_err());
+        assert!(Cli::try_parse_from(["aitoolbox", "channel", "detect-usage"]).is_err());
     }
 
     #[test]

@@ -237,6 +237,83 @@ impl Default for PluginTabManifest {
     }
 }
 
+/// Default span for a gateway widget declaration.
+pub const DEFAULT_GATEWAY_WIDGET_SPAN: &str = "full";
+/// Default height (CSS pixels) for a gateway widget declaration.
+pub const DEFAULT_GATEWAY_WIDGET_HEIGHT: u32 = 220;
+
+/// One gateway dashboard widget a plugin declares (`aiToolbox.gatewayWidgets[]`).
+///
+/// `entry_file` is a package-relative HTML path with forward slashes. The
+/// installer validates it through `resolve_page_entry` (exists, `.html`/`.htm`,
+/// stays inside the package).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginGatewayWidgetManifest {
+    /// Lower-case letters, digits and dashes (`^[a-z0-9][a-z0-9-]{0,39}$`).
+    pub id: String,
+    pub title: String,
+    pub titles: HashMap<String, String>,
+    pub entry_file: String,
+    /// Built-in dashboard slots this widget may replace.
+    pub replaces: Vec<String>,
+    /// `full` or `half`.
+    pub default_span: String,
+    /// Preferred height in CSS pixels (80..=960), default 220.
+    pub default_height: u32,
+}
+
+impl Default for PluginGatewayWidgetManifest {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            titles: HashMap::new(),
+            entry_file: String::new(),
+            replaces: Vec::new(),
+            default_span: DEFAULT_GATEWAY_WIDGET_SPAN.to_string(),
+            default_height: DEFAULT_GATEWAY_WIDGET_HEIGHT,
+        }
+    }
+}
+
+/// One gateway dashboard widget of an enabled plugin, ready for the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RegisteredPluginGatewayWidget {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub package_name: String,
+    pub plugin_version: String,
+    pub plugin_icon: String,
+    pub widget_id: String,
+    pub title: String,
+    pub titles: HashMap<String, String>,
+    pub replaces: Vec<String>,
+    pub default_span: String,
+    pub default_height: u32,
+    pub permissions: Vec<String>,
+}
+
+impl Default for RegisteredPluginGatewayWidget {
+    fn default() -> Self {
+        Self {
+            plugin_id: String::new(),
+            plugin_name: String::new(),
+            package_name: String::new(),
+            plugin_version: String::new(),
+            plugin_icon: String::new(),
+            widget_id: String::new(),
+            title: String::new(),
+            titles: HashMap::new(),
+            replaces: Vec::new(),
+            default_span: DEFAULT_GATEWAY_WIDGET_SPAN.to_string(),
+            default_height: DEFAULT_GATEWAY_WIDGET_HEIGHT,
+            permissions: Vec::new(),
+        }
+    }
+}
+
 /// One scheduled task a package declares (`aiToolbox.tasks[]`).
 ///
 /// The installer validates and normalizes every entry; the task store then
@@ -725,6 +802,9 @@ pub struct PluginContributions {
     /// Whether the package declared at least one valid `aiToolbox.tabs` entry.
     #[serde(default)]
     pub has_tabs: bool,
+    /// Whether the package declared at least one valid `aiToolbox.gatewayWidgets` entry.
+    #[serde(default)]
+    pub has_gateway_widgets: bool,
     /// Whether the package declared a non-empty `aiToolbox.tray` menu.
     #[serde(default)]
     pub has_tray: bool,
@@ -784,6 +864,9 @@ pub struct InstalledPluginRecord {
     /// Custom top-bar tabs the package declares (`aiToolbox.tabs`).
     #[serde(default)]
     pub tabs: Vec<PluginTabManifest>,
+    /// Gateway dashboard widgets the package declares (`aiToolbox.gatewayWidgets`).
+    #[serde(default)]
+    pub gateway_widgets: Vec<PluginGatewayWidgetManifest>,
     /// System-tray shortcut menu the package declares (`aiToolbox.tray`).
     #[serde(default)]
     pub tray: Option<PluginTrayManifest>,
@@ -841,6 +924,7 @@ impl InstalledPluginRecord {
         let has_ui = !self.pages.is_empty()
             || !self.panels.is_empty()
             || !self.tabs.is_empty()
+            || !self.gateway_widgets.is_empty()
             || !self.readers.is_empty()
             || !self.tasks.is_empty()
             || self
@@ -1458,6 +1542,14 @@ mod tests {
         assert!(record.is_page_only());
 
         record.tabs.clear();
+        record.gateway_widgets.push(PluginGatewayWidgetManifest {
+            id: "widget".to_string(),
+            entry_file: "widget/index.html".to_string(),
+            ..PluginGatewayWidgetManifest::default()
+        });
+        assert!(record.is_page_only());
+
+        record.gateway_widgets.clear();
         record.readers.push(PluginReaderManifest {
             id: "reader".to_string(),
             protocol_version: 1,
@@ -1541,6 +1633,7 @@ mod tests {
             has_agent: false,
             has_readers: false,
             has_tabs: false,
+            has_gateway_widgets: true,
             has_tray: false,
             has_tasks: false,
             has_privacy_models: true,
@@ -1556,6 +1649,7 @@ mod tests {
         };
         let value = serde_json::to_value(&contributions).unwrap();
         assert_eq!(value["hasHooks"], true);
+        assert_eq!(value["hasGatewayWidgets"], true);
         assert_eq!(value["hooksEntry"], "index.hooks.ts");
         assert_eq!(value["hasPanels"], true);
         assert_eq!(value["hasActions"], false);
@@ -1669,6 +1763,7 @@ mod tests {
             net_allow_hosts: Vec::new(),
             permissions: Vec::new(),
             contributions: PluginContributions::default(),
+            gateway_widgets: Vec::new(),
             sort_order: None,
             options: json!({ "region": "global" }),
             summary: BTreeMap::new(),

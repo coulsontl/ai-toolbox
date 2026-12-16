@@ -1649,6 +1649,100 @@ fn run_channel(cli: &Cli, command: &ChannelCommand) -> Result<Value, Failure> {
                 )?
                 .body)
         }
+        ChannelCommand::UsageTemplates => Ok(client
+            .request(
+                Method::Get,
+                "/v1/plugins/custom-channels/usage-templates",
+                None,
+            )?
+            .body),
+        ChannelCommand::Quotas => Ok(client
+            .request(Method::Get, "/v1/plugins/custom-channels/quotas", None)?
+            .body),
+        ChannelCommand::UsageConfig {
+            id,
+            json_body,
+            file,
+        } => {
+            let body = channel_usage_config_body(json_body.as_deref(), file.as_deref())?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!(
+                        "/v1/plugins/custom-channels/{}/usage-config",
+                        encode_segment(id)
+                    ),
+                    Some(&body),
+                )?
+                .body)
+        }
+        ChannelCommand::RefreshUsage { id, key_ref } => {
+            let body = channel_refresh_usage_body(key_ref.as_deref())?;
+            Ok(client
+                .request(
+                    Method::Post,
+                    &format!(
+                        "/v1/plugins/custom-channels/{}/refresh-usage",
+                        encode_segment(id)
+                    ),
+                    Some(&body),
+                )?
+                .body)
+        }
+        ChannelCommand::DetectUsage { id } => Ok(client
+            .request(
+                Method::Post,
+                &format!(
+                    "/v1/plugins/custom-channels/{}/detect-usage",
+                    encode_segment(id)
+                ),
+                Some(&json!({})),
+            )?
+            .body),
+    }
+}
+
+/// Parses the `channel usage-config` patch body.
+///
+/// `--json-body` accepts a file path, `-` for stdin, or inline JSON; `--file`
+/// is the explicit file-only alias. Both must produce a JSON object.
+fn channel_usage_config_body(
+    json_body: Option<&str>,
+    file: Option<&str>,
+) -> Result<Value, Failure> {
+    reject_shared_stdin(file, json_body)?;
+    let (flag, source) = match (json_body, file) {
+        (Some(source), _) => ("--json-body", source),
+        (None, Some(source)) => ("--file", source),
+        (None, None) => {
+            return Err(Failure::Usage(
+                "channel usage-config requires --json-body or --file".to_string(),
+            ))
+        }
+    };
+    let trimmed = source.trim();
+    let inline = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let text = if source == "-" || !inline {
+        read_source(source)?
+    } else {
+        trimmed.to_string()
+    };
+    parse_json_object(&text, flag)
+}
+
+/// Builds the optional body for `channel refresh-usage`.
+fn channel_refresh_usage_body(key_ref: Option<&str>) -> Result<Value, Failure> {
+    match key_ref {
+        None => Ok(json!({})),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Failure::Usage(
+                    "channel refresh-usage needs a non-empty --key-ref".to_string(),
+                ));
+            }
+            Ok(json!({ "keyRef": trimmed }))
+        }
     }
 }
 
@@ -2709,6 +2803,18 @@ fn print_human(value: &Value) {
             println!("{line}");
             return;
         }
+        if object.contains_key("matched") && object.contains_key("reason") {
+            for line in format_usage_detect(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("channelId") && object.contains_key("entries") {
+            for line in format_channel_quota_record(object) {
+                println!("{line}");
+            }
+            return;
+        }
         if object.get("deleted").and_then(Value::as_bool) == Some(true) {
             if let Some(model_id) = object.get("model_id").and_then(Value::as_str) {
                 println!("deleted:        {model_id}");
@@ -3119,6 +3225,12 @@ fn summarize_item(item: &Value) -> String {
     if object.contains_key("readerId") && object.contains_key("runtime") {
         return summarize_reader(object);
     }
+    if object.contains_key("requiresAccessToken") && object.contains_key("defaultHosts") {
+        return summarize_usage_template(object);
+    }
+    if object.contains_key("channelId") && object.contains_key("entries") {
+        return summarize_channel_quota(object);
+    }
     let id = [
         "id",
         "providerKey",
@@ -3478,6 +3590,145 @@ fn summarize_custom_channel(object: &Map<String, Value>) -> String {
         _ => "  [enabled]",
     });
     line
+}
+
+/// `<id>  <label>  (<category>)  [account]  [needs access token]  hosts=...`
+fn summarize_usage_template(object: &Map<String, Value>) -> String {
+    let mut line = format!(
+        "{}  {}  ({})",
+        text(object.get("id")),
+        text(object.get("label")),
+        text(object.get("category"))
+    );
+    if object.get("accountScope").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  [account]");
+    }
+    if object
+        .get("requiresAccessToken")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        line.push_str("  [needs access token]");
+    }
+    let hosts = string_list(object.get("defaultHosts"));
+    if !hosts.is_empty() {
+        line.push_str(&format!("  hosts={}", hosts.join(",")));
+    }
+    line
+}
+
+/// `<channelId>  entries=N  [account]  updated=<at>`
+fn summarize_channel_quota(object: &Map<String, Value>) -> String {
+    let entries = object
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut line = format!("{}  entries={entries}", text(object.get("channelId")));
+    if object.get("accountScope").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  [account]");
+    }
+    line.push_str(&format!("  updated={}", text(object.get("updatedAt"))));
+    line
+}
+
+/// One header line plus one line per key/account snapshot for `channel quotas`
+/// and `channel refresh-usage`.
+fn format_channel_quota_record(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![summarize_channel_quota(object)];
+    for entry in object
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let key_label = entry
+            .get("keyPreview")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("account");
+        let state = match entry.get("ok").and_then(Value::as_bool) {
+            Some(false) => "failed",
+            _ if entry.get("stale").and_then(Value::as_bool) == Some(true) => "stale",
+            _ => "ok",
+        };
+        let mut line = format!(
+            "  {key_label}  source={}  [{state}]",
+            text(entry.get("source"))
+        );
+        let displays: Vec<&str> = entry
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("display").and_then(Value::as_str))
+                    .filter(|text| !text.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !displays.is_empty() {
+            line.push_str(&format!("  {}", displays.join(", ")));
+        }
+        if let Some(error) = entry
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            line.push_str(&format!("  error={error}"));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Human output for `channel detect-usage`: match result plus preview items.
+fn format_usage_detect(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("matched:        {}", bool_text(object.get("matched"))),
+        format!(
+            "template:       {}",
+            object
+                .get("templateId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("-")
+        ),
+        format!("reason:         {}", text(object.get("reason"))),
+    ];
+    for (label, key) in [("base url", "baseUrl"), ("origin", "origin")] {
+        if let Some(value) = object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(format!("{label:<14}  {value}"));
+        }
+    }
+    if let Some(preview) = object.get("preview").and_then(Value::as_object) {
+        for item in preview
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            if let Some(display) = item.get("display").and_then(Value::as_str) {
+                lines.push(format!("preview:        {display}"));
+            }
+        }
+        if let Some(error) = preview
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(format!("preview error:  {error}"));
+        }
+    }
+    lines
 }
 
 /// `  tags=a,b` when `tags` contains at least one non-blank string.
@@ -4668,6 +4919,114 @@ mod tests {
             "apiKeys": ["  "],
         });
         assert!(ensure_channel_create_fields(&empty_list).is_err());
+    }
+
+    #[test]
+    fn channel_usage_config_body_accepts_inline_json_and_files() {
+        assert_eq!(
+            channel_usage_config_body(None, None).unwrap_err().exit_code(),
+            2
+        );
+
+        let inline = channel_usage_config_body(Some(r#"{"enabled": true, "mode": "builtin"}"#), None)
+            .unwrap();
+        assert_eq!(inline["enabled"], true);
+        assert_eq!(inline["mode"], "builtin");
+
+        let inline_padded = channel_usage_config_body(Some("  {\"timeoutSecs\": 15}"), None).unwrap();
+        assert_eq!(inline_padded["timeoutSecs"], 15);
+
+        let path = std::env::temp_dir().join(format!(
+            "aitoolbox-usage-config-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{"mode": "path"}"#).unwrap();
+        let from_file = channel_usage_config_body(None, Some(path.to_str().unwrap())).unwrap();
+        assert_eq!(from_file["mode"], "path");
+        let from_json_body = channel_usage_config_body(Some(path.to_str().unwrap()), None).unwrap();
+        assert_eq!(from_json_body["mode"], "path");
+        let _ = std::fs::remove_file(&path);
+
+        let error = channel_usage_config_body(Some("{not json"), None).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let error =
+            channel_usage_config_body(Some(r#"["not","an","object"]"#), None).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let error = channel_usage_config_body(None, Some(path.to_str().unwrap())).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn channel_refresh_usage_body_only_includes_non_empty_key_ref() {
+        assert_eq!(channel_refresh_usage_body(None).unwrap(), json!({}));
+        assert_eq!(
+            channel_refresh_usage_body(Some(" 0123456789abcdef ")).unwrap(),
+            json!({ "keyRef": "0123456789abcdef" })
+        );
+        assert_eq!(
+            channel_refresh_usage_body(Some("__account__")).unwrap(),
+            json!({ "keyRef": "__account__" })
+        );
+        let error = channel_refresh_usage_body(Some("   ")).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn summarize_item_formats_usage_templates_and_quotas() {
+        assert_eq!(
+            summarize_item(&json!({
+                "id": "deepseek",
+                "category": "balance",
+                "label": "DeepSeek",
+                "accountScope": false,
+                "requiresAccessToken": false,
+                "requiresUserId": false,
+                "defaultHosts": ["api.deepseek.com"],
+            })),
+            "deepseek  DeepSeek  (balance)  hosts=api.deepseek.com"
+        );
+        assert_eq!(
+            summarize_item(&json!({
+                "channelId": "custom-1",
+                "accountScope": true,
+                "entries": [{
+                    "keyPreview": "sk-a...1234",
+                    "source": "builtin",
+                    "ok": true,
+                    "stale": false,
+                    "items": [{"display": "$3.50"}],
+                }],
+                "updatedAt": "2026-01-01T00:00:00Z",
+            })),
+            "custom-1  entries=1  [account]  updated=2026-01-01T00:00:00Z"
+        );
+
+        let lines = format_channel_quota_record(
+            json!({
+                "channelId": "custom-1",
+                "entries": [{ "keyPreview": "sk-a...1234", "source": "builtin", "ok": true }],
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert!(lines[1].contains("sk-a...1234"), "{lines:?}");
+        assert!(lines[1].contains("source=builtin"), "{lines:?}");
+        assert!(lines[1].contains("[ok]"), "{lines:?}");
+
+        let detect = format_usage_detect(
+            json!({
+                "matched": true,
+                "templateId": "newapi_token",
+                "reason": "probe_newapi",
+                "baseUrl": "https://relay.example.com",
+                "preview": {"items": [{"display": "$12.50"}], "error": null},
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert!(detect.iter().any(|line| line.contains("matched:        yes")), "{detect:?}");
+        assert!(detect.iter().any(|line| line.contains("newapi_token")), "{detect:?}");
+        assert!(detect.iter().any(|line| line.contains("$12.50")), "{detect:?}");
     }
 
     #[test]

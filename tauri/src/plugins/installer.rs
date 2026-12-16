@@ -28,9 +28,10 @@ use super::tasks::types::{
 };
 use super::types::{
     empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
-    PluginDeclaredFsRoot, PluginKind, PluginPageManifest, PluginPanelManifest,
-    PluginPrivacyModelsLauncher, PluginReaderManifest, PluginReaderSupport, PluginTabManifest,
-    PluginTaskManifest, PluginTrayManifest, PluginTrayMenuItem,
+    PluginDeclaredFsRoot, PluginGatewayWidgetManifest, PluginKind, PluginPageManifest,
+    PluginPanelManifest, PluginPrivacyModelsLauncher, PluginReaderManifest, PluginReaderSupport,
+    PluginTabManifest, PluginTaskManifest, PluginTrayManifest, PluginTrayMenuItem,
+    DEFAULT_GATEWAY_WIDGET_HEIGHT, DEFAULT_GATEWAY_WIDGET_SPAN,
 };
 
 /// Single-file middleware entries Magpie accepts, in match order.
@@ -53,6 +54,10 @@ const MAX_PANELS: usize = 32;
 const MAX_READERS: usize = 32;
 /// How many custom top-bar tabs one package may declare.
 const MAX_TABS: usize = 32;
+/// How many gateway dashboard widgets one package may declare.
+const MAX_GATEWAY_WIDGETS: usize = 32;
+/// Built-in dashboard slots a gateway widget may replace.
+const GATEWAY_WIDGET_REPLACES_SLOTS: [&str; 4] = ["overview", "trend", "breakdown", "heatmap"];
 /// How many scheduled tasks one package may declare.
 const MAX_TASKS: usize = 32;
 /// How many declared directories/files one package may ask for.
@@ -279,6 +284,7 @@ pub struct PackageInspection {
     pub panels: Vec<PluginPanelManifest>,
     pub readers: Vec<PluginReaderManifest>,
     pub tabs: Vec<PluginTabManifest>,
+    pub gateway_widgets: Vec<PluginGatewayWidgetManifest>,
     pub tray: Option<PluginTrayManifest>,
     pub tasks: Vec<PluginTaskManifest>,
     pub fs_roots: Vec<PluginDeclaredFsRoot>,
@@ -298,6 +304,7 @@ impl PackageInspection {
         let has_ui = !self.pages.is_empty()
             || !self.panels.is_empty()
             || !self.tabs.is_empty()
+            || !self.gateway_widgets.is_empty()
             || !self.readers.is_empty()
             || !self.tasks.is_empty()
             || self
@@ -417,6 +424,14 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
             path.display()
         );
     }
+    let (gateway_widgets, gateway_widget_errors) =
+        parse_gateway_widgets(path, package.ai_toolbox.as_ref());
+    for error in &gateway_widget_errors {
+        log::warn!(
+            "Skipping a gateway widget declaration in plugin '{}': {error}",
+            path.display()
+        );
+    }
     let (tray, tray_errors) = parse_tray(package.ai_toolbox.as_ref());
     for error in &tray_errors {
         log::warn!(
@@ -464,6 +479,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         path,
         !readers.is_empty(),
         !tabs.is_empty(),
+        !gateway_widgets.is_empty(),
         has_tray,
         !tasks.is_empty(),
     );
@@ -485,7 +501,11 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         // A package that also declares a Magpie page or panel is still an
         // Extension: the tab UI wins, and the page keeps working beside it.
         (false, false, false)
-            if !tabs.is_empty() || !readers.is_empty() || has_tray || !tasks.is_empty() =>
+            if !tabs.is_empty()
+                || !gateway_widgets.is_empty()
+                || !readers.is_empty()
+                || has_tray
+                || !tasks.is_empty() =>
         {
             PluginKind::Extension
         }
@@ -508,6 +528,13 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
             "Invalid aiToolbox.tabs declarations in '{}': {}",
             path.display(),
             tab_errors.join("; ")
+        ));
+    }
+    if kind == PluginKind::Unknown && !gateway_widget_errors.is_empty() {
+        return Err(format!(
+            "Invalid aiToolbox.gatewayWidgets declarations in '{}': {}",
+            path.display(),
+            gateway_widget_errors.join("; ")
         ));
     }
     if kind == PluginKind::Unknown && !tray_errors.is_empty() {
@@ -560,6 +587,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         panels,
         readers,
         tabs,
+        gateway_widgets,
         tray,
         tasks,
         fs_roots,
@@ -701,6 +729,7 @@ fn package_contributions(
     dir: &Path,
     has_readers: bool,
     has_tabs: bool,
+    has_gateway_widgets: bool,
     has_tray: bool,
     has_tasks: bool,
 ) -> PluginContributions {
@@ -742,6 +771,7 @@ fn package_contributions(
         has_agent,
         has_readers,
         has_tabs,
+        has_gateway_widgets,
         has_tray,
         has_tasks,
         has_privacy_models,
@@ -1428,6 +1458,138 @@ fn is_valid_tab_id(id: &str) -> bool {
         .iter()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
         && bytes[0].is_ascii_alphanumeric()
+}
+
+/// Every gateway dashboard widget a package declares (`aiToolbox.gatewayWidgets`).
+///
+/// Like readers and tabs, a malformed entry is skipped and the reason is
+/// collected; the caller turns those reasons into a named install error when
+/// the package has no other capability left.
+fn parse_gateway_widgets(
+    root: &Path,
+    ai_toolbox: Option<&Value>,
+) -> (Vec<PluginGatewayWidgetManifest>, Vec<String>) {
+    let Some(widgets) = ai_toolbox.and_then(|value| value.get("gatewayWidgets")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(entries) = widgets.as_array() else {
+        return (
+            Vec::new(),
+            vec!["aiToolbox.gatewayWidgets must be an array".to_string()],
+        );
+    };
+
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    let mut used_ids = HashSet::new();
+    if entries.len() > MAX_GATEWAY_WIDGETS {
+        errors.push(format!(
+            "aiToolbox.gatewayWidgets supports at most {MAX_GATEWAY_WIDGETS} widgets"
+        ));
+    }
+    for (index, entry) in entries.iter().take(MAX_GATEWAY_WIDGETS).enumerate() {
+        match parse_gateway_widget(root, entry) {
+            Ok(widget) => {
+                if !used_ids.insert(widget.id.clone()) {
+                    errors.push(format!(
+                        "aiToolbox.gatewayWidgets[{}]: duplicate widget id '{}'",
+                        index, widget.id
+                    ));
+                    continue;
+                }
+                parsed.push(widget);
+            }
+            Err(error) => errors.push(format!("aiToolbox.gatewayWidgets[{index}]: {error}")),
+        }
+    }
+    (parsed, errors)
+}
+
+fn parse_gateway_widget(root: &Path, raw: &Value) -> Result<PluginGatewayWidgetManifest, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "the entry must be an object".to_string())?;
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_valid_tab_id(id) {
+        return Err(format!(
+            "invalid gateway widget id '{id}' (expected ^[a-z0-9][a-z0-9-]{{0,39}}$)"
+        ));
+    }
+
+    let entry = object
+        .get("entry")
+        .or_else(|| object.get("entryFile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("gateway widget '{id}' does not name its entry file"))?;
+    let entry_file = normalize_relative_path(entry);
+    resolve_page_entry(root, &entry_file)
+        .map_err(|error| format!("gateway widget '{id}' entry '{entry_file}': {error}"))?;
+
+    let replaces = match object.get("replaces") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut slots = Vec::new();
+            for item in items {
+                let raw_slot = item.as_str().ok_or_else(|| {
+                    format!("gateway widget '{id}': replaces entries must be strings")
+                })?;
+                let slot = raw_slot.trim();
+                if !GATEWAY_WIDGET_REPLACES_SLOTS.contains(&slot) {
+                    return Err(format!(
+                        "gateway widget '{id}': invalid replaces slot '{slot}'"
+                    ));
+                }
+                if !slots.iter().any(|existing| existing == slot) {
+                    slots.push(slot.to_string());
+                }
+            }
+            slots
+        }
+        Some(_) => {
+            return Err(format!(
+                "gateway widget '{id}': replaces must be an array"
+            ));
+        }
+    };
+
+    let default_span = match object.get("defaultSpan") {
+        None | Some(Value::Null) => DEFAULT_GATEWAY_WIDGET_SPAN.to_string(),
+        Some(Value::String(raw_span)) if matches!(raw_span.trim(), "full" | "half") => {
+            raw_span.trim().to_string()
+        }
+        Some(_) => {
+            return Err(format!(
+                "gateway widget '{id}': defaultSpan must be 'full' or 'half'"
+            ));
+        }
+    };
+
+    let default_height = match object.get("defaultHeight") {
+        None | Some(Value::Null) => DEFAULT_GATEWAY_WIDGET_HEIGHT,
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(|value| value.round() as i64)
+            .unwrap_or(DEFAULT_GATEWAY_WIDGET_HEIGHT as i64)
+            .clamp(80, 960) as u32,
+        Some(_) => DEFAULT_GATEWAY_WIDGET_HEIGHT,
+    };
+
+    Ok(PluginGatewayWidgetManifest {
+        id: id.to_string(),
+        title: trimmed_string(object.get("title")),
+        titles: page_titles(object.get("titles")).into_iter().collect(),
+        entry_file,
+        replaces,
+        default_span,
+        default_height,
+    })
 }
 
 /// Every scheduled task a package declares (`aiToolbox.tasks`).
@@ -2759,6 +2921,7 @@ fn record_from_inspection(
         panels: inspection.panels,
         readers: inspection.readers,
         tabs: inspection.tabs,
+        gateway_widgets: inspection.gateway_widgets,
         tray: inspection.tray,
         tasks: inspection.tasks,
         fs_roots: inspection.fs_roots,
@@ -3006,6 +3169,7 @@ pub fn refresh_installed_plugins(
                     panels: inspection.panels,
                     readers: inspection.readers,
                     tabs: inspection.tabs,
+                    gateway_widgets: inspection.gateway_widgets,
                     tray: inspection.tray,
                     tasks: inspection.tasks,
                     fs_roots: inspection.fs_roots,
@@ -4643,6 +4807,122 @@ mod tests {
         let error = inspect_installed_package(&dir).unwrap_err();
         assert!(error.contains("Invalid aiToolbox.tabs"), "{error}");
         assert!(error.contains("invalid tab id"), "{error}");
+    }
+
+    #[test]
+    fn parses_gateway_widgets_and_classifies_a_widget_only_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("widget-extension");
+        fs::create_dir_all(dir.join("widget")).unwrap();
+        fs::write(dir.join("widget/index.html"), "<html></html>").unwrap();
+        fs::write(dir.join("widget/other.html"), "<html></html>").unwrap();
+        write_package(
+            &dir,
+            r##"{
+                "name":"widget-extension",
+                "version":"1.0.0",
+                "aiToolbox":{
+                    "gatewayWidgets":[
+                        {"id":"usage-card","title":"Usage","titles":{"zh":"用量"},
+                         "entry":"widget/index.html","replaces":["trend","overview","trend"],
+                         "defaultSpan":"half","defaultHeight":1200},
+                        {"id":"compact","entryFile":"widget/other.html","defaultHeight":40},
+                        {"id":"Bad Id","entry":"widget/index.html"},
+                        {"id":"usage-card","entry":"widget/index.html"},
+                        {"id":"bad-replaces","entry":"widget/index.html","replaces":["trend","bogus"]},
+                        {"id":"bad-span","entry":"widget/index.html","defaultSpan":"wide"},
+                        {"id":"missing-entry"},
+                        {"id":"escape","entry":"../outside.html"}
+                    ],
+                    "permissions":["gateway:stats:read"]
+                }
+            }"##,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.contributions.has_gateway_widgets);
+        assert!(inspection.is_page_only());
+        assert_eq!(inspection.gateway_widgets.len(), 2);
+        let usage = &inspection.gateway_widgets[0];
+        assert_eq!(usage.id, "usage-card");
+        assert_eq!(usage.title, "Usage");
+        assert_eq!(usage.titles.get("zh").map(String::as_str), Some("用量"));
+        assert_eq!(usage.entry_file, "widget/index.html");
+        assert_eq!(usage.replaces, vec!["trend", "overview"]);
+        assert_eq!(usage.default_span, "half");
+        assert_eq!(usage.default_height, 960);
+        let compact = &inspection.gateway_widgets[1];
+        assert_eq!(compact.id, "compact");
+        assert_eq!(compact.entry_file, "widget/other.html");
+        assert!(compact.replaces.is_empty());
+        assert_eq!(compact.default_span, "full");
+        assert_eq!(compact.default_height, 80);
+
+        let record = record_from_inspection(
+            "widget-extension".to_string(),
+            dir.to_string_lossy().to_string(),
+            "local",
+            None,
+            dir.to_string_lossy().to_string(),
+            inspection,
+        );
+        assert_eq!(record.gateway_widgets.len(), 2);
+        assert!(record.contributions.has_gateway_widgets);
+        assert!(record.is_page_only());
+
+        // Old records without the field stay compatible.
+        let legacy: InstalledPluginRecord = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "spec": "legacy",
+            "packageName": "legacy",
+            "displayName": "Legacy",
+            "version": "1.0.0",
+            "kind": "provider",
+            "enabled": true,
+            "sourceType": "npm"
+        }))
+        .unwrap();
+        assert!(legacy.gateway_widgets.is_empty());
+        assert!(!legacy.contributions.has_gateway_widgets);
+    }
+
+    #[test]
+    fn a_package_with_only_invalid_gateway_widgets_fails_with_the_widget_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("broken-widgets");
+        write_extension_package(
+            &dir,
+            r#"{"gatewayWidgets":[
+                {"id":"Bad Id","entry":"widget/index.html"},
+                {"id":"escape","entry":"../outside.html"}
+            ]}"#,
+            "",
+        );
+        let error = inspect_installed_package(&dir).unwrap_err();
+        assert!(
+            error.contains("Invalid aiToolbox.gatewayWidgets"),
+            "{error}"
+        );
+        assert!(error.contains("invalid gateway widget id"), "{error}");
+    }
+
+    #[test]
+    fn gateway_widgets_beside_a_provider_do_not_turn_it_into_a_page_only_package() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("provider-with-widget");
+        write_extension_package(
+            &dir,
+            r#"{"gatewayWidgets":[{"id":"usage-card","entry":"widget/index.html"}]}"#,
+            r#","main":"index.js""#,
+        );
+        fs::create_dir_all(dir.join("widget")).unwrap();
+        fs::write(dir.join("widget/index.html"), "<html></html>").unwrap();
+        fs::write(dir.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Provider);
+        assert!(!inspection.is_page_only());
+        assert_eq!(inspection.gateway_widgets.len(), 1);
     }
 
     #[test]

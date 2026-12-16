@@ -13,6 +13,9 @@
 import type { TFunction } from 'i18next';
 import type { PresetModel } from '@/constants/presetModels';
 import type {
+  ChannelKeyQuotaSnapshot,
+  ChannelQuotaItem,
+  ChannelQuotaRecord,
   ChannelScheduleStrategy,
   CustomBodyOverride,
   CustomChannelEndpointOverride,
@@ -24,8 +27,10 @@ import type {
   CustomHeaderOverride,
   CustomTransformOptions,
   DetectedCustomChannelEndpoint,
+  PluginAccountSummary,
   PluginProviderModel,
   PluginProviderRow,
+  PluginUsageWindow,
   ReasoningEffortMappingRule,
 } from '@/services';
 
@@ -973,6 +978,7 @@ export type ChannelOptionalColumnKey =
   | 'tags'
   | 'endpoints'
   | 'account'
+  | 'quota'
   | 'status';
 
 export const CHANNEL_OPTIONAL_COLUMNS: readonly ChannelOptionalColumnKey[] = [
@@ -980,6 +986,7 @@ export const CHANNEL_OPTIONAL_COLUMNS: readonly ChannelOptionalColumnKey[] = [
   'tags',
   'endpoints',
   'account',
+  'quota',
   'status',
 ];
 
@@ -990,6 +997,7 @@ export const DEFAULT_CHANNEL_COLUMN_VISIBILITY: ChannelColumnVisibility = {
   tags: true,
   endpoints: true,
   account: true,
+  quota: true,
   status: true,
 };
 
@@ -1025,6 +1033,7 @@ const CHANNEL_OPTIONAL_COLUMN_LAYOUT: Readonly<
   tags: { track: 'minmax(124px, 1.05fr)', minWidth: 124 },
   endpoints: { track: '120px', minWidth: 120 },
   account: { track: 'minmax(144px, 1.15fr)', minWidth: 144 },
+  quota: { track: 'minmax(132px, 1fr)', minWidth: 132 },
   status: { track: '68px', minWidth: 68 },
 };
 
@@ -1352,4 +1361,701 @@ export function normalizeReasoningEffortMapping(
     normalized.push({ from, to });
   }
   return normalized;
+}
+
+// ---- channel usage / quota summaries --------------------------------------
+
+/** Visual/status bucket shared by plugin-account and custom-channel quotas. */
+export type ChannelQuotaLevel = 'normal' | 'warning' | 'error' | 'empty';
+
+/** Plain-data summary rendered by the table quota cell and tooltips. */
+export interface ChannelQuotaSummary {
+  level: ChannelQuotaLevel;
+  primaryText: string;
+  secondaryText: string;
+  /** Human-readable detail lines, already localized for tooltip rendering. */
+  tooltipLines: string[];
+  stale: boolean;
+  entryCount: number;
+}
+
+const CHANNEL_QUOTA_LEVEL_RANK: Readonly<Record<ChannelQuotaLevel, number>> = {
+  empty: 0,
+  normal: 1,
+  warning: 2,
+  error: 3,
+};
+
+function higherChannelQuotaLevel(
+  left: ChannelQuotaLevel,
+  right: ChannelQuotaLevel,
+): ChannelQuotaLevel {
+  return CHANNEL_QUOTA_LEVEL_RANK[left] >= CHANNEL_QUOTA_LEVEL_RANK[right] ? left : right;
+}
+
+function emptyChannelQuotaSummary(): ChannelQuotaSummary {
+  return {
+    level: 'empty',
+    primaryText: '',
+    secondaryText: '',
+    tooltipLines: [],
+    stale: false,
+    entryCount: 0,
+  };
+}
+
+function channelQuotaLevelForPercent(percent: number | null): ChannelQuotaLevel {
+  if (percent === null) {
+    return 'normal';
+  }
+  if (percent >= 90) {
+    return 'error';
+  }
+  if (percent >= 70) {
+    return 'warning';
+  }
+  return 'normal';
+}
+
+/** Compact number formatting matching the Rust `format_number` helper. */
+export function formatChannelQuotaNumber(value: number): string {
+  if (!Number.isFinite(value)) {
+    return '—';
+  }
+  if (Math.abs(value - Math.round(value)) < 1e-9) {
+    return String(Math.round(value));
+  }
+  return value.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+/** Percent formatting matching the Rust `format_percent` helper. */
+export function formatChannelQuotaPercent(value: number): string {
+  return `${formatChannelQuotaNumber(value)}%`;
+}
+
+/** Currency formatting matching the Rust `format_currency_value` helper. */
+export function formatChannelQuotaCurrency(
+  value: number,
+  unit?: string | null,
+): string {
+  if (!Number.isFinite(value)) {
+    return '—';
+  }
+  const normalizedUnit = (unit ?? '').trim();
+  const symbol = {
+    USD: '$',
+    CNY: '¥',
+    EUR: '€',
+    GBP: '£',
+  }[normalizedUnit.toUpperCase()];
+  if (symbol) {
+    return `${symbol}${value.toFixed(2)}`;
+  }
+  return normalizedUnit ? `${value.toFixed(2)} ${normalizedUnit}` : value.toFixed(2);
+}
+
+/** Tightest used percentage of one normalized quota item, if numeric. */
+export function getChannelQuotaItemPercent(item: ChannelQuotaItem): number | null {
+  if (item.kind !== 'window' || item.isValid === false) {
+    return null;
+  }
+  if (typeof item.percent === 'number' && Number.isFinite(item.percent)) {
+    return Math.min(100, Math.max(0, item.percent));
+  }
+  if (
+    typeof item.used === 'number'
+    && typeof item.total === 'number'
+    && Number.isFinite(item.used)
+    && Number.isFinite(item.total)
+    && item.total > 0
+  ) {
+    return Math.min(100, Math.max(0, (item.used / item.total) * 100));
+  }
+  return null;
+}
+
+/** Display text for one normalized quota item (balances, windows, text). */
+export function formatChannelQuotaItemDisplay(item: ChannelQuotaItem): string {
+  const display = item.display?.trim() ?? '';
+  if (item.isValid === false) {
+    return item.invalidMessage?.trim() || display || '—';
+  }
+  if (display) {
+    return display;
+  }
+  if (
+    item.kind === 'balance'
+    && typeof item.remaining === 'number'
+    && Number.isFinite(item.remaining)
+  ) {
+    return formatChannelQuotaCurrency(item.remaining, item.unit);
+  }
+  if (item.kind === 'window') {
+    const percent = getChannelQuotaItemPercent(item);
+    if (percent !== null) {
+      return formatChannelQuotaPercent(percent);
+    }
+  }
+  return '—';
+}
+
+function channelQuotaItemDetailLine(item: ChannelQuotaItem): string {
+  const display = formatChannelQuotaItemDisplay(item);
+  const label = item.label?.trim() ?? '';
+  const reset = item.resetsAt?.trim() ? ` · ${item.resetsAt.trim()}` : '';
+  return label ? `${label}: ${display}${reset}` : `${display}${reset}`;
+}
+
+interface QuotaItemsSummary {
+  primaryText: string;
+  level: ChannelQuotaLevel;
+  hasData: boolean;
+  hasInvalidItem: boolean;
+  tooltipLines: string[];
+}
+
+function summarizeQuotaItems(
+  items: readonly ChannelQuotaItem[],
+  t: TFunction,
+): QuotaItemsSummary {
+  const tooltipLines = items.map(channelQuotaItemDetailLine).filter(Boolean);
+  if (items.length === 0) {
+    return {
+      primaryText: '',
+      level: 'empty',
+      hasData: false,
+      hasInvalidItem: false,
+      tooltipLines,
+    };
+  }
+
+  const validItems = items.filter((item) => item.isValid !== false);
+  const invalidCount = items.length - validItems.length;
+  const hasInvalidItem = invalidCount > 0;
+
+  const balanceTexts = validItems
+    .filter((item) => item.kind === 'balance')
+    .map(formatChannelQuotaItemDisplay)
+    .filter((text) => text && text !== '—');
+
+  const windows = validItems.filter((item) => item.kind === 'window');
+  let tightestPercent: number | null = null;
+  let tightestWindow: ChannelQuotaItem | null = null;
+  for (const window of windows) {
+    const percent = getChannelQuotaItemPercent(window);
+    if (percent === null) {
+      continue;
+    }
+    if (tightestPercent === null || percent > tightestPercent) {
+      tightestPercent = percent;
+      tightestWindow = window;
+    }
+  }
+
+  let primaryText = '';
+  let level: ChannelQuotaLevel = 'normal';
+  if (tightestPercent !== null) {
+    level = higherChannelQuotaLevel(level, channelQuotaLevelForPercent(tightestPercent));
+  }
+
+  if (balanceTexts.length > 0) {
+    primaryText = balanceTexts.join(' · ');
+  } else if (tightestWindow && tightestPercent !== null) {
+    const label = tightestWindow.label?.trim() ?? '';
+    const percentText = formatChannelQuotaPercent(tightestPercent);
+    primaryText = label ? `${label} ${percentText}` : percentText;
+  } else {
+    const fallbackText = validItems
+      .map(formatChannelQuotaItemDisplay)
+      .find((text) => text && text !== '—');
+    if (fallbackText) {
+      primaryText = fallbackText;
+    }
+  }
+
+  if (!primaryText) {
+    primaryText = t('plugins.accounts.quota.errorShort');
+    level = 'error';
+  }
+  if (invalidCount > 0) {
+    level = validItems.length > 0
+      ? higherChannelQuotaLevel(level, 'warning')
+      : 'error';
+  }
+
+  return {
+    primaryText,
+    level,
+    hasData: validItems.length > 0,
+    hasInvalidItem,
+    tooltipLines,
+  };
+}
+
+interface DescribedQuotaSnapshot {
+  level: ChannelQuotaLevel;
+  primaryText: string;
+  secondaryText: string;
+  tooltipLines: string[];
+  stale: boolean;
+  hasUsableData: boolean;
+  abnormal: boolean;
+}
+
+function describeChannelQuotaSnapshot(
+  entry: ChannelKeyQuotaSnapshot,
+  t: TFunction,
+): DescribedQuotaSnapshot {
+  const itemsSummary = summarizeQuotaItems(entry.items ?? [], t);
+  const errorText = entry.error?.trim() ?? '';
+  const stale = Boolean(entry.stale);
+  let primaryText = itemsSummary.primaryText;
+  let level = itemsSummary.level;
+  let hasUsableData = itemsSummary.hasData && primaryText !== '';
+
+  if (!hasUsableData) {
+    if (!entry.ok || errorText) {
+      primaryText = t('plugins.accounts.quota.errorShort');
+      level = 'error';
+    } else {
+      primaryText = t('plugins.accounts.quota.emptyShort');
+      level = 'empty';
+    }
+  } else if (stale) {
+    level = higherChannelQuotaLevel(level, 'warning');
+  }
+
+  const tooltipLines: string[] = [];
+  const plan = entry.plan?.trim() ?? '';
+  if (plan) {
+    tooltipLines.push(t('plugins.accounts.quota.planLine', { plan }));
+  }
+  tooltipLines.push(...itemsSummary.tooltipLines);
+  if (errorText) {
+    if (!hasUsableData) {
+      tooltipLines.push(t('plugins.accounts.quota.errorLine', { error: errorText }));
+    } else if (stale) {
+      tooltipLines.push(t('plugins.accounts.quota.staleReason', { error: errorText }));
+    } else {
+      tooltipLines.push(t('plugins.accounts.quota.errorLine', { error: errorText }));
+    }
+  }
+  if (stale && entry.updatedAt?.trim()) {
+    tooltipLines.push(
+      t('plugins.accounts.quota.staleUpdatedAt', { time: entry.updatedAt.trim() }),
+    );
+  }
+
+  const abnormal = !hasUsableData
+    ? (!entry.ok || Boolean(errorText) || itemsSummary.hasInvalidItem)
+    : itemsSummary.hasInvalidItem || (Boolean(errorText) && !stale);
+
+  return {
+    level,
+    primaryText,
+    secondaryText: stale ? t('plugins.accounts.quota.stale') : '',
+    tooltipLines,
+    stale,
+    hasUsableData,
+    abnormal,
+  };
+}
+
+/** Single-snapshot summary used by the key manager and batch helpers. */
+export function summarizeChannelQuotaSnapshot(
+  entry: ChannelKeyQuotaSnapshot,
+  t: TFunction,
+): ChannelQuotaSummary {
+  const described = describeChannelQuotaSnapshot(entry, t);
+  const keyLabel = entry.keyPreview?.trim()
+    || entry.keyRef
+    || t('plugins.accounts.quota.unknownKey');
+  const tooltipLines = [
+    `${keyLabel} · ${described.primaryText}`,
+    ...described.tooltipLines,
+  ];
+  return {
+    level: described.level,
+    primaryText: described.primaryText,
+    secondaryText: described.secondaryText,
+    tooltipLines,
+    stale: described.stale,
+    entryCount: 1,
+  };
+}
+
+/**
+ * Summarize one custom channel's quota snapshot record.
+ *
+ * Single-key / account-scoped records show their primary balance or tightest
+ * window. Multi-key records sum same-currency available balances, add an
+ * `N keys` hint plus stale/failed markers, and list each key in the tooltip.
+ */
+export function summarizeCustomChannelQuota(
+  record: ChannelQuotaRecord | null | undefined,
+  t: TFunction,
+): ChannelQuotaSummary {
+  const entries = record?.entries ?? [];
+  if (!record || entries.length === 0) {
+    return emptyChannelQuotaSummary();
+  }
+
+  if (record.accountScope || entries.length === 1) {
+    const entry = record.accountScope
+      ? entries.find((item) => item.keyRef === '__account__') ?? entries[0]
+      : entries[0];
+    const described = describeChannelQuotaSnapshot(entry, t);
+    const keyLabel = record.accountScope
+      ? t('plugins.accounts.quota.accountLabel')
+      : entry.keyPreview?.trim()
+        || entry.keyRef
+        || t('plugins.accounts.quota.unknownKey');
+    const tooltipLines = [
+      `${keyLabel} · ${described.primaryText}`,
+      ...described.tooltipLines,
+    ];
+    return {
+      level: described.level,
+      primaryText: described.primaryText,
+      secondaryText: described.secondaryText,
+      tooltipLines,
+      stale: described.stale,
+      entryCount: 1,
+    };
+  }
+
+  const describedEntries = entries.map((entry) => ({
+    entry,
+    described: describeChannelQuotaSnapshot(entry, t),
+  }));
+  const stale = describedEntries.some(({ described }) => described.stale);
+
+  const currencyTotals = new Map<string, { unit: string; total: number }>();
+  for (const entry of entries) {
+    for (const item of entry.items ?? []) {
+      if (item.kind !== 'balance' || item.isValid === false) {
+        continue;
+      }
+      if (typeof item.remaining !== 'number' || !Number.isFinite(item.remaining)) {
+        continue;
+      }
+      const unit = (item.unit ?? '').trim();
+      const currencyKey = unit.toUpperCase();
+      const current = currencyTotals.get(currencyKey) ?? { unit, total: 0 };
+      current.total += item.remaining;
+      currencyTotals.set(currencyKey, current);
+    }
+  }
+
+  let primaryText = Array.from(currencyTotals.values())
+    .map(({ unit, total }) => formatChannelQuotaCurrency(total, unit))
+    .join(' · ');
+
+  if (!primaryText) {
+    let tightestPercent: number | null = null;
+    let tightestWindow: ChannelQuotaItem | null = null;
+    for (const entry of entries) {
+      for (const item of entry.items ?? []) {
+        const percent = getChannelQuotaItemPercent(item);
+        if (percent === null) {
+          continue;
+        }
+        if (tightestPercent === null || percent > tightestPercent) {
+          tightestPercent = percent;
+          tightestWindow = item;
+        }
+      }
+    }
+    if (tightestWindow && tightestPercent !== null) {
+      const label = tightestWindow.label?.trim() ?? '';
+      const percentText = formatChannelQuotaPercent(tightestPercent);
+      primaryText = label ? `${label} ${percentText}` : percentText;
+    }
+  }
+
+  const usableCount = describedEntries.filter(({ described }) => described.hasUsableData).length;
+  const abnormalCount = describedEntries.filter(({ described }) => described.abnormal).length;
+  let level: ChannelQuotaLevel = 'normal';
+  for (const { described } of describedEntries) {
+    if (described.hasUsableData) {
+      level = higherChannelQuotaLevel(level, described.level);
+    }
+  }
+  if (usableCount === 0 && abnormalCount > 0) {
+    primaryText = t('plugins.accounts.quota.errorShort');
+    level = 'error';
+  } else if (usableCount === 0) {
+    primaryText = t('plugins.accounts.quota.emptyShort');
+    level = 'empty';
+  } else {
+    if (!primaryText) {
+      primaryText = describedEntries
+        .map(({ described }) => described.primaryText)
+        .find(Boolean) ?? t('plugins.accounts.quota.emptyShort');
+    }
+    if (abnormalCount > 0) {
+      level = higherChannelQuotaLevel(level, 'warning');
+    }
+    if (stale) {
+      level = higherChannelQuotaLevel(level, 'warning');
+    }
+  }
+
+  const secondaryParts = [
+    t('plugins.accounts.quota.keyCount', { count: entries.length }),
+  ];
+  if (abnormalCount > 0) {
+    secondaryParts.push(
+      t('plugins.accounts.quota.abnormalCount', { count: abnormalCount }),
+    );
+  }
+  if (stale) {
+    secondaryParts.push(t('plugins.accounts.quota.stale'));
+  }
+
+  const tooltipLines: string[] = [];
+  for (const { entry, described } of describedEntries) {
+    const keyLabel = entry.keyPreview?.trim()
+      || entry.keyRef
+      || t('plugins.accounts.quota.unknownKey');
+    tooltipLines.push(
+      `${keyLabel} · ${described.primaryText}${described.stale
+        ? ` (${t('plugins.accounts.quota.stale')})`
+        : ''}`,
+    );
+    tooltipLines.push(...described.tooltipLines);
+  }
+
+  return {
+    level,
+    primaryText,
+    secondaryText: secondaryParts.join(' · '),
+    tooltipLines,
+    stale,
+    entryCount: entries.length,
+  };
+}
+
+function pluginWindowPercent(window: PluginUsageWindow): number | null {
+  if (typeof window.used === 'number' && Number.isFinite(window.used)) {
+    return Math.min(100, Math.max(0, window.used));
+  }
+  if (window.limit > 0) {
+    return Math.min(100, Math.max(0, (window.amount / window.limit) * 100));
+  }
+  return null;
+}
+
+interface DescribedPluginAccountQuota {
+  label: string;
+  primaryText: string;
+  level: ChannelQuotaLevel;
+  tooltipLines: string[];
+  tightestPercent: number | null;
+}
+
+function describePluginAccountQuota(
+  account: PluginAccountSummary,
+  t: TFunction,
+): DescribedPluginAccountQuota | null {
+  const quota = account.quota;
+  if (!quota) {
+    return null;
+  }
+  const label = account.displayName?.trim()
+    || account.account
+    || t('plugins.accounts.quota.unknownAccount');
+  const errorText = quota.error?.trim() ?? '';
+  let tightestPercent: number | null = null;
+  let tightestWindow: PluginUsageWindow | null = null;
+  for (const window of quota.windows ?? []) {
+    const percent = pluginWindowPercent(window);
+    if (percent === null) {
+      continue;
+    }
+    if (tightestPercent === null || percent > tightestPercent) {
+      tightestPercent = percent;
+      tightestWindow = window;
+    }
+  }
+  const balanceText = quota.balance?.trim() ?? '';
+  const windowName = tightestWindow
+    ? (tightestWindow.name?.trim()
+      || tightestWindow.family?.trim()
+      || tightestWindow.pool?.trim()
+      || tightestWindow.model?.trim()
+      || '')
+    : '';
+  const windowText = tightestWindow && tightestPercent !== null
+    ? [windowName, `${Math.round(tightestPercent)}%`].filter(Boolean).join(' ')
+    : '';
+
+  let primaryText = balanceText || windowText;
+  let level = channelQuotaLevelForPercent(tightestPercent);
+  if (errorText) {
+    level = 'error';
+    if (!primaryText) {
+      primaryText = t('plugins.accounts.quota.errorShort');
+    }
+  } else if (!primaryText) {
+    level = 'empty';
+    primaryText = t('plugins.accounts.quota.emptyShort');
+  }
+
+  const tooltipLines: string[] = [];
+  if (quota.plan?.trim()) {
+    tooltipLines.push(t('plugins.accounts.quota.planLine', { plan: quota.plan.trim() }));
+  }
+  if (balanceText) {
+    tooltipLines.push(`${t('plugins.accounts.quota.balanceLabel')}: ${balanceText}`);
+  }
+  for (const window of quota.windows ?? []) {
+    const percent = pluginWindowPercent(window);
+    const percentText = percent === null ? '' : `${Math.round(percent)}%`;
+    const name = window.name?.trim()
+      || window.family?.trim()
+      || window.pool?.trim()
+      || window.model?.trim()
+      || '';
+    const amountText = window.limit > 0
+      ? `${formatChannelQuotaNumber(window.amount)} / ${formatChannelQuotaNumber(window.limit)} ${window.unit}`.trim()
+      : window.amount > 0
+        ? `${formatChannelQuotaNumber(window.amount)} ${window.unit}`.trim()
+        : '';
+    const detail = [name, percentText || window.display?.trim(), amountText]
+      .filter(Boolean)
+      .join(' · ');
+    if (detail) {
+      tooltipLines.push(detail);
+    }
+  }
+  if (errorText) {
+    tooltipLines.push(t('plugins.accounts.quota.errorLine', { error: errorText }));
+  }
+
+  return {
+    label,
+    primaryText,
+    level,
+    tooltipLines,
+    tightestPercent,
+  };
+}
+
+/**
+ * Aggregate all signed-in plugin accounts' persisted quota into one compact
+ * summary. The worst account drives the visible text and status level; every
+ * account (including accounts without quota yet) is listed in the tooltip.
+ */
+export function summarizePluginChannelQuota(
+  accounts: readonly PluginAccountSummary[],
+  t: TFunction,
+): ChannelQuotaSummary {
+  if (accounts.length === 0) {
+    return emptyChannelQuotaSummary();
+  }
+  const described: Array<{
+    label: string;
+    quotaSummary: DescribedPluginAccountQuota | null;
+  }> = accounts.map((account) => ({
+    label: account.displayName?.trim()
+      || account.account
+      || t('plugins.accounts.quota.unknownAccount'),
+    quotaSummary: describePluginAccountQuota(account, t),
+  }));
+
+  const quotaSummaries = described
+    .map((entry) => entry.quotaSummary)
+    .filter((entry): entry is DescribedPluginAccountQuota => Boolean(entry));
+  if (quotaSummaries.length === 0) {
+    return emptyChannelQuotaSummary();
+  }
+
+  let worst = quotaSummaries[0];
+  let level = worst.level;
+  for (const candidate of quotaSummaries) {
+    level = higherChannelQuotaLevel(level, candidate.level);
+    const candidateRank = CHANNEL_QUOTA_LEVEL_RANK[candidate.level];
+    const worstRank = CHANNEL_QUOTA_LEVEL_RANK[worst.level];
+    if (
+      candidateRank > worstRank
+      || (candidateRank === worstRank
+        && (candidate.tightestPercent ?? -1) > (worst.tightestPercent ?? -1))
+    ) {
+      worst = candidate;
+    }
+  }
+
+  const tooltipLines: string[] = [];
+  for (const { label, quotaSummary } of described) {
+    if (!quotaSummary) {
+      tooltipLines.push(`${label} · ${t('plugins.accounts.quota.notQueried')}`);
+      continue;
+    }
+    tooltipLines.push(`${label} · ${quotaSummary.primaryText}`);
+    tooltipLines.push(...quotaSummary.tooltipLines);
+  }
+
+  const isEmpty = level === 'empty';
+  const secondaryParts: string[] = [];
+  if (accounts.length > 1) {
+    secondaryParts.push(
+      t('plugins.accounts.quota.accountCount', { count: accounts.length }),
+    );
+  }
+
+  return {
+    level,
+    primaryText: isEmpty ? '' : worst.primaryText,
+    secondaryText: isEmpty ? '' : secondaryParts.join(' · '),
+    tooltipLines,
+    stale: false,
+    entryCount: quotaSummaries.length,
+  };
+}
+
+/**
+ * Mirror the backend `api_key_preview` format (`sk-a...mnop`) for matching
+ * quota snapshots when WebCrypto key refs are unavailable.
+ */
+export function formatChannelQuotaKeyPreview(apiKey: string): string {
+  const key = apiKey.trim();
+  const characters = Array.from(key);
+  if (characters.length === 0 || characters.length <= 8) {
+    return '••••';
+  }
+  return `${characters.slice(0, 4).join('')}...${characters.slice(-4).join('')}`;
+}
+
+/**
+ * Compute the stable key reference (`sha256(key)[..16]`) used by the backend's
+ * quota cache. Uses WebCrypto so the plaintext key never leaves the webview.
+ */
+export async function computeChannelKeyRef(apiKey: string): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error('WebCrypto SHA-256 is unavailable');
+  }
+  const payload = new TextEncoder().encode(apiKey);
+  const digest = await subtle.digest('SHA-256', payload);
+  return Array.from(new Uint8Array(digest).slice(0, 8))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/** Resolve the cached snapshot for one plaintext key: SHA-256 ref first, preview fallback. */
+export function matchChannelQuotaEntryForKey(
+  apiKey: string,
+  keyRefByKey: ReadonlyMap<string, string>,
+  entries: readonly ChannelKeyQuotaSnapshot[],
+): ChannelKeyQuotaSnapshot | null {
+  const keyRef = keyRefByKey.get(apiKey);
+  if (keyRef) {
+    const byRef = entries.find((entry) => entry.keyRef === keyRef);
+    if (byRef) {
+      return byRef;
+    }
+  }
+  const preview = formatChannelQuotaKeyPreview(apiKey);
+  return entries.find((entry) => entry.keyPreview === preview) ?? null;
 }

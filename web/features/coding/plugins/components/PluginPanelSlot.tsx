@@ -21,6 +21,8 @@ import {
   requirePluginBridgeString,
   type PluginBridgeResponse,
 } from '../utils/pluginBridge';
+import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
+import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
 import type { PluginBridgeTheme } from '../utils/pluginPageTheme';
 import styles from './PluginPanelSlot.module.less';
@@ -532,8 +534,25 @@ const PluginPanelFrame: React.FC<PluginPanelFrameProps> = ({
             liveRef.current.onOpenInstall?.(packageName);
             return { ok: true, result: true };
           }
-          default:
+          default: {
+            const channelsResponse = await handleExtensionChannelsBridgeRequest(
+              panel.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (channelsResponse) {
+              return channelsResponse;
+            }
+            const gatewayResponse = await handleExtensionGatewayBridgeRequest(
+              panel.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (gatewayResponse) {
+              return gatewayResponse;
+            }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
+          }
         }
       };
 

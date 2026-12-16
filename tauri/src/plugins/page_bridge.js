@@ -46,6 +46,17 @@
 //   aiToolbox.tasks.onTrigger(fn)            fn({ runId, taskId, trigger, actionId, params })
 //     — the callback's return value becomes the run result; throwing marks it failed
 //   aiToolbox.tasks.onStatusChange(fn)       fn({ taskId, status, change, error })
+//   aiToolbox.channels.listQuotas()          sanitized account + custom-channel quotas
+//                                            (needs channels:quota:read)
+//   aiToolbox.channels.reportQuota(channelId, payload)
+//                                            stores a plugin-reported snapshot
+//                                            (needs channels:quota:write)
+//   aiToolbox.gateway.getSummary/getTrends/getProviderStats/getModelStats/
+//     getProjectStats/getSummaryByCli/getTools
+//                                            read-only gateway statistics
+//                                            (needs gateway:stats:read)
+//   aiToolbox.gateway.onFilterChange(fn)      fn(filter) on the host's filter changes
+//   aiToolbox.gateway.resize(height)          asks the host widget frame to resize
 //
 // A page may never reach the network or the host's API itself: the page
 // server's policy allows only the page's own files, and everything that needs
@@ -98,6 +109,8 @@
   let taskTriggering = null;
   const taskTriggered = [];
   const taskStatusWatched = [];
+  let gatewayFilter = null;
+  const gatewayFilterWatched = [];
 
   function report(error) {
     if (!connected) return;
@@ -201,6 +214,17 @@
       for (const fn of taskStatusWatched) {
         try {
           fn(message.data);
+        } catch (error) {
+          report(error);
+        }
+      }
+      return;
+    }
+    if (message.event === "gatewayFilter") {
+      gatewayFilter = message.data || {};
+      for (const fn of gatewayFilterWatched) {
+        try {
+          fn(gatewayFilter);
         } catch (error) {
           report(error);
         }
@@ -728,6 +752,48 @@
       },
       onStatusChange(fn) {
         taskStatusWatched.push(fn);
+      },
+    },
+    // Host extension: sanitized channel quota snapshots. Every call is
+    // re-authorized in Rust against channels:quota:read / channels:quota:write.
+    channels: {
+      listQuotas: () => call("channels.listQuotas", {}, 15000),
+      reportQuota: (channelId, payload) =>
+        call(
+          "channels.reportQuota",
+          { channelId: String(channelId), payload: payload || {} },
+          15000
+        ),
+    },
+    // Host extension: read-only gateway statistics for gateway dashboard
+    // widgets. Every call is re-authorized in Rust against gateway:stats:read.
+    gateway: {
+      getSummary: (params) => call("extension.gateway.summary", params),
+      getTrends: (params) => call("extension.gateway.trends", params),
+      getProviderStats: (params) => call("extension.gateway.providerStats", params),
+      getModelStats: (params) => call("extension.gateway.modelStats", params),
+      getProjectStats: (params) => call("extension.gateway.projectStats", params),
+      getSummaryByCli: (params) => call("extension.gateway.summaryByCli", params),
+      getTools: () => call("extension.gateway.tools"),
+      onFilterChange(fn) {
+        gatewayFilterWatched.push(fn);
+        if (gatewayFilter) {
+          try {
+            fn(gatewayFilter);
+          } catch (error) {
+            report(error);
+          }
+        }
+      },
+      resize(height) {
+        const value = Math.ceil(Number(height));
+        if (!Number.isFinite(value) || value <= 0) return;
+        if (connected) {
+          parent.postMessage(
+            { magpie: 1, event: "size", data: { height: Math.min(value, 10000) } },
+            "*"
+          );
+        }
       },
     },
     error: (error) => report(error),

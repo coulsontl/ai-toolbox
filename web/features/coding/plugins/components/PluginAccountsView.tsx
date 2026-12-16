@@ -1,4 +1,5 @@
 import React from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   App,
   Checkbox,
@@ -26,6 +27,7 @@ import {
   Tag as TagIcon,
   Trash2,
   TriangleAlert,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -34,9 +36,12 @@ import {
   checkinPluginAccount,
   deleteCustomChannel,
   listCustomChannels,
+  listCustomChannelQuotas,
   listPluginAccounts,
+  refreshCustomChannelUsage,
   updateCustomChannel,
   type BulkManageChannelTagsResult,
+  type ChannelQuotaRecord,
   type CustomChannelView,
   type InstalledPluginRecord,
   type PluginAccountSummary,
@@ -64,6 +69,8 @@ import {
   normalizeChannelColumnVisibility,
   resolveCustomChannelSupportedProtocols,
   resolvePluginProviderSupportedProtocols,
+  summarizeCustomChannelQuota,
+  summarizePluginChannelQuota,
   type ChannelColumnVisibility,
   type ChannelListRow,
   type ChannelOptionalColumnKey,
@@ -100,6 +107,7 @@ import CustomChannelModelsModal from './CustomChannelModelsModal';
 import CustomChannelOverrideModal from './CustomChannelOverrideModal';
 import CustomChannelTestModal from './CustomChannelTestModal';
 import CustomChannelTransformModal from './CustomChannelTransformModal';
+import CustomChannelUsageModal from './CustomChannelUsageModal';
 import EndpointProtocolBadges from './EndpointProtocolBadges';
 import PluginIcon from './PluginIcon';
 import PluginSearchInput from './PluginSearchInput';
@@ -213,6 +221,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [transformChannel, setTransformChannel] = React.useState<CustomChannelView | null>(null);
   const [endpointsChannel, setEndpointsChannel] = React.useState<CustomChannelView | null>(null);
   const [keysChannel, setKeysChannel] = React.useState<CustomChannelView | null>(null);
+  const [usageChannel, setUsageChannel] = React.useState<CustomChannelView | null>(null);
+  const [quotaRecordsByChannelId, setQuotaRecordsByChannelId] = React.useState<
+    Map<string, ChannelQuotaRecord>
+  >(() => new Map());
+  const [refreshingQuotaChannelIds, setRefreshingQuotaChannelIds] = React.useState<Set<string>>(
+    () => new Set(),
+  );
   const [addToCliProvider, setAddToCliProvider] = React.useState<PluginProviderRow | null>(null);
   const [togglingChannelId, setTogglingChannelId] = React.useState<string | null>(null);
   const [modelsRefreshing, setModelsRefreshing] = React.useState(false);
@@ -235,10 +250,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     } else {
       setLoading(true);
     }
-    const [providersResult, customResult, accountsResult] = await Promise.allSettled([
+    const [providersResult, customResult, accountsResult, quotasResult] = await Promise.allSettled([
       hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
       listCustomChannels(),
       listPluginAccounts(),
+      listCustomChannelQuotas(),
     ]);
 
     let nextPluginError: string | null = null;
@@ -269,6 +285,12 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       // Without account data we cannot tell empty plugin channels from
       // signed-in ones, so keep every plugin row visible.
       setAccountsLoadFailed(true);
+    }
+
+    if (quotasResult.status === 'fulfilled') {
+      setQuotaRecordsByChannelId(new Map(
+        quotasResult.value.map((record) => [record.channelId, record]),
+      ));
     }
 
     if (manual) {
@@ -311,6 +333,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setTransformChannel(null);
     setEndpointsChannel(null);
     setKeysChannel(null);
+    setUsageChannel(null);
     setAddToCliProvider(null);
     setBulkMode(false);
     setSelectedChannelIds(new Set());
@@ -337,6 +360,93 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       setPluginLoadError(formatPluginError(error));
     }
   }, [hasProviderPlugins]);
+
+  const reloadCustomChannelQuotas = React.useCallback(async () => {
+    try {
+      const records = await listCustomChannelQuotas();
+      setQuotaRecordsByChannelId(new Map(
+        records.map((record) => [record.channelId, record]),
+      ));
+    } catch {
+      // Quota snapshots are best-effort; a failed refresh keeps the last view.
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!active) {
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<string>('config-changed', (event) => {
+      if (event.payload === 'custom-channel-quotas') {
+        void reloadCustomChannelQuotas();
+      }
+    }).then((stop) => {
+      if (disposed) {
+        stop();
+      } else {
+        unlisten = stop;
+      }
+    }).catch(() => {
+      // Event bridge is unavailable in browser previews; manual refresh still works.
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [active, reloadCustomChannelQuotas]);
+
+  const handleChannelQuotaChanged = React.useCallback((record: ChannelQuotaRecord) => {
+    setQuotaRecordsByChannelId((current) => {
+      const next = new Map(current);
+      next.set(record.channelId, record);
+      return next;
+    });
+  }, []);
+
+  const handleRefreshChannelQuota = async (channel: CustomChannelView) => {
+    if (refreshingQuotaChannelIds.has(channel.id)) {
+      return;
+    }
+    setRefreshingQuotaChannelIds((current) => {
+      const next = new Set(current);
+      next.add(channel.id);
+      return next;
+    });
+    try {
+      const record = await refreshCustomChannelUsage({ channelId: channel.id });
+      handleChannelQuotaChanged(record);
+      const failedCount = record.entries.filter((entry) => !entry.ok).length;
+      if (failedCount > 0) {
+        message.warning(t('plugins.accounts.quota.refreshPartial', {
+          count: failedCount,
+        }));
+      }
+    } catch (error) {
+      message.error(t('plugins.accounts.quota.refreshFailed', {
+        error: formatPluginError(error),
+      }));
+    } finally {
+      setRefreshingQuotaChannelIds((current) => {
+        const next = new Set(current);
+        next.delete(channel.id);
+        return next;
+      });
+    }
+  };
+
+  const accountsByProvider = React.useMemo(() => {
+    const grouped = new Map<string, PluginAccountSummary[]>();
+    for (const account of accounts) {
+      const list = grouped.get(account.provider) ?? [];
+      list.push(account);
+      grouped.set(account.provider, list);
+    }
+    return grouped;
+  }, [accounts]);
 
   const accountCountByProvider = React.useMemo(() => {
     const counts: Record<string, number> = {};
@@ -584,6 +694,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       visible: columnVisibility.account,
     },
     {
+      key: 'quota',
+      label: t('plugins.accounts.table.quota'),
+      visible: columnVisibility.quota,
+    },
+    {
       key: 'status',
       label: t('plugins.accounts.table.status'),
       visible: columnVisibility.status,
@@ -766,6 +881,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setTransformChannel(keepSavedChannel);
     setEndpointsChannel(keepSavedChannel);
     setKeysChannel(keepSavedChannel);
+    setUsageChannel(keepSavedChannel);
     void onDataChanged();
   };
 
@@ -792,6 +908,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         break;
       case 'keys':
         setKeysChannel(channel);
+        break;
+      case 'usage':
+        setUsageChannel(channel);
         break;
       case 'delete':
         handleDeleteCustomChannel(channel);
@@ -838,6 +957,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       key: 'keys',
       icon: <KeyRound size={14} aria-hidden="true" />,
       label: t('plugins.accounts.custom.menu.keys'),
+    },
+    {
+      key: 'usage',
+      icon: <Wallet size={14} aria-hidden="true" />,
+      label: t('plugins.accounts.custom.menu.usage'),
     },
     { type: 'divider' },
     {
@@ -904,6 +1028,17 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           setKeysChannel((current) => (
             current?.id === channel.id ? null : current
           ));
+          setUsageChannel((current) => (
+            current?.id === channel.id ? null : current
+          ));
+          setQuotaRecordsByChannelId((current) => {
+            if (!current.has(channel.id)) {
+              return current;
+            }
+            const next = new Map(current);
+            next.delete(channel.id);
+            return next;
+          });
           setEditorChannel((current) => {
             if (current?.id === channel.id) {
               setEditorOpen(false);
@@ -1186,6 +1321,127 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     );
   };
 
+  const renderQuotaTooltip = (lines: string[]) => (
+    <div>
+      {lines.map((line, index) => (
+        <div key={`${line}-${index}`}>{line}</div>
+      ))}
+    </div>
+  );
+
+  const renderPluginQuotaCell = (provider: PluginProviderRow) => {
+    const summary = summarizePluginChannelQuota(
+      accountsByProvider.get(provider.id) ?? [],
+      t,
+    );
+    if (summary.level === 'empty' || !summary.primaryText) {
+      return <span className={styles.cellMuted}>—</span>;
+    }
+    const pillClass = summary.level === 'error'
+      ? styles.quotaPillError
+      : summary.level === 'warning'
+        ? styles.quotaPillWarning
+        : '';
+    const pill = (
+      <span className={`${styles.quotaPill} ${pillClass}`}>
+        <span className={styles.quotaPillText}>{summary.primaryText}</span>
+      </span>
+    );
+    return (
+      <>
+        {summary.tooltipLines.length > 0 ? (
+          <Tooltip title={renderQuotaTooltip(summary.tooltipLines)}>{pill}</Tooltip>
+        ) : pill}
+        {summary.secondaryText ? (
+          <span className={styles.quotaSecondaryText}>{summary.secondaryText}</span>
+        ) : null}
+      </>
+    );
+  };
+
+  const renderCustomQuotaCell = (channel: CustomChannelView) => {
+    const usageEnabled = channel.usageQuery?.enabled === true;
+    if (!usageEnabled) {
+      return (
+        <button
+          type="button"
+          className={styles.quotaConfigureButton}
+          aria-label={t('plugins.accounts.custom.menu.usage')}
+          onClick={(event) => {
+            event.stopPropagation();
+            setUsageChannel(channel);
+          }}
+        >
+          <Settings2 size={12} aria-hidden="true" />
+          <span>{t('plugins.accounts.quota.configure')}</span>
+        </button>
+      );
+    }
+    const record = quotaRecordsByChannelId.get(channel.id);
+    const summary = summarizeCustomChannelQuota(record, t);
+    const isRefreshing = refreshingQuotaChannelIds.has(channel.id);
+    const hasSnapshot = summary.entryCount > 0 && summary.primaryText !== '';
+    if (!hasSnapshot) {
+      return (
+        <button
+          type="button"
+          className={styles.quotaActionButton}
+          disabled={isRefreshing}
+          onClick={(event) => {
+            event.stopPropagation();
+            void handleRefreshChannelQuota(channel);
+          }}
+        >
+          <RefreshCw
+            size={12}
+            className={isRefreshing ? styles.spin : undefined}
+            aria-hidden="true"
+          />
+          <span>
+            {isRefreshing
+              ? t('plugins.accounts.quota.querying')
+              : t('plugins.accounts.quota.clickToQuery')}
+          </span>
+        </button>
+      );
+    }
+    const textClass = summary.level === 'error'
+      ? styles.quotaTextError
+      : summary.level === 'warning'
+        ? styles.quotaTextWarning
+        : '';
+    const refreshButton = (
+      <button
+        type="button"
+        className={styles.quotaRefreshButton}
+        disabled={isRefreshing}
+        aria-label={t('plugins.accounts.quota.refreshNamed', { name: channel.name })}
+        onClick={(event) => {
+          event.stopPropagation();
+          void handleRefreshChannelQuota(channel);
+        }}
+      >
+        <span className={styles.quotaTextStack}>
+          <span className={`${styles.quotaPrimaryText} ${textClass}`}>
+            {summary.primaryText}
+          </span>
+          {summary.secondaryText ? (
+            <span className={styles.quotaSecondaryText}>{summary.secondaryText}</span>
+          ) : null}
+        </span>
+        <span className={styles.quotaRefreshIconSlot} aria-hidden="true">
+          <RefreshCw
+            size={12}
+            className={isRefreshing ? styles.spin : styles.quotaRefreshIcon}
+          />
+        </span>
+      </button>
+    );
+    return summary.tooltipLines.length > 0 ? (
+      <Tooltip title={renderQuotaTooltip(summary.tooltipLines)}>{refreshButton}</Tooltip>
+    ) : refreshButton;
+  };
+
   const renderRow = (row: ChannelListRow) => {
     const { provider, customChannel, accountCount } = row;
     const isCustom = Boolean(customChannel);
@@ -1387,6 +1643,14 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                 ) : null}
               </div>
             ) : renderPluginAccountCell(provider, accountCount)}
+          </div>
+        ) : null}
+
+        {columnVisibility.quota ? (
+          <div className={styles.quotaCell}>
+            {customChannel
+              ? renderCustomQuotaCell(customChannel)
+              : renderPluginQuotaCell(provider)}
           </div>
         ) : null}
 
@@ -1824,6 +2088,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               {columnVisibility.account ? (
                 <span>{t('plugins.accounts.table.account')}</span>
               ) : null}
+              {columnVisibility.quota ? (
+                <span>{t('plugins.accounts.table.quota')}</span>
+              ) : null}
               {columnVisibility.status ? (
                 <span>{t('plugins.accounts.table.status')}</span>
               ) : null}
@@ -1954,6 +2221,18 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         open={active && Boolean(keysChannel)}
         channel={keysChannel}
         onClose={() => setKeysChannel(null)}
+        onSaved={handleCustomChannelModalSaved}
+        quotaRecord={keysChannel
+          ? quotaRecordsByChannelId.get(keysChannel.id) ?? null
+          : null}
+        usageEnabled={keysChannel?.usageQuery?.enabled === true}
+        onQuotaChanged={handleChannelQuotaChanged}
+      />
+
+      <CustomChannelUsageModal
+        open={active && Boolean(usageChannel)}
+        channel={usageChannel}
+        onClose={() => setUsageChannel(null)}
         onSaved={handleCustomChannelModalSaved}
       />
 

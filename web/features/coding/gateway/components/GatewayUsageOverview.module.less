@@ -77,6 +77,22 @@
   white-space: nowrap;
 }
 
+.headerEnd {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-left: auto;
+}
+
+.headerActions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
 .requestAndCost {
   display: flex;
   min-width: 0;
@@ -204,6 +220,11 @@
 }
 
 @container (max-width: 520px) {
+  .headerEnd {
+    width: 100%;
+    margin-left: 0;
+  }
+
   .requestAndCost {
     width: 100%;
     margin-left: 0;

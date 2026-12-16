@@ -57,6 +57,8 @@ import {
   subscribeExtensionTaskTriggers,
 } from '../utils/extensionTaskEvents';
 import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
+import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
+import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
 import {
   formatPluginError,
   getPluginTabTitle,
@@ -1331,6 +1333,22 @@ const ExtensionTabFrame: React.FC<ExtensionTabFrameProps> = ({
             );
             if (taskResponse) {
               return taskResponse;
+            }
+            const channelsResponse = await handleExtensionChannelsBridgeRequest(
+              tab.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (channelsResponse) {
+              return channelsResponse;
+            }
+            const gatewayResponse = await handleExtensionGatewayBridgeRequest(
+              tab.pluginId,
+              message.method ?? '',
+              params,
+            );
+            if (gatewayResponse) {
+              return gatewayResponse;
             }
             return { ok: false, error: `unknown bridge method: ${message.method}` };
           }

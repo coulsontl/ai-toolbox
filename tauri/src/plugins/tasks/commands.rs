@@ -201,6 +201,8 @@ pub async fn plugins_task_scripts_preview(
         initial_storage: storage.unwrap_or_default(),
         domains: script.domains.clone(),
         declares_notify: script.declares_notify,
+        declares_channels_quota_write: false,
+        manager: None,
         notify_allowed: script.notify_allowed,
         proxy_url,
         timeout_secs: script.default_timeout_secs,

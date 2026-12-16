@@ -114,6 +114,279 @@ impl Default for BackupFileFilterRule {
     }
 }
 
+/// Current schema version of the persisted gateway dashboard layout.
+pub const GATEWAY_DASHBOARD_LAYOUT_VERSION: u32 = 1;
+/// Maximum number of widgets one dashboard layout may contain.
+pub const MAX_GATEWAY_DASHBOARD_WIDGETS: usize = 32;
+/// Widget kinds the gateway dashboard knows how to render.
+pub const GATEWAY_DASHBOARD_WIDGET_KINDS: [&str; 12] = [
+    "overview",
+    "trend_bar",
+    "trend_line",
+    "trend_stacked_tokens",
+    "trend_composed",
+    "dimension_donut",
+    "dimension_rank_bar",
+    "breakdown_table",
+    "activity_heatmap",
+    "channel_quotas",
+    "plugin_widget",
+    "plugin_panel",
+];
+/// Data sources a dashboard widget may bind to.
+pub const GATEWAY_DASHBOARD_WIDGET_SOURCES: [&str; 7] = [
+    "trends",
+    "providers",
+    "models",
+    "projects",
+    "clis",
+    "heatmap_365d",
+    "channel_quotas",
+];
+/// Metrics a dashboard widget may display.
+pub const GATEWAY_DASHBOARD_WIDGET_METRICS: [&str; 7] = [
+    "tokens",
+    "cost",
+    "requests",
+    "cache_hit_rate",
+    "avg_latency_ms",
+    "success_rate",
+    "sessions",
+];
+/// Secondary metrics supported by composed widgets.
+pub const GATEWAY_DASHBOARD_WIDGET_SECONDARY_METRICS: [&str; 2] = ["cost", "requests"];
+/// Default widget slots a layout widget (or plugin widget) may replace.
+pub const GATEWAY_DASHBOARD_REPLACES_SLOTS: [&str; 4] = ["overview", "trend", "breakdown", "heatmap"];
+
+/// One widget configured on the gateway dashboard's custom canvas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GatewayDashboardWidgetConfig {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// One of [`GATEWAY_DASHBOARD_WIDGET_KINDS`].
+    pub kind: String,
+    /// One of [`GATEWAY_DASHBOARD_WIDGET_SOURCES`].
+    #[serde(default)]
+    pub source: Option<String>,
+    /// One of [`GATEWAY_DASHBOARD_WIDGET_METRICS`].
+    #[serde(default)]
+    pub metric: Option<String>,
+    /// One of [`GATEWAY_DASHBOARD_WIDGET_SECONDARY_METRICS`].
+    #[serde(default)]
+    pub secondary_metric: Option<String>,
+    /// `full` (default) or `half`.
+    pub span: String,
+    #[serde(default)]
+    pub top_n: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default = "default_true")]
+    pub allow_metric_switch: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    /// Optional built-in slot replaced by this widget.
+    #[serde(default)]
+    pub replaces_slot: Option<String>,
+    /// Owning plugin when `kind` is `plugin_widget` or `plugin_panel`.
+    #[serde(default)]
+    pub plugin_id: Option<String>,
+    /// Plugin-declared widget id when `kind` is `plugin_widget` or `plugin_panel`.
+    #[serde(default)]
+    pub widget_id: Option<String>,
+}
+
+impl Default for GatewayDashboardWidgetConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: None,
+            kind: String::new(),
+            source: None,
+            metric: None,
+            secondary_metric: None,
+            span: "full".to_string(),
+            top_n: None,
+            height: None,
+            allow_metric_switch: true,
+            hidden: false,
+            replaces_slot: None,
+            plugin_id: None,
+            widget_id: None,
+        }
+    }
+}
+
+/// User-customized gateway dashboard layout, persisted under
+/// `gateway_dashboard_layout` in the `settings/app` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GatewayDashboardLayout {
+    pub version: u32,
+    pub widgets: Vec<GatewayDashboardWidgetConfig>,
+}
+
+impl Default for GatewayDashboardLayout {
+    fn default() -> Self {
+        default_gateway_dashboard_layout()
+    }
+}
+
+/// The default four-block layout, equivalent to the built-in gateway home page.
+pub fn default_gateway_dashboard_layout() -> GatewayDashboardLayout {
+    GatewayDashboardLayout {
+        version: GATEWAY_DASHBOARD_LAYOUT_VERSION,
+        widgets: vec![
+            GatewayDashboardWidgetConfig {
+                id: "overview".to_string(),
+                kind: "overview".to_string(),
+                span: "full".to_string(),
+                replaces_slot: Some("overview".to_string()),
+                ..GatewayDashboardWidgetConfig::default()
+            },
+            GatewayDashboardWidgetConfig {
+                id: "trend".to_string(),
+                kind: "trend_bar".to_string(),
+                source: Some("trends".to_string()),
+                metric: Some("tokens".to_string()),
+                span: "full".to_string(),
+                allow_metric_switch: true,
+                replaces_slot: Some("trend".to_string()),
+                ..GatewayDashboardWidgetConfig::default()
+            },
+            GatewayDashboardWidgetConfig {
+                id: "breakdown".to_string(),
+                kind: "breakdown_table".to_string(),
+                span: "full".to_string(),
+                replaces_slot: Some("breakdown".to_string()),
+                ..GatewayDashboardWidgetConfig::default()
+            },
+            GatewayDashboardWidgetConfig {
+                id: "heatmap".to_string(),
+                kind: "activity_heatmap".to_string(),
+                source: Some("heatmap_365d".to_string()),
+                metric: Some("tokens".to_string()),
+                span: "full".to_string(),
+                allow_metric_switch: true,
+                replaces_slot: Some("heatmap".to_string()),
+                ..GatewayDashboardWidgetConfig::default()
+            },
+        ],
+    }
+}
+
+fn normalize_optional_widget_enum(
+    value: &mut Option<String>,
+    allowed: &[&str],
+    field: &str,
+    widget_id: &str,
+) -> Result<(), String> {
+    let Some(raw) = value.as_deref() else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        *value = None;
+        return Ok(());
+    }
+    if !allowed.contains(&trimmed) {
+        return Err(format!(
+            "Gateway dashboard widget '{widget_id}' has invalid {field} '{trimmed}'"
+        ));
+    }
+    *value = Some(trimmed.to_string());
+    Ok(())
+}
+
+/// Validate and normalize a dashboard layout: enforce the widget cap, reject
+/// empty/duplicate ids and illegal `kind`/`span`/enum values, clamp numeric
+/// fields to their supported ranges and normalize optional strings.
+pub fn normalize_gateway_dashboard_layout(
+    mut layout: GatewayDashboardLayout,
+) -> Result<GatewayDashboardLayout, String> {
+    if layout.widgets.len() > MAX_GATEWAY_DASHBOARD_WIDGETS {
+        return Err(format!(
+            "Gateway dashboard layout supports at most {MAX_GATEWAY_DASHBOARD_WIDGETS} widgets"
+        ));
+    }
+    layout.version = GATEWAY_DASHBOARD_LAYOUT_VERSION;
+    let mut seen_ids = std::collections::HashSet::new();
+    for widget in &mut layout.widgets {
+        let id = widget.id.trim().to_string();
+        if id.is_empty() {
+            return Err("Gateway dashboard widget id cannot be empty".to_string());
+        }
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!("Duplicate gateway dashboard widget id '{id}'"));
+        }
+        widget.id = id.clone();
+
+        widget.title = widget
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string);
+
+        let kind = widget.kind.trim().to_string();
+        if !GATEWAY_DASHBOARD_WIDGET_KINDS.contains(&kind.as_str()) {
+            return Err(format!(
+                "Gateway dashboard widget '{id}' has invalid kind '{kind}'"
+            ));
+        }
+        widget.kind = kind;
+
+        let span = widget.span.trim().to_string();
+        if !matches!(span.as_str(), "full" | "half") {
+            return Err(format!(
+                "Gateway dashboard widget '{id}' has invalid span '{span}' (expected 'full' or 'half')"
+            ));
+        }
+        widget.span = span;
+
+        normalize_optional_widget_enum(
+            &mut widget.source,
+            &GATEWAY_DASHBOARD_WIDGET_SOURCES,
+            "source",
+            &id,
+        )?;
+        normalize_optional_widget_enum(
+            &mut widget.metric,
+            &GATEWAY_DASHBOARD_WIDGET_METRICS,
+            "metric",
+            &id,
+        )?;
+        normalize_optional_widget_enum(
+            &mut widget.secondary_metric,
+            &GATEWAY_DASHBOARD_WIDGET_SECONDARY_METRICS,
+            "secondaryMetric",
+            &id,
+        )?;
+        normalize_optional_widget_enum(
+            &mut widget.replaces_slot,
+            &GATEWAY_DASHBOARD_REPLACES_SLOTS,
+            "replacesSlot",
+            &id,
+        )?;
+
+        if let Some(top_n) = widget.top_n {
+            widget.top_n = Some(top_n.clamp(3, 20));
+        }
+        if let Some(height) = widget.height {
+            widget.height = Some(height.clamp(120, 960));
+        }
+        for field in [&mut widget.plugin_id, &mut widget.widget_id] {
+            *field = field
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
+    }
+    Ok(layout)
+}
+
 /// The gateway statistics page's time-range selection, persisted so the tray
 /// usage block can follow the same window.
 ///
@@ -359,6 +632,11 @@ pub struct AppSettings {
     /// Gateway statistics page time range, mirrored into the tray usage block.
     #[serde(default)]
     pub gateway_usage_range: GatewayUsageRangeSelection,
+    /// User-customized gateway dashboard canvas layout. Dedicated commands own
+    /// writes (`save_gateway_dashboard_layout` / `reset_gateway_dashboard_layout`);
+    /// a full `save_settings` preserves the stored value.
+    #[serde(default = "default_gateway_dashboard_layout")]
+    pub gateway_dashboard_layout: GatewayDashboardLayout,
 }
 
 /// Combined read model for the provider list UI: per-module sort preference,
@@ -455,8 +733,14 @@ impl Default for AppSettings {
             provider_last_used: HashMap::new(),
             provider_view_modes: HashMap::new(),
             gateway_usage_range: GatewayUsageRangeSelection::default(),
+            gateway_dashboard_layout: default_gateway_dashboard_layout(),
         }
     }
+}
+
+/// Serde default for boolean flags that default to enabled.
+fn default_true() -> bool {
+    true
 }
 
 /// Default for `antigravity_process_restart_mode`: only report running

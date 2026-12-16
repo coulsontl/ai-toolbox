@@ -1,6 +1,7 @@
 use super::store;
 use super::types::{
-    AppSettings, BackupFileFilterPathOption, GatewayUsageRangeSelection, SessionDetailFilters,
+    AppSettings, BackupFileFilterPathOption, GatewayDashboardLayout, GatewayUsageRangeSelection,
+    SessionDetailFilters,
 };
 #[cfg(feature = "desktop")]
 use crate::auto_launch;
@@ -69,6 +70,34 @@ pub async fn save_gateway_usage_range(
         log::warn!("Failed to refresh tray after saving gateway usage range: {err}");
     }
     Ok(())
+}
+
+/// Read the persisted gateway dashboard canvas layout. Rows written before the
+/// field existed read back as the default four-block layout.
+#[ai_toolbox_rpc_macros::command]
+pub async fn get_gateway_dashboard_layout(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+) -> Result<GatewayDashboardLayout, String> {
+    Ok(store::load_settings_from_sqlite_state(&sqlite_state)?.gateway_dashboard_layout)
+}
+
+/// Validate, normalize and persist only the `gateway_dashboard_layout` key.
+/// Returns the normalized layout so the caller can mirror clamped values.
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_gateway_dashboard_layout(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    layout: GatewayDashboardLayout,
+) -> Result<GatewayDashboardLayout, String> {
+    store::save_gateway_dashboard_layout_to_sqlite_state(&sqlite_state, &layout)
+}
+
+/// Replace the persisted layout with the default four-block layout and return
+/// the default layout.
+#[ai_toolbox_rpc_macros::command]
+pub async fn reset_gateway_dashboard_layout(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+) -> Result<GatewayDashboardLayout, String> {
+    store::reset_gateway_dashboard_layout_to_sqlite_state(&sqlite_state)
 }
 
 /// Read the provider list UI state: per-module sort modes + last-used map.

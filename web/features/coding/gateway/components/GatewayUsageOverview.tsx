@@ -8,9 +8,16 @@ import styles from './GatewayUsageOverview.module.less';
 interface GatewayUsageOverviewProps {
   summary: GatewayUsageSummary | null;
   requestsPerMinute: number | null;
+  title?: string | null;
+  headerActions?: React.ReactNode;
 }
 
-const GatewayUsageOverview: React.FC<GatewayUsageOverviewProps> = ({ summary, requestsPerMinute }) => {
+const GatewayUsageOverview: React.FC<GatewayUsageOverviewProps> = ({
+  summary,
+  requestsPerMinute,
+  title,
+  headerActions,
+}) => {
   const { t, i18n } = useTranslation();
   const cacheHitRate = summary ? calculateCacheHitRate(
     summary.total_input_tokens,
@@ -35,7 +42,9 @@ const GatewayUsageOverview: React.FC<GatewayUsageOverviewProps> = ({ summary, re
         <div className={styles.tokenTotal}>
           <span className={styles.tokenIcon}><Zap size={20} aria-hidden="true" /></span>
           <div className={styles.tokenTotalContent}>
-            <span className={styles.label}>{t('gateway.page.statistics.summaryTokens')}</span>
+            <span className={styles.label}>
+              {title?.trim() || t('gateway.page.statistics.summaryTokens')}
+            </span>
             <div className={styles.tokenTotalValues}>
               <strong className={styles.tokenTotalValue}>{formatInteger(summary?.total_tokens)}</strong>
               {summary && summary.total_tokens >= 1000 ? (
@@ -50,28 +59,31 @@ const GatewayUsageOverview: React.FC<GatewayUsageOverviewProps> = ({ summary, re
           </div>
         </div>
 
-        <div className={styles.requestAndCost}>
-          <div className={styles.rateSummary} title={t('gateway.page.requestRateHint')}>
-            <span className={styles.metricLabel}>
-              <Gauge size={14} aria-hidden="true" />
-              {t('gateway.page.rpm')}
-            </span>
-            <strong className={styles.summaryValue}>{requestRate}</strong>
+        <div className={styles.headerEnd}>
+          <div className={styles.requestAndCost}>
+            <div className={styles.rateSummary} title={t('gateway.page.requestRateHint')}>
+              <span className={styles.metricLabel}>
+                <Gauge size={14} aria-hidden="true" />
+                {t('gateway.page.rpm')}
+              </span>
+              <strong className={styles.summaryValue}>{requestRate}</strong>
+            </div>
+            <div className={styles.requestSummary} title={t('gateway.page.requests.nativeUsage.granularityHint')}>
+              <span className={styles.metricLabel}>
+                <Activity size={14} aria-hidden="true" />
+                {t('gateway.page.statistics.summaryRequests')}
+              </span>
+              <strong className={styles.summaryValue}>{formatInteger(summary?.total_requests)}</strong>
+            </div>
+            <div className={styles.costSummary}>
+              <span className={styles.metricLabel}>
+                <CircleDollarSign size={14} aria-hidden="true" />
+                {t('gateway.page.statistics.summaryCost')}
+              </span>
+              <strong className={styles.summaryValue}>{summary ? formatUsd(summary.total_cost_usd, 2) : '-'}</strong>
+            </div>
           </div>
-          <div className={styles.requestSummary} title={t('gateway.page.requests.nativeUsage.granularityHint')}>
-            <span className={styles.metricLabel}>
-              <Activity size={14} aria-hidden="true" />
-              {t('gateway.page.statistics.summaryRequests')}
-            </span>
-            <strong className={styles.summaryValue}>{formatInteger(summary?.total_requests)}</strong>
-          </div>
-          <div className={styles.costSummary}>
-            <span className={styles.metricLabel}>
-              <CircleDollarSign size={14} aria-hidden="true" />
-              {t('gateway.page.statistics.summaryCost')}
-            </span>
-            <strong className={styles.summaryValue}>{summary ? formatUsd(summary.total_cost_usd, 2) : '-'}</strong>
-          </div>
+          {headerActions ? <div className={styles.headerActions}>{headerActions}</div> : null}
         </div>
       </div>
 

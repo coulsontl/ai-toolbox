@@ -2961,6 +2961,7 @@ mod tests {
                 auto_sync_model_pattern: None,
                 enabled: None,
                 remark: None,
+                usage_query: None,
             },
         )
         .expect("create custom channel")

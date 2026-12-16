@@ -5,6 +5,147 @@
   gap: 16px;
 }
 
+/* Custom canvas: full-width widgets span both columns, half widgets share one
+   row on wide windows and stack in a single column on narrow ones. */
+.canvasGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.canvasItemFull {
+  min-width: 0;
+  grid-column: 1 / -1;
+}
+
+.canvasItemHalf {
+  min-width: 0;
+  grid-column: span 1;
+}
+
+.canvasEmpty {
+  display: flex;
+  min-width: 0;
+  grid-column: 1 / -1;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 32px 20px;
+  border: 1px dashed var(--color-border);
+  border-radius: 16px;
+  background: var(--color-bg-container);
+}
+
+.canvasEmptyText {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.canvasEmptyTitle {
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.canvasEmptyAction {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: 6px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    border-color: var(--ant-color-primary);
+    background: var(--color-bg-hover);
+    color: var(--ant-color-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+.overviewWidget {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.widgetActions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+}
+
+.widgetActionButton {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    border-color: var(--color-border-secondary);
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary);
+    outline-offset: 1px;
+  }
+}
+
+.panelHeaderEnd {
+  display: inline-flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 900px) {
+  .canvasGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .canvasItemHalf {
+    grid-column: 1 / -1;
+  }
+}
+
 .usageNote {
   margin: 0;
   color: var(--color-text-tertiary);
@@ -479,7 +620,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .refreshButton,
-  .spin {
+  .spin,
+  .canvasEmptyAction,
+  .widgetActionButton {
     transition: none;
     animation: none;
   }

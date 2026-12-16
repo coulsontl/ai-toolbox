@@ -366,9 +366,14 @@ aitoolbox channel delete <id>
 aitoolbox channel fetch-models <id>
 aitoolbox channel detect-endpoints <id> [--model <MODEL_ID>]
 aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
+aitoolbox channel usage-templates
+aitoolbox channel quotas
+aitoolbox channel usage-config <id> --json-body <path|JSON|-> [--file <path|->]
+aitoolbox channel refresh-usage <id> [--key-ref <KEY_REF>]
+aitoolbox channel detect-usage <id>
 ```
 
-- `channel list` / `channel get` 是 L0，返回的记录**不含**明文 `apiKeys` / `disabledApiKeys`，只有 `hasApiKey`、`apiKeyPreview`、`keyCount`、`apiKeyPreviews`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy`、`tags` 和 `referencedRouteCount`。`headerOverrides` 中 `set` 了鉴权头（`Authorization`、`X-Api-Key`、`Cookie` 等）的 `value` 一律显示为 `***`。
+- `channel list` / `channel get` 是 L0，返回的记录**不含**明文 `apiKeys` / `disabledApiKeys`，只有 `hasApiKey`、`apiKeyPreview`、`keyCount`、`apiKeyPreviews`、`disabledKeyCount`、`disabledApiKeyPreviews`、`keyStrategy`、`tags` 和 `referencedRouteCount`。`headerOverrides` 中 `set` 了鉴权头（`Authorization`、`X-Api-Key`、`Cookie` 等）的 `value` 一律显示为 `***`。若渠道配置了用量查询，记录还会带脱敏后的 `usageQuery`（只有 `hasOverrideApiKey` / `overrideApiKeyPreview` / `hasAccessToken` / `accessTokenPreview` 等布尔与掩码字段，`pathConfig.headers` 中鉴权命名（`Authorization`、`X-Api-Key`、`X-Key`、`Cookie` 等）的 `value` 一律为 `***`；`{{apiKey}}` / `{{accessToken}}` 占位符保留）。
 - **API Key 只走 `--api-key-env` 或 `--api-key-stdin`**，或放在 `--json-body` 里；不要写进 argv。创建时也可以在 JSON 里给 `apiKeys` 字符串数组，后端会 trim、去空后用换行拼成初始 Key 列表。`--name/--protocol/--base-url/...` 覆盖 `--json-body` 的同名字段。
 - `channel create` / `channel update` 是 L1。更新是局部合并，省略 `apiKey` / `apiKeys` 保留已存 Key；`disabledApiKeys` 只能是最终 Key 列表的子集，不能把全部 Key 停用。任何凭据字段或 `headerOverrides[].value` 含 `***` 都会在授权前 400 拒绝——要保持原 Key 就省略字段，不要回传掩码。
 - `channel create` / `channel update` 的标签用 `--tag <tag>`（可重复）设置或整体替换，`--clear-tags` 清空（与 `--tag` 互斥），也可在 `--json-body` 里用 `tags` 字符串数组提交。省略 `tags` 时创建默认空、更新保留原值；传 `[]` 清空。标签会 trim、去空、去重保序，单标签最多 40 字符、最多 32 个，非字符串数组/元素非字符串/超限都在授权前 400。人类可读摘要以 `tags=a,b` 显示非空标签。
@@ -376,6 +381,10 @@ aitoolbox channel test <id> --model <MODEL_ID> [--api-id <VENDOR_MODEL_ID>]
 - `channel detect-endpoints <id>` 是 L0 只读探测：用渠道**已存储**的 baseUrl / Key（以及已配置的 `endpoints` 覆盖）并行请求 4 种协议，返回 `{ "endpoints": [{ "protocol", "supported", "statusCode", "reason" }] }`，`reason` 为 `supported` / `not_found` / `auth_error` / `rate_limited` / `server_error` / `unreachable` / `invalid_request`。`--model` 可选，用于指定探测模型；不传时按协议家族从渠道模型或内置默认值选择。请求体只接受 `{}` 或 `{ "model": "..." }`，未知字段、非字符串 `model` 或传入 `baseUrl` / `apiKey` 覆盖会在执行前 400。探测不会写数据库，也不会触发写授权弹窗。
 - `channel delete` 是 L2；审批摘要与返回值都会带 `referencedRouteCount`，删除前先确认没有模型路由引用它。
 - `channel fetch-models` / `channel test` 是 L0，只使用**已存储**的 baseUrl 与 Key；请求体里传 `baseUrl` 或 `apiKey` 会 400，防止用本机凭据探测任意地址。`test` 的 `--api-id` 用于公开 id 与厂商 id 不同时指定上游模型。
+- `channel usage-templates` / `channel quotas` 是 L0 只读：分别返回内置用量查询模板元数据（`id` / `category` / `label` / `description` / `accountScope` / `requiresAccessToken` / `requiresUserId` / `defaultHosts`）与本机缓存的额度快照（按渠道分组，`entries[].keyRef` 是 Key 的 SHA-256 前 16 位或 `__account__`，`keyPreview` 是掩码，`source` 为 `builtin` / `path` / `plugin`）。缓存文件 `<data-dir>/plugins/custom-channel-quotas.json` **不进备份**，可随时重建。
+- `channel usage-config <id>` 是 L1（`plugin.custom_channel.usage_config`），`PUT /v1/plugins/custom-channels/:id/usage-config`。body 为用量查询配置的局部补丁（camelCase：`enabled`、`mode`（`builtin` | `path`）、`templateId`、`baseUrl`、`apiKey`、`accessToken`、`userId`、`pathConfig`（`url` / `method` / `headers` / `body` / `extractExpr`）、`timeoutSecs`（2–30，0 回落 10）、`autoRefreshMinutes`（上限 1440））；省略字段保留已存值（包括已存凭据），`apiKey` / `accessToken` 传空串清除。`apiKey` / `accessToken` 或 `pathConfig.headers` 中鉴权命名的值含 `***` 会在授权前 400；空对象、只有未知字段、非对象或类型错误同样在授权前 400。`--json-body` 接受文件路径、内联 JSON（以 `{` 开头）或 `-`（stdin），`--file` 是互斥的文件别名。响应是脱敏后的渠道视图（同 `channel get`，含 `usageQuery`）。
+- `channel refresh-usage <id> [--key-ref <KEY_REF>]` 是 L0：`POST /v1/plugins/custom-channels/:id/refresh-usage`，只用已存配置与凭据向用量端点查询并更新本机额度缓存，不修改渠道配置、不弹授权。可选 `--key-ref` 只刷新单个 Key（16 位 hex SHA-256 前缀）或 `__account__`（账号级模板）；不传时刷新全部启用 Key。请求体只允许 `{}` 或 `{ "keyRef": "..." }`，未知字段或非字符串 `keyRef` 返回 400；渠道不存在返回 404。
+- `channel detect-usage <id>` 是 L0：`POST /v1/plugins/custom-channels/:id/detect-usage`，只使用渠道已存 baseUrl / Key 与已存 `usageQuery` 覆盖探测可能的用量模板（官方 host 与本地/回环 host 直接跳过，不发请求、不写数据库）。返回 `{ matched, templateId, reason, template, baseUrl, origin, preview }`，`reason` 为 `official_host` / `local_host_skipped` / `no_api_key` / `invalid_base_url` / `probe_sub2api` / `probe_newapi` / `not_detected` / `client_error`。请求体允许 `null` 或对象，但不得包含非空 `baseUrl` / `apiKey` 覆盖（与 `fetch-models` / `test` 同一安全规则，违反在授权前 400）。
 - 把自定义渠道接到 CLI：`aitoolbox plugin link-cli <custom-id> --json-body <path|->`，其中 `providerId` 就是渠道 id、`pluginSpec` 为 `builtin:custom-channel`。渠道必须启用且至少配置一个模型。
 
 ### 2.10 人设（`persona`）
@@ -518,9 +527,9 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test`（只使用已存凭据发起网络探测，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -616,12 +625,17 @@ GET    /v1/plugins/model-router/settings
 PUT    /v1/plugins/model-router/settings
 GET    /v1/plugins/custom-channels
 POST   /v1/plugins/custom-channels
+GET    /v1/plugins/custom-channels/usage-templates
+GET    /v1/plugins/custom-channels/quotas
 GET    /v1/plugins/custom-channels/:id
 PATCH  /v1/plugins/custom-channels/:id
 DELETE /v1/plugins/custom-channels/:id
 POST   /v1/plugins/custom-channels/:id/fetch-models
 POST   /v1/plugins/custom-channels/:id/detect-endpoints
 POST   /v1/plugins/custom-channels/:id/test
+PUT    /v1/plugins/custom-channels/:id/usage-config
+POST   /v1/plugins/custom-channels/:id/refresh-usage
+POST   /v1/plugins/custom-channels/:id/detect-usage
 GET    /v1/plugins/personas
 POST   /v1/plugins/personas
 POST   /v1/plugins/personas/import
@@ -656,6 +670,8 @@ DELETE /v1/plugins/:id?purgeData=true
 `POST /v1/plugins/readers/probe` 的 body 只接受 `pluginId`、`readerId`、可选 `toolKey`、`sourceKind`、`limit`，未知键、空 `pluginId`/`readerId`、只传 `toolKey` 或非正整数 `limit` 都在授权前返回 400；省略 `toolKey`/`sourceKind` 时只做握手探测。提供目标时还必须通过 selector 正则与宿主能力矩阵（`transcript` 仅 `qodercli`/`qodercli_cn`/`claude`/`gemini`；`dynamic_model_labels` 仅 `qodercli`/`qodercli_cn`；动态 `agent:<id>` 仅 `transcript`，且 agent 必须已安装/启用并至少声明一个 `kind: "dir"` 的 session root），并且该 reader 必须**精确声明**该目标（通配不算），不支持的组合同样在授权前 400。`POST /v1/plugins/readers/runtime-probe` 是 L0 只读路由，body 只接受必填的 `runtime`（`node` / `bun`，大小写不敏感）与可选字符串 `path`；未知键、其他 runtime、非字符串 `path` 返回 400，不触发授权。自定义渠道响应永不包含明文 `apiKeys` / `disabledApiKeys`。
 
 `PUT /v1/plugins/providers/:provider/tags` 的 body 只接受 `{ "tags": ["..."] }`：`tags` 必填且必须是字符串数组（空数组清空），缺字段、非数组、元素非字符串或未知顶层键都在授权前返回 400；服务端先用 `normalize_channel_tags` 校验（trim/去重，最多 32 个、每个最多 40 字符），L1，返回 `{ "provider": "...", "tags": [...] }`（归一化后的列表）。
+
+`custom-channels` 下的 `usage-templates` 与 `quotas` 是集合下的固定子路径，先于 `:id` 匹配，不会当成渠道 id；`:id/usage-config`（`PUT`）、`:id/refresh-usage`（`POST`）、`:id/detect-usage`（`POST`）挂在渠道下。`usage-config` 只接受局部补丁字段（至少一个），`apiKey` / `accessToken` / `pathConfig.headers` 敏感值含 `***` 在授权前 400；`refresh-usage` 只接受 `{}` 或 `{ "keyRef": "..." }`；`detect-usage` 只允许 `null` 或对象，拒绝非空 `baseUrl` / `apiKey` 覆盖（与 `fetch-models` 相同）。不存在的渠道返回 404，已知路径上的错误方法返回 405，其它形状返回 404。
 
 所有端点（除 `GET /v1/ping`）都要求 `Authorization: Bearer <token>`，且拒绝带 `Origin` 的浏览器请求；`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
 

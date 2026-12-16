@@ -109,7 +109,8 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         command,
         "get_runtime_capabilities" | "get_startup_recovery" | "exit_app" | "get_settings" |
         "save_settings" | "get_session_detail_filters" | "save_session_detail_filters" | "get_gateway_usage_range" |
-        "save_gateway_usage_range" | "get_provider_list_state" | "save_provider_sort_mode" | "save_provider_view_mode" |
+        "save_gateway_usage_range" | "get_gateway_dashboard_layout" | "save_gateway_dashboard_layout" |
+        "reset_gateway_dashboard_layout" | "get_provider_list_state" | "save_provider_sort_mode" | "save_provider_view_mode" |
         "record_provider_last_used" | "probe_manual_cli_version" | "set_manual_cli_path" | "detect_manual_cli_path" |
         "normalize_backup_custom_entry_path" | "list_backup_file_filter_path_options" | "set_auto_launch" | "get_auto_launch_status" |
         "set_keep_awake" | "restart_app" | "test_proxy_connection" | "backup_database" |
@@ -340,6 +341,9 @@ async fn host_settings(
         "save_session_detail_filters" => invoke_rpc!(crate::settings::__rpc_save_session_detail_filters, app, args),
         "get_gateway_usage_range" => invoke_rpc!(crate::settings::__rpc_get_gateway_usage_range, app, args),
         "save_gateway_usage_range" => invoke_rpc!(crate::settings::__rpc_save_gateway_usage_range, app, args),
+        "get_gateway_dashboard_layout" => invoke_rpc!(crate::settings::__rpc_get_gateway_dashboard_layout, app, args),
+        "save_gateway_dashboard_layout" => invoke_rpc!(crate::settings::__rpc_save_gateway_dashboard_layout, app, args),
+        "reset_gateway_dashboard_layout" => invoke_rpc!(crate::settings::__rpc_reset_gateway_dashboard_layout, app, args),
         "get_provider_list_state" => invoke_rpc!(crate::settings::__rpc_get_provider_list_state, app, args),
         "save_provider_sort_mode" => invoke_rpc!(crate::settings::__rpc_save_provider_sort_mode, app, args),
         "save_provider_view_mode" => invoke_rpc!(crate::settings::__rpc_save_provider_view_mode, app, args),
@@ -518,9 +522,15 @@ async fn plugins(
         "plugins_page_bridge_save_image" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_page_bridge_save_image, app, args),
         "plugins_page_bridge_kv" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_page_bridge_kv, app, args),
         "plugins_page_bridge_files" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_page_bridge_files, app, args),
+        "plugins_page_bridge_channels_list_quotas" => invoke_rpc!(crate::plugins::page_bridge::__rpc_plugins_page_bridge_channels_list_quotas, app, args),
+        "plugins_page_bridge_channels_report_quota" => invoke_rpc!(crate::plugins::page_bridge::__rpc_plugins_page_bridge_channels_report_quota, app, args),
+        "plugins_page_bridge_gateway_stats" => invoke_rpc!(crate::plugins::page_bridge::__rpc_plugins_page_bridge_gateway_stats, app, args),
         "plugins_list_tabs" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_tabs, app, args),
         "plugins_open_tab" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_open_tab, app, args),
         "plugins_close_tab" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_close_tab, app, args),
+        "plugins_list_gateway_widgets" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_gateway_widgets, app, args),
+        "plugins_open_gateway_widget" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_open_gateway_widget, app, args),
+        "plugins_close_gateway_widget" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_close_gateway_widget, app, args),
         "plugins_extension_list_grants" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_extension_list_grants, app, args),
         "plugins_extension_list_declared_roots" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_extension_list_declared_roots, app, args),
         "plugins_extension_approve_declared_root" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_extension_approve_declared_root, app, args),
@@ -566,6 +576,12 @@ async fn plugins(
         "plugins_sync_custom_channel_models" => invoke_rpc!(crate::plugins::custom_channels::__rpc_plugins_sync_custom_channel_models, app, args),
         "plugins_test_custom_channel_model" => invoke_rpc!(crate::plugins::custom_channels::__rpc_plugins_test_custom_channel_model, app, args),
         "plugins_detect_custom_channel_endpoints" => invoke_rpc!(crate::plugins::custom_channels::__rpc_plugins_detect_custom_channel_endpoints, app, args),
+        "plugins_list_custom_channel_usage_templates" => invoke_rpc!(crate::plugins::channel_usage::__rpc_plugins_list_custom_channel_usage_templates, app, args),
+        "plugins_list_custom_channel_quotas" => invoke_rpc!(crate::plugins::channel_usage::__rpc_plugins_list_custom_channel_quotas, app, args),
+        "plugins_save_custom_channel_usage_config" => invoke_rpc!(crate::plugins::channel_usage::__rpc_plugins_save_custom_channel_usage_config, app, args),
+        "plugins_refresh_custom_channel_usage" => invoke_rpc!(crate::plugins::channel_usage::__rpc_plugins_refresh_custom_channel_usage, app, args),
+        "plugins_test_custom_channel_usage" => invoke_rpc!(crate::plugins::channel_usage::__rpc_plugins_test_custom_channel_usage, app, args),
+        "plugins_detect_custom_channel_usage" => invoke_rpc!(crate::plugins::channel_usage::__rpc_plugins_detect_custom_channel_usage, app, args),
         "plugins_test_provider_model" => invoke_rpc!(crate::plugins::provider_test::__rpc_plugins_test_provider_model, app, args),
         "plugins_list_test_runs" => invoke_rpc!(crate::plugins::test_runs::__rpc_plugins_list_test_runs, app, args),
         "plugins_model_routes_upsert" => invoke_rpc!(crate::plugins::model_router::__rpc_plugins_model_routes_upsert, app, args),

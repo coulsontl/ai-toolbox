@@ -14,20 +14,26 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::db::SqliteDbState;
+use crate::host::{AppHandle, Emitter, State};
 
+use super::bun_host::auth::{self as plugin_auth, PluginAccountSummary};
+use super::channel_usage::cache as usage_cache;
+use super::channel_usage::types::{ChannelKeyQuotaSnapshot, ChannelQuotaRecord};
+use super::custom_channels;
 use super::installer;
 use super::page_server::PluginPageServer;
 use super::paths::PluginPaths;
 use super::store;
 use super::types::{
-    InstalledPluginRecord, PluginPageManifest, PluginPageSession, RegisteredPluginPage,
-    RegisteredPluginTab,
+    InstalledPluginRecord, PluginPageManifest, PluginPageSession, RegisteredPluginGatewayWidget,
+    RegisteredPluginPage, RegisteredPluginTab,
 };
-use super::PluginManager;
+use super::{PluginManager, PluginManagerState};
 
 /// Reads a page may be granted. Unknown names are stored but never served.
 pub const PAGE_READS: [&str; 3] = ["usage:summary", "usage:day", "providers:list"];
@@ -115,6 +121,40 @@ pub fn list_registered_tabs(
         }
     }
     Ok(tabs)
+}
+
+/// Every gateway dashboard widget of every enabled plugin.
+pub fn list_registered_gateway_widgets(
+    db: &SqliteDbState,
+    _paths: &PluginPaths,
+) -> Result<Vec<RegisteredPluginGatewayWidget>, String> {
+    let mut widgets = Vec::new();
+    for record in store::list_installed_plugins(db)? {
+        if !record.enabled || record.gateway_widgets.is_empty() {
+            continue;
+        }
+        for widget in &record.gateway_widgets {
+            widgets.push(RegisteredPluginGatewayWidget {
+                plugin_id: record.id.clone(),
+                plugin_name: record.display_name.clone(),
+                package_name: record.package_name.clone(),
+                plugin_version: record.version.clone(),
+                plugin_icon: record.icon.clone(),
+                widget_id: widget.id.clone(),
+                title: if widget.title.trim().is_empty() {
+                    record.display_name.clone()
+                } else {
+                    widget.title.clone()
+                },
+                titles: widget.titles.clone(),
+                replaces: widget.replaces.clone(),
+                default_span: widget.default_span.clone(),
+                default_height: widget.default_height,
+                permissions: record.permissions.clone(),
+            });
+        }
+    }
+    Ok(widgets)
 }
 
 pub(crate) fn read_icon_data_url(plugin_root: &Path, icon_file: &str) -> Option<String> {
@@ -283,6 +323,58 @@ pub fn close_tab(manager: &PluginManager, plugin_id: &str, tab_id: &str) -> Resu
     Ok(())
 }
 
+/// Mint a token for one gateway dashboard widget and return the framed session
+/// description. Widgets are static HTML too: they never carry a plugin service
+/// and live under the `gateway-widget:<id>` token scope.
+pub async fn open_gateway_widget(
+    manager: &PluginManager,
+    plugin_id: &str,
+    widget_id: &str,
+) -> Result<PluginPageSession, String> {
+    let record = load_enabled_page_or_tab_plugin(manager.db(), plugin_id)?;
+    let widget = record
+        .gateway_widgets
+        .iter()
+        .find(|widget| widget.id == widget_id)
+        .ok_or_else(|| format!("Plugin '{plugin_id}' has no gateway widget '{widget_id}'"))?
+        .clone();
+
+    let target = installer::plugin_target_path(manager.paths(), &record);
+    let entry = installer::resolve_page_entry(&target, &widget.entry_file)?;
+    let scope = format!("gateway-widget:{}", widget.id);
+    let token = manager
+        .page_server()
+        .register_page(plugin_id, &scope, &entry, None)?;
+
+    let entry_name = entry
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
+    let url = page_session_url(manager.page_server(), &token, entry_name).await?;
+
+    Ok(PluginPageSession {
+        plugin_id: plugin_id.to_string(),
+        page_id: widget.id,
+        url,
+        service_url: None,
+        options: record.options,
+        permissions: record.permissions,
+        keep_alive: false,
+    })
+}
+
+/// Revoke one gateway widget's token, leaving the plugin's other surfaces alone.
+pub fn close_gateway_widget(
+    manager: &PluginManager,
+    plugin_id: &str,
+    widget_id: &str,
+) -> Result<(), String> {
+    manager
+        .page_server()
+        .revoke_plugin_page(plugin_id, &format!("gateway-widget:{widget_id}"));
+    Ok(())
+}
+
 /// A page's service port: the declared one, unless the user moved it with the
 /// option the package named.
 pub fn resolve_service_port(page: &PluginPageManifest, options: &Value) -> Option<u16> {
@@ -305,10 +397,11 @@ fn parse_port_value(value: &Value) -> Option<u16> {
     u16::try_from(port).ok().filter(|port| *port > 0)
 }
 
-/// An enabled plugin that contributes either a Magpie page or a custom tab.
+/// An enabled plugin that contributes a Magpie page, a custom tab or a gateway
+/// dashboard widget.
 ///
-/// The page bridge's read/options endpoints are shared by both surfaces, so
-/// this loader accepts both; callers that need one shape (for example
+/// The page bridge's read/options endpoints are shared by all surfaces, so
+/// this loader accepts all of them; callers that need one shape (for example
 /// `open_page`) check it themselves.
 fn load_enabled_page_or_tab_plugin(
     db: &SqliteDbState,
@@ -319,8 +412,10 @@ fn load_enabled_page_or_tab_plugin(
     if !record.enabled {
         return Err(format!("Plugin '{plugin_id}' is disabled"));
     }
-    if record.pages.is_empty() && record.tabs.is_empty() {
-        return Err(format!("Plugin '{plugin_id}' has no custom pages or tabs"));
+    if record.pages.is_empty() && record.tabs.is_empty() && record.gateway_widgets.is_empty() {
+        return Err(format!(
+            "Plugin '{plugin_id}' has no custom pages, tabs or gateway widgets"
+        ));
     }
     Ok(record)
 }
@@ -1121,6 +1216,277 @@ fn is_reserved_windows_name(name: &str) -> bool {
                 .all(|character| character.is_ascii_digit()))
 }
 
+/// Permissions for the custom-channel / plugin-account quota surface.
+pub const CHANNELS_QUOTA_READ_PERMISSION: &str = "channels:quota:read";
+pub const CHANNELS_QUOTA_WRITE_PERMISSION: &str = "channels:quota:write";
+
+/// Sanitized quota view returned to plugins. Never contains plaintext keys or
+/// account credentials.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelQuotasBridgeResult {
+    pub plugin_accounts: Vec<PluginAccountSummary>,
+    pub custom_channels: Vec<ChannelQuotaRecord>,
+}
+
+fn require_plugin_permission(
+    db: &SqliteDbState,
+    plugin_id: &str,
+    permission: &str,
+) -> Result<InstalledPluginRecord, String> {
+    let plugin_id = plugin_id.trim();
+    if plugin_id.is_empty() {
+        return Err("Plugin id cannot be empty".to_string());
+    }
+    let plugin = store::get_installed_plugin(db, plugin_id)?
+        .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed"))?;
+    if !plugin.enabled {
+        return Err(format!("Plugin '{plugin_id}' is disabled"));
+    }
+    if !plugin.permissions.iter().any(|item| item == permission) {
+        return Err(format!(
+            "Plugin '{}' does not declare the '{permission}' permission",
+            plugin.display_name
+        ));
+    }
+    Ok(plugin)
+}
+
+/// `channels:quota:read` bridge: merged sanitized snapshots for signed-in
+/// plugin accounts and custom channels with cached quota data.
+pub fn channels_list_quotas(
+    manager: &PluginManagerState,
+    plugin_id: &str,
+) -> Result<ChannelQuotasBridgeResult, String> {
+    let plugin_id = plugin_id.trim();
+    require_plugin_permission(
+        manager.db(),
+        plugin_id,
+        CHANNELS_QUOTA_READ_PERMISSION,
+    )?;
+    let plugin_accounts = plugin_auth::list_accounts(manager.db(), manager.paths())?;
+    let custom_channels =
+        super::channel_usage::list_quotas_for_existing_channels(manager)?;
+    Ok(ChannelQuotasBridgeResult {
+        plugin_accounts,
+        custom_channels,
+    })
+}
+
+/// `channels:quota:write` bridge: validate and store one plugin-reported
+/// quota snapshot for an existing custom channel. The stored source is always
+/// `"plugin"` with this plugin's id; payload `source` fields are ignored.
+pub fn channels_report_quota(
+    manager: &PluginManagerState,
+    plugin_id: &str,
+    channel_id: &str,
+    payload: &Value,
+) -> Result<ChannelKeyQuotaSnapshot, String> {
+    let plugin_id = plugin_id.trim();
+    require_plugin_permission(
+        manager.db(),
+        plugin_id,
+        CHANNELS_QUOTA_WRITE_PERMISSION,
+    )?;
+    let channel_id = channel_id.trim();
+    if channel_id.is_empty() {
+        return Err("Custom channel id cannot be empty".to_string());
+    }
+    if custom_channels::get_custom_channel_record(manager.db(), channel_id)?.is_none() {
+        return Err(format!("Custom channel '{channel_id}' was not found"));
+    }
+    usage_cache::record_plugin_report(
+        manager.paths(),
+        plugin_id,
+        channel_id,
+        payload,
+        Utc::now(),
+    )
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_page_bridge_channels_list_quotas(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+) -> Result<ChannelQuotasBridgeResult, String> {
+    channels_list_quotas(manager.inner(), &plugin_id)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_page_bridge_channels_report_quota<R: crate::host::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    channel_id: String,
+    payload: Value,
+) -> Result<ChannelKeyQuotaSnapshot, String> {
+    let snapshot = channels_report_quota(manager.inner(), &plugin_id, &channel_id, &payload)?;
+    let _ = app.emit("config-changed", "custom-channel-quotas");
+    Ok(snapshot)
+}
+
+/// Permission for the read-only gateway statistics bridge.
+pub const GATEWAY_STATS_READ_PERMISSION: &str = "gateway:stats:read";
+
+struct GatewayStatsParams {
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    cli_key: Option<crate::coding::proxy_gateway::types::GatewayUsageToolFilter>,
+}
+
+fn param_i64(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().filter(|number| number.is_finite()).map(|number| number as i64))
+}
+
+fn parse_gateway_stats_params(params: Option<&Value>) -> Result<GatewayStatsParams, String> {
+    let object = match params {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(object)) => Some(object),
+        Some(_) => return Err("Gateway stats params must be a JSON object".to_string()),
+    };
+    let get = |camel: &str, snake: &str| {
+        object.and_then(|object| object.get(camel).or_else(|| object.get(snake)))
+    };
+    let start_date = param_i64(get("startDate", "start_date"));
+    let end_date = param_i64(get("endDate", "end_date"));
+    let cli_key = match get("cliKey", "cli_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(
+            serde_json::from_value::<crate::coding::proxy_gateway::types::GatewayUsageToolFilter>(
+                Value::String(raw.to_string()),
+            )
+            .map_err(|error| format!("Invalid cliKey: {error}"))?,
+        ),
+        None => None,
+    };
+    Ok(GatewayStatsParams {
+        start_date,
+        end_date,
+        cli_key,
+    })
+}
+
+fn gateway_stats_value<T: Serialize>(value: T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| format!("Failed to serialize gateway stats: {error}"))
+}
+
+/// Read-only gateway statistics bridge (`gateway:stats:read`).
+///
+/// Every action calls the exact `proxy_gateway::usage_stats` functions used by
+/// the gateway home page so the widget reads the same numbers, filters and
+/// session-usage toggle as the built-in statistics page.
+pub fn gateway_stats_query(
+    manager: &PluginManagerState,
+    plugin_id: &str,
+    action: &str,
+    params: Option<&Value>,
+) -> Result<Value, String> {
+    let plugin_id = plugin_id.trim();
+    require_plugin_permission(manager.db(), plugin_id, GATEWAY_STATS_READ_PERMISSION)?;
+    let db = manager.db();
+    let include_session = crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state(
+        db,
+    )?
+    .session_usage_enabled;
+
+    match action.trim() {
+        "summary" => {
+            let params = parse_gateway_stats_params(params)?;
+            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::usage_summary(
+                db,
+                params.start_date,
+                params.end_date,
+                params.cli_key.as_ref(),
+                include_session,
+            )?)
+        }
+        "trends" => {
+            let params = parse_gateway_stats_params(params)?;
+            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::usage_trends(
+                db,
+                params.start_date,
+                params.end_date,
+                params.cli_key.as_ref(),
+                include_session,
+            )?)
+        }
+        "providerStats" => {
+            let params = parse_gateway_stats_params(params)?;
+            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::provider_stats(
+                db,
+                params.start_date,
+                params.end_date,
+                params.cli_key.as_ref(),
+                include_session,
+            )?)
+        }
+        "modelStats" => {
+            let params = parse_gateway_stats_params(params)?;
+            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::model_stats(
+                db,
+                params.start_date,
+                params.end_date,
+                params.cli_key.as_ref(),
+                include_session,
+            )?)
+        }
+        "projectStats" => {
+            let params = parse_gateway_stats_params(params)?;
+            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::project_stats(
+                db,
+                params.start_date,
+                params.end_date,
+                params.cli_key.as_ref(),
+                include_session,
+            )?)
+        }
+        "summaryByCli" => {
+            let params = parse_gateway_stats_params(params)?;
+            gateway_stats_value(
+                crate::coding::proxy_gateway::usage_stats::usage_summary_by_cli(
+                    db,
+                    params.start_date,
+                    params.end_date,
+                    include_session,
+                )?,
+            )
+        }
+        "tools" => {
+            let agents = crate::plugins::agent_commands::active_agents(manager)?;
+            let dynamic = crate::coding::proxy_gateway::usage_stats::list_dynamic_usage_tools(
+                db,
+                &agents,
+                include_session,
+            )?;
+            let built_in = crate::coding::proxy_gateway::types::GatewayUsageTool::all()
+                .into_iter()
+                .map(|tool| tool.as_str().to_string())
+                .collect::<Vec<_>>();
+            Ok(json!({
+                "builtIn": built_in,
+                "dynamic": dynamic,
+            }))
+        }
+        other => Err(format!("Unsupported gateway stats action '{other}'")),
+    }
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_page_bridge_gateway_stats(
+    manager: State<'_, PluginManagerState>,
+    plugin_id: String,
+    action: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    gateway_stats_query(manager.inner(), &plugin_id, &action, params.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,5 +1969,442 @@ mod tests {
         close_tab(&manager, "tab-demo", "board").unwrap();
         let reopened = open_tab(&manager, "tab-demo", "board").await.unwrap();
         assert_ne!(reopened.url, session.url);
+    }
+
+    fn gateway_widget_plugin(db: &SqliteDbState, id: &str, permissions: Vec<String>, enabled: bool) {
+        store::upsert_installed_plugin(
+            db,
+            &InstalledPluginRecord {
+                id: id.to_string(),
+                package_name: id.to_string(),
+                display_name: "Widget Demo".to_string(),
+                version: "3.0.0".to_string(),
+                kind: PluginKind::Extension,
+                enabled,
+                source_type: "local".to_string(),
+                gateway_widgets: vec![crate::plugins::types::PluginGatewayWidgetManifest {
+                    id: "usage-card".to_string(),
+                    title: "Usage".to_string(),
+                    titles: std::collections::HashMap::from([("zh".to_string(), "用量".to_string())]),
+                    entry_file: "widget/index.html".to_string(),
+                    replaces: vec!["trend".to_string()],
+                    default_span: "half".to_string(),
+                    default_height: 240,
+                }],
+                permissions,
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn insert_usage_rows(db: &SqliteDbState) {
+        db.with_conn(|conn| {
+            let now = Local::now().timestamp();
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_cost_usd,
+                    status_code, created_at, usage_request_count, latency_ms, data_source,
+                    session_id, project_path
+                ) VALUES (
+                    'req-proxy', 'provider-alpha', 'claude', 'model-alpha', 100, 50,
+                    10, 5, '0.25', 200, ?1, 1, 90, 'proxy', 'sess-1', '/work/alpha'
+                )",
+                [now],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())?;
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_cost_usd,
+                    status_code, created_at, usage_request_count, latency_ms, data_source,
+                    session_id, project_path
+                ) VALUES (
+                    'req-session', 'provider-beta', 'codex', 'model-beta', 40, 20,
+                    0, 0, '0.10', 200, ?1, 1, 0, 'session', 'sess-2', '/work/beta'
+                )",
+                [now],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn gateway_stats_bridge_requires_the_declared_permission() {
+        let (manager, _root) = test_manager();
+        gateway_widget_plugin(manager.db(), "widget-demo", vec!["usage:summary".to_string()], true);
+
+        let error = gateway_stats_query(&manager, "widget-demo", "summary", None).unwrap_err();
+        assert!(error.contains("gateway:stats:read"), "{error}");
+        let error = gateway_stats_query(&manager, "missing", "summary", None).unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+
+        gateway_widget_plugin(
+            manager.db(),
+            "disabled-widget",
+            vec![GATEWAY_STATS_READ_PERMISSION.to_string()],
+            false,
+        );
+        let error = gateway_stats_query(&manager, "disabled-widget", "summary", None).unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+
+        gateway_widget_plugin(
+            manager.db(),
+            "stats-widget",
+            vec![GATEWAY_STATS_READ_PERMISSION.to_string()],
+            true,
+        );
+        let error = gateway_stats_query(&manager, "stats-widget", "secrets", None).unwrap_err();
+        assert!(error.contains("Unsupported gateway stats action"), "{error}");
+    }
+
+    #[test]
+    fn gateway_stats_bridge_reads_the_same_rows_as_the_gateway_page() {
+        use crate::coding::proxy_gateway::{types::GatewayUsageToolFilter, usage_stats};
+
+        let (manager, _root) = test_manager();
+        gateway_widget_plugin(
+            manager.db(),
+            "stats-widget",
+            vec![GATEWAY_STATS_READ_PERMISSION.to_string()],
+            true,
+        );
+        insert_usage_rows(manager.db());
+        let db = manager.db();
+        let canonical = |value: Value| {
+            let mut items = value.as_array().cloned().unwrap_or_default();
+            items.sort_by_key(|item| item.to_string());
+            Value::Array(items)
+        };
+
+        let summary = gateway_stats_query(&manager, "stats-widget", "summary", None).unwrap();
+        let direct = usage_stats::usage_summary(db, None, None, None, true).unwrap();
+        assert_eq!(summary, serde_json::to_value(&direct).unwrap());
+        assert_eq!(summary["total_requests"], 2);
+        assert_eq!(summary["total_tokens"], 225);
+
+        // Filters map onto the same arguments the gateway commands use.
+        let filtered = gateway_stats_query(
+            &manager,
+            "stats-widget",
+            "summary",
+            Some(&json!({ "cliKey": "claude" })),
+        )
+        .unwrap();
+        let filter = GatewayUsageToolFilter::BuiltIn(
+            crate::coding::proxy_gateway::types::GatewayUsageTool::Claude,
+        );
+        assert_eq!(
+            filtered,
+            serde_json::to_value(
+                usage_stats::usage_summary(db, None, None, Some(&filter), true).unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(filtered["total_requests"], 1);
+
+        let invalid = gateway_stats_query(
+            &manager,
+            "stats-widget",
+            "summary",
+            Some(&json!({ "cliKey": "not-a-tool" })),
+        )
+        .unwrap_err();
+        assert!(invalid.contains("Invalid cliKey"), "{invalid}");
+
+        let trends = gateway_stats_query(&manager, "stats-widget", "trends", None).unwrap();
+        assert_eq!(
+            canonical(trends.clone()),
+            canonical(
+                serde_json::to_value(usage_stats::usage_trends(db, None, None, None, true).unwrap())
+                    .unwrap()
+            )
+        );
+        assert_eq!(trends.as_array().unwrap().len(), 1);
+
+        let providers =
+            gateway_stats_query(&manager, "stats-widget", "providerStats", None).unwrap();
+        assert_eq!(
+            canonical(providers.clone()),
+            canonical(
+                serde_json::to_value(
+                    usage_stats::provider_stats(db, None, None, None, true).unwrap()
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(providers.as_array().unwrap().len(), 2);
+
+        let models = gateway_stats_query(&manager, "stats-widget", "modelStats", None).unwrap();
+        assert_eq!(
+            canonical(models.clone()),
+            canonical(
+                serde_json::to_value(
+                    usage_stats::model_stats(db, None, None, None, true).unwrap()
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(models.as_array().unwrap().len(), 2);
+
+        let projects =
+            gateway_stats_query(&manager, "stats-widget", "projectStats", None).unwrap();
+        assert_eq!(
+            canonical(projects.clone()),
+            canonical(
+                serde_json::to_value(
+                    usage_stats::project_stats(db, None, None, None, true).unwrap()
+                )
+                .unwrap()
+            )
+        );
+        let project_paths = projects
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["project_path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(project_paths.contains(&"/work/beta".to_string()));
+
+        let by_cli = gateway_stats_query(&manager, "stats-widget", "summaryByCli", None).unwrap();
+        assert_eq!(
+            canonical(by_cli.clone()),
+            canonical(
+                serde_json::to_value(
+                    usage_stats::usage_summary_by_cli(db, None, None, true).unwrap()
+                )
+                .unwrap()
+            )
+        );
+
+        let tools = gateway_stats_query(&manager, "stats-widget", "tools", None).unwrap();
+        let built_in = tools["builtIn"].as_array().unwrap();
+        assert!(built_in.iter().any(|tool| tool == "claude"));
+        assert!(built_in.iter().any(|tool| tool == "agent"));
+        let dynamic = tools["dynamic"].as_array().unwrap();
+        for item in dynamic {
+            assert!(item["key"].as_str().unwrap().starts_with("agent:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_widgets_open_close_and_revoke_like_tabs() {
+        let (manager, root) = test_manager();
+        let plugin_dir = root.path().join("widget-plugin");
+        fs::create_dir_all(plugin_dir.join("widget")).unwrap();
+        fs::write(plugin_dir.join("widget/index.html"), "<html></html>").unwrap();
+        gateway_widget_plugin(
+            manager.db(),
+            "widget-demo",
+            vec![GATEWAY_STATS_READ_PERMISSION.to_string()],
+            true,
+        );
+        let mut record =
+            store::get_installed_plugin(manager.db(), "widget-demo").unwrap().unwrap();
+        record.local_path = plugin_dir.to_string_lossy().to_string();
+        record.source_type = "local".to_string();
+        store::upsert_installed_plugin(manager.db(), &record).unwrap();
+
+        let widgets = list_registered_gateway_widgets(manager.db(), manager.paths()).unwrap();
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(widgets[0].widget_id, "usage-card");
+        assert_eq!(widgets[0].plugin_id, "widget-demo");
+        assert_eq!(widgets[0].title, "Usage");
+        assert_eq!(widgets[0].titles["zh"], "用量");
+        assert_eq!(widgets[0].replaces, vec!["trend"]);
+        assert_eq!(widgets[0].default_span, "half");
+        assert_eq!(widgets[0].default_height, 240);
+
+        let session = open_gateway_widget(&manager, "widget-demo", "usage-card")
+            .await
+            .unwrap();
+        assert_eq!(session.page_id, "usage-card");
+        assert_eq!(session.service_url, None);
+        assert!(!session.keep_alive);
+        assert!(session.url.contains("/_plugin/"));
+        assert!(session.url.ends_with("/index.html"));
+        assert!(open_gateway_widget(&manager, "widget-demo", "missing")
+            .await
+            .is_err());
+        // Widgets do not turn `open_tab` / `open_page` into widget loaders.
+        assert!(open_tab(&manager, "widget-demo", "usage-card").await.is_err());
+        assert!(open_page(&manager, "widget-demo", None).await.is_err());
+
+        close_gateway_widget(&manager, "widget-demo", "usage-card").unwrap();
+        let reopened = open_gateway_widget(&manager, "widget-demo", "usage-card")
+            .await
+            .unwrap();
+        assert_ne!(reopened.url, session.url);
+
+        // The shared page read endpoint accepts a widget-only plugin too.
+        let usage = read_scope(
+            manager.db(),
+            &manager,
+            "widget-demo",
+            "usage:summary",
+            None,
+        );
+        assert!(usage.is_err(), "usage:summary was not declared");
+        let stats = gateway_stats_query(&manager, "widget-demo", "summary", None).unwrap();
+        assert_eq!(stats["total_requests"], 0);
+
+        store::set_plugin_enabled(manager.db(), "widget-demo", false).unwrap();
+        assert!(gateway_stats_query(&manager, "widget-demo", "summary", None)
+            .unwrap_err()
+            .contains("disabled"));
+        assert!(open_gateway_widget(&manager, "widget-demo", "usage-card")
+            .await
+            .is_err());
+    }
+
+    fn create_quota_test_channel(manager: &PluginManagerState) -> String {
+        custom_channels::create_custom_channel(
+            manager.db(),
+            custom_channels::CustomChannelCreateInput {
+                name: "Quota Channel".to_string(),
+                protocol: "openai-chat".to_string(),
+                base_url: "https://api.example.com".to_string(),
+                api_key: "sk-quota-channel-secret-1234".to_string(),
+                key_strategy: None,
+                header_overrides: None,
+                body_overrides: None,
+                transform_options: None,
+                endpoints: None,
+                model_protocols: None,
+                tags: None,
+                models: Vec::new(),
+                auto_sync_models: None,
+                auto_sync_model_pattern: None,
+                usage_query: None,
+                enabled: Some(true),
+                remark: None,
+            },
+        )
+        .expect("create custom channel")
+        .id
+    }
+
+    #[test]
+    fn channel_quota_bridge_enforces_enabled_plugin_and_permissions() {
+        let (manager, _root) = test_manager();
+        let channel_id = create_quota_test_channel(&manager);
+        let payload = json!({
+            "keyRef": "0123456789abcdef",
+            "keyPreview": "sk-q...1234",
+            "plan": "Relay",
+            "items": [{"kind": "balance", "remaining": 3.5, "unit": "USD", "display": "$3.50"}]
+        });
+
+        let error = channels_list_quotas(&manager, "missing-plugin").unwrap_err();
+        assert!(error.contains("not installed"));
+        let error = channels_report_quota(&manager, "missing-plugin", &channel_id, &payload)
+            .unwrap_err();
+        assert!(error.contains("not installed"));
+
+        insert_page_plugin(
+            manager.db(),
+            "no-quota-permission",
+            vec!["usage:summary".to_string()],
+            true,
+        );
+        let error = channels_list_quotas(&manager, "no-quota-permission").unwrap_err();
+        assert!(error.contains("channels:quota:read"));
+        let error =
+            channels_report_quota(&manager, "no-quota-permission", &channel_id, &payload)
+                .unwrap_err();
+        assert!(error.contains("channels:quota:write"));
+
+        insert_page_plugin(
+            manager.db(),
+            "read-only",
+            vec!["channels:quota:read".to_string()],
+            true,
+        );
+        let listed = channels_list_quotas(&manager, "read-only").expect("read allowed");
+        assert!(listed.plugin_accounts.is_empty());
+        assert!(listed.custom_channels.is_empty());
+        let error = channels_report_quota(&manager, "read-only", &channel_id, &payload).unwrap_err();
+        assert!(error.contains("channels:quota:write"));
+
+        insert_page_plugin(
+            manager.db(),
+            "disabled-writer",
+            vec![
+                "channels:quota:read".to_string(),
+                "channels:quota:write".to_string(),
+            ],
+            false,
+        );
+        assert!(channels_list_quotas(&manager, "disabled-writer")
+            .unwrap_err()
+            .contains("disabled"));
+        assert!(
+            channels_report_quota(&manager, "disabled-writer", &channel_id, &payload)
+                .unwrap_err()
+                .contains("disabled")
+        );
+    }
+
+    #[test]
+    fn channel_quota_report_writes_plugin_source_and_list_returns_sanitized_data() {
+        let (manager, _root) = test_manager();
+        let channel_id = create_quota_test_channel(&manager);
+        insert_page_plugin(
+            manager.db(),
+            "quota-writer",
+            vec![
+                "channels:quota:read".to_string(),
+                "channels:quota:write".to_string(),
+            ],
+            true,
+        );
+        let payload = json!({
+            "accountScope": false,
+            "keyRef": "0123456789abcdef",
+            "keyPreview": "sk-q...1234",
+            "plan": "Relay",
+            "items": [{
+                "kind": "balance",
+                "label": "Balance",
+                "remaining": 3.5,
+                "unit": "USD",
+                "display": "$3.50"
+            }],
+            "source": "builtin",
+            "sourcePluginId": "spoofed"
+        });
+
+        let error = channels_report_quota(
+            &manager,
+            "quota-writer",
+            "missing-channel",
+            &payload,
+        )
+        .unwrap_err();
+        assert!(error.contains("not found"));
+
+        let snapshot = channels_report_quota(&manager, "quota-writer", &channel_id, &payload)
+            .expect("report quota");
+        assert_eq!(snapshot.source, "plugin");
+        assert_eq!(snapshot.source_plugin_id.as_deref(), Some("quota-writer"));
+        assert_eq!(snapshot.items[0].remaining, Some(3.5));
+
+        let listed = channels_list_quotas(&manager, "quota-writer").expect("list quotas");
+        assert_eq!(listed.custom_channels.len(), 1);
+        assert_eq!(listed.custom_channels[0].channel_id, channel_id);
+        assert_eq!(
+            listed.custom_channels[0].entries[0]
+                .source_plugin_id
+                .as_deref(),
+            Some("quota-writer")
+        );
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(!serialized.contains("sk-quota-channel-secret-1234"));
+        assert!(!serialized.contains("sk-quota-secret"));
+        assert!(!serialized.contains("spoofed"));
     }
 }

@@ -34,6 +34,9 @@ interface GatewayUsageTrendChartProps {
   onMetricChange: (metric: GatewayUsageMetric) => void;
   /** Localised range name shown beside the title, like the reference header. */
   rangeLabel: string;
+  title?: string | null;
+  allowMetricSwitch?: boolean;
+  headerActions?: React.ReactNode;
 }
 
 /**
@@ -49,6 +52,9 @@ const GatewayUsageTrendChart: React.FC<GatewayUsageTrendChartProps> = ({
   metric,
   onMetricChange,
   rangeLabel,
+  title,
+  allowMetricSwitch = true,
+  headerActions,
 }) => {
   const { t, i18n } = useTranslation();
   const rows = React.useMemo(
@@ -67,17 +73,22 @@ const GatewayUsageTrendChart: React.FC<GatewayUsageTrendChartProps> = ({
       <div className={styles.panelHeader}>
         <span>
           <BarChart3 className={styles.panelIcon} size={14} aria-hidden="true" />
-          {t('gateway.page.statistics.trendsWithRange', { range: rangeLabel })}
+          {title?.trim() || t('gateway.page.statistics.trendsWithRange', { range: rangeLabel })}
         </span>
-        <ManagementSegmented<GatewayUsageMetric>
-          value={metric}
-          options={GATEWAY_USAGE_METRICS.map((value) => ({
-            value,
-            label: gatewayMetricLabel(t, value),
-          }))}
-          onChange={onMetricChange}
-          ariaLabel={t('gateway.page.statistics.metrics.trendLabel')}
-        />
+        <div className={styles.panelHeaderEnd}>
+          {allowMetricSwitch ? (
+            <ManagementSegmented<GatewayUsageMetric>
+              value={metric}
+              options={GATEWAY_USAGE_METRICS.map((value) => ({
+                value,
+                label: gatewayMetricLabel(t, value),
+              }))}
+              onChange={onMetricChange}
+              ariaLabel={t('gateway.page.statistics.metrics.trendLabel')}
+            />
+          ) : null}
+          {headerActions}
+        </div>
       </div>
       <div className={styles.chartBody}>
         {trends.length ? (

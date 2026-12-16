@@ -2,7 +2,10 @@ use serde_json::Value;
 
 use super::{
     adapter,
-    types::{AppSettings, GatewayUsageRangeSelection, SessionDetailFilters},
+    types::{
+        default_gateway_dashboard_layout, normalize_gateway_dashboard_layout, AppSettings,
+        GatewayDashboardLayout, GatewayUsageRangeSelection, SessionDetailFilters,
+    },
 };
 use crate::db::helpers::{db_get, db_patch_fields, db_put};
 use crate::db::schema::DbTable;
@@ -125,10 +128,54 @@ pub fn save_settings_to_sqlite_conn(
     conn: &rusqlite::Connection,
     settings: &AppSettings,
 ) -> Result<(), String> {
-    let json = adapter::to_db_value(settings);
+    let mut json = adapter::to_db_value(settings);
+    preserve_gateway_dashboard_layout(conn, &mut json)?;
     db_put(conn, DbTable::Settings, SETTINGS_ID, &json)?;
     sync_manual_cli_overrides(settings);
     Ok(())
+}
+
+/// The dashboard layout has its own dedicated commands; a full settings save
+/// from an older frontend snapshot must never wipe the persisted layout.
+fn preserve_gateway_dashboard_layout(
+    conn: &rusqlite::Connection,
+    payload: &mut Value,
+) -> Result<(), String> {
+    let Some(existing) = db_get(conn, DbTable::Settings, SETTINGS_ID)? else {
+        return Ok(());
+    };
+    let Some(existing_layout) = existing.get("gateway_dashboard_layout").cloned() else {
+        return Ok(());
+    };
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("gateway_dashboard_layout".to_string(), existing_layout);
+    }
+    Ok(())
+}
+
+/// Persist the gateway dashboard layout, patching only its own key. Validates
+/// and normalizes the layout first and returns the normalized value.
+pub fn save_gateway_dashboard_layout_to_sqlite_state(
+    sqlite_state: &SqliteDbState,
+    layout: &GatewayDashboardLayout,
+) -> Result<GatewayDashboardLayout, String> {
+    let normalized = normalize_gateway_dashboard_layout(layout.clone())?;
+    let value = serde_json::to_value(&normalized)
+        .map_err(|error| format!("serialize gateway dashboard layout: {error}"))?;
+    super::provider_list_state::patch_or_create_settings_field(
+        sqlite_state,
+        "gateway_dashboard_layout",
+        value,
+    )?;
+    Ok(normalized)
+}
+
+/// Replace the stored layout with the default four-block layout and return it.
+pub fn reset_gateway_dashboard_layout_to_sqlite_state(
+    sqlite_state: &SqliteDbState,
+) -> Result<GatewayDashboardLayout, String> {
+    let layout = default_gateway_dashboard_layout();
+    save_gateway_dashboard_layout_to_sqlite_state(sqlite_state, &layout)
 }
 
 /// Keep the in-process manual CLI override registry in `cli_resolver` aligned
@@ -218,6 +265,144 @@ mod tests {
         assert_eq!(reset.gateway_usage_range.preset, "today");
         assert_eq!(reset.gateway_usage_range.start_date, None);
         assert_eq!(reset.gateway_usage_range.end_date, None);
+    }
+
+    #[test]
+    fn gateway_dashboard_layout_round_trips_validates_and_survives_full_save() {
+        use crate::settings::types::GatewayDashboardWidgetConfig;
+
+        let sqlite_state = SqliteDbState::in_memory_for_test().expect("sqlite");
+        assert_eq!(
+            load_settings_from_sqlite_state(&sqlite_state)
+                .expect("default layout")
+                .gateway_dashboard_layout,
+            default_gateway_dashboard_layout()
+        );
+        assert_eq!(default_gateway_dashboard_layout().widgets.len(), 4);
+
+        let mut custom = GatewayDashboardLayout {
+            version: 99,
+            widgets: vec![GatewayDashboardWidgetConfig {
+                id: "  custom-trend  ".to_string(),
+                title: Some("  Trend  ".to_string()),
+                kind: "trend_line".to_string(),
+                source: Some("trends".to_string()),
+                metric: Some("cost".to_string()),
+                secondary_metric: Some("requests".to_string()),
+                span: "half".to_string(),
+                top_n: Some(100),
+                height: Some(20),
+                allow_metric_switch: false,
+                hidden: true,
+                replaces_slot: Some("trend".to_string()),
+                plugin_id: None,
+                widget_id: None,
+            }],
+        };
+        let saved =
+            save_gateway_dashboard_layout_to_sqlite_state(&sqlite_state, &custom).expect("save");
+        assert_eq!(saved.version, 1);
+        assert_eq!(saved.widgets[0].id, "custom-trend");
+        assert_eq!(saved.widgets[0].title.as_deref(), Some("Trend"));
+        assert_eq!(saved.widgets[0].top_n, Some(20));
+        assert_eq!(saved.widgets[0].height, Some(120));
+        assert_eq!(
+            load_settings_from_sqlite_state(&sqlite_state)
+                .expect("reload")
+                .gateway_dashboard_layout,
+            saved
+        );
+
+        // A stale settings-page snapshot saving the default layout must not
+        // wipe the dedicated layout stored in the same record.
+        let mut stale = load_settings_from_sqlite_state(&sqlite_state).expect("load");
+        stale.gateway_dashboard_layout = default_gateway_dashboard_layout();
+        save_settings_to_sqlite_state(&sqlite_state, &stale).expect("full save");
+        assert_eq!(
+            load_settings_from_sqlite_state(&sqlite_state)
+                .expect("reload after full save")
+                .gateway_dashboard_layout,
+            saved
+        );
+
+        // Invalid layouts are rejected.
+        let mut invalid_kind = custom.clone();
+        invalid_kind.widgets[0].kind = "bogus".to_string();
+        assert!(normalize_gateway_dashboard_layout(invalid_kind)
+            .unwrap_err()
+            .contains("invalid kind"));
+        let mut invalid_span = custom.clone();
+        invalid_span.widgets[0].span = "third".to_string();
+        assert!(normalize_gateway_dashboard_layout(invalid_span)
+            .unwrap_err()
+            .contains("invalid span"));
+        let mut duplicate = custom.clone();
+        duplicate.widgets.push(duplicate.widgets[0].clone());
+        assert!(normalize_gateway_dashboard_layout(duplicate)
+            .unwrap_err()
+            .contains("Duplicate"));
+        let mut empty_id = custom.clone();
+        empty_id.widgets[0].id = "  ".to_string();
+        assert!(normalize_gateway_dashboard_layout(empty_id)
+            .unwrap_err()
+            .contains("cannot be empty"));
+        let mut too_many = custom.clone();
+        too_many.widgets = (0..33)
+            .map(|index| GatewayDashboardWidgetConfig {
+                id: format!("w-{index}"),
+                kind: "overview".to_string(),
+                ..GatewayDashboardWidgetConfig::default()
+            })
+            .collect();
+        assert!(normalize_gateway_dashboard_layout(too_many)
+            .unwrap_err()
+            .contains("at most 32"));
+
+        let reset = reset_gateway_dashboard_layout_to_sqlite_state(&sqlite_state).expect("reset");
+        assert_eq!(reset, default_gateway_dashboard_layout());
+        assert_eq!(
+            load_settings_from_sqlite_state(&sqlite_state)
+                .expect("reload reset")
+                .gateway_dashboard_layout,
+            default_gateway_dashboard_layout()
+        );
+        custom.widgets[0].id = "custom-trend".to_string();
+        custom.widgets[0].title = Some("Trend".to_string());
+        custom.widgets[0].top_n = Some(20);
+        custom.widgets[0].height = Some(120);
+        custom.version = 1;
+        assert_eq!(
+            load_settings_from_sqlite_state(&sqlite_state)
+                .expect("reset reload")
+                .gateway_dashboard_layout,
+            reset
+        );
+    }
+
+    #[test]
+    fn legacy_settings_row_reads_default_gateway_dashboard_layout() {
+        let sqlite_state = SqliteDbState::in_memory_for_test().expect("sqlite");
+        sqlite_state
+            .with_conn(|conn| {
+                db_put(
+                    conn,
+                    DbTable::Settings,
+                    SETTINGS_ID,
+                    &serde_json::json!({
+                        "theme": "dark",
+                        "gateway_dashboard_layout": { "version": 1, "widgets": [
+                            { "id": "bad", "kind": "not-a-kind", "span": "full" }
+                        ] }
+                    }),
+                )
+            })
+            .expect("insert corrupt row");
+        let loaded = load_settings_from_sqlite_state(&sqlite_state).expect("load corrupt");
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(
+            loaded.gateway_dashboard_layout,
+            default_gateway_dashboard_layout()
+        );
     }
 
     #[test]

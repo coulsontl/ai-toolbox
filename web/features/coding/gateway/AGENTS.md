@@ -36,6 +36,12 @@
 - 运行中顶部不再直接放“停止”主按钮，而使用“启停”下拉：`重启` / `停止`。停止仍走原 preflight；重启走后端热重启，允许在 CLI 已接管时执行。
 - 设置 Tab 不再提供保存按钮，字段变更后由设置面板自动调用后端保存。
 - 关闭设置页“模块显示”里的 `网关` 只隐藏顶部入口；如果用户仍打开 `/gateway/*`，布局层负责跳回可见页面，不修改网关运行态。
+- 统计 Tab 的画布由后端 `GatewayDashboardLayout` 驱动：挂载时并行调用 `getGatewayDashboardLayout()`、`listPluginGatewayWidgets()`、`listPluginPanels()`，三者各自独立静默降级——布局读取失败回退 `createDefaultGatewayDashboardLayout()`，插件列表读取失败保持 `pluginWidgetsLoaded=false` / `pluginPanelsLoaded=false`，不把插件组件误报为不可用。布局持久化只走 `save_gateway_dashboard_layout` / `reset_gateway_dashboard_layout`，不写入 localStorage。
+- 默认布局固定四块 `overview / trend / breakdown / heatmap`，与后端 `default_gateway_dashboard_layout()` 一致，默认全宽渲染必须与原统计页视觉等价：`overview` 下方保留 `hintGroup`（`overviewHint`、`unpricedModels` 提示与 `.hintAction` 打开定价弹窗，模型名最多显示 3 个），`breakdown_table` 保留供应商/模型/项目三 Tab 表格、各表 `rowKey` 与模型行展开定价明细。画布是 2 列 CSS Grid（`<900px` 变单列），`span='full'` 占满整行、`half` 占一列；隐藏项由 `resolveVisibleWidgets` 过滤；画布为空时显示空态并提供打开自定义抽屉的入口。每个 widget 右上角固定 28px 编辑/替换按钮（Pencil / ArrowLeftRight + Tooltip/aria-label），支持直接替换任意区块（包括把概览替换为插件 Widget 或其它内置图表）。
+- 画布纯逻辑与组件分层：`utils/gatewayDashboard.ts` 只放无副作用逻辑（从 `@/services` 做 type-only 重导出官方 `GatewayDashboardLayout` / `GatewayDashboardWidgetConfig` 等类型、`DEFAULT_GATEWAY_DASHBOARD_LAYOUT`、12 个 `GATEWAY_WIDGET_PRESETS`、`resolveVisibleWidgets`、`needsHeatmapQuery` / `needsCliSummaryQuery` / `needsChannelQuotasQuery`、`buildStackedTokenTrendRows` / `buildComposedTrendRows` / `buildDimensionChartRows` 及 `addDashboardWidget` / `replaceDashboardWidget` / `removeDashboardWidget` / `toggleDashboardWidgetHidden` / `reorderDashboardWidgets` / `updateDashboardWidget` 等纯函数），共享标签与标题解析放在 `utils/gatewayDashboardLabels.ts`（所有 `t()` 保持静态字面量分支，保证 `scripts/i18n-keys.mjs` 能扫描到）。自定义多形态图表集中在 `GatewayCustomChartCard`（5 种 kinds：`trend_line` / `trend_stacked_tokens` / `trend_composed` / `dimension_donut` / `dimension_rank_bar`），复用 `.chartPanel` 视觉与主题 CSS 变量（不硬编码亮/暗色）、`isAnimationActive={false}`、真实 `Empty` 空态；Token 紧凑/精确口径与格式化复用 `formatCompactInteger(value, i18n.language)` / `formatGatewayCost` / `formatDuration` / `formatCacheHitRate`；`allowMetricSwitch` 控制卡片内指标切换。不要新增图表封装层，也不要用假数据填充图表。
+- 渠道余额墙 `GatewayChannelQuotasCard`（`channel_quotas`）只读展示插件账号分组与已启用自定义渠道的余额快照，复用 `customChannelHelpers` 的 `summarizePluginChannelQuota` / `summarizeCustomChannelQuota` 与 `pluginFormatters`；挂载/激活时只读取本地快照（`listPluginAccounts` / `listCustomChannels` / `listCustomChannelQuotas`），渲染时不发任何额外外部查询，仅头部刷新按钮对 `enabled && usageQuery.enabled` 的自定义渠道调用 `refreshCustomChannelUsage` 后重读快照。缺失快照显示占位而不是当作 0；加载/刷新失败用 `InlineNotice` 提示并保留旧数据。
+- 插件 Widget 宿主 `GatewayPluginWidgetFrame`：iframe 使用 `sandbox="allow-scripts"`，URL fragment 携带一次性 `_magpie_nonce`，10s 内未收到 `hello` 超时、第二次 `onLoad` 视为导航劫持并断桥、带错误边界、主题/可见性推送与重试；桥接支持 `storage.*` / `files.*` / `options.*` / `read` / `image.*` 及 channels/gateway 扩展桥。高度夹紧在 80..960px（优先 `widget.height`，否则 `defaultHeight`），同时兼容 `{magpie:1, method:'size', params:{height}}` 与 `{magpie:1, event:'size', data:{height}}`；握手后推送 `{ magpie: 1, event: 'gatewayFilter', data: { cliKey, preset, startDate, endDate, refreshSeq } }`。目标插件禁用/卸载或组件注册缺失时渲染紧凑的「插件未启用或已卸载」提示并保留「替换 / 移除」按钮，绝不崩页；插件列表读取失败期间不显示该提示。
+- 编辑/自定义 UI 在 `GatewayWidgetEditorModal` 与 `GatewayDashboardCustomizeDrawer`：Editor 支持预设、自由组合与插件推荐（`replaceSlot` 匹配 `replaces` 的插件组件置顶），提供真实数据预览（无假数据），错误使用 `InlineNotice`（弹窗内严禁 antd `<Alert>`）；Drawer 用 `@dnd-kit` 排序，支持 span 切换、显隐、编辑/删除、添加与恢复默认。每次变更调用 `saveGatewayDashboardLayout`，重置调用 `resetGatewayDashboardLayout`；busy 期间忽略新操作（`busyRef` 守卫），保存/重置失败回滚到上次已保存布局并提示。
 
 ## 关键流程
 
@@ -129,6 +135,11 @@ sequenceDiagram
 - 请求列表的筛选/分页/后台刷新和详情查询也必须按 revision 丢弃过期结果，不能让旧列表关闭新详情、旧详情覆盖新选中记录或晚返回的请求结束当前 loading。
 - 手动同步完成后用 state revision 触发当前筛选下的列表 effect，并与回到第一页一起更新；不能直接调用 await 之前捕获的 `loadRequests`，否则同步期间的分页/筛选变更会被旧闭包覆盖。验证“第一页开始同步 -> 切第二页或搜索新模型 -> 同步完成”，页码、筛选与展示内容必须一致。
 - 请求和统计表使用固定表格布局配合列宽、横向滚动及单元格省略；仅对子元素设置 `min-width: 0` 不能阻止自动表格布局被长模型/供应商名称撑宽，否则状态、TPS、缓存命中率和耗时会被挤出视野。
+- 统计页按需查询与竞态：主统计的 5 个请求（summary / trends / providerStats / modelStats / projectStats）始终发起，以保证默认画布与 Editor 真实预览；额外查询按需——热力图 365d 仅在 `needsHeatmapQuery(layout) || editorOpen` 时请求，CLI 汇总仅在 `needsCliSummaryQuery(layout) || editorOpen` 时请求，渠道余额墙卡片仅可见时挂载且 `active={isActive && needsChannelQuotasQuery(layout)}`（KeepAlive 用 `useKeepAlive` 的 `isActive`）。首次统计与额外查询都要等 `rangeRestored && layoutLoaded` 后再发，避免用默认区间或默认布局发首查。打开 Editor 时附加拉取热力图与 CLI 汇总以提供真实预览；`range` 变化清空 `cliStats`，`effectiveCliKey` 变化清空热力图。所有异步按各自 request id 丢弃过期结果，主统计与额外查询各自独立 loading；额外查询失败静默保留旧数据，不占用主统计错误条。
+- `gatewayFilter` 的 `startDate/endDate` 使用产生当前数据的 `state.trendRange`（相对预设每次 `loadStatistics` 重新解析，不冻结；尚无数据时才回退当前解析区间），`refreshSeq` 在每次 `loadStatistics` 发起（含手动刷新与定时轮询）时递增；筛选/范围/刷新变化通过 frame 事件推送给已握手 iframe，相同序列化 key 不重复发送。
+- 插件列表加载成功标志（`pluginWidgetsLoaded` / `pluginPanelsLoaded`）仅在对应 Promise fulfilled 时为 true；失败保持 false 并置空列表。`GatewayPluginWidgetFrame` 的 `unavailable` 必须同时要求 `loaded === true && !registry`，否则读取失败会把正常组件误显示成「插件未启用或已卸载」。
+- `buildDimensionChartRows` 的指标口径固定：`cacheHitRate` 是 0..1 比例（按 token 加权）、`successRate` 是 0..100 百分比（按请求数加权）、`avgLatencyMs` 是请求加权后取整的毫秒；`share` 基于全部正值之和计算，donut 对 topN 之外与占比低于 2% 的行合并成一个 `__other__`（标签走 `dashboard.other`），rank 模式只取 TopN、不做阈值也不生成 Other 行。项目统计没有缓存命中率/耗时/成功率字段，CLI 汇总没有平均耗时字段，不要伪造这些值。
+- 自定义图表的 `t()` 必须保持静态字面量分支（如 `gatewayDashboardLabels.ts` 与 `GatewayCustomChartCard.tsx` 内的 `dashboardMetricLabel` / `resolveWidgetTitle`），跨文件拼 key 会静默逃过 `i18n:check`；新增 dashboard 组件时同步补齐 `web/i18n/locales/zh-CN.json` 与 `en-US.json` 的 `gateway.page.statistics.dashboard.*`，并保证两 locales key 集完全一致。`allowMetricSwitch === false` 时卡片必须服从 widget 配置的指标；开启时卡片内切换只影响当前卡片视图（`widgetMetricSelections` / 组件本地 state / Editor 草稿），不写回布局，也不影响其它卡片。
 
 ## 跨模块依赖
 
@@ -137,6 +148,9 @@ sequenceDiagram
 - 设置视图当前复用 `GatewaySettingsPanel`，其数据仍通过同一组后端命令读取和保存。
 - `GatewayPage.tsx` 只保留页面 shell、标题和内部 Tab 路由；统计数据加载/展示放 `components/GatewayStatisticsView.tsx`（含 `GatewayUsageOverview`、`GatewayUsageTrendChart`、`GatewayActivityHeatmap`），请求列表/详情放 `components/GatewayRequestsView.tsx`，纯格式化函数放 `utils/gatewayFormatters.ts`，热力图日历/分档/布局纯函数放 `utils/gatewayHeatmap.ts`，趋势柱状图的指标映射与横轴标签放 `utils/gatewayTrends.ts`。新增统计或请求 UI 时优先扩展对应组件，不要把业务逻辑重新写进页面 shell。趋势图单独拆成 `GatewayUsageTrendChart` 是为了让浏览器夹具直接渲染真实组件，避免夹具复制一份图表实现后与线上漂移。
 - 样式按组件边界拆分。页面 shell、统计视图、请求视图与用量概览各自维护 CSS Module；用量概览集中在 `GatewayUsageOverview`，不把总览布局重新堆进页面 shell。
+- 依赖 `@/services` 的 dashboard 布局与插件注册 API：`getGatewayDashboardLayout` / `saveGatewayDashboardLayout` / `resetGatewayDashboardLayout`、`listPluginGatewayWidgets` / `listPluginPanels`、`openPluginGatewayWidget` / `closePluginGatewayWidget`、`openPluginPanel` / `closePluginPanel`；渠道余额墙额外使用 `listPluginAccounts` / `listCustomChannels` / `listCustomChannelQuotas` / `refreshCustomChannelUsage`。
+- 扩展桥分发在 `plugins/utils/extensionGatewayBridge.ts`：处理 `extension.gateway.{summary,trends,providerStats,modelStats,projectStats,summaryByCli,tools}` 7 个只读 action，转发 `plugins_page_bridge_gateway_stats`（`tools` 不传 params，未知 action 返回错误且不调用后端），权限与参数校验由 Rust 负责。`ExtensionTabFrame` / `PluginPageFrame` / `PluginPanelSlot` / `GatewayPluginWidgetFrame` 均已接入；`PluginPageFrame` 在 service 模式下继续由既有守卫（`isPluginPageExtensionTaskBridgeAllowed`）禁用扩展桥，不要为 gateway/channels 桥绕过该守卫。单测在 `web/test/features/coding/plugins/utils/extensionGatewayBridge.test.ts`。
+- `utils/gatewayDashboard.ts` 与 `utils/gatewayDashboardLabels.ts` 依赖 `plugins/utils/pluginFormatters`（`getPluginPageTitle`）以及 `gatewayFormatters` / `gatewayTrends`；纯逻辑文件只从 `@/services` 做 type-only import，保证 Node 单测无需解析运行时 `@/` 别名。新增的 `GatewayCustomChartCard` / `GatewayChannelQuotasCard` / `GatewayPluginWidgetFrame` / `GatewayWidgetEditorModal` / `GatewayDashboardCustomizeDrawer` 各自维护 CSS Module，自定义图表复用统计页 `.chartPanel` 视觉与主题变量。
 
 ## 数据脱敏边界
 
@@ -160,6 +174,12 @@ sequenceDiagram
 - 在途实时行回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/utils/gatewayLiveRequests.test.ts`，覆盖筛选兼容、分页置顶与 `trace_id` 去重、耗时/阶段格式化、扫描间隔解析。
 - 定价页大小回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/components/ModelPricingPagination.test.ts`。测试从真实 Table 提取分页 props，运行已安装 Ant Design 的真实分页 hook，仅模拟 React state（含组件受控的页码 state），覆盖页大小、当前页越界、总数变更、空结果、反复切换，以及「搜索回到第 1 页但保留已选页大小」；不是浏览器 DOM 或原生桌面验收。
 - 定价搜索回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/components/ModelPricingSearch.test.ts web/test/features/coding/gateway/utils/modelPricing.test.ts`。前者从组件源码提取搜索框 `onChange`、Table `dataSource` / `locale` / `pagination` 并真实执行，后者覆盖大小写、trim、空关键词返回原数组、无结果和「价格字段不可搜」。
+- 自定义画布纯逻辑回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/gateway/utils/gatewayDashboard.test.ts`。
+- 扩展网关桥回归：`node --import ./scripts/register-node-ts-extension-loader.mjs --test web/test/features/coding/plugins/utils/extensionGatewayBridge.test.ts`。
+- 修改统计页自定义画布、`GatewayWidgetEditorModal` / `GatewayDashboardCustomizeDrawer` 弹窗或插件 Widget 宿主时，至少执行 `npx tsc --noEmit`、`pnpm run test:modal-alert`、`pnpm run test:css-module-classes`、`pnpm run i18n:check`，均需 exit 0。
+- 至少验证：统计页默认四块区块与原统计页视觉等价；打开自定义抽屉改顺序/宽度/显隐/删除后刷新页面保持，恢复默认回到四块；空画布显示空态并可从空态或工具栏打开自定义抽屉；每个区块右上角编辑/替换按钮可把该区块替换为插件组件或其它内置图表。
+- 至少验证：隐藏热力图 / CLI 汇总 / 渠道余额墙后不再请求对应数据，打开 Editor 时热力图与 CLI 汇总恢复请求以提供真实预览；渠道余额墙仅在卡片可见时挂载，点刷新只对启用用量查询的自定义渠道触发刷新。
+- 至少验证：插件组件所属插件被禁用/卸载后显示「插件未启用或已卸载」及替换/移除按钮，不崩页；插件列表读取失败不会误报不可用；插件 iframe 握手超时或外部跳转后显示错误与重试。
 
 - 至少验证：`visibleTabs` 包含 `gateway` 时，顶栏在 `Image` 左侧显示网关入口。
 - 至少验证：关闭 `gateway` 后，`/gateway/*` 会跳回可见页面，但不会调用停止网关命令。

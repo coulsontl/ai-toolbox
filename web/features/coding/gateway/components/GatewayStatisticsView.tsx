@@ -1,36 +1,51 @@
 import React from 'react';
 import { DatePicker, Empty, Select, Switch, Table, Tooltip } from 'antd';
+import { listen } from '@tauri-apps/api/event';
 import { platform } from '@tauri-apps/plugin-os';
 import dayjs from 'dayjs';
 import type { ColumnsType } from 'antd/es/table';
 import {
   AlertCircle,
+  ArrowLeftRight,
   CalendarDays,
   CircleHelp,
   Clock,
   DollarSign,
   FolderTree,
   Gauge,
+  Pencil,
   RefreshCw,
   Server,
+  SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
+import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import InlineNotice from '@/components/common/InlineNotice';
 import { ManagementSegmented } from '../../shared/management';
 import {
+  getGatewayDashboardLayout,
   getGatewayUsageRange,
   getProxyGatewayModelStats,
   getProxyGatewayProjectStats,
   getProxyGatewayProviderStats,
   getProxyGatewaySettings,
   getProxyGatewayUsageSummary,
+  getProxyGatewayUsageSummaryByCli,
   getProxyGatewayUsageTools,
   getProxyGatewayUsageTrends,
+  listPluginGatewayWidgets,
+  listPluginPanels,
+  saveGatewayDashboardLayout,
   saveGatewayUsageRange,
   updateProxyGatewaySettings,
+  type GatewayDashboardLayout,
+  type GatewayDashboardReplacesSlot,
+  type GatewayDashboardWidgetConfig,
   type GatewayDynamicUsageTool,
   type GatewayUsageRangeValue,
+  type GatewayUsageSummaryByCli,
   type GatewayUsageTool,
   type GatewayUsageToolFilter,
   GATEWAY_USAGE_TOOLS,
@@ -40,6 +55,8 @@ import {
   type GatewayUsageSummary,
   type GatewayUsageTrendPoint,
   type ProxyGatewayStatus,
+  type RegisteredPluginGatewayWidget,
+  type RegisteredPluginPanel,
 } from '@/services';
 import {
   buildGatewayCliFilterOptions,
@@ -66,8 +83,29 @@ import ModelPricingModal from './ModelPricingModal';
 import GatewayUsageOverview from './GatewayUsageOverview';
 import GatewayActivityHeatmap from './GatewayActivityHeatmap';
 import GatewayUsageTrendChart from './GatewayUsageTrendChart';
+import GatewayCustomChartCard, { type GatewayCustomChartData } from './GatewayCustomChartCard';
+import GatewayChannelQuotasCard from './GatewayChannelQuotasCard';
+import GatewayPluginWidgetFrame, {
+  type GatewayWidgetFilterState,
+} from './GatewayPluginWidgetFrame';
+import GatewayDashboardCustomizeDrawer from './GatewayDashboardCustomizeDrawer';
+import GatewayWidgetEditorModal, {
+  type GatewayWidgetEditorMode,
+  type GatewayWidgetEditorPreviewData,
+} from './GatewayWidgetEditorModal';
 import { resolveGatewayHeatmapRange } from '../utils/gatewayHeatmap';
 import type { GatewayUsageMetric } from '../utils/gatewayTrends';
+import {
+  addDashboardWidget,
+  createDefaultGatewayDashboardLayout,
+  needsChannelQuotasQuery,
+  needsCliSummaryQuery,
+  needsHeatmapQuery,
+  removeDashboardWidget,
+  replaceDashboardWidget,
+  resolveVisibleWidgets,
+} from '../utils/gatewayDashboard';
+import { resolveGatewayWidgetDisplayTitle } from '../utils/gatewayDashboardLabels';
 import styles from './GatewayStatisticsView.module.less';
 
 const { RangePicker } = DatePicker;
@@ -108,15 +146,31 @@ interface StatisticsState {
   // buckets up to these bounds, so it must be the range that produced the
   // data, not one re-resolved from the preset at render time.
   trendRange: ResolvedGatewayUsageRange | null;
+  // Range-selection key (`gatewayUsageRangeKey`) the displayed data was
+  // queried for. The filter push compares it against the current selection so
+  // a render before the clear effect cannot pair a new preset with old bounds.
+  trendRangeKey: string | null;
   providerStats: GatewayProviderStats[];
   modelStats: GatewayModelStats[];
   projectStats: GatewayProjectStats[];
+}
+
+interface WidgetMetricSelection {
+  baseMetric: GatewayUsageMetric;
+  metric: GatewayUsageMetric;
+}
+
+interface DashboardEditorState {
+  mode: GatewayWidgetEditorMode;
+  widget: GatewayDashboardWidgetConfig | null;
+  replaceSlot: GatewayDashboardReplacesSlot | null;
 }
 
 const emptyState: StatisticsState = {
   summary: null,
   trends: [],
   trendRange: null,
+  trendRangeKey: null,
   providerStats: [],
   modelStats: [],
   projectStats: [],
@@ -124,6 +178,29 @@ const emptyState: StatisticsState = {
 
 /** Model ids are named inline in a 10px hint line; past a few the count suffices. */
 const UNPRICED_MODEL_NAME_LIMIT = 3;
+
+/** Built-in default widgets keep their slot even when an older layout omits it. */
+const BUILT_IN_SLOT_BY_WIDGET_ID: Record<string, GatewayDashboardReplacesSlot> = {
+  overview: 'overview',
+  trend: 'trend',
+  breakdown: 'breakdown',
+  heatmap: 'heatmap',
+};
+
+const resolveWidgetReplaceSlot = (
+  widget: GatewayDashboardWidgetConfig,
+): GatewayDashboardReplacesSlot | null => {
+  if (widget.replacesSlot) {
+    return widget.replacesSlot;
+  }
+  return BUILT_IN_SLOT_BY_WIDGET_ID[widget.id] ?? null;
+};
+
+const isGatewayUsageMetric = (metric: string | null | undefined): metric is GatewayUsageMetric =>
+  metric === 'tokens' || metric === 'cost' || metric === 'requests';
+
+const resolveWidgetBaseMetric = (metric: string | null | undefined): GatewayUsageMetric =>
+  isGatewayUsageMetric(metric) ? metric : 'tokens';
 
 const toCliKey = (value: GatewayCliFilter): GatewayUsageToolFilter | undefined =>
   value === 'all' ? undefined : value;
@@ -172,6 +249,7 @@ const providerDisplayMeta = (
 
 const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKey = 0, gatewayStatus }) => {
   const { t, i18n } = useTranslation();
+  const { isActive } = useKeepAlive();
   // The status bar usage toggle only exists on platforms with a supported
   // status bar; Windows skips the control and its settings read entirely.
   const { capabilities } = useRuntimeStore();
@@ -188,10 +266,6 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const [activeStatsTab, setActiveStatsTab] = React.useState<StatsTabKey>('providers');
   const [refreshIntervalMs, setRefreshIntervalMs] = React.useState(30_000);
   const [showPricingModal, setShowPricingModal] = React.useState(false);
-  // The trend and the heatmap use different time windows, so each panel keeps
-  // its own metric instead of sharing one selection.
-  const [trendMetric, setTrendMetric] = React.useState<GatewayUsageMetric>('tokens');
-  const [heatmapMetric, setHeatmapMetric] = React.useState<GatewayUsageMetric>('tokens');
   const [state, setState] = React.useState<StatisticsState>(emptyState);
   const [dynamicTools, setDynamicTools] = React.useState<GatewayDynamicUsageTool[]>([]);
   const [heatmapTrends, setHeatmapTrends] = React.useState<GatewayUsageTrendPoint[]>([]);
@@ -201,10 +275,35 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const [statusBarUsageLoaded, setStatusBarUsageLoaded] = React.useState(false);
   const [statusBarUsageSaving, setStatusBarUsageSaving] = React.useState(false);
   const statusBarUsageSavingRef = React.useRef(false);
+  const [layout, setLayout] = React.useState<GatewayDashboardLayout>(
+    () => createDefaultGatewayDashboardLayout(),
+  );
+  const [layoutLoaded, setLayoutLoaded] = React.useState(false);
+  const [layoutError, setLayoutError] = React.useState<string | null>(null);
+  const [pluginGatewayWidgets, setPluginGatewayWidgets] = React.useState<RegisteredPluginGatewayWidget[]>([]);
+  const [pluginPanels, setPluginPanels] = React.useState<RegisteredPluginPanel[]>([]);
+  const [pluginWidgetsLoaded, setPluginWidgetsLoaded] = React.useState(false);
+  const [pluginPanelsLoaded, setPluginPanelsLoaded] = React.useState(false);
+  const [customizeOpen, setCustomizeOpen] = React.useState(false);
+  const [editorState, setEditorState] = React.useState<DashboardEditorState | null>(null);
+  const [cliStats, setCliStats] = React.useState<GatewayUsageSummaryByCli[]>([]);
+  const [cliLoading, setCliLoading] = React.useState(false);
+  const [heatmapLoading, setHeatmapLoading] = React.useState(false);
+  const [refreshSeq, setRefreshSeq] = React.useState(0);
+  const [widgetMetricSelections, setWidgetMetricSelections] = React.useState<
+    Record<string, WidgetMetricSelection>
+  >({});
   const statisticsRequestIdRef = React.useRef(0);
   const heatmapRequestIdRef = React.useRef(0);
+  const cliSummaryRequestIdRef = React.useRef(0);
+  const pluginContributionsRequestIdRef = React.useRef(0);
 
   const effectiveCliKey = toCliKey(cliFilter);
+  const editorOpen = editorState !== null;
+  const visibleWidgets = React.useMemo(() => resolveVisibleWidgets(layout), [layout]);
+  const heatmapNeeded = needsHeatmapQuery(layout) || editorOpen;
+  const cliSummaryNeeded = needsCliSummaryQuery(layout) || editorOpen;
+  const channelQuotasNeeded = needsChannelQuotasQuery(layout);
   const dynamicToolsByKey = React.useMemo(
     () => new Map(dynamicTools.map((tool) => [tool.key, tool])),
     [dynamicTools],
@@ -217,6 +316,51 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     () => unpricedModelIds(state.modelStats),
     [state.modelStats],
   );
+  const requestRate = getGatewayRequestsPerMinute(gatewayStatus, effectiveCliKey);
+  const rangeLabel = range.preset === 'custom'
+    ? t('gateway.page.statistics.range.custom')
+    : t(`gateway.page.statistics.range.${range.preset}`);
+  const fallbackRange = React.useMemo(() => resolveGatewayUsageRange(range), [range]);
+  const currentRangeKey = gatewayUsageRangeKey(range);
+  const activeRangeForFilter = state.trendRange && state.trendRangeKey === currentRangeKey
+    ? state.trendRange
+    : fallbackRange;
+  const gatewayFilter = React.useMemo<GatewayWidgetFilterState>(() => ({
+    cliKey: effectiveCliKey ?? null,
+    preset: range.preset,
+    startDate: activeRangeForFilter.startDate,
+    endDate: activeRangeForFilter.endDate,
+    refreshSeq,
+  }), [
+    effectiveCliKey,
+    range.preset,
+    state.trendRangeKey,
+    currentRangeKey,
+    activeRangeForFilter.startDate,
+    activeRangeForFilter.endDate,
+    refreshSeq,
+  ]);
+  const customChartData = React.useMemo<GatewayCustomChartData>(() => ({
+    trends: state.trends,
+    trendStartDate: state.trendRange?.startDate ?? 0,
+    trendEndDate: state.trendRange?.endDate ?? 0,
+    providerStats: state.providerStats,
+    modelStats: state.modelStats,
+    projectStats: state.projectStats,
+    cliStats,
+  }), [state, cliStats]);
+  const editorPreviewData = React.useMemo<GatewayWidgetEditorPreviewData>(() => ({
+    trends: state.trends,
+    trendStartDate: state.trendRange?.startDate ?? 0,
+    trendEndDate: state.trendRange?.endDate ?? 0,
+    providerStats: state.providerStats,
+    modelStats: state.modelStats,
+    projectStats: state.projectStats,
+    cliStats,
+    summary: state.summary,
+    requestsPerMinute: requestRate,
+    heatmapTrends,
+  }), [state, cliStats, requestRate, heatmapTrends]);
 
   // Plugin CLIs come from the usage store, not the static tool list. A failed
   // read degrades to built-in tools only; it must not break the statistics
@@ -258,12 +402,93 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     };
   }, [supportsStatusBarUsage, refreshKey]);
 
+  // Plugin contributions are read-only metadata: refresh them silently from
+  // Tauri plugin events without touching the dashboard layout or any open
+  // editor draft. Only the initial load clears failed reads and sets the
+  // loaded flags so plugin widgets are never misreported as uninstalled.
+  const loadPluginContributions = React.useCallback(async (silent: boolean) => {
+    const requestId = ++pluginContributionsRequestIdRef.current;
+    const [widgetsResult, panelsResult] = await Promise.allSettled([
+      listPluginGatewayWidgets(),
+      listPluginPanels(),
+    ]);
+    if (requestId !== pluginContributionsRequestIdRef.current) {
+      return;
+    }
+    if (widgetsResult.status === 'fulfilled') {
+      setPluginGatewayWidgets(widgetsResult.value);
+      setPluginWidgetsLoaded(true);
+    } else if (!silent) {
+      setPluginGatewayWidgets([]);
+    }
+    if (panelsResult.status === 'fulfilled') {
+      setPluginPanels(panelsResult.value);
+      setPluginPanelsLoaded(true);
+    } else if (!silent) {
+      setPluginPanels([]);
+    }
+  }, []);
+
+  // Load the persisted dashboard layout and plugin contributions in parallel.
+  // Failures degrade independently: a missing layout falls back to the
+  // default four blocks, and a failed plugin read keeps the loaded flags false
+  // so plugin widgets are never misreported as uninstalled.
+  React.useEffect(() => {
+    let disposed = false;
+    void getGatewayDashboardLayout()
+      .then((loadedLayout) => {
+        if (!disposed) {
+          setLayout(loadedLayout);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setLayout(createDefaultGatewayDashboardLayout());
+        }
+      })
+      .finally(() => {
+        if (!disposed) {
+          setLayoutLoaded(true);
+        }
+      });
+    void loadPluginContributions(false);
+    return () => {
+      disposed = true;
+      pluginContributionsRequestIdRef.current += 1;
+    };
+  }, [loadPluginContributions]);
+
+  React.useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const refreshPluginContributions = () => {
+      void loadPluginContributions(true);
+    };
+    for (const eventName of ['plugins-changed', 'plugins-updated'] as const) {
+      void listen(eventName, refreshPluginContributions).then((dispose) => {
+        if (disposed) {
+          dispose();
+          return;
+        }
+        unlisteners.push(dispose);
+      });
+    }
+    return () => {
+      disposed = true;
+      for (const dispose of unlisteners) {
+        dispose();
+      }
+    };
+  }, [loadPluginContributions]);
+
   const loadStatistics = React.useCallback(async () => {
     const requestId = ++statisticsRequestIdRef.current;
+    setRefreshSeq((seq) => seq + 1);
     setLoading(true);
     setError(null);
     try {
       const resolvedRange = resolveGatewayUsageRange(range);
+      const resolvedRangeKey = gatewayUsageRangeKey(range);
       const [summary, trends, providerStats, modelStats, projectStats] = await Promise.all([
         getProxyGatewayUsageSummary(
           resolvedRange.startDate,
@@ -296,6 +521,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           summary,
           trends,
           trendRange: resolvedRange,
+          trendRangeKey: resolvedRangeKey,
           providerStats,
           modelStats,
           projectStats,
@@ -313,10 +539,15 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   }, [effectiveCliKey, range, t]);
 
   // The heatmap window is fixed at 365 days and independent of the range
-  // filter, so it only follows the CLI filter and the refresh triggers.
+  // filter, so it only follows the CLI filter, the refresh triggers and
+  // whether the visible layout (or an open editor preview) needs it.
   const loadHeatmap = React.useCallback(async () => {
+    if (!heatmapNeeded) {
+      return;
+    }
     const requestId = ++heatmapRequestIdRef.current;
     const heatmapRange = resolveGatewayHeatmapRange();
+    setHeatmapLoading(true);
     try {
       const trends = await getProxyGatewayUsageTrends(
         heatmapRange.startDate,
@@ -330,8 +561,40 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       // A failed refresh keeps the previous calendar instead of blanking the
       // panel, and stays out of the statistics error banner: the heatmap is a
       // secondary view whose own range is not part of the main filter.
+    } finally {
+      if (requestId === heatmapRequestIdRef.current) {
+        setHeatmapLoading(false);
+      }
     }
-  }, [effectiveCliKey]);
+  }, [effectiveCliKey, heatmapNeeded]);
+
+  // Per-CLI totals are only queried when a widget (or the editor preview)
+  // reads the `clis` dimension; the range is re-resolved on every call so
+  // relative presets never freeze.
+  const loadCliSummary = React.useCallback(async () => {
+    if (!cliSummaryNeeded) {
+      return;
+    }
+    const requestId = ++cliSummaryRequestIdRef.current;
+    const resolvedRange = resolveGatewayUsageRange(range);
+    setCliLoading(true);
+    try {
+      const stats = await getProxyGatewayUsageSummaryByCli(
+        resolvedRange.startDate,
+        resolvedRange.endDate,
+      );
+      if (requestId === cliSummaryRequestIdRef.current) {
+        setCliStats(stats);
+      }
+    } catch {
+      // Keep the previous totals silently; the main error banner belongs to
+      // the five primary statistics queries only.
+    } finally {
+      if (requestId === cliSummaryRequestIdRef.current) {
+        setCliLoading(false);
+      }
+    }
+  }, [cliSummaryNeeded, range]);
 
   const handleToggleStatusBarUsage = async (checked: boolean) => {
     if (statusBarUsageSavingRef.current) return;
@@ -358,6 +621,66 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       setStatusBarUsageSaving(false);
     }
   };
+
+  const openAddEditor = React.useCallback(() => {
+    setEditorState({ mode: 'add', widget: null, replaceSlot: null });
+  }, []);
+
+  const openEditEditor = React.useCallback((widget: GatewayDashboardWidgetConfig) => {
+    setEditorState({
+      mode: 'edit',
+      widget,
+      replaceSlot: resolveWidgetReplaceSlot(widget),
+    });
+  }, []);
+
+  const openReplaceEditor = React.useCallback((widget: GatewayDashboardWidgetConfig) => {
+    setEditorState({
+      mode: 'replace',
+      widget,
+      replaceSlot: resolveWidgetReplaceSlot(widget),
+    });
+  }, []);
+
+  const handleEditorSave = React.useCallback(async (
+    nextWidget: GatewayDashboardWidgetConfig,
+  ): Promise<boolean> => {
+    if (!editorState) {
+      return false;
+    }
+    let nextLayout: GatewayDashboardLayout;
+    if (editorState.mode === 'add') {
+      nextLayout = addDashboardWidget(layout, nextWidget);
+    } else if (editorState.widget) {
+      nextLayout = replaceDashboardWidget(layout, editorState.widget.id, {
+        ...nextWidget,
+        id: editorState.widget.id,
+      });
+    } else {
+      return false;
+    }
+    try {
+      const saved = await saveGatewayDashboardLayout(nextLayout);
+      setLayout(saved);
+      setLayoutError(null);
+      setEditorState(null);
+      return true;
+    } catch (saveError) {
+      console.error('Failed to save gateway dashboard layout:', saveError);
+      return false;
+    }
+  }, [editorState, layout]);
+
+  const handleRemoveWidget = React.useCallback(async (widgetId: string) => {
+    const nextLayout = removeDashboardWidget(layout, widgetId);
+    try {
+      const saved = await saveGatewayDashboardLayout(nextLayout);
+      setLayout(saved);
+      setLayoutError(null);
+    } catch (removeError) {
+      setLayoutError(formatGatewayError(removeError));
+    }
+  }, [layout]);
 
   // Restore the persisted range once, before the first statistics query. The
   // effect below only saves ranges the user actually picked, so this read-back
@@ -409,34 +732,62 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   }, [effectiveCliKey]);
 
   React.useEffect(() => {
-    // Wait for the restore so the first query already uses the saved window;
-    // otherwise the page flashes today's totals before the read-back lands.
-    if (!rangeRestored) return undefined;
+    // A new range must not keep the previous window's per-CLI totals.
+    setCliStats([]);
+  }, [range]);
+
+  React.useEffect(() => {
+    // Wait for the restore and layout load so the first query already uses the
+    // saved window and does not fire based on the default layout's needs.
+    if (!rangeRestored || !layoutLoaded) return undefined;
     void loadStatistics();
     return () => {
       statisticsRequestIdRef.current += 1;
     };
-  }, [loadStatistics, refreshKey, rangeRestored]);
+  }, [loadStatistics, refreshKey, rangeRestored, layoutLoaded]);
 
   React.useEffect(() => {
+    if (!rangeRestored || !layoutLoaded) return undefined;
+    if (!heatmapNeeded) {
+      setHeatmapLoading(false);
+      return undefined;
+    }
     void loadHeatmap();
     return () => {
       heatmapRequestIdRef.current += 1;
     };
-  }, [loadHeatmap, refreshKey]);
+  }, [loadHeatmap, refreshKey, rangeRestored, layoutLoaded, heatmapNeeded]);
 
   React.useEffect(() => {
-    if (refreshIntervalMs <= 0) {
+    if (!rangeRestored || !layoutLoaded) return undefined;
+    if (!cliSummaryNeeded) {
+      setCliLoading(false);
+      return undefined;
+    }
+    void loadCliSummary();
+    return () => {
+      cliSummaryRequestIdRef.current += 1;
+    };
+  }, [loadCliSummary, refreshKey, rangeRestored, layoutLoaded, cliSummaryNeeded]);
+
+  React.useEffect(() => {
+    if (refreshIntervalMs <= 0 || !rangeRestored || !layoutLoaded) {
       return undefined;
     }
     const timer = window.setInterval(() => {
       void loadStatistics();
       void loadHeatmap();
+      void loadCliSummary();
     }, refreshIntervalMs);
     return () => window.clearInterval(timer);
-  }, [loadStatistics, loadHeatmap, refreshIntervalMs]);
-
-  const requestRate = getGatewayRequestsPerMinute(gatewayStatus, effectiveCliKey);
+  }, [
+    loadStatistics,
+    loadHeatmap,
+    loadCliSummary,
+    refreshIntervalMs,
+    rangeRestored,
+    layoutLoaded,
+  ]);
 
   const providerColumns: ColumnsType<GatewayProviderStats> = [
     {
@@ -634,6 +985,341 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     },
   ];
 
+  const resolveWidgetMetric = (widget: GatewayDashboardWidgetConfig): GatewayUsageMetric => {
+    const baseMetric = resolveWidgetBaseMetric(widget.metric);
+    if (widget.allowMetricSwitch === false) {
+      return baseMetric;
+    }
+    const selection = widgetMetricSelections[widget.id];
+    if (selection && selection.baseMetric === baseMetric) {
+      return selection.metric;
+    }
+    return baseMetric;
+  };
+
+  const handleWidgetMetricChange = (
+    widget: GatewayDashboardWidgetConfig,
+    metric: GatewayUsageMetric,
+  ) => {
+    const baseMetric = resolveWidgetBaseMetric(widget.metric);
+    setWidgetMetricSelections((current) => ({
+      ...current,
+      [widget.id]: { baseMetric, metric },
+    }));
+  };
+
+  const renderWidgetActions = (widget: GatewayDashboardWidgetConfig) => {
+    const editLabel = t('gateway.page.statistics.dashboard.editWidget');
+    const replaceLabel = t('gateway.page.statistics.dashboard.replaceWidget');
+    return (
+      <div className={styles.widgetActions}>
+        <Tooltip title={editLabel}>
+          <button
+            type="button"
+            className={styles.widgetActionButton}
+            aria-label={editLabel}
+            onClick={() => openEditEditor(widget)}
+          >
+            <Pencil size={14} aria-hidden="true" />
+          </button>
+        </Tooltip>
+        <Tooltip title={replaceLabel}>
+          <button
+            type="button"
+            className={styles.widgetActionButton}
+            aria-label={replaceLabel}
+            onClick={() => openReplaceEditor(widget)}
+          >
+            <ArrowLeftRight size={14} aria-hidden="true" />
+          </button>
+        </Tooltip>
+      </div>
+    );
+  };
+
+  const renderBreakdownPanel = (
+    widget: GatewayDashboardWidgetConfig,
+    headerActions: React.ReactNode,
+  ) => (
+    <section className={styles.dataPanel}>
+      <div className={styles.panelHeader}>
+        <span>
+          {activeStatsTab === 'providers' ? (
+            <Server className={styles.panelIcon} size={14} aria-hidden="true" />
+          ) : activeStatsTab === 'models' ? (
+            <Gauge className={styles.panelIcon} size={14} aria-hidden="true" />
+          ) : (
+            <FolderTree className={styles.panelIcon} size={14} aria-hidden="true" />
+          )}
+          {widget.title?.trim() || t('gateway.page.statistics.breakdown')}
+        </span>
+        <div className={styles.panelHeaderEnd}>
+          <ManagementSegmented<StatsTabKey>
+            value={activeStatsTab}
+            options={[
+              { value: 'providers', label: t('gateway.page.statistics.providerStats') },
+              { value: 'models', label: t('gateway.page.statistics.modelStats') },
+              { value: 'projects', label: t('gateway.page.statistics.projectStats') },
+            ]}
+            onChange={setActiveStatsTab}
+            ariaLabel={t('gateway.page.statistics.breakdown')}
+          />
+          {headerActions}
+        </div>
+      </div>
+      {activeStatsTab === 'providers' ? (
+        <Table
+          rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.provider_id}`}
+          size="small"
+          tableLayout="fixed"
+          columns={providerColumns}
+          dataSource={state.providerStats}
+          loading={loading}
+          pagination={false}
+          scroll={{ x: 880 }}
+        />
+      ) : activeStatsTab === 'models' ? (
+        <Table
+          rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.model}`}
+          size="small"
+          tableLayout="fixed"
+          columns={modelColumns}
+          dataSource={state.modelStats}
+          loading={loading}
+          pagination={false}
+          scroll={{ x: 880 }}
+          expandable={{
+            // The prices are the ones the backend actually billed, so the
+            // expanded row never disagrees with the amount beside it.
+            expandedRowRender: (record) => (
+              <div className={styles.pricingDetail}>
+                {record.pricing ? (
+                  <>
+                    <span className={styles.pricingDetailLabel}>
+                      {t('gateway.page.statistics.pricingUnit')}
+                    </span>
+                    <span>
+                      {t('gateway.page.statistics.pricingInput', {
+                        value: formatUsd(record.pricing.input_cost_per_million, 4),
+                      })}
+                    </span>
+                    <span>
+                      {t('gateway.page.statistics.pricingOutput', {
+                        value: formatUsd(record.pricing.output_cost_per_million, 4),
+                      })}
+                    </span>
+                    <span>
+                      {t('gateway.page.statistics.pricingCacheRead', {
+                        value: formatUsd(record.pricing.cache_read_cost_per_million, 4),
+                      })}
+                    </span>
+                    <span>
+                      {t('gateway.page.statistics.pricingCacheCreation', {
+                        value: formatUsd(record.pricing.cache_creation_cost_per_million, 4),
+                      })}
+                    </span>
+                  </>
+                ) : (
+                  <span>{t('gateway.page.statistics.pricingUnavailable')}</span>
+                )}
+              </div>
+            ),
+          }}
+        />
+      ) : (
+        <Table
+          rowKey={(record) => record.project_path}
+          size="small"
+          tableLayout="fixed"
+          columns={projectColumns}
+          dataSource={state.projectStats}
+          loading={loading}
+          pagination={false}
+          scroll={{ x: 960 }}
+          locale={{
+            emptyText: (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={
+                  loading
+                    ? t('common.loading')
+                    : t('gateway.page.statistics.projectEmpty')
+                }
+              />
+            ),
+          }}
+        />
+      )}
+    </section>
+  );
+
+  const resolvePluginWidgetTitle = (widget: GatewayDashboardWidgetConfig): string =>
+    resolveGatewayWidgetDisplayTitle(t, widget, {
+      language: i18n.language,
+      pluginWidgets: pluginGatewayWidgets,
+      pluginPanels,
+    });
+
+  const renderWidget = (widget: GatewayDashboardWidgetConfig): React.ReactNode => {
+    const headerActions = renderWidgetActions(widget);
+    switch (widget.kind) {
+      case 'overview':
+        return (
+          <div className={styles.overviewWidget}>
+            <GatewayUsageOverview
+              summary={state.summary}
+              requestsPerMinute={requestRate}
+              title={widget.title}
+              headerActions={headerActions}
+            />
+            <div className={styles.hintGroup}>
+              <p className={styles.usageNote}>{t('gateway.page.requests.nativeUsage.overviewHint')}</p>
+              {unpricedModels.length > 0 ? (
+                <>
+                  <p className={styles.usageNote}>
+                    {t('gateway.page.statistics.unpricedModelsHint', { count: unpricedModels.length })}
+                    {' '}
+                    {unpricedModels.slice(0, UNPRICED_MODEL_NAME_LIMIT).map((model) => (
+                      <code key={model} className={styles.unpricedModelName}>
+                        {model}
+                      </code>
+                    ))}
+                    {unpricedModels.length > UNPRICED_MODEL_NAME_LIMIT
+                      ? t('gateway.page.statistics.unpricedModelsMore', {
+                          count: unpricedModels.length - UNPRICED_MODEL_NAME_LIMIT,
+                        })
+                      : ''}
+                  </p>
+                  <button
+                    type="button"
+                    className={styles.hintAction}
+                    onClick={() => setShowPricingModal(true)}
+                  >
+                    {t('gateway.page.statistics.unpricedModelsAction')}
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </div>
+        );
+      case 'trend_bar':
+        return (
+          <GatewayUsageTrendChart
+            trends={state.trends}
+            startDate={state.trendRange?.startDate ?? 0}
+            endDate={state.trendRange?.endDate ?? 0}
+            loading={loading}
+            metric={resolveWidgetMetric(widget)}
+            onMetricChange={(metric) => handleWidgetMetricChange(widget, metric)}
+            rangeLabel={rangeLabel}
+            title={widget.title}
+            allowMetricSwitch={widget.allowMetricSwitch !== false}
+            headerActions={headerActions}
+          />
+        );
+      case 'trend_line':
+      case 'trend_stacked_tokens':
+      case 'trend_composed':
+      case 'dimension_donut':
+      case 'dimension_rank_bar':
+        return (
+          <GatewayCustomChartCard
+            widget={widget}
+            data={customChartData}
+            loading={loading || (widget.source === 'clis' && cliLoading)}
+            rangeLabel={rangeLabel}
+            headerActions={headerActions}
+          />
+        );
+      case 'breakdown_table':
+        return renderBreakdownPanel(widget, headerActions);
+      case 'activity_heatmap':
+        return (
+          <GatewayActivityHeatmap
+            trends={heatmapTrends}
+            loading={loading || heatmapLoading}
+            metric={resolveWidgetMetric(widget)}
+            onMetricChange={(metric) => handleWidgetMetricChange(widget, metric)}
+            title={widget.title}
+            allowMetricSwitch={widget.allowMetricSwitch !== false}
+            headerActions={headerActions}
+          />
+        );
+      case 'channel_quotas':
+        return (
+          <GatewayChannelQuotasCard
+            widget={widget}
+            active={isActive && channelQuotasNeeded}
+            refreshKey={refreshKey}
+            loading={loading}
+            headerActions={headerActions}
+          />
+        );
+      case 'plugin_widget': {
+        const registry = widget.pluginId && widget.widgetId
+          ? pluginGatewayWidgets.find(
+              (entry) =>
+                entry.pluginId === widget.pluginId && entry.widgetId === widget.widgetId,
+            )
+          : undefined;
+        return (
+          <GatewayPluginWidgetFrame
+            key={`${widget.id}:${widget.pluginId ?? ''}:${widget.widgetId ?? ''}`}
+            kind="plugin_widget"
+            pluginId={widget.pluginId ?? ''}
+            widgetId={widget.widgetId ?? ''}
+            title={resolvePluginWidgetTitle(widget)}
+            pluginName={registry?.pluginName}
+            defaultHeight={registry?.defaultHeight}
+            height={widget.height ?? null}
+            active={isActive}
+            gatewayFilter={gatewayFilter}
+            headerActions={headerActions}
+            unavailable={pluginWidgetsLoaded && !registry}
+            onReplace={() => openReplaceEditor(widget)}
+            onRemove={() => void handleRemoveWidget(widget.id)}
+          />
+        );
+      }
+      case 'plugin_panel': {
+        const panel = widget.widgetId
+          ? pluginPanels.find(
+              (entry) =>
+                entry.slot === 'usage'
+                && entry.panelId === widget.widgetId
+                && (!widget.pluginId || entry.pluginId === widget.pluginId),
+            )
+          : undefined;
+        return (
+          <GatewayPluginWidgetFrame
+            key={`${widget.id}:${widget.pluginId ?? ''}:${widget.widgetId ?? ''}`}
+            kind="plugin_panel"
+            pluginId={widget.pluginId ?? panel?.pluginId ?? ''}
+            widgetId={widget.widgetId ?? ''}
+            title={resolvePluginWidgetTitle(widget)}
+            pluginName={panel?.pluginName}
+            defaultHeight={220}
+            height={widget.height ?? null}
+            active={isActive}
+            gatewayFilter={gatewayFilter}
+            headerActions={headerActions}
+            unavailable={pluginPanelsLoaded && !panel}
+            onReplace={() => openReplaceEditor(widget)}
+            onRemove={() => void handleRemoveWidget(widget.id)}
+          />
+        );
+      }
+      default:
+        return (
+          <InlineNotice
+            type="warning"
+            title={t('gateway.page.statistics.dashboard.unsupportedWidget')}
+            action={headerActions}
+          />
+        );
+    }
+  };
+
   return (
     <div className={styles.viewStack} aria-busy={loading}>
       {error ? (
@@ -641,6 +1327,16 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           <AlertCircle size={14} aria-hidden="true" />
           <span>{error}</span>
         </div>
+      ) : null}
+
+      {layoutError ? (
+        <InlineNotice
+          type="error"
+          title={t('gateway.page.statistics.dashboard.saveFailed')}
+          description={layoutError}
+          closable
+          onClose={() => setLayoutError(null)}
+        />
       ) : null}
 
       <div className={styles.filterBar}>
@@ -714,7 +1410,11 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           <button
             type="button"
             className={styles.refreshButton}
-            onClick={() => void loadStatistics()}
+            onClick={() => {
+              void loadStatistics();
+              void loadHeatmap();
+              void loadCliSummary();
+            }}
             disabled={loading}
             aria-label={t('common.refresh')}
             title={t('common.refresh')}
@@ -730,167 +1430,50 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           >
             <DollarSign size={14} aria-hidden="true" />
           </button>
-        </div>
-      </div>
-
-      <GatewayUsageOverview summary={state.summary} requestsPerMinute={requestRate} />
-      <div className={styles.hintGroup}>
-        <p className={styles.usageNote}>{t('gateway.page.requests.nativeUsage.overviewHint')}</p>
-        {unpricedModels.length > 0 ? (
-          <>
-            <p className={styles.usageNote}>
-              {t('gateway.page.statistics.unpricedModelsHint', { count: unpricedModels.length })}
-              {' '}
-              {unpricedModels.slice(0, UNPRICED_MODEL_NAME_LIMIT).map((model) => (
-                <code key={model} className={styles.unpricedModelName}>
-                  {model}
-                </code>
-              ))}
-              {unpricedModels.length > UNPRICED_MODEL_NAME_LIMIT
-                ? t('gateway.page.statistics.unpricedModelsMore', {
-                    count: unpricedModels.length - UNPRICED_MODEL_NAME_LIMIT,
-                  })
-                : ''}
-            </p>
+          <Tooltip title={t('gateway.page.statistics.dashboard.customize')}>
             <button
               type="button"
-              className={styles.hintAction}
-              onClick={() => setShowPricingModal(true)}
+              className={styles.refreshButton}
+              onClick={() => setCustomizeOpen(true)}
+              aria-label={t('gateway.page.statistics.dashboard.customize')}
             >
-              {t('gateway.page.statistics.unpricedModelsAction')}
+              <SlidersHorizontal size={14} aria-hidden="true" />
             </button>
-          </>
-        ) : null}
+          </Tooltip>
+        </div>
       </div>
 
-      <GatewayUsageTrendChart
-        trends={state.trends}
-        startDate={state.trendRange?.startDate ?? 0}
-        endDate={state.trendRange?.endDate ?? 0}
-        loading={loading}
-        metric={trendMetric}
-        onMetricChange={setTrendMetric}
-        rangeLabel={
-          range.preset === 'custom'
-            ? t('gateway.page.statistics.range.custom')
-            : t(`gateway.page.statistics.range.${range.preset}`)
-        }
-      />
-
-      <section className={styles.dataPanel}>
-        <div className={styles.panelHeader}>
-          <span>
-            {activeStatsTab === 'providers' ? (
-              <Server className={styles.panelIcon} size={14} aria-hidden="true" />
-            ) : activeStatsTab === 'models' ? (
-              <Gauge className={styles.panelIcon} size={14} aria-hidden="true" />
-            ) : (
-              <FolderTree className={styles.panelIcon} size={14} aria-hidden="true" />
-            )}
-            {t('gateway.page.statistics.breakdown')}
-          </span>
-          <ManagementSegmented<StatsTabKey>
-            value={activeStatsTab}
-            options={[
-              { value: 'providers', label: t('gateway.page.statistics.providerStats') },
-              { value: 'models', label: t('gateway.page.statistics.modelStats') },
-              { value: 'projects', label: t('gateway.page.statistics.projectStats') },
-            ]}
-            onChange={setActiveStatsTab}
-            ariaLabel={t('gateway.page.statistics.breakdown')}
-          />
-        </div>
-        {activeStatsTab === 'providers' ? (
-          <Table
-            rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.provider_id}`}
-            size="small"
-            tableLayout="fixed"
-            columns={providerColumns}
-            dataSource={state.providerStats}
-            loading={loading}
-            pagination={false}
-            scroll={{ x: 880 }}
-          />
-        ) : activeStatsTab === 'models' ? (
-          <Table
-            rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.model}`}
-            size="small"
-            tableLayout="fixed"
-            columns={modelColumns}
-            dataSource={state.modelStats}
-            loading={loading}
-            pagination={false}
-            scroll={{ x: 880 }}
-            expandable={{
-              // The prices are the ones the backend actually billed, so the
-              // expanded row never disagrees with the amount beside it.
-              expandedRowRender: (record) => (
-                <div className={styles.pricingDetail}>
-                  {record.pricing ? (
-                    <>
-                      <span className={styles.pricingDetailLabel}>
-                        {t('gateway.page.statistics.pricingUnit')}
-                      </span>
-                      <span>
-                        {t('gateway.page.statistics.pricingInput', {
-                          value: formatUsd(record.pricing.input_cost_per_million, 4),
-                        })}
-                      </span>
-                      <span>
-                        {t('gateway.page.statistics.pricingOutput', {
-                          value: formatUsd(record.pricing.output_cost_per_million, 4),
-                        })}
-                      </span>
-                      <span>
-                        {t('gateway.page.statistics.pricingCacheRead', {
-                          value: formatUsd(record.pricing.cache_read_cost_per_million, 4),
-                        })}
-                      </span>
-                      <span>
-                        {t('gateway.page.statistics.pricingCacheCreation', {
-                          value: formatUsd(record.pricing.cache_creation_cost_per_million, 4),
-                        })}
-                      </span>
-                    </>
-                  ) : (
-                    <span>{t('gateway.page.statistics.pricingUnavailable')}</span>
-                  )}
+      <div className={styles.canvasGrid}>
+        {visibleWidgets.length === 0 ? (
+          <div className={styles.canvasEmpty}>
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={(
+                <div className={styles.canvasEmptyText}>
+                  <span className={styles.canvasEmptyTitle}>
+                    {t('gateway.page.statistics.dashboard.emptyCanvas')}
+                  </span>
+                  <span>{t('gateway.page.statistics.dashboard.emptyCanvasHint')}</span>
                 </div>
-              ),
-            }}
-          />
-        ) : (
-          <Table
-            rowKey={(record) => record.project_path}
-            size="small"
-            tableLayout="fixed"
-            columns={projectColumns}
-            dataSource={state.projectStats}
-            loading={loading}
-            pagination={false}
-            scroll={{ x: 960 }}
-            locale={{
-              emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    loading
-                      ? t('common.loading')
-                      : t('gateway.page.statistics.projectEmpty')
-                  }
-                />
-              ),
-            }}
-          />
-        )}
-      </section>
-
-      <GatewayActivityHeatmap
-        trends={heatmapTrends}
-        loading={loading}
-        metric={heatmapMetric}
-        onMetricChange={setHeatmapMetric}
-      />
+              )}
+            />
+            <button
+              type="button"
+              className={styles.canvasEmptyAction}
+              onClick={() => setCustomizeOpen(true)}
+            >
+              {t('gateway.page.statistics.dashboard.customize')}
+            </button>
+          </div>
+        ) : visibleWidgets.map((widget) => (
+          <div
+            key={widget.id}
+            className={widget.span === 'half' ? styles.canvasItemHalf : styles.canvasItemFull}
+          >
+            {renderWidget(widget)}
+          </div>
+        ))}
+      </div>
 
       {supportsStatusBarUsage ? (
         <section className={styles.statusBarSettingPanel}>
@@ -929,6 +1512,35 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
       <ModelPricingModal
         open={showPricingModal}
         onClose={() => setShowPricingModal(false)}
+      />
+
+      <GatewayDashboardCustomizeDrawer
+        open={customizeOpen}
+        layout={layout}
+        pluginWidgets={pluginGatewayWidgets}
+        pluginPanels={pluginPanels}
+        onClose={() => setCustomizeOpen(false)}
+        onLayoutChange={(nextLayout) => {
+          setLayout(nextLayout);
+          setLayoutError(null);
+        }}
+        onAddWidget={openAddEditor}
+        onEditWidget={(widget) => openEditEditor(widget)}
+      />
+
+      <GatewayWidgetEditorModal
+        open={editorOpen}
+        mode={editorState?.mode ?? 'add'}
+        initialWidget={editorState?.widget ?? null}
+        replaceSlot={editorState?.replaceSlot ?? null}
+        layout={layout}
+        pluginWidgets={pluginGatewayWidgets}
+        pluginPanels={pluginPanels}
+        previewData={editorPreviewData}
+        previewLoading={loading || heatmapLoading || cliLoading}
+        rangeLabel={rangeLabel}
+        onSave={handleEditorSave}
+        onCancel={() => setEditorState(null)}
       />
     </div>
   );

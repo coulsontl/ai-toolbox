@@ -17,6 +17,7 @@
   - `cli_resolver` 的手动 CLI 覆盖注册表——每次 `load/save` 用持久化值**整体替换**，空设置即清空；
   - 托盘菜单、窗口代理客户端、keep-awake、自动备份调度器都是读设置的消费者，不反向持有设置。
 - provider 列表的排序偏好与最近使用时间不是独立表，存在同一条 app 记录的嵌套键 `provider_sort_modes` / `provider_last_used` 里（`provider_list_state.rs`）。同一批嵌套键还有布局偏好 `provider_view_modes`（`list` / `card`），三个键各有自己的 `save_provider_*` command，`get_provider_list_state` 一次返回全部。（`provider_card_subtitle_roles` 曾与之并列，2026-10-12 随「卡片第二行改为列出全部角色模型」一并删除。）
+- 网关首页自定义画布布局存在同一记录的嵌套键 `gateway_dashboard_layout`（`GatewayDashboardLayout`，camelCase：`{ version: 1, widgets: GatewayDashboardWidgetConfig[] }`，最多 32 个 widget，`id` 非空唯一、`kind`/`span` 等按白名单校验，`topN` 夹紧 3..=20、`height` 夹紧 120..=960）。它由 `get_gateway_dashboard_layout` / `save_gateway_dashboard_layout` / `reset_gateway_dashboard_layout` 专属命令局部 patch 写入；**通用 `save_settings` 在写库前会把 DB 中已有的 `gateway_dashboard_layout` 覆盖回 payload，旧设置页快照不会清空布局**。旧记录缺键或值损坏时 adapter 回退默认四块（overview / trend_bar / breakdown_table / activity_heatmap）。
 
 ## 核心设计决策（Why）
 
@@ -57,7 +58,7 @@ sequenceDiagram
 
 ## 易错点与历史坑（Gotchas）
 
-- **`save_settings` 是全量替换**：adapter 只序列化 `AppSettings` 的字段，任何「存在 app 记录里但不在 `AppSettings` 结构里」的键都会在下次前端保存时被静默删除。新增这类键必须同时加到 `types.rs` + `adapter.rs`，否则不要放进这条记录。
+- **`save_settings` 是全量替换**：adapter 只序列化 `AppSettings` 的字段，任何「存在 app 记录里但不在 `AppSettings` 结构里」的键都会在下次前端保存时被静默删除。新增这类键必须同时加到 `types.rs` + `adapter.rs`，否则不要放进这条记录。`gateway_dashboard_layout` 是例外中的例外：它虽在 `AppSettings` 里（保证 adapter 读写），但由专属命令独占写入，`save_settings_to_sqlite_conn` 会在 `db_put` 前用 DB 已有值覆盖它；新增类似的「专属命令所有」嵌套键时照抄 `preserve_gateway_dashboard_layout`，不要只靠前端提交最新快照。
 - **前端必须提交完整对象**：`AppSettings` 没有 `#[serde(default)]`，缺字段的 payload 会让 `save_settings` 直接反序列化失败（不是静默丢数据）。前端所有 setter 的约定是 `getSettings()` → spread 改一个字段 → `saveSettings()`。
 - **读-改-写有并发窗口**：`set_manual_cli_path`、`save_provider_sort_mode`、`record_provider_last_used` 都是「先 load 再 save/patch」，且分两次取 DB 锁；两次之间插入的其它写入会被回退。新增此类命令时尽量把读写放进同一个 `with_conn` 闭包，或明确接受这个窗口。前端 `save_settings` 之间的并发由调用方串行化（如 `keepAwakeSettings` 的队列、language 保存前的 preference 重查）。
 - **控制面 `/v1/settings` 也是一个全量写入口**：`control_api/routes_settings.rs` 先在授权弹窗前用 `get_settings` 读取**原始**对象并合并局部 patch，只做校验（未知顶层字段、类型错误、空对象先返回 400）；`approve_write` 通过后**重新读取最新记录**，用同一 patch 再合并（`merge_patch_preserving_secrets`，`***`/null 保留密钥、空串清空），最后调用 `save_settings`。审批等待不持有旧快照；残余并发窗口只有审批后的读-合并-写（与 `set_manual_cli_path` 属同一类），不要假设中间没有别的写入。`merge_settings_patch` 只校验顶层字段名，嵌套对象的拼写错误按 serde 语义被忽略。它的 GET 响应是脱敏视图，绝不能拿去回写；新增设置字段时不需要改路由，但字段名一旦变化会同时影响 CLI 的 `--json-body` 契约。
@@ -85,7 +86,7 @@ sequenceDiagram
 
 ## 最小验证
 
-- `cd tauri && cargo test --lib settings --jobs 2`：覆盖 adapter 默认值与历史默认迁移、`store` 的 SQLite 往返、嵌套 patch 不覆盖其它字段、记录缺失时按需创建、`provider_list_state` 的合并与刷新语义。
+- `cd tauri && cargo test --lib settings --jobs 2`：覆盖 adapter 默认值与历史默认迁移、`store` 的 SQLite 往返、嵌套 patch 不覆盖其它字段、记录缺失时按需创建、`provider_list_state` 的合并与刷新语义、`gateway_dashboard_layout` 的校验/归一化、默认布局与通用 `save_settings` 保留语义。
 - 手工路径：改主题/语言/可见 tab → 重启后保持；清空语言回到「系统默认」并跟随系统；托盘菜单跟随 `visible_tabs`；改代理后新建请求走新代理。
 - 涉及备份域的改动跑 `cargo test --lib settings::backup --jobs 2`（见 `backup/AGENTS.md`）。
 - 本轮只改文档或静态逻辑时，明确说明未做真实「改设置 → 重启 → 托盘」端到端验证。

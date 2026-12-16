@@ -1998,9 +1998,196 @@ export interface CustomChannelView {
   remark: string;
   /** Free-form channel tags used for filtering and downstream search. */
   tags: string[];
+  /** Sanitized usage-query config; absent when the channel has none. */
+  usageQuery?: CustomChannelUsageQueryView | null;
   referencedRouteCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Declarative request definition for the `"path"` usage-query mode. */
+export interface CustomChannelUsagePathConfig {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string | null;
+  extractExpr: string;
+}
+
+/** Sanitized usage-query config returned to the desktop UI. */
+export interface CustomChannelUsageQueryView {
+  enabled: boolean;
+  /** `"builtin"` or `"path"`. */
+  mode: string;
+  templateId: string;
+  baseUrl?: string | null;
+  hasOverrideApiKey: boolean;
+  overrideApiKeyPreview: string;
+  hasAccessToken: boolean;
+  accessTokenPreview: string;
+  userId?: string | null;
+  pathConfig?: CustomChannelUsagePathConfig | null;
+  timeoutSecs: number;
+  autoRefreshMinutes: number;
+}
+
+/**
+ * PATCH payload for a custom channel's usage query. Omitted secret fields keep
+ * the stored value, while `""` clears it.
+ */
+export interface CustomChannelUsageConfigPatchInput {
+  enabled?: boolean;
+  mode?: string;
+  templateId?: string;
+  baseUrl?: string;
+  /** Omit to keep, `""` to clear, otherwise replace. */
+  apiKey?: string;
+  /** Omit to keep, `""` to clear, otherwise replace. */
+  accessToken?: string;
+  userId?: string;
+  pathConfig?: CustomChannelUsagePathConfig;
+  timeoutSecs?: number;
+  autoRefreshMinutes?: number;
+}
+
+export interface SaveCustomChannelUsageConfigInput
+  extends CustomChannelUsageConfigPatchInput {
+  channelId: string;
+}
+
+export interface RefreshCustomChannelUsageInput {
+  channelId: string;
+  /** Refresh one key/account snapshot; omit to refresh every active key. */
+  keyRef?: string | null;
+}
+
+export interface TestCustomChannelUsageInput {
+  channelId: string;
+  config?: CustomChannelUsageConfigPatchInput;
+  keyRef?: string | null;
+  /** Plaintext key override used only for this test request. */
+  apiKey?: string | null;
+}
+
+export interface DetectCustomChannelUsageInput {
+  channelId: string;
+  baseUrl?: string | null;
+  apiKey?: string | null;
+}
+
+/** One built-in usage adapter template available for `"builtin"` mode. */
+export interface BuiltinUsageTemplateMeta {
+  id: string;
+  /** `"balance"`, `"plan"` or `"relay"`. */
+  category: string;
+  label: string;
+  zhLabel: string;
+  description: string;
+  zhDescription: string;
+  accountScope: boolean;
+  requiresAccessToken: boolean;
+  requiresUserId: boolean;
+  defaultHosts: string[];
+}
+
+/** One normalized quota row returned by any usage adapter. */
+export interface ChannelQuotaItem {
+  /** `"balance"`, `"window"` or `"text"`. */
+  kind: string;
+  label?: string | null;
+  remaining?: number | null;
+  used?: number | null;
+  total?: number | null;
+  unit?: string | null;
+  percent?: number | null;
+  resetsAt?: string | null;
+  display?: string | null;
+  isValid?: boolean | null;
+  invalidMessage?: string | null;
+  extra?: string | null;
+}
+
+/** Cached quota snapshot for one API key or the channel account. */
+export interface ChannelKeyQuotaSnapshot {
+  /** `sha256(key)[..16]`, or `"__account__"` for account-level snapshots. */
+  keyRef: string;
+  keyPreview: string;
+  /** `"builtin"`, `"path"` or `"plugin"`. */
+  source: string;
+  sourcePluginId?: string | null;
+  plan?: string | null;
+  items: ChannelQuotaItem[];
+  ok: boolean;
+  stale: boolean;
+  error?: string | null;
+  updatedAt?: string | null;
+  lastAttemptAt: string;
+}
+
+/** Cached quota snapshots for one custom channel. */
+export interface ChannelQuotaRecord {
+  channelId: string;
+  accountScope: boolean;
+  entries: ChannelKeyQuotaSnapshot[];
+  updatedAt: string;
+}
+
+/** Result of running an unsaved usage-query draft once. */
+export interface CustomChannelUsageTestResult {
+  ok: boolean;
+  mode: string;
+  templateId: string;
+  keyRef: string;
+  keyPreview: string;
+  accountScope: boolean;
+  plan?: string | null;
+  items: ChannelQuotaItem[];
+  error?: string | null;
+  rawStatus?: number | null;
+  /** Redacted, size-limited raw upstream response captured for the test. */
+  rawResponse?: string | null;
+  origin?: string | null;
+  durationMs: number;
+}
+
+/** Sanitized preview returned by a successful relay-template probe. */
+export interface DetectUsagePreview {
+  ok: boolean;
+  plan?: string | null;
+  items: ChannelQuotaItem[];
+  error?: string | null;
+  rawResponse?: string | null;
+  origin?: string | null;
+}
+
+/** Result of auto-detecting a built-in usage template. */
+export interface DetectUsageTemplateResult {
+  matched: boolean;
+  templateId?: string | null;
+  /** `official_host`, `local_host_skipped`, `no_api_key`, `invalid_base_url`,
+   *  `probe_sub2api`, `probe_newapi_token`, `not_detected` or `client_error`. */
+  reason: string;
+  template?: BuiltinUsageTemplateMeta | null;
+  baseUrl?: string | null;
+  origin?: string | null;
+  preview?: DetectUsagePreview | null;
+}
+
+/** Sanitized quota snapshots merged for extension pages. */
+export interface ChannelQuotasBridgeResult {
+  pluginAccounts: PluginAccountSummary[];
+  customChannels: ChannelQuotaRecord[];
+}
+
+/** Payload a plugin reports through `channels.reportQuota`. */
+export interface PluginChannelQuotaReportInput {
+  accountScope?: boolean;
+  keyRef?: string;
+  keyPreview?: string;
+  plan?: string | null;
+  items?: ChannelQuotaItem[];
+  ok?: boolean;
+  error?: string | null;
 }
 
 export interface CustomChannelCreateInput {
@@ -2167,6 +2354,52 @@ export const detectCustomChannelEndpoints = (
   input: DetectCustomChannelEndpointsInput,
 ): Promise<DetectCustomChannelEndpointsResult> =>
   invoke<DetectCustomChannelEndpointsResult>('plugins_detect_custom_channel_endpoints', { input });
+
+// ---- custom channel usage / quota snapshots --------------------------------
+
+export const listCustomChannelUsageTemplates = (): Promise<BuiltinUsageTemplateMeta[]> =>
+  invoke<BuiltinUsageTemplateMeta[]>('plugins_list_custom_channel_usage_templates');
+
+export const listCustomChannelQuotas = (): Promise<ChannelQuotaRecord[]> =>
+  invoke<ChannelQuotaRecord[]>('plugins_list_custom_channel_quotas');
+
+export const saveCustomChannelUsageConfig = (
+  input: SaveCustomChannelUsageConfigInput,
+): Promise<CustomChannelView> =>
+  invoke<CustomChannelView>('plugins_save_custom_channel_usage_config', { input });
+
+export const refreshCustomChannelUsage = (
+  input: RefreshCustomChannelUsageInput,
+): Promise<ChannelQuotaRecord> =>
+  invoke<ChannelQuotaRecord>('plugins_refresh_custom_channel_usage', { input });
+
+export const testCustomChannelUsage = (
+  input: TestCustomChannelUsageInput,
+): Promise<CustomChannelUsageTestResult> =>
+  invoke<CustomChannelUsageTestResult>('plugins_test_custom_channel_usage', { input });
+
+export const detectCustomChannelUsage = (
+  input: DetectCustomChannelUsageInput,
+): Promise<DetectUsageTemplateResult> =>
+  invoke<DetectUsageTemplateResult>('plugins_detect_custom_channel_usage', { input });
+
+/** Bridge command backing `channels.listQuotas` for extension pages. */
+export const listPluginPageBridgeChannelQuotas = (
+  pluginId: string,
+): Promise<ChannelQuotasBridgeResult> =>
+  invoke<ChannelQuotasBridgeResult>('plugins_page_bridge_channels_list_quotas', { pluginId });
+
+/** Bridge command backing `channels.reportQuota` for extension pages. */
+export const reportPluginPageBridgeChannelQuota = (
+  pluginId: string,
+  channelId: string,
+  payload: PluginChannelQuotaReportInput | Record<string, unknown>,
+): Promise<ChannelKeyQuotaSnapshot> =>
+  invoke<ChannelKeyQuotaSnapshot>('plugins_page_bridge_channels_report_quota', {
+    pluginId,
+    channelId,
+    payload,
+  });
 
 // ---- custom plugin pages ---------------------------------------------------
 
@@ -3184,3 +3417,49 @@ export const completeBridgePluginTaskEvent = (
   outcome: PluginTaskOutcome,
 ): Promise<void> =>
   invoke<void>('plugins_bridge_tasks_complete_event', { pluginId, runId, outcome });
+
+// ---- gateway dashboard widgets (`aiToolbox.gatewayWidgets`) ----------------
+
+/** One gateway dashboard widget of an enabled plugin, ready for the host. */
+export interface RegisteredPluginGatewayWidget {
+  pluginId: string;
+  pluginName: string;
+  packageName: string;
+  pluginVersion: string;
+  pluginIcon: string;
+  widgetId: string;
+  title: string;
+  titles: Record<string, string>;
+  replaces: string[];
+  defaultSpan: string;
+  defaultHeight: number;
+  permissions: string[];
+}
+
+export const listPluginGatewayWidgets = (): Promise<RegisteredPluginGatewayWidget[]> =>
+  invoke<RegisteredPluginGatewayWidget[]>('plugins_list_gateway_widgets');
+
+export const openPluginGatewayWidget = (
+  pluginId: string,
+  widgetId: string,
+): Promise<PluginPageSession> =>
+  invoke<PluginPageSession>('plugins_open_gateway_widget', { pluginId, widgetId });
+
+/** Release the host-side token a gateway widget session holds. */
+export const closePluginGatewayWidget = (
+  pluginId: string,
+  widgetId: string,
+): Promise<void> =>
+  invoke<void>('plugins_close_gateway_widget', { pluginId, widgetId });
+
+/** Read-only gateway statistics bridge for dashboard widget pages. */
+export const queryPluginPageBridgeGatewayStats = (
+  pluginId: string,
+  action: string,
+  params?: Record<string, unknown> | null,
+): Promise<unknown> =>
+  invoke<unknown>('plugins_page_bridge_gateway_stats', {
+    pluginId,
+    action,
+    params: params ?? null,
+  });
