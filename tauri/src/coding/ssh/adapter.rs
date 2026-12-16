@@ -5,6 +5,9 @@ use super::types::{
     SSHFileMapping, SSHSyncConfig,
 };
 use crate::coding::config_cleanup;
+use crate::coding::skills::sync_filter::{
+    normalize_skills_sync_ids, normalize_skills_sync_mode,
+};
 use crate::coding::skills::sync_warnings::merge_foreign_path_warnings;
 use chrono::Local;
 use serde_json::{json, Value};
@@ -74,6 +77,30 @@ pub fn config_from_db_value(
             .or_else(|| value.get("claudeRootPermissionFix"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        skills_sync_filter_enabled: value
+            .get("skills_sync_filter_enabled")
+            .or_else(|| value.get("skillsSyncFilterEnabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        skills_sync_mode: normalize_skills_sync_mode(
+            value
+                .get("skills_sync_mode")
+                .or_else(|| value.get("skillsSyncMode"))
+                .and_then(|v| v.as_str()),
+        ),
+        skills_sync_ids: normalize_skills_sync_ids(
+            &value
+                .get("skills_sync_ids")
+                .or_else(|| value.get("skillsSyncIds"))
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        ),
         module_statuses: vec![],
     }
 }
@@ -87,6 +114,9 @@ pub fn config_to_db_value(config: &SSHSyncConfig) -> Value {
         "last_sync_status": config.last_sync_status,
         "last_sync_error": config.last_sync_error,
         "claude_root_permission_fix": config.claude_root_permission_fix,
+        "skills_sync_filter_enabled": config.skills_sync_filter_enabled,
+        "skills_sync_mode": config.skills_sync_mode,
+        "skills_sync_ids": config.skills_sync_ids,
     })
 }
 
@@ -417,6 +447,103 @@ mod tests {
         assert_eq!(
             config_to_db_value(&config)["claude_root_permission_fix"],
             json!(true)
+        );
+    }
+
+    #[test]
+    fn ssh_config_skills_sync_filter_defaults_to_disabled_all_mode() {
+        let defaults = SSHSyncConfig::default();
+        assert!(!defaults.skills_sync_filter_enabled);
+        assert_eq!(defaults.skills_sync_mode, "all");
+        assert!(defaults.skills_sync_ids.is_empty());
+
+        let config = config_from_db_value(
+            json!({
+                "enabled": true,
+                "active_connection_id": "conn-1",
+            }),
+            vec![],
+            vec![],
+        );
+        assert!(!config.skills_sync_filter_enabled);
+        assert_eq!(config.skills_sync_mode, "all");
+        assert!(config.skills_sync_ids.is_empty());
+    }
+
+    #[test]
+    fn ssh_config_reads_skills_sync_filter_from_both_casing_styles() {
+        for (enabled_key, mode_key, ids_key) in [
+            (
+                "skills_sync_filter_enabled",
+                "skills_sync_mode",
+                "skills_sync_ids",
+            ),
+            (
+                "skillsSyncFilterEnabled",
+                "skillsSyncMode",
+                "skillsSyncIds",
+            ),
+        ] {
+            let config = config_from_db_value(
+                json!({
+                    enabled_key: true,
+                    mode_key: " include ",
+                    ids_key: [" builtin:ai-toolbox ", "", "skill-a", "skill-a"],
+                }),
+                vec![],
+                vec![],
+            );
+            assert!(
+                config.skills_sync_filter_enabled,
+                "key {enabled_key} should be read"
+            );
+            assert_eq!(config.skills_sync_mode, "include");
+            assert_eq!(
+                config.skills_sync_ids,
+                vec!["builtin:ai-toolbox".to_string(), "skill-a".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_config_invalid_skills_sync_mode_falls_back_to_all() {
+        let config = config_from_db_value(
+            json!({
+                "skills_sync_mode": "unknown-mode",
+                "skills_sync_ids": ["skill-a"],
+            }),
+            vec![],
+            vec![],
+        );
+        assert_eq!(config.skills_sync_mode, "all");
+    }
+
+    #[test]
+    fn ssh_config_skills_sync_filter_roundtrips_through_db_value() {
+        let config = SSHSyncConfig {
+            skills_sync_filter_enabled: true,
+            skills_sync_mode: "exclude".to_string(),
+            skills_sync_ids: vec![
+                "builtin:ai-toolbox".to_string(),
+                "skill-a".to_string(),
+            ],
+            ..SSHSyncConfig::default()
+        };
+
+        let value = config_to_db_value(&config);
+        assert_eq!(value["skills_sync_filter_enabled"], json!(true));
+        assert_eq!(value["skills_sync_mode"], "exclude");
+        assert_eq!(
+            value["skills_sync_ids"],
+            json!(["builtin:ai-toolbox", "skill-a"])
+        );
+
+        let reloaded = config_from_db_value(value, vec![], vec![]);
+        assert_eq!(reloaded.skills_sync_filter_enabled, true);
+        assert_eq!(reloaded.skills_sync_mode, "exclude");
+        assert_eq!(
+            reloaded.skills_sync_ids,
+            vec!["builtin:ai-toolbox".to_string(), "skill-a".to_string()]
         );
     }
 

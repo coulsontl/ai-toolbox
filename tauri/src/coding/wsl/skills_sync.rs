@@ -21,6 +21,9 @@ use crate::coding::skills::central_repo::{resolve_central_repo_path, resolve_ski
 use crate::coding::skills::content_hash::hash_dir;
 use crate::coding::skills::remote_target::{RemoteSkillTargetAction, SkillTargetOperation};
 use crate::coding::skills::skill_store;
+use crate::coding::skills::sync_filter::{
+    filter_skills_for_remote_sync, normalize_skills_sync_mode, SkillsSyncFilter,
+};
 use crate::coding::skills::sync_warnings::merge_foreign_path_warnings;
 use crate::coding::tools::builtin::BUILTIN_TOOLS;
 use crate::db::helpers::db_get;
@@ -321,8 +324,16 @@ async fn sync_skills_to_wsl_inner(
         })
         .collect();
 
-    // Get all managed skills
-    let skills = skill_store::get_managed_skills(state).await?;
+    // Get all managed skills and apply the configured sync filter. Unselected
+    // skills are treated as absent locally, so their previously synced remote
+    // targets are cleaned up by the orphan cleanup below (owned targets only).
+    let all_skills = skill_store::get_managed_skills(state).await?;
+    let filter = SkillsSyncFilter {
+        enabled: config.skills_sync_filter_enabled,
+        mode: config.skills_sync_mode.clone(),
+        skill_ids: config.skills_sync_ids.clone(),
+    };
+    let skills = filter_skills_for_remote_sync(&all_skills, &filter);
     let db = state.db();
     let central_dir = resolve_central_repo_path(&app, state)
         .await
@@ -330,8 +341,11 @@ async fn sync_skills_to_wsl_inner(
 
     let total_skills = skills.len() as u32;
     info!(
-        "Skills WSL sync: {} skills found, central_dir={}",
+        "Skills WSL sync: managed_skills={}, selected_skills={}, filter_enabled={}, filter_mode={}, central_dir={}",
+        all_skills.len(),
         total_skills,
+        filter.enabled,
+        normalize_skills_sync_mode(Some(&filter.mode)),
         central_dir.display()
     );
 
@@ -415,7 +429,7 @@ async fn sync_skills_to_wsl_inner(
     // 4. Sync/update each skill
     let mut synced_count = 0;
     for (idx, skill) in skills.iter().enumerate() {
-        let mut skill = skill.clone();
+        let mut skill = (**skill).clone();
         let current_idx = (idx + 1) as u32;
 
         // Emit progress for each skill

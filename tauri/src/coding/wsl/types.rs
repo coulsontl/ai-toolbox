@@ -90,6 +90,17 @@ pub struct WSLSyncConfig {
     /// Warnings from the most recent Skills sync run (kept foreign paths, etc.)
     #[serde(default)]
     pub last_sync_warnings: Vec<String>,
+    /// Whether Skills sync filtering is active. When disabled, every managed
+    /// Skill is synced regardless of `skills_sync_mode`.
+    #[serde(default)]
+    pub skills_sync_filter_enabled: bool,
+    /// Skills sync filter mode: `all` | `include` | `exclude`.
+    #[serde(default = "crate::coding::skills::sync_filter::default_skills_sync_mode")]
+    pub skills_sync_mode: String,
+    /// Skill IDs selected by `include` / `exclude`. Kept verbatim, including
+    /// prefixes such as `builtin:ai-toolbox`.
+    #[serde(default)]
+    pub skills_sync_ids: Vec<String>,
     #[serde(default)]
     pub module_statuses: Vec<WslDirectModuleStatus>,
 }
@@ -106,6 +117,9 @@ impl Default for WSLSyncConfig {
             last_sync_status: "never".to_string(),
             last_sync_error: None,
             last_sync_warnings: vec![],
+            skills_sync_filter_enabled: false,
+            skills_sync_mode: crate::coding::skills::sync_filter::default_skills_sync_mode(),
+            skills_sync_ids: vec![],
             module_statuses: vec![],
         }
     }

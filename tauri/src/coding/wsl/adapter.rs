@@ -3,6 +3,9 @@ use super::types::{
     effective_directory_excludes, normalize_directory_excludes, FileMapping, WSLSyncConfig,
 };
 use crate::coding::config_cleanup;
+use crate::coding::skills::sync_filter::{
+    normalize_skills_sync_ids, normalize_skills_sync_mode,
+};
 use crate::coding::skills::sync_warnings::merge_foreign_path_warnings;
 use chrono::Local;
 use serde_json::{json, Value};
@@ -61,6 +64,30 @@ pub fn config_from_db_value(value: Value, file_mappings: Vec<FileMapping>) -> WS
             merge_foreign_path_warnings(&mut warnings);
             warnings
         },
+        skills_sync_filter_enabled: value
+            .get("skills_sync_filter_enabled")
+            .or_else(|| value.get("skillsSyncFilterEnabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        skills_sync_mode: normalize_skills_sync_mode(
+            value
+                .get("skills_sync_mode")
+                .or_else(|| value.get("skillsSyncMode"))
+                .and_then(|v| v.as_str()),
+        ),
+        skills_sync_ids: normalize_skills_sync_ids(
+            &value
+                .get("skills_sync_ids")
+                .or_else(|| value.get("skillsSyncIds"))
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        ),
         module_statuses: vec![],
     }
 }
@@ -70,6 +97,9 @@ pub fn config_to_db_value(config: &WSLSyncConfig) -> Value {
     json!({
         "enabled": config.enabled,
         "distro": config.distro,
+        "skills_sync_filter_enabled": config.skills_sync_filter_enabled,
+        "skills_sync_mode": config.skills_sync_mode,
+        "skills_sync_ids": config.skills_sync_ids,
     })
 }
 
@@ -211,7 +241,10 @@ pub fn mapping_to_db_value(mapping: &FileMapping) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{config_from_db_value, mapping_from_db_value, mapping_to_db_value};
+    use super::{
+        config_from_db_value, config_to_db_value, mapping_from_db_value, mapping_to_db_value,
+    };
+    use crate::coding::wsl::types::WSLSyncConfig;
     use serde_json::json;
 
     #[test]
@@ -259,6 +292,100 @@ mod tests {
         assert_eq!(
             config.last_sync_warnings[0],
             "工具 'ZCode' 下有 2 个技能路径不是 AI Toolbox 管理的同步目标，已保留原样：'alpha'、'beta'"
+        );
+    }
+
+    #[test]
+    fn config_skills_sync_filter_defaults_to_disabled_all_mode() {
+        let defaults = WSLSyncConfig::default();
+        assert!(!defaults.skills_sync_filter_enabled);
+        assert_eq!(defaults.skills_sync_mode, "all");
+        assert!(defaults.skills_sync_ids.is_empty());
+
+        let config = config_from_db_value(
+            json!({
+                "enabled": true,
+                "distro": "Ubuntu",
+            }),
+            vec![],
+        );
+        assert!(!config.skills_sync_filter_enabled);
+        assert_eq!(config.skills_sync_mode, "all");
+        assert!(config.skills_sync_ids.is_empty());
+    }
+
+    #[test]
+    fn config_reads_skills_sync_filter_from_both_casing_styles() {
+        for (enabled_key, mode_key, ids_key) in [
+            (
+                "skills_sync_filter_enabled",
+                "skills_sync_mode",
+                "skills_sync_ids",
+            ),
+            (
+                "skillsSyncFilterEnabled",
+                "skillsSyncMode",
+                "skillsSyncIds",
+            ),
+        ] {
+            let config = config_from_db_value(
+                json!({
+                    enabled_key: true,
+                    mode_key: " exclude ",
+                    ids_key: [" builtin:ai-toolbox ", "", "skill-a", "skill-a"],
+                }),
+                vec![],
+            );
+            assert!(
+                config.skills_sync_filter_enabled,
+                "key {enabled_key} should be read"
+            );
+            assert_eq!(config.skills_sync_mode, "exclude");
+            assert_eq!(
+                config.skills_sync_ids,
+                vec!["builtin:ai-toolbox".to_string(), "skill-a".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn config_invalid_skills_sync_mode_falls_back_to_all() {
+        let config = config_from_db_value(
+            json!({
+                "skills_sync_mode": "not-a-mode",
+                "skills_sync_ids": ["skill-a"],
+            }),
+            vec![],
+        );
+        assert_eq!(config.skills_sync_mode, "all");
+    }
+
+    #[test]
+    fn config_skills_sync_filter_roundtrips_through_db_value() {
+        let config = WSLSyncConfig {
+            skills_sync_filter_enabled: true,
+            skills_sync_mode: "include".to_string(),
+            skills_sync_ids: vec![
+                "builtin:ai-toolbox".to_string(),
+                "skill-a".to_string(),
+            ],
+            ..WSLSyncConfig::default()
+        };
+
+        let value = config_to_db_value(&config);
+        assert_eq!(value["skills_sync_filter_enabled"], json!(true));
+        assert_eq!(value["skills_sync_mode"], "include");
+        assert_eq!(
+            value["skills_sync_ids"],
+            json!(["builtin:ai-toolbox", "skill-a"])
+        );
+
+        let reloaded = config_from_db_value(value, vec![]);
+        assert!(reloaded.skills_sync_filter_enabled);
+        assert_eq!(reloaded.skills_sync_mode, "include");
+        assert_eq!(
+            reloaded.skills_sync_ids,
+            vec!["builtin:ai-toolbox".to_string(), "skill-a".to_string()]
         );
     }
 

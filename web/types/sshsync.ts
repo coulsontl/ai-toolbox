@@ -9,6 +9,11 @@ import type { WslDirectModuleStatus } from './wslsync';
  */
 export type SSHAuthMethod = 'key' | 'password' | 'none';
 
+/**
+ * Skills sync scope mode shared by SSH and WSL sync
+ */
+export type SkillsSyncMode = 'all' | 'include' | 'exclude';
+
 export interface SSHConnection {
   id: string;
   name: string;
@@ -65,6 +70,9 @@ export interface SSHSyncConfig {
   lastSyncError?: string;
   lastSyncWarnings?: string[];
   claudeRootPermissionFix: boolean;
+  skillsSyncFilterEnabled: boolean;
+  skillsSyncMode: SkillsSyncMode;
+  skillsSyncIds: string[];
   moduleStatuses: WslDirectModuleStatus[];
 }
 

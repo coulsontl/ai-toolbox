@@ -198,6 +198,47 @@ pub async fn wsl_save_config(
     Ok(())
 }
 
+/// Patch the Skills sync filter fields without rewriting the rest of the WSL
+/// config or touching `last_sync_warnings` / `last_sync_status`.
+fn update_wsl_skills_sync_filter_record(
+    state: &SqliteDbState,
+    enabled: bool,
+    mode: &str,
+    skill_ids: &[String],
+) -> Result<(), String> {
+    let normalized_mode =
+        crate::coding::skills::sync_filter::validate_skills_sync_mode(mode)?;
+    let normalized_skill_ids =
+        crate::coding::skills::sync_filter::normalize_skills_sync_ids(skill_ids);
+    patch_wsl_config_record(
+        state,
+        &[
+            (
+                "skills_sync_filter_enabled",
+                serde_json::json!(enabled),
+            ),
+            ("skills_sync_mode", serde_json::json!(normalized_mode)),
+            ("skills_sync_ids", serde_json::json!(normalized_skill_ids)),
+        ],
+    )
+}
+
+/// Patch the Skills sync filter preferences without saving the whole WSL sync
+/// config and without triggering a sync. Toggling or editing selection
+/// mid-way must not immediately sync (and potentially delete) WSL Skills.
+#[ai_toolbox_rpc_macros::command]
+pub async fn wsl_set_skills_sync_filter(
+    state: crate::host::State<'_, SqliteDbState>,
+    app: crate::host::AppHandle,
+    enabled: bool,
+    mode: String,
+    skill_ids: Vec<String>,
+) -> Result<(), String> {
+    update_wsl_skills_sync_filter_record(&state, enabled, &mode, &skill_ids)?;
+    let _ = app.emit("wsl-config-changed", ());
+    Ok(())
+}
+
 // ============================================================================
 // File Mapping Commands
 // ============================================================================
@@ -3124,6 +3165,110 @@ mod tests {
         assert!(cleared.last_sync_warnings.is_empty());
         assert_eq!(cleared.last_sync_status, "error");
         assert_eq!(cleared.distro, "Debian");
+    }
+
+    #[test]
+    fn patching_skills_sync_filter_roundtrips_and_preserves_diagnostics() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::patch_wsl_config_record(
+            &state,
+            &[
+                ("enabled", serde_json::json!(true)),
+                ("distro", serde_json::json!("Ubuntu-22.04")),
+                ("last_sync_status", serde_json::json!("success")),
+                ("last_sync_warnings", serde_json::json!(["kept warning"])),
+            ],
+        )
+        .unwrap();
+
+        super::update_wsl_skills_sync_filter_record(
+            &state,
+            true,
+            " exclude ",
+            &[
+                " builtin:ai-toolbox ".to_string(),
+                "".to_string(),
+                "skill-a".to_string(),
+                "skill-a".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let config = super::load_wsl_config(&state).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.distro, "Ubuntu-22.04");
+        assert_eq!(config.last_sync_status, "success");
+        assert_eq!(
+            config.last_sync_warnings,
+            vec!["kept warning".to_string()]
+        );
+        assert!(config.skills_sync_filter_enabled);
+        assert_eq!(config.skills_sync_mode, "exclude");
+        assert_eq!(
+            config.skills_sync_ids,
+            vec!["builtin:ai-toolbox".to_string(), "skill-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn invalid_skills_sync_filter_mode_is_rejected_without_mutating_record() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::patch_wsl_config_record(
+            &state,
+            &[
+                ("skills_sync_filter_enabled", serde_json::json!(true)),
+                ("skills_sync_mode", serde_json::json!("include")),
+                ("skills_sync_ids", serde_json::json!(["skill-a"])),
+            ],
+        )
+        .unwrap();
+
+        let error = super::update_wsl_skills_sync_filter_record(
+            &state,
+            false,
+            "bogus",
+            &["skill-b".to_string()],
+        )
+        .expect_err("invalid mode must be rejected");
+        assert!(error.contains("bogus"));
+
+        let config = super::load_wsl_config(&state).unwrap();
+        assert!(config.skills_sync_filter_enabled);
+        assert_eq!(config.skills_sync_mode, "include");
+        assert_eq!(config.skills_sync_ids, vec!["skill-a".to_string()]);
+    }
+
+    #[test]
+    fn saving_wsl_config_does_not_overwrite_skills_sync_filter() {
+        let state = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        super::save_wsl_config_record(&state, &super::WSLSyncConfig::default()).unwrap();
+        super::update_wsl_skills_sync_filter_record(
+            &state,
+            true,
+            "exclude",
+            &["builtin:ai-toolbox".to_string()],
+        )
+        .unwrap();
+
+        let stale_config = super::WSLSyncConfig {
+            enabled: true,
+            distro: "Debian".to_string(),
+            skills_sync_filter_enabled: false,
+            skills_sync_mode: "all".to_string(),
+            skills_sync_ids: vec![],
+            ..super::WSLSyncConfig::default()
+        };
+        super::save_wsl_config_record(&state, &stale_config).unwrap();
+
+        let config = super::load_wsl_config(&state).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.distro, "Debian");
+        assert!(config.skills_sync_filter_enabled);
+        assert_eq!(config.skills_sync_mode, "exclude");
+        assert_eq!(
+            config.skills_sync_ids,
+            vec!["builtin:ai-toolbox".to_string()]
+        );
     }
 
     #[test]

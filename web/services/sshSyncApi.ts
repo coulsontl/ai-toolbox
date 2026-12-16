@@ -11,6 +11,7 @@ import type {
   SSHFileMapping,
   SSHStatusResult,
   SSHSyncConfig,
+  SkillsSyncMode,
   SyncResult,
 } from '@/types/sshsync';
 
@@ -34,6 +35,17 @@ export const sshSaveConfig = async (config: SSHSyncConfig): Promise<void> => {
  */
 export const sshSetClaudeRootPermissionFix = async (enabled: boolean): Promise<void> => {
   await invoke('ssh_set_claude_root_permission_fix', { enabled });
+};
+
+/**
+ * Patch the Skills sync scope without saving the whole SSH sync config.
+ */
+export const sshSetSkillsSyncFilter = async (
+  enabled: boolean,
+  mode: SkillsSyncMode,
+  skillIds: string[],
+): Promise<void> => {
+  await invoke('ssh_set_skills_sync_filter', { enabled, mode, skillIds });
 };
 
 /**

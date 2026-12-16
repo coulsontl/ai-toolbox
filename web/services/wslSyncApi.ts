@@ -11,6 +11,7 @@ import type {
   WSLSyncConfig,
   WSLStatusResult,
   FileMapping,
+  SkillsSyncMode,
   SyncResult,
 } from '@/types/wslsync';
 
@@ -48,6 +49,17 @@ export const wslGetConfig = async (): Promise<WSLSyncConfig> => {
  */
 export const wslSaveConfig = async (config: WSLSyncConfig): Promise<void> => {
   await invoke('wsl_save_config', { config });
+};
+
+/**
+ * Patch the Skills sync scope without saving the whole WSL sync config.
+ */
+export const wslSetSkillsSyncFilter = async (
+  enabled: boolean,
+  mode: SkillsSyncMode,
+  skillIds: string[],
+): Promise<void> => {
+  await invoke('wsl_set_skills_sync_filter', { enabled, mode, skillIds });
 };
 
 /**

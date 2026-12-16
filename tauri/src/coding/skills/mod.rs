@@ -18,6 +18,7 @@ pub mod path_executor;
 pub mod remote_target;
 pub mod skill_store;
 pub mod sync_engine;
+pub mod sync_filter;
 pub mod sync_warnings;
 pub mod tool_adapters;
 #[cfg(feature = "desktop")]

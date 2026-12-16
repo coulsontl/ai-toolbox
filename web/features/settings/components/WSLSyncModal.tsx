@@ -5,11 +5,12 @@
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { Modal, Form, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress } from 'antd';
+import { Modal, Form, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, message } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, CodeOutlined, FolderOpenOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { useWSLSync } from '@/features/settings/hooks/useWSLSync';
+import { useSkillsSyncFilter } from '@/features/settings/hooks/useSkillsSyncFilter';
 import { useSettingsStore } from '@/stores';
 import {
   isBuiltInDefaultMappingName,
@@ -17,9 +18,18 @@ import {
   translateSyncMessage,
 } from '@/features/settings/utils/syncMessageTranslator';
 import { FileMappingModal } from './FileMappingModal';
-import { wslDeleteFileMapping, wslResetFileMappings, wslOpenTerminal, wslOpenFolder, wslGetDistroState } from '@/services/wslSyncApi';
+import {
+  wslDeleteFileMapping,
+  wslResetFileMappings,
+  wslOpenTerminal,
+  wslOpenFolder,
+  wslGetDistroState,
+  wslSetSkillsSyncFilter,
+} from '@/services/wslSyncApi';
 import { DEFAULT_SSH_DIRECTORY_EXCLUDES } from '@/types/sshsync';
+import type { SkillsSyncMode } from '@/types/sshsync';
 import type { FileMapping, WslDirectModuleStatus } from '@/types/wslsync';
+import SyncSkillsScopePanel from './SyncSkillsScopePanel';
 
 const { Text } = Typography;
 
@@ -111,6 +121,7 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
 
   // Filter module keys by visibleTabs
   const visibleModuleKeys = ALL_MODULE_KEYS.filter((k) => visibleTabs.includes(MODULE_TO_TAB[k]));
+  const firstVisibleModuleTab = visibleModuleKeys[0] || 'all';
 
   const [form] = Form.useForm();
   const [enabled, setEnabled] = useState(false);
@@ -121,6 +132,26 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
   const [editingMapping, setEditingMapping] = useState<FileMapping | null>(null);
   const [mappingModalOpen, setMappingModalOpen] = useState(false);
   const [activeModuleTab, setActiveModuleTab] = useState<string>(visibleModuleKeys[0] || 'all');
+
+  const {
+    skillsFilterEnabled,
+    skillsSyncMode,
+    skillsSyncIds,
+    skillsFilterSaving,
+    setSkillsFilterEnabled,
+    setSkillsScope,
+  } = useSkillsSyncFilter({
+    config,
+    persist: wslSetSkillsSyncFilter,
+    onPersistError: (error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      message.error(
+        detail
+          ? `${t('settings.syncSkills.saveFailed')}: ${detail}`
+          : t('settings.syncSkills.saveFailed'),
+      );
+    },
+  });
 
   const getMappingDisplayName = useCallback((mapping: FileMapping) => {
     if (isBuiltInDefaultMappingName(mapping.id, mapping.name)) {
@@ -216,6 +247,14 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
     }
   }, [config, form, open]);
 
+  // Fall back to a visible tab if the Skills tab disappears (for example when
+  // the custom Skills scope switch is turned off by an external config event).
+  useEffect(() => {
+    if (!skillsFilterEnabled && activeModuleTab === 'skills') {
+      setActiveModuleTab(firstVisibleModuleTab);
+    }
+  }, [activeModuleTab, firstVisibleModuleTab, skillsFilterEnabled]);
+
   // Detect WSL when modal opens
   const detectWSL = useCallback(async () => {
     try {
@@ -271,6 +310,11 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
         ...config,
         enabled: checked,
         distro,
+        // Keep the latest local values; the config snapshot may not have been
+        // reloaded yet after a single-field Skills filter patch.
+        skillsSyncFilterEnabled: skillsFilterEnabled,
+        skillsSyncMode,
+        skillsSyncIds,
       });
     } catch (error) {
       console.error('Failed to save enabled state:', error);
@@ -286,6 +330,9 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
         ...config,
         enabled,
         distro: value,
+        skillsSyncFilterEnabled: skillsFilterEnabled,
+        skillsSyncMode,
+        skillsSyncIds,
       });
       // Check if new distro is available
       setDistroStatus('checking');
@@ -302,6 +349,18 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
       console.error('Failed to save distro:', error);
     }
   };
+
+  const handleSkillsFilterEnabledChange = (checked: boolean) => {
+    setSkillsFilterEnabled(checked);
+    if (checked) {
+      setActiveModuleTab('skills');
+    } else if (activeModuleTab === 'skills') {
+      setActiveModuleTab(firstVisibleModuleTab);
+    }
+  };
+
+  const handleSkillsScopeChange = (nextMode: SkillsSyncMode, nextSkillIds: string[]) =>
+    setSkillsScope(nextMode, nextSkillIds);
 
   const handleSyncNow = async () => {
     try {
@@ -405,6 +464,13 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
     }
     return null;
   };
+
+  const skillsSyncModeTagLabel =
+    skillsSyncMode === 'include'
+      ? t('settings.syncSkills.tabTagInclude', { count: skillsSyncIds.length })
+      : skillsSyncMode === 'exclude'
+        ? t('settings.syncSkills.tabTagExclude', { count: skillsSyncIds.length })
+        : t('settings.syncSkills.tabTagAll');
 
   // Render mapping list for a specific module or all
   const renderMappingList = (mappings: FileMapping[], moduleFilter: string) => {
@@ -634,6 +700,20 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
               </Space>
             </div>
 
+            {/* Custom Skills sync scope switch */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <Text>{t('settings.syncSkills.customScopeSwitchLabel')}</Text>
+              <Switch
+                aria-label={t('settings.syncSkills.customScopeSwitchLabel')}
+                checked={skillsFilterEnabled}
+                onChange={handleSkillsFilterEnabledChange}
+                disabled={!enabled}
+              />
+            </div>
+            <Text type="secondary" style={{ fontSize: 12, marginBottom: 16, display: 'block' }}>
+              {t('settings.syncSkills.customScopeSwitchHint')}
+            </Text>
+
             {/* File Mappings with Tabs */}
             <div style={{ marginTop: 24 }}>
               <Tabs
@@ -642,7 +722,7 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
                 activeKey={activeModuleTab}
                 onChange={setActiveModuleTab}
                 tabBarExtraContent={
-                  (config?.fileMappings?.length ?? 0) > 0 ? (
+                  activeModuleTab !== 'skills' && (config?.fileMappings?.length ?? 0) > 0 ? (
                     <Button
                       type="link"
                       size="small"
@@ -661,6 +741,35 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
                     label: `${t('settings.wsl.allMappings')} (${config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)).length || 0})`,
                     children: renderMappingList(config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)) || [], 'all'),
                   },
+                  ...(skillsFilterEnabled
+                    ? [
+                        {
+                          key: 'skills',
+                          label: (
+                            <Space size={4}>
+                              <span>{t('settings.syncSkills.tabLabel')}</span>
+                              <Tag
+                                color={skillsSyncMode === 'all' ? 'default' : 'blue'}
+                                style={{ marginRight: 0 }}
+                              >
+                                {skillsSyncModeTagLabel}
+                              </Tag>
+                            </Space>
+                          ),
+                          children: (
+                            <SyncSkillsScopePanel
+                              open={open}
+                              disabled={!enabled}
+                              mode={skillsSyncMode}
+                              skillIds={skillsSyncIds}
+                              saving={skillsFilterSaving}
+                              onChange={handleSkillsScopeChange}
+                              targetLabel="wsl"
+                            />
+                          ),
+                        },
+                      ]
+                    : []),
                   ...visibleModuleKeys.map((moduleKey) => {
                     const disabled = isModuleDisabled(moduleKey);
                     const labelContent = (

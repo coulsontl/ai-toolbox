@@ -5,11 +5,12 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Modal, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, Divider, theme } from 'antd';
+import { Modal, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, Divider, theme, message } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, ApiOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { useSSHSync } from '@/features/settings/hooks/useSSHSync';
+import { useSkillsSyncFilter } from '@/features/settings/hooks/useSkillsSyncFilter';
 import {
   isBuiltInDefaultMappingName,
   translateDefaultMappingName,
@@ -24,13 +25,15 @@ import {
   sshDeleteConnection,
   sshSetActiveConnection,
   sshSetClaudeRootPermissionFix,
+  sshSetSkillsSyncFilter,
 } from '@/services/sshSyncApi';
 import { useSettingsStore } from '@/stores';
 import { DEFAULT_SSH_DIRECTORY_EXCLUDES } from '@/types/sshsync';
-import type { SSHConnection, SSHFileMapping, SSHConnectionResult } from '@/types/sshsync';
+import type { SSHConnection, SSHFileMapping, SSHConnectionResult, SkillsSyncMode } from '@/types/sshsync';
 import type { WslDirectModuleStatus } from '@/types/wslsync';
 import { SSHConnectionModal } from './SSHConnectionModal';
 import { SSHFileMappingModal } from './SSHFileMappingModal';
+import SyncSkillsScopePanel from './SyncSkillsScopePanel';
 
 const { Text } = Typography;
 
@@ -129,6 +132,7 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
 
   // Filter module keys by visibleTabs
   const visibleModuleKeys = ALL_MODULE_KEYS.filter((k) => visibleTabs.includes(MODULE_TO_TAB[k]));
+  const firstVisibleModuleTab = visibleModuleKeys[0] || 'all';
 
   const [enabled, setEnabled] = useState(false);
   const [activeConnectionId, setActiveConnectionId] = useState('');
@@ -141,6 +145,26 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
   const [activeModuleTab, setActiveModuleTab] = useState<string>(visibleModuleKeys[0] || 'all');
   const [testResult, setTestResult] = useState<SSHConnectionResult | null>(null);
   const [testing, setTesting] = useState(false);
+
+  const {
+    skillsFilterEnabled,
+    skillsSyncMode,
+    skillsSyncIds,
+    skillsFilterSaving,
+    setSkillsFilterEnabled,
+    setSkillsScope,
+  } = useSkillsSyncFilter({
+    config,
+    persist: sshSetSkillsSyncFilter,
+    onPersistError: (error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      message.error(
+        detail
+          ? `${t('settings.syncSkills.saveFailed')}: ${detail}`
+          : t('settings.syncSkills.saveFailed'),
+      );
+    },
+  });
 
   const moduleStatusMap = React.useMemo(() => {
     return new Map((config?.moduleStatuses || []).map((item) => [item.module, item] as const));
@@ -303,6 +327,14 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
     }
   }, [config]);
 
+  // Fall back to a visible tab if the Skills tab disappears (for example when
+  // the custom Skills scope switch is turned off by an external config event).
+  useEffect(() => {
+    if (!skillsFilterEnabled && activeModuleTab === 'skills') {
+      setActiveModuleTab(firstVisibleModuleTab);
+    }
+  }, [activeModuleTab, firstVisibleModuleTab, skillsFilterEnabled]);
+
   // Handle enabled switch change
   const handleEnabledChange = async (checked: boolean) => {
     if (!config) return;
@@ -314,11 +346,26 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
         // Keep the latest local value; the config snapshot may not have been
         // reloaded yet after the single-field permission-fix patch.
         claudeRootPermissionFix,
+        skillsSyncFilterEnabled: skillsFilterEnabled,
+        skillsSyncMode,
+        skillsSyncIds,
       });
     } catch (error) {
       console.error('Failed to save enabled state:', error);
     }
   };
+
+  const handleSkillsFilterEnabledChange = (checked: boolean) => {
+    setSkillsFilterEnabled(checked);
+    if (checked) {
+      setActiveModuleTab('skills');
+    } else if (activeModuleTab === 'skills') {
+      setActiveModuleTab(firstVisibleModuleTab);
+    }
+  };
+
+  const handleSkillsScopeChange = (nextMode: SkillsSyncMode, nextSkillIds: string[]) =>
+    setSkillsScope(nextMode, nextSkillIds);
 
   const handleClaudeRootPermissionFixChange = async (checked: boolean) => {
     const previousValue = claudeRootPermissionFix;
@@ -524,6 +571,13 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
 
   // Get active connection info
   const activeConnection = config?.connections.find(c => c.id === activeConnectionId);
+
+  const skillsSyncModeTagLabel =
+    skillsSyncMode === 'include'
+      ? t('settings.syncSkills.tabTagInclude', { count: skillsSyncIds.length })
+      : skillsSyncMode === 'exclude'
+        ? t('settings.syncSkills.tabTagExclude', { count: skillsSyncIds.length })
+        : t('settings.syncSkills.tabTagAll');
 
   // Render mapping list
   const renderMappingList = (mappings: SSHFileMapping[], moduleFilter: string) => {
@@ -808,6 +862,20 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
             </div>
           )}
 
+          {/* C2. Custom Skills sync scope switch */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <Text>{t('settings.syncSkills.customScopeSwitchLabel')}</Text>
+            <Switch
+              aria-label={t('settings.syncSkills.customScopeSwitchLabel')}
+              checked={skillsFilterEnabled}
+              onChange={handleSkillsFilterEnabledChange}
+              disabled={!enabled}
+            />
+          </div>
+          <Text type="secondary" style={{ fontSize: 12, marginBottom: 16, display: 'block' }}>
+            {t('settings.syncSkills.customScopeSwitchHint')}
+          </Text>
+
           {/* D. File Mappings with Tabs */}
           <div style={{ marginTop: 8 }}>
             <Tabs
@@ -816,7 +884,7 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
               activeKey={activeModuleTab}
               onChange={setActiveModuleTab}
               tabBarExtraContent={
-                (config?.fileMappings?.length ?? 0) > 0 ? (
+                activeModuleTab !== 'skills' && (config?.fileMappings?.length ?? 0) > 0 ? (
                   <Button
                     type="link"
                     size="small"
@@ -835,6 +903,35 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
                   label: `${t('settings.ssh.allMappings')} (${config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)).length || 0})`,
                   children: renderMappingList(config?.fileMappings?.filter(m => visibleModuleKeys.includes(m.module)) || [], 'all'),
                 },
+                ...(skillsFilterEnabled
+                  ? [
+                      {
+                        key: 'skills',
+                        label: (
+                          <Space size={4}>
+                            <span>{t('settings.syncSkills.tabLabel')}</span>
+                            <Tag
+                              color={skillsSyncMode === 'all' ? 'default' : 'blue'}
+                              style={{ marginRight: 0 }}
+                            >
+                              {skillsSyncModeTagLabel}
+                            </Tag>
+                          </Space>
+                        ),
+                        children: (
+                          <SyncSkillsScopePanel
+                            open={open}
+                            disabled={!enabled}
+                            mode={skillsSyncMode}
+                            skillIds={skillsSyncIds}
+                            saving={skillsFilterSaving}
+                            onChange={handleSkillsScopeChange}
+                            targetLabel="ssh"
+                          />
+                        ),
+                      },
+                    ]
+                  : []),
                 ...visibleModuleKeys.map((moduleKey) => ({
                   key: moduleKey,
                   label: (
