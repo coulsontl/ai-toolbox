@@ -79,6 +79,10 @@ import {
   type GatewayUsageRangeSelection,
   type ResolvedGatewayUsageRange,
 } from '../utils/gatewayFormatters';
+import {
+  formatContextTierThreshold,
+  resolveEffectiveTierPricing,
+} from '../utils/modelPricing';
 import ModelPricingModal from './ModelPricingModal';
 import GatewayUsageOverview from './GatewayUsageOverview';
 import GatewayActivityHeatmap from './GatewayActivityHeatmap';
@@ -1091,39 +1095,81 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           expandable={{
             // The prices are the ones the backend actually billed, so the
             // expanded row never disagrees with the amount beside it.
-            expandedRowRender: (record) => (
-              <div className={styles.pricingDetail}>
-                {record.pricing ? (
-                  <>
-                    <span className={styles.pricingDetailLabel}>
-                      {t('gateway.page.statistics.pricingUnit')}
-                    </span>
-                    <span>
-                      {t('gateway.page.statistics.pricingInput', {
-                        value: formatUsd(record.pricing.input_cost_per_million, 4),
-                      })}
-                    </span>
-                    <span>
-                      {t('gateway.page.statistics.pricingOutput', {
-                        value: formatUsd(record.pricing.output_cost_per_million, 4),
-                      })}
-                    </span>
-                    <span>
-                      {t('gateway.page.statistics.pricingCacheRead', {
-                        value: formatUsd(record.pricing.cache_read_cost_per_million, 4),
-                      })}
-                    </span>
-                    <span>
-                      {t('gateway.page.statistics.pricingCacheCreation', {
-                        value: formatUsd(record.pricing.cache_creation_cost_per_million, 4),
-                      })}
-                    </span>
-                  </>
-                ) : (
-                  <span>{t('gateway.page.statistics.pricingUnavailable')}</span>
-                )}
-              </div>
-            ),
+            expandedRowRender: (record) => {
+              const pricing = record.pricing;
+              const contextTiers = pricing
+                ? [...(pricing.context_tiers ?? [])].sort(
+                    (leftTier, rightTier) => leftTier.over_tokens - rightTier.over_tokens,
+                  )
+                : [];
+              return (
+                <div className={styles.pricingDetailStack}>
+                  <div className={styles.pricingDetail}>
+                    {pricing ? (
+                      <>
+                        <span className={styles.pricingDetailLabel}>
+                          {t('gateway.page.statistics.pricingUnit')}
+                        </span>
+                        <span>
+                          {t('gateway.page.statistics.pricingInput', {
+                            value: formatUsd(pricing.input_cost_per_million, 4),
+                          })}
+                        </span>
+                        <span>
+                          {t('gateway.page.statistics.pricingOutput', {
+                            value: formatUsd(pricing.output_cost_per_million, 4),
+                          })}
+                        </span>
+                        <span>
+                          {t('gateway.page.statistics.pricingCacheRead', {
+                            value: formatUsd(pricing.cache_read_cost_per_million, 4),
+                          })}
+                        </span>
+                        <span>
+                          {t('gateway.page.statistics.pricingCacheCreation', {
+                            value: formatUsd(pricing.cache_creation_cost_per_million, 4),
+                          })}
+                        </span>
+                      </>
+                    ) : (
+                      <span>{t('gateway.page.statistics.pricingUnavailable')}</span>
+                    )}
+                  </div>
+                  {pricing && contextTiers.length > 0
+                    ? contextTiers.map((tier) => {
+                        const effectivePricing = resolveEffectiveTierPricing(record.pricing ?? pricing, tier);
+                        return (
+                          <div key={tier.over_tokens} className={styles.pricingDetail}>
+                            <span className={styles.pricingDetailLabel}>
+                              {formatContextTierThreshold(tier.over_tokens)}
+                            </span>
+                            <span>
+                              {t('gateway.page.statistics.pricingInput', {
+                                value: formatUsd(effectivePricing.input.value, 4),
+                              })}
+                            </span>
+                            <span>
+                              {t('gateway.page.statistics.pricingOutput', {
+                                value: formatUsd(effectivePricing.output.value, 4),
+                              })}
+                            </span>
+                            <span>
+                              {t('gateway.page.statistics.pricingCacheRead', {
+                                value: formatUsd(effectivePricing.cacheRead.value, 4),
+                              })}
+                            </span>
+                            <span>
+                              {t('gateway.page.statistics.pricingCacheCreation', {
+                                value: formatUsd(effectivePricing.cacheCreation.value, 4),
+                              })}
+                            </span>
+                          </div>
+                        );
+                      })
+                    : null}
+                </div>
+              );
+            },
           }}
         />
       ) : (

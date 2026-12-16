@@ -33,7 +33,7 @@
 - `keep_local_newer` 跳过冲突的托管包、`data` / `task-storage` / auth 与本地路径插件；manifest 中的非冲突依赖会合并进本地 `package.json`，本地 `bun.lock` 保留。只要存在任何冲突（即使所有文件都被跳过、没有写入内容）就写 `<app_data>/.refresh_plugins_required`，启动时刷新已安装插件清单后再删除 flag，避免恢复出的旧 SQLite 清单与保留的磁盘内容脱节。
 - 本地路径插件跨平台恢复：manifest 同时记录 portable path（`~/...`、`%APPDATA%` 等）与原始绝对路径；portable 优先、同机原始路径兜底。目标在当前 OS 不可达、父目录创建失败或路径含 symlink 时跳过该插件并写 `pluginWarnings`，绝不中止整体恢复。
 - 每个备份 zip 根目录写入 `backup_meta.json`（`version` + `cli_config_files_included`）。`cli_config_files_included` 表示 **optional（DB 型）** CLI 运行时是否完整进包，不等于“所有 external-configs 都无”。`need_reapply` 仅在「本次恢复跳过 optional CLI 运行时」或「meta 明确 `cli_config_files_included=false`」时为 true；**旧包无 meta 不因缺 external-configs 推断 re-apply**，避免残缺旧包误改本机配置。
-- app data 下的动态资源缓存文件也是备份恢复对象，包括 `preset_models.json`、`models.dev.json`、`model_pricing.json` 和 `gateway_provider_profiles.json`；它们是远端数据缓存，不是仓库内 bundled resource 文件。
+- app data 下的动态资源缓存文件也是备份恢复对象，包括 `preset_models.json`、`models.dev.json`、`model_pricing_v2.json` 和 `gateway_provider_profiles.json`；它们是远端数据缓存，不是仓库内 bundled resource 文件。
 - 自定义备份项是 Backup 自己的 source of truth，不复用 SSH/WSL file mappings；保存路径时优先使用 `~/...` 或 `%APPDATA%/...` 这类可迁移格式。
 - 自定义备份项目录条目支持 `exclude_patterns`（正则数组，`file` 类型忽略）：对相对于条目根的 `/` 分隔路径做标准正则搜索（`is_match` 子串语义、区分大小写，UI 提示用户用 `^`/`$` 锚定）；命中目录时用 `WalkDir::filter_entry` 整棵剪枝。只在打包阶段生效——不进 zip 则恢复天然一致，三渠道与自动备份共用同一路径。保存时 `validate_backup_custom_entry_exclude_patterns` 先编译校验，非法正则在保存（`invalidExcludePattern` 错误）时报错，而不是拖到备份/自动备份运行时；打包时防御性再编译一次。
 - 文件过滤规则 `backup_file_filter_rules` 控制哪些工具路径应从备份包中排除，以及恢复时跳过这些路径。该能力属于用户扩展配置，新用户默认不注入任何规则。持久化字段只使用 `file_path`；UI options 必须来自后端当前实际会写入 `external-configs/<tool>/` 的文件列表，并尽量使用 `~/...` 这类跨平台可迁移路径。全局 CLI 开关关闭时：optional 五工具整类不进包（过滤规则无对象）；always 三工具仍进包，过滤规则继续生效。

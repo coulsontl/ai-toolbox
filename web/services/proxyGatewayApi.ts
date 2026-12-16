@@ -109,6 +109,19 @@ export interface GatewayPricingConfig {
   pricing_model_source: GatewayPricingModelSource;
 }
 
+/**
+ * Long-context price override for one model. Applies when a single request's
+ * prompt tokens strictly exceed `over_tokens`; omitted/null price fields
+ * inherit the model's base price.
+ */
+export interface ModelPricingContextTier {
+  over_tokens: number;
+  input_cost_per_million?: string | null;
+  output_cost_per_million?: string | null;
+  cache_read_cost_per_million?: string | null;
+  cache_creation_cost_per_million?: string | null;
+}
+
 export interface ModelPricing {
   model_id: string;
   display_name: string;
@@ -116,6 +129,7 @@ export interface ModelPricing {
   output_cost_per_million: string;
   cache_read_cost_per_million: string;
   cache_creation_cost_per_million: string;
+  context_tiers?: ModelPricingContextTier[];
 }
 
 /** One remote price source the backend touched, in attempt order. */
@@ -417,6 +431,8 @@ export interface GatewayRequestLogItem {
   cache_creation_tokens: number;
   total_tokens: number;
   total_cost_usd: string;
+  /** Context-length pricing tier that produced the cost, e.g. "272000". */
+  pricing_tier?: string | null;
   is_streaming: boolean;
   first_token_ms: number | null;
   detail_file?: string | null;
@@ -576,6 +592,10 @@ export interface GatewayRequestLogSummary {
   total_tokens: number | null;
   request_body_bytes: number;
   response_body_bytes: number;
+  /** Pricing table row that priced this request, when a tier was selected. */
+  pricing_model?: string | null;
+  /** Context-length pricing tier that produced the cost, e.g. "272000". */
+  pricing_tier?: string | null;
   is_streaming: boolean;
   first_token_ms: number | null;
 }

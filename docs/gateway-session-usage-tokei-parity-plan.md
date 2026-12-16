@@ -140,7 +140,7 @@
 ## 展示层增强（落点已核对）
 
 1. **时间区间自然边界**：`gatewayFormatters.ts:494` `GATEWAY_USAGE_RANGE_PRESETS` 追加 `yesterday`/`week`/`last_week`/`month`/`year`；`resolveGatewayUsageRange`（:524-553）补分支——注意现有契约 `endDate` 恒为 now，`yesterday` 需返回**过去的 end**（本地今天零点），后端只做 BETWEEN 过滤可直接接受；`resolveGatewayRequestRange`（:555-571）自动继承；i18n `gateway.page.statistics.range.*` 两语言各加 5 键（zh-CN.json:91-98 / en-US.json:91-98）。后端**无预设概念无需改**；趋势桶阈值 `usage_stats.rs:894`（≤24h 小时桶）恰好让 yesterday 落在小时桶，week/month/year 走日桶，`formatTrendDateLabel` 两种桶已兼容。测试：`web/test/features/coding/gateway/utils/gatewayFormatters.test.ts:53-79` 补新预设断言。
-2. **模型行展开单价**：统计页 models 表行加 expandable，展开显示四桶单价（input/output/cache_read/cache_creation per million，读现有 model_pricing 查询命令）+ `has_pricing` 状态；未定价显示现有 `unpricedModelIds` 提示语义。新工具的模型要能定价须在 `tauri/resources/model_pricing.json` 补价（守卫 `every_published_preset_model_resolves_to_model_pricing`，豁免集仅图片模型）。
+2. **模型行展开单价**：统计页 models 表行加 expandable，展开显示四桶单价（input/output/cache_read/cache_creation per million，读现有 model_pricing 查询命令）+ `has_pricing` 状态；未定价显示现有 `unpricedModelIds` 提示语义。新工具的模型要能定价须在 `tauri/resources/model_pricing_v2.json` 补价（守卫 `every_published_preset_model_resolves_to_model_pricing`，豁免集仅图片模型）。
 3. **项目维度（已实施）**：采集层解析各 CLI 记录的工作目录（Claude 每行 `cwd`、Codex `session_meta.payload.cwd`、Pi/OMP/Prime/DSH/ZCode/Cmdcode 会话头、OpenCode/ZCode `session.directory`、Grok `unified.jsonl` 的 `session created` ctx、WorkBuddy 系 `cwd`、Kimi `state.json`/`kimi.json`、Gemini `.project_root`），`proxy_request_logs.project_path`（v29）保存；`usage_daily_rollups` 重建主键加入 `project_path`，日志裁剪后仍保留项目拆分；统计页新增「项目」tab（按项目路径合并、跨 CLI 汇总、会话数/请求数/Token/成本/主模型/最近活跃）。代理转发流量没有工作目录，不进入项目维度。
 
 ## SQLite 型新工具的挂载方式

@@ -320,6 +320,8 @@ fn record_gateway_observability_inner(
                 provider_type: response.provider_type.clone(),
                 cost_multiplier: response.cost_multiplier.clone(),
                 pricing_model_source: response.pricing_model_source.clone(),
+                pricing_model: None,
+                pricing_tier: None,
                 requested_model: response.requested_model.clone(),
                 upstream_model_id: response.upstream_model_id.clone(),
                 reasoning_effort: final_upstream_reasoning_effort(response),
@@ -611,6 +613,17 @@ fn maybe_write_request_detail(
         super::super::privacy::reveal::remember(&detail.summary.trace_id, &privacy.hit_originals());
     }
 
+    // The summary row was written before the JSONL detail; copy the resolved
+    // pricing metadata so JSONL reads match the SQLite summary/fallback path.
+    if let Some(db) = context.db.as_ref() {
+        if let Ok(Some((pricing_model, pricing_tier))) =
+            usage_stats::request_log_pricing_metadata(db, &detail.summary.trace_id)
+        {
+            detail.summary.pricing_model = pricing_model;
+            detail.summary.pricing_tier = pricing_tier;
+        }
+    }
+
     let record = request_log::new_request_log_record(detail.clone());
     match request_log::write_request_log(paths, settings, &record) {
         Ok(Some(location)) => {
@@ -764,15 +777,19 @@ fn middleware_usage_cost(
             if !usage_stats::session_model_has_pricing(conn, model) {
                 return Ok(None);
             }
-            Ok(Some(usage_stats::calculate_session_costs_with_1h(
-                conn,
-                model,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_creation_tokens,
-                cache_creation_1h_tokens,
-            )))
+            Ok(Some(
+                usage_stats::calculate_session_costs_with_1h_and_tiers(
+                    conn,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    cache_creation_1h_tokens,
+                    true,
+                )
+                .cost,
+            ))
         })
         .ok()
         .flatten()?;
@@ -1599,6 +1616,61 @@ mod tests {
         assert_eq!(
             fallback.summary.service_tier_multiplier.as_deref(),
             Some("6")
+        );
+    }
+
+    #[test]
+    fn jsonl_detail_carries_the_same_pricing_metadata_as_the_sqlite_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            metrics_enabled: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths.clone()));
+        let started_at = Utc::now();
+        let mut response = response_with_upstream_body(json!({"ok": true}));
+        response.provider_id = Some("provider-tier-detail".to_string());
+        response.requested_model = Some("gpt-6.3-astra".to_string());
+        response.upstream_model_id = Some("gpt-6.3-astra".to_string());
+        response.token_usage.input_tokens = Some(272_001);
+        response.token_usage.output_tokens = Some(10);
+        record_gateway_observability(
+            &request_with_id(491),
+            &response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(50),
+        );
+
+        let logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.provider_id == "provider-tier-detail")
+            .expect("tiered request row");
+        assert_eq!(item.pricing_tier.as_deref(), Some("272000"));
+
+        let fallback = usage_stats::request_log_detail_from_summary(&db, &item.trace_id)
+            .unwrap()
+            .expect("summary fallback detail");
+        assert_eq!(fallback.summary.pricing_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(fallback.summary.pricing_tier.as_deref(), Some("272000"));
+
+        let jsonl_detail = request_log::get_request_log_detail(&paths, &item.trace_id)
+            .unwrap()
+            .expect("JSONL detail");
+        assert_eq!(
+            jsonl_detail.summary.pricing_model,
+            fallback.summary.pricing_model
+        );
+        assert_eq!(
+            jsonl_detail.summary.pricing_tier,
+            fallback.summary.pricing_tier
         );
     }
 

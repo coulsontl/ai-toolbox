@@ -17,6 +17,7 @@ fn cost_pricing(db: &SqliteDbState, model: &str, input: &str, output: &str, cach
             output_cost_per_million: output.into(),
             cache_read_cost_per_million: cache.into(),
             cache_creation_cost_per_million: "0".into(),
+            context_tiers: Vec::new(),
         },
     )
     .unwrap();

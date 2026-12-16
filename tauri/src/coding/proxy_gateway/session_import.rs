@@ -7,7 +7,7 @@ use super::types::{
 };
 use super::usage_parser::TokenUsage;
 use super::usage_stats::{
-    calculate_session_costs, calculate_session_costs_with_1h, format_decimal_cost,
+    calculate_session_costs_with_1h_and_tiers, format_decimal_cost,
 };
 use crate::db::SqliteDbState;
 use crate::plugins::agent_rt::AgentManifest;
@@ -237,6 +237,13 @@ impl SessionUsageRecord {
         self.metadata.call_count.unwrap_or_else(|| {
             u64::from(self.metadata.granularity == SessionUsageGranularity::Request)
         })
+    }
+
+    /// Context tiers price ONE request's context length. Turn/session rows and
+    /// multi-call aggregates sum multiple requests' tokens and must stay on the
+    /// base tier.
+    fn applies_context_tiers(&self) -> bool {
+        self.metadata.granularity == SessionUsageGranularity::Request && self.call_count() <= 1
     }
 }
 
@@ -3855,7 +3862,7 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
     let read = record.usage.cache_read_tokens.unwrap_or(0);
     let creation = record.usage.cache_creation_tokens.unwrap_or(0);
     let creation_1h = record.usage.cache_creation_1h_tokens.unwrap_or(0);
-    let costs = calculate_session_costs_with_1h(
+    let pricing = calculate_session_costs_with_1h_and_tiers(
         conn,
         &record.model,
         input,
@@ -3863,7 +3870,14 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
         read,
         creation,
         creation_1h,
+        record.applies_context_tiers(),
     );
+    let costs = pricing.cost;
+    let (pricing_model, pricing_tier) = if record.reported_cost_usd.is_some() {
+        (None, None)
+    } else {
+        (pricing.pricing_model, pricing.pricing_tier)
+    };
     let total = record
         .reported_cost_usd
         .clone()
@@ -3888,11 +3902,12 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, duration_ms, status_code, error_message,
             session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source,
-            usage_metadata, usage_request_count, extra_tokens, project_path, credits
+            usage_metadata, usage_request_count, extra_tokens, project_path, credits,
+            pricing_model, pricing_tier
          ) VALUES (
             ?1, 'session', ?2, ?3, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12, 0, ?21, ?20, 200, NULL, ?13, 'session', 0, '1.0', ?14, 'session',
-            jsonb(?15), ?16, ?17, ?18, ?19
+            jsonb(?15), ?16, ?17, ?18, ?19, ?22, ?23
          ) ON CONFLICT(request_id) DO UPDATE SET
             app_type = excluded.app_type,
             model = excluded.model, request_model = excluded.request_model,
@@ -3904,7 +3919,8 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             usage_metadata = excluded.usage_metadata, usage_request_count = excluded.usage_request_count,
             extra_tokens = excluded.extra_tokens, project_path = excluded.project_path,
             credits = excluded.credits, duration_ms = excluded.duration_ms,
-            first_token_ms = excluded.first_token_ms
+            first_token_ms = excluded.first_token_ms,
+            pricing_model = excluded.pricing_model, pricing_tier = excluded.pricing_tier
          WHERE proxy_request_logs.data_source = 'session'",
         params![record.request_id, record.app_type(), record.model, input as i64, output as i64, read as i64, creation as i64,
             format_decimal_cost(costs.input_cost_usd), format_decimal_cost(costs.output_cost_usd),
@@ -3914,7 +3930,8 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             record.call_count() as i64, record.extra_tokens() as i64,
             record.project_path, record.credits,
             record.duration_ms.map(|value| value as i64),
-            record.first_token_ms.map(|value| value as i64)],
+            record.first_token_ms.map(|value| value as i64),
+            pricing_model, pricing_tier],
     ).map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -3956,7 +3973,7 @@ fn migrate_archived_rollup_app_type(
         .or(record.reported_cost_usd.as_deref())
         .and_then(|raw| raw.parse::<Decimal>().ok())
         .unwrap_or_else(|| {
-            calculate_session_costs_with_1h(
+            calculate_session_costs_with_1h_and_tiers(
                 conn,
                 &record.model,
                 input as u64,
@@ -3964,9 +3981,35 @@ fn migrate_archived_rollup_app_type(
                 cache_read as u64,
                 cache_creation as u64,
                 record.usage.cache_creation_1h_tokens.unwrap_or(0),
+                record.applies_context_tiers(),
             )
+            .cost
             .total()
         });
+
+    // Dimensions the archived rollup row carries, matching `write_record` /
+    // `cost_reconciliation::archived_rollup_dims`: reported-cost rows keep
+    // empty pricing dims; otherwise the request model plus the resolved
+    // pricing row and tier for this single record.
+    let expected_request_model = record.model.clone();
+    let (expected_pricing_model, expected_pricing_tier) = if record.reported_cost_usd.is_some() {
+        (String::new(), String::new())
+    } else {
+        let pricing = calculate_session_costs_with_1h_and_tiers(
+            conn,
+            &record.model,
+            input as u64,
+            output as u64,
+            cache_read as u64,
+            cache_creation as u64,
+            record.usage.cache_creation_1h_tokens.unwrap_or(0),
+            record.applies_context_tiers(),
+        );
+        (
+            pricing.pricing_model.unwrap_or_default(),
+            pricing.pricing_tier.unwrap_or_default(),
+        )
+    };
 
     let candidates = {
         let mut stmt = conn
@@ -4003,16 +4046,33 @@ fn migrate_archived_rollup_app_type(
             .map_err(|error| error.to_string())?
     };
 
-    let matched = candidates.into_iter().find(
-        |(_, _, _, req_cnt, _, in_tok, out_tok, cr_tok, cc_tok, ex_tok, _, _)| {
-            *req_cnt >= calls
-                && *in_tok >= input
-                && *out_tok >= output
-                && *cr_tok >= cache_read
-                && *cc_tok >= cache_creation
-                && *ex_tok >= extra
-        },
-    );
+    let counts_fit = |candidate: &(String, String, String, i64, i64, i64, i64, i64, i64, i64, String, f64)| {
+        let (_, _, _, req_cnt, _, in_tok, out_tok, cr_tok, cc_tok, ex_tok, _, _) = candidate;
+        *req_cnt >= calls
+            && *in_tok >= input
+            && *out_tok >= output
+            && *cr_tok >= cache_read
+            && *cc_tok >= cache_creation
+            && *ex_tok >= extra
+    };
+    let matched = candidates
+        .iter()
+        .find(|candidate| {
+            candidate.0 == expected_request_model
+                && candidate.1 == expected_pricing_model
+                && candidate.2 == expected_pricing_tier
+                && counts_fit(candidate)
+        })
+        .or_else(|| {
+            candidates.iter().find(|candidate| {
+                candidate.0.is_empty()
+                    && candidate.1.is_empty()
+                    && candidate.2.is_empty()
+                    && counts_fit(candidate)
+            })
+        })
+        .or_else(|| candidates.iter().find(|candidate| counts_fit(candidate)))
+        .cloned();
     let Some((
         request_model,
         pricing_model,

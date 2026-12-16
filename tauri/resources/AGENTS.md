@@ -9,12 +9,12 @@
 
 - `preset_models.json` 是预设模型默认数据（L1 curated）的源码来源。`tauri/src/coding/preset_models.rs` 通过 `include_str!` 在编译期嵌入它；应用启动后前端先读 app data 里的缓存，再回退到这里的 bundled defaults，随后后台拉远端最新版本更新内存和缓存。后端运行期索引同样按「合法 app data 缓存优先，否则 bundled defaults」加载，并保留文件分组与数组顺序。
 - `models.dev.json` 是 L2 models.dev catalog 的 bundled 默认数据来源（与 Kimi provider catalog add 同源）。`tauri/src/coding/open_code/free_models.rs` 通过 `include_str!` 在编译期嵌入它；运行时 app data 里的 `models.dev.json` 是唯一的磁盘缓存（写入有效 `providers` 对象与 `updated_at`），不是本仓编辑入口。`load_effective_models_dev_catalog()` 优先返回合法缓存（`source="cache"`），否则回退 bundled（`source="bundled"`, `updated_at=None`）；`refresh_models_dev_catalog` / `fetch_and_update_all_providers` 写缓存成功后会同时失效 `preset_models` 运行时索引与 Kimi catalog index，下一次查询即读取新数据，不要另建第二份 models.dev 缓存文件。
-- `model_pricing.json` 是 Gateway 官方模型定价默认数据的源码来源。`tauri/src/db/model_pricing_seed.rs` 通过 `include_str!` 编译期嵌入它，并在 SQLite migration 后用 `INSERT OR IGNORE` 增量补齐 `model_pricing` 表。
+- `model_pricing_v2.json` 是 Gateway 官方模型定价默认数据的唯一源码来源（单一 JSON 数组：每项基础价与可选 `context_tiers` 分档；无分档模型省略 `context_tiers` 键）。`tauri/src/db/model_pricing_seed.rs` 通过 `include_str!` 编译期嵌入它，并在 SQLite migration 后按缓存 → 内置顺序增量补齐 `model_pricing` 表：缺失行 `INSERT OR IGNORE`（带上条目自带的 `context_tiers`），已有行仅在首次未配置分档（`context_tiers = '[]'`）且基础四列仍等于官方默认价时一次性补齐并记录在 `settings/model_pricing_tier_backfilled`，之后即使用户清空分档也不会被重新写回，绝不覆盖用户改过的价格或自定义分档。远端同步同一份 `model_pricing_v2.json`（GitHub raw 主源 + jsDelivr 镜像）。解析结构严禁 `deny_unknown_fields`（必须容忍未来新字段）。
 - `gateway_provider_profiles.json` 是 Gateway 内置供应商 endpoint 默认数据的源码来源。`tauri/src/coding/proxy_gateway/provider_profiles.rs` 通过 `include_str!` 编译期嵌入它；运行时 app data 里的同名文件是远端刷新缓存，用于前端启动后动态更新供应商列表、API 格式和 Base URL。
 - `dsh_builtin_models.json` 是 dsh（DeepSeek Harness）内置渠道默认模型的源码来源。`tauri/src/coding/dsh/builtin_models.rs` 通过 `include_str!` 编译期嵌入它。它是**已安装 `@earendil-works/pi-ai` catalog 投影到 dsh `llm-pi-ai` route model profile schema** 的结果（键：`id`/`name`/`api`/`baseURL`/`contextWindow`/`maxTokens`/`reasoning`/`input`/`reasoningEfforts`/`compat`），用来在 dsh 运行时不在场时也能展示与编辑该渠道的默认模型。上游 `thinkingLevelMap` 中值为 `null` 的档位在本文件里**不写键**（缺失即表示不支持）。当前包含 `deepseek` 与 `google`（Gemini 官方渠道）两组；新增厂商时只从已安装 pi-ai 包实际提取，不要凭记忆补。
 - `dsh_provider_catalog.json` 是 dsh 全部内置 route 的默认协议、Base URL 与认证方式的事实源。`tauri/src/coding/dsh/provider_catalog.rs` 通过 `include_str!` 编译期嵌入它；新增供应商时前端用它识别内置厂商、预填厂商默认地址并提示 `api-key` / `extra-env` / `oauth-only` 认证差异。它与 `dsh_builtin_models.json` 都由 `scripts/generate-dsh-provider-resources.mjs` 从 `@earendil-works/pi-ai@1.1.0` 的 `dist/providers/data/*.json` 生成；升级 pi-ai 时重新运行脚本，不要手工编辑。
 - `scripts/generate-dsh-provider-resources.mjs` 只读取 pi-ai 包的 JSON 数据，不导入或执行包代码。它生成的 `dsh_provider_catalog.json` 必须覆盖 `tauri/src/coding/dsh/constants.rs` 的 41 个 route；改名单时同时改脚本里的 `PROVIDER_KEYS`，Rust 测试会校验两边一致。
-- 备份/恢复里读写的 `preset_models.json`、`models.dev.json`、`model_pricing.json`、`gateway_provider_profiles.json` 都是 app data 缓存文件；不要把这些缓存链路误认为仓库内 `tauri/resources/*.json` 会被运行时直接原地改写。
+- 备份/恢复里读写的 `preset_models.json`、`models.dev.json`、`model_pricing_v2.json`、`gateway_provider_profiles.json` 都是 app data 缓存文件；不要把这些缓存链路误认为仓库内 `tauri/resources/*.json` 会被运行时直接原地改写。
 
 ## 核心设计决策（Why）
 
@@ -49,8 +49,8 @@ sequenceDiagram
 - 新增某个模型家族的新版本时，默认应放在对应旧版本前面，而不是机械地塞到整栏最前。比如 `qwen3.6-plus` 放在 `qwen3.5-plus` 前，`kimi-k2.6` 放在 `kimi-k2.5` 前。
 - 给新模型补预设时，若需求是“参数和旧模型一样”，优先复制对应旧模型条目，只做 `id` / `name` 和必要顺序调整，不要顺手改能力字段。
 - GPT-5.6 的三个正式 OpenAI 模型 ID 是 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`；`gpt-5.6` 只是路由到 Sol 的 alias，不要在预设里与 `gpt-5.6-sol` 重复展示。三者的 API reasoning effort 包含 `max`，但 `ultra` 是 Codex 将 `max` 推理与主动多智能体委派组合起来的客户端档位，不是普通 OpenAI/OpenCode `reasoningEffort` 值。
-- `gpt-6.1-sol` 是 GPT-6 Sol 的升级版，预设里排在 `gpt-6-astra` 之后、`gpt-6-sol` 之前。它和 GPT-6.2 / GPT-6.3 代一样不能关闭思考：官方只支持 `low/medium/high/xhigh/max`，`none` 和 `minimal` 都不支持，所以 variants 只有 5 档；`gpt-6-sol` 支持 `none`，这个档位差异是有意的，不要为了对齐补齐成 6 档。价格与 `gpt-6-sol` 相同（$2/$10，cached input $0.10，cache write $2.5），长上下文（>272K）的 2x 输入 / 1.5x 输出分段计费同样不写进 `model_pricing.json`。
-- `gpt-6.3-astra`（2026-12-11 发布，目前 GPT-6.3 唯一正式 API ID）排在 `@ai-sdk/openai` 最前、`gpt-6.2-astra` 之前：1.05M 上下文 / 128K 输出，输入 `text/image/audio`（6.3 新增原生音频；视频理解是工具能力，不列为 modality），reasoning 五档 `low/medium/high/xhigh/max` 不能关闭（无 `none`/`minimal`）；价格 $8/$40、cache read $0.40、cache write $10（30 分钟档），>272K 长上下文倍率与 Fast 2x 不入 `model_pricing.json`。
+- `gpt-6.1-sol` 是 GPT-6 Sol 的升级版，预设里排在 `gpt-6-astra` 之后、`gpt-6-sol` 之前。它和 GPT-6.2 / GPT-6.3 代一样不能关闭思考：官方只支持 `low/medium/high/xhigh/max`，`none` 和 `minimal` 都不支持，所以 variants 只有 5 档；`gpt-6-sol` 支持 `none`，这个档位差异是有意的，不要为了对齐补齐成 6 档。价格与 `gpt-6-sol` 相同（$2/$10，cached input $0.10，cache write $2.5），长上下文（>272K）的 2x 输入 / 1.5x 输出分段计费不拆成第二套模型 ID，写在 `model_pricing_v2.json` 同一行的 `context_tiers` 中。
+- `gpt-6.3-astra`（2026-12-11 发布，目前 GPT-6.3 唯一正式 API ID）排在 `@ai-sdk/openai` 最前、`gpt-6.2-astra` 之前：1.05M 上下文 / 128K 输出，输入 `text/image/audio`（6.3 新增原生音频；视频理解是工具能力，不列为 modality），reasoning 五档 `low/medium/high/xhigh/max` 不能关闭（无 `none`/`minimal`）；价格 $8/$40、cache read $0.40、cache write $10（30 分钟档），>272K 长上下文倍率只记在 `model_pricing_v2.json` 同行的 `context_tiers`（基础价仍保留在基础字段），Fast 2x 不入价格表。
 - MiniMax 预设在 `@ai-sdk/openai-compatible` 组，`MiniMax-M3.1-Flash`（2026-10-19 正式发布）排在 `MiniMax-M3` 之前。M3.1 Flash 的思考**不能关闭**：`effort` 只有 `low/medium/high/xhigh/max`，省略时默认 `max`，发 `none` 会被上游 400 拒绝，所以 variants 是五档且不含 `none`；`temperature` 为 `false`、输入含 text/image/video、1M 上下文、最大输出 512K（官方推荐 128K）。价格是固定 $0.15/$0.60、cache read $0.015，没有长上下文分段；M3 则是 ≤512K $0.30/$1.20、>512K 翻倍，表里只记基础档。`MiniMax-M3.1-Flash-Preview` 是同一模型的 Token Plan 预览 ID，不要作为重复预设展示。
 - MiniMax-M4（2026-12-03）排在 `MiniMax-M3.1-Flash` 之前：1M 上下文、最大输出 262144，输入 text/image/video，reasoning 五档 `low/medium/high/xhigh/max` 且**不能关闭**（不提供 `none`）；价格 `0.80/3.10`、cache read `0.05`、cache write `0`。`model_pricing` 查询按大小写不敏感匹配，`MiniMax-M4` 是唯一 canonical 行，不要再补 `minimax-m4` 之类的重复 ID。
 - GLM-5.4（2026-11-23）排在 `glm-5.3` 之前：1M 上下文、最大输出 131072，输入 text/image/video/pdf，reasoning 支持 `low/high/max` 三档；价格 `1.40/4.40`、cache read `0.26`、cache write `0`。
@@ -63,11 +63,11 @@ sequenceDiagram
 - `model_pricing` 的查询是大小写不敏感的（`LOWER(model_id) = LOWER(?)`），新增行不要与已有行只差大小写。改已有默认价时，必须同时把 old/new 四列加进 `tauri/src/db/model_pricing_seed.rs` 的 `PRICING_REPAIRS`，否则老库不会更新；修复只在四列仍精确等于旧默认值时生效，用户手改过的行保持不动。
 - xAI 官方模型预设放在 `@ai-sdk/xai`，不要因为 Grok 也兼容 OpenAI API 就塞进 `@ai-sdk/openai-compatible`。`grok-4.5` 是用户可见 canonical ID；`grok-4.5-latest` 和 `grok-build-latest` 可用于价格匹配，但不要作为重复预设展示。Grok 4.5 reasoning 不能关闭，只提供 `low`、`medium`、`high` 三档。当前预设为兼容 OpenCode 的成对 `limit` 约束，将 `contextLimit` 和 `outputLimit` 都设为 500K；这是产品兼容取值，不要表述成 xAI 已正式公布最大输出 token。
 - 预设只要声明 `contextLimit` 或 `outputLimit`，两个字段就必须成对存在，避免 OpenCode v1 生成无法通过校验的半完整 `limit`。Step 3.7 Flash、Step 3.5 Flash 2603 和 Step 3.5 Flash 当前将 `outputLimit` 设为与 262K `contextLimit` 相同的兼容值；不要把该兼容值表述成厂商已正式公布的最大输出 token。
-- `model_pricing.json` 保存标准请求的基础单价，不能表达长上下文分段计费。GPT-5.6 输入超过 272K token 后的输入/输出倍率不应通过伪造第二套模型 ID 表达；需要精确支持时应扩展计费规则结构。OpenAI 官方单独公布的 cache write 单价仍写入 `cache_creation_cost_per_million`，实际是否产生该费用取决于 usage 是否提供 cache creation token。
+- `model_pricing_v2.json` 单行保存标准请求的基础单价与可选 `context_tiers` 长上下文分档；不要通过伪造第二套模型 ID 表达长上下文倍率。GPT-5.6 输入超过 272K token 后的输入/输出倍率只写在同行 `context_tiers` 中，未填写的档位字段继承基础价。OpenAI 官方单独公布的 cache write 单价仍写入 `cache_creation_cost_per_million`，实际是否产生该费用取决于 usage 是否提供 cache creation token。
 - Claude Sonnet 5 和 Sonnet 5.5 的官方标准价都是 `$2 / $10`（5m cache write `2.50`）：Anthropic 已确认原定 2026-09-01 生效的 `$3 / $15` 涨价取消，`$2 / $10` 成为标准价。不要按旧公告把它"修正"回 `3 / 15`。但两者的 cache read 已在 2026-10-07 分叉：随 Haiku 5.5 发布，Sonnet 5.5 的 cache read 从 `0.20` 降到 `0.10`，Sonnet 5 仍是 `0.20`。当时官方定价文档页尚未同步这次降价，不要照它把 Sonnet 5.5 "修正"回 `0.20`。
 - Fable 5.1 / Mythos 5.1 的 `cache_read_cost_per_million` 官方就是 `0.25`（基础输入价的 0.025x，其余模型通常是 0.1x）；不要把它当成笔误"修正"回 `1.00`。同代模型的 `cache_creation_cost_per_million` 仍按官方 5m 档 `12.50` 填写。
-- Mythos 家族（`claude-mythos-5` / `claude-mythos-5-1` / `claude-mythos-5-2`）按惯例只进 `model_pricing.json`，不进 `preset_models.json`：该家族仅对通过验证的组织开放，预设列表不展示。其中 `claude-mythos-5-2`（2026-11-09 发布）与 Fable 5.2 同规格同价：`8/40`、cache read `0.20`、cache write `10`。Fable 家族则两处都维护。
-- Claude Haiku 5.5（`claude-haiku-5-5`）官方按 prompt 长度分两档计费：10 万 token 以内 `$0.10 / $0.50`（cache read `0.01`、5m cache write `0.125`），超过 10 万 token 为 `$0.50 / $2.50`（cache read `0.05`、5m cache write `0.625`）。与 GPT-5.6 的长上下文倍率同理，`model_pricing.json` 只写 ≤10 万 token 的基础档，不要为高档位伪造第二个模型 ID。
+- Mythos 家族（`claude-mythos-5` / `claude-mythos-5-1` / `claude-mythos-5-2`）按惯例只进 `model_pricing_v2.json`，不进 `preset_models.json`：该家族仅对通过验证的组织开放，预设列表不展示。其中 `claude-mythos-5-2`（2026-11-09 发布）与 Fable 5.2 同规格同价：`8/40`、cache read `0.20`、cache write `10`。Fable 家族则两处都维护。
+- Claude Haiku 5.5（`claude-haiku-5-5`）官方按 prompt 长度分两档计费：10 万 token 以内 `$0.10 / $0.50`（cache read `0.01`、5m cache write `0.125`），超过 10 万 token 为 `$0.50 / $2.50`（cache read `0.05`、5m cache write `0.625`）。与 GPT-5.6 的长上下文倍率同理，`model_pricing_v2.json` 的基础价字段写 ≤10 万 token 的基础档，超过 10 万 token 的档位写在同行 `context_tiers`（`over_tokens: 100000`），不要为高档位伪造第二个模型 ID。
 - OpenCode 的 `@ai-sdk/anthropic` 预设必须按模型代际维护 reasoning variants，不能把所有 Claude 模型套成同一结构：Sonnet/Opus 4.6 及之后使用同级的 `thinking: { type: "adaptive" }` 与 `effort`；Opus 4.7+、Sonnet 5、Sonnet 5.5、Haiku 5.5、Fable 5、Fable 5.1 还要提供 `xhigh`，并设置 `display: "summarized"` 避免默认省略思考文本；Opus 4.5 使用 `effort` 但不启用 adaptive；Sonnet 4.5、Haiku 4.5、Opus 4.1、Sonnet 4 和 Sonnet 3.7 继续使用 `thinking: { type: "enabled", budgetTokens }`。Haiku 5.5 是首个支持 `effort` 的 Haiku，不要沿用 Haiku 4.5 的固定预算结构。`effort` 是 `thinking` 的同级字段，不能放进 `thinking` 对象。
 - 更新 Claude 预设时，同时核对 models.dev 的 `reasoning_options`、context/output limit 与当前 OpenCode provider variant 生成逻辑；只看 Anthropic API 支持范围不够，因为 OpenCode 会按 provider SDK 和具体模型代际生成不同参数形状。
 - 不要在这里记录“远端缓存刷新后也许会覆盖本地顺序”之类推测；判断最终线上效果时，要先区分当前看到的是 bundled defaults 还是 app data / 远端缓存数据。
@@ -80,10 +80,10 @@ sequenceDiagram
 - `tauri/src/coding/codex/commands.rs` 通过 `coding::preset_models::display_name_for_model_id` 生成 Codex model catalog 的 `display_name` 回退（显式 `displayName` → 预设名称 → 原始 id）。该查询读取同一份热刷新有效索引（L1 curated 优先，L1 缺失字段不穿透，未知 id 才回退 L2 models.dev）；重复 id 在 L1 按 JSON 分组顺序取先出现的 name，在 L2 按 preferred npm / 官方 provider 顺序 / 完整度选取 canonical 条目。
 - `tauri/src/coding/open_code/free_models.rs` 依赖 `models.dev.json` 作为 OpenCode 默认模型数据与 L2 有效 catalog 来源（`load_effective_models_dev_catalog`、`refresh_models_dev_catalog_cache`）。app data `models.dev.json` 是唯一磁盘缓存；缓存刷新成功必须同时失效 preset 运行时索引与 Kimi catalog index。
 - `tauri/src/coding/kimi/preset_models.rs` 的 base-url 预设匹配同样读取有效 models.dev catalog，并使用可热失效的解析索引。
-- `tauri/src/db/model_pricing_seed.rs` 依赖 `model_pricing.json` 作为 Gateway 官方模型定价默认数据；运行时远端同步只增量插入缺失行，不覆盖用户已有价格。
+- `tauri/src/db/model_pricing_seed.rs` 依赖 `model_pricing_v2.json` 作为 Gateway 官方模型定价与长上下文分档的唯一默认数据；运行时缓存 / 内置 / 远端同步只增量插入缺失行，只对首次未配置分档且基础价仍为官方默认值的已有模型一次性补齐分档，不覆盖用户改过的价格、自定义分档或主动清空的分档。
 - `tauri/src/coding/dsh/builtin_models.rs` 依赖 `dsh_builtin_models.json`，`tauri/src/coding/dsh/provider_catalog.rs` 依赖 `dsh_provider_catalog.json`。前端不直接读这两个文件，只消费 `read_dsh_runtime_config` 返回的 `builtinProviders` / `catalogApi` / `catalogBaseUrl` 与内置模型目录。
 - `web/app/providers.tsx` 在启动时先加载 preset models / Gateway provider profiles 本地缓存，再异步拉远端并更新前端内存态。
-- 备份恢复模块会单独备份和恢复 app data 下的 `preset_models.json`、`models.dev.json`、`model_pricing.json` 与 `gateway_provider_profiles.json` 缓存文件。
+- 备份恢复模块会单独备份和恢复 app data 下的 `preset_models.json`、`models.dev.json`、`model_pricing_v2.json` 与 `gateway_provider_profiles.json` 缓存文件。
 
 ## 典型变更场景（按需）
 
@@ -96,12 +96,13 @@ sequenceDiagram
   - `tauri/src/coding/open_code/free_models.rs` 的默认读取路径和筛选语义是否仍成立。
 - 改 `dsh_builtin_models.json` 时，任何增量都必须**从已安装的 `@earendil-works/pi-ai` 包实际提取**（`dist/providers/data/<provider>.json`），不能凭记忆补字段或模型：字段拼写（`baseURL`、`thinkingFormat`、`maxTokensField`）与档位集合会随 pi-ai 升级漂移，凭印象写出的内容不会被 dsh 接受，也不会被我们的展示层发现。优先运行 `node scripts/generate-dsh-provider-resources.mjs --pi-ai-dir=<package>`，它会同时刷新 `dsh_provider_catalog.json`。
 - 改 `dsh_provider_catalog.json` 时，不要手工修 API 名单：脚本生成的 `api`/`baseUrl` 来自 pi-ai 每个 provider 的首个 chat 模型；只有 `auth`（`api-key`/`extra-env`/`oauth-only`）是脚本里的人工事实，改认证行为时同时核对对应 provider 的 `dist/providers/<provider>.js` auth 定义。
-- 改 `model_pricing.json` 时，至少检查：
+- 改 `model_pricing_v2.json` 时，至少检查：
   - 是否仍是合法 JSON 数组。
-  - 每个对象字段是否与 SQLite `model_pricing` 表一致，成本字段是否仍是非负数字字符串。
-  - 新增默认价格不会覆盖用户已有行；修正已存在模型的官方价格不会自动改写老用户数据库。
+  - 每个对象字段是否与 SQLite `model_pricing` 表一致，基础成本字段是否仍是非负数字字符串；可选 `context_tiers` 每档 `over_tokens > 0`、同模型阈值不重复、至少一项非空价格且价格为非负十进制字符串，无分档模型省略该键。
+  - 新增默认价格不会覆盖用户已有行；修正已存在模型的官方价格不会自动改写老用户数据库；分档补齐只作用于首次未配置分档（`context_tiers = '[]'`）且基础价仍为官方默认值的行，并按模型一次性记录。
   - 新增 preset 必须同任务补价格行：`usage_stats.rs` 的 `every_published_preset_model_resolves_to_model_pricing` 会逐个断言每个 published preset id 都能命中 `model_pricing`，漏配直接红。只能靠图片生成模型豁免，豁免集是 `usage_stats.rs` 里的 `UNPRICED_PRESET_MODEL_IDS`（当前仅 `gemini-2.5-flash-image`），且只允许追加 `*-image` 的 id。
   - Codex client 的模型列表不都来自 preset：远端 catalog（router-for-me 的 `models.json`）里还有 `kimi-k2.8`、`grok-4.7-build-fast`、`codex-auto-review` 等只有上游才认识的名称。`codex-auto-review` 是占位 id（网关会把 auto-review 请求改写成渠道自己的 review/默认模型），**永远不要给它编价格**；其余远端别名在拿到可信官方单价前也不要凭名字套用同族价格。
+  - 解析结构严禁 `deny_unknown_fields`；只收录有官方依据的分档模型，未列出的档位价格字段继承基础价，不要为高档位伪造第二个模型 ID；`db::model_pricing_seed::tests::bundled_model_pricing_v2_includes_context_tiers` 会校验内置文件结构与代表模型档位。
 
 ## 最小验证
 
@@ -114,5 +115,5 @@ sequenceDiagram
 - 修改 Grok 4.5 预设时，至少确认它位于 `@ai-sdk/xai`，只展示 canonical ID，保留 500K context、500K compatibility output limit 与 `low/medium/high` 三档 reasoning。
 - 修改 `@ai-sdk/anthropic` Claude 预设后，至少运行 `cargo test coding::preset_models::tests`，确认 adaptive、effort-only 与固定 budget 三类模型没有互相串用参数。
 - 修改 `preset_models.json` 的 `id` / `name` 后至少跑 `cargo test --lib preset_models`：`display_name_lookup_covers_bundled_ids_and_rejects_unknown_ones` 会逐个断言每个 bundled id 仍能查到自己的 name，重复 id 或漏写 `name` 会直接暴露。
-- 修改 `model_pricing.json` 后，至少跑一次 `cargo test model_pricing_seed` 或等价测试，确认 bundled JSON 可解析且 seed 仍是 `INSERT OR IGNORE` 语义。
+- 修改 `model_pricing_v2.json` 后，至少跑一次 `cargo test model_pricing_seed` 或等价测试，确认 bundled JSON 可解析、未知字段兼容，且 seed 仍是缺失行 `INSERT OR IGNORE` / 已有行只做一次性空分档补齐语义。
 - 如果本轮同时改了缓存/远端刷新链路，还要额外区分 bundled defaults、app data cache 和 remote fetch 三条路径分别验证。

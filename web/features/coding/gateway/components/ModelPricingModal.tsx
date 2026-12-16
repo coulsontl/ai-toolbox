@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Input, Modal, Select, Spin, Table, message } from 'antd';
+import { Button, Input, Modal, Select, Spin, Table, Tooltip, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -13,7 +13,12 @@ import {
   type GatewayPricingConfig,
   type ModelPricing,
 } from '@/services';
-import { filterModelPricing } from '../utils/modelPricing';
+import { formatUsd } from '../utils/gatewayFormatters';
+import {
+  filterModelPricing,
+  formatContextTierThreshold,
+  resolveEffectiveTierPricing,
+} from '../utils/modelPricing';
 import ModelPricingEditModal from './ModelPricingEditModal';
 import styles from './ModelPricingModal.module.less';
 
@@ -63,6 +68,7 @@ const createEmptyPricing = (): ModelPricing => ({
   output_cost_per_million: '0',
   cache_read_cost_per_million: '0',
   cache_creation_cost_per_million: '0',
+  context_tiers: [],
 });
 
 const isConfigDirty = (
@@ -292,7 +298,45 @@ const ModelPricingModal: React.FC<ModelPricingModalProps> = ({ open, onClose }) 
       title: t('gateway.page.pricing.modelId'),
       dataIndex: 'model_id',
       width: 220,
-      render: (value: string) => <span className={styles.monoCell}>{value}</span>,
+      render: (value: string, record) => {
+        const contextTiers = [...(record.context_tiers ?? [])].sort(
+          (leftTier, rightTier) => leftTier.over_tokens - rightTier.over_tokens,
+        );
+        return (
+          <div className={styles.modelCell}>
+            <span className={styles.monoCell}>{value}</span>
+            {contextTiers.length > 0 ? (
+              <Tooltip
+                title={
+                  <div className={styles.tierTooltip}>
+                    {contextTiers.map((tier) => {
+                      const effectivePricing = resolveEffectiveTierPricing(record, tier);
+                      return (
+                        <div key={tier.over_tokens} className={styles.tierTooltipRow}>
+                          <strong>{formatContextTierThreshold(tier.over_tokens)}</strong>
+                          <span>
+                            {t('gateway.page.pricing.tierTooltipPrices', {
+                              input: formatUsd(effectivePricing.input.value, 4),
+                              output: formatUsd(effectivePricing.output.value, 4),
+                              cacheRead: formatUsd(effectivePricing.cacheRead.value, 4),
+                              cacheCreation: formatUsd(effectivePricing.cacheCreation.value, 4),
+                            })}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                }
+              >
+                <span className={styles.tierBadge}>
+                  {formatContextTierThreshold(contextTiers[0].over_tokens)}
+                  {contextTiers.length > 1 ? ` +${contextTiers.length - 1}` : ''}
+                </span>
+              </Tooltip>
+            ) : null}
+          </div>
+        );
+      },
     },
     {
       title: t('gateway.page.pricing.displayName'),

@@ -375,7 +375,27 @@
         "deleteConfirmDesc": "Delete pricing for {{modelId}}?",
         "officialSyncFromMirror": "Primary source unreachable; synced from mirror, {{count}} new rows added",
         "searchPlaceholder": "Search model ID or name",
-        "noSearchResults": "No matching models found"
+        "noSearchResults": "No matching models found",
+        "tiersTitle": "Long-context tiers",
+        "tiersHint": "Switches when a single request's prompt tokens strictly exceed the threshold; blank fields inherit the base price",
+        "addTier": "Add tier",
+        "tiersEmpty": "No tiers configured; every request uses the base price",
+        "tierThreshold": "Threshold (tokens)",
+        "tierThresholdPlaceholder": "e.g. 200000",
+        "tierThresholdInvalid": "Threshold must be a positive integer",
+        "tierThresholdDuplicate": "Thresholds must be unique within a model",
+        "tierPriceRequired": "Enter at least one price for each tier",
+        "tierPriceInvalid": "Tier price must be a non-negative numeric string",
+        "tiersInvalid": "Fix the long-context tier errors",
+        "removeTier": "Remove tier",
+        "multiplierLabel": "Fill by multiplier",
+        "multiplierHint": "Multiplies the current base prices by the multiplier and fills all four tier prices exactly",
+        "multiplierPlaceholder": "Multiplier",
+        "multiplierApply": "Apply",
+        "multiplierInvalid": "Multiplier must be a non-negative number",
+        "multiplierBaseInvalid": "Base price is invalid; cannot convert",
+        "inheritedPlaceholder": "Inherit ({{value}})",
+        "tierTooltipPrices": "Input {{input}} / Output {{output}} / Cache read {{cacheRead}} / Cache write {{cacheCreation}}"
       },
       "modelHealthState": {
         "healthy": "Healthy"
@@ -428,7 +448,8 @@
           "requestPath": "Request path",
           "purpose": "Purpose",
           "auxRoute": "Auxiliary route",
-          "auxRouteError": "Auxiliary route error"
+          "auxRouteError": "Auxiliary route error",
+          "pricingTier": "Context billing tier"
         },
         "detailTabs": {
           "record": "Record",
@@ -476,6 +497,7 @@
         "sessionDurationHint": "Local session rows carry no gateway HTTP timing. Total duration comes from native timing fields on Antigravity (TTFT + streaming), Pi family, MiniMax Code, ZCode, Grok, Kimi Code, Muse Code and Qwen Code, or from trigger-to-reply transcript timestamps on other tools. First-token latency comes from native fields on Antigravity, Pi family, Grok, Kimi Code and MiniMax Code, or event timestamps on Claude (thinking-first replies), Codex (item_completed) and DSH (earliest stream chunk); other tools show -. Estimated total durations shorter than 0.2s or longer than 30 minutes are treated as anomalies and show -.",
         "effortHint": "Explicit reasoning effort in the final upstream request. Model defaults are not inferred.",
         "serviceTierHint": "OpenAI Fast/Ultrafast service tier: the tier the upstream confirmed wins, falling back to the tier declared in the request body. Whether it costs extra is decided by this provider's billing config (the Fast / Ultrafast multipliers); unset records the standard price.",
+        "pricingTierHint": "This request hit the {{threshold}} long-context pricing tier: requests whose prompt tokens strictly exceed that threshold use the tier price.",
         "observations": {
           "nativeTools": "Native tools",
           "rewrites": "Gateway rewrites",
@@ -1215,7 +1237,6 @@
       "general": "General Settings",
       "modules": "Modules",
       "agent": "Agent Integration",
-      "network": "Network Proxy",
       "data": "Data & Backup",
       "about": "About & Updates",
       "collapse": "Collapse navigation",

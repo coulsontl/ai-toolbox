@@ -14,6 +14,14 @@ pub(super) struct Contribution {
     /// fall back to the unknown-project bucket they were imported under.
     #[serde(default)]
     project: String,
+    /// Rollup key dimensions beyond `model`: older ledgers lack these fields
+    /// and deserialize to the empty legacy dimensions.
+    #[serde(default)]
+    request_model: String,
+    #[serde(default)]
+    pricing_model: String,
+    #[serde(default)]
+    pricing_tier: String,
     tokens: [u64; 4],
     extra: u64,
     calls: u64,
@@ -34,7 +42,8 @@ pub(super) fn read_contribution(
     conn.query_row(
         "SELECT date(created_at, 'unixepoch', 'localtime'), model, input_tokens, output_tokens,
                 cache_read_tokens, cache_creation_tokens, extra_tokens, usage_request_count, total_cost_usd,
-                COALESCE(project_path, '')
+                COALESCE(project_path, ''),
+                COALESCE(request_model, ''), COALESCE(pricing_model, ''), COALESCE(pricing_tier, '')
          FROM proxy_request_logs WHERE request_id = ?1 AND data_source = 'session' AND app_type = 'claude_desktop'",
         [request_id], |row| Ok(Contribution {
             date: row.get(0)?, model: row.get(1)?, project: row.get(9)?,
@@ -42,6 +51,7 @@ pub(super) fn read_contribution(
                 row.get::<_, i64>(4)?.max(0) as u64, row.get::<_, i64>(5)?.max(0) as u64],
             extra: row.get::<_, i64>(6)?.max(0) as u64, calls: row.get::<_, i64>(7)?.max(0) as u64,
             cost: row.get(8)?, archived: false,
+            request_model: row.get(10)?, pricing_model: row.get(11)?, pricing_tier: row.get(12)?,
         }),
     ).optional().map_err(|error| error.to_string())
 }
@@ -86,8 +96,8 @@ pub(super) fn mark_archived(conn: &Connection, cutoff: i64) -> Result<(), String
 fn subtract(conn: &Connection, saved: &Contribution, require_exact: bool) -> Result<bool, String> {
     let existing = conn.query_row(
         "SELECT request_count, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, extra_tokens, total_cost_usd
-         FROM usage_daily_rollups WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session' AND model = ?2 AND project_path = ?3",
-        params![saved.date, saved.model, saved.project], |row| Ok((row.get::<_, i64>(0)?,
+         FROM usage_daily_rollups WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session' AND model = ?2 AND project_path = ?3 AND request_model = ?4 AND pricing_model = ?5 AND pricing_tier = ?6 AND api_key_id = ''",
+        params![saved.date, saved.model, saved.project, saved.request_model, saved.pricing_model, saved.pricing_tier], |row| Ok((row.get::<_, i64>(0)?,
             [row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?, row.get::<_, i64>(4)?], row.get::<_, i64>(5)?, row.get::<_, String>(6)?)),
     ).optional().map_err(|error| error.to_string())?;
     let Some((calls, tokens, extra, cost)) = existing else {
@@ -115,18 +125,18 @@ fn subtract(conn: &Connection, saved: &Contribution, require_exact: bool) -> Res
         return Ok(false);
     }
     if exact {
-        conn.execute("DELETE FROM usage_daily_rollups WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session' AND model = ?2 AND project_path = ?3", params![saved.date, saved.model, saved.project])
+        conn.execute("DELETE FROM usage_daily_rollups WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session' AND model = ?2 AND project_path = ?3 AND request_model = ?4 AND pricing_model = ?5 AND pricing_tier = ?6 AND api_key_id = ''", params![saved.date, saved.model, saved.project, saved.request_model, saved.pricing_model, saved.pricing_tier])
             .map_err(|error| error.to_string())?;
     } else {
         conn.execute(
-            "UPDATE usage_daily_rollups SET request_count = request_count - ?3, success_count = MAX(0, success_count - ?3),
-                input_tokens = input_tokens - ?4, output_tokens = output_tokens - ?5,
-                cache_read_tokens = cache_read_tokens - ?6, cache_creation_tokens = cache_creation_tokens - ?7,
-                extra_tokens = extra_tokens - ?8, total_cost_usd = ?9
-             WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session' AND model = ?2 AND project_path = ?10",
-            params![saved.date, saved.model, saved.calls as i64, saved.tokens[0] as i64, saved.tokens[1] as i64,
-                saved.tokens[2] as i64, saved.tokens[3] as i64, saved.extra as i64, (cost - removed_cost).max(Decimal::ZERO).to_string(),
-                saved.project],
+            "UPDATE usage_daily_rollups SET request_count = request_count - ?7, success_count = MAX(0, success_count - ?7),
+                input_tokens = input_tokens - ?8, output_tokens = output_tokens - ?9,
+                cache_read_tokens = cache_read_tokens - ?10, cache_creation_tokens = cache_creation_tokens - ?11,
+                extra_tokens = extra_tokens - ?12, total_cost_usd = ?13
+             WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session' AND model = ?2 AND project_path = ?3 AND request_model = ?4 AND pricing_model = ?5 AND pricing_tier = ?6 AND api_key_id = ''",
+            params![saved.date, saved.model, saved.project, saved.request_model, saved.pricing_model, saved.pricing_tier,
+                saved.calls as i64, saved.tokens[0] as i64, saved.tokens[1] as i64,
+                saved.tokens[2] as i64, saved.tokens[3] as i64, saved.extra as i64, (cost - removed_cost).max(Decimal::ZERO).to_string()],
         ).map_err(|error| error.to_string())?;
     }
     Ok(true)
@@ -214,4 +224,112 @@ pub(super) fn retire_desktop_records(
         }
     }
     Ok(repaired.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::SqliteDbState;
+
+    const MODEL: &str = "tier-test-model";
+    const PROJECT: &str = "/repo";
+    const DATE: &str = "2026-05-18";
+
+    fn contribution(pricing_tier: &str) -> Contribution {
+        Contribution {
+            date: DATE.into(),
+            model: MODEL.into(),
+            project: PROJECT.into(),
+            request_model: MODEL.into(),
+            pricing_model: MODEL.into(),
+            pricing_tier: pricing_tier.into(),
+            tokens: [1000, 100, 50, 20],
+            extra: 7,
+            calls: 1,
+            cost: "0.250000".into(),
+            archived: true,
+        }
+    }
+
+    fn create_tiered_rollups(db: &SqliteDbState, calls: i64, cost: &str) {
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO usage_daily_rollups
+                    (date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+                     project_path, api_key_id, request_count, success_count, input_tokens, output_tokens,
+                     cache_read_tokens, cache_creation_tokens, extra_tokens, total_cost_usd)
+                 VALUES
+                    ('{DATE}', 'claude_desktop', 'session', '{MODEL}', '{MODEL}', '{MODEL}', '',
+                     '{PROJECT}', '', {calls}, {calls}, {inp}, {outp}, 50, 20, 7, '{cost}'),
+                    ('{DATE}', 'claude_desktop', 'session', '{MODEL}', '{MODEL}', '{MODEL}', '272000',
+                     '{PROJECT}', '', {calls}, {calls}, {inp}, {outp}, 50, 20, 7, '{cost}');",
+                inp = 1000 * calls,
+                outp = 100 * calls,
+            ))
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    }
+
+    fn rollup_rows(db: &SqliteDbState) -> Vec<(String, i64, String)> {
+        db.with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT pricing_tier, request_count, total_cost_usd
+                     FROM usage_daily_rollups
+                     WHERE date = ?1 AND app_type = 'claude_desktop' AND provider_id = 'session'
+                       AND model = ?2 AND project_path = ?3
+                     ORDER BY pricing_tier",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map(params![DATE, MODEL, PROJECT], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            Ok(rows)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn subtract_exact_deletes_only_the_matching_pricing_tier_row() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        create_tiered_rollups(&db, 1, "0.250000");
+
+        db.with_conn(|conn| {
+            assert!(subtract(conn, &contribution("272000"), true)?);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            rollup_rows(&db),
+            vec![(String::new(), 1, "0.250000".to_string())],
+            "only the tiered row is deleted; the base-tier row must stay untouched"
+        );
+    }
+
+    #[test]
+    fn subtract_partial_updates_only_the_matching_pricing_tier_row() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        create_tiered_rollups(&db, 3, "0.750000");
+
+        db.with_conn(|conn| {
+            assert!(subtract(conn, &contribution("272000"), false)?);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            rollup_rows(&db),
+            vec![
+                (String::new(), 3, "0.750000".to_string()),
+                ("272000".to_string(), 2, "0.500000".to_string()),
+            ],
+            "only the tiered row is decremented; the base-tier row must stay untouched"
+        );
+    }
 }

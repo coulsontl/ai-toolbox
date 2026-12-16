@@ -54,6 +54,100 @@ struct Candidate {
     replacement: Option<RecordedCost>,
 }
 
+struct ArchivedRollupRow {
+    request_model: String,
+    pricing_model: String,
+    pricing_tier: String,
+    counters: [i64; 6],
+    total_cost_usd: String,
+}
+
+fn record_rollup_counters(record: &SessionUsageRecord) -> [i64; 6] {
+    [
+        record.call_count() as i64,
+        record.usage.input_tokens.unwrap_or(0) as i64,
+        record.usage.output_tokens.unwrap_or(0) as i64,
+        record.usage.cache_read_tokens.unwrap_or(0) as i64,
+        record.usage.cache_creation_tokens.unwrap_or(0) as i64,
+        record.extra_tokens() as i64,
+    ]
+}
+
+/// Rollup dimensions stored when the record was archived. Records that were
+/// written while unpriced (or with a reported cost) carry empty pricing dims;
+/// priced records resolve against the current pricing row, which matches the
+/// stored model id unless the pricing table was changed after archiving.
+fn archived_rollup_dims(
+    conn: &Connection,
+    record: &SessionUsageRecord,
+    previous: &RecordedCost,
+) -> Result<(String, String, String), String> {
+    let request_model = record.model.clone();
+    if record.reported_cost_usd.is_some() || previous.source != "model_pricing" {
+        return Ok((request_model, String::new(), String::new()));
+    }
+    let pricing = usage_stats::calculate_session_costs_with_1h_and_tiers(
+        conn,
+        &record.model,
+        record.usage.input_tokens.unwrap_or(0),
+        record.usage.output_tokens.unwrap_or(0),
+        record.usage.cache_read_tokens.unwrap_or(0),
+        record.usage.cache_creation_tokens.unwrap_or(0),
+        record.usage.cache_creation_1h_tokens.unwrap_or(0),
+        record.applies_context_tiers(),
+    );
+    Ok((
+        request_model,
+        pricing.pricing_model.unwrap_or_default(),
+        pricing.pricing_tier.unwrap_or_default(),
+    ))
+}
+
+fn summarize_candidates(
+    candidates: &[&Candidate],
+) -> Result<([i64; 6], Decimal, Decimal), String> {
+    let mut expected = [0i64; 6];
+    let mut expected_cost = Decimal::ZERO;
+    let mut repaired_cost = Decimal::ZERO;
+    for candidate in candidates {
+        for (counter, value) in expected
+            .iter_mut()
+            .zip(record_rollup_counters(&candidate.record))
+        {
+            *counter += value;
+        }
+        expected_cost += amount(&candidate.previous_cost.total_usd)?;
+        repaired_cost += amount(
+            &candidate
+                .replacement
+                .as_ref()
+                .unwrap_or(&candidate.previous_cost)
+                .total_usd,
+        )?;
+    }
+    Ok((expected, expected_cost, repaired_cost))
+}
+
+fn insert_repairs(
+    repaired: &mut HashMap<String, (RecordedCost, CostRepair)>,
+    candidates: &[&Candidate],
+) {
+    for candidate in candidates {
+        if let Some(replacement) = &candidate.replacement {
+            repaired.insert(
+                candidate.record.request_id.clone(),
+                (
+                    replacement.clone(),
+                    CostRepair {
+                        previous_total_usd: candidate.previous_cost.total_usd.clone(),
+                        repaired_total_usd: replacement.total_usd.clone(),
+                    },
+                ),
+            );
+        }
+    }
+}
+
 struct SourceStamp {
     source_id: String,
     path: PathBuf,
@@ -138,7 +232,7 @@ fn replacement_cost(
     {
         return None;
     }
-    let cost = usage_stats::calculate_session_costs_with_1h(
+    let cost = usage_stats::calculate_session_costs_with_1h_and_tiers(
         conn,
         &record.model,
         record.usage.input_tokens.unwrap_or(0),
@@ -146,7 +240,9 @@ fn replacement_cost(
         record.usage.cache_read_tokens.unwrap_or(0),
         record.usage.cache_creation_tokens.unwrap_or(0),
         record.usage.cache_creation_1h_tokens.unwrap_or(0),
-    );
+        record.applies_context_tiers(),
+    )
+    .cost;
     Some(RecordedCost {
         source: "model_pricing".into(),
         total_usd: usage_stats::format_decimal_cost(cost.total()),
@@ -374,11 +470,11 @@ pub(super) fn reconcile_session_costs_with_reader(
         .get(&cache_id)
         .map(|state| state.cost_reconciliation_sources.iter().cloned().collect())
         .unwrap_or_default();
-    let fingerprint = source_fingerprint(&files, &old_relevant, &imported, &prices)?;
+    let old_fingerprint = source_fingerprint(&files, &old_relevant, &imported, &prices)?;
     if states
         .get(&cache_id)
         .and_then(|state| state.cost_reconciliation_fingerprint.as_ref())
-        == Some(&fingerprint)
+        == Some(&old_fingerprint)
     {
         return Ok(0);
     }
@@ -521,18 +617,27 @@ pub(super) fn reconcile_session_costs_with_reader(
                     cost.source = "unavailable".into();
                 }
                 if let Some(replacement) = replacement_cost(&transaction, &record, &cost) {
-                    let breakdown = usage_stats::calculate_session_costs_with_1h(&transaction, &record.model,
+                    let pricing = usage_stats::calculate_session_costs_with_1h_and_tiers(&transaction, &record.model,
                         record.usage.input_tokens.unwrap_or(0), record.usage.output_tokens.unwrap_or(0),
                         record.usage.cache_read_tokens.unwrap_or(0), record.usage.cache_creation_tokens.unwrap_or(0),
-                        record.usage.cache_creation_1h_tokens.unwrap_or(0));
+                        record.usage.cache_creation_1h_tokens.unwrap_or(0),
+                        record.applies_context_tiers());
+                    let breakdown = pricing.cost;
+                    let (pricing_model, pricing_tier) = if record.reported_cost_usd.is_some() {
+                        (None, None)
+                    } else {
+                        (pricing.pricing_model, pricing.pricing_tier)
+                    };
                     transaction.execute(
                         "UPDATE proxy_request_logs SET input_cost_usd=?2, output_cost_usd=?3,
                          cache_read_cost_usd=?4, cache_creation_cost_usd=?5, total_cost_usd=?6,
+                         pricing_model=?7, pricing_tier=?8,
                          usage_metadata=jsonb_set(COALESCE(usage_metadata, jsonb('{}')), '$.cost_source', 'model_pricing')
                          WHERE request_id=?1 AND data_source='session'",
                         params![record.request_id, usage_stats::format_decimal_cost(breakdown.input_cost_usd),
                             usage_stats::format_decimal_cost(breakdown.output_cost_usd), usage_stats::format_decimal_cost(breakdown.cache_read_cost_usd),
-                            usage_stats::format_decimal_cost(breakdown.cache_creation_cost_usd), replacement.total_usd],
+                            usage_stats::format_decimal_cost(breakdown.cache_creation_cost_usd), replacement.total_usd,
+                            pricing_model, pricing_tier],
                     ).map_err(|error| error.to_string())?;
                     repaired.insert(record.request_id, (replacement.clone(), CostRepair {
                         previous_total_usd: cost.total_usd, repaired_total_usd: replacement.total_usd,
@@ -557,33 +662,70 @@ pub(super) fn reconcile_session_costs_with_reader(
         }
         for ((tool, date, model, project), candidates) in archives {
             if !candidates.iter().any(|candidate| candidate.replacement.is_some()) { continue; }
-            let existing = transaction.query_row(
-                "SELECT request_count,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,extra_tokens,total_cost_usd
-                 FROM usage_daily_rollups WHERE date=?1 AND app_type=?3 AND provider_id='session' AND model=?2 AND project_path=?4",
-                params![date,model,tool,project], |row| Ok(([row.get::<_, i64>(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?], row.get::<_, String>(6)?)),
-            ).optional().map_err(|error| error.to_string())?;
-            let Some((counters, old_total)) = existing else { continue; };
-            let mut expected = [0i64;6];
-            let mut expected_cost = Decimal::ZERO;
-            let mut repaired_cost = Decimal::ZERO;
-            for candidate in &candidates {
-                let record = &candidate.record;
-                for (counter, value) in expected.iter_mut().zip([record.call_count(), record.usage.input_tokens.unwrap_or(0),
-                    record.usage.output_tokens.unwrap_or(0), record.usage.cache_read_tokens.unwrap_or(0),
-                    record.usage.cache_creation_tokens.unwrap_or(0), record.extra_tokens()]) { *counter += value as i64; }
-                expected_cost += amount(&candidate.previous_cost.total_usd)?;
-                repaired_cost += amount(&candidate.replacement.as_ref().unwrap_or(&candidate.previous_cost).total_usd)?;
+            let rows = {
+                let mut statement = transaction.prepare(
+                    "SELECT request_model,pricing_model,pricing_tier,
+                            request_count,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,extra_tokens,total_cost_usd
+                     FROM usage_daily_rollups WHERE date=?1 AND app_type=?3 AND provider_id='session' AND model=?2 AND project_path=?4",
+                ).map_err(|error| error.to_string())?;
+                let mapped = statement.query_map(params![date, model, tool, project], |row| {
+                    Ok(ArchivedRollupRow {
+                        request_model: row.get(0)?,
+                        pricing_model: row.get(1)?,
+                        pricing_tier: row.get(2)?,
+                        counters: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?],
+                        total_cost_usd: row.get(9)?,
+                    })
+                }).map_err(|error| error.to_string())?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
+            };
+            if rows.is_empty() { continue; }
+            let update_rollup = |row: &ArchivedRollupRow, repaired_cost: Decimal| -> Result<(), String> {
+                transaction.execute(
+                    "UPDATE usage_daily_rollups SET total_cost_usd=?3
+                     WHERE date=?1 AND app_type=?4 AND provider_id='session' AND model=?2 AND project_path=?5
+                       AND request_model=?6 AND pricing_model=?7 AND pricing_tier=?8",
+                    params![date, model, usage_stats::format_decimal_cost(repaired_cost), tool, project,
+                        row.request_model, row.pricing_model, row.pricing_tier],
+                ).map_err(|error| error.to_string())?;
+                Ok(())
+            };
+            // Rollups archived by older builds aggregated the whole
+            // (date, tool, model, project) bucket into one row with empty
+            // request/pricing dimensions. Match that aggregate first.
+            let all_candidates = candidates.iter().collect::<Vec<_>>();
+            let (all_expected, all_expected_cost, all_repaired_cost) =
+                summarize_candidates(&all_candidates)?;
+            let legacy_match = rows.iter().find(|row| {
+                row.counters == all_expected
+                    && amount(&row.total_cost_usd)
+                        .map(|value| value.round_dp(6) == all_expected_cost.round_dp(6))
+                        .unwrap_or(false)
+            });
+            if let Some(row) = legacy_match {
+                update_rollup(row, all_repaired_cost)?;
+                insert_repairs(&mut repaired, &all_candidates);
+                continue;
             }
-            // Rollups use SQLite REAL sums; compare at the stored USD scale.
-            if counters != expected || amount(&old_total)?.round_dp(6) != expected_cost.round_dp(6) { continue; }
-            transaction.execute("UPDATE usage_daily_rollups SET total_cost_usd=?3 WHERE date=?1 AND app_type=?4 AND provider_id='session' AND model=?2 AND project_path=?5",
-                params![date,model,usage_stats::format_decimal_cost(repaired_cost),tool,project]).map_err(|error| error.to_string())?;
-            for candidate in candidates {
-                if let Some(replacement) = candidate.replacement {
-                    repaired.insert(candidate.record.request_id, (replacement.clone(), CostRepair {
-                        previous_total_usd: candidate.previous_cost.total_usd, repaired_total_usd: replacement.total_usd,
-                    }));
-                }
+            let mut groups = BTreeMap::<(String, String, String), Vec<&Candidate>>::new();
+            for candidate in &candidates {
+                let dims = archived_rollup_dims(&transaction, &candidate.record, &candidate.previous_cost)?;
+                groups.entry(dims).or_default().push(candidate);
+            }
+            for ((request_model, pricing_model, pricing_tier), group) in groups {
+                if !group.iter().any(|candidate| candidate.replacement.is_some()) { continue; }
+                let (expected, expected_cost, repaired_cost) = summarize_candidates(&group)?;
+                let Some(row) = rows.iter().find(|row| {
+                    row.request_model == request_model
+                        && row.pricing_model == pricing_model
+                        && row.pricing_tier == pricing_tier
+                        && row.counters == expected
+                        && amount(&row.total_cost_usd)
+                            .map(|value| value.round_dp(6) == expected_cost.round_dp(6))
+                            .unwrap_or(false)
+                }) else { continue; };
+                update_rollup(row, repaired_cost)?;
+                insert_repairs(&mut repaired, &group);
             }
         }
         for (source_id,state) in states.iter().filter(|(id,_)| id.starts_with(&source_prefix)) {

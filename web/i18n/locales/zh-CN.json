@@ -375,7 +375,27 @@
         "deleteConfirmDesc": "确定删除 {{modelId}} 的定价吗？",
         "officialSyncFromMirror": "主源不可达，已通过镜像源同步，新增 {{count}} 条",
         "searchPlaceholder": "搜索模型 ID 或名称",
-        "noSearchResults": "未找到匹配的模型"
+        "noSearchResults": "未找到匹配的模型",
+        "tiersTitle": "长上下文分档",
+        "tiersHint": "当单次请求 prompt tokens 严格超过阈值时切换，留空项继承基础单价",
+        "addTier": "添加档位",
+        "tiersEmpty": "未配置分档时均按基础单价计费",
+        "tierThreshold": "阈值（tokens）",
+        "tierThresholdPlaceholder": "例如 200000",
+        "tierThresholdInvalid": "阈值必须为正整数",
+        "tierThresholdDuplicate": "同一模型内阈值不可重复",
+        "tierPriceRequired": "每条分档至少填写一项单价",
+        "tierPriceInvalid": "分档单价必须是非负数字",
+        "tiersInvalid": "请修正长上下文分档中的错误",
+        "removeTier": "删除档位",
+        "multiplierLabel": "按倍率填入",
+        "multiplierHint": "用当前基础单价 × 倍率，精确换算并填入下方四项分档单价",
+        "multiplierPlaceholder": "倍率",
+        "multiplierApply": "应用倍率",
+        "multiplierInvalid": "倍率必须是非负数字",
+        "multiplierBaseInvalid": "基础单价无效，无法换算",
+        "inheritedPlaceholder": "继承 ({{value}})",
+        "tierTooltipPrices": "输入 {{input}} / 输出 {{output}} / 缓存读 {{cacheRead}} / 缓存写 {{cacheCreation}}"
       },
       "modelHealthState": {
         "healthy": "正常"
@@ -428,7 +448,8 @@
           "requestPath": "请求路径",
           "purpose": "用途",
           "auxRoute": "辅助路由",
-          "auxRouteError": "辅助路由错误"
+          "auxRouteError": "辅助路由错误",
+          "pricingTier": "上下文计费档位"
         },
         "detailTabs": {
           "record": "请求记录",
@@ -476,6 +497,7 @@
         "sessionDurationHint": "本地 Session 记录没有网关 HTTP 计时。总耗时来源：Antigravity 取原生首字延迟加流式时长；Pi 系、MiniMax Code、ZCode、Grok、Kimi Code、Muse Code、Qwen Code 等直接读取原生耗时字段；其余工具取触发事件到回复写入的间隔。首字延迟来源：Antigravity / Pi 系 / Grok / Kimi Code / MiniMax Code 读取原生首字字段；Claude（思考开头）、Codex（item_completed）、DSH（stream 首块）按事件时间戳推算；其余工具显示 -。不足 0.2 秒或超过 30 分钟的估算总耗时视为异常，显示 -。",
         "effortHint": "最终上游请求中明确设置的思考强度；未设置时不推断模型默认值。",
         "serviceTierHint": "OpenAI 的 Fast/Ultrafast 服务档：优先取上游响应确认的档位，上游未确认时回退请求体声明的档位。是否额外计费由该供应商的计费配置（Fast / Ultrafast 倍率）决定，未配置时按标准价记账。",
+        "pricingTierHint": "本次请求命中长上下文计费档位 {{threshold}}：prompt tokens 严格超过该阈值时按分档单价计费。",
         "observations": {
           "nativeTools": "原生工具",
           "rewrites": "网关改写",
@@ -1215,7 +1237,6 @@
       "general": "通用设置",
       "modules": "模块显示",
       "agent": "Agent 集成",
-      "network": "网络代理",
       "data": "数据与备份",
       "about": "关于与更新",
       "collapse": "收起导航",

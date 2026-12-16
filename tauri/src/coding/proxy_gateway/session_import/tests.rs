@@ -1,5 +1,7 @@
 use super::*;
-use crate::coding::proxy_gateway::types::{GatewayCliKey, GatewayUsageToolFilter};
+use crate::coding::proxy_gateway::types::{
+    GatewayCliKey, GatewayUsageToolFilter, ModelPricingContextTier,
+};
 use crate::coding::proxy_gateway::{
     pricing,
     types::{GatewayRequestLogFilters, ModelPricing},
@@ -535,6 +537,7 @@ fn insert_codex_cache_write_pricing(db: &SqliteDbState) {
             output_cost_per_million: "50".into(),
             cache_read_cost_per_million: "1".into(),
             cache_creation_cost_per_million: "12.5".into(),
+            context_tiers: Vec::new(),
         },
     )
     .unwrap();
@@ -5583,4 +5586,292 @@ fn schedule_interval_falls_back_to_thirty_and_clamps_to_the_supported_range() {
     assert_eq!(clamp_schedule_interval_secs(3600), 3600);
     assert_eq!(clamp_schedule_interval_secs(3601), 3600);
     assert_eq!(clamp_schedule_interval_secs(u64::MAX), 3600);
+}
+
+#[test]
+fn session_write_record_applies_context_tiers_only_to_single_request_rows() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    pricing::upsert_model_pricing(
+        &db,
+        ModelPricing {
+            model_id: "tier-session-model".into(),
+            display_name: "Tier Session Model".into(),
+            input_cost_per_million: "10".into(),
+            output_cost_per_million: "20".into(),
+            cache_read_cost_per_million: "2".into(),
+            cache_creation_cost_per_million: "5".into(),
+            context_tiers: vec![ModelPricingContextTier {
+                over_tokens: 1000,
+                input_cost_per_million: Some("30".into()),
+                output_cost_per_million: Some("40".into()),
+                cache_read_cost_per_million: Some("6".into()),
+                cache_creation_cost_per_million: Some("15".into()),
+            }],
+        },
+    )
+    .unwrap();
+
+    let make_record = |request_id: &str,
+                       granularity: SessionUsageGranularity,
+                       call_count: Option<u64>,
+                       reported_cost_usd: Option<&str>| SessionUsageRecord {
+        metadata: SessionUsageMetadata {
+            granularity,
+            call_count,
+            ..Default::default()
+        },
+        request_id: request_id.into(),
+        legacy_request_ids: Vec::new(),
+        cli_key: GatewayUsageTool::Claude,
+        app_type_override: None,
+        model: "tier-session-model".into(),
+        usage: TokenUsage {
+            input_tokens: Some(1001),
+            output_tokens: Some(100),
+            cache_read_tokens: Some(0),
+            cache_creation_tokens: Some(0),
+            ..Default::default()
+        },
+        created_at: THEN,
+        session_id: "tier-session".into(),
+        reported_cost_usd: reported_cost_usd.map(str::to_string),
+        project_path: None,
+        credits: None,
+        duration_ms: None,
+        first_token_ms: None,
+    };
+    let read_row = |request_id: &str| -> (String, Option<String>, Option<String>) {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT total_cost_usd, pricing_model, pricing_tier
+                 FROM proxy_request_logs WHERE request_id = ?1",
+                [request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+    };
+
+    db.with_conn(|conn| {
+        // Single request over the threshold hits the tier.
+        write_record(
+            conn,
+            &make_record("SESSION:tier-single", SessionUsageGranularity::Request, Some(1), None),
+        )?;
+        // A multi-call aggregate stays on the base tier even though its summed
+        // tokens exceed the threshold.
+        write_record(
+            conn,
+            &make_record("SESSION:tier-multi", SessionUsageGranularity::Request, Some(2), None),
+        )?;
+        write_record(
+            conn,
+            &make_record("SESSION:tier-turn", SessionUsageGranularity::Turn, Some(1), None),
+        )?;
+        // Reported cost leaves pricing metadata NULL.
+        write_record(
+            conn,
+            &make_record(
+                "SESSION:tier-reported",
+                SessionUsageGranularity::Request,
+                Some(1),
+                Some("0.5"),
+            ),
+        )?;
+        // ON CONFLICT DO UPDATE must refresh pricing columns as well.
+        write_record(
+            conn,
+            &make_record("SESSION:tier-updated", SessionUsageGranularity::Request, Some(2), None),
+        )?;
+        write_record(
+            conn,
+            &make_record("SESSION:tier-updated", SessionUsageGranularity::Request, Some(1), None),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let single = read_row("SESSION:tier-single");
+    assert_eq!(single.0, "0.034030");
+    assert_eq!(single.1.as_deref(), Some("tier-session-model"));
+    assert_eq!(single.2.as_deref(), Some("1000"));
+
+    for request_id in ["SESSION:tier-multi", "SESSION:tier-turn"] {
+        let row = read_row(request_id);
+        assert_eq!(row.0, "0.012010", "{request_id}");
+        assert_eq!(row.1.as_deref(), Some("tier-session-model"), "{request_id}");
+        assert_eq!(row.2, None, "{request_id}");
+    }
+
+    let reported = read_row("SESSION:tier-reported");
+    assert_eq!(reported.0, "0.5");
+    assert_eq!(reported.1, None);
+    assert_eq!(reported.2, None);
+
+    let updated = read_row("SESSION:tier-updated");
+    assert_eq!(updated.0, "0.034030");
+    assert_eq!(updated.1.as_deref(), Some("tier-session-model"));
+    assert_eq!(updated.2.as_deref(), Some("1000"));
+}
+
+#[test]
+fn archived_rollup_app_type_migration_moves_only_the_matching_pricing_tier() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    pricing::upsert_model_pricing(
+        &db,
+        ModelPricing {
+            model_id: "tier-migrate-model".into(),
+            display_name: "Tier Migrate Model".into(),
+            input_cost_per_million: "8".into(),
+            output_cost_per_million: "40".into(),
+            cache_read_cost_per_million: "0.4".into(),
+            cache_creation_cost_per_million: "10".into(),
+            context_tiers: vec![ModelPricingContextTier {
+                over_tokens: 272_000,
+                input_cost_per_million: Some("16".into()),
+                output_cost_per_million: Some("60".into()),
+                cache_read_cost_per_million: Some("0.8".into()),
+                cache_creation_cost_per_million: Some("20".into()),
+            }],
+        },
+    )
+    .unwrap();
+    let make_record = |input_tokens: u64| SessionUsageRecord {
+        metadata: SessionUsageMetadata::default(),
+        request_id: "SESSION:tier-migrate".into(),
+        legacy_request_ids: Vec::new(),
+        cli_key: GatewayUsageTool::QoderCli,
+        app_type_override: None,
+        model: "tier-migrate-model".into(),
+        usage: TokenUsage {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(100),
+            cache_read_tokens: Some(0),
+            cache_creation_tokens: Some(0),
+            ..Default::default()
+        },
+        created_at: THEN,
+        session_id: "tier-migrate-session".into(),
+        reported_cost_usd: None,
+        project_path: Some("/repo".into()),
+        credits: None,
+        duration_ms: None,
+        first_token_ms: None,
+    };
+    let date: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT date(?1, 'unixepoch', 'localtime')",
+                [THEN],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let migrated = db
+        .with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO usage_daily_rollups
+                    (date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+                     project_path, api_key_id, request_count, success_count, input_tokens, output_tokens,
+                     cache_read_tokens, cache_creation_tokens, extra_tokens, total_cost_usd)
+                 VALUES
+                    ('{date}', 'qodercli', 'session', 'tier-migrate-model', 'tier-migrate-model',
+                     'tier-migrate-model', '', '/repo', '', 1, 1, 500000, 100, 0, 0, 0, '1.000000'),
+                    ('{date}', 'qodercli', 'session', 'tier-migrate-model', 'tier-migrate-model',
+                     'tier-migrate-model', '272000', '/repo', '', 1, 1, 300000, 100, 0, 0, 0, '4.806000');"
+            ))
+            .map_err(|error| error.to_string())?;
+            migrate_archived_rollup_app_type(
+                conn,
+                "qodercli",
+                "qoder_ide",
+                &make_record(300_000),
+                None,
+            )
+        })
+        .unwrap();
+    assert!(migrated);
+
+    let rows: Vec<(String, String, i64, i64)> = db
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT app_type, pricing_tier, request_count, input_tokens
+                     FROM usage_daily_rollups
+                     WHERE model = 'tier-migrate-model'
+                     ORDER BY app_type, pricing_tier",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("qoder_ide".to_string(), "272000".to_string(), 1, 300_000),
+            ("qodercli".to_string(), String::new(), 1, 500_000),
+        ],
+        "only the 272000 tier row moves; the base-tier row under qodercli stays intact"
+    );
+
+    // A base-tier single request must pick the base row even when the tiered
+    // row would also satisfy its counters.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO usage_daily_rollups
+                (date, app_type, provider_id, model, request_model, pricing_model, pricing_tier,
+                 project_path, api_key_id, request_count, success_count, input_tokens, output_tokens,
+                 cache_read_tokens, cache_creation_tokens, extra_tokens, total_cost_usd)
+             VALUES
+                (?1, 'qodercli', 'session', 'tier-migrate-model', 'tier-migrate-model',
+                 'tier-migrate-model', '272000', '/repo2', '', 1, 1, 500000, 100, 0, 0, 0, '5.000000'),
+                (?1, 'qodercli', 'session', 'tier-migrate-model', 'tier-migrate-model',
+                 'tier-migrate-model', '', '/repo2', '', 1, 1, 100000, 100, 0, 0, 0, '0.804000')",
+            [&date],
+        )
+        .map_err(|error| error.to_string())?;
+        let mut base_record = make_record(100_000);
+        base_record.project_path = Some("/repo2".into());
+        let moved = migrate_archived_rollup_app_type(conn, "qodercli", "qoder_ide", &base_record, None)?;
+        assert!(moved);
+        Ok(())
+    })
+    .unwrap();
+
+    let repo2_rows: Vec<(String, String, i64)> = db
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT app_type, pricing_tier, input_tokens
+                     FROM usage_daily_rollups
+                     WHERE model = 'tier-migrate-model' AND project_path = '/repo2'
+                     ORDER BY app_type, pricing_tier",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(
+        repo2_rows,
+        vec![
+            ("qoder_ide".to_string(), String::new(), 100_000),
+            ("qodercli".to_string(), "272000".to_string(), 500_000),
+        ],
+        "a base-tier record must migrate the base row and leave the tiered row alone"
+    );
 }

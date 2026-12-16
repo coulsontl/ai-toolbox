@@ -432,11 +432,11 @@ aitoolbox pricing sync
 ```
 
 - 价格单位是**每百万 token 的美元数**；`--input` / `--output` 必填，`--cache-read` / `--cache-write` 省略时按 `0` 保存。价格可以是 `1.25` 这样的十进制字符串或 JSON 数字；负数、NaN、带指数的字符串等非法值会在授权前返回 400。
-- `pricing list`（L0）返回完整价格表；`--query` 按 `model_id` / `display_name` 做 trim + 大小写不敏感的包含匹配（与桌面定价弹窗一致），价格字段不参与搜索。
-- `pricing resolve <modelId>`（L0）走网关与模型路由共用的解析器：`matchKind=exact` 表示模型 id 精确命中某一行；`fallback` 表示通过命名空间/日期/effort 别名或前缀命中 `matchedModelId`。未命中返回 404 `not_found`。返回 `input` / `output` / `cacheRead` / `cacheWrite` 四个每百万 token 美元价格。
-- `pricing set`（L1，`gateway.pricing.upsert`）按 `model_id` 新增或覆盖一行；`--display-name` 省略或为空时默认使用 `model_id`。`--json-body` 接受 snake_case（`model_id` / `input_cost_per_million` / ...）、camelCase 或短名（`modelId` / `input` / `cacheRead` / `cache_write` 等），显式 flag 覆盖同名字段；未知顶层字段直接 400，不会被静默忽略。
+- `pricing list`（L0）返回完整价格表；`--query` 按 `model_id` / `display_name` 做 trim + 大小写不敏感的包含匹配（与桌面定价弹窗一致），价格字段不参与搜索。每行可带 `context_tiers` 分档数组；人类输出在有分档时紧凑追加 `tiers: >272K`（多个阈值逗号分隔；≥1M 且为 10K 整数倍的阈值以 M 表示并去掉尾零，如 `>1.05M`）。
+- `pricing resolve <modelId>`（L0）走网关与模型路由共用的解析器：`matchKind=exact` 表示模型 id 精确命中某一行；`fallback` 表示通过命名空间/日期/effort 别名或前缀命中 `matchedModelId`。未命中返回 404 `not_found`。返回 `input` / `output` / `cacheRead` / `cacheWrite` 四个每百万 token 美元基础价格；命中行配置了长上下文档位时还会带 `contextTiers`。
+- `pricing set`（L1，`gateway.pricing.upsert`）按 `model_id` 新增或覆盖一行；`--display-name` 省略或为空时默认使用 `model_id`。`--json-body` 接受 snake_case（`model_id` / `input_cost_per_million` / ...）、camelCase 或短名（`modelId` / `input` / `cacheRead` / `cache_write` 等），显式 flag 覆盖同名字段；还接受可选 `context_tiers`（或 `contextTiers`）数组，每项 `over_tokens`/`overTokens` 必填且 `> 0`，价格字段支持 `input`/`input_cost_per_million`、`output`/`output_cost_per_million`、`cache_read`/`cacheRead`/`cache_read_cost_per_million`、`cache_creation`/`cacheCreation`/`cache_write`/`cacheWrite`/`cache_creation_cost_per_million`（数值或非负十进制字符串，空串/`null` 表示继承基础价），每档至少填一项价格，阈值不得重复，返回时按 `over_tokens` 升序。未知顶层字段、档位未知键或非法值在授权前直接 400，不会被静默忽略。
 - `pricing delete <modelId>`（L2，`gateway.pricing.delete`）只删除精确匹配的 `model_id`；不存在时在弹窗前返回 404。删除后所有依赖该行的统计与估算回退到未定价行为。模型 ID 含 `/` 时优先使用 `DELETE /v1/gateway/pricing?model=<id>`（CLI 默认走此形式）；如改用路径形式 `/v1/gateway/pricing/<id>`，必须先将 `/` 编码为 `%2F`。
-- `pricing sync`（L1，`gateway.pricing.sync`）从后端内置的官方价格源（主源 + 镜像回退）**只增量补齐缺失行**，不覆盖用户已修改的价格；返回 `inserted_count`、`source_url` 与 `attempts`。
+- `pricing sync`（L1，`gateway.pricing.sync`）从后端内置的官方单一价格源 `model_pricing_v2.json`（主源 + 镜像回退，基础价与可选 `context_tiers` 同在一份文件）**只增量补齐缺失行**并带上其分档，不覆盖用户已修改的价格；已有行仅在首次未配置分档（`context_tiers = '[]'`）且基础四列仍等于官方默认价时由后端一次性回填官方分档，绝不覆盖用户改过的价格或主动清空的分档；返回 `inserted_count`、`source_url` 与 `attempts`。
 
 ### 2.12 应用设置与数据脱敏（`settings` / `privacy`）
 
@@ -667,7 +667,7 @@ PUT    /v1/plugins/persona-settings
 DELETE /v1/plugins/:id?purgeData=true
 ```
 
-`PUT /v1/gateway/pricing` 的 body 必须是 JSON 对象：`model_id`（或 `modelId`）与 `input` / `output`（或 `input_cost_per_million` / `output_cost_per_million`）必填，缓存价格省略按 `0`；其余短名与 snake_case 见 §2.11，未知顶层字段返回 400。`GET /v1/gateway/pricing/resolve?model=<id>` 复用模型路由的解析器。`DELETE /v1/gateway/pricing?model=<id>` 也可写成 `DELETE /v1/gateway/pricing/<id>`，两种形式同时出现且不一致时返回 400；`sync` 只做增量补齐。
+`PUT /v1/gateway/pricing` 的 body 必须是 JSON 对象：`model_id`（或 `modelId`）与 `input` / `output`（或 `input_cost_per_million` / `output_cost_per_million`）必填，缓存价格省略按 `0`；可选 `context_tiers` / `contextTiers` 支持按单次请求上下文长度分档（元素别名、校验与排序规则见 §2.11），其余短名与 snake_case 见 §2.11，未知顶层字段或档位未知字段返回 400。`GET /v1/gateway/pricing/resolve?model=<id>` 复用模型路由的解析器，并在命中行有分档时返回 `contextTiers`。`DELETE /v1/gateway/pricing?model=<id>` 也可写成 `DELETE /v1/gateway/pricing/<id>`，两种形式同时出现且不一致时返回 400；`sync` 只做增量补齐。
 
 `POST /v1/plugins/update` 的 body 是 `{ "id": "<pluginId>", "checkOnly": true|false }`；`id` 可省略或为 `null`。`checkOnly=true` 为 L0 只读，否则为 L2。
 

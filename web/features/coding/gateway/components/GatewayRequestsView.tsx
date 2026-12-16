@@ -82,6 +82,7 @@ import {
   mergeLiveAndLoggedRequests,
   type GatewayRequestTableRow,
 } from '../utils/gatewayLiveRequests';
+import { formatContextTierThreshold } from '../utils/modelPricing';
 import GatewayRequestPrivacyBlock from './GatewayRequestPrivacyBlock';
 import styles from './GatewayRequestsView.module.less';
 
@@ -935,6 +936,14 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
             : detail.data_source === 'session'
               ? t('gateway.page.statistics.modelUnavailable')
               : t('gateway.page.requests.notApplicable')}</strong>
+          {detail.pricing_tier ? (
+            <>
+              <span>{t('gateway.page.requests.fields.pricingTier')}</span>
+              <strong title={detail.pricing_tier}>
+                {formatContextTierThreshold(detail.pricing_tier)}
+              </strong>
+            </>
+          ) : null}
           {detail.aux_task && (() => {
             const auxiliary = detail.auxiliary;
             const routeParts = [
@@ -1403,6 +1412,9 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                 ? t('gateway.page.requests.localSession')
                 : requestDisplay.titleKey ? t(requestDisplay.titleKey) : requestDisplay.modelText;
               const tierLabel = serviceTierLabel(record.service_tier);
+              const pricingTierBadge = record.pricing_tier
+                ? formatContextTierThreshold(record.pricing_tier)
+                : null;
               const compactionLabelKey = compactionModeKey(record.compaction_mode);
               const transportBadgeKey = gatewayTransportBadgeKey(record);
               const toolBadges = nativeToolBadges(record.native_tools_used);
@@ -1425,6 +1437,16 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                     {requestDisplay.modelApplicable && tierLabel ? (
                       <span className={styles.modelBadge} title={t('gateway.page.requests.serviceTierHint')}>
                         {tierLabel}
+                      </span>
+                    ) : null}
+                    {pricingTierBadge ? (
+                      <span
+                        className={joinClassNames(styles.modelBadge, styles.modelBadgeTier)}
+                        title={t('gateway.page.requests.pricingTierHint', {
+                          threshold: pricingTierBadge,
+                        })}
+                      >
+                        {pricingTierBadge}
                       </span>
                     ) : null}
                     {compactionLabelKey ? (

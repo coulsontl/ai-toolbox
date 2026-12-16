@@ -4,7 +4,8 @@ use super::types::{
     GatewayNativeToolRecord, GatewayPaginatedRequestLogs, GatewayProviderStats,
     GatewayRequestLogDetail, GatewayRequestLogFilters, GatewayRequestLogItem,
     GatewayRequestLogSummary, GatewayStreamOutcome, GatewayUsageSummary, GatewayUsageSummaryByCli,
-    GatewayUsageTool, GatewayUsageToolFilter, GatewayUsageTrendPoint, ProxyGatewaySettings,
+    GatewayUsageTool, GatewayUsageToolFilter, GatewayUsageTrendPoint, ModelPricingContextTier,
+    ProxyGatewaySettings,
 };
 use crate::db::SqliteDbState;
 use chrono::{Duration, Local, TimeZone, Utc};
@@ -145,11 +146,144 @@ impl SummaryAccumulator {
 }
 
 #[derive(Debug, Clone)]
+struct ResolvedContextTier {
+    over_tokens: u64,
+    input_cost_per_million: Option<Decimal>,
+    output_cost_per_million: Option<Decimal>,
+    cache_read_cost_per_million: Option<Decimal>,
+    cache_creation_cost_per_million: Option<Decimal>,
+}
+
+impl ResolvedContextTier {
+    fn to_dto(&self) -> ModelPricingContextTier {
+        ModelPricingContextTier {
+            over_tokens: self.over_tokens,
+            input_cost_per_million: self
+                .input_cost_per_million
+                .map(|value| value.normalize().to_string()),
+            output_cost_per_million: self
+                .output_cost_per_million
+                .map(|value| value.normalize().to_string()),
+            cache_read_cost_per_million: self
+                .cache_read_cost_per_million
+                .map(|value| value.normalize().to_string()),
+            cache_creation_cost_per_million: self
+                .cache_creation_cost_per_million
+                .map(|value| value.normalize().to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ModelPricing {
     input_cost_per_million: Decimal,
     output_cost_per_million: Decimal,
     cache_read_cost_per_million: Decimal,
     cache_creation_cost_per_million: Decimal,
+    context_tiers: Vec<ResolvedContextTier>,
+}
+
+/// Effective per-million rates after selecting a context tier.
+#[derive(Debug, Clone, Copy)]
+struct EffectivePricingRates {
+    input_cost_per_million: Decimal,
+    output_cost_per_million: Decimal,
+    cache_read_cost_per_million: Decimal,
+    cache_creation_cost_per_million: Decimal,
+}
+
+impl ModelPricing {
+    fn base_pricing_rates(&self) -> EffectivePricingRates {
+        EffectivePricingRates {
+            input_cost_per_million: self.input_cost_per_million,
+            output_cost_per_million: self.output_cost_per_million,
+            cache_read_cost_per_million: self.cache_read_cost_per_million,
+            cache_creation_cost_per_million: self.cache_creation_cost_per_million,
+        }
+    }
+
+    /// Pick the effective rates and matched tier threshold for one request's
+    /// prompt length. `over_tokens` uses strict greater-than semantics; missing
+    /// tier fields inherit the base prices.
+    fn effective_rates_for_prompt_tokens(
+        &self,
+        prompt_tokens: Option<u64>,
+    ) -> (EffectivePricingRates, Option<String>) {
+        let base = self.base_pricing_rates();
+        let Some(prompt_tokens) = prompt_tokens else {
+            return (base, None);
+        };
+        let Some(tier) = self
+            .context_tiers
+            .iter()
+            .filter(|tier| prompt_tokens > tier.over_tokens)
+            .max_by_key(|tier| tier.over_tokens)
+        else {
+            return (base, None);
+        };
+        (
+            EffectivePricingRates {
+                input_cost_per_million: tier
+                    .input_cost_per_million
+                    .unwrap_or(base.input_cost_per_million),
+                output_cost_per_million: tier
+                    .output_cost_per_million
+                    .unwrap_or(base.output_cost_per_million),
+                cache_read_cost_per_million: tier
+                    .cache_read_cost_per_million
+                    .unwrap_or(base.cache_read_cost_per_million),
+                cache_creation_cost_per_million: tier
+                    .cache_creation_cost_per_million
+                    .unwrap_or(base.cache_creation_cost_per_million),
+            },
+            Some(tier.over_tokens.to_string()),
+        )
+    }
+
+    fn context_tier_dtos(&self) -> Vec<ModelPricingContextTier> {
+        self.context_tiers
+            .iter()
+            .map(ResolvedContextTier::to_dto)
+            .collect()
+    }
+}
+
+fn prompt_token_count(
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+) -> u64 {
+    input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_creation_tokens)
+}
+
+fn parse_resolved_context_tiers(raw: &str) -> Vec<ResolvedContextTier> {
+    let tiers = match super::pricing::parse_context_tiers_json(raw) {
+        Ok(tiers) => tiers,
+        Err(error) => {
+            log::warn!(
+                "[UsageStats] Ignoring invalid model_pricing.context_tiers: {}",
+                error
+            );
+            return Vec::new();
+        }
+    };
+    tiers
+        .into_iter()
+        .map(|tier| {
+            let parse_price = |value: Option<String>| -> Option<Decimal> {
+                value.and_then(|text| Decimal::from_str(text.trim()).ok())
+            };
+            ResolvedContextTier {
+                over_tokens: tier.over_tokens,
+                input_cost_per_million: parse_price(tier.input_cost_per_million),
+                output_cost_per_million: parse_price(tier.output_cost_per_million),
+                cache_read_cost_per_million: parse_price(tier.cache_read_cost_per_million),
+                cache_creation_cost_per_million: parse_price(tier.cache_creation_cost_per_million),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -300,7 +434,7 @@ pub fn record_request_summary(
         let cache_creation_1h_tokens = summary.cache_creation_1h_tokens.unwrap_or(0);
         let first_token_ms = summary.first_token_ms.map(|value| value as i64);
         let latency_ms = first_token_ms.unwrap_or(summary.duration_ms as i64);
-        let pricing = find_summary_model_pricing(conn, summary, upstream_model);
+        let pricing_match = find_summary_model_pricing(conn, summary, upstream_model);
         let cost_multiplier = parse_decimal_or_default(
             summary.cost_multiplier.as_deref().unwrap_or("1.0"),
             Decimal::new(1, 0),
@@ -326,20 +460,29 @@ pub fn record_request_summary(
         // it. `NULL` (not `[]`) when nothing was observed keeps "not inspected"
         // distinguishable from a future explicit empty result.
         let native_tools_used = serialize_native_tools_used(&detail.native_tools);
-        let costs = pricing
-            .as_ref()
-            .map(|pricing| {
-                calculate_cost_with_1h(
+        let prompt_tokens = prompt_token_count(
+            input_tokens as u64,
+            cache_read_tokens as u64,
+            cache_creation_tokens as u64,
+        );
+        let (costs, pricing_model, pricing_tier) = match pricing_match.as_ref() {
+            Some(matched) => {
+                let (rates, pricing_tier) = matched
+                    .pricing
+                    .effective_rates_for_prompt_tokens(Some(prompt_tokens));
+                let costs = calculate_cost_with_1h(
                     input_tokens as u64,
                     output_tokens as u64,
                     cache_read_tokens as u64,
                     cache_creation_tokens as u64,
                     cache_creation_1h_tokens,
-                    pricing,
+                    &rates,
                 )
-                .apply_multiplier(cost_multiplier * service_tier_multiplier)
-            })
-            .unwrap_or_default();
+                .apply_multiplier(cost_multiplier * service_tier_multiplier);
+                (costs, Some(matched.model_id.clone()), pricing_tier)
+            }
+            None => (CostBreakdown::default(), None, None),
+        };
 
         let semantic = UsageSemantic {
             app_type: app_type.clone(),
@@ -428,7 +571,7 @@ pub fn record_request_summary(
                 detail_offset, route_name, method, path, upstream_status_code,
                 stream_outcome, error_category, attempt_count, total_attempt_count, reasoning_effort, transport, request_kind, usage_request_count,
                 service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
-                aux_task, aux_route_source, api_key_id
+                aux_task, aux_route_source, api_key_id, pricing_model, pricing_tier
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -437,7 +580,7 @@ pub fn record_request_summary(
                 ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, 'proxy', ?26, ?27, ?28, ?29, ?30, ?31,
                 ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42,
-                ?43, ?44, ?45, ?46
+                ?43, ?44, ?45, ?46, ?47, ?48
             )"
         );
         let affected_rows = conn
@@ -493,6 +636,8 @@ pub fn record_request_summary(
                     summary.aux_task.map(|task| task.as_str()),
                     summary.aux_route_source,
                     summary.api_key_id,
+                    pricing_model,
+                    pricing_tier,
                 ],
             )
             .map_err(|error| format!("Failed to record proxy gateway request summary: {error}"))?;
@@ -769,7 +914,8 @@ pub fn request_logs(
                     status_code, error_message, created_at, is_streaming,
                     route_name, method, path, stream_outcome, reasoning_effort,
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
-                    service_tier, compaction_mode, native_tools_used, aux_task, aux_route_source
+                    service_tier, compaction_mode, native_tools_used, aux_task, aux_route_source,
+                    pricing_tier
              FROM proxy_request_logs l
              {where_clause}
              ORDER BY created_at DESC
@@ -813,6 +959,9 @@ pub fn request_logs(
                     upstream_model_id: row.get(3)?,
                     reasoning_effort: row.get(21)?,
                     service_tier: row.get(27)?,
+                    pricing_tier: row
+                        .get::<_, Option<String>>(32)?
+                        .filter(|value| !value.trim().is_empty()),
                     compaction_mode: row.get(28)?,
                     requested_model: row.get(4)?,
                     status_code: row.get::<_, i64>(13)?.max(0) as u16,
@@ -1487,6 +1636,7 @@ pub fn model_stats(
                             .cache_creation_cost_per_million
                             .normalize()
                             .to_string(),
+                        context_tiers: pricing.context_tier_dtos(),
                     });
                 Some(GatewayModelStats {
                     cli_key,
@@ -2136,9 +2286,9 @@ pub(super) fn rollup_and_prune(conn: &Connection, retain_days: i64) -> Result<()
                    l.app_type,
                    l.provider_id,
                    {rollup_model_expr} AS rollup_model,
-                   '' AS request_model,
-                   '' AS pricing_model,
-                   '' AS pricing_tier,
+                   COALESCE(l.request_model, '') AS request_model,
+                   COALESCE(l.pricing_model, '') AS pricing_model,
+                   COALESCE(l.pricing_tier, '') AS pricing_tier,
                    COALESCE(l.project_path, '') AS project_path,
                    COALESCE(l.api_key_id, '') AS api_key_id,
                    SUM(l.usage_request_count) AS request_count,
@@ -2155,7 +2305,7 @@ pub(super) fn rollup_and_prune(conn: &Connection, retain_days: i64) -> Result<()
             FROM proxy_request_logs l
             WHERE l.created_at < ?1
               AND {usage_condition}
-            GROUP BY d, l.app_type, l.provider_id, rollup_model, project_path, api_key_id
+            GROUP BY d, l.app_type, l.provider_id, rollup_model, request_model, pricing_model, pricing_tier, project_path, api_key_id
          ) agg
          LEFT JOIN usage_daily_rollups old
             ON old.date = agg.d
@@ -2901,7 +3051,7 @@ fn calculate_cost_with_1h(
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
     cache_creation_1h_tokens: u64,
-    pricing: &ModelPricing,
+    rates: &EffectivePricingRates,
 ) -> CostBreakdown {
     // Anthropic's 5m cache write is 1.25x input and 1h cache write is 2x input.
     // The pricing table stores the 5m cache-write rate, so the 1h subset is
@@ -2910,12 +3060,12 @@ fn calculate_cost_with_1h(
     let standard_creation = cache_creation_tokens.saturating_sub(capped_1h);
     let cache_creation_cost_usd = (Decimal::from(standard_creation)
         + Decimal::from(capped_1h) * Decimal::new(16, 1))
-        * pricing.cache_creation_cost_per_million
+        * rates.cache_creation_cost_per_million
         / Decimal::from(1_000_000_u64);
     CostBreakdown {
-        input_cost_usd: token_cost(input_tokens, pricing.input_cost_per_million),
-        output_cost_usd: token_cost(output_tokens, pricing.output_cost_per_million),
-        cache_read_cost_usd: token_cost(cache_read_tokens, pricing.cache_read_cost_per_million),
+        input_cost_usd: token_cost(input_tokens, rates.input_cost_per_million),
+        output_cost_usd: token_cost(output_tokens, rates.output_cost_per_million),
+        cache_read_cost_usd: token_cost(cache_read_tokens, rates.cache_read_cost_per_million),
         cache_creation_cost_usd,
     }
 }
@@ -2928,6 +3078,16 @@ pub(super) fn format_decimal_cost(value: Decimal) -> String {
     format!("{:.6}", value.round_dp(6))
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct SessionPricingResult {
+    pub(super) cost: CostBreakdown,
+    pub(super) pricing_model: Option<String>,
+    pub(super) pricing_tier: Option<String>,
+}
+
+/// Kept with its original signature for existing callers/tests; prices one
+/// session-style token summary with context tiers enabled.
+#[allow(dead_code)]
 pub(super) fn calculate_session_costs(
     conn: &Connection,
     model: &str,
@@ -2947,6 +3107,9 @@ pub(super) fn calculate_session_costs(
     )
 }
 
+/// Kept with its original signature for existing callers/tests; prices one
+/// session-style token summary with context tiers enabled.
+#[allow(dead_code)]
 pub(super) fn calculate_session_costs_with_1h(
     conn: &Connection,
     model: &str,
@@ -2956,18 +3119,53 @@ pub(super) fn calculate_session_costs_with_1h(
     cache_creation_tokens: u64,
     cache_creation_1h_tokens: u64,
 ) -> CostBreakdown {
-    find_model_pricing(conn, model)
-        .map(|pricing| {
-            calculate_cost_with_1h(
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_creation_tokens,
-                cache_creation_1h_tokens,
-                &pricing,
-            )
-        })
-        .unwrap_or_default()
+    calculate_session_costs_with_1h_and_tiers(
+        conn,
+        model,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        cache_creation_1h_tokens,
+        true,
+    )
+    .cost
+}
+
+/// Price one session-style usage row, optionally resolving context tiers from
+/// the row's prompt tokens. Multi-call aggregates must pass `false`: their
+/// accumulated tokens are not a single request's context length.
+pub(super) fn calculate_session_costs_with_1h_and_tiers(
+    conn: &Connection,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_creation_1h_tokens: u64,
+    apply_context_tiers: bool,
+) -> SessionPricingResult {
+    let Some(matched) = find_matched_model_pricing(conn, model) else {
+        return SessionPricingResult::default();
+    };
+    let prompt_tokens = apply_context_tiers.then(|| {
+        prompt_token_count(input_tokens, cache_read_tokens, cache_creation_tokens)
+    });
+    let (rates, pricing_tier) = matched
+        .pricing
+        .effective_rates_for_prompt_tokens(prompt_tokens);
+    SessionPricingResult {
+        cost: calculate_cost_with_1h(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cache_creation_1h_tokens,
+            &rates,
+        ),
+        pricing_model: Some(matched.model_id),
+        pricing_tier,
+    }
 }
 
 pub(super) fn session_model_has_pricing(conn: &Connection, model: &str) -> bool {
@@ -2987,8 +3185,15 @@ fn row_decimal(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Decima
 }
 
 fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
+    find_matched_model_pricing(conn, model_id).map(|matched| matched.pricing)
+}
+
+fn find_matched_model_pricing(
+    conn: &Connection,
+    model_id: &str,
+) -> Option<MatchedModelPricing> {
     let candidates = model_pricing_candidates(model_id);
-    find_pricing_for_candidates(conn, &candidates)
+    find_matched_pricing_for_candidates(conn, &candidates)
 }
 
 /// Per-million token prices resolved for callers outside this module.
@@ -3032,6 +3237,7 @@ pub(crate) struct ResolvedModelPricingLookup {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    pub context_tiers: Vec<ModelPricingContextTier>,
 }
 
 /// Resolve pricing through the gateway's single matcher, keeping match metadata.
@@ -3067,6 +3273,7 @@ pub(crate) fn find_model_pricing_lookup(
             output: price_per_million(&matched.pricing.output_cost_per_million),
             cache_read: price_per_million(&matched.pricing.cache_read_cost_per_million),
             cache_write: price_per_million(&matched.pricing.cache_creation_cost_per_million),
+            context_tiers: matched.pricing.context_tier_dtos(),
         }))
     })
 }
@@ -3182,7 +3389,7 @@ fn find_summary_model_pricing(
     conn: &Connection,
     summary: &GatewayRequestLogSummary,
     upstream_model: &str,
-) -> Option<ModelPricing> {
+) -> Option<MatchedModelPricing> {
     let pricing_source = summary
         .pricing_model_source
         .as_deref()
@@ -3198,13 +3405,14 @@ fn find_summary_model_pricing(
     candidates
         .into_iter()
         .flatten()
-        .find_map(|model| find_model_pricing(conn, model))
+        .find_map(|model| find_matched_model_pricing(conn, model))
 }
 
 fn query_model_pricing_exact(conn: &Connection, model_id: &str) -> Option<MatchedModelPricing> {
     conn.query_row(
         "SELECT model_id, input_cost_per_million, output_cost_per_million,
-                cache_read_cost_per_million, cache_creation_cost_per_million
+                cache_read_cost_per_million, cache_creation_cost_per_million,
+                context_tiers
          FROM model_pricing
          WHERE LOWER(model_id) = LOWER(?1)
          LIMIT 1",
@@ -3227,7 +3435,8 @@ fn query_model_pricing_prefix(conn: &Connection, model_id: &str) -> Option<Match
     let like_pattern = format!("{escaped}-%");
     conn.query_row(
         "SELECT model_id, input_cost_per_million, output_cost_per_million,
-                cache_read_cost_per_million, cache_creation_cost_per_million
+                cache_read_cost_per_million, cache_creation_cost_per_million,
+                context_tiers
          FROM model_pricing
          WHERE LOWER(model_id) LIKE ?1 ESCAPE '\\'
          ORDER BY LENGTH(model_id) ASC
@@ -3243,6 +3452,7 @@ fn query_model_pricing_prefix(conn: &Connection, model_id: &str) -> Option<Match
 fn row_to_matched_model_pricing(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<MatchedModelPricing> {
+    let raw_context_tiers = row.get::<_, Option<String>>(5)?.unwrap_or_default();
     Ok(MatchedModelPricing {
         model_id: row.get::<_, String>(0)?,
         pricing: ModelPricing {
@@ -3262,6 +3472,7 @@ fn row_to_matched_model_pricing(
                 &row.get::<_, String>(4)?,
                 Decimal::ZERO,
             ),
+            context_tiers: parse_resolved_context_tiers(&raw_context_tiers),
         },
     })
 }
@@ -3555,7 +3766,7 @@ pub fn request_log_detail_from_summary(
                     stream_outcome, error_category, attempt_count, total_attempt_count, reasoning_effort,
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
                     service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
-                    aux_task, aux_route_source
+                    aux_task, aux_route_source, pricing_model, pricing_tier
              FROM proxy_request_logs
              WHERE request_id = ?1",
             [trace_id],
@@ -3634,6 +3845,12 @@ pub fn request_log_detail_from_summary(
                         provider_type: row.get(17)?,
                         cost_multiplier: row.get(18)?,
                         pricing_model_source: row.get(19)?,
+                        pricing_model: row
+                            .get::<_, Option<String>>(42)?
+                            .filter(|value| !value.trim().is_empty()),
+                        pricing_tier: row
+                            .get::<_, Option<String>>(43)?
+                            .filter(|value| !value.trim().is_empty()),
                         requested_model: row.get(4)?,
                         upstream_model_id: Some(row.get(3)?),
                         reasoning_effort: row.get(30)?,
@@ -3703,6 +3920,40 @@ pub fn request_exists(conn: &Connection, request_id: &str) -> Result<bool, Strin
     .optional()
     .map(|value| value.unwrap_or(0) != 0)
     .map_err(|error| format!("Failed to check gateway request log existence: {error}"))
+}
+
+/// Pricing metadata stored on the SQLite summary row. Used to keep JSONL
+/// detail summaries consistent with the SQLite summary/fallback path.
+pub fn request_log_pricing_metadata(
+    db: &SqliteDbState,
+    trace_id: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, String> {
+    let trace_id = trace_id.trim();
+    if trace_id.is_empty() {
+        return Ok(None);
+    }
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT pricing_model, pricing_tier
+             FROM proxy_request_logs
+             WHERE request_id = ?1
+             LIMIT 1",
+            [trace_id],
+            |row| {
+                let normalize = |value: Option<String>| {
+                    value
+                        .map(|text| text.trim().to_string())
+                        .filter(|text| !text.is_empty())
+                };
+                Ok((
+                    normalize(row.get::<_, Option<String>>(0)?),
+                    normalize(row.get::<_, Option<String>>(1)?),
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| format!("Failed to load gateway request pricing metadata: {error}"))
+    })
 }
 
 pub fn request_log_location(
@@ -3903,7 +4154,8 @@ mod tests {
                     input_cost_per_million = excluded.input_cost_per_million,
                     output_cost_per_million = excluded.output_cost_per_million,
                     cache_read_cost_per_million = excluded.cache_read_cost_per_million,
-                    cache_creation_cost_per_million = excluded.cache_creation_cost_per_million",
+                    cache_creation_cost_per_million = excluded.cache_creation_cost_per_million,
+                    context_tiers = '[]'",
                 params![model_id, input_cost, output_cost],
             )
             .map(|_| ())
@@ -3981,6 +4233,8 @@ mod tests {
                 provider_type: None,
                 cost_multiplier: None,
                 pricing_model_source: None,
+                pricing_model: None,
+                pricing_tier: None,
                 requested_model: Some("claude-sonnet-4-5".to_string()),
                 upstream_model_id: Some("anthropic/claude-sonnet-4-5".to_string()),
                 reasoning_effort: None,
@@ -6953,7 +7207,7 @@ mod tests {
                 assert!(
                     session_model_has_pricing(conn, model_id),
                     "published preset {model_id} has no model_pricing row; add it to \
-                     tauri/resources/model_pricing.json or, if it can never be priced, \
+                     tauri/resources/model_pricing_v2.json or, if it can never be priced, \
                      declare it in UNPRICED_PRESET_MODEL_IDS"
                 );
             }
@@ -7007,12 +7261,250 @@ mod tests {
             output_cost_per_million: Decimal::from_str("25").unwrap(),
             cache_read_cost_per_million: Decimal::from_str("0.50").unwrap(),
             cache_creation_cost_per_million: Decimal::from_str("6.25").unwrap(),
+            context_tiers: Vec::new(),
         };
-        let costs = calculate_cost_with_1h(2, 1, 0, 1000, 600, &pricing);
+        let costs = calculate_cost_with_1h(2, 1, 0, 1000, 600, &pricing.base_pricing_rates());
         // 400 * 6.25 / 1M + 600 * 10 / 1M = 0.0025 + 0.006 = 0.0085
         assert_eq!(
             costs.cache_creation_cost_usd,
             Decimal::from_str("0.0085").unwrap()
+        );
+    }
+
+    fn upsert_tiered_pricing(
+        db: &SqliteDbState,
+        model_id: &str,
+        context_tiers: Vec<ModelPricingContextTier>,
+    ) {
+        crate::coding::proxy_gateway::pricing::upsert_model_pricing(
+            db,
+            crate::coding::proxy_gateway::types::ModelPricing {
+                model_id: model_id.to_string(),
+                display_name: model_id.to_string(),
+                input_cost_per_million: "10".to_string(),
+                output_cost_per_million: "20".to_string(),
+                cache_read_cost_per_million: "2".to_string(),
+                cache_creation_cost_per_million: "5".to_string(),
+                context_tiers,
+            },
+        )
+        .expect("upsert tiered pricing");
+    }
+
+    fn tiered_model() -> Vec<ModelPricingContextTier> {
+        vec![ModelPricingContextTier {
+            over_tokens: 1000,
+            input_cost_per_million: Some("30".to_string()),
+            output_cost_per_million: Some("40".to_string()),
+            cache_read_cost_per_million: Some("6".to_string()),
+            cache_creation_cost_per_million: Some("15".to_string()),
+        }]
+    }
+
+    fn record_tiered_request(
+        db: &SqliteDbState,
+        trace_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
+    ) {
+        let mut detail = make_detail(trace_id, "provider-alpha", 200, input_tokens, output_tokens);
+        detail.summary.requested_model = Some("tier-priced-model".to_string());
+        detail.summary.upstream_model_id = Some("tier-priced-model".to_string());
+        detail.summary.cache_read_tokens = Some(cache_read_tokens);
+        detail.summary.cache_creation_tokens = Some(cache_creation_tokens);
+        record_request_summary(db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record tiered request");
+    }
+
+    #[test]
+    fn record_request_summary_switches_price_by_prompt_context_tier() {
+        let db = test_db();
+        upsert_tiered_pricing(&db, "tier-priced-model", tiered_model());
+
+        // prompt = 1000 (strictly greater than is required): base tier.
+        record_tiered_request(&db, "trace-tier-base", 1000, 100, 0, 0);
+        // prompt = 1 + 500 + 500 = 1001, output excluded from threshold: tier hit.
+        record_tiered_request(&db, "trace-tier-hit", 1, 100, 500, 500);
+        // Large output alone must not trigger the tier.
+        record_tiered_request(&db, "trace-tier-large-output", 500, 100_000, 0, 0);
+
+        let rows = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT request_id, total_cost_usd, pricing_model, pricing_tier
+                         FROM proxy_request_logs ORDER BY request_id",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mapped = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+            })
+            .expect("query request rows");
+        let by_id = rows
+            .iter()
+            .map(|row| (row.0.as_str(), row))
+            .collect::<BTreeMap<_, _>>();
+
+        let base = by_id["trace-tier-base"];
+        assert_eq!(base.1, "0.012000");
+        assert_eq!(base.2.as_deref(), Some("tier-priced-model"));
+        assert_eq!(base.3, None);
+
+        let hit = by_id["trace-tier-hit"];
+        assert_eq!(hit.1, "0.014530");
+        assert_eq!(hit.2.as_deref(), Some("tier-priced-model"));
+        assert_eq!(hit.3.as_deref(), Some("1000"));
+
+        let large_output = by_id["trace-tier-large-output"];
+        assert_eq!(large_output.1, "2.005000");
+        assert_eq!(large_output.3, None);
+
+        // Request list exposes pricing_tier; the summary fallback detail also
+        // restores pricing_model and pricing_tier.
+        let logs =
+            request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).expect("logs");
+        let list_by_id = logs
+            .data
+            .iter()
+            .map(|item| (item.trace_id.as_str(), item))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(list_by_id["trace-tier-hit"].pricing_tier.as_deref(), Some("1000"));
+        assert_eq!(list_by_id["trace-tier-base"].pricing_tier, None);
+
+        let detail = request_log_detail_from_summary(&db, "trace-tier-hit")
+            .expect("detail lookup")
+            .expect("detail exists");
+        assert_eq!(detail.summary.pricing_model.as_deref(), Some("tier-priced-model"));
+        assert_eq!(detail.summary.pricing_tier.as_deref(), Some("1000"));
+    }
+
+    #[test]
+    fn context_tier_inherits_base_prices_and_stacks_multipliers() {
+        let db = test_db();
+        upsert_tiered_pricing(
+            &db,
+            "tier-priced-model",
+            vec![ModelPricingContextTier {
+                over_tokens: 1000,
+                input_cost_per_million: Some("30".to_string()),
+                output_cost_per_million: None,
+                cache_read_cost_per_million: None,
+                cache_creation_cost_per_million: None,
+            }],
+        );
+
+        // 1h cache write uses the inherited base 5m rate × 1.6:
+        // input 1001×30 + output 10×20 + cache creation (800×5 + 200×8)/1e6
+        let mut detail = make_detail("trace-tier-inherit", "provider-alpha", 200, 1001, 10);
+        detail.summary.requested_model = Some("tier-priced-model".to_string());
+        detail.summary.upstream_model_id = Some("tier-priced-model".to_string());
+        detail.summary.cache_creation_tokens = Some(1000);
+        detail.summary.cache_creation_1h_tokens = Some(200);
+        detail.summary.cost_multiplier = Some("2".to_string());
+        detail.summary.service_tier_multiplier = Some("1.5".to_string());
+        record_request_summary(&db, &ProxyGatewaySettings::default(), &detail)
+            .expect("record inherited tier");
+
+        let (cost, tier): (String, Option<String>) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT total_cost_usd, pricing_tier FROM proxy_request_logs WHERE request_id = ?1",
+                    ["trace-tier-inherit"],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .expect("read row");
+        // base cost = (1001*30 + 10*20 + (800*5 + 200*8)) / 1e6 = 0.035830
+        // × 2 × 1.5 = 0.107490
+        assert_eq!(cost, "0.107490");
+        assert_eq!(tier.as_deref(), Some("1000"));
+    }
+
+    #[test]
+    fn rollup_and_prune_preserves_pricing_model_and_tier_dimensions() {
+        let db = test_db();
+        upsert_tiered_pricing(&db, "tier-priced-model", tiered_model());
+        let settings = ProxyGatewaySettings::default();
+        let old_time = Utc::now() - Duration::days(400);
+        let record = |trace_id: &str, input_tokens: u64| {
+            let mut detail = make_detail(trace_id, "provider-alpha", 200, input_tokens, 100);
+            detail.summary.requested_model = Some("tier-priced-model".to_string());
+            detail.summary.upstream_model_id = Some("tier-priced-model".to_string());
+            detail.summary.ended_at = old_time;
+            detail.summary.started_at = old_time - Duration::milliseconds(1200);
+            record_request_summary(&db, &settings, &detail).expect("record old request");
+        };
+        record("trace-rollup-base", 1000);
+        record("trace-rollup-tier", 1001);
+        let before = usage_summary(&db, None, None, None, true).expect("summary before rollup");
+
+        db.with_conn(|conn| rollup_and_prune(conn, 30)).expect("rollup");
+
+        let rollup_rows = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT pricing_model, pricing_tier, request_count, total_cost_usd
+                         FROM usage_daily_rollups
+                         WHERE model = 'tier-priced-model'
+                         ORDER BY pricing_tier",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mapped = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+            })
+            .expect("query rollups");
+        assert_eq!(rollup_rows.len(), 2);
+        assert_eq!(rollup_rows[0].0, "tier-priced-model");
+        assert_eq!(rollup_rows[0].1, "");
+        assert_eq!(rollup_rows[0].2, 1);
+        assert_eq!(rollup_rows[1].0, "tier-priced-model");
+        assert_eq!(rollup_rows[1].1, "1000");
+        assert_eq!(rollup_rows[1].2, 1);
+
+        let after = usage_summary(&db, None, None, None, true).expect("summary after rollup");
+        assert_eq!(after.total_requests, before.total_requests);
+        assert_eq!(after.total_cost_usd, before.total_cost_usd);
+    }
+
+    #[test]
+    fn model_stats_pricing_includes_context_tiers() {
+        let db = test_db();
+        upsert_tiered_pricing(&db, "tier-priced-model", tiered_model());
+        record_tiered_request(&db, "trace-tier-stats", 1001, 100, 0, 0);
+
+        let stats = model_stats(&db, None, None, None, true).expect("model stats");
+        let row = stats
+            .iter()
+            .find(|item| item.model == "tier-priced-model")
+            .expect("tier model stats");
+        let pricing = row.pricing.as_ref().expect("pricing dto");
+        assert_eq!(pricing.context_tiers.len(), 1);
+        assert_eq!(pricing.context_tiers[0].over_tokens, 1000);
+        assert_eq!(
+            pricing.context_tiers[0].input_cost_per_million.as_deref(),
+            Some("30")
         );
     }
 

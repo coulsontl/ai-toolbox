@@ -1074,6 +1074,23 @@ pub fn normalize_pricing_model_source(value: &str) -> String {
     }
 }
 
+/// One context-length pricing tier: when a single request's prompt tokens
+/// (`input + cache_read + cache_creation`) strictly exceed `over_tokens`, the
+/// non-empty prices replace the base row prices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ModelPricingContextTier {
+    pub over_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_million: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_million: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_cost_per_million: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_cost_per_million: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ModelPricing {
@@ -1083,6 +1100,8 @@ pub struct ModelPricing {
     pub output_cost_per_million: String,
     pub cache_read_cost_per_million: String,
     pub cache_creation_cost_per_million: String,
+    #[serde(default)]
+    pub context_tiers: Vec<ModelPricingContextTier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1483,6 +1502,10 @@ pub struct GatewayRequestLogItem {
     /// on a premium OpenAI service tier, else `None`.
     #[serde(default)]
     pub service_tier: Option<String>,
+    /// Matched context tier threshold (`"272000"`) when the request's prompt
+    /// length triggered a long-context price tier; `None` for the base tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_tier: Option<String>,
     /// `native` / `fallback` / `simulated` on a Codex remote compaction v2 turn,
     /// else `None`.
     #[serde(default)]
@@ -1683,6 +1706,14 @@ pub struct GatewayRequestLogSummary {
     pub cost_multiplier: Option<String>,
     #[serde(default)]
     pub pricing_model_source: Option<String>,
+    /// The actual `model_pricing.model_id` row that priced this request, when a
+    /// row matched. `None` for legacy rows and when no pricing row matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_model: Option<String>,
+    /// Matched context tier threshold (`"272000"`) when a long-context tier
+    /// priced the request; `None` for the base tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_tier: Option<String>,
     pub requested_model: Option<String>,
     pub upstream_model_id: Option<String>,
     /// Explicit effort from the final upstream attempt, independent of body storage.

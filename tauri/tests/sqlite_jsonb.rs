@@ -2211,6 +2211,11 @@ fn v36_reserves_pricing_basis_and_renames_session_ledger() {
              ALTER TABLE proxy_request_logs DROP COLUMN pricing_tier;
              ALTER TABLE proxy_request_logs DROP COLUMN pricing_model;
              ALTER TABLE model_pricing DROP COLUMN context_tiers;
+             INSERT INTO model_pricing
+                 (model_id, display_name, input_cost_per_million, output_cost_per_million,
+                  cache_read_cost_per_million, cache_creation_cost_per_million)
+             VALUES ('v36-custom-no-tier', 'Custom No Tier', '1', '2', '0.1', '0.2');
+             DELETE FROM settings WHERE id = 'model_pricing_tier_backfilled';
              ALTER TABLE usage_session_state RENAME TO gateway_session_usage_state;
              INSERT INTO gateway_session_usage_state (id, data, created_at, updated_at)
              VALUES ('claude:ledger', jsonb('{\"records\":{\"s\":{\"fingerprint\":\"kept\"}}}'),
@@ -2247,20 +2252,49 @@ fn v36_reserves_pricing_basis_and_renames_session_ledger() {
         assert_eq!(pricing, None);
         assert_eq!(pricing_tier, None);
 
-        // The context-tier shape is reserved on every pricing row. Existing
-        // rows get the empty array, and the CHECK rejects malformed JSON.
+        // The context-tier shape is reserved on every pricing row: all rows
+        // hold valid JSON, the one-time official tier backfill fills bundled
+        // tiered rows, and rows without official tiers (including custom rows)
+        // stay on the empty array. The CHECK rejects malformed JSON.
         let pricing_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM model_pricing", [], |row| row.get(0))
             .unwrap();
-        let empty_tiers: i64 = conn
+        assert!(pricing_rows > 0);
+        let invalid_tiers: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM model_pricing WHERE context_tiers = '[]'",
+                "SELECT COUNT(*) FROM model_pricing WHERE json_valid(context_tiers) = 0",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(pricing_rows > 0);
-        assert_eq!(empty_tiers, pricing_rows);
+        assert_eq!(invalid_tiers, 0, "context_tiers must stay valid JSON");
+        let custom_tiers: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'v36-custom-no-tier'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(custom_tiers, "[]");
+        let bundled_tiered: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'gpt-6.3-astra'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            bundled_tiered.contains("\"over_tokens\":272000"),
+            "official tier row should be backfilled once: {bundled_tiered}"
+        );
+        let bundled_no_tier: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'claude-opus-4-7'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bundled_no_tier, "[]");
         assert!(
             conn.execute(
                 "INSERT INTO model_pricing (model_id, display_name, context_tiers)

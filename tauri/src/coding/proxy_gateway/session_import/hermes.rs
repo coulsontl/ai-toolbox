@@ -346,14 +346,22 @@ pub(super) fn sync_database(
                 Ok(
                     super::super::usage_stats::session_model_has_pricing(conn, &row.model).then(
                         || {
-                            super::calculate_session_costs(
+                            // Hermes rows are cumulative session summaries. Only
+                            // a row covering a single API call may apply context
+                            // tiers; multi-call totals stay on the base tier.
+                            let apply_context_tiers =
+                                row.snapshot.calls <= 1 && calls <= 1;
+                            super::super::usage_stats::calculate_session_costs_with_1h_and_tiers(
                                 conn,
                                 &row.model,
                                 unpriced[0],
                                 unpriced[1],
                                 unpriced[2],
                                 unpriced[3],
+                                0,
+                                apply_context_tiers,
                             )
+                            .cost
                             .total()
                         },
                     ),

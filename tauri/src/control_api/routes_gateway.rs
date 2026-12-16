@@ -22,7 +22,7 @@ use crate::coding::proxy_gateway::commands as gateway_commands;
 use crate::coding::proxy_gateway::types::GatewayUsageTool;
 use crate::coding::proxy_gateway::types::{
     GatewayCliKey, GatewayRequestLogFilters, GatewaySessionDedupeDiagnosticInput,
-    GatewayUsageToolFilter, ModelPricing,
+    GatewayUsageToolFilter, ModelPricing, ModelPricingContextTier,
 };
 use crate::coding::proxy_gateway::ProxyGatewayState;
 use crate::db::SqliteDbState;
@@ -464,14 +464,14 @@ fn pricing_resolve(context: &ServerContext, query: &HashMap<String, String>) -> 
         .ok_or_else(|| ApiError::bad_request("'model' query parameter is required"))?
         .to_string();
     // Reuse the model router's resolver: it already normalizes each price to a
-    // finite non-negative f64 and reports the matched row and match kind.
-    let lookup = crate::plugins::model_router::resolve_model_route_cost(
-        sqlite_state(context).inner(),
-        &model,
-    )
-    .map_err(ApiError::from)?
-    .ok_or_else(|| ApiError::not_found(format!("No model pricing matched '{model}'")))?;
-    Ok(redacted(json!({
+    // finite non-negative f64 and reports the matched row and match kind. One
+    // lookup also yields the row's context tiers.
+    let db = sqlite_state(context);
+    let (lookup, context_tiers) =
+        crate::plugins::model_router::resolve_model_route_cost_with_tiers(db.inner(), &model)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found(format!("No model pricing matched '{model}'")))?;
+    let mut payload = json!({
         "modelId": model,
         "matchedModelId": lookup.matched_model_id,
         "matchKind": lookup.match_kind,
@@ -479,7 +479,11 @@ fn pricing_resolve(context: &ServerContext, query: &HashMap<String, String>) -> 
         "output": lookup.output,
         "cacheRead": lookup.cache_read,
         "cacheWrite": lookup.cache_write,
-    })))
+    });
+    if !context_tiers.is_empty() {
+        payload["contextTiers"] = serde_json::to_value(context_tiers)?;
+    }
+    Ok(redacted(payload))
 }
 
 async fn pricing_upsert(context: &ServerContext, body: &Value) -> ApiResult<Value> {
@@ -573,6 +577,8 @@ fn parse_model_pricing_input(body: &Value) -> ApiResult<ModelPricing> {
         "cache_write",
         "cacheWrite",
         "cache_creation_cost_per_million",
+        "context_tiers",
+        "contextTiers",
     ];
     if let Some(unknown) = object
         .keys()
@@ -625,7 +631,131 @@ fn parse_model_pricing_input(body: &Value) -> ApiResult<ModelPricing> {
                 "cacheCreation",
             ],
         )?,
+        context_tiers: match pricing_field(object, &["context_tiers", "contextTiers"]) {
+            Some((key, value)) => parse_pricing_context_tiers(key, value)?,
+            None => Vec::new(),
+        },
     })
+}
+
+fn parse_pricing_context_tiers(key: &str, value: &Value) -> ApiResult<Vec<ModelPricingContextTier>> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or_else(|| ApiError::bad_request(format!("'{key}' must be an array")))?;
+    let mut tiers = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            ApiError::bad_request(format!("'{key}[{index}]' must be a JSON object"))
+        })?;
+        const ALLOWED_TIER_KEYS: &[&str] = &[
+            "over_tokens",
+            "overTokens",
+            "input",
+            "input_cost_per_million",
+            "inputCostPerMillion",
+            "output",
+            "output_cost_per_million",
+            "outputCostPerMillion",
+            "cache_read",
+            "cacheRead",
+            "cache_read_cost_per_million",
+            "cacheReadCostPerMillion",
+            "cache_creation",
+            "cacheCreation",
+            "cache_write",
+            "cacheWrite",
+            "cache_creation_cost_per_million",
+            "cacheCreationCostPerMillion",
+        ];
+        if let Some(unknown) = object
+            .keys()
+            .find(|tier_key| !ALLOWED_TIER_KEYS.contains(&tier_key.as_str()))
+        {
+            return Err(ApiError::bad_request(format!(
+                "Unknown context_tiers field '{unknown}' in '{key}[{index}]'"
+            )));
+        }
+        let (over_key, over_value) =
+            pricing_field(object, &["over_tokens", "overTokens"]).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "'{key}[{index}].over_tokens' is required"
+                ))
+            })?;
+        let over_tokens = parse_tier_over_tokens(over_key, over_value)?;
+        tiers.push(ModelPricingContextTier {
+            over_tokens,
+            input_cost_per_million: optional_tier_price(
+                object,
+                &["input_cost_per_million", "inputCostPerMillion", "input"],
+            )?,
+            output_cost_per_million: optional_tier_price(
+                object,
+                &["output_cost_per_million", "outputCostPerMillion", "output"],
+            )?,
+            cache_read_cost_per_million: optional_tier_price(
+                object,
+                &[
+                    "cache_read_cost_per_million",
+                    "cacheReadCostPerMillion",
+                    "cache_read",
+                    "cacheRead",
+                ],
+            )?,
+            cache_creation_cost_per_million: optional_tier_price(
+                object,
+                &[
+                    "cache_creation_cost_per_million",
+                    "cacheCreationCostPerMillion",
+                    "cache_creation",
+                    "cacheCreation",
+                    "cache_write",
+                    "cacheWrite",
+                ],
+            )?,
+        });
+    }
+    crate::coding::proxy_gateway::pricing::normalize_context_tiers(tiers)
+        .map_err(ApiError::bad_request)
+}
+
+fn parse_tier_over_tokens(key: &str, value: &Value) -> ApiResult<u64> {
+    match value {
+        Value::Number(number) => number.as_u64().ok_or_else(|| {
+            ApiError::bad_request(format!("'{key}' must be a positive integer"))
+        }),
+        Value::String(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| ApiError::bad_request(format!("'{key}' must be a positive integer"))),
+        _ => Err(ApiError::bad_request(format!(
+            "'{key}' must be a number or an integer string"
+        ))),
+    }
+}
+
+fn optional_tier_price(
+    object: &Map<String, Value>,
+    keys: &[&str],
+) -> ApiResult<Option<String>> {
+    match pricing_field(object, keys) {
+        None => Ok(None),
+        Some((_, Value::Null)) => Ok(None),
+        Some((key, Value::String(raw))) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            normalize_pricing_decimal(trimmed).map(Some).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "'{key}' must be a non-negative decimal number"
+                ))
+            })
+        }
+        Some((key, value)) => pricing_price_value(key, value).map(Some),
+    }
 }
 
 fn pricing_field<'a, 'k>(
@@ -1124,6 +1254,7 @@ mod tests {
             output_cost_per_million: "2".to_string(),
             cache_read_cost_per_million: "0".to_string(),
             cache_creation_cost_per_million: "0".to_string(),
+            context_tiers: Vec::new(),
         }
     }
 
@@ -1201,6 +1332,76 @@ mod tests {
             json!({"model_id": "m", "input": "1", "output": "2", "cache_write": true}),
             json!({"model_id": 42, "input": "1", "output": "2"}),
             json!([]),
+        ] {
+            let error = parse_model_pricing_input(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body} must be rejected");
+        }
+    }
+
+    #[test]
+    fn pricing_input_accepts_context_tiers_with_aliases_and_normalizes_order() {
+        let pricing = parse_model_pricing_input(&json!({
+            "model_id": "demo",
+            "input": "1",
+            "output": "2",
+            "contextTiers": [
+                {
+                    "overTokens": 200000,
+                    "input": 10,
+                    "outputCostPerMillion": "37.5",
+                    "cacheRead": "",
+                    "cacheWrite": null
+                },
+                {
+                    "over_tokens": "100000",
+                    "input_cost_per_million": "5",
+                    "cache_creation_cost_per_million": "1.25"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(pricing.context_tiers.len(), 2);
+        assert_eq!(pricing.context_tiers[0].over_tokens, 100_000);
+        assert_eq!(pricing.context_tiers[0].input_cost_per_million.as_deref(), Some("5"));
+        assert_eq!(
+            pricing.context_tiers[0].cache_creation_cost_per_million.as_deref(),
+            Some("1.25")
+        );
+        assert_eq!(pricing.context_tiers[1].over_tokens, 200_000);
+        assert_eq!(pricing.context_tiers[1].input_cost_per_million.as_deref(), Some("10"));
+        assert_eq!(pricing.context_tiers[1].output_cost_per_million.as_deref(), Some("37.5"));
+        assert_eq!(pricing.context_tiers[1].cache_read_cost_per_million, None);
+        assert_eq!(pricing.context_tiers[1].cache_creation_cost_per_million, None);
+
+        let empty = parse_model_pricing_input(&json!({
+            "model_id": "demo",
+            "input": "1",
+            "output": "2",
+            "context_tiers": []
+        }))
+        .unwrap();
+        assert!(empty.context_tiers.is_empty());
+    }
+
+    #[test]
+    fn pricing_input_rejects_invalid_context_tiers() {
+        for body in [
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":"not-an-array"}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[1]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1000,"input":"1","typo":"x"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"input":"1"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":0,"input":"1"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":-1,"input":"1"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1.5,"input":"1"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1000,"input":""}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1000,"input":null}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1000,"input":"-1"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1000,"input":"abc"}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[{"over_tokens":1000,"input":true}]}),
+            json!({"model_id":"m","input":"1","output":"2","context_tiers":[
+                {"over_tokens":1000,"input":"1"},
+                {"over_tokens":1000,"input":"2"}
+            ]}),
         ] {
             let error = parse_model_pricing_input(&body).unwrap_err();
             assert_eq!(error.status, 400, "{body} must be rejected");

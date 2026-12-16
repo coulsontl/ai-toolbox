@@ -2312,7 +2312,7 @@ pub fn get_preset_models_cache_file() -> Option<PathBuf> {
     crate::coding::preset_models::get_preset_models_cache_path().filter(|p| p.exists())
 }
 
-/// Get model_pricing.json cache file path if it exists
+/// Get model_pricing_v2.json cache file path if it exists
 pub fn get_model_pricing_cache_file() -> Option<PathBuf> {
     crate::db::model_pricing_seed::get_model_pricing_cache_path().filter(|p| p.exists())
 }
@@ -4307,12 +4307,12 @@ pub(crate) async fn write_backup_zip_contents<W: Write + Seek>(
         )?;
     }
 
-    // Backup model_pricing.json cache if exists
+    // Backup model_pricing_v2.json cache if exists
     if let Some(model_pricing_cache_path) = get_model_pricing_cache_file() {
         add_file_to_zip(
             zip,
             &model_pricing_cache_path,
-            "model_pricing.json",
+            "model_pricing_v2.json",
             options,
         )?;
     }

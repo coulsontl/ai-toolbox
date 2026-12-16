@@ -4,15 +4,21 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::coding::proxy_gateway::pricing::normalize_context_tiers;
+use crate::coding::proxy_gateway::types::ModelPricingContextTier;
 use crate::db::SqliteDbState;
 use crate::http_client;
 
-const CACHE_FILE_NAME: &str = "model_pricing.json";
-const BUNDLED_MODEL_PRICING_JSON: &str = include_str!("../../resources/model_pricing.json");
+const CACHE_FILE_NAME: &str = "model_pricing_v2.json";
+const BUNDLED_MODEL_PRICING_JSON: &str = include_str!("../../resources/model_pricing_v2.json");
+/// Standalone `settings` row recording which official models already had their
+/// bundled `context_tiers` backfilled once. Clearing an official row's tiers
+/// afterwards is a user choice and must never be undone by a later seed/sync.
+const TIER_BACKFILL_SETTING_ID: &str = "model_pricing_tier_backfilled";
 
 /// Remote sources for the official price list, tried in order.
 ///
@@ -20,14 +26,16 @@ const BUNDLED_MODEL_PRICING_JSON: &str = include_str!("../../resources/model_pri
 /// raw.githubusercontent.com is unreachable on some networks, where the sync
 /// used to fail with nothing but a swallowed error (issue #390).
 const MODEL_PRICING_REMOTE_URLS: [&str; 2] = [
-    "https://raw.githubusercontent.com/coulsontl/ai-toolbox/main/tauri/resources/model_pricing.json",
-    "https://cdn.jsdelivr.net/gh/coulsontl/ai-toolbox@main/tauri/resources/model_pricing.json",
+    "https://raw.githubusercontent.com/coulsontl/ai-toolbox/main/tauri/resources/model_pricing_v2.json",
+    "https://cdn.jsdelivr.net/gh/coulsontl/ai-toolbox@main/tauri/resources/model_pricing_v2.json",
 ];
 
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+/// Remote/bundled price rows may grow new optional fields in newer releases.
+/// Never add `deny_unknown_fields` here: released clients must keep parsing a
+/// newer `model_pricing_v2.json` so syncing official prices never starts failing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct ModelPricingSeedItem {
     model_id: String,
     display_name: String,
@@ -35,6 +43,8 @@ struct ModelPricingSeedItem {
     output_cost_per_million: String,
     cache_read_cost_per_million: String,
     cache_creation_cost_per_million: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    context_tiers: Vec<ModelPricingContextTier>,
 }
 
 /// A bundled default whose price changed after release. The repair only fires
@@ -52,7 +62,7 @@ struct PricingRepair {
     new_cache_creation: &'static str,
 }
 
-/// Must stay in sync with the changed rows in `resources/model_pricing.json`;
+/// Must stay in sync with the changed rows in `resources/model_pricing_v2.json`;
 /// `pricing_repairs_match_bundled_defaults` fails when the two drift apart.
 const PRICING_REPAIRS: &[PricingRepair] = &[
     PricingRepair {
@@ -335,16 +345,23 @@ pub fn ensure_seeded_from_bundled(conn: &Connection) -> Result<usize, String> {
 }
 
 pub fn ensure_seeded(conn: &Connection) -> Result<usize, String> {
+    // Repair outdated official base prices before seeding/backfilling tiers: the
+    // tier backfill only fires while all four stored costs still equal the
+    // current official defaults, and it records each processed model id once.
+    let mut repaired_count = repair_known_outdated_pricing(conn)?;
     let cache_inserted_count = ensure_seeded_from_cache(conn)?;
     let bundled_inserted_count = ensure_seeded_from_bundled(conn)?;
-    let repaired_count = repair_known_outdated_pricing(conn)?;
+    // A stale cache file can insert outdated default prices after the first
+    // repair, so run the repair once more as a fallback.
+    repaired_count += repair_known_outdated_pricing(conn)?;
     if repaired_count > 0 {
         log::info!(
             "[ModelPricing] Repaired {} outdated default price rows",
             repaired_count
         );
     }
-    // The count keeps meaning "newly inserted rows"; repairs are logged only.
+    // The count keeps meaning "newly inserted rows"; repairs and empty-tier
+    // fills are logged only.
     Ok(cache_inserted_count + bundled_inserted_count)
 }
 
@@ -476,7 +493,9 @@ async fn fetch_one_source(
         log::warn!("[ModelPricing] Failed to write cache: {}", error);
     }
 
-    db_state.with_conn(|conn| insert_pricing_items(conn, &pricing_items, "remote model pricing"))
+    let inserted_count =
+        db_state.with_conn(|conn| insert_pricing_items(conn, &pricing_items, "remote model pricing"))?;
+    Ok(inserted_count)
 }
 
 fn seed_from_json_str(
@@ -546,6 +565,13 @@ fn parse_pricing_items(
             "cache_creation_cost_per_million",
             &item.cache_creation_cost_per_million,
         )?;
+        item.context_tiers = normalize_context_tiers(std::mem::take(&mut item.context_tiers))
+            .map_err(|error| {
+                format!(
+                    "{source_label} has invalid context_tiers for {}: {error}",
+                    item.model_id
+                )
+            })?;
     }
 
     Ok(pricing_items)
@@ -576,23 +602,100 @@ fn validate_cost(
     Ok(trimmed_value.to_string())
 }
 
+fn settings_table_exists(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|error| format!("Failed to inspect settings table: {error}"))
+}
+
+fn load_tier_backfilled_model_ids(conn: &Connection) -> Result<HashSet<String>, String> {
+    if !settings_table_exists(conn)? {
+        return Ok(HashSet::new());
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT CAST(json_extract(data, '$.model_ids') AS TEXT)
+             FROM settings WHERE id = ?1",
+            params![TIER_BACKFILL_SETTING_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read model pricing tier backfill state: {error}"))?;
+    Ok(raw
+        .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+        .map(|model_ids| model_ids.into_iter().collect())
+        .unwrap_or_default())
+}
+
+fn save_tier_backfilled_model_ids(
+    conn: &Connection,
+    model_ids: &HashSet<String>,
+) -> Result<(), String> {
+    if !settings_table_exists(conn)? {
+        return Ok(());
+    }
+    let mut sorted_model_ids = model_ids.iter().cloned().collect::<Vec<_>>();
+    sorted_model_ids.sort();
+    let data = serde_json::json!({ "model_ids": sorted_model_ids }).to_string();
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO settings (id, data, created_at, updated_at)
+         VALUES (?1, jsonb(?2), ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+        params![TIER_BACKFILL_SETTING_ID, data, timestamp],
+    )
+    .map_err(|error| format!("Failed to save model pricing tier backfill state: {error}"))?;
+    Ok(())
+}
+
 fn insert_pricing_items(
     conn: &Connection,
     pricing_items: &[ModelPricingSeedItem],
     source_label: &str,
 ) -> Result<usize, String> {
-    let mut statement = conn
+    let mut insert_statement = conn
         .prepare(
             "INSERT OR IGNORE INTO model_pricing (
                 model_id, display_name, input_cost_per_million, output_cost_per_million,
-                cache_read_cost_per_million, cache_creation_cost_per_million
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                cache_read_cost_per_million, cache_creation_cost_per_million, context_tiers
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .map_err(|error| format!("Failed to prepare {source_label} seed statement: {error}"))?;
+    // Existing rows keep their prices; only legacy rows that never configured
+    // tiers (`'[]'`), still carry all four official base prices, and have not
+    // been backfilled before accept the bundled/remote tier defaults.
+    let mut fill_tiers_statement = conn
+        .prepare(
+            "UPDATE model_pricing SET context_tiers = ?2
+             WHERE model_id = ?1
+               AND context_tiers = '[]'
+               AND input_cost_per_million = ?3
+               AND output_cost_per_million = ?4
+               AND cache_read_cost_per_million = ?5
+               AND cache_creation_cost_per_million = ?6",
+        )
+        .map_err(|error| format!("Failed to prepare {source_label} tier statement: {error}"))?;
 
+    let backfilled_model_ids = load_tier_backfilled_model_ids(conn)?;
+    let mut tiered_model_ids = Vec::new();
     let mut inserted_count = 0;
     for item in pricing_items {
-        inserted_count += statement
+        let context_tiers_json = if item.context_tiers.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&item.context_tiers).map_err(|error| {
+                format!(
+                    "Failed to serialize context_tiers for {} from {source_label}: {error}",
+                    item.model_id
+                )
+            })?
+        };
+        inserted_count += insert_statement
             .execute(params![
                 item.model_id,
                 item.display_name,
@@ -600,6 +703,7 @@ fn insert_pricing_items(
                 item.output_cost_per_million,
                 item.cache_read_cost_per_million,
                 item.cache_creation_cost_per_million,
+                context_tiers_json,
             ])
             .map_err(|error| {
                 format!(
@@ -607,6 +711,32 @@ fn insert_pricing_items(
                     item.model_id
                 )
             })?;
+        if !item.context_tiers.is_empty() {
+            tiered_model_ids.push(item.model_id.clone());
+            if !backfilled_model_ids.contains(&item.model_id) {
+                fill_tiers_statement
+                    .execute(params![
+                        item.model_id,
+                        context_tiers_json,
+                        item.input_cost_per_million,
+                        item.output_cost_per_million,
+                        item.cache_read_cost_per_million,
+                        item.cache_creation_cost_per_million,
+                    ])
+                    .map_err(|error| {
+                        format!(
+                            "Failed to fill context tiers for {} from {source_label}: {error}",
+                            item.model_id
+                        )
+                    })?;
+            }
+        }
+    }
+
+    if !tiered_model_ids.is_empty() {
+        let mut merged_model_ids = backfilled_model_ids;
+        merged_model_ids.extend(tiered_model_ids);
+        save_tier_backfilled_model_ids(conn, &merged_model_ids)?;
     }
 
     Ok(inserted_count)
@@ -615,20 +745,29 @@ fn insert_pricing_items(
 fn write_cache_file(pricing_items: &[ModelPricingSeedItem]) -> Result<(), String> {
     let path = get_cache_file_path()
         .ok_or_else(|| "Model pricing cache directory not initialized".to_string())?;
-    let tmp_path = path.with_extension("json.tmp");
+    write_cache_file_to(&path, pricing_items)
+}
 
+fn write_cache_file_to(
+    path: &std::path::Path,
+    pricing_items: &[ModelPricingSeedItem],
+) -> Result<(), String> {
     let json = serde_json::to_string_pretty(pricing_items)
         .map_err(|error| format!("Failed to serialize model pricing cache: {error}"))?;
+    write_json_cache_file(path, &json, "model pricing")
+}
 
+fn write_json_cache_file(path: &std::path::Path, json: &str, label: &str) -> Result<(), String> {
+    let tmp_path = path.with_extension("json.tmp");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create model pricing cache directory: {error}"))?;
+            .map_err(|error| format!("Failed to create {label} cache directory: {error}"))?;
     }
 
     fs::write(&tmp_path, json)
-        .map_err(|error| format!("Failed to write model pricing tmp cache: {error}"))?;
-    fs::rename(&tmp_path, &path)
-        .map_err(|error| format!("Failed to rename model pricing tmp cache: {error}"))?;
+        .map_err(|error| format!("Failed to write {label} tmp cache: {error}"))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|error| format!("Failed to rename {label} tmp cache: {error}"))?;
 
     Ok(())
 }
@@ -645,10 +784,23 @@ mod tests {
                 input_cost_per_million TEXT NOT NULL DEFAULT '0',
                 output_cost_per_million TEXT NOT NULL DEFAULT '0',
                 cache_read_cost_per_million TEXT NOT NULL DEFAULT '0',
-                cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0'
+                cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0',
+                context_tiers TEXT NOT NULL DEFAULT '[]'
             );",
         )
         .expect("create model_pricing table");
+    }
+
+    fn create_test_settings_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE settings (
+                id TEXT PRIMARY KEY NOT NULL,
+                data BLOB NOT NULL CHECK (json_valid(data, 4)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .expect("create settings table");
     }
 
     #[test]
@@ -662,7 +814,7 @@ mod tests {
                 "{url} must be served over https"
             );
             assert!(
-                url.ends_with("/tauri/resources/model_pricing.json"),
+                url.ends_with("/tauri/resources/model_pricing_v2.json"),
                 "{url} must mirror the bundled price list path"
             );
         }
@@ -806,6 +958,453 @@ mod tests {
 
         let error = parse_pricing_items(json, "test pricing").expect_err("duplicate rejected");
         assert!(error.contains("duplicate model_id duplicate-model"));
+    }
+
+    #[test]
+    fn seed_pricing_json_ignores_unknown_fields_for_forward_compatibility() {
+        let json = r#"[
+          {
+            "model_id": "future-model",
+            "display_name": "Future Model",
+            "input_cost_per_million": "1",
+            "output_cost_per_million": "2",
+            "cache_read_cost_per_million": "0.1",
+            "cache_creation_cost_per_million": "0.2",
+            "input_cost_per_million_over_200k": "2",
+            "some_future_field": {"nested": true}
+          }
+        ]"#;
+
+        let items = parse_pricing_items(json, "future pricing").expect("unknown fields tolerated");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].model_id, "future-model");
+        assert!(items[0].context_tiers.is_empty());
+    }
+
+    #[test]
+    fn bundled_model_pricing_v2_includes_context_tiers() {
+        let pricing_items =
+            parse_pricing_items(BUNDLED_MODEL_PRICING_JSON, "bundled model pricing")
+                .expect("bundled pricing");
+        assert!(pricing_items
+            .iter()
+            .any(|item| !item.context_tiers.is_empty()));
+
+        let tier_for = |model_id: &str| {
+            pricing_items
+                .iter()
+                .find(|item| item.model_id == model_id)
+                .unwrap_or_else(|| panic!("missing bundled pricing for {model_id}"))
+        };
+        let gpt = tier_for("gpt-6.3-astra");
+        assert_eq!(gpt.context_tiers[0].over_tokens, 272_000);
+        assert_eq!(gpt.context_tiers[0].input_cost_per_million.as_deref(), Some("16"));
+        assert_eq!(gpt.context_tiers[0].output_cost_per_million.as_deref(), Some("60"));
+        assert_eq!(
+            gpt.context_tiers[0].cache_read_cost_per_million.as_deref(),
+            Some("0.80")
+        );
+        assert_eq!(
+            gpt.context_tiers[0].cache_creation_cost_per_million.as_deref(),
+            Some("20")
+        );
+
+        let haiku = tier_for("claude-haiku-5-5");
+        assert_eq!(haiku.context_tiers[0].over_tokens, 100_000);
+        assert_eq!(
+            haiku.context_tiers[0].input_cost_per_million.as_deref(),
+            Some("0.50")
+        );
+        assert_eq!(
+            haiku.context_tiers[0].output_cost_per_million.as_deref(),
+            Some("2.50")
+        );
+
+        let gemini = tier_for("gemini-3.1-pro-preview");
+        assert_eq!(gemini.context_tiers[0].over_tokens, 200_000);
+        assert_eq!(gemini.context_tiers[0].output_cost_per_million.as_deref(), Some("18"));
+        assert_eq!(gemini.context_tiers[0].cache_creation_cost_per_million, None);
+
+        let minimax = tier_for("MiniMax-M3");
+        assert_eq!(minimax.context_tiers[0].over_tokens, 512_000);
+        assert_eq!(
+            minimax.context_tiers[0].input_cost_per_million.as_deref(),
+            Some("0.60")
+        );
+    }
+
+    #[test]
+    fn seed_from_json_fills_tiers_only_on_rows_without_configured_tiers() {
+        let conn = Connection::open_in_memory().expect("sqlite");
+        create_test_table(&conn);
+        conn.execute_batch(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million, context_tiers
+             ) VALUES
+                ('tier-empty-row', 'Empty', '8', '40', '0.4', '10', '[]'),
+                ('tier-custom-row', 'Custom', '8', '40', '0.4', '10',
+                 '[{\"over_tokens\":500000,\"input_cost_per_million\":\"99\"}]'),
+                ('tier-user-price-row', 'User Price', '9', '40', '0.4', '10', '[]');",
+        )
+        .expect("insert rows");
+        let pricing_json = r#"[
+          {
+            "model_id": "tier-empty-row",
+            "display_name": "Empty Official",
+            "input_cost_per_million": "8",
+            "output_cost_per_million": "40",
+            "cache_read_cost_per_million": "0.4",
+            "cache_creation_cost_per_million": "10",
+            "context_tiers": [
+              {
+                "over_tokens": 272000,
+                "input_cost_per_million": "16",
+                "output_cost_per_million": "60",
+                "cache_read_cost_per_million": "0.80",
+                "cache_creation_cost_per_million": "20"
+              }
+            ]
+          },
+          {
+            "model_id": "tier-custom-row",
+            "display_name": "Custom Official",
+            "input_cost_per_million": "8",
+            "output_cost_per_million": "40",
+            "cache_read_cost_per_million": "0.4",
+            "cache_creation_cost_per_million": "10",
+            "context_tiers": [
+              {
+                "over_tokens": 272000,
+                "input_cost_per_million": "16"
+              }
+            ]
+          },
+          {
+            "model_id": "tier-user-price-row",
+            "display_name": "User Price Official",
+            "input_cost_per_million": "8",
+            "output_cost_per_million": "40",
+            "cache_read_cost_per_million": "0.4",
+            "cache_creation_cost_per_million": "10",
+            "context_tiers": [
+              {
+                "over_tokens": 272000,
+                "input_cost_per_million": "16"
+              }
+            ]
+          },
+          {
+            "model_id": "tier-missing-row",
+            "display_name": "Missing",
+            "input_cost_per_million": "1",
+            "output_cost_per_million": "2",
+            "cache_read_cost_per_million": "0.1",
+            "cache_creation_cost_per_million": "0.2",
+            "context_tiers": [
+              {
+                "over_tokens": 272000,
+                "input_cost_per_million": "3"
+              }
+            ]
+          }
+        ]"#;
+
+        assert_eq!(
+            seed_from_json_str(&conn, pricing_json, "test pricing").unwrap(),
+            1,
+            "only the missing row is inserted"
+        );
+
+        let (empty_input, filled): (String, String) = conn
+            .query_row(
+                "SELECT input_cost_per_million, context_tiers FROM model_pricing WHERE model_id = 'tier-empty-row'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query filled row");
+        assert_eq!(empty_input, "8", "existing user price must not be overwritten");
+        assert!(filled.contains("\"over_tokens\":272000"));
+        assert!(filled.contains("\"input_cost_per_million\":\"16\""));
+
+        let preserved: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'tier-custom-row'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query custom row");
+        assert_eq!(
+            preserved,
+            r#"[{"over_tokens":500000,"input_cost_per_million":"99"}]"#
+        );
+
+        let (user_price_input, user_price_tiers): (String, String) = conn
+            .query_row(
+                "SELECT input_cost_per_million, context_tiers FROM model_pricing WHERE model_id = 'tier-user-price-row'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query user-priced row");
+        assert_eq!(user_price_input, "9");
+        assert_eq!(
+            user_price_tiers, "[]",
+            "a row whose base price differs from the official default must not be backfilled"
+        );
+
+        let inserted: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'tier-missing-row'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query inserted row");
+        assert!(inserted.contains("\"input_cost_per_million\":\"3\""));
+
+        // Reapplying the same document is a no-op for inserts and tiers.
+        assert_eq!(
+            seed_from_json_str(&conn, pricing_json, "test pricing").unwrap(),
+            0
+        );
+        let still_filled: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'tier-empty-row'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query filled row again");
+        assert_eq!(still_filled, filled);
+    }
+
+    #[test]
+    fn seed_records_backfill_state_and_never_refills_user_cleared_tiers() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        db.with_conn(|conn| {
+            // The initial open already backfilled the bundled official tiers.
+            let initial_tiers: String = conn
+                .query_row(
+                    "SELECT context_tiers FROM model_pricing WHERE model_id = 'gpt-6.3-astra'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            assert!(
+                initial_tiers.contains("\"over_tokens\":272000"),
+                "bundled tier row should be seeded: {initial_tiers}"
+            );
+
+            // The user deliberately clears the tiers and saves.
+            conn.execute(
+                "UPDATE model_pricing SET context_tiers = '[]' WHERE model_id = 'gpt-6.3-astra'",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+
+            // Restart / remote sync re-runs the same seed and must keep `[]`.
+            ensure_seeded_from_bundled(conn)?;
+            let cleared_tiers: String = conn
+                .query_row(
+                    "SELECT context_tiers FROM model_pricing WHERE model_id = 'gpt-6.3-astra'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(cleared_tiers, "[]");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn ensure_seeded_repairs_outdated_base_prices_before_backfilling_tiers() {
+        let conn = Connection::open_in_memory().expect("sqlite");
+        create_test_table(&conn);
+        create_test_settings_table(&conn);
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million, context_tiers
+             ) VALUES ('gpt-5.6-terra', 'GPT-5.6 Terra', '2.50', '15', '0.25', '3.125', '[]')",
+            [],
+        )
+        .expect("insert outdated official row");
+
+        // The remaining bundled models are inserted as missing rows; the
+        // outdated row itself keeps its place and must be repaired + backfilled.
+        assert!(ensure_seeded(&conn).unwrap() > 0);
+
+        let (repaired, tiers): (String, String) = conn
+            .query_row(
+                "SELECT input_cost_per_million || ' / ' || output_cost_per_million || ' / '
+                        || cache_read_cost_per_million || ' / ' || cache_creation_cost_per_million,
+                        context_tiers
+                 FROM model_pricing WHERE model_id = 'gpt-5.6-terra'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query repaired row");
+        assert_eq!(repaired, "2 / 12 / 0.20 / 2.50");
+        assert_eq!(
+            tiers,
+            r#"[{"over_tokens":272000,"input_cost_per_million":"4","output_cost_per_million":"18","cache_read_cost_per_million":"0.40","cache_creation_cost_per_million":"5"}]"#,
+            "repaired official base prices must still receive the bundled context tiers"
+        );
+
+        // Clearing tiers afterwards is a user choice and must survive a re-seed.
+        conn.execute(
+            "UPDATE model_pricing SET context_tiers = '[]' WHERE model_id = 'gpt-5.6-terra'",
+            [],
+        )
+        .expect("clear tiers");
+        ensure_seeded(&conn).expect("second seed");
+        let cleared_tiers: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'gpt-5.6-terra'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query cleared tiers");
+        assert_eq!(cleared_tiers, "[]");
+    }
+
+    #[test]
+    fn seed_does_not_backfill_tiers_for_edited_base_price_with_settings_table() {
+        let conn = Connection::open_in_memory().expect("sqlite");
+        create_test_table(&conn);
+        create_test_settings_table(&conn);
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million, context_tiers
+             ) VALUES ('edited-official-model', 'Edited', '9', '40', '0.4', '10', '[]')",
+            [],
+        )
+        .expect("insert edited row");
+        let pricing_json = r#"[
+          {
+            "model_id": "edited-official-model",
+            "display_name": "Official",
+            "input_cost_per_million": "8",
+            "output_cost_per_million": "40",
+            "cache_read_cost_per_million": "0.4",
+            "cache_creation_cost_per_million": "10",
+            "context_tiers": [
+              {
+                "over_tokens": 272000,
+                "input_cost_per_million": "16"
+              }
+            ]
+          }
+        ]"#;
+
+        assert_eq!(
+            seed_from_json_str(&conn, pricing_json, "test pricing").unwrap(),
+            0
+        );
+        let (input, tiers): (String, String) = conn
+            .query_row(
+                "SELECT input_cost_per_million, context_tiers FROM model_pricing
+                 WHERE model_id = 'edited-official-model'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query edited row");
+        assert_eq!(input, "9");
+        assert_eq!(tiers, "[]");
+
+        // The processed model id is still recorded so future syncs skip it.
+        let recorded = load_tier_backfilled_model_ids(&conn).expect("load backfill state");
+        assert!(recorded.contains("edited-official-model"));
+    }
+
+    #[test]
+    fn seed_rejects_invalid_context_tier_definitions() {
+        let invalid_tiers = [
+            r#"[{"over_tokens":0,"input_cost_per_million":"1"}]"#,
+            r#"[{"over_tokens":10}]"#,
+            r#"[{"over_tokens":10,"input_cost_per_million":"-1"}]"#,
+            r#"[{"over_tokens":10,"input_cost_per_million":"1"},{"over_tokens":10,"output_cost_per_million":"2"}]"#,
+        ];
+        for tiers in invalid_tiers {
+            let json = format!(
+                r#"[{{
+                    "model_id": "invalid-tier-model",
+                    "display_name": "Invalid Tier",
+                    "input_cost_per_million": "1",
+                    "output_cost_per_million": "2",
+                    "cache_read_cost_per_million": "0.1",
+                    "cache_creation_cost_per_million": "0.2",
+                    "context_tiers": {tiers}
+                }}]"#
+            );
+            assert!(
+                parse_pricing_items(&json, "test pricing").is_err(),
+                "invalid context_tiers must be rejected: {tiers}"
+            );
+        }
+        assert!(parse_pricing_items("[]", "test pricing").is_err());
+    }
+
+    #[test]
+    fn pricing_v2_cache_round_trips_base_prices_and_tiers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join(CACHE_FILE_NAME);
+        assert_eq!(CACHE_FILE_NAME, "model_pricing_v2.json");
+        let source = parse_pricing_items(
+            r#"[
+              {
+                "model_id": "cache-base-model",
+                "display_name": "Cache Base",
+                "input_cost_per_million": "1",
+                "output_cost_per_million": "2",
+                "cache_read_cost_per_million": "0.1",
+                "cache_creation_cost_per_million": "0.2"
+              },
+              {
+                "model_id": "cache-tier-model",
+                "display_name": "Cache Tier",
+                "input_cost_per_million": "8",
+                "output_cost_per_million": "40",
+                "cache_read_cost_per_million": "0.4",
+                "cache_creation_cost_per_million": "10",
+                "context_tiers": [
+                  {
+                    "over_tokens": 272000,
+                    "input_cost_per_million": "16",
+                    "output_cost_per_million": "60"
+                  }
+                ]
+              }
+            ]"#,
+            "cache source",
+        )
+        .expect("parse cache source");
+
+        write_cache_file_to(&cache_path, &source).expect("write v2 cache");
+        let written = fs::read_to_string(&cache_path).expect("read v2 cache");
+        assert!(written.contains("\"model_id\": \"cache-tier-model\""));
+        assert!(written.contains("\"context_tiers\""));
+        assert_eq!(
+            written.matches("\"context_tiers\"").count(),
+            1,
+            "empty tiers are omitted from the cache JSON"
+        );
+
+        let conn = Connection::open_in_memory().expect("sqlite");
+        create_test_table(&conn);
+        assert_eq!(
+            seed_from_json_str(&conn, &written, "cached model pricing").unwrap(),
+            2
+        );
+        let tiers: String = conn
+            .query_row(
+                "SELECT context_tiers FROM model_pricing WHERE model_id = 'cache-tier-model'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query cached tiers");
+        assert!(tiers.contains("\"over_tokens\":272000"));
+        assert!(tiers.contains("\"input_cost_per_million\":\"16\""));
     }
 
     #[test]

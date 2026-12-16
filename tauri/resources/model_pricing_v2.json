@@ -37,7 +37,16 @@
     "input_cost_per_million": "3",
     "output_cost_per_million": "15",
     "cache_read_cost_per_million": "0.30",
-    "cache_creation_cost_per_million": "3.75"
+    "cache_creation_cost_per_million": "3.75",
+    "context_tiers": [
+      {
+        "over_tokens": 200000,
+        "input_cost_per_million": "6",
+        "output_cost_per_million": "22.5",
+        "cache_read_cost_per_million": "0.60",
+        "cache_creation_cost_per_million": "7.5"
+      }
+    ]
   },
   {
     "model_id": "claude-haiku-4-5-20251001",
@@ -69,7 +78,16 @@
     "input_cost_per_million": "3",
     "output_cost_per_million": "15",
     "cache_read_cost_per_million": "0.30",
-    "cache_creation_cost_per_million": "3.75"
+    "cache_creation_cost_per_million": "3.75",
+    "context_tiers": [
+      {
+        "over_tokens": 200000,
+        "input_cost_per_million": "6",
+        "output_cost_per_million": "22.5",
+        "cache_read_cost_per_million": "0.60",
+        "cache_creation_cost_per_million": "7.5"
+      }
+    ]
   },
   {
     "model_id": "claude-sonnet-4-0",
@@ -77,7 +95,16 @@
     "input_cost_per_million": "3",
     "output_cost_per_million": "15",
     "cache_read_cost_per_million": "0.30",
-    "cache_creation_cost_per_million": "3.75"
+    "cache_creation_cost_per_million": "3.75",
+    "context_tiers": [
+      {
+        "over_tokens": 200000,
+        "input_cost_per_million": "6",
+        "output_cost_per_million": "22.5",
+        "cache_read_cost_per_million": "0.60",
+        "cache_creation_cost_per_million": "7.5"
+      }
+    ]
   },
   {
     "model_id": "claude-3-7-sonnet-latest",
@@ -109,7 +136,16 @@
     "input_cost_per_million": "8",
     "output_cost_per_million": "40",
     "cache_read_cost_per_million": "0.40",
-    "cache_creation_cost_per_million": "10"
+    "cache_creation_cost_per_million": "10",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "16",
+        "output_cost_per_million": "60",
+        "cache_read_cost_per_million": "0.80",
+        "cache_creation_cost_per_million": "20"
+      }
+    ]
   },
   {
     "model_id": "gpt-6.2-astra",
@@ -117,7 +153,16 @@
     "input_cost_per_million": "8",
     "output_cost_per_million": "40",
     "cache_read_cost_per_million": "0.40",
-    "cache_creation_cost_per_million": "10"
+    "cache_creation_cost_per_million": "10",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "16",
+        "output_cost_per_million": "60",
+        "cache_read_cost_per_million": "0.80",
+        "cache_creation_cost_per_million": "20"
+      }
+    ]
   },
   {
     "model_id": "gpt-6.2-sol",
@@ -125,7 +170,16 @@
     "input_cost_per_million": "2",
     "output_cost_per_million": "10",
     "cache_read_cost_per_million": "0.10",
-    "cache_creation_cost_per_million": "2.50"
+    "cache_creation_cost_per_million": "2.50",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "4",
+        "output_cost_per_million": "15",
+        "cache_read_cost_per_million": "0.20",
+        "cache_creation_cost_per_million": "5"
+      }
+    ]
   },
   {
     "model_id": "gpt-6-astra",
@@ -133,7 +187,16 @@
     "input_cost_per_million": "10",
     "output_cost_per_million": "50",
     "cache_read_cost_per_million": "1",
-    "cache_creation_cost_per_million": "12.5"
+    "cache_creation_cost_per_million": "12.5",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "20",
+        "output_cost_per_million": "75",
+        "cache_read_cost_per_million": "2",
+        "cache_creation_cost_per_million": "25"
+      }
+    ]
   },
   {
     "model_id": "gpt-6.1-sol",
@@ -141,7 +204,16 @@
     "input_cost_per_million": "2",
     "output_cost_per_million": "10",
     "cache_read_cost_per_million": "0.10",
-    "cache_creation_cost_per_million": "2.5"
+    "cache_creation_cost_per_million": "2.5",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "4",
+        "output_cost_per_million": "15",
+        "cache_read_cost_per_million": "0.20",
+        "cache_creation_cost_per_million": "5"
+      }
+    ]
   },
   {
     "model_id": "gpt-6.1-terra",
@@ -149,7 +221,16 @@
     "input_cost_per_million": "1",
     "output_cost_per_million": "5",
     "cache_read_cost_per_million": "0.05",
-    "cache_creation_cost_per_million": "1.25"
+    "cache_creation_cost_per_million": "1.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "2",
+        "output_cost_per_million": "7.5",
+        "cache_read_cost_per_million": "0.10",
+        "cache_creation_cost_per_million": "2.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-6-sol",
@@ -157,7 +238,16 @@
     "input_cost_per_million": "2",
     "output_cost_per_million": "10",
     "cache_read_cost_per_million": "0.20",
-    "cache_creation_cost_per_million": "2.5"
+    "cache_creation_cost_per_million": "2.5",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "4",
+        "output_cost_per_million": "15",
+        "cache_read_cost_per_million": "0.40",
+        "cache_creation_cost_per_million": "5"
+      }
+    ]
   },
   {
     "model_id": "gpt-6-luna",
@@ -165,7 +255,16 @@
     "input_cost_per_million": "0.10",
     "output_cost_per_million": "0.50",
     "cache_read_cost_per_million": "0.01",
-    "cache_creation_cost_per_million": "0.125"
+    "cache_creation_cost_per_million": "0.125",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "0.20",
+        "output_cost_per_million": "0.75",
+        "cache_read_cost_per_million": "0.02",
+        "cache_creation_cost_per_million": "0.25"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6",
@@ -173,7 +272,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-sol",
@@ -181,7 +289,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-terra",
@@ -189,7 +306,16 @@
     "input_cost_per_million": "2",
     "output_cost_per_million": "12",
     "cache_read_cost_per_million": "0.20",
-    "cache_creation_cost_per_million": "2.50"
+    "cache_creation_cost_per_million": "2.50",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "4",
+        "output_cost_per_million": "18",
+        "cache_read_cost_per_million": "0.40",
+        "cache_creation_cost_per_million": "5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-luna",
@@ -197,7 +323,16 @@
     "input_cost_per_million": "0.20",
     "output_cost_per_million": "1.20",
     "cache_read_cost_per_million": "0.02",
-    "cache_creation_cost_per_million": "0.25"
+    "cache_creation_cost_per_million": "0.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "0.40",
+        "output_cost_per_million": "1.80",
+        "cache_read_cost_per_million": "0.04",
+        "cache_creation_cost_per_million": "0.50"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.5",
@@ -205,7 +340,15 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.5-low",
@@ -213,7 +356,15 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.5-medium",
@@ -221,7 +372,15 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.5-high",
@@ -229,7 +388,15 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.5-xhigh",
@@ -237,7 +404,15 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.4",
@@ -245,7 +420,15 @@
     "input_cost_per_million": "2.50",
     "output_cost_per_million": "15",
     "cache_read_cost_per_million": "0.25",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "5",
+        "output_cost_per_million": "22.5",
+        "cache_read_cost_per_million": "0.50"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.4-pro",
@@ -253,7 +436,14 @@
     "input_cost_per_million": "30",
     "output_cost_per_million": "180",
     "cache_read_cost_per_million": "0",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "60",
+        "output_cost_per_million": "270"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.4-mini",
@@ -549,7 +739,15 @@
     "input_cost_per_million": "2",
     "output_cost_per_million": "12",
     "cache_read_cost_per_million": "0.20",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 200000,
+        "input_cost_per_million": "4",
+        "output_cost_per_million": "18",
+        "cache_read_cost_per_million": "0.40"
+      }
+    ]
   },
   {
     "model_id": "gemini-3.1-flash-lite-preview",
@@ -565,7 +763,15 @@
     "input_cost_per_million": "2",
     "output_cost_per_million": "12",
     "cache_read_cost_per_million": "0.2",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 200000,
+        "input_cost_per_million": "4",
+        "output_cost_per_million": "18",
+        "cache_read_cost_per_million": "0.40"
+      }
+    ]
   },
   {
     "model_id": "gemini-3-flash-preview",
@@ -725,7 +931,16 @@
     "input_cost_per_million": "0.10",
     "output_cost_per_million": "0.50",
     "cache_read_cost_per_million": "0.01",
-    "cache_creation_cost_per_million": "0.125"
+    "cache_creation_cost_per_million": "0.125",
+    "context_tiers": [
+      {
+        "over_tokens": 100000,
+        "input_cost_per_million": "0.50",
+        "output_cost_per_million": "2.50",
+        "cache_read_cost_per_million": "0.05",
+        "cache_creation_cost_per_million": "0.625"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.5-minimal",
@@ -733,7 +948,15 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.1-minimal",
@@ -1141,7 +1364,15 @@
     "input_cost_per_million": "0.30",
     "output_cost_per_million": "1.20",
     "cache_read_cost_per_million": "0.06",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 512000,
+        "input_cost_per_million": "0.60",
+        "output_cost_per_million": "2.40",
+        "cache_read_cost_per_million": "0.12"
+      }
+    ]
   },
   {
     "model_id": "glm-4.7",
@@ -1821,7 +2052,14 @@
     "input_cost_per_million": "30",
     "output_cost_per_million": "180",
     "cache_read_cost_per_million": "0",
-    "cache_creation_cost_per_million": "0"
+    "cache_creation_cost_per_million": "0",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "60",
+        "output_cost_per_million": "270"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-cyber",
@@ -1837,7 +2075,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-low",
@@ -1845,7 +2092,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-medium",
@@ -1853,7 +2109,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-minimal",
@@ -1861,7 +2126,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "gpt-5.6-xhigh",
@@ -1869,7 +2143,16 @@
     "input_cost_per_million": "5",
     "output_cost_per_million": "30",
     "cache_read_cost_per_million": "0.50",
-    "cache_creation_cost_per_million": "6.25"
+    "cache_creation_cost_per_million": "6.25",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "10",
+        "output_cost_per_million": "45",
+        "cache_read_cost_per_million": "1",
+        "cache_creation_cost_per_million": "12.5"
+      }
+    ]
   },
   {
     "model_id": "grok-4.5-build",

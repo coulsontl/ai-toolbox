@@ -1662,8 +1662,8 @@ fn restore_from_archive_with_plan<R: Read + Seek>(
                         format!("Failed to extract preset models cache file: {}", e)
                     })?;
                 }
-            } else if file_name == "model_pricing.json" {
-                // Restore model_pricing.json to app data directory
+            } else if file_name == "model_pricing_v2.json" {
+                // Restore model_pricing_v2.json to app data directory
                 if let Some(cache_path) =
                     crate::db::model_pricing_seed::get_model_pricing_cache_path()
                 {

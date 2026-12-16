@@ -635,6 +635,8 @@ mod tests {
             provider_type: None,
             cost_multiplier: None,
             pricing_model_source: None,
+            pricing_model: None,
+            pricing_tier: None,
             requested_model: Some("claude".to_string()),
             upstream_model_id: Some("claude".to_string()),
             reasoning_effort: Some("high".to_string()),

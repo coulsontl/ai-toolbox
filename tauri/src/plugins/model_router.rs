@@ -486,16 +486,18 @@ fn normalize_route_price(value: f64) -> Option<f64> {
         .map(|price| if price == 0.0 { 0.0 } else { price })
 }
 
-/// Resolve the pricing table's per-million prices for one model id.
-///
-/// Reuses the gateway's single pricing matcher and reports the matched row and
-/// match kind. An empty id, an unpriced model, or prices that are all invalid
-/// yield `None`; a single unusable field falls back to `0.0` so one corrupt
-/// cell cannot hide the other three.
-pub fn resolve_model_route_cost(
+/// Resolve the pricing table's per-million prices for one model id, plus the
+/// matched row's context tiers, from one pricing lookup.
+pub fn resolve_model_route_cost_with_tiers(
     db: &SqliteDbState,
     model_id: &str,
-) -> Result<Option<PluginModelRouteResolvedPricing>, String> {
+) -> Result<
+    Option<(
+        PluginModelRouteResolvedPricing,
+        Vec<crate::coding::proxy_gateway::types::ModelPricingContextTier>,
+    )>,
+    String,
+> {
     let Some(lookup) =
         crate::coding::proxy_gateway::usage_stats::find_model_pricing_lookup(db, model_id)?
     else {
@@ -508,14 +510,30 @@ pub fn resolve_model_route_cost(
     if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
         return Ok(None);
     }
-    Ok(Some(PluginModelRouteResolvedPricing {
-        matched_model_id: lookup.matched_model_id,
-        match_kind: lookup.match_kind.as_str().to_string(),
-        input: input.unwrap_or(0.0),
-        output: output.unwrap_or(0.0),
-        cache_read: cache_read.unwrap_or(0.0),
-        cache_write: cache_write.unwrap_or(0.0),
-    }))
+    Ok(Some((
+        PluginModelRouteResolvedPricing {
+            matched_model_id: lookup.matched_model_id,
+            match_kind: lookup.match_kind.as_str().to_string(),
+            input: input.unwrap_or(0.0),
+            output: output.unwrap_or(0.0),
+            cache_read: cache_read.unwrap_or(0.0),
+            cache_write: cache_write.unwrap_or(0.0),
+        },
+        lookup.context_tiers,
+    )))
+}
+
+/// Resolve the pricing table's per-million prices for one model id.
+///
+/// Reuses the gateway's single pricing matcher and reports the matched row and
+/// match kind. An empty id, an unpriced model, or prices that are all invalid
+/// yield `None`; a single unusable field falls back to `0.0` so one corrupt
+/// cell cannot hide the other three.
+pub fn resolve_model_route_cost(
+    db: &SqliteDbState,
+    model_id: &str,
+) -> Result<Option<PluginModelRouteResolvedPricing>, String> {
+    Ok(resolve_model_route_cost_with_tiers(db, model_id)?.map(|(pricing, _)| pricing))
 }
 
 fn build_route_targets(

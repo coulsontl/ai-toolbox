@@ -3785,7 +3785,32 @@ fn summarize_model_pricing(object: &Map<String, Value>) -> String {
         text(object.get("cache_read_cost_per_million")),
         text(object.get("cache_creation_cost_per_million")),
     ));
+    let tier_thresholds = object
+        .get("context_tiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| tier.get("over_tokens").and_then(Value::as_u64))
+        .map(format_context_tier_threshold)
+        .collect::<Vec<_>>();
+    if !tier_thresholds.is_empty() {
+        line.push_str(&format!("  tiers: {}", tier_thresholds.join(",")));
+    }
     line
+}
+
+fn format_context_tier_threshold(over_tokens: u64) -> String {
+    if over_tokens >= 1_000_000 && over_tokens % 10_000 == 0 {
+        let whole_millions = over_tokens / 1_000_000;
+        let hundredths = (over_tokens % 1_000_000) / 10_000;
+        let formatted = format!("{whole_millions}.{hundredths:02}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        format!(">{trimmed}M")
+    } else if over_tokens > 0 && over_tokens % 1_000 == 0 {
+        format!(">{}K", over_tokens / 1_000)
+    } else {
+        format!(">{over_tokens}")
+    }
 }
 
 /// `<modelId>  [exact|fallback]  matched=<row>  in=$.../M out=$.../M ...`
@@ -4051,6 +4076,45 @@ mod tests {
             reader_idle_timeout_secs: None,
             json_body: None,
         }
+    }
+
+    #[test]
+    fn pricing_summary_shows_context_tier_thresholds_compactly() {
+        let value = json!({
+            "model_id": "gpt-6.3-astra",
+            "display_name": "GPT-6.3 Astra",
+            "input_cost_per_million": "8",
+            "output_cost_per_million": "40",
+            "cache_read_cost_per_million": "0.40",
+            "cache_creation_cost_per_million": "10",
+            "context_tiers": [{"over_tokens": 272000}]
+        });
+        let line = summarize_model_pricing(value.as_object().unwrap());
+        assert!(line.contains("tiers: >272K"), "{line}");
+
+        let value = json!({
+            "model_id": "plain",
+            "display_name": "Plain",
+            "input_cost_per_million": "1",
+            "output_cost_per_million": "2",
+            "cache_read_cost_per_million": "0",
+            "cache_creation_cost_per_million": "0",
+            "context_tiers": []
+        });
+        let line = summarize_model_pricing(value.as_object().unwrap());
+        assert!(!line.contains("tiers:"), "{line}");
+    }
+
+    #[test]
+    fn context_tier_threshold_formats_millions_and_kilobytes() {
+        assert_eq!(format_context_tier_threshold(1_000_000), ">1M");
+        assert_eq!(format_context_tier_threshold(1_050_000), ">1.05M");
+        assert_eq!(format_context_tier_threshold(1_500_000), ">1.5M");
+        assert_eq!(format_context_tier_threshold(2_000_000), ">2M");
+        assert_eq!(format_context_tier_threshold(272_000), ">272K");
+        assert_eq!(format_context_tier_threshold(2_005_000), ">2005K");
+        assert_eq!(format_context_tier_threshold(123_456), ">123456");
+        assert_eq!(format_context_tier_threshold(0), ">0");
     }
 
     #[test]

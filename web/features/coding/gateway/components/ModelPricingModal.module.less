@@ -114,6 +114,43 @@
   font-size: 12px;
 }
 
+.modelCell {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.tierBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 4px;
+  border: 1px solid var(--color-status-info-border);
+  border-radius: 4px;
+  background: var(--color-status-info-bg);
+  color: var(--color-status-info);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.tierTooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.tierTooltipRow {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
 .rowActions {
   display: inline-flex;
   align-items: center;
@@ -127,6 +164,214 @@
   }
 }
 
+.tierSection {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 2px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border);
+}
+
+.tierSectionHeader {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tierSectionTitleGroup {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+
+  h4 {
+    margin: 0;
+    color: var(--color-text-primary);
+    font-size: 13px;
+    font-weight: 650;
+    line-height: 1.4;
+  }
+
+  p {
+    margin: 0;
+    color: var(--color-text-tertiary);
+    font-size: 10px;
+    line-height: 1.5;
+  }
+}
+
+.addTierButton {
+  flex: 0 0 auto;
+  align-self: flex-start;
+}
+
+.tierEmpty {
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tierList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tierCard {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-elevated);
+}
+
+.tierHeaderRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tierThresholdGroup {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tierFieldLabel {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tierThresholdInput {
+  width: 110px;
+}
+
+.thresholdQuickButtons {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.quickChip {
+  display: inline-flex;
+  min-width: 30px;
+  min-height: 24px;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+
+  &:hover {
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 1px;
+  }
+}
+
+.thresholdPreview {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border: 1px solid var(--color-status-info-border);
+  border-radius: 4px;
+  background: var(--color-status-info-bg);
+  color: var(--color-status-info);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tierRemoveButton {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-status-error-bg);
+    color: var(--color-status-error);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 1px;
+  }
+}
+
+.tierMultiplierRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tierMultiplierInput {
+  width: 84px;
+}
+
+.multiplierApplyButton:global(.ant-btn) {
+  height: 28px;
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tierPriceGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.tierPriceField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tierRowError {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  color: var(--color-status-error);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 @media (max-width: 720px) {
   .sectionHeader {
     align-items: flex-start;
@@ -135,5 +380,13 @@
 
   .headerActions {
     justify-content: flex-start;
+  }
+
+  .tierSectionHeader {
+    flex-direction: column;
+  }
+
+  .tierPriceGrid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -984,17 +984,34 @@ fn load_request_log_detail(
     if let Some((detail_file, detail_offset)) =
         usage_stats::request_log_location(db_state, trace_id)?
     {
-        if let Some(detail) =
+        if let Some(mut detail) =
             request_log::get_request_log_detail_at(paths, &detail_file, detail_offset, trace_id)?
         {
+            overlay_request_log_pricing_metadata(db_state, trace_id, &mut detail);
             return Ok(Some(sanitize_request_log_detail_for_display(detail)));
         }
     }
-    if let Some(detail) = request_log::get_request_log_detail(paths, trace_id)? {
+    if let Some(mut detail) = request_log::get_request_log_detail(paths, trace_id)? {
+        overlay_request_log_pricing_metadata(db_state, trace_id, &mut detail);
         return Ok(Some(sanitize_request_log_detail_for_display(detail)));
     }
     usage_stats::request_log_detail_from_summary(db_state, trace_id)
         .map(|detail| detail.map(sanitize_request_log_detail_for_display))
+}
+
+/// Older JSONL details were written before pricing metadata was attached;
+/// fill it from the SQLite summary so detail responses stay consistent.
+fn overlay_request_log_pricing_metadata(
+    db_state: &SqliteDbState,
+    trace_id: &str,
+    detail: &mut GatewayRequestLogDetail,
+) {
+    if let Ok(Some((pricing_model, pricing_tier))) =
+        usage_stats::request_log_pricing_metadata(db_state, trace_id)
+    {
+        detail.summary.pricing_model = pricing_model;
+        detail.summary.pricing_tier = pricing_tier;
+    }
 }
 
 fn sanitize_request_log_detail_for_display(
@@ -1465,6 +1482,8 @@ mod tests {
                 provider_type: None,
                 cost_multiplier: None,
                 pricing_model_source: None,
+                pricing_model: None,
+                pricing_tier: None,
                 requested_model: Some("unknown".to_string()),
                 upstream_model_id: Some("unknown".to_string()),
                 reasoning_effort: None,

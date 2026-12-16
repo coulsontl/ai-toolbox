@@ -58,7 +58,7 @@ fn get_bundled_preset_models() -> Option<Value> {
 /// Token pricing a preset declares, in USD per million tokens.
 ///
 /// The bundled `preset_models.json` currently carries no `cost` object (pricing
-/// lives in `model_pricing.json`), but remote preset refreshes do, and the CLI
+/// lives in `model_pricing_v2.json`), but remote preset refreshes do, and the CLI
 /// writers (Pi / OMP / OMO Native) copy it verbatim.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresetModelCost {
