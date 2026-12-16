@@ -9,7 +9,9 @@ use super::approval::{require_approval, ApprovalContext, ApprovalRequestSpec, Ri
 use super::discovery;
 use super::error::{ApiError, ApiResult};
 use super::redact::{merge_patch_preserving_secrets, redact_value};
-use super::{routes_cli, routes_gateway, routes_plugins, routes_settings, ServerContext};
+use super::{
+    routes_catalog, routes_cli, routes_gateway, routes_plugins, routes_settings, ServerContext,
+};
 
 pub async fn dispatch(
     context: &ServerContext,
@@ -33,6 +35,7 @@ pub async fn dispatch(
         "privacy" => {
             routes_settings::dispatch_privacy(context, method, &segments[1..], body).await
         }
+        "catalog" => routes_catalog::dispatch(context, method, &segments[1..], body).await,
         _ => Err(ApiError::not_found(format!(
             "Unknown control API path '/{}'",
             segments.join("/")

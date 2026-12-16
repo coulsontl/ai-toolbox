@@ -9,7 +9,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::coding::open_code::free_models;
 
@@ -130,35 +130,66 @@ struct CatalogIndex {
     by_host: HashMap<String, Vec<Value>>,
 }
 
-static CATALOG_INDEX: OnceLock<Option<CatalogIndex>> = OnceLock::new();
+static CATALOG_INDEX: OnceLock<RwLock<Option<Arc<CatalogIndex>>>> = OnceLock::new();
 
-fn catalog_index() -> Option<&'static CatalogIndex> {
-    CATALOG_INDEX
-        .get_or_init(|| {
-            let catalog = free_models::bundled_models_dev_catalog()?;
-            let entries = catalog.as_object()?;
-            let mut by_url: HashMap<String, Vec<Value>> = HashMap::new();
-            let mut by_host: HashMap<String, Vec<Value>> = HashMap::new();
-            for entry in entries.values() {
-                let Some(api) = entry.get("api").and_then(Value::as_str) else {
-                    continue;
-                };
-                let normalized = normalize_base_url(api);
-                if normalized.is_empty() {
-                    continue;
-                }
-                by_host
-                    .entry(host_of(&normalized).to_string())
-                    .or_default()
-                    .push(entry.clone());
-                by_url.entry(normalized).or_default().push(entry.clone());
-            }
-            Some(CatalogIndex { by_url, by_host })
-        })
-        .as_ref()
+fn catalog_index_lock() -> &'static RwLock<Option<Arc<CatalogIndex>>> {
+    CATALOG_INDEX.get_or_init(|| RwLock::new(None))
 }
 
-/// Look up the bundled catalog entry matching `base_url`.
+fn build_catalog_index() -> Option<CatalogIndex> {
+    let catalog = free_models::load_effective_models_dev_catalog()?;
+    let entries = catalog.providers.as_object()?;
+    let mut by_url: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut by_host: HashMap<String, Vec<Value>> = HashMap::new();
+    for entry in entries.values() {
+        let Some(api) = entry.get("api").and_then(Value::as_str) else {
+            continue;
+        };
+        let normalized = normalize_base_url(api);
+        if normalized.is_empty() {
+            continue;
+        }
+        by_host
+            .entry(host_of(&normalized).to_string())
+            .or_default()
+            .push(entry.clone());
+        by_url.entry(normalized).or_default().push(entry.clone());
+    }
+    Some(CatalogIndex { by_url, by_host })
+}
+
+fn catalog_index() -> Option<Arc<CatalogIndex>> {
+    let lock = catalog_index_lock();
+    {
+        let guard = lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = guard.as_ref() {
+            return Some(Arc::clone(index));
+        }
+    }
+    let built = build_catalog_index().map(Arc::new);
+    let mut guard = lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Some(Arc::clone(existing));
+    }
+    *guard = built.clone();
+    built
+}
+
+/// Clear the cached catalog index so the next lookup rebuilds from the latest
+/// effective models.dev catalog.
+pub fn invalidate_catalog_index() {
+    let lock = catalog_index_lock();
+    let mut guard = lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+/// Look up the effective models.dev catalog entry matching `base_url`.
 ///
 /// Exact match on the normalized URL wins. A URL carried by more than one
 /// catalog entry is ambiguous and returns nothing — falling through to the
@@ -273,5 +304,17 @@ mod tests {
             models.iter().any(|model| model.tool_call),
             "moonshot models declare tool_call"
         );
+    }
+
+    #[test]
+    fn invalidate_catalog_index_rebuilds_on_next_lookup() {
+        let first = catalog_index().expect("catalog index should build");
+        let cached = catalog_index().expect("catalog index should stay cached");
+        assert!(Arc::ptr_eq(&first, &cached));
+
+        invalidate_catalog_index();
+
+        let rebuilt = catalog_index().expect("catalog index should rebuild");
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
     }
 }

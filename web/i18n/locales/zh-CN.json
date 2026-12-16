@@ -2132,6 +2132,20 @@
       "loadFailed": "加载本地控制设置失败：{{error}}",
       "saveFailed": "保存本地控制设置失败：{{error}}",
       "saved": "本地控制设置已保存"
+    },
+    "modelCatalog": {
+      "title": "模型目录（models.dev）",
+      "refreshNow": "立即更新",
+      "refreshing": "更新中...",
+      "source": "来源与规模",
+      "sourceCache": "已缓存",
+      "sourceBundled": "内置默认",
+      "scale": "{{providerCount}} 个供应商 · {{modelCount}} 个模型",
+      "lastUpdated": "上次更新",
+      "neverSynced": "尚未同步（使用内置目录）",
+      "hint": "模型目录来自 models.dev，可独立于应用版本更新，并用于模型预设与第三方导入自动匹配。",
+      "refreshSuccess": "模型目录已更新：{{providerCount}} 个供应商，{{modelCount}} 个模型",
+      "refreshFailed": "模型目录更新失败：{{reason}}"
     }
   },
   "theme": {
@@ -2466,7 +2480,11 @@
       "toggleEnabled": "启用或禁用模型 {{name}}",
       "thinkingLevel": "思考等级",
       "thinkingLevelPlaceholder": "留空则继承全局默认",
-      "ompThinkingHint": "OMP 模型的 thinking 结构：efforts 为支持的思考级别列表（minimal/low/medium/high/xhigh/max），defaultLevel 为默认级别。"
+      "ompThinkingHint": "OMP 模型的 thinking 结构：efforts 为支持的思考级别列表（minimal/low/medium/high/xhigh/max），defaultLevel 为默认级别。",
+      "presetSearchPlaceholder": "搜索全部模型目录（含 models.dev）...",
+      "presetSearchEmpty": "未找到匹配的模型",
+      "presetProvider": "供应商：{{provider}}",
+      "presetContextLimit": "上下文上限：{{limit}}"
     },
     "official": {
       "models": "官方模型",

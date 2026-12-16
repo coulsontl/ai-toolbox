@@ -1,6 +1,7 @@
 import React from 'react';
 import { App, Typography, Button, Select, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
 import {
+  BookOpen,
   Bot as AgentIcon,
   Database as DatabaseIcon,
   FolderOpen,
@@ -8,6 +9,7 @@ import {
   Info as AboutIcon,
   LayoutGrid as ModulesIcon,
   Puzzle,
+  RefreshCw,
   Settings as GeneralIcon,
 } from 'lucide-react';
 import {
@@ -92,7 +94,16 @@ import {
   type AppDataDirInfo,
   getAppDataDirInfo,
   setAppDataDirOverride,
+  loadCachedModelsDevCatalog,
+  getModelsDevCatalogStatus as fetchModelsDevCatalogStatus,
+  refreshAllModelCatalogs,
+  type ModelsDevCatalogStatus,
 } from '@/services';
+import {
+  getModelsDevCatalogStatus as getCachedModelsDevCatalogStatus,
+  getPresetModelsVersion,
+  subscribePresetModels,
+} from '@/constants/presetModels';
 import { formatUpdateFailureReason } from '@/utils/updateFailureReason';
 import {
   UPDATE_GITHUB_MIRROR_CUSTOM_VALUE,
@@ -444,9 +455,43 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   const [dataDirError, setDataDirError] = React.useState<string | null>(null);
   const dataDirOperation = React.useRef(false);
 
+  // models.dev catalog status (re-renders when the shared catalog updates)
+  const [modelCatalogFallbackStatus, setModelCatalogFallbackStatus] =
+    React.useState<ModelsDevCatalogStatus | null>(null);
+  const [modelCatalogRefreshing, setModelCatalogRefreshing] = React.useState(false);
+  React.useSyncExternalStore(
+    subscribePresetModels,
+    getPresetModelsVersion,
+    getPresetModelsVersion,
+  );
+  const modelCatalogStatus = getCachedModelsDevCatalogStatus() ?? modelCatalogFallbackStatus;
+
   // Load app version on mount
   React.useEffect(() => {
     getAppVersion().then(setAppVersion).catch(console.error);
+  }, []);
+
+  // Load models.dev catalog status on mount (cached catalog first, then backend status)
+  React.useEffect(() => {
+    let disposed = false;
+    const loadCatalogStatus = async () => {
+      const payload = await loadCachedModelsDevCatalog();
+      if (disposed) return;
+      if (payload) {
+        setModelCatalogFallbackStatus(payload.status);
+        return;
+      }
+      try {
+        const status = await fetchModelsDevCatalogStatus();
+        if (!disposed) {
+          setModelCatalogFallbackStatus(status);
+        }
+      } catch (error) {
+        console.warn('Failed to load models.dev catalog status:', error);
+      }
+    };
+    void loadCatalogStatus();
+    return () => { disposed = true; };
   }, []);
 
   // Load data directory info on mount
@@ -705,6 +750,37 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
       return new Date(isoTime).toLocaleString();
     } catch {
       return t('common.notSet');
+    }
+  };
+
+  const formatModelCatalogTime = (isoTime: string | null) => {
+    if (!isoTime) return t('settings.modelCatalog.neverSynced');
+    const timestamp = Date.parse(isoTime);
+    if (Number.isNaN(timestamp)) return t('settings.modelCatalog.neverSynced');
+    return new Date(timestamp).toLocaleString();
+  };
+
+  const handleRefreshModelCatalogs = async () => {
+    if (modelCatalogRefreshing) return;
+    setModelCatalogRefreshing(true);
+    try {
+      const payload = await refreshAllModelCatalogs();
+      setModelCatalogFallbackStatus(payload.status);
+      message.success(
+        t('settings.modelCatalog.refreshSuccess', {
+          providerCount: payload.status.providerCount,
+          modelCount: payload.status.modelCount,
+        }),
+      );
+    } catch (error) {
+      const reason = error instanceof Error
+        ? error.message
+        : typeof error === 'string'
+          ? error
+          : String(error);
+      message.error(t('settings.modelCatalog.refreshFailed', { reason }));
+    } finally {
+      setModelCatalogRefreshing(false);
     }
   };
 
@@ -1759,6 +1835,59 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           {t('settings.dataDir.hint')}
         </Text>
         {dataDirError && <Text type="danger" role="alert" className={styles.dataDirHint}>{dataDirError}</Text>}
+      </div>
+
+      <Divider />
+
+      {/* models.dev model catalog */}
+      <SectionTitle
+        icon={<BookOpen size={16} aria-hidden="true" className={styles.dataDirIcon} />}
+        title={t('settings.modelCatalog.title')}
+        extra={
+          <Button
+            icon={<RefreshCw size={14} aria-hidden="true" />}
+            loading={modelCatalogRefreshing}
+            disabled={modelCatalogRefreshing}
+            onClick={() => void handleRefreshModelCatalogs()}
+          >
+            {modelCatalogRefreshing
+              ? t('settings.modelCatalog.refreshing')
+              : t('settings.modelCatalog.refreshNow')}
+          </Button>
+        }
+      />
+      <div className={styles.dataDirSection} aria-busy={modelCatalogRefreshing}>
+        <div className={styles.dataDirRow}>
+          <Text type="secondary">{t('settings.modelCatalog.source')}</Text>
+          <div className={styles.dataDirValue}>
+            {modelCatalogStatus ? (
+              <>
+                <span>
+                  {modelCatalogStatus.source === 'cache'
+                    ? t('settings.modelCatalog.sourceCache')
+                    : t('settings.modelCatalog.sourceBundled')}
+                </span>
+                <Text type="secondary">
+                  {t('settings.modelCatalog.scale', {
+                    providerCount: modelCatalogStatus.providerCount,
+                    modelCount: modelCatalogStatus.modelCount,
+                  })}
+                </Text>
+              </>
+            ) : (
+              <span>{t('common.loading')}</span>
+            )}
+          </div>
+        </div>
+        <div className={styles.dataDirRow}>
+          <Text type="secondary">{t('settings.modelCatalog.lastUpdated')}</Text>
+          <div className={styles.dataDirValue}>
+            <span>{formatModelCatalogTime(modelCatalogStatus?.updatedAt ?? null)}</span>
+          </div>
+        </div>
+        <Text type="secondary" className={styles.dataDirHint}>
+          {t('settings.modelCatalog.hint')}
+        </Text>
       </div>
 
       <Divider />

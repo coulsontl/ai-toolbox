@@ -8,6 +8,7 @@ import {
   type PresetModel,
 } from '@/constants/presetModels';
 import type { CodexCatalogModel } from '@/types/codex';
+import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import {
   CODEX_REASONING_LEVELS,
   CODEX_SUPPORTED_MODALITIES,
@@ -93,6 +94,7 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
 
   React.useEffect(() => {
     if (!open) {
+      setPresetsExpanded(false);
       return;
     }
     form.setFieldsValue({
@@ -246,35 +248,37 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
 
         {presetsExpanded && presetModels.length > 0 && (
           <Form.Item style={{ marginTop: -8 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-              {presetModels.map((preset) => (
-                <Tag
-                  key={`primary-${preset.id}`}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => applyPreset(preset)}
-                >
-                  {preset.name}
-                </Tag>
-              ))}
-            </div>
-            {otherPresetModels.length > 0 && (
-              <>
-                <Divider style={{ margin: '12px 0', fontSize: 12 }}>
-                  {t('codex.model.otherPresets')}
-                </Divider>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                  {otherPresetModels.map((preset) => (
-                    <Tag
-                      key={`other-${preset.id}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => applyPreset(preset)}
-                    >
-                      {preset.name}
-                    </Tag>
-                  ))}
-                </div>
-              </>
-            )}
+            <ModelPresetSearchPanel preferredNpm={presetNpmType} onSelect={applyPreset}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
+                {presetModels.map((preset) => (
+                  <Tag
+                    key={`primary-${preset.id}`}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => applyPreset(preset)}
+                  >
+                    {preset.name}
+                  </Tag>
+                ))}
+              </div>
+              {otherPresetModels.length > 0 && (
+                <>
+                  <Divider style={{ margin: '12px 0', fontSize: 12 }}>
+                    {t('codex.model.otherPresets')}
+                  </Divider>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
+                    {otherPresetModels.map((preset) => (
+                      <Tag
+                        key={`other-${preset.id}`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => applyPreset(preset)}
+                      >
+                        {preset.name}
+                      </Tag>
+                    ))}
+                  </div>
+                </>
+              )}
+            </ModelPresetSearchPanel>
           </Form.Item>
         )}
 

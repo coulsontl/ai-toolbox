@@ -45,6 +45,7 @@ import { TRAY_CONFIG_REFRESH_EVENT } from '@/constants/configEvents';
 import { findPresetModelById } from '@/constants/presetModels';
 import {
   buildFetchedPiModel,
+  buildPiModelFromPreset,
   piApiToSdkName,
 } from '../utils/piFetchedModels';
 import { PI_API_OPTIONS } from '../utils/piApiOptions';
@@ -106,8 +107,8 @@ import PiProviderFormModal, {
   type PiProviderDraft,
 } from '../components/PiProviderFormModal';
 import {
-  fetchRemotePresetModels,
   hasAllApiHubExtension,
+  refreshAllModelCatalogs,
   refreshTrayMenu,
 } from '@/services/appApi';
 import {
@@ -276,19 +277,51 @@ const sdkNameToPiApi = (sdkName?: string): string => {
 const buildPiModelFromOpenCodeModel = (
   modelId: string,
   model: OpenCodeModel,
+  providerNpm?: string,
 ): Record<string, unknown> => {
+  const id = model.id || modelId;
+  const matchedPreset = findPresetModelById(id, providerNpm);
+  const presetModel = matchedPreset
+    ? buildPiModelFromPreset(matchedPreset, id, model.name || id)
+    : undefined;
   const inputTypes = (model.modalities?.input ?? []).filter((inputType) => PI_INPUT_TYPES.has(inputType));
-  const thinkingLevelMap = buildPiThinkingLevelMapFromPreset(model.variants);
+  const hasSourceVariants = !!model.variants && Object.keys(model.variants).length > 0;
+  const thinkingLevelMap = hasSourceVariants
+    ? buildPiThinkingLevelMapFromPreset(model.variants)
+    : undefined;
+  const sourceCost = asRecord(model.cost);
+  const presetName = typeof presetModel?.name === 'string' ? presetModel.name : undefined;
 
-  return {
-    id: model.id || modelId,
-    name: model.name || modelId,
-    ...(typeof model.reasoning === 'boolean' ? { reasoning: model.reasoning } : {}),
-    ...(inputTypes.length > 0 ? { input: inputTypes } : {}),
-    ...(typeof model.limit?.context === 'number' ? { contextWindow: model.limit.context } : {}),
-    ...(typeof model.limit?.output === 'number' ? { maxTokens: model.limit.output } : {}),
-    ...(!isRecordEmpty(thinkingLevelMap) ? { thinkingLevelMap } : {}),
+  const merged: Record<string, unknown> = {
+    ...(presetModel ?? {}),
+    id,
+    name: model.name || presetName || modelId,
+    ...(typeof model.reasoning === 'boolean'
+      ? { reasoning: model.reasoning }
+      : presetModel?.reasoning !== undefined ? { reasoning: presetModel.reasoning } : {}),
+    ...(inputTypes.length > 0
+      ? { input: inputTypes }
+      : presetModel?.input !== undefined ? { input: presetModel.input } : {}),
+    ...(typeof model.limit?.context === 'number'
+      ? { contextWindow: model.limit.context }
+      : presetModel?.contextWindow !== undefined ? { contextWindow: presetModel.contextWindow } : {}),
+    ...(typeof model.limit?.output === 'number'
+      ? { maxTokens: model.limit.output }
+      : presetModel?.maxTokens !== undefined ? { maxTokens: presetModel.maxTokens } : {}),
+    ...(!isRecordEmpty(sourceCost)
+      ? { cost: sourceCost }
+      : presetModel?.cost !== undefined ? { cost: presetModel.cost } : {}),
   };
+
+  if (hasSourceVariants) {
+    if (thinkingLevelMap && !isRecordEmpty(thinkingLevelMap)) {
+      merged.thinkingLevelMap = thinkingLevelMap;
+    } else {
+      delete merged.thinkingLevelMap;
+    }
+  }
+
+  return merged;
 };
 
 const buildPiModelsProviderFromOpenCodeProvider = (
@@ -297,7 +330,7 @@ const buildPiModelsProviderFromOpenCodeProvider = (
   const options = provider.options ?? {};
   const headers = asStringRecord(options.headers);
   const models = Object.entries(provider.models || {}).map(([modelId, model]) =>
-    buildPiModelFromOpenCodeModel(modelId, model),
+    buildPiModelFromOpenCodeModel(modelId, model, provider.npm),
   );
 
   return {
@@ -1724,7 +1757,7 @@ const PiPage: React.FC = () => {
   const handleRefreshModelsCache = async () => {
     setRefreshingModels(true);
     try {
-      await fetchRemotePresetModels();
+      await refreshAllModelCatalogs();
       message.success(t('pi.modelsRefreshSuccess'));
     } catch (error) {
       console.error('Failed to refresh Pi preset models:', error);

@@ -111,8 +111,8 @@ import OmpProviderFormModal, {
   type OmpProviderDraft,
 } from '../components/OmpProviderFormModal';
 import {
-  fetchRemotePresetModels,
   hasAllApiHubExtension,
+  refreshAllModelCatalogs,
   refreshTrayMenu,
 } from '@/services/appApi';
 import {
@@ -269,19 +269,51 @@ const buildOmpModelFromOpenCodeModel = (
   modelId: string,
   model: OpenCodeModel,
   api?: string,
+  providerNpm?: string,
 ): Record<string, unknown> => {
+  const id = model.id || modelId;
+  const matchedPreset = findPresetModelById(id, providerNpm);
+  const presetModel = matchedPreset
+    ? buildFetchedOmpModel({ id, name: model.name }, matchedPreset, api)
+    : undefined;
   const inputTypes = (model.modalities?.input ?? []).filter((inputType) => PI_INPUT_TYPES.has(inputType));
-  const thinking = buildOmpThinkingFromPreset(model.variants, api);
+  const hasSourceVariants = !!model.variants && Object.keys(model.variants).length > 0;
+  const thinking = hasSourceVariants
+    ? buildOmpThinkingFromPreset(model.variants, api)
+    : undefined;
+  const sourceCost = asRecord(model.cost);
+  const presetName = typeof presetModel?.name === 'string' ? presetModel.name : undefined;
 
-  return {
-    id: model.id || modelId,
-    name: model.name || modelId,
-    ...(typeof model.reasoning === 'boolean' ? { reasoning: model.reasoning } : {}),
-    ...(inputTypes.length > 0 ? { input: inputTypes } : {}),
-    ...(typeof model.limit?.context === 'number' ? { contextWindow: model.limit.context } : {}),
-    ...(typeof model.limit?.output === 'number' ? { maxTokens: model.limit.output } : {}),
-    ...(thinking ? { thinking } : {}),
+  const merged: Record<string, unknown> = {
+    ...(presetModel ?? {}),
+    id,
+    name: model.name || presetName || modelId,
+    ...(typeof model.reasoning === 'boolean'
+      ? { reasoning: model.reasoning }
+      : presetModel?.reasoning !== undefined ? { reasoning: presetModel.reasoning } : {}),
+    ...(inputTypes.length > 0
+      ? { input: inputTypes }
+      : presetModel?.input !== undefined ? { input: presetModel.input } : {}),
+    ...(typeof model.limit?.context === 'number'
+      ? { contextWindow: model.limit.context }
+      : presetModel?.contextWindow !== undefined ? { contextWindow: presetModel.contextWindow } : {}),
+    ...(typeof model.limit?.output === 'number'
+      ? { maxTokens: model.limit.output }
+      : presetModel?.maxTokens !== undefined ? { maxTokens: presetModel.maxTokens } : {}),
+    ...(!isRecordEmpty(sourceCost)
+      ? { cost: sourceCost }
+      : presetModel?.cost !== undefined ? { cost: presetModel.cost } : {}),
   };
+
+  if (hasSourceVariants) {
+    if (thinking) {
+      merged.thinking = thinking;
+    } else {
+      delete merged.thinking;
+    }
+  }
+
+  return merged;
 };
 
 const buildOmpModelsProviderFromOpenCodeProvider = (
@@ -291,7 +323,7 @@ const buildOmpModelsProviderFromOpenCodeProvider = (
   const headers = asStringRecord(options.headers);
   const api = sdkNameToOmpApi(provider.npm);
   const models = Object.entries(provider.models || {}).map(([modelId, model]) =>
-    buildOmpModelFromOpenCodeModel(modelId, model, api),
+    buildOmpModelFromOpenCodeModel(modelId, model, api, provider.npm),
   );
 
   return {
@@ -1750,7 +1782,7 @@ const OhMyPiPage: React.FC = () => {
   const handleRefreshModelsCache = async () => {
     setRefreshingModels(true);
     try {
-      await fetchRemotePresetModels();
+      await refreshAllModelCatalogs();
       message.success(t('ohMyPi.modelsRefreshSuccess'));
     } catch (error) {
       console.error('Failed to refresh Pi preset models:', error);

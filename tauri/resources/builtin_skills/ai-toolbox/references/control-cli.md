@@ -451,7 +451,18 @@ aitoolbox privacy settings [--json-body <path|->]
 - `privacy settings --json-body` 是 PUT 局部更新（L1 `privacy.settings.update`）：只更新提交的顶层字段；`rules` / `actions` / `model` / `model_scores` 这些对象是整体替换，不是深合并。`route_to` 省略表示保留、`null` 表示清空、字符串表示设置。未知顶层字段、空对象或校验失败（如非法正则、规则 id 重复，错误码以 `privacy_` 开头）返回 400；嵌套对象内部的未知键按 serde 语义被忽略，不会单独报错。授权通过后后端从最新记录起只更新提交的字段，审批等待期间其它设置写入不会被回退。
 - 三类设置的写操作都受 `read_only` 约束：只读模式下直接 403，CLI 退出码 4。
 
-### 2.13 数据源读取器（`reader`）
+### 2.13 模型目录（`catalog`）
+
+```bash
+aitoolbox catalog status
+aitoolbox catalog sync
+```
+
+- `catalog status`（L0 只读，`GET /v1/catalog/status`）查看当前生效的 `models.dev` 动态目录状态，不触发授权弹窗也不联网。返回字段：`source`（`cache` 表示已缓存远端目录，`bundled` 表示回退到应用内置目录）、`updatedAt`（ISO 时间戳，未缓存时为 `null`）、`providerCount` 与 `modelCount`（去重后的模型数）。人类输出在 `updatedAt` 为空时显示 `never`。
+- `catalog sync`（L1，`catalog.sync`，`POST /v1/catalog/sync`）热刷新 L2 `models.dev` 动态目录：后端写入有效缓存后立即失效并重建预设运行时索引（L1 精校预设优先，L2 目录只用于 L1 未声明的模型）；返回同步后的轻量状态摘要（字段同 `catalog status`），不包含全量 `models` 列表。请求体必须是 `{}` 或空/`null`，出现任何顶层字段或非对象值在授权前返回 400；`read_only` 模式返回 403 `read_only`。
+- 动态目录与全局 `model_pricing` 解耦：`catalog sync` 不会修改或覆盖 L1 精校预设（`preset_models.json`）与 `model_pricing` 价格表；导入 CC Switch / DeepLink / OpenCode 供应商及拉取模型时，仍按模型 ID 从目录自动补齐能力预设。
+
+### 2.14 数据源读取器（`reader`）
 
 只读数据源读取器是插件包声明的短命串行 worker（协议 v1，支持 `node` / `bun` / `binary` 三种运行时），用于把某个 CLI 的本地会话或标签目录交给插件读取。**插件的启用状态就是唯一开关**：启用插件的 reader 在其 `supports[].tools` 中精确声明的每个 `(toolKey, sourceKind)` 自动生效；禁用插件即恢复宿主内置读取器。没有单独的绑定记录，也不需要（也不存在）绑定命令。
 
@@ -572,6 +583,8 @@ GET    /v1/settings
 PUT    /v1/settings
 GET    /v1/privacy/settings
 PUT    /v1/privacy/settings
+GET    /v1/catalog/status
+POST   /v1/catalog/sync
 GET    /v1/plugins/providers
 GET    /v1/plugins/test-runs?kind=...&target=...&model=...&success=...&limit=...
 GET    /v1/plugins/providers/:provider/options

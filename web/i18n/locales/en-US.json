@@ -2132,6 +2132,20 @@
       "loadFailed": "Failed to load local control settings: {{error}}",
       "saveFailed": "Failed to save local control settings: {{error}}",
       "saved": "Local control settings saved"
+    },
+    "modelCatalog": {
+      "title": "Model Catalog (models.dev)",
+      "refreshNow": "Update Now",
+      "refreshing": "Updating...",
+      "source": "Source & Size",
+      "sourceCache": "Cached",
+      "sourceBundled": "Bundled",
+      "scale": "{{providerCount}} providers · {{modelCount}} models",
+      "lastUpdated": "Last Updated",
+      "neverSynced": "Not synced yet (using bundled catalog)",
+      "hint": "Model catalog data comes from models.dev. It updates independently of the app and is used for model presets and automatic matching on third-party imports.",
+      "refreshSuccess": "Model catalog updated: {{providerCount}} providers, {{modelCount}} models",
+      "refreshFailed": "Failed to update model catalog: {{reason}}"
     }
   },
   "theme": {
@@ -2466,7 +2480,11 @@
       "toggleEnabled": "Enable or disable model {{name}}",
       "thinkingLevel": "Thinking Level",
       "thinkingLevelPlaceholder": "Empty inherits the global default",
-      "ompThinkingHint": "OMP model thinking structure: efforts is the supported level list (minimal/low/medium/high/xhigh/max), defaultLevel is the default level."
+      "ompThinkingHint": "OMP model thinking structure: efforts is the supported level list (minimal/low/medium/high/xhigh/max), defaultLevel is the default level.",
+      "presetSearchPlaceholder": "Search full model catalog (incl. models.dev)...",
+      "presetSearchEmpty": "No matching models found",
+      "presetProvider": "Provider: {{provider}}",
+      "presetContextLimit": "Context limit: {{limit}}"
     },
     "official": {
       "models": "Official Models",

@@ -20,9 +20,12 @@ import {
   installUpdate,
   loadCachedPresetModels,
   fetchRemotePresetModels,
+  loadCachedModelsDevCatalog,
+  refreshModelsDevCatalog,
   loadCachedGatewayProviderProfiles,
   fetchRemoteGatewayProviderProfiles,
   syncRemoteModelPricingInBackground,
+  type ModelsDevCatalogPayload,
   type UpdateInfo,
 } from '@/services';
 import { restartApp } from '@/services/settingsApi';
@@ -36,6 +39,19 @@ interface ProvidersProps {
 const antdLocales = {
   'zh-CN': zhCN,
   'en-US': enUS,
+};
+
+const MODELS_DEV_CATALOG_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+const isModelsDevCatalogStale = (payload: ModelsDevCatalogPayload | null): boolean => {
+  if (!payload || payload.status.source === 'bundled' || !payload.status.updatedAt) {
+    return true;
+  }
+  const updatedAtMs = Date.parse(payload.status.updatedAt);
+  if (!Number.isFinite(updatedAtMs)) {
+    return true;
+  }
+  return Date.now() - updatedAtMs > MODELS_DEV_CATALOG_MAX_AGE_MS;
 };
 
 /**
@@ -306,8 +322,14 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
       await initTheme();
       // Load preset models: local cache first (fast), then remote (background)
       await loadCachedPresetModels();
+      const cachedModelsDevCatalog = await loadCachedModelsDevCatalog();
       await loadCachedGatewayProviderProfiles();
       fetchRemotePresetModels();
+      if (isModelsDevCatalogStale(cachedModelsDevCatalog)) {
+        refreshModelsDevCatalog().catch((error) => {
+          console.warn('[ModelsDevCatalog] Background refresh failed:', error);
+        });
+      }
       fetchRemoteGatewayProviderProfiles();
       syncRemoteModelPricingInBackground();
     };

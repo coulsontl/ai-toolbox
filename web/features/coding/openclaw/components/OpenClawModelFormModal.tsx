@@ -10,6 +10,7 @@ import {
   type PresetModel,
 } from '@/constants/presetModels';
 import JsonEditor from '@/components/common/JsonEditor';
+import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import type { OpenClawModel } from '@/types/openclaw';
 
 import {
@@ -149,6 +150,10 @@ const OpenClawModelFormModal: React.FC<Props> = ({
   }, [editingModel]);
 
   React.useEffect(() => {
+    if (!modalOpen) {
+      setPresetsExpanded(false);
+      return;
+    }
     if (modalOpen) {
       if (editingModel) {
         form.setFieldsValue({
@@ -268,24 +273,10 @@ const OpenClawModelFormModal: React.FC<Props> = ({
 
         {presetsExpanded && (
           <Form.Item style={{ marginTop: -8 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {(presetModels.length > 0 ? presetModels : allPresetModels).map((preset) => (
-                <Tag
-                  key={preset.id}
-                  style={{ cursor: 'pointer', transition: 'all 0.2s' }}
-                  onClick={() => handlePresetSelect(preset)}
-                >
-                  {preset.name}
-                </Tag>
-              ))}
-            </div>
-            {otherPresetModels.length > 0 && (
-              <>
-                <Divider style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
-                  {t('openclaw.providers.otherPresets')}
-                </Divider>
+            <ModelPresetSearchPanel preferredNpm={npmType} onSelect={handlePresetSelect}>
+              <div style={{ maxHeight: 200, overflowY: 'auto', paddingRight: 4 }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {otherPresetModels.map((preset) => (
+                  {(presetModels.length > 0 ? presetModels : allPresetModels).map((preset) => (
                     <Tag
                       key={preset.id}
                       style={{ cursor: 'pointer', transition: 'all 0.2s' }}
@@ -295,8 +286,26 @@ const OpenClawModelFormModal: React.FC<Props> = ({
                     </Tag>
                   ))}
                 </div>
-              </>
-            )}
+                {otherPresetModels.length > 0 && (
+                  <>
+                    <Divider style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                      {t('openclaw.providers.otherPresets')}
+                    </Divider>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      {otherPresetModels.map((preset) => (
+                        <Tag
+                          key={preset.id}
+                          style={{ cursor: 'pointer', transition: 'all 0.2s' }}
+                          onClick={() => handlePresetSelect(preset)}
+                        >
+                          {preset.name}
+                        </Tag>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </ModelPresetSearchPanel>
           </Form.Item>
         )}
 

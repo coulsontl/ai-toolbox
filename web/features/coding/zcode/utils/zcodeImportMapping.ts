@@ -1,8 +1,59 @@
 import type { CcSwitchProviderCandidate } from '@/services/ccSwitchApi';
 import type { OpenCodeAllApiHubProvider } from '@/services/opencodeApi';
 import type { ZcodeSettingsConfig } from '@/types/zcode';
+import { findPresetModelById } from '../../../../constants/presetModels.ts';
 
+import { buildZcodeModelRowFromPreset, preferredPresetNpmTypes } from './zcodeModelFields.ts';
 import { buildZcodeProviderId } from './zcodeSettingsConfig.ts';
+
+/** Env keys CC Switch Claude providers use to configure models. */
+const CC_SWITCH_MODEL_ENV_KEYS = [
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'CLAUDE_CODE_SUBAGENT_MODEL',
+  'ANTHROPIC_CUSTOM_MODEL_OPTION',
+];
+
+/** Claude context markers such as `[1m]` / `[200k]` are not part of the preset id. */
+const CLAUDE_CONTEXT_MARKER_RE = /\s*\[(?:1m|200k)\]$/i;
+
+/**
+ * Looks up the preset for a CC Switch model id. A configured id may carry a
+ * Claude context marker (`claude-sonnet-4-6[1m]`); the marker is stripped only
+ * for the preset lookup so the stored row keeps the original id.
+ */
+function findCcSwitchPresetModel(modelId: string, preferredNpm?: string) {
+  const directMatch = findPresetModelById(modelId, preferredNpm);
+  if (directMatch) {
+    return directMatch;
+  }
+  const strippedModelId = modelId.replace(CLAUDE_CONTEXT_MARKER_RE, '').trim();
+  if (!strippedModelId || strippedModelId === modelId) {
+    return undefined;
+  }
+  return findPresetModelById(strippedModelId, preferredNpm);
+}
+
+/** Collect every configured model id from the candidate env (order preserved, trimmed). */
+function collectEnvModelIds(env: Record<string, unknown>): string[] {
+  const seen = new Set<string>();
+  const modelIds: string[] = [];
+  for (const key of CC_SWITCH_MODEL_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    const modelId = value.trim();
+    if (!modelId || seen.has(modelId)) {
+      continue;
+    }
+    seen.add(modelId);
+    modelIds.push(modelId);
+  }
+  return modelIds;
+}
 
 /**
  * A provider pulled from an external source, reduced to what ZCode stores.
@@ -18,6 +69,8 @@ export interface ZcodeImportedProvider {
   baseUrl?: string;
   apiKey?: string;
   notes?: string;
+  /** Model ids configured by the source, in order (CC Switch Claude env). */
+  modelIds?: string[];
 }
 
 /**
@@ -49,6 +102,8 @@ export function extractZcodeProviderFromCcSwitch(
     return null;
   }
 
+  const modelIds = collectEnvModelIds(env);
+
   return {
     name: candidate.name,
     // CC Switch only stores Claude-shaped providers, and its blob carries no
@@ -57,6 +112,7 @@ export function extractZcodeProviderFromCcSwitch(
     baseUrl,
     apiKey,
     notes: candidate.notes,
+    ...(modelIds.length > 0 ? { modelIds } : {}),
   };
 }
 
@@ -95,6 +151,17 @@ export function extractZcodeProviderFromAllApiHub(
  * rows whose settings predate this.
  */
 export function buildZcodeSettingsConfigFromImport(imported: ZcodeImportedProvider): string {
+  const preferredNpmType = preferredPresetNpmTypes(imported.apiType)[0];
+  const models = (imported.modelIds ?? []).map((modelId, index) => ({
+    ...buildZcodeModelRowFromPreset(
+      modelId,
+      'smart',
+      findCcSwitchPresetModel(modelId, preferredNpmType),
+    ),
+    // The first row becomes the provider default so the imported provider is
+    // immediately usable (same rule as the model form).
+    isDefault: index === 0,
+  }));
   const settings: ZcodeSettingsConfig = {
     providerId: buildZcodeProviderId(imported.name),
     providerName: imported.name,
@@ -108,7 +175,7 @@ export function buildZcodeSettingsConfigFromImport(imported: ZcodeImportedProvid
         ...(imported.baseUrl ? { baseUrl: imported.baseUrl } : {}),
       },
     },
-    models: [],
+    models,
   };
 
   return JSON.stringify(settings);

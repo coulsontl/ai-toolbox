@@ -7,8 +7,8 @@
 
 ## Source of Truth
 
-- `preset_models.json` 是预设模型默认数据的源码来源。`tauri/src/coding/preset_models.rs` 通过 `include_str!` 在编译期嵌入它；应用启动后前端先读 app data 里的缓存，再回退到这里的 bundled defaults，随后后台拉远端最新版本更新内存和缓存。
-- `models.dev.json` 是 OpenCode 免费/官方模型默认数据的源码来源。`tauri/src/coding/open_code/free_models.rs` 同样通过 `include_str!` 在编译期嵌入它；运行时 app data 里的 `models.dev.json` 只是缓存，不是本仓编辑入口。
+- `preset_models.json` 是预设模型默认数据（L1 curated）的源码来源。`tauri/src/coding/preset_models.rs` 通过 `include_str!` 在编译期嵌入它；应用启动后前端先读 app data 里的缓存，再回退到这里的 bundled defaults，随后后台拉远端最新版本更新内存和缓存。后端运行期索引同样按「合法 app data 缓存优先，否则 bundled defaults」加载，并保留文件分组与数组顺序。
+- `models.dev.json` 是 L2 models.dev catalog 的 bundled 默认数据来源（与 Kimi provider catalog add 同源）。`tauri/src/coding/open_code/free_models.rs` 通过 `include_str!` 在编译期嵌入它；运行时 app data 里的 `models.dev.json` 是唯一的磁盘缓存（写入有效 `providers` 对象与 `updated_at`），不是本仓编辑入口。`load_effective_models_dev_catalog()` 优先返回合法缓存（`source="cache"`），否则回退 bundled（`source="bundled"`, `updated_at=None`）；`refresh_models_dev_catalog` / `fetch_and_update_all_providers` 写缓存成功后会同时失效 `preset_models` 运行时索引与 Kimi catalog index，下一次查询即读取新数据，不要另建第二份 models.dev 缓存文件。
 - `model_pricing.json` 是 Gateway 官方模型定价默认数据的源码来源。`tauri/src/db/model_pricing_seed.rs` 通过 `include_str!` 编译期嵌入它，并在 SQLite migration 后用 `INSERT OR IGNORE` 增量补齐 `model_pricing` 表。
 - `gateway_provider_profiles.json` 是 Gateway 内置供应商 endpoint 默认数据的源码来源。`tauri/src/coding/proxy_gateway/provider_profiles.rs` 通过 `include_str!` 编译期嵌入它；运行时 app data 里的同名文件是远端刷新缓存，用于前端启动后动态更新供应商列表、API 格式和 Base URL。
 - `dsh_builtin_models.json` 是 dsh（DeepSeek Harness）内置渠道默认模型的源码来源。`tauri/src/coding/dsh/builtin_models.rs` 通过 `include_str!` 编译期嵌入它。它是**已安装 `@earendil-works/pi-ai` catalog 投影到 dsh `llm-pi-ai` route model profile schema** 的结果（键：`id`/`name`/`api`/`baseURL`/`contextWindow`/`maxTokens`/`reasoning`/`input`/`reasoningEfforts`/`compat`），用来在 dsh 运行时不在场时也能展示与编辑该渠道的默认模型。上游 `thinkingLevelMap` 中值为 `null` 的档位在本文件里**不写键**（缺失即表示不支持）。当前包含 `deepseek` 与 `google`（Gemini 官方渠道）两组；新增厂商时只从已安装 pi-ai 包实际提取，不要凭记忆补。
@@ -76,9 +76,10 @@ sequenceDiagram
 
 ## 跨模块依赖
 
-- `tauri/src/coding/preset_models.rs` 依赖 `preset_models.json` 作为编译期默认数据，并向前端暴露加载缓存与远端刷新命令。
-- `tauri/src/coding/codex/commands.rs` 通过 `coding::preset_models::display_name_for_model_id` 用 bundled 预设的 `id -> name` 生成 Codex model catalog 的 `display_name` 回退（显式 `displayName` → 预设名称 → 原始 id）。该查询只读编译期 bundled 文件，不读 app data 缓存，保证 catalog 生成确定且离线可用；重复 id 按 JSON 分组顺序取先出现的 name。
-- `tauri/src/coding/open_code/free_models.rs` 依赖 `models.dev.json` 作为 OpenCode 默认模型数据。
+- `tauri/src/coding/preset_models.rs` 依赖 `preset_models.json` 作为 L1 编译期默认数据，并向全局模型查询提供 L1+L2 热刷新运行时索引（L1 curated 优先且不向 L2 穿透：L1 已声明但缺失的字段仍返回空，不会借用 models.dev；只有 L1 不存在的 id 才按 preferred npm → 官方 provider 白名单 → 完整度回退到 L2 models.dev catalog）。它向前端暴露加载缓存、远端刷新以及 `get_models_dev_catalog_status` / `load_models_dev_catalog_presets` / `refresh_models_dev_catalog` 命令；远端缓存刷新后必须调用 `invalidate_runtime_indexes()`。
+- `tauri/src/coding/codex/commands.rs` 通过 `coding::preset_models::display_name_for_model_id` 生成 Codex model catalog 的 `display_name` 回退（显式 `displayName` → 预设名称 → 原始 id）。该查询读取同一份热刷新有效索引（L1 curated 优先，L1 缺失字段不穿透，未知 id 才回退 L2 models.dev）；重复 id 在 L1 按 JSON 分组顺序取先出现的 name，在 L2 按 preferred npm / 官方 provider 顺序 / 完整度选取 canonical 条目。
+- `tauri/src/coding/open_code/free_models.rs` 依赖 `models.dev.json` 作为 OpenCode 默认模型数据与 L2 有效 catalog 来源（`load_effective_models_dev_catalog`、`refresh_models_dev_catalog_cache`）。app data `models.dev.json` 是唯一磁盘缓存；缓存刷新成功必须同时失效 preset 运行时索引与 Kimi catalog index。
+- `tauri/src/coding/kimi/preset_models.rs` 的 base-url 预设匹配同样读取有效 models.dev catalog，并使用可热失效的解析索引。
 - `tauri/src/db/model_pricing_seed.rs` 依赖 `model_pricing.json` 作为 Gateway 官方模型定价默认数据；运行时远端同步只增量插入缺失行，不覆盖用户已有价格。
 - `tauri/src/coding/dsh/builtin_models.rs` 依赖 `dsh_builtin_models.json`，`tauri/src/coding/dsh/provider_catalog.rs` 依赖 `dsh_provider_catalog.json`。前端不直接读这两个文件，只消费 `read_dsh_runtime_config` 返回的 `builtinProviders` / `catalogApi` / `catalogBaseUrl` 与内置模型目录。
 - `web/app/providers.tsx` 在启动时先加载 preset models / Gateway provider profiles 本地缓存，再异步拉远端并更新前端内存态。

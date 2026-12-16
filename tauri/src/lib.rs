@@ -2711,6 +2711,9 @@ pub fn run() {
             // Preset Models
             coding::preset_models::fetch_remote_preset_models,
             coding::preset_models::load_cached_preset_models,
+            coding::preset_models::get_models_dev_catalog_status,
+            coding::preset_models::load_models_dev_catalog_presets,
+            coding::preset_models::refresh_models_dev_catalog,
             // Gateway Provider Profiles
             coding::proxy_gateway::provider_profiles::fetch_remote_gateway_provider_profiles,
             coding::proxy_gateway::provider_profiles::load_cached_gateway_provider_profiles,

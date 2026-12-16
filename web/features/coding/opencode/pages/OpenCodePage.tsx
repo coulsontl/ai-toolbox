@@ -41,7 +41,7 @@ import { useProviderSharing } from '@/features/coding/shared/providerShare';
 import { readOpenCodeConfigWithResult, saveOpenCodeConfig, getOpenCodeConfigPathInfo, getOpenCodeV2ConfigMode, setOpenCodeV2ConfigMode, getOpenCodeUnifiedModels, getOpenCodeAuthProviders, getOpenCodeAuthConfigPath, getOpenCodePreview, saveOpenCodeAuthConfig, listFavoriteProviders, upsertFavoriteProvider, deleteFavoriteProvider, buildModelVariantsMap, getOpenCodeFreeModels, type ConfigPathInfo, type UnifiedModelOption, type GetAuthProvidersResponse, type OpenCodeFavoriteProvider, type OpenCodeDiagnosticsConfig, type OpenCodePreviewData, type ReadConfigResult } from '@/services/opencodeApi';
 import { listOhMyOpenAgentConfigs, applyOhMyOpenAgentConfig } from '@/services/ohMyOpenAgentApi';
 import { listOhMyOpenCodeSlimConfigs } from '@/services/ohMyOpenCodeSlimApi';
-import { refreshTrayMenu, fetchRemotePresetModels, hasAllApiHubExtension } from '@/services/appApi';
+import { refreshTrayMenu, fetchRemotePresetModels, loadCachedModelsDevCatalog, hasAllApiHubExtension } from '@/services/appApi';
 import type { OpenCodeConfig, OpenCodeModel, OpenCodeModelVariant, OpenCodePluginEntry, OpenCodeProvider, OpenCodeRuntimeRestartMode } from '@/types/opencode';
 import {
   PRESET_MODELS,
@@ -63,6 +63,9 @@ import AllApiHubIcon from '@/components/common/AllApiHubIcon';
 import { hasCompleteModelLimitPair } from '@/utils/modelLimits';
 import { normalizeVariantsForProviderNpm } from '@/utils/openCodeVariantCompat';
 import ImportFromAllApiHubModal from '../components/ImportFromAllApiHubModal';
+import ImportFromCcSwitchModal from '@/features/coding/shared/ccSwitch/ImportFromCcSwitchModal';
+import { hasCcSwitchDb, type CcSwitchProviderCandidate } from '@/services/ccSwitchApi';
+import { extractOpenCodeProviderFromCcSwitch } from '../utils/importMapping';
 import type { FetchModelsApplyResult, FetchedModel } from '@/components/common/FetchModelsModal/types';
 import PluginSettings from '../components/PluginSettings';
 import ConfigPathModal from '../components/ConfigPathModal';
@@ -376,6 +379,8 @@ const OpenCodePage: React.FC = () => {
   const [importModalOpen, setImportModalOpen] = React.useState(false);
   const [allApiHubImportModalOpen, setAllApiHubImportModalOpen] = React.useState(false);
   const [allApiHubAvailable, setAllApiHubAvailable] = React.useState(false);
+  const [ccSwitchImportModalOpen, setCcSwitchImportModalOpen] = React.useState(false);
+  const [ccSwitchAvailable, setCcSwitchAvailable] = React.useState(false);
 
   const [favoriteProviders, setFavoriteProviders] = React.useState<OpenCodeFavoriteProvider[]>([]);
   const [batchDeleteProviderId, setBatchDeleteProviderId] = React.useState<string | null>(null);
@@ -562,6 +567,15 @@ const OpenCodePage: React.FC = () => {
     };
 
     checkAllApiHubAvailability();
+    const checkCcSwitchAvailability = async () => {
+      try {
+        setCcSwitchAvailable(await hasCcSwitchDb());
+      } catch (error) {
+        console.error('Failed to check CC Switch availability:', error);
+        setCcSwitchAvailable(false);
+      }
+    };
+    checkCcSwitchAvailability();
     // Biome: make the dependency explicit
     void openCodeConfigRefreshKey;
   }, [openCodeConfigRefreshKey]);
@@ -1103,13 +1117,18 @@ const OpenCodePage: React.FC = () => {
     setRefreshingModels(true);
     try {
       await getOpenCodeFreeModels(true);
+      // The backend refresh above already updated models.dev.json and rebuilt its
+      // index. Re-reading the cached catalog syncs the frontend in-memory copy
+      // without a second network request; curated presets refresh in parallel.
+      await Promise.all([
+        loadCachedModelsDevCatalog(),
+        fetchRemotePresetModels(),
+      ]);
       const models = await getOpenCodeUnifiedModels();
       setUnifiedModels(models);
       const authData = await getOpenCodeAuthProviders();
       setAuthProvidersData(authData);
       await refreshTrayMenu();
-      // Also refresh remote preset models
-      fetchRemotePresetModels();
       lastModelsRefreshTimeRef.current = now;
       message.success(t('opencode.modelsRefreshSuccess'));
     } catch (error) {
@@ -1727,6 +1746,39 @@ const OpenCodePage: React.FC = () => {
 
     setAllApiHubImportModalOpen(false);
     message.success(t('opencode.provider.importSuccess', { count: providers.length }));
+    await refreshTrayMenu();
+    incrementOpenCodeConfigRefresh();
+  };
+
+  const handleImportFromCcSwitch = async (imported: CcSwitchProviderCandidate[]) => {
+    if (!config) return;
+
+    const newProviders = { ...config.provider };
+    let importedCount = 0;
+    imported.forEach((candidate) => {
+      if (newProviders[candidate.providerId]) {
+        return;
+      }
+      const provider = extractOpenCodeProviderFromCcSwitch(candidate);
+      if (!provider) {
+        return;
+      }
+      newProviders[candidate.providerId] = provider;
+      importedCount += 1;
+    });
+
+    if (importedCount === 0) {
+      setCcSwitchImportModalOpen(false);
+      return;
+    }
+
+    await doSaveConfig({
+      ...config,
+      provider: newProviders,
+    });
+
+    setCcSwitchImportModalOpen(false);
+    message.success(t('common.ccSwitch.importSuccess', { count: importedCount }));
     await refreshTrayMenu();
     incrementOpenCodeConfigRefresh();
   };
@@ -2682,6 +2734,15 @@ const OpenCodePage: React.FC = () => {
                         {t('opencode.provider.importAllApiHub')}
                       </Button>
                     )}
+                    {ccSwitchAvailable && (
+                      <Button
+                        type="dashed"
+                        icon={<ImportOutlined />}
+                        onClick={() => setCcSwitchImportModalOpen(true)}
+                      >
+                        {t('common.ccSwitch.importFromCcSwitch')}
+                      </Button>
+                    )}
                   </Space>
                 )}
               >
@@ -2999,6 +3060,16 @@ const OpenCodePage: React.FC = () => {
                 onClose={() => setAllApiHubImportModalOpen(false)}
                 onImport={handleImportAllApiHubProviders}
                 existingProviderIds={existingProviderIds}
+              />
+            )}
+
+            {ccSwitchAvailable && (
+              <ImportFromCcSwitchModal
+                open={ccSwitchImportModalOpen}
+                appType="opencode"
+                existingProviderIds={existingProviderIds}
+                onClose={() => setCcSwitchImportModalOpen(false)}
+                onImport={handleImportFromCcSwitch}
               />
             )}
 

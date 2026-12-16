@@ -1,6 +1,6 @@
-import type { FetchedModel } from '../../../../components/common/FetchModelsModal/types';
-import type { PresetModel } from '../../../../constants/presetModels';
-import { buildPiThinkingLevelMapFromPreset } from '@/utils/piModelMetadata';
+import type { FetchedModel } from '../../../../components/common/FetchModelsModal/types.ts';
+import type { PresetModel } from '../../../../constants/presetModels.ts';
+import { buildPiThinkingLevelMapFromPreset } from '../../../../utils/piModelMetadata.ts';
 
 /**
  * Map a dsh provider api string to a preset SDK npm group so the shared

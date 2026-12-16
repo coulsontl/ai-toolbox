@@ -16,6 +16,7 @@ import {
 } from '@/features/coding/shared/modelFormLayout';
 import modelFormStyles from '../../../features/coding/shared/modelFormLayout.module.less';
 import JsonEditor from '@/components/common/JsonEditor';
+import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import {
   PRESET_MODELS,
   getPresetModelsVersion,
@@ -433,6 +434,10 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   ]);
 
   React.useEffect(() => {
+    if (!open) {
+      setPresetsExpanded(false);
+      return;
+    }
     if (open) {
       if (initialValues) {
         form.setFieldsValue({
@@ -997,30 +1002,13 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
 
         {presetsExpanded && presetModels.length > 0 && (
           <Form.Item style={{ marginTop: -8 }}>
-            {/* Capped and scrollable: the catalogue is over 100 entries, and
-                letting it run the full height pushed every other field below the
-                fold. */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 168, overflowY: 'auto', paddingRight: 4 }}>
-              {presetModels.map((preset) => (
-                <Tag
-                  key={preset.id}
-                  style={{
-                    cursor: 'pointer',
-                    transition: 'all 0.2s',
-                  }}
-                  onClick={() => handlePresetSelect(preset)}
-                >
-                  {preset.name}
-                </Tag>
-              ))}
-            </div>
-            {otherPresetModels.length > 0 && (
-              <>
-                <Divider style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
-                  {t('common.model.otherPresets')}
-                </Divider>
+            <ModelPresetSearchPanel preferredNpm={npmType} onSelect={handlePresetSelect}>
+              {/* Capped and scrollable: the catalogue is over 100 entries, and
+                  letting it run the full height pushed every other field below the
+                  fold. */}
+              <div style={{ maxHeight: 200, overflowY: 'auto', paddingRight: 4 }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {otherPresetModels.map((preset) => (
+                  {presetModels.map((preset) => (
                     <Tag
                       key={preset.id}
                       style={{
@@ -1033,8 +1021,29 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                     </Tag>
                   ))}
                 </div>
-              </>
-            )}
+                {otherPresetModels.length > 0 && (
+                  <>
+                    <Divider style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                      {t('common.model.otherPresets')}
+                    </Divider>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      {otherPresetModels.map((preset) => (
+                        <Tag
+                          key={preset.id}
+                          style={{
+                            cursor: 'pointer',
+                            transition: 'all 0.2s',
+                          }}
+                          onClick={() => handlePresetSelect(preset)}
+                        >
+                          {preset.name}
+                        </Tag>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </ModelPresetSearchPanel>
           </Form.Item>
         )}
 

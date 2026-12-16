@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod error;
 pub mod redact;
 pub mod routes;
+pub mod routes_catalog;
 pub mod routes_cli;
 pub mod routes_gateway;
 pub mod routes_plugins;

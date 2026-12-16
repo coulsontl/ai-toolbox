@@ -3,8 +3,10 @@ import { Modal, Checkbox, Button, Empty, Spin, Typography, Tag, message } from '
 import { CloudServerOutlined, AppstoreOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { readCurrentOpenCodeProviders } from '@/services/opencodeApi';
+import { findPresetModelById } from '@/constants/presetModels';
 import type { OpenCodeProvider } from '@/types/opencode';
 import type { OpenClawProviderConfig, OpenClawModel } from '@/types/openclaw';
+import { buildOpenClawModelFromPreset } from '../utils/openClawFetchedModels';
 import styles from './ImportFromOpenCodeModal.module.less';
 
 const { Text } = Typography;
@@ -45,13 +47,35 @@ function convertProvider(
   const models: OpenClawModel[] = [];
   if (oc.models) {
     for (const [modelId, modelCfg] of Object.entries(oc.models)) {
-      models.push({
-        id: modelId,
-        name: modelCfg.name || undefined,
-        contextWindow: modelCfg.limit?.context,
-        maxTokens: modelCfg.limit?.output,
-        reasoning: modelCfg.reasoning || undefined,
-      });
+      const matchedPreset = findPresetModelById(modelId, oc.npm);
+      const presetModel = matchedPreset
+        ? buildOpenClawModelFromPreset(matchedPreset, modelId, modelCfg.name || modelId)
+        : undefined;
+      const model: OpenClawModel = presetModel
+        ? { ...presetModel }
+        : {
+            id: modelId,
+            name: modelCfg.name || undefined,
+            contextWindow: modelCfg.limit?.context,
+            maxTokens: modelCfg.limit?.output,
+            reasoning: modelCfg.reasoning || undefined,
+          };
+      if (modelCfg.name?.trim()) {
+        model.name = modelCfg.name;
+      }
+      if (typeof modelCfg.limit?.context === 'number') {
+        model.contextWindow = modelCfg.limit.context;
+      }
+      if (typeof modelCfg.limit?.output === 'number') {
+        model.maxTokens = modelCfg.limit.output;
+      }
+      if (typeof modelCfg.reasoning === 'boolean') {
+        model.reasoning = modelCfg.reasoning;
+      }
+      if (Array.isArray(modelCfg.modalities?.input) && modelCfg.modalities.input.length > 0) {
+        model.input = modelCfg.modalities.input;
+      }
+      models.push(model);
     }
   }
 

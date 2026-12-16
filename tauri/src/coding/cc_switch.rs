@@ -517,6 +517,180 @@ fn extract_gemini_candidate(
     })
 }
 
+const OPENCODE_PROVIDER_KEEP_FIELDS: &[&str] = &[
+    "npm",
+    "name",
+    "options",
+    "models",
+    "whitelist",
+    "blacklist",
+    "api",
+    "env",
+    "id",
+];
+
+const OPENCLAW_PROVIDER_KEEP_FIELDS: &[&str] = &[
+    "baseUrl",
+    "apiKey",
+    "api",
+    "models",
+    "headers",
+];
+
+fn raw_category_matches(category: Option<&str>, targets: &[&str]) -> bool {
+    category
+        .map(str::trim)
+        .map(|value| {
+            targets
+                .iter()
+                .any(|target| value.eq_ignore_ascii_case(target))
+        })
+        .unwrap_or(false)
+}
+
+fn non_empty_json_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn truncate_model_preview(model_ids: Vec<String>) -> Option<String> {
+    let total = model_ids.len();
+    if total == 0 {
+        return None;
+    }
+    let preview = model_ids
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(if total > 3 {
+        format!("{preview}...")
+    } else {
+        preview
+    })
+}
+
+fn retain_provider_fields(settings: &Map<String, Value>, keep_fields: &[&str]) -> Value {
+    let mut filtered = Map::new();
+    for (key, value) in settings {
+        if keep_fields.contains(&key.as_str()) {
+            filtered.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(filtered)
+}
+
+fn extract_opencode_candidate(
+    raw_id: &str,
+    name: &str,
+    category: Option<&str>,
+    settings: &Value,
+    website_url: Option<String>,
+    notes: Option<String>,
+    icon: Option<String>,
+    icon_color: Option<String>,
+) -> Option<CcSwitchProviderCandidate> {
+    if raw_category_matches(category, &["omo", "omo-slim"]) {
+        return None;
+    }
+    let normalized = normalize_category(category);
+    let settings_obj = settings.as_object()?;
+    let options = settings_obj.get("options").and_then(Value::as_object);
+    let base_url = non_empty_json_string(options.and_then(|opts| opts.get("baseURL")));
+    let has_api_key = non_empty_json_string(options.and_then(|opts| opts.get("apiKey"))).is_some()
+        || non_empty_json_string(options.and_then(|opts| opts.get("authToken"))).is_some();
+    let model_ids = settings_obj
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|models| {
+            models
+                .keys()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| key.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let model_preview = truncate_model_preview(model_ids);
+    let source_id = source_provider_id("opencode", raw_id);
+
+    Some(CcSwitchProviderCandidate {
+        provider_id: raw_id.to_string(),
+        raw_id: raw_id.to_string(),
+        name: name.to_string(),
+        app_type: "opencode".to_string(),
+        category: category.map(|s| s.to_string()),
+        normalized_category: normalized,
+        settings_config: retain_provider_fields(settings_obj, OPENCODE_PROVIDER_KEEP_FIELDS),
+        extra_settings_config: None,
+        website_url,
+        notes,
+        icon,
+        icon_color,
+        base_url_preview: base_url.clone(),
+        has_api_key,
+        is_local_endpoint: is_local_endpoint_url(base_url.as_deref()),
+        model_preview,
+        source_provider_id: Some(source_id),
+    })
+}
+
+fn extract_openclaw_candidate(
+    raw_id: &str,
+    name: &str,
+    category: Option<&str>,
+    settings: &Value,
+    website_url: Option<String>,
+    notes: Option<String>,
+    icon: Option<String>,
+    icon_color: Option<String>,
+) -> Option<CcSwitchProviderCandidate> {
+    if raw_category_matches(category, &["omo", "omo-slim"]) {
+        return None;
+    }
+    let normalized = normalize_category(category);
+    let settings_obj = settings.as_object()?;
+    let base_url = non_empty_json_string(settings_obj.get("baseUrl"));
+    let has_api_key = non_empty_json_string(settings_obj.get("apiKey")).is_some();
+    let model_ids = settings_obj
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| model.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let model_preview = truncate_model_preview(model_ids);
+    let source_id = source_provider_id("openclaw", raw_id);
+
+    Some(CcSwitchProviderCandidate {
+        provider_id: raw_id.to_string(),
+        raw_id: raw_id.to_string(),
+        name: name.to_string(),
+        app_type: "openclaw".to_string(),
+        category: category.map(|s| s.to_string()),
+        normalized_category: normalized,
+        settings_config: retain_provider_fields(settings_obj, OPENCLAW_PROVIDER_KEEP_FIELDS),
+        extra_settings_config: None,
+        website_url,
+        notes,
+        icon,
+        icon_color,
+        base_url_preview: base_url.clone(),
+        has_api_key,
+        is_local_endpoint: is_local_endpoint_url(base_url.as_deref()),
+        model_preview,
+        source_provider_id: Some(source_id),
+    })
+}
+
 fn open_readonly_db(path: &Path) -> Result<Connection, String> {
     Connection::open_with_flags(
         path,
@@ -800,7 +974,26 @@ fn list_from_db(path: &Path, app_type: &str) -> Result<Vec<CcSwitchProviderCandi
                 icon,
                 icon_color,
             ),
-            // Phase 3: openclaw / opencode
+            "opencode" => extract_opencode_candidate(
+                &id,
+                &name,
+                category.as_deref(),
+                &settings,
+                website_url,
+                notes,
+                icon,
+                icon_color,
+            ),
+            "openclaw" => extract_openclaw_candidate(
+                &id,
+                &name,
+                category.as_deref(),
+                &settings,
+                website_url,
+                notes,
+                icon,
+                icon_color,
+            ),
             _ => None,
         };
 
@@ -1328,5 +1521,255 @@ command = "npx"
 
         let map = read_skill_enabled_map_from_conn(&conn).unwrap();
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn extract_opencode_candidate_keeps_schema_fields_and_previews_models() {
+        let settings = json!({
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "Relay",
+            "options": {
+                "baseURL": "https://relay.example.com/v1",
+                "apiKey": "sk-test",
+                "headers": { "X-Test": "1" }
+            },
+            "models": {
+                "model-a": { "name": "A" },
+                "model-b": { "name": "B" },
+                "model-c": { "name": "C" },
+                "model-d": { "name": "D" }
+            },
+            "whitelist": ["model-a"],
+            "blacklist": ["bad-model"],
+            "api": "https://relay.example.com/v1",
+            "env": { "FOO": "bar" },
+            "id": "upstream-id",
+            "junk": { "drop": true }
+        });
+        let candidate = extract_opencode_candidate(
+            "oc1",
+            "OpenCode Relay",
+            Some("aggregator"),
+            &settings,
+            Some("https://relay.example.com".to_string()),
+            Some("notes".to_string()),
+            None,
+            None,
+        )
+        .expect("opencode candidate");
+
+        assert_eq!(candidate.provider_id, "oc1");
+        assert_eq!(candidate.raw_id, "oc1");
+        assert_eq!(candidate.app_type, "opencode");
+        assert_eq!(candidate.normalized_category, "third_party");
+        assert_eq!(
+            candidate.source_provider_id.as_deref(),
+            Some("ccs:opencode:oc1")
+        );
+        assert_eq!(
+            candidate.base_url_preview.as_deref(),
+            Some("https://relay.example.com/v1")
+        );
+        assert!(candidate.has_api_key);
+        assert!(!candidate.is_local_endpoint);
+        assert_eq!(
+            candidate.model_preview.as_deref(),
+            Some("model-a, model-b, model-c...")
+        );
+
+        let config = candidate.settings_config.as_object().expect("object settings");
+        assert_eq!(config["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(config["name"], "Relay");
+        assert!(config.get("options").is_some());
+        assert!(config.get("models").is_some());
+        assert_eq!(config["whitelist"], json!(["model-a"]));
+        assert_eq!(config["blacklist"], json!(["bad-model"]));
+        assert_eq!(config["api"], "https://relay.example.com/v1");
+        assert_eq!(config["env"], json!({ "FOO": "bar" }));
+        assert_eq!(config["id"], "upstream-id");
+        assert!(config.get("junk").is_none());
+    }
+
+    #[test]
+    fn extract_opencode_candidate_accepts_auth_token_and_short_model_list() {
+        let settings = json!({
+            "models": { "model-a": {}, "model-b": {} },
+            "options": { "baseURL": "http://127.0.0.1:8080/v1", "authToken": "token-x" }
+        });
+        let candidate = extract_opencode_candidate(
+            "oc2",
+            "Local",
+            Some("custom"),
+            &settings,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("opencode candidate");
+        assert!(candidate.has_api_key);
+        assert!(candidate.is_local_endpoint);
+        assert_eq!(candidate.model_preview.as_deref(), Some("model-a, model-b"));
+        assert!(candidate
+            .settings_config
+            .get("options")
+            .and_then(|options| options.get("authToken"))
+            .is_some());
+
+        let empty_auth = json!({
+            "options": { "apiKey": "  ", "authToken": "" }
+        });
+        let candidate = extract_opencode_candidate(
+            "oc3",
+            "No Key",
+            None,
+            &empty_auth,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("opencode candidate without key");
+        assert!(!candidate.has_api_key);
+        assert!(candidate.model_preview.is_none());
+    }
+
+    #[test]
+    fn extract_opencode_candidate_skips_omo_variants_and_non_objects() {
+        let settings = json!({ "models": {} });
+        for category in [Some("omo"), Some("omo-slim"), Some(" OMO-SLIM ")] {
+            assert!(
+                extract_opencode_candidate(
+                    "oc",
+                    "OMO",
+                    category,
+                    &settings,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_none(),
+                "category {category:?} must be skipped"
+            );
+        }
+        for invalid in [json!("string"), json!(["array"]), Value::Null, json!(42)] {
+            assert!(extract_opencode_candidate(
+                "oc",
+                "Invalid",
+                Some("custom"),
+                &invalid,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn extract_openclaw_candidate_keeps_schema_fields_and_previews_model_ids() {
+        let settings = json!({
+            "baseUrl": "https://openclaw.example.com/v1",
+            "apiKey": "sk-test",
+            "api": "openai-completions",
+            "models": [
+                { "id": "model-a" },
+                { "id": "model-b" },
+                { "id": "model-c" },
+                { "id": "model-d" }
+            ],
+            "headers": { "X-Test": "1" },
+            "junk": "drop-me"
+        });
+        let candidate = extract_openclaw_candidate(
+            "claw1",
+            "OpenClaw Relay",
+            Some("official"),
+            &settings,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("openclaw candidate");
+
+        assert_eq!(candidate.provider_id, "claw1");
+        assert_eq!(candidate.raw_id, "claw1");
+        assert_eq!(candidate.app_type, "openclaw");
+        assert_eq!(candidate.normalized_category, "official");
+        assert_eq!(
+            candidate.source_provider_id.as_deref(),
+            Some("ccs:openclaw:claw1")
+        );
+        assert_eq!(
+            candidate.base_url_preview.as_deref(),
+            Some("https://openclaw.example.com/v1")
+        );
+        assert!(candidate.has_api_key);
+        assert!(!candidate.is_local_endpoint);
+        assert_eq!(
+            candidate.model_preview.as_deref(),
+            Some("model-a, model-b, model-c...")
+        );
+
+        let config = candidate.settings_config.as_object().expect("object settings");
+        assert_eq!(config["baseUrl"], "https://openclaw.example.com/v1");
+        assert_eq!(config["apiKey"], "sk-test");
+        assert_eq!(config["api"], "openai-completions");
+        assert!(config.get("models").is_some());
+        assert_eq!(config["headers"], json!({ "X-Test": "1" }));
+        assert!(config.get("junk").is_none());
+    }
+
+    #[test]
+    fn extract_openclaw_candidate_handles_short_models_missing_key_and_skips_omo() {
+        let settings = json!({
+            "baseUrl": "http://localhost:9000/v1",
+            "models": [{ "id": "only-model" }, { "id": "  " }]
+        });
+        let candidate = extract_openclaw_candidate(
+            "claw2",
+            "Local",
+            Some("custom"),
+            &settings,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("openclaw candidate");
+        assert!(!candidate.has_api_key);
+        assert!(candidate.is_local_endpoint);
+        assert_eq!(candidate.model_preview.as_deref(), Some("only-model"));
+
+        assert!(extract_openclaw_candidate(
+            "claw4",
+            "Invalid",
+            Some("custom"),
+            &json!("string"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_none());
+        for category in [Some("omo"), Some("omo-slim"), Some(" OMO-SLIM ")] {
+            assert!(
+                extract_openclaw_candidate(
+                    "claw3",
+                    "OMO",
+                    category,
+                    &settings,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_none(),
+                "category {category:?} must be skipped"
+            );
+        }
     }
 }

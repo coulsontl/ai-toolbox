@@ -5,12 +5,12 @@ mod http_client;
 use std::io::Read;
 
 use args::{
-    ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand, ConfigMode,
-    GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand, PersonaCreateFields,
-    PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind,
-    PersonaUpdateFields, PluginApiKeysCommand, PluginCommand, PluginSettingsFields,
-    PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand, ProviderCommand,
-    ProviderFields, ReaderCommand, RouteCommand, RouteFields, TakeoverMode,
+    CatalogCommand, ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand,
+    ConfigMode, GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand,
+    PersonaCreateFields, PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields,
+    PersonaTargetKind, PersonaUpdateFields, PluginApiKeysCommand, PluginCommand,
+    PluginSettingsFields, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
+    ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -114,6 +114,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Settings { json_body } => run_app_settings(cli, json_body),
         Command::Privacy { command } => run_privacy(cli, command),
         Command::Pricing { command } => run_pricing(cli, command),
+        Command::Catalog { command } => run_catalog(cli, command),
     }
 }
 
@@ -1371,6 +1372,18 @@ fn run_pricing(cli: &Cli, command: &PricingCommand) -> Result<Value, Failure> {
         }
         PricingCommand::Sync => Ok(client
             .request(Method::Post, "/v1/gateway/pricing/sync", Some(&json!({})))?
+            .body),
+    }
+}
+
+fn run_catalog(cli: &Cli, command: &CatalogCommand) -> Result<Value, Failure> {
+    let client = connect(cli)?;
+    match command {
+        CatalogCommand::Status => Ok(client
+            .request(Method::Get, "/v1/catalog/status", None)?
+            .body),
+        CatalogCommand::Sync => Ok(client
+            .request(Method::Post, "/v1/catalog/sync", Some(&json!({})))?
             .body),
     }
 }
@@ -2835,6 +2848,12 @@ fn print_human(value: &Value) {
             println!("{}", summarize_model_pricing(object));
             return;
         }
+        if object.contains_key("providerCount") && object.contains_key("modelCount") {
+            for line in format_catalog_status(object) {
+                println!("{line}");
+            }
+            return;
+        }
         for key in ["clis", "providers", "plugins", "prompts", "models", "items"] {
             if let Some(items) = object.get(key).and_then(Value::as_array) {
                 if items.is_empty() {
@@ -3908,6 +3927,24 @@ fn format_pricing_sync(object: &Map<String, Value>) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn format_catalog_status(object: &Map<String, Value>) -> Vec<String> {
+    let updated_at = object
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("never");
+    vec![
+        format!("source:         {}", text(object.get("source"))),
+        format!(
+            "providers:      {}",
+            count_text(object.get("providerCount"))
+        ),
+        format!("models:         {}", count_text(object.get("modelCount"))),
+        format!("updated at:     {updated_at}"),
+    ]
 }
 
 /// `<at>  <kind>  <target>  <model>  [ok|failed]  <status>  <latency>  <error>`
@@ -5474,6 +5511,35 @@ mod tests {
                 "attempt:        https://mirror.test/pricing.json  ok".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn catalog_status_summary_shows_source_counts_and_timestamp() {
+        let result = json!({
+            "source": "cache",
+            "updatedAt": "2026-12-16T08:00:00+08:00",
+            "providerCount": 34,
+            "modelCount": 2310,
+        });
+        assert_eq!(
+            format_catalog_status(result.as_object().unwrap()),
+            vec![
+                "source:         cache".to_string(),
+                "providers:      34".to_string(),
+                "models:         2310".to_string(),
+                "updated at:     2026-12-16T08:00:00+08:00".to_string(),
+            ]
+        );
+
+        let bundled = json!({
+            "source": "bundled",
+            "updatedAt": null,
+            "providerCount": 20,
+            "modelCount": 900,
+        });
+        let lines = format_catalog_status(bundled.as_object().unwrap());
+        assert_eq!(lines[0], "source:         bundled");
+        assert!(lines.iter().any(|line| line.contains("updated at:     never")), "{lines:?}");
     }
 
     #[test]

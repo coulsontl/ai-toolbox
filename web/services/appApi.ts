@@ -8,14 +8,24 @@ import { getVersion } from '@tauri-apps/api/app';
 import { openUrl as openUrlExternal } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
 import { getCachedRuntimeCapabilities, isWebRuntime } from '@/platform/runtimeCapabilities';
-import { PRESET_MODELS_REMOTE_URL, updatePresetModels } from '@/constants/presetModels';
-import type { PresetModel } from '@/constants/presetModels';
+import { PRESET_MODELS_REMOTE_URL, updatePresetModels, updateModelsDevCatalog } from '@/constants/presetModels';
+import type {
+  ModelsDevCatalogPayload,
+  ModelsDevCatalogStatus,
+  PresetModel,
+} from '@/constants/presetModels';
 import {
   markGatewayProviderProfilesInitialized,
   GATEWAY_PROVIDER_PROFILES_REMOTE_URL,
   updateGatewayProviderProfiles,
   type GatewayProviderProfileCatalog,
 } from '@/features/coding/shared/gateway/providerProfiles';
+
+export type {
+  CatalogPresetModel,
+  ModelsDevCatalogPayload,
+  ModelsDevCatalogStatus,
+} from '@/constants/presetModels';
 
 const GITHUB_REPO = 'coulsontl/ai-toolbox';
 export { GITHUB_REPO };
@@ -209,6 +219,55 @@ export const fetchRemotePresetModels = async (): Promise<void> => {
   } catch (err) {
     console.warn('[PresetModels] Failed to fetch remote, using bundled defaults:', err);
   }
+};
+
+/**
+ * Load the models.dev catalog from local cache (or bundled defaults).
+ * Returns the applied payload, or `null` when the backend call fails.
+ */
+export const loadCachedModelsDevCatalog = async (): Promise<ModelsDevCatalogPayload | null> => {
+  try {
+    const payload = await invoke<ModelsDevCatalogPayload | null>('load_models_dev_catalog_presets');
+    if (payload && typeof payload === 'object' && Array.isArray(payload.models)) {
+      updateModelsDevCatalog(payload);
+      console.log('[ModelsDevCatalog] Loaded from local cache');
+      return payload;
+    }
+  } catch (err) {
+    console.warn('[ModelsDevCatalog] Failed to load local cache:', err);
+  }
+  return null;
+};
+
+/** Read the current models.dev catalog status from the backend. */
+export const getModelsDevCatalogStatus = async (): Promise<ModelsDevCatalogStatus> => {
+  return await invoke<ModelsDevCatalogStatus>('get_models_dev_catalog_status');
+};
+
+/**
+ * Refresh the models.dev catalog from the remote source (through the backend),
+ * apply it to memory, and return the payload. Failures are thrown for the UI.
+ */
+export const refreshModelsDevCatalog = async (): Promise<ModelsDevCatalogPayload> => {
+  const payload = await invoke<ModelsDevCatalogPayload>('refresh_models_dev_catalog');
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.models)) {
+    throw new Error('Invalid models.dev catalog payload');
+  }
+  updateModelsDevCatalog(payload);
+  console.log('[ModelsDevCatalog] Refreshed from remote');
+  return payload;
+};
+
+/**
+ * Refresh both model catalogs: the curated preset list (remote, best-effort,
+ * never blocks the primary result) and the models.dev catalog (primary
+ * result; its error is propagated to callers).
+ */
+export const refreshAllModelCatalogs = async (): Promise<ModelsDevCatalogPayload> => {
+  void fetchRemotePresetModels().catch((err) => {
+    console.warn('[PresetModels] Failed to refresh curated presets in background:', err);
+  });
+  return await refreshModelsDevCatalog();
 };
 
 export const loadCachedGatewayProviderProfiles = async (): Promise<boolean> => {

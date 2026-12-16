@@ -18,6 +18,7 @@ import {
   type PresetModel,
 } from '@/constants/presetModels';
 import type { GrokApiFormat } from '@/types/grok';
+import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import {
   extractReasoningEffortsFromPresetVariants,
   getGrokPrimaryPresetNpmTypes,
@@ -77,7 +78,7 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
   );
 
   // Primary strip: xAI + current channel protocol family. Rest go to "other".
-  const { primaryPresets, otherPresets, allPresets } = React.useMemo(() => {
+  const { primaryPresets, otherPresets, allPresets, primaryNpmTypes } = React.useMemo(() => {
     const primaryNpmTypes = getGrokPrimaryPresetNpmTypes(apiFormat);
     const primaryNpmSet = new Set(primaryNpmTypes);
     const primary: PresetModel[] = [];
@@ -112,11 +113,13 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
       primaryPresets: primary,
       otherPresets: other,
       allPresets: [...primary, ...other],
+      primaryNpmTypes,
     };
   }, [apiFormat, presetModelsVersion]);
 
   React.useEffect(() => {
     if (!open) {
+      setPresetsExpanded(false);
       return;
     }
     form.setFieldsValue({
@@ -284,29 +287,16 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
 
         {presetsExpanded && allPresets.length > 0 && (
           <Form.Item style={{ marginTop: -8 }}>
-            {/* Primary: xAI + current channel API family. Other SDKs stay secondary. */}
-            {primaryPresets.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                {primaryPresets.map((preset) => (
-                  <Tag
-                    key={`primary-${preset.id}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => applyPreset(preset)}
-                  >
-                    {preset.name}
-                  </Tag>
-                ))}
-              </div>
-            )}
-            {otherPresets.length > 0 && (
-              <>
-                <Divider style={{ margin: '12px 0', fontSize: 12 }}>
-                  {t('grok.model.otherPresets')}
-                </Divider>
+            <ModelPresetSearchPanel
+              preferredNpm={primaryNpmTypes[0]}
+              onSelect={applyPreset}
+            >
+              {/* Primary: xAI + current channel API family. Other SDKs stay secondary. */}
+              {primaryPresets.length > 0 && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
-                  {otherPresets.map((preset) => (
+                  {primaryPresets.map((preset) => (
                     <Tag
-                      key={`other-${preset.id}-${preset.name}`}
+                      key={`primary-${preset.id}`}
                       style={{ cursor: 'pointer' }}
                       onClick={() => applyPreset(preset)}
                     >
@@ -314,8 +304,26 @@ const GrokModelFormModal: React.FC<GrokModelFormModalProps> = ({
                     </Tag>
                   ))}
                 </div>
-              </>
-            )}
+              )}
+              {otherPresets.length > 0 && (
+                <>
+                  <Divider style={{ margin: '12px 0', fontSize: 12 }}>
+                    {t('grok.model.otherPresets')}
+                  </Divider>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
+                    {otherPresets.map((preset) => (
+                      <Tag
+                        key={`other-${preset.id}-${preset.name}`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => applyPreset(preset)}
+                      >
+                        {preset.name}
+                      </Tag>
+                    ))}
+                  </div>
+                </>
+              )}
+            </ModelPresetSearchPanel>
           </Form.Item>
         )}
 

@@ -3,7 +3,79 @@
 use serde_json::{json, Map, Value};
 
 use super::parser::DeepLinkImportRequest;
-use super::portable::{model_catalog, static_headers, uses_bearer_auth, CLAUDE_TIER_ROLES};
+use super::portable::{
+    model_catalog, static_headers, uses_bearer_auth, SharedModel, CLAUDE_TIER_ROLES,
+};
+use crate::coding::preset_models::{
+    find_preset_model_for_id_with_npms, PresetModelSpec,
+};
+
+fn preferred_npms_for_api_format(api_format: Option<&str>) -> &'static [&'static str] {
+    match api_format.unwrap_or("openai_chat") {
+        "anthropic_messages" => &["@ai-sdk/anthropic"],
+        "openai_responses" => &["@ai-sdk/openai"],
+        "gemini_native" => &["@ai-sdk/google"],
+        _ => &["@ai-sdk/openai-compatible"],
+    }
+}
+
+fn preset_for_model(model_id: &str, api_format: Option<&str>) -> Option<PresetModelSpec> {
+    find_preset_model_for_id_with_npms(model_id, preferred_npms_for_api_format(api_format))
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+fn resolved_name(model: &SharedModel, preset: Option<&PresetModelSpec>) -> Option<String> {
+    non_empty(model.name.as_deref())
+        .map(str::to_string)
+        .or_else(|| {
+            preset
+                .and_then(|preset| non_empty(Some(preset.name.as_str())))
+                .map(str::to_string)
+        })
+}
+
+fn resolved_context_window(model: &SharedModel, preset: Option<&PresetModelSpec>) -> Option<u32> {
+    model.context_window.or_else(|| {
+        preset.and_then(|preset| {
+            preset
+                .context_limit
+                .and_then(|limit| u32::try_from(limit).ok())
+        })
+    })
+}
+
+fn resolved_max_tokens(model: &SharedModel, preset: Option<&PresetModelSpec>) -> Option<u32> {
+    model.max_tokens.or_else(|| {
+        preset.and_then(|preset| {
+            preset
+                .output_limit
+                .and_then(|limit| u32::try_from(limit).ok())
+        })
+    })
+}
+
+fn resolved_reasoning(model: &SharedModel, preset: Option<&PresetModelSpec>) -> Option<bool> {
+    model.reasoning.or_else(|| preset.and_then(|preset| preset.reasoning))
+}
+
+fn resolved_input_modalities(
+    model: &SharedModel,
+    preset: Option<&PresetModelSpec>,
+) -> Option<Vec<String>> {
+    model
+        .input
+        .as_ref()
+        .filter(|items| !items.is_empty())
+        .cloned()
+        .or_else(|| {
+            preset
+                .and_then(|preset| preset.input_modalities.clone())
+                .filter(|items| !items.is_empty())
+        })
+}
 
 /// Claude Code role → (model env field, display-name env field). Subagent has
 /// no display-name variable: Claude Code never reads one for that slot.
@@ -184,7 +256,31 @@ pub(super) fn build_codex_settings(request: &DeepLinkImportRequest) -> Result<St
         "config": config_toml,
     });
     if !request.connection.models.is_empty() {
-        settings["modelCatalog"] = json!({ "models": model_catalog(&request.connection.models) });
+        let api_format = request.connection.api_format.as_deref();
+        let enriched_models: Vec<SharedModel> = request
+            .connection
+            .models
+            .iter()
+            .map(|model| {
+                let preset = preset_for_model(&model.id, api_format);
+                let preset_ref = preset.as_ref();
+                let mut enriched = model.clone();
+                if let Some(name) = resolved_name(model, preset_ref) {
+                    enriched.name = Some(name);
+                }
+                enriched.context_window = resolved_context_window(model, preset_ref);
+                enriched.input = resolved_input_modalities(model, preset_ref)
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .filter(|kind| matches!(kind.as_str(), "text" | "image" | "audio"))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|items| !items.is_empty());
+                enriched
+            })
+            .collect();
+        settings["modelCatalog"] = json!({ "models": model_catalog(&enriched_models) });
     }
     serde_json::to_string(&settings)
         .map_err(|e| format!("deep-link: failed to serialize codex settings: {e}"))
@@ -289,14 +385,22 @@ pub(super) fn build_catalog_settings(request: &DeepLinkImportRequest) -> Result<
         .map(|(index, model)| {
             let key = format!("model-{}", index + 1);
             let mut entry = json!({ "key": key, "model": model.id });
-            if let Some(name) = &model.name {
+            let preset = preset_for_model(&model.id, Some(format));
+            let preset_ref = preset.as_ref();
+            if let Some(name) = resolved_name(model, preset_ref) {
                 entry["displayName"] = json!(name);
             }
             if request.app == "kimi" {
                 entry["provider"] = json!("custom");
-                entry["maxContextSize"] = json!(model.context_window.unwrap_or(262_144));
+                let max_context = model
+                    .context_window
+                    .map(u64::from)
+                    .or_else(|| preset_ref.and_then(|preset| preset.context_limit))
+                    .unwrap_or(262_144);
+                entry["maxContextSize"] = json!(max_context);
+                let input_modalities = resolved_input_modalities(model, preset_ref);
                 let mut capabilities = Vec::new();
-                if let Some(input) = &model.input {
+                if let Some(input) = &input_modalities {
                     if input.iter().any(|kind| kind == "image") {
                         capabilities.push("image_in");
                     }
@@ -304,7 +408,13 @@ pub(super) fn build_catalog_settings(request: &DeepLinkImportRequest) -> Result<
                         capabilities.push("video_in");
                     }
                 }
-                if model.reasoning == Some(true) {
+                if preset_ref
+                    .and_then(|preset| preset.tool_call)
+                    .unwrap_or(false)
+                {
+                    capabilities.push("tool_use");
+                }
+                if resolved_reasoning(model, preset_ref) == Some(true) {
                     capabilities.push("thinking");
                 }
                 if !capabilities.is_empty() {
@@ -319,10 +429,10 @@ pub(super) fn build_catalog_settings(request: &DeepLinkImportRequest) -> Result<
                 if let Some(url) = &request.base_url {
                     entry["baseUrl"] = json!(url);
                 }
-                if let Some(window) = model.context_window {
+                if let Some(window) = resolved_context_window(model, preset_ref) {
                     entry["contextWindow"] = json!(window);
                 }
-                if let Some(input) = &model.input {
+                if let Some(input) = resolved_input_modalities(model, preset_ref) {
                     entry["modalities"] = json!({ "input": input });
                 }
             }
@@ -403,15 +513,43 @@ pub(super) fn build_native_provider(request: &DeepLinkImportRequest) -> Result<V
             provider["options"]["headers"] = json!(headers);
         }
         for model in &request.connection.models {
-            let mut entry = json!({ "name": model.name.as_ref().unwrap_or(&model.id) });
-            if let (Some(context), Some(output)) = (model.context_window, model.max_tokens) {
+            let preset = preset_for_model(&model.id, Some(format));
+            let preset_ref = preset.as_ref();
+            let mut entry = json!({
+                "name": resolved_name(model, preset_ref).unwrap_or_else(|| model.id.clone())
+            });
+            if let (Some(context), Some(output)) = (
+                resolved_context_window(model, preset_ref),
+                resolved_max_tokens(model, preset_ref),
+            ) {
                 entry["limit"] = json!({ "context": context, "output": output });
             }
-            if let Some(input) = &model.input {
-                entry["modalities"] = json!({ "input": input, "output": ["text"] });
+            if let Some(input) = resolved_input_modalities(model, preset_ref) {
+                let output = preset_ref
+                    .and_then(|preset| preset.output_modalities.clone())
+                    .filter(|items| !items.is_empty())
+                    .unwrap_or_else(|| vec!["text".to_string()]);
+                entry["modalities"] = json!({ "input": input, "output": output });
             }
-            if let Some(reasoning) = model.reasoning {
+            if let Some(reasoning) = resolved_reasoning(model, preset_ref) {
                 entry["reasoning"] = json!(reasoning);
+            }
+            if let Some(preset) = preset_ref {
+                if let Some(tool_call) = preset.tool_call {
+                    entry["tool_call"] = json!(tool_call);
+                }
+                if let Some(attachment) = preset.attachment {
+                    entry["attachment"] = json!(attachment);
+                }
+                if let Some(temperature) = preset.temperature {
+                    entry["temperature"] = json!(temperature);
+                }
+                if let Some(options) = preset.options.as_ref().filter(|map| !map.is_empty()) {
+                    entry["options"] = Value::Object(options.clone());
+                }
+                if let Some(variants) = preset.variants.as_ref().filter(|map| !map.is_empty()) {
+                    entry["variants"] = Value::Object(variants.clone());
+                }
             }
             provider["models"][&model.id] = entry;
         }
@@ -434,15 +572,20 @@ pub(super) fn build_native_provider(request: &DeepLinkImportRequest) -> Result<V
         let models: Vec<Value> = models
             .iter()
             .map(|model| {
+                let preset = preset_for_model(&model.id, Some(format));
+                let preset_ref = preset.as_ref();
                 let mut entry = json!({ "id": model.id });
-                if let Some(context) = model.context_window {
+                if let Some(context) = resolved_context_window(model, preset_ref) {
                     entry["context_length"] = json!(context);
                 }
-                if let Some(tokens) = model.max_tokens {
+                if let Some(tokens) = resolved_max_tokens(model, preset_ref) {
                     entry["max_tokens"] = json!(tokens);
                 }
-                if let Some(name) = &model.name {
+                if let Some(name) = resolved_name(model, preset_ref) {
                     entry["name"] = json!(name);
+                }
+                if resolved_reasoning(model, preset_ref) == Some(true) {
+                    entry["reasoning"] = json!(true);
                 }
                 entry
             })
@@ -457,14 +600,24 @@ pub(super) fn build_native_provider(request: &DeepLinkImportRequest) -> Result<V
         }
         return Ok(provider);
     }
-    let mut models = request.connection.models.clone();
-    for model in &mut models {
-        if let Some(input) = &mut model.input {
-            input.retain(|kind| matches!(kind.as_str(), "text" | "image"));
-            if input.is_empty() {
-                model.input = None;
-            }
-        }
+    let mut models = Vec::with_capacity(request.connection.models.len());
+    for model in &request.connection.models {
+        let preset = preset_for_model(&model.id, Some(format));
+        let preset_ref = preset.as_ref();
+        let mut filled = model.clone();
+        filled.name = resolved_name(model, preset_ref);
+        filled.context_window = resolved_context_window(model, preset_ref);
+        filled.max_tokens = resolved_max_tokens(model, preset_ref);
+        filled.reasoning = resolved_reasoning(model, preset_ref);
+        filled.input = resolved_input_modalities(model, preset_ref)
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter(|kind| matches!(kind.as_str(), "text" | "image"))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|items| !items.is_empty());
+        models.push(filled);
     }
     let mut provider = json!({ "api": api, "models": models });
     if let Some(url) = &request.base_url {
@@ -771,5 +924,283 @@ base_url = "https://override.example.com"
             kimi["providerConfigs"]["custom"]["base_url"],
             "https://api.example.com"
         );
+    }
+
+    fn request_with_models(app: &str, api_format: &str, models: Value) -> DeepLinkImportRequest {
+        let mut request = req_for(app);
+        request.connection.api_format = Some(api_format.to_string());
+        request.connection.models = serde_json::from_value(models).unwrap();
+        request
+    }
+
+    #[test]
+    fn opencode_fills_missing_fields_from_curated_preset() {
+        let request = request_with_models(
+            "opencode",
+            "anthropic_messages",
+            json!([{ "id": "claude-sonnet-4-6" }]),
+        );
+        let provider = build_native_provider(&request).unwrap();
+        let model = &provider["models"]["claude-sonnet-4-6"];
+        assert_eq!(model["name"], "Claude Sonnet 4.6");
+        assert_eq!(
+            model["limit"],
+            json!({ "context": 1000000, "output": 128000 })
+        );
+        assert_eq!(
+            model["modalities"],
+            json!({ "input": ["text", "image", "pdf"], "output": ["text"] })
+        );
+        assert_eq!(model["reasoning"], true);
+        assert_eq!(model["tool_call"], true);
+        assert_eq!(model["attachment"], true);
+        assert_eq!(model["temperature"], true);
+        assert_eq!(model["variants"]["high"]["effort"], "high");
+        assert!(model.get("options").is_none());
+    }
+
+    #[test]
+    fn opencode_fills_missing_fields_from_models_dev_l2_catalog() {
+        let request = request_with_models(
+            "opencode",
+            "openai_chat",
+            json!([{ "id": "kimi-k2-0905-preview" }]),
+        );
+        let provider = build_native_provider(&request).unwrap();
+        let model = &provider["models"]["kimi-k2-0905-preview"];
+        assert_eq!(model["name"], "Kimi K2 0905");
+        assert_eq!(
+            model["limit"],
+            json!({ "context": 262144, "output": 262144 })
+        );
+        assert_eq!(
+            model["modalities"],
+            json!({ "input": ["text"], "output": ["text"] })
+        );
+        assert_eq!(model["reasoning"], false);
+        assert_eq!(model["tool_call"], true);
+        assert_eq!(model["attachment"], false);
+        assert_eq!(model["temperature"], true);
+        assert!(model.get("variants").is_none());
+        assert!(model.get("options").is_none());
+    }
+
+    #[test]
+    fn opencode_keeps_explicit_model_fields_and_id_casing() {
+        let request = request_with_models(
+            "opencode",
+            "anthropic_messages",
+            json!([{
+                "id": "CLAUDE-SONNET-4-6",
+                "name": "My Model",
+                "contextWindow": 1234,
+                "maxTokens": 567,
+                "reasoning": false,
+                "input": ["image"]
+            }]),
+        );
+        let provider = build_native_provider(&request).unwrap();
+        let models = provider["models"].as_object().unwrap();
+        assert!(models.contains_key("CLAUDE-SONNET-4-6"));
+        assert!(!models.contains_key("claude-sonnet-4-6"));
+        let explicit = &provider["models"]["CLAUDE-SONNET-4-6"];
+        assert_eq!(explicit["name"], "My Model");
+        assert_eq!(explicit["limit"], json!({ "context": 1234, "output": 567 }));
+        assert_eq!(explicit["reasoning"], false);
+        assert_eq!(explicit["modalities"]["input"], json!(["image"]));
+        // Preset-only metadata still fills in around explicit fields.
+        assert_eq!(explicit["tool_call"], true);
+
+        // Missing half of the limit pair is filled from the preset.
+        let context_only_request = request_with_models(
+            "opencode",
+            "anthropic_messages",
+            json!([{ "id": "claude-sonnet-4-6", "contextWindow": 4321 }]),
+        );
+        let context_only_provider = build_native_provider(&context_only_request).unwrap();
+        let context_only = &context_only_provider["models"]["claude-sonnet-4-6"];
+        assert_eq!(
+            context_only["limit"],
+            json!({ "context": 4321, "output": 128000 })
+        );
+    }
+
+    #[test]
+    fn pi_family_fills_missing_fields_with_target_modality_filter() {
+        for target in ["pi", "omp", "openclaw", "dsh"] {
+            let request = request_with_models(
+                target,
+                "openai_chat",
+                json!([
+                    { "id": "kimi-k2-0905-preview" },
+                    { "id": "gemini-flash-lite-latest" },
+                    {
+                        "id": "claude-sonnet-4-6",
+                        "name": "Explicit",
+                        "contextWindow": 999,
+                        "maxTokens": 111,
+                        "reasoning": false,
+                        "input": ["image", "audio"]
+                    }
+                ]),
+            );
+            let provider = build_native_provider(&request).unwrap();
+            let models = provider["models"].as_array().unwrap();
+            assert_eq!(models[0]["name"], "Kimi K2 0905", "{target}");
+            assert_eq!(models[0]["contextWindow"], 262144, "{target}");
+            assert_eq!(models[0]["maxTokens"], 262144, "{target}");
+            assert_eq!(models[0]["reasoning"], false, "{target}");
+            assert_eq!(models[0]["input"], json!(["text"]), "{target}");
+
+            assert_eq!(models[1]["contextWindow"], 1048576, "{target}");
+            assert_eq!(models[1]["maxTokens"], 65536, "{target}");
+            assert_eq!(models[1]["reasoning"], true, "{target}");
+            assert_eq!(models[1]["input"], json!(["text", "image"]), "{target}");
+
+            assert_eq!(models[2]["name"], "Explicit", "{target}");
+            assert_eq!(models[2]["contextWindow"], 999, "{target}");
+            assert_eq!(models[2]["maxTokens"], 111, "{target}");
+            assert_eq!(models[2]["reasoning"], false, "{target}");
+            assert_eq!(models[2]["input"], json!(["image"]), "{target}");
+        }
+    }
+
+    #[test]
+    fn hermes_fills_missing_fields_and_only_writes_true_reasoning() {
+        let request = request_with_models(
+            "hermes",
+            "openai_chat",
+            json!([
+                { "id": "kimi-k2-0905-preview" },
+                { "id": "gemini-flash-lite-latest" },
+                {
+                    "id": "claude-sonnet-4-6",
+                    "name": "Explicit",
+                    "contextWindow": 123,
+                    "maxTokens": 456,
+                    "reasoning": false
+                }
+            ]),
+        );
+        let provider = build_native_provider(&request).unwrap();
+        let models = provider["models"].as_array().unwrap();
+        assert_eq!(models[0]["name"], "Kimi K2 0905");
+        assert_eq!(models[0]["context_length"], 262144);
+        assert_eq!(models[0]["max_tokens"], 262144);
+        assert!(models[0].get("reasoning").is_none());
+
+        assert_eq!(models[1]["name"], "Gemini Flash-Lite Latest");
+        assert_eq!(models[1]["context_length"], 1048576);
+        assert_eq!(models[1]["max_tokens"], 65536);
+        assert_eq!(models[1]["reasoning"], true);
+
+        assert_eq!(models[2]["name"], "Explicit");
+        assert_eq!(models[2]["context_length"], 123);
+        assert_eq!(models[2]["max_tokens"], 456);
+        assert!(models[2].get("reasoning").is_none());
+    }
+
+    #[test]
+    fn grok_catalog_fills_missing_fields_and_preserves_explicit_values() {
+        let request = request_with_models(
+            "grok",
+            "openai_chat",
+            json!([
+                { "id": "kimi-k2-0905-preview" },
+                {
+                    "id": "claude-sonnet-4-6",
+                    "name": "Custom",
+                    "contextWindow": 1000,
+                    "input": ["image"]
+                }
+            ]),
+        );
+        let settings: Value =
+            serde_json::from_str(&build_catalog_settings(&request).unwrap()).unwrap();
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+        assert_eq!(models[0]["displayName"], "Kimi K2 0905");
+        assert_eq!(models[0]["contextWindow"], 262144);
+        assert_eq!(models[0]["modalities"], json!({ "input": ["text"] }));
+
+        assert_eq!(models[1]["displayName"], "Custom");
+        assert_eq!(models[1]["contextWindow"], 1000);
+        assert_eq!(models[1]["modalities"], json!({ "input": ["image"] }));
+    }
+
+    #[test]
+    fn kimi_catalog_fills_missing_fields_and_derives_capabilities() {
+        let request = request_with_models(
+            "kimi",
+            "openai_chat",
+            json!([
+                { "id": "kimi-k2-0905-preview" },
+                { "id": "gemini-flash-lite-latest" },
+                {
+                    "id": "claude-sonnet-4-6",
+                    "name": "Custom",
+                    "contextWindow": 1234,
+                    "reasoning": false,
+                    "input": ["image"]
+                },
+                { "id": "unknown-model", "input": ["image"], "reasoning": true }
+            ]),
+        );
+        let settings: Value =
+            serde_json::from_str(&build_catalog_settings(&request).unwrap()).unwrap();
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+
+        assert_eq!(models[0]["displayName"], "Kimi K2 0905");
+        assert_eq!(models[0]["maxContextSize"], 262144);
+        assert_eq!(models[0]["capabilities"], json!(["tool_use"]));
+
+        assert_eq!(models[1]["displayName"], "Gemini Flash-Lite Latest");
+        assert_eq!(models[1]["maxContextSize"], 1048576);
+        assert_eq!(
+            models[1]["capabilities"],
+            json!(["image_in", "video_in", "tool_use", "thinking"])
+        );
+
+        assert_eq!(models[2]["displayName"], "Custom");
+        assert_eq!(models[2]["maxContextSize"], 1234);
+        assert_eq!(models[2]["capabilities"], json!(["image_in", "tool_use"]));
+
+        assert_eq!(models[3]["capabilities"], json!(["image_in", "thinking"]));
+    }
+
+    #[test]
+    fn codex_catalog_fills_missing_fields_and_filters_modalities() {
+        let request = request_with_models(
+            "codex",
+            "openai_responses",
+            json!([
+                { "id": "kimi-k2-0905-preview" },
+                { "id": "gemini-flash-lite-latest" },
+                {
+                    "id": "CLAUDE-SONNET-4-6",
+                    "name": "Mine",
+                    "contextWindow": 500,
+                    "input": ["image", "pdf"]
+                }
+            ]),
+        );
+        let settings: Value = serde_json::from_str(&build_codex_settings(&request).unwrap()).unwrap();
+        let models = settings["modelCatalog"]["models"].as_array().unwrap();
+
+        assert_eq!(models[0]["model"], "kimi-k2-0905-preview");
+        assert_eq!(models[0]["displayName"], "Kimi K2 0905");
+        assert_eq!(models[0]["contextWindow"], 262144);
+        assert_eq!(models[0]["modalities"], json!({ "input": ["text"] }));
+
+        assert_eq!(models[1]["displayName"], "Gemini Flash-Lite Latest");
+        assert_eq!(models[1]["contextWindow"], 1048576);
+        assert_eq!(
+            models[1]["modalities"],
+            json!({ "input": ["text", "image", "audio"] })
+        );
+
+        assert_eq!(models[2]["model"], "CLAUDE-SONNET-4-6");
+        assert_eq!(models[2]["displayName"], "Mine");
+        assert_eq!(models[2]["contextWindow"], 500);
+        assert_eq!(models[2]["modalities"], json!({ "input": ["image"] }));
     }
 }

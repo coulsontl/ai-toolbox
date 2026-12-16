@@ -1901,17 +1901,8 @@ const OpenClawPage: React.FC = () => {
             {ccSwitchAvailable && (
               <ImportFromCcSwitchModal
                 open={ccSwitchImportModalOpen}
-                appType="claude"
-                existingProviderIds={providerEntries.map(([id]) => id)}
-                onClose={() => setCcSwitchImportModalOpen(false)}
-                onImport={handleImportFromCcSwitch}
-              />
-            )}
-
-            {ccSwitchAvailable && (
-              <ImportFromCcSwitchModal
-                open={ccSwitchImportModalOpen}
-                appType="claude"
+                appType="openclaw"
+                appTypes={['openclaw', 'claude']}
                 existingProviderIds={providerEntries.map(([id]) => id)}
                 onClose={() => setCcSwitchImportModalOpen(false)}
                 onImport={handleImportFromCcSwitch}

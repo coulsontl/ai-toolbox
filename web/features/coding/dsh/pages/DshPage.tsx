@@ -93,8 +93,8 @@ import DshProviderFormModal, {
   type DshProviderDraft,
 } from '../components/DshProviderFormModal';
 import {
-  fetchRemotePresetModels,
   hasAllApiHubExtension,
+  refreshAllModelCatalogs,
   refreshTrayMenu,
 } from '@/services/appApi';
 import { useSettingsStore } from '@/stores';
@@ -1719,7 +1719,7 @@ const DshPage: React.FC = () => {
   const handleRefreshModelsCache = async () => {
     setRefreshingModels(true);
     try {
-      await fetchRemotePresetModels();
+      await refreshAllModelCatalogs();
       message.success(t('dsh.modelsRefreshSuccess', { defaultValue: '预设模型已刷新' }));
     } catch (error) {
       console.error('Failed to refresh dsh preset models:', error);

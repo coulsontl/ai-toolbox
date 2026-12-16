@@ -40,7 +40,7 @@
 - `[secondary_model]` 是蜂群（AgentSwarm）子 agent 模型池：`default_model` 是子 agent 默认模型，`[secondary_model.models]` 的 key 是主 agent 可自主挑选的别名池（值恒为空串），`force = true` 把子 agent 钉死到 `default_model` 并剥夺选择权。CLI schema 约束：`force` 与 `models` 互斥、二者任一存在都要求 `default_model`、`models` 的 key `"primary"` 是保留字（恒指调用方自身模型）。池中 key 必须能在 `[models.<key>]` 里解析到，否则 CLI 报错。该段不参与 Gateway 接管（池引用的其他 provider 不经网关，与其他 CLI 的单点接管语义一致）。
 - Kimi CLI 已弃用 `loop_control.max_retries_per_step`；字段级保留会让每次 CLI 运行都打印弃用警告。apply 投影写入前由 `migrate_deprecated_loop_control_fields` 自动重命名为 `max_attempts_per_step`（新键已存在时丢弃旧键，其余字段不动）。
 - 模型目录的编辑入口在 **provider 卡片**（折叠的模型区 + 单模型弹窗 `KimiModelFormModal`），不在 provider 编辑表单里——表单只保留基础字段和一条指向卡片的提示。单模型弹窗承载完整字段集：key / 上游模型 / displayName / 三个尺寸 / reasoning_key / capabilities / support_efforts / default_effort。`default_effort` 只在属于已选 `support_efforts` 时写入（CLI 会删除不在档位内的默认值）。
-- 模型目录的**预设匹配**走 `preset_models.rs`：用 `base_url` 在编译期内嵌的 `resources/models.dev.json`（与 `kimi provider catalog add` 同源）里查表，精确 URL 命中优先、host 命中兜底，**故意不做 provider 名模糊匹配**（错配的预设比没有预设更糟）。该查询是纯离线只读，不碰 `open_code::free_models` 的缓存/刷新生命周期（只借用其 `bundled_models_dev_catalog()` 读内嵌副本）。
+- 模型目录的**预设匹配**走 `preset_models.rs`：用 `base_url` 在有效 models.dev catalog（`open_code::free_models::load_effective_models_dev_catalog()`：合法 app data `models.dev.json` 缓存优先，否则回退 bundled `resources/models.dev.json`，与 `kimi provider catalog add` 同源）里查表，精确 URL 命中优先、host 命中兜底，**故意不做 provider 名模糊匹配**（错配的预设比没有预设更糟）。解析后的 `CatalogIndex` 缓存在可热刷新锁中，通过 `invalidate_catalog_index()` 失效；models.dev 缓存刷新（`refresh_models_dev_catalog_cache` / `fetch_and_update_all_providers`）成功后会调用该失效函数，下一次查询重新读取最新有效 catalog。
 - 不要整段删除 `[models]` 或全部 `[providers]`。
 - 删除 prompt 配置只删 SQLite 记录，不删除/清空当前 `AGENTS.md`。
 
@@ -54,5 +54,5 @@
 - Gateway 接管 round trip 后仅当前生效 provider 表（`default_model` → `[models.<key>].provider` 链解析的 key，回退 `managed:kimi-code`）的 `type/base_url/api_key` 指向本地网关；恢复直连按 manifest 受管字段做字段级还原（空表删除），接管窗口内的其他改动保留。
 - 托盘入口的 provider / model / prompt 切换统一发 `config-changed` 的 `tray` payload（前端收到 tray 才 reload 页面），窗口入口发 `window`。
 - `cargo test kimi` 需覆盖：已应用 provider / 已应用官方账号删除被拒；无 provider 时 common config 合并保留用户手写 `[providers]`；Gateway 门禁 manifest 判定；会话扫描/解析/snapshot 往返 fixture（`tauri/tests/coding/kimi/sessions.rs`）；`max_input_size` / `max_output_size` / `reasoning_key` 的写入与读回往返、以及非法值（0 / 负数 / 空白）整字段省略。
-- 预设匹配 `cargo test coding::kimi::preset_models` 需覆盖：URL 归一化、精确命中、host 兜底、未知/空白 base_url 返回空。
+- 预设匹配 `cargo test coding::kimi::preset_models` 需覆盖：URL 归一化、精确命中、host 兜底、未知/空白 base_url 返回空，以及 `invalidate_catalog_index()` 后索引重建读取有效 catalog（缓存优先、bundled 回退）。
 - 前端 `pnpm test` 覆盖：`kimiCatalogModels`（rowKey / upsert / remove / 能力与 effort 词表归一化）与 `secondaryModelForm`（解析、校验四条 CLI 约束、行级 splice 保留无关行与注释、禁用时整段移除、重复保存幂等）。

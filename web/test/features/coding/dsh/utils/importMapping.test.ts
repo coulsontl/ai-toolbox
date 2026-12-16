@@ -8,8 +8,34 @@ import {
   buildDshProviderFromAllApiHub,
   extractDshProviderFromCcSwitch,
 } from '../../../../../features/coding/dsh/utils/importMapping.ts';
+import { updatePresetModels, type PresetModel } from '../../../../../constants/presetModels.ts';
 import type { CcSwitchProviderCandidate } from '../../../../../services/ccSwitchApi.ts';
 import type { AllApiHubProviderItem } from '../../../../../types/allApiHub.ts';
+
+const presetFixtures: Record<string, PresetModel[]> = {
+  '@ai-sdk/anthropic': [
+    {
+      id: 'claude-sonnet-4-6',
+      name: 'Claude Sonnet 4.6',
+      contextLimit: 200000,
+      outputLimit: 64000,
+      reasoning: true,
+      variants: {
+        low: { reasoningEffort: 'low' as const },
+        high: { reasoningEffort: 'high' as const },
+      },
+    },
+    {
+      id: 'claude-opus-4-8',
+      name: 'Claude Opus 4.8',
+      contextLimit: 1000000,
+      outputLimit: 128000,
+      reasoning: true,
+    },
+  ],
+};
+
+updatePresetModels(presetFixtures);
 
 const ccCandidate = (
   settingsConfig: string | Record<string, unknown>
@@ -45,6 +71,53 @@ test('extractDshProviderFromCcSwitch builds route + credential ref', () => {
 test('extractDshProviderFromCcSwitch returns null without usable fields', () => {
   assert.equal(extractDshProviderFromCcSwitch(ccCandidate({ env: {} })), null);
   assert.equal(extractDshProviderFromCcSwitch(ccCandidate('not json')), null);
+});
+
+test('extractDshProviderFromCcSwitch builds enriched models from env model ids', () => {
+  const mapped = extractDshProviderFromCcSwitch(
+    ccCandidate({
+      env: {
+        ANTHROPIC_BASE_URL: 'https://api.deepseek.com',
+        ANTHROPIC_AUTH_TOKEN: 'sk-test',
+        ANTHROPIC_MODEL: 'claude-sonnet-4-6',
+        ANTHROPIC_DEFAULT_SONNET_MODEL: ' claude-sonnet-4-6 ',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-4-8[1m]',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: '',
+        CLAUDE_CODE_SUBAGENT_MODEL: 'unknown-model',
+        ANTHROPIC_CUSTOM_MODEL_OPTION: 'claude-sonnet-4-6',
+      },
+    })
+  );
+  assert.deepEqual(mapped?.provider.models, [
+    {
+      id: 'claude-sonnet-4-6',
+      name: 'Claude Sonnet 4.6',
+      contextWindow: 200000,
+      maxTokens: 64000,
+      reasoningEfforts: { low: 'low', high: 'high' },
+    },
+    {
+      id: 'claude-opus-4-8[1m]',
+      name: 'Claude Opus 4.8',
+      contextWindow: 1000000,
+      maxTokens: 128000,
+    },
+    {
+      id: 'unknown-model',
+    },
+  ]);
+});
+
+test('extractDshProviderFromCcSwitch keeps models empty when no model env vars are set', () => {
+  const mapped = extractDshProviderFromCcSwitch(
+    ccCandidate({
+      env: {
+        ANTHROPIC_BASE_URL: 'https://api.deepseek.com',
+        ANTHROPIC_AUTH_TOKEN: 'sk-test',
+      },
+    })
+  );
+  assert.deepEqual(mapped?.provider.models, []);
 });
 
 test('buildDshCredentialRef sanitizes to uppercase underscore env name', () => {

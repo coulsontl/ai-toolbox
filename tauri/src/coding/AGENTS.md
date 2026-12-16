@@ -21,6 +21,7 @@
 - runtime tab 的运行时路径统一收敛到 `runtime_location.rs`，避免每个模块各自判断 WSL UNC、默认路径和派生路径，导致逻辑分叉。
 - dsh/Hermes 的目录优先级解析器仍由工具模块复用，`runtime_location` 调用同一解析器登记状态并统一判断 UNC；保存目录后必须刷新缓存，再通知 WSL 设置页与自动同步。不要因路径代码位于工具模块就把它排除在 Direct 状态集合之外。
 - 托盘刷新采用全局 `config-changed` 事件，而不是每个模块各自直接操作托盘，这样主窗口和托盘入口可以共享一套刷新机制。
+- 共享模型预设目录分两层：L1 curated `preset_models.json`（app data 合法缓存优先，否则 bundled）与 L2 `models.dev.json`（同样缓存优先，否则 bundled）。`preset_models::invalidate_runtime_indexes()` 与 `kimi::preset_models::invalidate_catalog_index()` 是缓存刷新后的统一热失效入口：`free_models::refresh_models_dev_catalog_cache` 与 `fetch_and_update_all_providers` 写缓存成功后集中调用两者，`fetch_remote_preset_models` 写缓存成功后调用 `invalidate_runtime_indexes()`。新增会改写这两份缓存的入口时不要漏掉失效调用；查询语义上 L1 已声明 id 的字段永不穿透到 L2（包括显式缺失的 modalities/reasoning/limits）。
 - WSL 自动同步用 `lib.rs` 里的事件监听器集中触发，而不是在每个业务命令里直接调用 WSL 同步实现；这样可把“是否开启自动同步”判断统一放在监听器层。
 
 ## 关键流程

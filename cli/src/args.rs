@@ -102,6 +102,11 @@ pub enum Command {
         #[command(subcommand)]
         command: PricingCommand,
     },
+    /// Inspect or sync the dynamic models.dev model catalog
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -803,6 +808,14 @@ pub enum PricingCommand {
         model_id: String,
     },
     /// Sync the official pricing list (insert missing rows only)
+    Sync,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CatalogCommand {
+    /// Show current models.dev catalog source, timestamp, and counts
+    Status,
+    /// Sync the latest model catalog from models.dev (refreshes backend indexes)
     Sync,
 }
 
@@ -2863,6 +2876,27 @@ mod tests {
             } if model_id == "gpt-5"
         ));
         assert!(Cli::try_parse_from(["aitoolbox", "pricing", "delete"]).is_err());
+    }
+
+    #[test]
+    fn parses_catalog_status_and_sync() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "catalog", "status"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Catalog {
+                command: CatalogCommand::Status
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "catalog", "sync"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Catalog {
+                command: CatalogCommand::Sync
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["aitoolbox", "catalog"]).is_err());
     }
 
     #[test]

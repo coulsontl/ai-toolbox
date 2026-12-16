@@ -13,6 +13,8 @@ const { Text } = Typography;
 export interface ImportFromCcSwitchModalProps {
   open: boolean;
   appType: string;
+  /** Optional multi-app import; when non-empty it takes precedence over `appType`. */
+  appTypes?: string[];
   existingProviderIds: string[];
   onClose: () => void;
   onImport: (providers: CcSwitchProviderCandidate[]) => void | Promise<void>;
@@ -21,6 +23,7 @@ export interface ImportFromCcSwitchModalProps {
 const ImportFromCcSwitchModal: React.FC<ImportFromCcSwitchModalProps> = ({
   open,
   appType,
+  appTypes,
   existingProviderIds,
   onClose,
   onImport,
@@ -33,18 +36,42 @@ const ImportFromCcSwitchModal: React.FC<ImportFromCcSwitchModalProps> = ({
   const [searchText, setSearchText] = React.useState('');
   const [emptyMessage, setEmptyMessage] = React.useState<string | undefined>();
 
+  // Keep the dependency primitive-stable even when callers pass an inline array.
+  const resolvedAppTypesKey = React.useMemo(
+    () => JSON.stringify(appTypes && appTypes.length > 0 ? appTypes : [appType]),
+    [appType, appTypes],
+  );
+
   const loadProviders = React.useCallback(async () => {
     setLoading(true);
     setEmptyMessage(undefined);
     try {
-      const discovery = await listCcSwitchProviders(appType);
-      setProviders(discovery.providers || []);
+      const resolvedAppTypes = JSON.parse(resolvedAppTypesKey) as string[];
+      const discoveries = await Promise.all(
+        resolvedAppTypes.map((type) => listCcSwitchProviders(type)),
+      );
+      const mergedProviders: CcSwitchProviderCandidate[] = [];
+      const seenProviderIds = new Set<string>();
+      for (const discovery of discoveries) {
+        for (const provider of discovery.providers || []) {
+          if (seenProviderIds.has(provider.providerId)) {
+            continue;
+          }
+          seenProviderIds.add(provider.providerId);
+          mergedProviders.push(provider);
+        }
+      }
+      const found = discoveries.some((discovery) => discovery.found);
+      setProviders(mergedProviders);
       setSelectedIds(new Set());
-      if (!discovery.found) {
+      if (!found) {
         setEmptyMessage(t('common.ccSwitch.dbNotFound'));
-      } else if (discovery.message === 'cc_switch_db_open_failed') {
+      } else if (
+        mergedProviders.length === 0
+        && discoveries.some((discovery) => discovery.message === 'cc_switch_db_open_failed')
+      ) {
         setEmptyMessage(t('common.ccSwitch.dbOpenFailed'));
-      } else if ((discovery.providers || []).length === 0) {
+      } else if (mergedProviders.length === 0) {
         setEmptyMessage(t('common.ccSwitch.noProviders'));
       }
     } catch (error) {
@@ -55,7 +82,7 @@ const ImportFromCcSwitchModal: React.FC<ImportFromCcSwitchModalProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [appType, t]);
+  }, [resolvedAppTypesKey, t]);
 
   React.useEffect(() => {
     if (open) {

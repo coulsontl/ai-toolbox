@@ -8,8 +8,30 @@ import {
   extractZcodeProviderFromAllApiHub,
   extractZcodeProviderFromCcSwitch,
 } from '../../../../../features/coding/zcode/utils/zcodeImportMapping.ts';
+import { updatePresetModels, type PresetModel } from '../../../../../constants/presetModels.ts';
 import type { CcSwitchProviderCandidate } from '../../../../../services/ccSwitchApi.ts';
 import type { OpenCodeAllApiHubProvider } from '../../../../../services/opencodeApi.ts';
+
+const presetFixtures: Record<string, PresetModel[]> = {
+  '@ai-sdk/anthropic': [
+    {
+      id: 'claude-sonnet-4-6',
+      name: 'Claude Sonnet 4.6',
+      contextLimit: 200000,
+      outputLimit: 64000,
+      modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+    },
+    {
+      id: 'MiniMax-M3',
+      name: 'MiniMax M3',
+      contextLimit: 204800,
+      outputLimit: 131072,
+      modalities: { input: ['text', 'image'], output: ['text'] },
+    },
+  ],
+};
+
+updatePresetModels(presetFixtures);
 
 const ccSwitchCandidate = (
   settingsConfig: CcSwitchProviderCandidate['settingsConfig'],
@@ -137,4 +159,110 @@ test('a missing key or endpoint is omitted rather than written as empty', () => 
     access: { type: 'api-key' },
     api: { type: 'openai-chat-completions' },
   });
+});
+
+test('CC Switch model env vars are collected into deduped modelIds', () => {
+  const imported = extractZcodeProviderFromCcSwitch(
+    ccSwitchCandidate(
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'https://relay.test/anthropic',
+          ANTHROPIC_AUTH_TOKEN: 'sk-cc',
+          ANTHROPIC_MODEL: 'claude-sonnet-4-6',
+          ANTHROPIC_DEFAULT_SONNET_MODEL: ' claude-sonnet-4-6 ',
+          ANTHROPIC_DEFAULT_OPUS_MODEL: 'minimax-m3',
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: '',
+          CLAUDE_CODE_SUBAGENT_MODEL: 'unknown-model',
+          ANTHROPIC_CUSTOM_MODEL_OPTION: 'claude-sonnet-4-6',
+        },
+      }),
+    ),
+  );
+  assert.deepEqual(imported?.modelIds, [
+    'claude-sonnet-4-6',
+    'minimax-m3',
+    'unknown-model',
+  ]);
+});
+
+test('CC Switch model ids with [1m]/[200k] markers keep the raw id and still apply presets', () => {
+  const settings = JSON.parse(
+    buildZcodeSettingsConfigFromImport({
+      name: 'My Relay',
+      apiType: 'anthropic-messages',
+      modelIds: ['claude-sonnet-4-6[1m]', 'MiniMax-M3 [200k]'],
+    }),
+  );
+
+  assert.deepEqual(settings.models, [
+    {
+      modelId: 'claude-sonnet-4-6[1m]',
+      displayName: 'Claude Sonnet 4.6',
+      ruleKind: 'smart',
+      enabled: true,
+      properties: {
+        contextWindow: 200000,
+        inputFormat: { supportsText: true, supportsImage: true, supportsPdf: true },
+      },
+      optionSpecs: { maxOutputTokens: { max: 64000 } },
+      isDefault: true,
+    },
+    {
+      modelId: 'MiniMax-M3 [200k]',
+      displayName: 'MiniMax M3',
+      ruleKind: 'smart',
+      enabled: true,
+      properties: {
+        contextWindow: 204800,
+        inputFormat: { supportsText: true, supportsImage: true },
+      },
+      optionSpecs: { maxOutputTokens: { max: 131072 } },
+      isDefault: false,
+    },
+  ]);
+});
+
+test('imported modelIds become preset-enriched rows with the first row as default', () => {
+  const settings = JSON.parse(
+    buildZcodeSettingsConfigFromImport({
+      name: 'My Relay',
+      apiType: 'anthropic-messages',
+      baseUrl: 'https://relay.test',
+      apiKey: 'sk-1',
+      modelIds: ['claude-sonnet-4-6', 'minimax-m3', 'unknown-model'],
+    }),
+  );
+
+  assert.deepEqual(settings.models, [
+    {
+      modelId: 'claude-sonnet-4-6',
+      displayName: 'Claude Sonnet 4.6',
+      ruleKind: 'smart',
+      enabled: true,
+      properties: {
+        contextWindow: 200000,
+        inputFormat: { supportsText: true, supportsImage: true, supportsPdf: true },
+      },
+      optionSpecs: { maxOutputTokens: { max: 64000 } },
+      isDefault: true,
+    },
+    {
+      modelId: 'minimax-m3',
+      displayName: 'MiniMax M3',
+      ruleKind: 'smart',
+      enabled: true,
+      properties: {
+        contextWindow: 204800,
+        inputFormat: { supportsText: true, supportsImage: true },
+      },
+      optionSpecs: { maxOutputTokens: { max: 131072 } },
+      isDefault: false,
+    },
+    {
+      modelId: 'unknown-model',
+      ruleKind: 'smart',
+      enabled: true,
+      isDefault: false,
+    },
+  ]);
 });

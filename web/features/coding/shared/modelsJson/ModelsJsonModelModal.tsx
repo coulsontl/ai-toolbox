@@ -12,6 +12,7 @@ import {
 } from 'antd';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
+import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import {
   PRESET_MODELS,
   getPresetModelsVersion,
@@ -145,6 +146,12 @@ const ModelsJsonModelModal: React.FC<Props> = ({
     // The version bump is the only signal that the catalogue was (re)loaded.
   }, [presetModelsVersion]);
 
+  React.useEffect(() => {
+    if (!open) {
+      setPresetsExpanded(false);
+    }
+  }, [open]);
+
   /** Fills the form from a preset; the id is left alone while editing. */
   const handlePresetSelect = (preset: PresetModel) => {
     const presetFields = presetToModelsJsonFields(preset);
@@ -230,30 +237,35 @@ const ModelsJsonModelModal: React.FC<Props> = ({
 
         {presetsExpanded && presetModels.length > 0 && (
           <Form.Item style={{ marginTop: -8 }}>
-            {/* Capped and scrollable: the catalogue is over 100 entries, and
-                letting it run the full height pushed every other field below
-                the fold — the dialog looked like a preset browser with a form
-                attached. */}
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: 8,
-                maxHeight: 168,
-                overflowY: 'auto',
-                paddingRight: 4,
-              }}
+            <ModelPresetSearchPanel
+              preferredNpm={MODELS_JSON_PRESET_NPM}
+              onSelect={handlePresetSelect}
             >
-              {presetModels.map((preset) => (
-                <Tag
-                  key={preset.id}
-                  style={{ cursor: 'pointer', transition: 'all 0.2s', marginInlineEnd: 0 }}
-                  onClick={() => handlePresetSelect(preset)}
-                >
-                  {preset.name}
-                </Tag>
-              ))}
-            </div>
+              {/* Capped and scrollable: the catalogue is over 100 entries, and
+                  letting it run the full height pushed every other field below
+                  the fold — the dialog looked like a preset browser with a form
+                  attached. */}
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  maxHeight: 168,
+                  overflowY: 'auto',
+                  paddingRight: 4,
+                }}
+              >
+                {presetModels.map((preset) => (
+                  <Tag
+                    key={preset.id}
+                    style={{ cursor: 'pointer', transition: 'all 0.2s', marginInlineEnd: 0 }}
+                    onClick={() => handlePresetSelect(preset)}
+                  >
+                    {preset.name}
+                  </Tag>
+                ))}
+              </div>
+            </ModelPresetSearchPanel>
           </Form.Item>
         )}
         <Form.Item name="name" label={t('workbuddy.model.name')}>

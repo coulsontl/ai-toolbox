@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -28,6 +28,17 @@ static IS_REFRESHING: AtomicBool = AtomicBool::new(false);
 /// Last refresh timestamp for debounce
 static LAST_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Serializes remote catalog fetch + cache persistence so concurrent refreshes
+/// (startup, UI and CLI) cannot overwrite each other.
+static REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// Unique suffix source for temporary cache files.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// App data directory path, set once at startup by lib.rs
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -36,6 +47,22 @@ static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 struct ModelsCache {
     providers: serde_json::Value,
     updated_at: String,
+    /// True when the cache was seeded from the compile-time bundled catalog
+    /// rather than fetched from the remote API. Older cache files default to
+    /// `false` so existing real caches stay valid.
+    #[serde(default)]
+    seeded: bool,
+}
+
+/// Effective models.dev catalog resolved from the app-data cache or the
+/// compile-time bundled resource.
+#[derive(Debug, Clone)]
+pub struct EffectiveModelsDevCatalog {
+    pub providers: serde_json::Value,
+    /// `"cache"` when the app-data cache was used, `"bundled"` for the
+    /// compile-time embedded fallback.
+    pub source: &'static str,
+    pub updated_at: Option<String>,
 }
 
 // ============================================================================
@@ -76,7 +103,13 @@ fn write_cache_file(cache: &ModelsCache) -> Result<(), String> {
     let path =
         get_cache_file_path().ok_or_else(|| "Cache directory not initialized".to_string())?;
 
-    let tmp_path = path.with_extension("json.tmp");
+    let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        CACHE_FILE_NAME,
+        std::process::id(),
+        unique
+    ));
 
     let json =
         serde_json::to_string(cache).map_err(|e| format!("Failed to serialize cache: {}", e))?;
@@ -88,8 +121,14 @@ fn write_cache_file(cache: &ModelsCache) -> Result<(), String> {
         }
     }
 
-    fs::write(&tmp_path, json).map_err(|e| format!("Failed to write tmp cache file: {}", e))?;
-    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to rename tmp cache file: {}", e))?;
+    if let Err(e) = fs::write(&tmp_path, json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write tmp cache file: {}", e));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to rename tmp cache file: {}", e));
+    }
 
     Ok(())
 }
@@ -139,7 +178,7 @@ fn read_providers_batch(provider_ids: &[String]) -> HashMap<String, ProviderMode
     result
 }
 
-/// Save all providers to cache file
+/// Save all providers fetched from the remote API to the cache file.
 fn save_all_providers_to_cache(
     all_providers: &serde_json::Value,
     updated_at: &str,
@@ -148,6 +187,23 @@ fn save_all_providers_to_cache(
     let cache = ModelsCache {
         providers: all_providers.clone(),
         updated_at: updated_at.to_string(),
+        seeded: false,
+    };
+    write_cache_file(&cache)?;
+    Ok(count)
+}
+
+/// Seed the cache with the bundled catalog on first startup. It is explicitly
+/// marked `seeded` with an empty timestamp so the catalog is still reported as
+/// `bundled` and a background refresh runs promptly.
+fn save_seeded_default_providers_to_cache(
+    all_providers: &serde_json::Value,
+) -> Result<usize, String> {
+    let count = all_providers.as_object().map(|m| m.len()).unwrap_or(0);
+    let cache = ModelsCache {
+        providers: all_providers.clone(),
+        updated_at: String::new(),
+        seeded: true,
     };
     write_cache_file(&cache)?;
     Ok(count)
@@ -182,6 +238,70 @@ pub fn bundled_models_dev_catalog() -> Option<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_str(DEFAULT_MODELS_JSON).ok()?;
     value.as_object()?;
     Some(value)
+}
+
+fn is_valid_providers_object(providers: &serde_json::Value) -> bool {
+    providers
+        .as_object()
+        .map(|providers| !providers.is_empty())
+        .unwrap_or(false)
+}
+
+fn effective_catalog_from_cache(
+    cache: Option<ModelsCache>,
+) -> Option<EffectiveModelsDevCatalog> {
+    if let Some(ModelsCache {
+        providers,
+        updated_at,
+        seeded,
+    }) = cache
+    {
+        if !seeded && is_valid_providers_object(&providers) && !updated_at.trim().is_empty() {
+            return Some(EffectiveModelsDevCatalog {
+                providers,
+                source: "cache",
+                updated_at: Some(updated_at),
+            });
+        }
+    }
+    let bundled = bundled_models_dev_catalog()?;
+    Some(EffectiveModelsDevCatalog {
+        providers: bundled,
+        source: "bundled",
+        updated_at: None,
+    })
+}
+
+/// Load the effective models.dev catalog: a valid app-data cache wins, with
+/// the compile-time bundled resource as fallback.
+pub fn load_effective_models_dev_catalog() -> Option<EffectiveModelsDevCatalog> {
+    effective_catalog_from_cache(read_cache_file())
+}
+
+fn invalidate_model_catalog_indexes() {
+    crate::coding::preset_models::invalidate_runtime_indexes();
+    crate::coding::kimi::preset_models::invalidate_catalog_index();
+}
+
+/// Fetch the latest models.dev catalog, persist it to the app-data cache and
+/// invalidate runtime preset indexes so every consumer hot-reloads the new
+/// catalog.
+pub async fn refresh_models_dev_catalog_cache(
+    state: &SqliteDbState,
+) -> Result<EffectiveModelsDevCatalog, String> {
+    let _guard = refresh_lock().lock().await;
+    let providers = fetch_all_providers_from_api(state).await?;
+    if !is_valid_providers_object(&providers) {
+        return Err("models.dev API returned an empty or invalid providers object".to_string());
+    }
+    let updated_at = chrono::Utc::now().to_rfc3339();
+    save_all_providers_to_cache(&providers, &updated_at)?;
+    invalidate_model_catalog_indexes();
+    Ok(EffectiveModelsDevCatalog {
+        providers,
+        source: "cache",
+        updated_at: Some(updated_at),
+    })
 }
 
 pub fn get_default_free_models() -> Vec<FreeModel> {
@@ -454,6 +574,7 @@ pub async fn save_provider_models_to_db(
     let mut cache = read_cache_file().unwrap_or_else(|| ModelsCache {
         providers: serde_json::json!({}),
         updated_at: String::new(),
+        seeded: false,
     });
 
     if let Some(obj) = cache.providers.as_object_mut() {
@@ -524,6 +645,7 @@ pub async fn get_free_models(
 }
 
 async fn fetch_and_update_all_providers(state: &SqliteDbState) -> Result<usize, String> {
+    let _guard = refresh_lock().lock().await;
     let all_providers = fetch_all_providers_from_api(state).await?;
 
     let final_providers = if all_providers
@@ -545,7 +667,9 @@ async fn fetch_and_update_all_providers(state: &SqliteDbState) -> Result<usize, 
     }
 
     let updated_at = chrono::Utc::now().to_rfc3339();
-    save_all_provider_models(&final_providers, &updated_at).await
+    let count = save_all_provider_models(&final_providers, &updated_at).await?;
+    invalidate_model_catalog_indexes();
+    Ok(count)
 }
 
 /// Initialize default provider models cache (called on app startup, synchronous)
@@ -560,9 +684,8 @@ pub fn init_default_provider_models() {
 
     log::info!("[Models Cache] No cache found, initializing with default data");
     let all_providers = get_all_default_providers_data();
-    let updated_at = chrono::Utc::now().to_rfc3339();
 
-    match save_all_providers_to_cache(&all_providers, &updated_at) {
+    match save_seeded_default_providers_to_cache(&all_providers) {
         Ok(count) => log::info!(
             "[Models Cache] Successfully initialized {} providers with default data",
             count
@@ -1221,6 +1344,85 @@ pub async fn get_auth_providers_data(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn effective_catalog_prefers_valid_cache_and_falls_back_to_bundled() {
+        let cached = effective_catalog_from_cache(Some(ModelsCache {
+            providers: json!({ "anthropic": { "models": {} } }),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            seeded: false,
+        }))
+        .expect("valid cache should resolve");
+        assert_eq!(cached.source, "cache");
+        assert_eq!(cached.updated_at.as_deref(), Some("2026-12-16T00:00:00Z"));
+        assert!(cached.providers.get("anthropic").is_some());
+
+        let empty_providers = effective_catalog_from_cache(Some(ModelsCache {
+            providers: json!({}),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            seeded: false,
+        }))
+        .expect("empty cache should fall back to bundled defaults");
+        assert_eq!(empty_providers.source, "bundled");
+        assert!(empty_providers.updated_at.is_none());
+        assert!(empty_providers.providers.as_object().is_some_and(|m| !m.is_empty()));
+
+        let missing_updated_at = effective_catalog_from_cache(Some(ModelsCache {
+            providers: json!({ "anthropic": {} }),
+            updated_at: "   ".to_string(),
+            seeded: false,
+        }))
+        .expect("cache without updated_at should fall back");
+        assert_eq!(missing_updated_at.source, "bundled");
+
+        let bundled = effective_catalog_from_cache(None).expect("bundled fallback");
+        assert_eq!(bundled.source, "bundled");
+        assert!(bundled.updated_at.is_none());
+
+        let loaded = load_effective_models_dev_catalog().expect("effective catalog");
+        assert_eq!(loaded.source, "bundled");
+        assert!(loaded.updated_at.is_none());
+    }
+
+    #[test]
+    fn seeded_cache_is_reported_as_bundled_until_a_real_fetch() {
+        // First-startup seeding writes bundled data with `seeded: true`; it must
+        // not masquerade as a fresh remote cache.
+        let seeded = effective_catalog_from_cache(Some(ModelsCache {
+            providers: json!({ "anthropic": { "models": {} } }),
+            updated_at: String::new(),
+            seeded: true,
+        }))
+        .expect("seeded cache resolves through the bundled fallback");
+        assert_eq!(seeded.source, "bundled");
+        assert!(seeded.updated_at.is_none());
+
+        // Even a seeded entry carrying a timestamp stays bundled.
+        let seeded_with_timestamp = effective_catalog_from_cache(Some(ModelsCache {
+            providers: json!({ "anthropic": { "models": {} } }),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            seeded: true,
+        }))
+        .expect("seeded cache with timestamp still falls back");
+        assert_eq!(seeded_with_timestamp.source, "bundled");
+        assert!(seeded_with_timestamp.updated_at.is_none());
+
+        // Legacy cache files without the `seeded` field deserialize as false and
+        // keep reporting cache when they carry a real timestamp.
+        let legacy: ModelsCache = serde_json::from_value(json!({
+            "providers": { "anthropic": { "models": {} } },
+            "updated_at": "2026-12-16T00:00:00Z"
+        }))
+        .expect("legacy cache deserializes");
+        assert!(!legacy.seeded);
+        let from_legacy = effective_catalog_from_cache(Some(legacy)).expect("legacy cache");
+        assert_eq!(from_legacy.source, "cache");
+        assert_eq!(from_legacy.updated_at.as_deref(), Some("2026-12-16T00:00:00Z"));
+
+        // An empty updated_at is treated as expired, so startup still triggers
+        // a background refresh and never blocks on the seeds.
+        assert!(is_cache_expired(""));
+    }
 
     #[test]
     fn sharing_only_exports_api_key_auth_and_never_oauth_tokens() {

@@ -82,7 +82,11 @@ import {
   upsertGrokCatalogModel,
   type GrokModelFormValues,
 } from '../utils/grokProviderModels';
-import { mergeFetchedGrokCatalogModels } from '../utils/grokFetchedModels';
+import {
+  buildFetchedGrokCatalogModel,
+  findGrokPresetForModel,
+  mergeFetchedGrokCatalogModels,
+} from '../utils/grokFetchedModels';
 import { saveGrokProviderCatalogWithGatewayReengage } from '../utils/grokProviderCatalogSave';
 import FetchModelsModal from '@/components/common/FetchModelsModal';
 import type { FetchModelsApplyResult } from '@/components/common/FetchModelsModal/types';
@@ -1512,13 +1516,13 @@ const GrokPage: React.FC = () => {
             // model list is later emptied) must not lose the address (issue #391).
             ...(baseUrl ? { baseUrl } : {}),
             modelCatalog: {
-              models: importedModelIds.map((modelId) => ({
-                key: modelId,
-                model: modelId,
-                displayName: modelId,
-                ...(baseUrl ? { baseUrl } : {}),
-                apiBackend: 'chat_completions',
-              })),
+              models: importedModelIds.map((modelId) =>
+                buildFetchedGrokCatalogModel(
+                  { id: modelId },
+                  findGrokPresetForModel(modelId, 'openai_chat'),
+                  { baseUrl, apiBackend: 'chat_completions' },
+                ),
+              ),
             },
           }),
           sourceProviderId: item.providerId,

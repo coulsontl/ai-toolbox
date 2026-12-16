@@ -49,6 +49,7 @@ aitoolbox cli list --json
 - 定时任务操作：`aitoolbox plugin tasks list --json` 返回的 `id` 是宿主数据库 UUID，`get` / `runs` / `set` / `run` / `stop` 和 `window.aiToolbox.tasks` 都传它；`pluginTaskId` 只是清单/动态任务的逻辑标识，拿来当参数会 `not_found`。`plugin tasks run` 的退出码 `0` 只代表请求完成，必须看 `outcome.status` / `outcome.success`（`skipped` / `failed` 同样是 0）。沙箱任务通知需要脚本或插件声明 `tasks:notify`；新建清单任务默认 `notifyAllowed=true`，但用户在任务设置里关掉或试跑时 `ctx.notify.send` 只写日志、不真实外发。`.task.js` 可在「任务脚本」与内置编辑器之间双向编辑（可视化 ↔ 代码），导出后再导入即可复用；完整字段、`ctx` API 与示例见 `references/plugins.md` §8.8。
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由）；`aitoolbox channel list|get|create|update|delete|fetch-models|detect-endpoints|test|usage-templates|quotas|usage-config|refresh-usage|detect-usage` 管理 OpenAI/Anthropic/Gemini 自定义上游及其用量/额度查询；`create` / `update` 支持 `--tag <tag>`（可重复）、`--clear-tags` 与 `--json-body` 的 `tags` 字符串数组，`--json-body` 还支持 `endpoints`（按协议覆盖 baseUrl/path）与 `modelProtocols`（按模型收窄可用协议），`detect-endpoints` 用已存凭据只读探测每种协议是否可用。用量查询：`usage-templates` / `quotas` / `refresh-usage` / `detect-usage` 是 L0（只读或仅刷新本机额度缓存，只用已存凭据，不写配置），`usage-config <id>` 是 L1 局部更新用量查询配置（`***` 不得回写）。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
+- 模型目录：`aitoolbox catalog status|sync`。`status`（L0）查看当前 `models.dev` 动态目录的来源（`cache` / `bundled`）、更新时间与供应商/模型规模；`sync`（L1）同步最新 `models.dev` 动态目录并热刷新预设索引。该目录与全局 `model_pricing` 解耦，不会覆盖 L1 精校预设或价格表；导入供应商/拉取模型时仍自动按模型 ID 补齐能力预设。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
 - 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
 - Docker / Headless 部署中，以上命令在容器内执行：`docker exec ai-toolbox aitoolbox <command> ...`；审批策略由 `AI_TOOLBOX_CONTROL_API_MODE` 控制，默认 `read_only`（写操作返回 `read_only`、退出码 4），可设为 `web_approve`（写操作在面板审批）或 `auto_approve`（仅限可信环境）。
@@ -85,6 +86,7 @@ aitoolbox cli list --json
 | 插件 API 密钥 | 为网关 `/plugin/<provider>` 路由生成可停用的 `sk-atb-...` 密钥：全局验证开关（默认关闭）、可选非本机访问（监听 `0.0.0.0`，强绑定验证）、全局与单密钥两级来源 IP/CIDR 白名单、限定渠道、按密钥统计请求数/Token/费用、轮换与删除；完整明文只在桌面端显示 | 插件中心 → API 密钥，或 `aitoolbox plugin api-keys` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
 | 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
+| 模型目录（models.dev） | 独立于应用版本从 `models.dev` 更新全量模型目录；导入 CC Switch / DeepLink / OpenCode 供应商及拉取模型时自动按模型 ID 补齐能力预设 | `设置 → 数据`，或 `aitoolbox catalog` |
 | 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖、按协议的端点覆盖（`endpoints`）、按模型的协议收窄（`modelProtocols`）、端点自动探测与模型发现/测试，以及用量/余额查询模板与额度快照（`channels:quota:read` / `channels:quota:write`） | 插件中心的自定义渠道，或 `aitoolbox channel` |
 | 人设 | 保存可编辑的系统提示词，启用后在网关请求中替换/追加（replace/strict/append/off），可从 GitHub / 本地目录 / agent-purge 导入并推送到各 CLI 的提示词方案 | 插件中心的人设页面，或 `aitoolbox persona` |
 | 本地控制 API | 让本机 Agent 通过 `127.0.0.1` + Bearer Token 调用同一套配置能力，写操作默认弹窗授权 | `Settings` → Agent 集成 |
@@ -141,6 +143,13 @@ aitoolbox pricing resolve <modelId>      # 命中行与 exact/fallback（L0）
 aitoolbox pricing set --model-id <modelId> --input <USD> --output <USD>  # 新增/修改（L1）
 aitoolbox pricing delete <modelId>       # 删除一行（L2）
 aitoolbox pricing sync                   # 增量补齐官方价格，不覆盖已有行（L1）
+```
+
+模型目录速览（与全局模型定价解耦）：
+
+```bash
+aitoolbox catalog status                 # 当前 models.dev 目录来源/时间/规模（L0）
+aitoolbox catalog sync                   # 同步最新 models.dev 目录并热刷新预设索引（L1）
 ```
 
 安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；这是明确提示，不是静默失效。扩展插件的网关首页组件 `aiToolbox.gatewayWidgets[]` 已接入（记录在 `contributions.hasGatewayWidgets`），供网关首页自定义画布展示。开发细节见 `references/plugins.md`。

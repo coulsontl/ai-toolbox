@@ -13,6 +13,7 @@ import {
   Typography,
 } from 'antd';
 import { labelWithHelp } from '@/components/common/FieldHelp';
+import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import { useTranslation } from 'react-i18next';
 import {
   PRESET_MODELS,
@@ -186,7 +187,7 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
   );
 
   // Protocol-matched presets first; the rest stay reachable below the divider.
-  const { primaryPresets, otherPresets } = React.useMemo(() => {
+  const { primaryPresets, otherPresets, primaryNpmTypes } = React.useMemo(() => {
     const primaryNpmTypes = preferredPresetNpmTypes(apiType);
     const primaryNpmSet = new Set(primaryNpmTypes);
     const primary: PresetModel[] = [];
@@ -212,7 +213,7 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
       models.forEach((preset) => pushUnique(other, preset));
     });
 
-    return { primaryPresets: primary, otherPresets: other };
+    return { primaryPresets: primary, otherPresets: other, primaryNpmTypes };
   }, [apiType, presetModelsVersion]);
 
   const modalityOptions = React.useMemo(() => {
@@ -248,8 +249,10 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
 
   React.useEffect(() => {
     if (!open) {
+      setPresetsExpanded(false);
       return;
     }
+    setPresetsExpanded(false);
     form.resetFields();
     form.setFieldsValue({
       ruleKind: 'smart',
@@ -336,26 +339,13 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
 
         {presetsExpanded && (
           <Form.Item style={{ marginTop: -8 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {primaryPresets.map((preset) => (
-                <Tag
-                  key={preset.id}
-                  style={{ cursor: 'pointer', transition: 'all 0.2s' }}
-                  onClick={() => handlePresetSelect(preset)}
-                >
-                  {preset.name}
-                </Tag>
-              ))}
-            </div>
-            {otherPresets.length > 0 && (
-              <>
-                <Divider
-                  style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}
-                >
-                  {t('common.model.otherPresets')}
-                </Divider>
+            <ModelPresetSearchPanel
+              preferredNpm={primaryNpmTypes[0]}
+              onSelect={handlePresetSelect}
+            >
+              <div style={{ maxHeight: 200, overflowY: 'auto', paddingRight: 4 }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {otherPresets.map((preset) => (
+                  {primaryPresets.map((preset) => (
                     <Tag
                       key={preset.id}
                       style={{ cursor: 'pointer', transition: 'all 0.2s' }}
@@ -365,8 +355,28 @@ const ZcodeModelFormModal: React.FC<ZcodeModelFormModalProps> = ({
                     </Tag>
                   ))}
                 </div>
-              </>
-            )}
+                {otherPresets.length > 0 && (
+                  <>
+                    <Divider
+                      style={{ margin: '12px 0', fontSize: 12, color: 'var(--color-text-tertiary)' }}
+                    >
+                      {t('common.model.otherPresets')}
+                    </Divider>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      {otherPresets.map((preset) => (
+                        <Tag
+                          key={preset.id}
+                          style={{ cursor: 'pointer', transition: 'all 0.2s' }}
+                          onClick={() => handlePresetSelect(preset)}
+                        >
+                          {preset.name}
+                        </Tag>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </ModelPresetSearchPanel>
           </Form.Item>
         )}
 

@@ -1,4 +1,19 @@
 import type { CcSwitchProviderCandidate } from '@/services/ccSwitchApi';
+import { findPresetModelById } from '../../../../constants/presetModels.ts';
+import { buildFetchedOmpModel } from './ompFetchedModels.ts';
+
+/** Env keys CC Switch Claude providers use to configure models. */
+const CC_SWITCH_MODEL_ENV_KEYS = [
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'CLAUDE_CODE_SUBAGENT_MODEL',
+  'ANTHROPIC_CUSTOM_MODEL_OPTION',
+];
+
+/** Claude context markers such as `[1m]` / `[200k]` are not part of the preset id. */
+const CLAUDE_CONTEXT_MARKER_RE = /\s*\[(?:1m|200k)\]$/i;
 
 /** Parse the CC Switch Claude candidate's `env` blob (settings_config is `{env:{...}}` JSON). */
 const parseCcSwitchEnv = (
@@ -26,6 +41,40 @@ const firstEnvValue = (env: Record<string, unknown>, keys: string[]): string | u
   return undefined;
 };
 
+/** Collect every configured model id from the candidate env (order preserved, trimmed). */
+const collectEnvModelIds = (env: Record<string, unknown>): string[] => {
+  const seen = new Set<string>();
+  const modelIds: string[] = [];
+  for (const key of CC_SWITCH_MODEL_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    const modelId = value.trim();
+    if (!modelId || seen.has(modelId)) {
+      continue;
+    }
+    seen.add(modelId);
+    modelIds.push(modelId);
+  }
+  return modelIds;
+};
+
+const findCcSwitchPresetModel = (
+  modelId: string,
+  preferredNpm = '@ai-sdk/anthropic',
+) => {
+  const directMatch = findPresetModelById(modelId, preferredNpm);
+  if (directMatch) {
+    return directMatch;
+  }
+  const strippedModelId = modelId.replace(CLAUDE_CONTEXT_MARKER_RE, '').trim();
+  if (!strippedModelId || strippedModelId === modelId) {
+    return undefined;
+  }
+  return findPresetModelById(strippedModelId, preferredNpm);
+};
+
 export interface OmpCcSwitchImport {
   providerKey: string;
   modelsProvider: Record<string, unknown>;
@@ -46,18 +95,21 @@ export const extractOmpProviderFromCcSwitch = (
 
   const baseUrl = firstEnvValue(env, ['ANTHROPIC_BASE_URL']);
   const apiKey = firstEnvValue(env, ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']);
-  const modelId = firstEnvValue(env, [
-    'ANTHROPIC_MODEL',
-    'ANTHROPIC_DEFAULT_SONNET_MODEL',
-    'ANTHROPIC_DEFAULT_OPUS_MODEL',
-    'ANTHROPIC_DEFAULT_HAIKU_MODEL',
-  ]);
+  const modelIds = collectEnvModelIds(env);
 
   if (!baseUrl && !apiKey) return null;
 
+  const models = modelIds.map((modelId) =>
+    buildFetchedOmpModel(
+      { id: modelId },
+      findCcSwitchPresetModel(modelId, '@ai-sdk/anthropic'),
+      'anthropic-messages',
+    ),
+  );
+
   const modelsProvider: Record<string, unknown> = {
     api: 'anthropic-messages',
-    models: modelId ? [{ id: modelId }] : [],
+    models,
   };
   if (baseUrl) modelsProvider.baseUrl = baseUrl;
   if (apiKey) modelsProvider.apiKey = apiKey;

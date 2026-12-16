@@ -1,12 +1,18 @@
+use crate::coding::open_code::free_models;
 use crate::db::SqliteDbState;
 use crate::http_client;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 const CACHE_FILE_NAME: &str = "preset_models.json";
+
+/// Unique suffix source for temporary cache files.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Bundled preset models JSON (compile-time embedded from resources/)
 const DEFAULT_PRESET_MODELS_JSON: &str = include_str!("../../resources/preset_models.json");
@@ -89,27 +95,45 @@ pub struct PresetModelSpec {
 ///
 /// Group order is the frontend's global fallback order (`PRESET_MODELS` keeps
 /// JSON insertion order), so backend matching agrees with `findPresetModelById`.
-static PRESET_MODEL_GROUPS: OnceLock<Vec<(String, Vec<PresetModelSpec>)>> = OnceLock::new();
+fn bundled_preset_model_groups() -> Vec<(String, Vec<PresetModelSpec>)> {
+    let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
+        return Vec::new();
+    };
+    let Some(groups) = presets.as_object() else {
+        return Vec::new();
+    };
+    groups
+        .iter()
+        .map(|(npm, models)| {
+            let specs = models
+                .as_array()
+                .map(|models| models.iter().filter_map(parse_preset_spec).collect())
+                .unwrap_or_default();
+            (npm.clone(), specs)
+        })
+        .collect()
+}
 
-fn preset_model_groups() -> &'static [(String, Vec<PresetModelSpec>)] {
-    PRESET_MODEL_GROUPS.get_or_init(|| {
-        let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
-            return Vec::new();
-        };
-        let Some(groups) = presets.as_object() else {
-            return Vec::new();
-        };
-        groups
-            .iter()
-            .map(|(npm, models)| {
-                let specs = models
-                    .as_array()
-                    .map(|models| models.iter().filter_map(parse_preset_spec).collect())
-                    .unwrap_or_default();
-                (npm.clone(), specs)
-            })
-            .collect()
-    })
+/// L1 (curated preset) groups: a valid app-data cache wins, otherwise the
+/// compile-time bundled resource.
+fn load_curated_preset_groups() -> Vec<(String, Vec<PresetModelSpec>)> {
+    if let Some(data) = read_cache_file() {
+        if is_valid_preset_models(&data) {
+            if let Some(groups) = data.as_object() {
+                return groups
+                    .iter()
+                    .map(|(npm, models)| {
+                        let specs = models
+                            .as_array()
+                            .map(|models| models.iter().filter_map(parse_preset_spec).collect())
+                            .unwrap_or_default();
+                        (npm.clone(), specs)
+                    })
+                    .collect();
+            }
+        }
+    }
+    bundled_preset_model_groups()
 }
 
 fn parse_preset_spec(model: &Value) -> Option<PresetModelSpec> {
@@ -199,9 +223,11 @@ pub fn find_preset_model_for_id(
 
 /// Find one preset model by id, trying several npm groups in order first.
 ///
-/// Mirrors `findPresetModelById`: every preferred group is searched in the given
-/// order, then the remaining bundled groups in file order. An unknown or blank
-/// id returns `None`.
+/// L1 curated presets win: every preferred group is searched in the given
+/// order, then the remaining curated groups in file order. Only when no curated
+/// preset declares the id does the lookup fall back to the models.dev catalog
+/// (L2), using the same preferred npm order followed by provider authority and
+/// completeness ranking. An unknown or blank id returns `None`.
 pub fn find_preset_model_for_id_with_npms(
     model_id: &str,
     preferred_npms: &[&str],
@@ -210,7 +236,21 @@ pub fn find_preset_model_for_id_with_npms(
     if normalized_id.is_empty() {
         return None;
     }
-    find_in_preset_groups(preset_model_groups(), &normalized_id, preferred_npms)
+    let indexes = runtime_indexes();
+    find_in_preset_groups(&indexes.groups, &normalized_id, preferred_npms)
+        .or_else(|| find_in_catalog(&indexes, &normalized_id, preferred_npms))
+}
+
+fn find_in_catalog(
+    indexes: &PresetRuntimeIndexes,
+    normalized_id: &str,
+    preferred_npms: &[&str],
+) -> Option<PresetModelSpec> {
+    indexes
+        .catalog_by_id
+        .get(normalized_id)
+        .and_then(|entries| select_canonical_catalog_entry(entries, preferred_npms))
+        .map(|entry| entry.spec.clone())
 }
 
 fn find_in_preset_groups(
@@ -246,201 +286,39 @@ fn find_in_preset_groups(
 }
 
 // ============================================================================
-// Display-name lookup
+// Runtime lookup indexes (L1 curated presets + L2 models.dev catalog)
 // ============================================================================
 
-/// Model id -> display name index built once from the bundled preset models.
-///
-/// Built from the compile-time bundled file instead of the app-data cache so
-/// callers stay deterministic and work offline; the cache is the frontend's
-/// remote-refresh target, not a backend read path.
-static PRESET_DISPLAY_NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// Authoritative provider priority used to break ties when several models.dev
+/// providers declare the same model id. First-party providers come before
+/// third-party aggregators.
+const AUTHORITATIVE_PROVIDER_ORDER: &[&str] = &[
+    "anthropic",
+    "openai",
+    "google",
+    "xai",
+    "deepseek",
+    "alibaba",
+    "alibaba-cn",
+    "moonshotai",
+    "moonshotai-cn",
+    "zhipuai",
+    "zai",
+    "minimax",
+    "minimax-cn",
+    "mistral",
+    "cohere",
+    "perplexity",
+    "opencode",
+    "openrouter",
+];
 
-/// Display name the preset models declare for one model id.
-///
-/// Returns `None` for an unknown or blank id so callers keep their own fallback
-/// (normally the raw id).
-pub fn display_name_for_model_id(model_id: &str) -> Option<String> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        return None;
-    }
-    PRESET_DISPLAY_NAMES
-        .get_or_init(build_preset_display_name_index)
-        .get(model_id)
-        .cloned()
-}
-
-fn build_preset_display_name_index() -> HashMap<String, String> {
-    let mut index = HashMap::new();
-    let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
-        return index;
-    };
-    let Some(groups) = presets.as_object() else {
-        return index;
-    };
-    for models in groups.values() {
-        let Some(models) = models.as_array() else {
-            continue;
-        };
-        for model in models {
-            let id = model
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            let name = model
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty());
-            if let (Some(id), Some(name)) = (id, name) {
-                // First group wins if one id ever appears twice; the bundled file
-                // has no conflicting duplicates today.
-                index
-                    .entry(id.to_string())
-                    .or_insert_with(|| name.to_string());
-            }
-        }
-    }
-    index
-}
-
-// ============================================================================
-// Input-modality lookup
-// ============================================================================
-
-/// Model id -> declared `modalities.input` index built once from the bundled
-/// preset models.
-///
-/// Same read path as `PRESET_DISPLAY_NAMES`: compile-time bundled file only,
-/// so callers stay deterministic and work offline; the app-data cache is the
-/// frontend's remote-refresh target, not a backend read path.
-static PRESET_INPUT_MODALITIES: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
-
-/// Input modalities the preset models declare for one model id.
-///
-/// Returns `None` for an unknown id or an entry without a usable
-/// `modalities.input` array, so callers keep their own fallback (the entry for
-/// `gpt-5.4-nano`, which ships no modalities at all, lands here too).
-pub fn input_modalities_for_model_id(model_id: &str) -> Option<Vec<String>> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        return None;
-    }
-    PRESET_INPUT_MODALITIES
-        .get_or_init(build_preset_input_modalities_index)
-        .get(model_id)
-        .cloned()
-}
-
-fn build_preset_input_modalities_index() -> HashMap<String, Vec<String>> {
-    let mut index = HashMap::new();
-    let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
-        return index;
-    };
-    let Some(groups) = presets.as_object() else {
-        return index;
-    };
-    for models in groups.values() {
-        let Some(models) = models.as_array() else {
-            continue;
-        };
-        for model in models {
-            let Some(id) = model
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            else {
-                continue;
-            };
-            let Some(modalities) = model
-                .pointer("/modalities/input")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::trim))
-                        .filter(|item| !item.is_empty())
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|items| !items.is_empty())
-            else {
-                continue;
-            };
-            // First group wins if one id ever appears twice; the bundled file
-            // has no conflicting duplicates today.
-            index.entry(id.to_string()).or_insert(modalities);
-        }
-    }
-    index
-}
-
-// ============================================================================
-// Context-window lookup
-// ============================================================================
-
-/// Model id -> declared `contextLimit` index built once from the bundled
-/// preset models.
-///
-/// Same read path as the display-name and input-modality indexes: compile-time
-/// bundled file only, so Codex catalog generation stays deterministic and works
-/// offline. Entries without a positive integer `contextLimit` stay unknown so
-/// callers keep their own fallback.
-static PRESET_CONTEXT_LIMITS: OnceLock<HashMap<String, u64>> = OnceLock::new();
-
-/// Declared context window the preset models assign to one model id.
-///
-/// Returns `None` for an unknown id or an entry without a positive
-/// `contextLimit`, so callers keep their own fallback (normally Codex's
-/// built-in 272k default).
-pub fn context_limit_for_model_id(model_id: &str) -> Option<u64> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        return None;
-    }
-    PRESET_CONTEXT_LIMITS
-        .get_or_init(build_preset_context_limit_index)
-        .get(model_id)
-        .copied()
-}
-
-fn build_preset_context_limit_index() -> HashMap<String, u64> {
-    let mut index = HashMap::new();
-    let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
-        return index;
-    };
-    let Some(groups) = presets.as_object() else {
-        return index;
-    };
-    for models in groups.values() {
-        let Some(models) = models.as_array() else {
-            continue;
-        };
-        for model in models {
-            let Some(id) = model
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            else {
-                continue;
-            };
-            let Some(context_limit) = model
-                .get("contextLimit")
-                .and_then(Value::as_u64)
-                .filter(|limit| *limit > 0)
-            else {
-                continue;
-            };
-            // First group wins if one id ever appears twice; the bundled file
-            // has no conflicting duplicates today.
-            index.entry(id.to_string()).or_insert(context_limit);
-        }
-    }
-    index
+#[derive(Clone, Debug)]
+struct CatalogModelEntry {
+    spec: PresetModelSpec,
+    npm: String,
+    provider_id: String,
+    completeness: u8,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -449,67 +327,407 @@ struct PresetModelExtras {
     supports_reasoning: bool,
 }
 
-static PRESET_MODEL_EXTRAS: OnceLock<HashMap<String, PresetModelExtras>> = OnceLock::new();
+struct PresetRuntimeIndexes {
+    groups: Vec<(String, Vec<PresetModelSpec>)>,
+    curated_ids: HashSet<String>,
+    display_names: HashMap<String, String>,
+    input_modalities: HashMap<String, Vec<String>>,
+    context_limits: HashMap<String, u64>,
+    extras: HashMap<String, PresetModelExtras>,
+    catalog_by_id: HashMap<String, Vec<CatalogModelEntry>>,
+}
+
+static RUNTIME_INDEXES: OnceLock<RwLock<Option<Arc<PresetRuntimeIndexes>>>> = OnceLock::new();
+
+fn runtime_indexes_lock() -> &'static RwLock<Option<Arc<PresetRuntimeIndexes>>> {
+    RUNTIME_INDEXES.get_or_init(|| RwLock::new(None))
+}
+
+fn runtime_indexes() -> Arc<PresetRuntimeIndexes> {
+    let lock = runtime_indexes_lock();
+    {
+        let guard = lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(indexes) = guard.as_ref() {
+            return Arc::clone(indexes);
+        }
+    }
+    let built = Arc::new(build_runtime_indexes());
+    let mut guard = lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    *guard = Some(Arc::clone(&built));
+    built
+}
+
+/// Drop the cached runtime indexes so the next lookup rebuilds from the latest
+/// `preset_models.json` cache and effective models.dev catalog.
+pub fn invalidate_runtime_indexes() {
+    let lock = runtime_indexes_lock();
+    let mut guard = lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+fn build_runtime_indexes() -> PresetRuntimeIndexes {
+    let groups = load_curated_preset_groups();
+    let catalog = free_models::load_effective_models_dev_catalog();
+    build_runtime_indexes_from_parts(groups, catalog.as_ref().map(|catalog| &catalog.providers))
+}
+
+#[cfg(test)]
+fn parse_curated_groups(curated_presets: Option<&Value>) -> Vec<(String, Vec<PresetModelSpec>)> {
+    let Some(groups) = curated_presets.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    groups
+        .iter()
+        .map(|(npm, models)| {
+            let specs = models
+                .as_array()
+                .map(|models| models.iter().filter_map(parse_preset_spec).collect())
+                .unwrap_or_default();
+            (npm.clone(), specs)
+        })
+        .collect()
+}
+
+fn build_runtime_indexes_from_parts(
+    groups: Vec<(String, Vec<PresetModelSpec>)>,
+    catalog: Option<&Value>,
+) -> PresetRuntimeIndexes {
+    let mut curated_ids = HashSet::new();
+    let mut display_names = HashMap::new();
+    let mut input_modalities = HashMap::new();
+    let mut context_limits = HashMap::new();
+    let mut extras = HashMap::new();
+
+    for (_, models) in &groups {
+        for model in models {
+            let id = model.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            curated_ids.insert(id.to_lowercase());
+
+            let normalized_id = id.to_ascii_lowercase();
+            let name = model.name.trim();
+            if !name.is_empty() {
+                display_names
+                    .entry(normalized_id.clone())
+                    .or_insert_with(|| name.to_string());
+            }
+
+            if let Some(modalities) = &model.input_modalities {
+                input_modalities
+                    .entry(normalized_id.clone())
+                    .or_insert_with(|| modalities.clone());
+            }
+
+            if let Some(context_limit) = model.context_limit {
+                context_limits
+                    .entry(normalized_id.clone())
+                    .or_insert(context_limit);
+            }
+
+            extras.entry(normalized_id).or_insert(PresetModelExtras {
+                output_limit: model.output_limit,
+                supports_reasoning: model.reasoning.unwrap_or(false),
+            });
+        }
+    }
+
+    let catalog_by_id = catalog
+        .map(build_catalog_index_from_value)
+        .unwrap_or_default();
+
+    PresetRuntimeIndexes {
+        groups,
+        curated_ids,
+        display_names,
+        input_modalities,
+        context_limits,
+        extras,
+        catalog_by_id,
+    }
+}
+
+fn build_catalog_index_from_value(catalog: &Value) -> HashMap<String, Vec<CatalogModelEntry>> {
+    let mut by_id: HashMap<String, Vec<CatalogModelEntry>> = HashMap::new();
+    let Some(providers) = catalog.as_object() else {
+        return by_id;
+    };
+    for (provider_id, provider) in providers {
+        let Some(provider_obj) = provider.as_object() else {
+            continue;
+        };
+        let npm = provider_obj
+            .get("npm")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let Some(models) = provider_obj.get("models").and_then(Value::as_object) else {
+            continue;
+        };
+        for (model_id, model) in models {
+            let Some(model_obj) = model.as_object() else {
+                continue;
+            };
+            if model_obj.get("status").and_then(Value::as_str) == Some("deprecated") {
+                continue;
+            }
+            let Some(spec) = parse_catalog_model_spec(model_id, model) else {
+                continue;
+            };
+            let normalized_id = model_id.trim().to_lowercase();
+            if normalized_id.is_empty() {
+                continue;
+            }
+            let completeness = catalog_completeness(&spec);
+            by_id.entry(normalized_id).or_default().push(CatalogModelEntry {
+                spec,
+                npm: npm.clone(),
+                provider_id: provider_id.clone(),
+                completeness,
+            });
+        }
+    }
+    by_id
+}
+
+fn parse_catalog_model_spec(model_id: &str, model: &Value) -> Option<PresetModelSpec> {
+    let object = model.as_object()?;
+    let id = model_id.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let limit = object.get("limit").and_then(Value::as_object);
+    let context_limit = limit
+        .and_then(|limit| limit.get("context"))
+        .and_then(Value::as_u64)
+        .filter(|limit| *limit > 0);
+    let output_limit = limit
+        .and_then(|limit| limit.get("output"))
+        .and_then(Value::as_u64)
+        .filter(|limit| *limit > 0);
+    Some(PresetModelSpec {
+        id,
+        name,
+        context_limit,
+        output_limit,
+        input_modalities: parse_preset_modalities(model, "input"),
+        output_modalities: parse_preset_modalities(model, "output"),
+        reasoning: object.get("reasoning").and_then(Value::as_bool),
+        tool_call: object.get("tool_call").and_then(Value::as_bool),
+        temperature: object.get("temperature").and_then(Value::as_bool),
+        attachment: object.get("attachment").and_then(Value::as_bool),
+        cost: parse_preset_cost(object.get("cost")),
+        variants: None,
+        options: None,
+    })
+}
+
+fn catalog_completeness(spec: &PresetModelSpec) -> u8 {
+    let mut score = 0u8;
+    if spec.context_limit.is_some() && spec.output_limit.is_some() {
+        score += 1;
+    }
+    if !spec.name.is_empty() && spec.name != spec.id {
+        score += 1;
+    }
+    if spec.input_modalities.is_some() || spec.output_modalities.is_some() {
+        score += 1;
+    }
+    score
+}
+
+fn catalog_entry_rank(
+    entry: &CatalogModelEntry,
+    preferred_npms: &[&str],
+) -> (usize, usize, std::cmp::Reverse<u8>) {
+    let preferred_rank = preferred_npms
+        .iter()
+        .position(|npm| *npm == entry.npm)
+        .unwrap_or(usize::MAX);
+    let provider_rank = AUTHORITATIVE_PROVIDER_ORDER
+        .iter()
+        .position(|provider| *provider == entry.provider_id)
+        .unwrap_or(usize::MAX);
+    (
+        preferred_rank,
+        provider_rank,
+        std::cmp::Reverse(entry.completeness),
+    )
+}
+
+fn select_canonical_catalog_entry<'a>(
+    entries: &'a [CatalogModelEntry],
+    preferred_npms: &[&str],
+) -> Option<&'a CatalogModelEntry> {
+    entries
+        .iter()
+        .min_by_key(|entry| catalog_entry_rank(entry, preferred_npms))
+}
+
+fn curated_has_model_id(indexes: &PresetRuntimeIndexes, model_id: &str) -> bool {
+    indexes
+        .curated_ids
+        .contains(&model_id.trim().to_lowercase())
+}
+
+fn catalog_spec_for_model_id<'a>(
+    indexes: &'a PresetRuntimeIndexes,
+    model_id: &str,
+) -> Option<&'a PresetModelSpec> {
+    let normalized_id = model_id.trim().to_lowercase();
+    indexes
+        .catalog_by_id
+        .get(&normalized_id)
+        .and_then(|entries| select_canonical_catalog_entry(entries, &[]))
+        .map(|entry| &entry.spec)
+}
+
+// ============================================================================
+// Display-name lookup
+// ============================================================================
+
+/// Display name the preset models declare for one model id.
+///
+/// A curated (L1) preset always wins and never falls through to the models.dev
+/// catalog (L2). L2 is consulted only when the id is absent from L1. Returns
+/// `None` for an unknown or blank id so callers keep their own fallback
+/// (normally the raw id).
+pub fn display_name_for_model_id(model_id: &str) -> Option<String> {
+    display_name_in_indexes(&runtime_indexes(), model_id)
+}
+
+fn display_name_in_indexes(indexes: &PresetRuntimeIndexes, model_id: &str) -> Option<String> {
+    let normalized_id = model_id.trim().to_ascii_lowercase();
+    if normalized_id.is_empty() {
+        return None;
+    }
+    if let Some(name) = indexes.display_names.get(&normalized_id) {
+        return Some(name.clone());
+    }
+    if curated_has_model_id(indexes, model_id) {
+        return None;
+    }
+    catalog_spec_for_model_id(indexes, model_id)
+        .map(|spec| spec.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+// ============================================================================
+// Input-modality lookup
+// ============================================================================
+
+/// Input modalities the preset models declare for one model id.
+///
+/// Returns `None` for an unknown id or an entry without a usable
+/// `modalities.input` array, so callers keep their own fallback (the curated
+/// entry for `gpt-5.4-nano`, which ships no modalities at all, lands here too
+/// and must not fall through to the models.dev catalog).
+pub fn input_modalities_for_model_id(model_id: &str) -> Option<Vec<String>> {
+    input_modalities_in_indexes(&runtime_indexes(), model_id)
+}
+
+fn input_modalities_in_indexes(
+    indexes: &PresetRuntimeIndexes,
+    model_id: &str,
+) -> Option<Vec<String>> {
+    let normalized_id = model_id.trim().to_ascii_lowercase();
+    if normalized_id.is_empty() {
+        return None;
+    }
+    if let Some(modalities) = indexes.input_modalities.get(&normalized_id) {
+        return Some(modalities.clone());
+    }
+    if curated_has_model_id(indexes, model_id) {
+        return None;
+    }
+    catalog_spec_for_model_id(indexes, model_id).and_then(|spec| spec.input_modalities.clone())
+}
+
+// ============================================================================
+// Context-window lookup
+// ============================================================================
+
+/// Declared context window the preset models assign to one model id.
+///
+/// Returns `None` for an unknown id or an entry without a positive
+/// `contextLimit`, so callers keep their own fallback (normally Codex's
+/// built-in 272k default). Curated entries without a limit stay `None` instead
+/// of falling through to models.dev.
+pub fn context_limit_for_model_id(model_id: &str) -> Option<u64> {
+    context_limit_in_indexes(&runtime_indexes(), model_id)
+}
+
+fn context_limit_in_indexes(indexes: &PresetRuntimeIndexes, model_id: &str) -> Option<u64> {
+    let normalized_id = model_id.trim().to_ascii_lowercase();
+    if normalized_id.is_empty() {
+        return None;
+    }
+    if let Some(context_limit) = indexes.context_limits.get(&normalized_id) {
+        return Some(*context_limit);
+    }
+    if curated_has_model_id(indexes, model_id) {
+        return None;
+    }
+    catalog_spec_for_model_id(indexes, model_id).and_then(|spec| spec.context_limit)
+}
 
 /// Declared output-token limit for one model id, used when a provider record
 /// does not carry its own value.
 pub fn output_limit_for_model_id(model_id: &str) -> Option<u64> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
+    output_limit_in_indexes(&runtime_indexes(), model_id)
+}
+
+fn output_limit_in_indexes(indexes: &PresetRuntimeIndexes, model_id: &str) -> Option<u64> {
+    let normalized_id = model_id.trim().to_ascii_lowercase();
+    if normalized_id.is_empty() {
         return None;
     }
-    PRESET_MODEL_EXTRAS
-        .get_or_init(build_preset_model_extras_index)
-        .get(model_id)
-        .and_then(|extras| extras.output_limit)
+    if let Some(extras) = indexes.extras.get(&normalized_id) {
+        return extras.output_limit;
+    }
+    if curated_has_model_id(indexes, model_id) {
+        return None;
+    }
+    catalog_spec_for_model_id(indexes, model_id).and_then(|spec| spec.output_limit)
 }
 
 /// Whether the preset declares the model as a reasoning model.
 pub fn supports_reasoning_for_model_id(model_id: &str) -> bool {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        return false;
-    }
-    PRESET_MODEL_EXTRAS
-        .get_or_init(build_preset_model_extras_index)
-        .get(model_id)
-        .is_some_and(|extras| extras.supports_reasoning)
+    supports_reasoning_in_indexes(&runtime_indexes(), model_id)
 }
 
-fn build_preset_model_extras_index() -> HashMap<String, PresetModelExtras> {
-    let mut index = HashMap::new();
-    let Ok(presets) = serde_json::from_str::<Value>(DEFAULT_PRESET_MODELS_JSON) else {
-        return index;
-    };
-    let Some(groups) = presets.as_object() else {
-        return index;
-    };
-    for models in groups.values() {
-        let Some(models) = models.as_array() else {
-            continue;
-        };
-        for model in models {
-            let Some(id) = model
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            else {
-                continue;
-            };
-            index.entry(id.to_string()).or_insert(PresetModelExtras {
-                output_limit: model
-                    .get("outputLimit")
-                    .and_then(Value::as_u64)
-                    .filter(|limit| *limit > 0),
-                supports_reasoning: model
-                    .get("reasoning")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            });
-        }
+fn supports_reasoning_in_indexes(indexes: &PresetRuntimeIndexes, model_id: &str) -> bool {
+    let normalized_id = model_id.trim().to_ascii_lowercase();
+    if normalized_id.is_empty() {
+        return false;
     }
-    index
+    if let Some(extras) = indexes.extras.get(&normalized_id) {
+        return extras.supports_reasoning;
+    }
+    if curated_has_model_id(indexes, model_id) {
+        return false;
+    }
+    catalog_spec_for_model_id(indexes, model_id)
+        .and_then(|spec| spec.reasoning)
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -527,7 +745,13 @@ fn write_cache_file(data: &Value) -> Result<(), String> {
     let path =
         get_cache_file_path().ok_or_else(|| "Cache directory not initialized".to_string())?;
 
-    let tmp_path = path.with_extension("json.tmp");
+    let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        CACHE_FILE_NAME,
+        std::process::id(),
+        unique
+    ));
 
     let json = serde_json::to_string(data)
         .map_err(|e| format!("Failed to serialize preset models cache: {}", e))?;
@@ -539,8 +763,14 @@ fn write_cache_file(data: &Value) -> Result<(), String> {
         }
     }
 
-    fs::write(&tmp_path, json).map_err(|e| format!("Failed to write tmp cache file: {}", e))?;
-    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to rename tmp cache file: {}", e))?;
+    if let Err(e) = fs::write(&tmp_path, json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write tmp cache file: {}", e));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to rename tmp cache file: {}", e));
+    }
 
     Ok(())
 }
@@ -582,6 +812,153 @@ pub(crate) fn bundled_preset_model_ids() -> Vec<String> {
         }
     }
     ids
+}
+
+// ============================================================================
+// models.dev catalog IPC payloads
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsDevCatalogStatus {
+    pub source: String,
+    pub updated_at: Option<String>,
+    pub provider_count: usize,
+    pub model_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPresetModelCost {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPresetModelModalities {
+    pub input: Vec<String>,
+    pub output: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPresetModel {
+    pub id: String,
+    pub name: String,
+    pub npm: String,
+    pub provider_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<CatalogPresetModelModalities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CatalogPresetModelCost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(rename = "tool_call", skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsDevCatalogPayload {
+    pub status: ModelsDevCatalogStatus,
+    pub models: Vec<CatalogPresetModel>,
+}
+
+fn catalog_payload_modalities(spec: &PresetModelSpec) -> Option<CatalogPresetModelModalities> {
+    if spec.input_modalities.is_none() && spec.output_modalities.is_none() {
+        return None;
+    }
+    Some(CatalogPresetModelModalities {
+        input: spec.input_modalities.clone().unwrap_or_default(),
+        output: spec.output_modalities.clone().unwrap_or_default(),
+    })
+}
+
+fn count_valid_catalog_providers(providers: &Value) -> usize {
+    providers
+        .as_object()
+        .map(|providers| {
+            providers
+                .values()
+                .filter(|provider| {
+                    provider
+                        .get("models")
+                        .and_then(Value::as_object)
+                        .is_some_and(|models| {
+                            models.values().any(|model| {
+                                model.is_object()
+                                    && model.get("status").and_then(Value::as_str)
+                                        != Some("deprecated")
+                            })
+                        })
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn build_models_dev_catalog_payload(
+    catalog: &free_models::EffectiveModelsDevCatalog,
+) -> ModelsDevCatalogPayload {
+    let catalog_by_id = build_catalog_index_from_value(&catalog.providers);
+    let provider_count = count_valid_catalog_providers(&catalog.providers);
+    let mut models: Vec<CatalogPresetModel> = catalog_by_id
+        .values()
+        .filter_map(|entries| select_canonical_catalog_entry(entries, &[]))
+        .map(|entry| {
+            let spec = &entry.spec;
+            CatalogPresetModel {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                npm: entry.npm.clone(),
+                provider_id: entry.provider_id.clone(),
+                context_limit: spec.context_limit,
+                output_limit: spec.output_limit,
+                modalities: catalog_payload_modalities(spec),
+                cost: spec.cost.as_ref().map(|cost| CatalogPresetModelCost {
+                    input: cost.input,
+                    output: cost.output,
+                    cache_read: cost.cache_read,
+                    cache_write: cost.cache_write,
+                }),
+                attachment: spec.attachment,
+                reasoning: spec.reasoning,
+                tool_call: spec.tool_call,
+                temperature: spec.temperature,
+            }
+        })
+        .collect();
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    ModelsDevCatalogPayload {
+        status: ModelsDevCatalogStatus {
+            source: catalog.source.to_string(),
+            updated_at: catalog.updated_at.clone(),
+            provider_count,
+            model_count: models.len(),
+        },
+        models,
+    }
+}
+
+fn load_models_dev_catalog_payload() -> Result<ModelsDevCatalogPayload, String> {
+    let catalog = free_models::load_effective_models_dev_catalog()
+        .ok_or_else(|| "models.dev catalog is unavailable".to_string())?;
+    Ok(build_models_dev_catalog_payload(&catalog))
 }
 
 // ============================================================================
@@ -638,9 +1015,33 @@ pub async fn fetch_remote_preset_models(
         log::warn!("[PresetModels] Failed to write cache: {}", e);
     } else {
         log::info!("[PresetModels] Cache updated from remote");
+        invalidate_runtime_indexes();
     }
 
     Ok(json)
+}
+
+/// Read the current models.dev catalog status (cache vs bundled fallback,
+/// provider count, deduplicated model count).
+#[ai_toolbox_rpc_macros::command]
+pub fn get_models_dev_catalog_status() -> Result<ModelsDevCatalogStatus, String> {
+    load_models_dev_catalog_payload().map(|payload| payload.status)
+}
+
+/// Load the deduplicated models.dev catalog presets for the frontend L2 index.
+#[ai_toolbox_rpc_macros::command]
+pub fn load_models_dev_catalog_presets() -> Result<ModelsDevCatalogPayload, String> {
+    load_models_dev_catalog_payload()
+}
+
+/// Refresh the models.dev catalog from the remote API, persist it, invalidate
+/// backend runtime indexes and return the refreshed payload.
+#[ai_toolbox_rpc_macros::command]
+pub async fn refresh_models_dev_catalog(
+    state: crate::host::State<'_, SqliteDbState>,
+) -> Result<ModelsDevCatalogPayload, String> {
+    let catalog = free_models::refresh_models_dev_catalog_cache(&state).await?;
+    Ok(build_models_dev_catalog_payload(&catalog))
 }
 
 #[cfg(test)]
@@ -651,7 +1052,9 @@ mod tests {
     use super::find_preset_model_for_id;
     use super::find_preset_model_for_id_with_npms;
     use super::input_modalities_for_model_id;
+    use super::output_limit_for_model_id;
     use super::parse_preset_spec;
+    use super::supports_reasoning_for_model_id;
     use super::PresetModelCost;
     use super::PresetModelSpec;
     use super::DEFAULT_PRESET_MODELS_JSON;
@@ -778,6 +1181,31 @@ mod tests {
                 assert_eq!(context_limit_for_model_id(id), declared, "{id}");
             }
         }
+    }
+
+    #[test]
+    fn single_field_lookups_match_l1_ids_case_insensitively_without_l2_fallthrough() {
+        // Uppercase and mixed-case L1 ids resolve through the normalized keys.
+        assert_eq!(
+            display_name_for_model_id("GPT-6-ASTRA").as_deref(),
+            Some("GPT-6 Astra")
+        );
+        assert_eq!(
+            input_modalities_for_model_id("DEEPSEEK-CHAT"),
+            Some(vec!["text".to_string()])
+        );
+        assert_eq!(context_limit_for_model_id("DEEPSEEK-CHAT"), Some(128_000));
+        assert_eq!(output_limit_for_model_id("DeepSeek-Chat"), Some(8_192));
+        assert!(supports_reasoning_for_model_id("GPT-6-ASTRA"));
+        assert!(!supports_reasoning_for_model_id("DEEPSEEK-CHAT"));
+
+        // Mixed-case lookups for a curated id that declares no modalities or
+        // limits still stop at L1 and never fall through to models.dev.
+        assert_eq!(display_name_for_model_id("GPT-5.4-NANO").as_deref(), Some("GPT-5.4 nano"));
+        assert_eq!(input_modalities_for_model_id("GPT-5.4-NANO"), None);
+        assert_eq!(context_limit_for_model_id("GPT-5.4-NANO"), None);
+        assert_eq!(output_limit_for_model_id("GPT-5.4-NANO"), None);
+        assert!(supports_reasoning_for_model_id("GPT-5.4-NANO"));
     }
 
     fn bundled_anthropic_models() -> Value {
@@ -1573,5 +2001,412 @@ mod tests {
             );
             assert!(variant.get("thinking").is_none());
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // L2 models.dev catalog fallback + hot-refreshable runtime indexes
+    // ------------------------------------------------------------------------
+
+    fn synthetic_indexes(curated: Option<&Value>, catalog: Option<&Value>) -> super::PresetRuntimeIndexes {
+        super::build_runtime_indexes_from_parts(
+            super::parse_curated_groups(curated),
+            catalog,
+        )
+    }
+
+    #[test]
+    fn models_dev_only_model_resolves_from_l2_catalog() {
+        // `kimi-k2-0905-preview` ships only in models.dev, not in the curated
+        // preset_models.json. Canonical provider selection must prefer the
+        // whitelisted `moonshotai` over the third-party `302ai` duplicate.
+        let preset = find_preset_model_for_id("kimi-k2-0905-preview", None)
+            .expect("L2 catalog model should resolve");
+        assert_eq!(preset.id, "kimi-k2-0905-preview");
+        assert_eq!(preset.name, "Kimi K2 0905");
+        assert_eq!(preset.context_limit, Some(262_144));
+        assert_eq!(preset.output_limit, Some(262_144));
+        assert_eq!(preset.input_modalities, Some(vec!["text".to_string()]));
+        assert_eq!(preset.output_modalities, Some(vec!["text".to_string()]));
+        assert_eq!(preset.reasoning, Some(false));
+        assert_eq!(preset.tool_call, Some(true));
+        assert_eq!(preset.temperature, Some(true));
+        assert_eq!(preset.attachment, Some(false));
+        assert_eq!(
+            preset.cost,
+            Some(PresetModelCost {
+                input: Some(0.6),
+                output: Some(2.5),
+                cache_read: Some(0.15),
+                cache_write: None,
+            })
+        );
+
+        // Single-field lookups use the same L2 catalog for ids absent from L1.
+        assert_eq!(
+            context_limit_for_model_id("gemini-flash-lite-latest"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            super::output_limit_for_model_id("gemini-flash-lite-latest"),
+            Some(65_536)
+        );
+        assert_eq!(
+            display_name_for_model_id("gemini-flash-lite-latest").as_deref(),
+            Some("Gemini Flash-Lite Latest")
+        );
+        assert!(super::supports_reasoning_for_model_id(
+            "gemini-flash-lite-latest"
+        ));
+        assert!(input_modalities_for_model_id("gemini-flash-lite-latest")
+            .expect("catalog modalities")
+            .contains(&"image".to_string()));
+    }
+
+    #[test]
+    fn curated_presets_never_fall_through_to_models_dev_catalog() {
+        // Real bundled regression guard: gpt-5.4-nano intentionally declares
+        // no modalities in L1 even though models.dev lists image input.
+        assert_eq!(input_modalities_for_model_id("gpt-5.4-nano"), None);
+
+        let curated = json!({
+            "@ai-sdk/openai": [
+                { "id": "gpt-5.4-nano", "name": "Curated Nano", "reasoning": true }
+            ]
+        });
+        let catalog = json!({
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "gpt-5.4-nano": {
+                        "name": "Catalog Nano",
+                        "limit": { "context": 400000, "output": 128000 },
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                        "reasoning": false,
+                        "tool_call": true,
+                        "temperature": false,
+                        "attachment": true,
+                        "cost": { "input": 1.0, "output": 4.0, "cache_read": 0.1, "cache_write": 0.2 }
+                    },
+                    "catalog-only": {
+                        "name": "Catalog Only",
+                        "limit": { "context": 200000, "output": 64000 },
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                        "reasoning": true,
+                        "tool_call": true,
+                        "temperature": true,
+                        "attachment": false,
+                        "cost": { "input": 0.5, "output": 1.5 }
+                    }
+                }
+            }
+        });
+        let indexes = synthetic_indexes(Some(&curated), Some(&catalog));
+
+        assert_eq!(
+            super::display_name_in_indexes(&indexes, "gpt-5.4-nano").as_deref(),
+            Some("Curated Nano")
+        );
+        assert_eq!(
+            super::input_modalities_in_indexes(&indexes, "gpt-5.4-nano"),
+            None
+        );
+        assert_eq!(
+            super::context_limit_in_indexes(&indexes, "gpt-5.4-nano"),
+            None
+        );
+        assert_eq!(
+            super::output_limit_in_indexes(&indexes, "gpt-5.4-nano"),
+            None
+        );
+        assert!(super::supports_reasoning_in_indexes(&indexes, "gpt-5.4-nano"));
+
+        // The curated spec keeps L1 fields and never borrows L2-only fields.
+        let resolved = find_in_preset_groups(&indexes.groups, "gpt-5.4-nano", &[])
+            .expect("L1 spec");
+        assert_eq!(resolved.name, "Curated Nano");
+        assert_eq!(resolved.context_limit, None);
+        assert_eq!(resolved.input_modalities, None);
+        assert_eq!(resolved.reasoning, Some(true));
+        // L1-first resolution returns the curated spec, never the L2 entry.
+        let l1_first = find_in_preset_groups(&indexes.groups, "gpt-5.4-nano", &[])
+            .or_else(|| super::find_in_catalog(&indexes, "gpt-5.4-nano", &[]))
+            .expect("L1-first spec");
+        assert_eq!(l1_first.name, "Curated Nano");
+        assert_eq!(l1_first.context_limit, None);
+
+        // Catalog-only ids still resolve from L2 with every parsed field.
+        let catalog_spec =
+            super::find_in_catalog(&indexes, "catalog-only", &[]).expect("L2 spec");
+        assert_eq!(catalog_spec.name, "Catalog Only");
+        assert_eq!(catalog_spec.context_limit, Some(200_000));
+        assert_eq!(catalog_spec.output_limit, Some(64_000));
+        assert_eq!(catalog_spec.tool_call, Some(true));
+        assert_eq!(catalog_spec.temperature, Some(true));
+        assert_eq!(
+            super::input_modalities_in_indexes(&indexes, "catalog-only"),
+            Some(vec!["text".to_string(), "image".to_string()])
+        );
+        assert_eq!(
+            super::context_limit_in_indexes(&indexes, "catalog-only"),
+            Some(200_000)
+        );
+        assert_eq!(
+            super::output_limit_in_indexes(&indexes, "catalog-only"),
+            Some(64_000)
+        );
+        assert!(super::supports_reasoning_in_indexes(&indexes, "catalog-only"));
+        // Lookup is case-insensitive and preserves the catalog's own id casing.
+        assert_eq!(
+            super::catalog_spec_for_model_id(&indexes, "CATALOG-ONLY")
+                .expect("case-insensitive L2 lookup")
+                .id,
+            "catalog-only"
+        );
+    }
+
+    #[test]
+    fn models_dev_catalog_selects_authoritative_provider_for_duplicate_ids() {
+        let catalog = json!({
+            "302ai": {
+                "npm": "@ai-sdk/openai-compatible",
+                "models": {
+                    "claude-sonnet-4-6": {
+                        "name": "Claude Sonnet 4.6",
+                        "limit": { "context": 1000000, "output": 64000 },
+                        "modalities": { "input": ["text", "image"], "output": ["text"] }
+                    }
+                }
+            },
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "shared-official": { "name": "Shared" }
+                }
+            },
+            "anthropic": {
+                "npm": "@ai-sdk/anthropic",
+                "models": {
+                    "claude-sonnet-4-6": {
+                        "name": "Claude Sonnet 4.6",
+                        "limit": { "context": 200000, "output": 64000 },
+                        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] }
+                    },
+                    "shared-official": { "name": "Shared" }
+                }
+            },
+            "aggregator-a": {
+                "npm": "@ai-sdk/openai-compatible",
+                "models": {
+                    "tie-model": { "name": "tie-model" }
+                }
+            },
+            "aggregator-b": {
+                "npm": "@ai-sdk/openai-compatible",
+                "models": {
+                    "tie-model": {
+                        "name": "Readable Tie Model",
+                        "limit": { "context": 128000, "output": 16000 },
+                        "modalities": { "input": ["text", "image"], "output": ["text"] }
+                    }
+                }
+            }
+        });
+        let indexes = synthetic_indexes(None, Some(&catalog));
+
+        // Official provider order wins: anthropic beats 302ai, and anthropic
+        // sits before openai in the authoritative list.
+        let canonical = super::find_in_catalog(&indexes, "claude-sonnet-4-6", &[])
+            .expect("canonical duplicate");
+        assert_eq!(canonical.context_limit, Some(200_000));
+        assert_eq!(
+            super::select_canonical_catalog_entry(
+                indexes.catalog_by_id.get("claude-sonnet-4-6").unwrap(),
+                &[]
+            )
+            .unwrap()
+            .provider_id,
+            "anthropic"
+        );
+        assert_eq!(
+            super::select_canonical_catalog_entry(
+                indexes.catalog_by_id.get("shared-official").unwrap(),
+                &[]
+            )
+            .unwrap()
+            .provider_id,
+            "anthropic"
+        );
+
+        // Caller preferred npms take precedence over official ordering.
+        assert_eq!(
+            super::select_canonical_catalog_entry(
+                indexes.catalog_by_id.get("claude-sonnet-4-6").unwrap(),
+                &["@ai-sdk/openai-compatible"]
+            )
+            .unwrap()
+            .provider_id,
+            "302ai"
+        );
+        // Preferred npm order is honored.
+        assert_eq!(
+            super::select_canonical_catalog_entry(
+                indexes.catalog_by_id.get("claude-sonnet-4-6").unwrap(),
+                &["@ai-sdk/openai", "@ai-sdk/anthropic"]
+            )
+            .unwrap()
+            .provider_id,
+            "anthropic"
+        );
+
+        // No preferred npms and no whitelisted provider: completeness decides.
+        assert_eq!(
+            super::select_canonical_catalog_entry(
+                indexes.catalog_by_id.get("tie-model").unwrap(),
+                &[]
+            )
+            .unwrap()
+            .provider_id,
+            "aggregator-b"
+        );
+    }
+
+    #[test]
+    fn models_dev_catalog_payload_dedupes_and_serializes_contract() {
+        let catalog = json!({
+            "302ai": {
+                "npm": "@ai-sdk/openai-compatible",
+                "models": {
+                    "claude-sonnet-4-6": {
+                        "name": "Claude Sonnet 4.6",
+                        "limit": { "context": 1000000, "output": 64000 },
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                        "reasoning": true,
+                        "tool_call": true,
+                        "temperature": true,
+                        "attachment": true,
+                        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 }
+                    },
+                    "deprecated-model": { "status": "deprecated" },
+                    "zeta-model": {
+                        "name": "Zeta",
+                        "limit": { "context": 1000, "output": 100 }
+                    }
+                }
+            },
+            "anthropic": {
+                "npm": "@ai-sdk/anthropic",
+                "models": {
+                    "claude-sonnet-4-6": {
+                        "name": "Claude Sonnet 4.6",
+                        "limit": { "context": 1000000, "output": 128000 },
+                        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+                        "reasoning": true,
+                        "tool_call": true,
+                        "temperature": true,
+                        "attachment": true,
+                        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 }
+                    }
+                }
+            },
+            "empty-provider": { "npm": "@ai-sdk/openai-compatible", "models": {} }
+        });
+        let payload = super::build_models_dev_catalog_payload(
+            &crate::coding::open_code::free_models::EffectiveModelsDevCatalog {
+                providers: catalog,
+                source: "cache",
+                updated_at: Some("2026-12-16T00:00:00Z".to_string()),
+            },
+        );
+
+        assert_eq!(payload.status.source, "cache");
+        assert_eq!(
+            payload.status.updated_at.as_deref(),
+            Some("2026-12-16T00:00:00Z")
+        );
+        assert_eq!(payload.status.provider_count, 2);
+        assert_eq!(payload.status.model_count, 2);
+        assert_eq!(
+            payload
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-sonnet-4-6", "zeta-model"]
+        );
+
+        let sonnet = &payload.models[0];
+        assert_eq!(sonnet.provider_id, "anthropic");
+        assert_eq!(sonnet.npm, "@ai-sdk/anthropic");
+        assert_eq!(sonnet.output_limit, Some(128_000));
+        let modalities = sonnet.modalities.as_ref().expect("modalities");
+        assert_eq!(modalities.input, vec!["text", "image", "pdf"]);
+
+        let serialized = serde_json::to_value(sonnet).expect("serialize catalog model");
+        assert_eq!(serialized["providerId"], "anthropic");
+        assert_eq!(serialized["contextLimit"], 1_000_000u64);
+        assert_eq!(serialized["tool_call"], true);
+        assert!(serialized.get("toolCall").is_none());
+        assert_eq!(serialized["cost"]["cacheRead"], 0.3);
+        assert_eq!(serialized["cost"]["cacheWrite"], 3.75);
+        // Optional fields stay omitted when the catalog does not declare them.
+        let zeta = serde_json::to_value(&payload.models[1]).expect("serialize zeta");
+        assert!(zeta.get("modalities").is_none());
+        assert!(zeta.get("cost").is_none());
+        assert!(zeta.get("tool_call").is_none());
+    }
+
+    #[test]
+    fn bundled_models_dev_catalog_payload_is_deduped_and_sorted() {
+        let payload = super::load_models_dev_catalog_payload().expect("bundled catalog payload");
+        assert_eq!(payload.status.source, "bundled");
+        assert!(payload.status.updated_at.is_none());
+        assert!(!payload.models.is_empty());
+        assert_eq!(payload.status.model_count, payload.models.len());
+        assert!(payload.status.provider_count > 100);
+
+        assert!(payload
+            .models
+            .windows(2)
+            .all(|pair| pair[0].id <= pair[1].id));
+        let mut seen_lowercase = std::collections::HashSet::new();
+        for model in &payload.models {
+            assert!(
+                seen_lowercase.insert(model.id.to_lowercase()),
+                "duplicate catalog id {}",
+                model.id
+            );
+            assert!(!model.npm.trim().is_empty(), "{} lacks npm", model.id);
+        }
+
+        let sonnet = payload
+            .models
+            .iter()
+            .find(|model| model.id == "claude-sonnet-4-6")
+            .expect("canonical Claude Sonnet 4.6 entry");
+        assert_eq!(sonnet.provider_id, "anthropic");
+        let nano = payload
+            .models
+            .iter()
+            .find(|model| model.id == "gpt-5.4-nano")
+            .expect("gpt-5.4-nano entry");
+        assert_eq!(nano.provider_id, "openai");
+
+        let status = super::get_models_dev_catalog_status().expect("catalog status");
+        assert_eq!(status.source, payload.status.source);
+        assert_eq!(status.provider_count, payload.status.provider_count);
+        assert_eq!(status.model_count, payload.status.model_count);
+        assert_eq!(status.updated_at, payload.status.updated_at);
+    }
+
+    #[test]
+    fn invalidate_runtime_indexes_rebuilds_on_next_lookup() {
+        let first = super::runtime_indexes();
+        let cached = super::runtime_indexes();
+        assert!(std::sync::Arc::ptr_eq(&first, &cached));
+
+        super::invalidate_runtime_indexes();
+
+        let rebuilt = super::runtime_indexes();
+        assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
     }
 }
