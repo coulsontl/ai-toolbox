@@ -6,11 +6,21 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { getLastPluginsPath } from '../utils/pluginNavigation';
 import styles from './PluginsButton.module.less';
 
-const PluginsButton: React.FC = () => {
+interface PluginsButtonProps {
+  /** Whether the current `/plugins/*` route is represented by an enabled top tab. */
+  hasActiveTopTab?: boolean;
+  /** Route to open when the button is not already active. */
+  targetPath?: string;
+}
+
+const PluginsButton: React.FC<PluginsButtonProps> = ({
+  hasActiveTopTab = false,
+  targetPath,
+}) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const isActive = location.pathname.startsWith('/plugins');
+  const isActive = location.pathname.startsWith('/plugins') && !hasActiveTopTab;
 
   const handleClick = () => {
     // Stay on the current plugins sub-route when already inside `/plugins`,
@@ -18,7 +28,7 @@ const PluginsButton: React.FC = () => {
     if (isActive) {
       return;
     }
-    navigate(getLastPluginsPath());
+    navigate(targetPath ?? getLastPluginsPath());
   };
 
   return (

@@ -55,6 +55,16 @@ export const MODULES: Module[] = [
   // },
 ];
 
+/**
+ * Built-in plugin management shortcuts that can be pinned to the left side of
+ * the top tab bar. They are opt-in (absent from default `visible_tabs`) and
+ * toggled in Settings -> Module Visibility like a regular CLI tab.
+ */
+export const PLUGIN_SHORTCUT_SUB_TABS: SubTab[] = [
+  { key: 'pluginAccounts', labelKey: 'subModules.pluginAccounts', path: '/plugins/accounts' },
+  { key: 'pluginRoutes', labelKey: 'subModules.pluginRoutes', path: '/plugins/routes' },
+];
+
 export const SETTINGS_MODULE: Module = {
   key: 'settings',
   labelKey: 'modules.settings',

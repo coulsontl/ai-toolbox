@@ -50,6 +50,7 @@ import { useRuntimeStore } from '@/stores/runtimeStore';
 import { AdminAccountSection } from '@/features/auth';
 import InlineNotice from '@/components/common/InlineNotice';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
+import { usePluginPages } from '@/features/coding/shared/plugins/usePluginPages';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
 import { BackupSettingsModal, ControlApiSettingsCard, PluginRestoreConflictModal, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
@@ -116,6 +117,7 @@ import { triggerFileDownload } from '@/platform/web-shim/download';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import {
   buildCodingTabOrder,
+  isPluginPageTabKey,
   rebuildVisibleTabsAfterCodingReorder,
   rebuildVisibleTabsAfterCodingToggle,
 } from '@/utils/codingTabOrder';
@@ -161,6 +163,12 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
 
 /** Built-in coding tabs rendered on the left row (order is the default order). */
 const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
+
+/** Built-in plugin shortcuts toggleable from the left row (opt-in, off by default). */
+const PLUGIN_SHORTCUT_TABS = ['pluginAccounts', 'pluginRoutes'] as const;
+
+/** Built-in left-row chips: coding CLIs plus plugin management shortcuts. */
+const LEFT_TOGGLEABLE_TABS = [...CODING_TABS, ...PLUGIN_SHORTCUT_TABS] as const;
 
 /** Local mutable holder so Modal.confirm content can toggle without reopening. */
 const createSkipCliCustomRootsHolder = () => {
@@ -374,6 +382,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setRightToolbarOrder,
   } = useSettingsStore();
   const { subTabs: pluginCustomSubTabs } = usePluginCustomTabs();
+  const { subTabs: pluginPageSubTabs } = usePluginPages();
   const { capabilities } = useRuntimeStore();
 
   const isWindows = React.useMemo(() => platform() === 'windows', []);
@@ -1371,7 +1380,12 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   // Every plugin tab is runtime-declared and locked as always-on in this card:
   // CLI agent tabs (`agent:*`) and custom workbench tabs (`tab:*`) both follow
-  // their package's enabled switch, never this card's chips.
+  // their package's enabled switch, never this card's chips. Plugin pages
+  // (`page:*`) only join this row when they are pinned to the top bar.
+  const pinnedPluginPageTabs = React.useMemo(
+    () => pluginPageSubTabs.filter((tab) => visibleTabs.includes(tab.key)),
+    [pluginPageSubTabs, visibleTabs],
+  );
   const pluginTabLabelByKey = React.useMemo(() => {
     const labels = new Map<string, string>();
     for (const pluginTab of pluginAgentTabs) {
@@ -1380,8 +1394,18 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     for (const customTab of pluginCustomSubTabs) {
       labels.set(customTab.key, customTab.label ?? customTab.key);
     }
+    for (const pageTab of pinnedPluginPageTabs) {
+      labels.set(pageTab.key, pageTab.label ?? pageTab.key);
+    }
     return labels;
-  }, [pluginAgentTabs, pluginCustomSubTabs]);
+  }, [pinnedPluginPageTabs, pluginAgentTabs, pluginCustomSubTabs]);
+  const pluginPagePathByKey = React.useMemo(() => {
+    const paths = new Map<string, string>();
+    for (const pageTab of pinnedPluginPageTabs) {
+      paths.set(pageTab.key, pageTab.path);
+    }
+    return paths;
+  }, [pinnedPluginPageTabs]);
   const activePluginTabKeys = React.useMemo(
     () => [...pluginTabLabelByKey.keys()],
     [pluginTabLabelByKey],
@@ -1392,14 +1416,19 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   // original relative position. Active plugin tabs absent from visibleTabs are
   // appended and only get a persisted slot once the user drags them.
   const [codingTabOrder, setCodingTabOrder] = React.useState<string[]>(() =>
-    buildCodingTabOrder(CODING_TABS, activePluginTabKeys, visibleTabs),
+    buildCodingTabOrder(LEFT_TOGGLEABLE_TABS, activePluginTabKeys, visibleTabs),
   );
 
   // Keep the chip order in sync while the page is kept alive: plugin tabs can be
   // enabled/disabled in Plugins, and toggling or dragging must not jump chips.
   React.useEffect(() => {
     setCodingTabOrder((previousOrder) =>
-      buildCodingTabOrder(CODING_TABS, activePluginTabKeys, visibleTabs, previousOrder),
+      buildCodingTabOrder(
+        LEFT_TOGGLEABLE_TABS,
+        activePluginTabKeys,
+        visibleTabs,
+        previousOrder,
+      ),
     );
   }, [activePluginTabKeys, visibleTabs]);
 
@@ -1419,7 +1448,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
       rebuildVisibleTabsAfterCodingReorder(
         newOrder,
         visibleTabs,
-        CODING_TABS,
+        LEFT_TOGGLEABLE_TABS,
         activePluginTabKeys,
         defaultRightTabs,
       ),
@@ -1433,7 +1462,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         visibleTabs,
         key,
         checked,
-        CODING_TABS,
+        LEFT_TOGGLEABLE_TABS,
         activePluginTabKeys,
         defaultRightTabs,
       ),
@@ -1460,6 +1489,15 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
       return;
     }
     message.info(t('settings.tabVisibility.pluginsEntryHiddenHint'));
+  };
+
+  // Pinned plugin pages are top-bar tabs, so the chip opens that page directly
+  // even when the right-side Plugins entry is hidden.
+  const handlePluginPageChipClick = (key: string) => {
+    const pagePath = pluginPagePathByKey.get(key);
+    if (pagePath) {
+      navigate(pagePath);
+    }
   };
 
   const handleOtherTabToggle = (key: string, checked: boolean) => {
@@ -1646,17 +1684,31 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
                 {codingTabOrder.map((key) => {
                   const pluginTabLabel = pluginTabLabelByKey.get(key);
                   const isPluginTab = pluginTabLabel !== undefined;
+                  const isPluginPageTab = isPluginPageTabKey(key);
+                  const isPluginChip = isPluginTab || isPluginPageTab;
                   return (
                     <SortableTabChip
                       key={key}
                       id={key}
                       label={pluginTabLabel ?? t(`subModules.${key}`)}
-                      checked={isPluginTab ? true : visibleTabs.includes(key)}
+                      checked={isPluginChip ? true : visibleTabs.includes(key)}
                       onToggle={(checked) => handleCodingTabToggle(key, checked)}
                       reorderMode={reorderMode}
-                      isPlugin={isPluginTab}
-                      tooltip={isPluginTab ? t('settings.tabVisibility.pluginTabHint') : undefined}
-                      onPluginClick={isPluginTab ? handlePluginChipClick : undefined}
+                      isPlugin={isPluginChip}
+                      tooltip={
+                        isPluginPageTab
+                          ? t('settings.tabVisibility.pluginPageTabHint')
+                          : isPluginChip
+                            ? t('settings.tabVisibility.pluginTabHint')
+                            : undefined
+                      }
+                      onPluginClick={
+                        isPluginPageTab
+                          ? () => handlePluginPageChipClick(key)
+                          : isPluginChip
+                            ? handlePluginChipClick
+                            : undefined
+                      }
                     />
                   );
                 })}

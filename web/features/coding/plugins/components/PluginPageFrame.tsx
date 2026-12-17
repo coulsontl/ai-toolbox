@@ -1,5 +1,5 @@
 import React from 'react';
-import { Spin } from 'antd';
+import { Spin, Switch, Tooltip } from 'antd';
 import { RefreshCw, Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -60,6 +60,9 @@ interface PluginPageFrameProps {
   visible: boolean;
   theme: PluginBridgeTheme;
   options: Record<string, unknown> | null;
+  /** Whether this page currently owns a top-bar tab. */
+  pinnedToTop: boolean;
+  onTogglePinToTop: (checked: boolean) => void;
   /** A `magpie.actions` event to hand to this page once it is ready. */
   pendingAction?: PluginPagePendingAction | null;
   onRetrySession: () => void;
@@ -83,6 +86,8 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   visible,
   theme,
   options,
+  pinnedToTop,
+  onTogglePinToTop,
   pendingAction,
   onRetrySession,
   onOptionsChanged,
@@ -785,6 +790,20 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
           </span>
         </div>
         <div className={styles.actions}>
+          <Tooltip title={t('plugins.pageHost.showInTopBarTooltip')}>
+            <label className={styles.pinToggle}>
+              <Switch
+                size="small"
+                checked={pinnedToTop}
+                onChange={onTogglePinToTop}
+                aria-label={t('plugins.pageHost.showInTopBar')}
+              />
+              <span className={styles.pinToggleLabel}>
+                {t('plugins.pageHost.showInTopBar')}
+              </span>
+            </label>
+          </Tooltip>
+          <span className={styles.actionsDivider} aria-hidden="true" />
           <button
             type="button"
             className={styles.toolButton}

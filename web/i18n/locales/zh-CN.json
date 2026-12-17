@@ -33,7 +33,9 @@
     "codebuddy": "CodeBuddy",
     "skills": "Skills",
     "mcp": "MCP",
-    "plugins": "插件"
+    "plugins": "插件",
+    "pluginAccounts": "渠道与账号",
+    "pluginRoutes": "模型路由"
   },
   "providerBilling": {
     "title": "计费配置",
@@ -2028,6 +2030,7 @@
       "collapseExpandedToolbar": "收起模块",
       "sort": "排序",
       "pluginTabHint": "由插件提供，无法在此关闭，点击前往「插件」管理停用或卸载",
+      "pluginPageTabHint": "已在顶部显示；可在该插件页面顶部关闭「顶部显示」，开启排序后可拖拽调整顺序",
       "pluginsEntryHiddenHint": "请先在下方右侧开启「插件」入口，再前往插件管理停用或卸载"
     },
     "proxy": {
@@ -8864,6 +8867,8 @@
     "pageHost": {
       "reload": "重新加载",
       "options": "插件选项",
+      "showInTopBar": "顶部显示",
+      "showInTopBarTooltip": "开启后显示在顶部标签栏，可在 设置 → 模块显示 中调整顺序",
       "loading": "正在打开页面…",
       "openFailed": "页面打开失败",
       "unresponsiveTitle": "页面已停止响应",

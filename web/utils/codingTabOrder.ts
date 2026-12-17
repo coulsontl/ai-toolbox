@@ -1,5 +1,6 @@
 export const PLUGIN_AGENT_TAB_PREFIX = 'agent:';
 export const PLUGIN_CUSTOM_TAB_PREFIX = 'tab:';
+export const PLUGIN_PAGE_TAB_PREFIX = 'page:';
 
 /**
  * Stable top-bar key of one plugin custom workbench tab. Both ids are
@@ -18,20 +19,32 @@ export const isPluginCustomTabKey = (key: string): boolean =>
   key.startsWith(PLUGIN_CUSTOM_TAB_PREFIX);
 
 /**
- * Both prefixes are runtime-declared plugin tabs: CLI agent tabs (`agent:*`)
- * and custom workbench tabs (`tab:*`). They share ordering and lock semantics:
- * their package owns visibility, and `visibleTabs` owns their position.
+ * Stable top-bar key of one plugin page shown via the page's own "show in top
+ * bar" switch. Ids are percent-encoded so a Windows local-path plugin id never
+ * breaks the rc-tabs `data-node-key` CSS selector used to measure tab offsets.
+ */
+export const buildPluginPageTabKey = (pluginId: string, pageId: string): string =>
+  `${PLUGIN_PAGE_TAB_PREFIX}${encodeURIComponent(pluginId)}:${encodeURIComponent(pageId)}`;
+
+export const isPluginPageTabKey = (key: string): boolean =>
+  key.startsWith(PLUGIN_PAGE_TAB_PREFIX);
+
+/**
+ * All three prefixes are runtime-declared plugin tabs: CLI agent tabs
+ * (`agent:*`), custom workbench tabs (`tab:*`) and pinned plugin pages
+ * (`page:*`). They share ordering and slot-preservation semantics: their
+ * package owns visibility/activation, and `visibleTabs` owns their position.
  */
 export const isPluginDynamicTabKey = (key: string): boolean =>
-  isPluginAgentTabKey(key) || isPluginCustomTabKey(key);
+  isPluginAgentTabKey(key) || isPluginCustomTabKey(key) || isPluginPageTabKey(key);
 
 /**
  * Resolve the ordered coding sub-tabs shown in the top header.
  *
  * - Built-in tabs are gated and ordered by `visibleTabs`.
- * - Plugin dynamic tabs (`agent:*` and `tab:*`) are gated by `pluginTabs`
- *   (managed in Plugins), positioned by `visibleTabs` when present, and
- *   appended at the end otherwise.
+ * - Plugin dynamic tabs (`agent:*`, `tab:*` and `page:*`) are gated by
+ *   runtime state (managed in Plugins / the plugin page itself), positioned by
+ *   `visibleTabs` when present, and appended at the end otherwise.
  */
 export const resolveOrderedCodingSubTabs = <T extends { key: string }>(
   builtinSubTabs: readonly T[],
@@ -225,8 +238,8 @@ const collectNonCodingTabs = (
 /**
  * Rebuild `visibleTabs` after dragging chips in Settings -> Module Visibility.
  * Persists the new relative order of every visible built-in tab and every active
- * plugin tab (`agent:*` and `tab:*`) while keeping any temporarily disabled
- * plugin tab slots.
+ * plugin tab (`agent:*`, `tab:*` and `page:*`) while keeping any temporarily
+ * disabled plugin tab slots.
  */
 export const rebuildVisibleTabsAfterCodingReorder = (
   newCodingOrder: readonly string[],

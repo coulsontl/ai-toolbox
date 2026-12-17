@@ -4,12 +4,13 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { RobotOutlined, SettingOutlined } from '@ant-design/icons';
-import { ChevronsLeft } from 'lucide-react';
+import { ChevronsLeft, Route, Users } from 'lucide-react';
 import { platform } from '@tauri-apps/plugin-os';
 import { takePendingTrayNavigation } from '@/services';
-import { MODULES, type SubTab } from '@/constants';
+import { MODULES, PLUGIN_SHORTCUT_SUB_TABS, type SubTab } from '@/constants';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
-import { resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
+import { usePluginPages } from '@/features/coding/shared/plugins/usePluginPages';
+import { isPluginPageTabKey, resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
 import { partitionRightToolbarItems, resolveRightToolbarOrder } from '@/utils/toolbarCollapse';
 import { useAppStore, useSettingsStore, useRuntimeStore } from '@/stores';
 import { useThemeStore } from '@/stores/themeStore';
@@ -24,6 +25,11 @@ import { McpButton } from '@/features/coding/mcp';
 import { ImageButton } from '@/features/coding/image';
 import { GatewayButton } from '@/features/coding/gateway';
 import { PluginsButton } from '@/features/coding/plugins';
+import {
+  getPluginsButtonTargetPath,
+  isPluginsPathPinnedToTopTab,
+  resolvePluginTopTabKeyForPath,
+} from '@/features/coding/plugins/utils/pluginNavigation';
 import { ensureExtensionTrayClickListener } from '@/features/coding/plugins/utils/extensionTrayEvents';
 import { ensureExtensionTaskTriggerListener } from '@/features/coding/plugins/utils/extensionTaskEvents';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
@@ -204,7 +210,6 @@ const MainLayout: React.FC = () => {
     || isPluginsPage
     || isImagePage
     || isMiniBrowserPage;
-  const isNonTabPage = isStandalonePage || routeChrome.mode !== 'default';
   const showCodingTabs = showAppHeader && routeChrome.mode === 'default';
 
   // Plugin CLI agents are runtime tabs: installing/enabling an agent adds its
@@ -231,26 +236,65 @@ const MainLayout: React.FC = () => {
   // or enabling a plugin tab adds its entry without a static MODULES change.
   const { subTabs: pluginCustomTabs, ready: pluginCustomTabsReady } =
     usePluginCustomTabs();
-  // Get coding module's subTabs, gated by visibility settings. Both plugin CLI
-  // agent tabs (`agent:*`) and custom workbench tabs (`tab:*`) are positioned
-  // by `visibleTabs` when it has a slot for them and are appended at the end
-  // otherwise.
+  // Plugin pages (`page:*`) only enter the top bar when their own switch added
+  // the key to `visibleTabs`; enabled-but-unpinned pages stay sidebar-only.
+  const {
+    pages: pluginPages,
+    subTabs: pluginPageSubTabs,
+    ready: pluginPagesReady,
+  } = usePluginPages();
+  const pinnedPluginPageTabs = React.useMemo(
+    () => pluginPageSubTabs.filter((tab) => visibleTabs.includes(tab.key)),
+    [pluginPageSubTabs, visibleTabs],
+  );
+  // Get coding module's subTabs, gated by visibility settings. Built-in plugin
+  // shortcuts (`pluginAccounts` / `pluginRoutes`) join the static left-side
+  // tabs, while plugin CLI agent tabs (`agent:*`), custom workbench tabs
+  // (`tab:*`) and pinned plugin pages (`page:*`) are positioned by
+  // `visibleTabs` when it has a slot for them and appended at the end otherwise.
   const codingModule = MODULES.find((m) => m.key === 'coding');
   const pluginDynamicTabs = React.useMemo(
-    () => [...agentTabs, ...pluginCustomTabs],
-    [agentTabs, pluginCustomTabs],
+    () => [...agentTabs, ...pluginCustomTabs, ...pinnedPluginPageTabs],
+    [agentTabs, pluginCustomTabs, pinnedPluginPageTabs],
   );
   const subTabs = React.useMemo(
-    () => resolveOrderedCodingSubTabs(codingModule?.subTabs || [], pluginDynamicTabs, visibleTabs),
-    [codingModule?.subTabs, pluginDynamicTabs, visibleTabs]
+    () => resolveOrderedCodingSubTabs(
+      [...(codingModule?.subTabs || []), ...PLUGIN_SHORTCUT_SUB_TABS],
+      pluginDynamicTabs,
+      visibleTabs,
+    ),
+    [codingModule?.subTabs, pluginDynamicTabs, visibleTabs],
   );
+
+  const matchedSubTab = React.useMemo<SubTab | null>(() => {
+    const pathname = location.pathname;
+    const direct = subTabs.find(
+      (tab) => pathname === tab.path || pathname.startsWith(`${tab.path}/`),
+    );
+    if (direct) {
+      return direct;
+    }
+    // A plugin page URL may omit `pageId` (`/plugins/page/:pluginId`), which
+    // does not literally match the pinned tab path; resolve the page first.
+    if (isPluginsPage) {
+      const topTabKey = resolvePluginTopTabKeyForPath(pathname, pluginPages);
+      if (topTabKey) {
+        return subTabs.find((tab) => tab.key === topTabKey) ?? null;
+      }
+    }
+    return null;
+  }, [isPluginsPage, location.pathname, pluginPages, subTabs]);
+  // A `/plugins/*` route backed by an enabled top tab behaves like a normal
+  // tab page: the coding tab strip highlights it and the Plugins button does
+  // not claim the active state.
+  const isPluginsPathInTopTabs = isPluginsPage && matchedSubTab !== null;
+  const isNonTabPage =
+    !isPluginsPathInTopTabs && (isStandalonePage || routeChrome.mode !== 'default');
 
   // Current active tab key
   const currentTabKey = React.useMemo(() => {
-    for (const tab of subTabs) {
-      if (location.pathname === tab.path || location.pathname.startsWith(`${tab.path}/`)) {
-        return tab.key;
-      }
+    if (matchedSubTab) {
+      return matchedSubTab.key;
     }
     // An unknown or disabled workbench tab shows its own empty state; do not
     // claim that the first coding tab is active.
@@ -258,7 +302,7 @@ const MainLayout: React.FC = () => {
       return '';
     }
     return subTabs[0]?.key || '';
-  }, [isWorkbenchPage, location.pathname, subTabs]);
+  }, [isWorkbenchPage, matchedSubTab, subTabs]);
 
   // When every coding sub-tab is hidden (the Docker default view), `/` and
   // hidden coding routes have no tab to fall back to. Land on the first
@@ -282,6 +326,9 @@ const MainLayout: React.FC = () => {
     if (currentSubTab?.startsWith('tab:') && !pluginCustomTabsReady) {
       return;
     }
+    if (currentSubTab?.startsWith('page:') && !pluginPagesReady) {
+      return;
+    }
     const fallbackPath = resolveEmptyCodingTabsFallbackPath(visibleTabs);
     if (location.pathname === fallbackPath) {
       return;
@@ -300,6 +347,7 @@ const MainLayout: React.FC = () => {
     location.pathname,
     navigate,
     pluginCustomTabsReady,
+    pluginPagesReady,
     subTabs.length,
     visibleTabs,
   ]);
@@ -332,6 +380,7 @@ const MainLayout: React.FC = () => {
       // The persisted tab may be a plugin custom tab whose lookup has not
       // settled yet; wait for it instead of falling back to the first tab.
       if (currentSubTab?.startsWith('tab:') && !pluginCustomTabsReady) return;
+      if (currentSubTab?.startsWith('page:') && !pluginPagesReady) return;
       // Cold boot (window rebuild or app restart): prefer the last active
       // coding tab persisted by appStore over the first visible tab.
       const restoredPath = resolveInitialTabPath(location.pathname, PAGE_ROUTES, subTabs, currentSubTab);
@@ -344,6 +393,7 @@ const MainLayout: React.FC = () => {
     location.pathname,
     navigate,
     pluginCustomTabsReady,
+    pluginPagesReady,
     routeChrome,
     subTabs,
     visibleTabs,
@@ -369,9 +419,32 @@ const MainLayout: React.FC = () => {
     if (!isPluginsPage || isPluginsVisible) {
       return;
     }
+    // Opt-in top-bar plugin tabs stay reachable even when the right-side
+    // Plugins entry is hidden.
+    if (isPluginsPathPinnedToTopTab(location.pathname, visibleTabs, pluginPages)) {
+      return;
+    }
+    // A cold-start plugin page cannot be checked against the page registry yet;
+    // wait for it instead of evicting a page that is actually pinned.
+    if (
+      location.pathname.startsWith('/plugins/page/')
+      && !pluginPagesReady
+      && visibleTabs.some(isPluginPageTabKey)
+    ) {
+      return;
+    }
 
     navigate(subTabs[0]?.path ?? '/settings', { replace: true });
-  }, [isPluginsPage, isPluginsVisible, navigate, subTabs]);
+  }, [
+    isPluginsPage,
+    isPluginsVisible,
+    location.pathname,
+    navigate,
+    pluginPages,
+    pluginPagesReady,
+    subTabs,
+    visibleTabs,
+  ]);
 
   // Hiding the toolbar entry must also evict its route: an open /mini-browser
   // page would otherwise stay reachable with no visible way back to it.
@@ -450,7 +523,13 @@ const MainLayout: React.FC = () => {
     rightToolbarNodeByKey.set('gateway', <GatewayButton />);
   }
   if (isPluginsVisible) {
-    rightToolbarNodeByKey.set('plugins', <PluginsButton />);
+    rightToolbarNodeByKey.set(
+      'plugins',
+      <PluginsButton
+        hasActiveTopTab={isPluginsPathInTopTabs}
+        targetPath={getPluginsButtonTargetPath(visibleTabs, pluginPages)}
+      />,
+    );
   }
   if (isImageVisible) {
     rightToolbarNodeByKey.set('image', <ImageButton />);
@@ -560,6 +639,12 @@ const MainLayout: React.FC = () => {
                             <DeepSeek.Color size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'zcode' ? (
                             <Zhipu.Color size={16} className={styles.tabIconColor} />
+                          ) : tab.key === 'pluginAccounts' ? (
+                            <Users size={16} className={styles.tabIconColor} />
+                          ) : tab.key === 'pluginRoutes' ? (
+                            <Route size={16} className={styles.tabIconColor} />
+                          ) : tab.key.startsWith('page:') ? (
+                            tab.icon ?? null
                           ) : tab.key.startsWith('agent:') ? (
                             tab.icon ?? <RobotOutlined className={styles.tabIconColor} />
                           ) : tab.key.startsWith('tab:') ? (

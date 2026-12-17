@@ -10,15 +10,30 @@ const generalSettingsSource = readSource(
   '../../../../features/settings/pages/GeneralSettingsPage.tsx',
 );
 const settingsApiSource = readSource('../../../../services/settingsApi.ts');
+const runtimeVisibleTabsSource = readSource('../../../../utils/runtimeVisibleTabs.ts');
 const toolbarCollapseSource = readSource('../../../../utils/toolbarCollapse.ts');
+const pluginPageFrameSource = readSource(
+  '../../../../features/coding/plugins/components/PluginPageFrame.tsx',
+);
+const pluginAccountsViewSource = readSource(
+  '../../../../features/coding/plugins/components/PluginAccountsView.tsx',
+);
+const pluginModelRoutesViewSource = readSource(
+  '../../../../features/coding/plugins/components/PluginModelRoutesView.tsx',
+);
 const backendSettingsSource = readSource('../../../../../tauri/src/settings/types.rs');
 const backendAdapterSource = readSource('../../../../../tauri/src/settings/adapter.rs');
-const zhLocale = JSON.parse(readSource('../../../../i18n/locales/zh-CN.json')) as {
+interface LocaleFile {
   subModules: Record<string, string>;
-};
-const enLocale = JSON.parse(readSource('../../../../i18n/locales/en-US.json')) as {
-  subModules: Record<string, string>;
-};
+  settings: {
+    tabVisibility: Record<string, string>;
+  };
+  plugins: {
+    pageHost: Record<string, string>;
+  };
+}
+const zhLocale = JSON.parse(readSource('../../../../i18n/locales/zh-CN.json')) as LocaleFile;
+const enLocale = JSON.parse(readSource('../../../../i18n/locales/en-US.json')) as LocaleFile;
 
 /**
  * The embedded browser has no route of its own, so `visibleTabs` is the only gate
@@ -133,4 +148,116 @@ test('right-side entries render in the saved drag order and can be reordered in 
     /const visibleRightTabs = orderedRightTabs\.filter\(\(key\) => visibleTabs\.includes\(key\)\);/,
   );
   assert.match(generalSettingsSource, /reorderMode=\{reorderMode\}/);
+});
+
+test('plugin shortcut top tabs are opt-in and default off on every side', () => {
+  const frontendDefault = settingsApiSource.match(/visible_tabs: \[([^\]]*)\]/)?.[1] ?? '';
+  assert.notEqual(frontendDefault, '');
+  assert.doesNotMatch(frontendDefault, /pluginAccounts/);
+  assert.doesNotMatch(frontendDefault, /pluginRoutes/);
+  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginAccounts/);
+  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginRoutes/);
+  // Neither the backend defaults nor any historical baseline may ship the keys.
+  assert.doesNotMatch(backendSettingsSource, /pluginAccounts|pluginRoutes/);
+  assert.doesNotMatch(backendAdapterSource, /pluginAccounts|pluginRoutes/);
+  // These are top-tab shortcuts, not sidebar pages or syncable modules.
+  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginAccounts/);
+  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginRoutes/);
+
+  assert.equal(zhLocale.subModules.pluginAccounts, '渠道与账号');
+  assert.equal(zhLocale.subModules.pluginRoutes, '模型路由');
+  assert.equal(enLocale.subModules.pluginAccounts, 'Channels & Accounts');
+  assert.equal(enLocale.subModules.pluginRoutes, 'Model Routes');
+});
+
+test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsButton exclusion', () => {
+  assert.match(mainLayoutSource, /PLUGIN_SHORTCUT_SUB_TABS/);
+  assert.match(
+    mainLayoutSource,
+    /\[\.\.\.\(codingModule\?\.subTabs \|\| \[\]\), \.\.\.PLUGIN_SHORTCUT_SUB_TABS\]/,
+  );
+  assert.match(mainLayoutSource, /usePluginPages\(\)/);
+  assert.match(
+    mainLayoutSource,
+    /pluginPageSubTabs\.filter\(\(tab\) => visibleTabs\.includes\(tab\.key\)\)/,
+  );
+  assert.match(
+    mainLayoutSource,
+    /resolvePluginTopTabKeyForPath\(pathname, pluginPages\)/,
+  );
+  assert.match(
+    mainLayoutSource,
+    /const isPluginsPathInTopTabs = isPluginsPage && matchedSubTab !== null;/,
+  );
+  assert.match(
+    mainLayoutSource,
+    /!isPluginsPathInTopTabs && \(isStandalonePage \|\| routeChrome\.mode !== 'default'\)/,
+  );
+  assert.match(mainLayoutSource, /tab\.key === 'pluginAccounts'/);
+  assert.match(
+    mainLayoutSource,
+    /<Users size=\{16\} className=\{styles\.tabIconColor\} \/>/,
+  );
+  assert.match(mainLayoutSource, /tab\.key === 'pluginRoutes'/);
+  assert.match(
+    mainLayoutSource,
+    /<Route size=\{16\} className=\{styles\.tabIconColor\} \/>/,
+  );
+  assert.match(mainLayoutSource, /tab\.key\.startsWith\('page:'\)/);
+  assert.match(
+    mainLayoutSource,
+    /<PluginsButton\s+hasActiveTopTab=\{isPluginsPathInTopTabs\}\s+targetPath=\{getPluginsButtonTargetPath\(visibleTabs, pluginPages\)\}\s*\/>/,
+  );
+  assert.match(
+    mainLayoutSource,
+    /currentSubTab\?\.startsWith\('page:'\) && !pluginPagesReady/,
+  );
+  assert.match(
+    mainLayoutSource,
+    /isPluginsPathPinnedToTopTab\(location\.pathname, visibleTabs, pluginPages\)/,
+  );
+  assert.match(mainLayoutSource, /visibleTabs\.some\(isPluginPageTabKey\)/);
+
+  assert.equal(zhLocale.settings.tabVisibility.pluginPageTabHint !== undefined, true);
+  assert.equal(enLocale.settings.tabVisibility.pluginPageTabHint !== undefined, true);
+});
+
+test('Module Visibility exposes plugin shortcuts and pinned plugin pages on the left row', () => {
+  assert.match(
+    generalSettingsSource,
+    /const PLUGIN_SHORTCUT_TABS = \['pluginAccounts', 'pluginRoutes'\] as const;/,
+  );
+  assert.match(
+    generalSettingsSource,
+    /const LEFT_TOGGLEABLE_TABS = \[\.\.\.CODING_TABS, \.\.\.PLUGIN_SHORTCUT_TABS\] as const;/,
+  );
+  assert.match(generalSettingsSource, /usePluginPages\(\)/);
+  assert.match(
+    generalSettingsSource,
+    /pluginPageSubTabs\.filter\(\(tab\) => visibleTabs\.includes\(tab\.key\)\)/,
+  );
+  assert.match(generalSettingsSource, /pluginPagePathByKey/);
+  assert.match(generalSettingsSource, /buildCodingTabOrder\(\s*LEFT_TOGGLEABLE_TABS/);
+  assert.match(
+    generalSettingsSource,
+    /rebuildVisibleTabsAfterCodingReorder\([\s\S]*?LEFT_TOGGLEABLE_TABS/,
+  );
+  assert.match(
+    generalSettingsSource,
+    /rebuildVisibleTabsAfterCodingToggle\([\s\S]*?LEFT_TOGGLEABLE_TABS/,
+  );
+  assert.match(generalSettingsSource, /isPluginPageTabKey\(key\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.pluginPageTabHint'\)/);
+
+  // The "show in top bar" switch belongs to plugin pages only, not the two
+  // shortcut views.
+  assert.match(
+    pluginPageFrameSource,
+    /<Switch[\s\S]*?size="small"[\s\S]*?checked=\{pinnedToTop\}[\s\S]*?onChange=\{onTogglePinToTop\}/,
+  );
+  assert.match(pluginPageFrameSource, /t\('plugins\.pageHost\.showInTopBar'\)/);
+  assert.match(pluginPageFrameSource, /t\('plugins\.pageHost\.showInTopBarTooltip'\)/);
+  assert.match(pluginPageFrameSource, /styles\.actionsDivider/);
+  assert.doesNotMatch(pluginAccountsViewSource, /showInTopBar/);
+  assert.doesNotMatch(pluginModelRoutesViewSource, /showInTopBar/);
 });

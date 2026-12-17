@@ -33,7 +33,9 @@
     "codebuddy": "CodeBuddy",
     "skills": "Skills",
     "mcp": "MCP",
-    "plugins": "Plugins"
+    "plugins": "Plugins",
+    "pluginAccounts": "Channels & Accounts",
+    "pluginRoutes": "Model Routes"
   },
   "providerBilling": {
     "title": "Billing Config",
@@ -2028,6 +2030,7 @@
       "collapseExpandedToolbar": "Collapse modules",
       "sort": "Sort",
       "pluginTabHint": "Provided by a plugin and cannot be hidden here. Click to disable or uninstall it in Plugins.",
+      "pluginPageTabHint": "Shown in the top tab bar. Turn off \"Show in Top Bar\" on the plugin page to hide it; enable Sort to drag and reorder.",
       "pluginsEntryHiddenHint": "Enable the Plugins entry on the right row below before opening Plugins."
     },
     "proxy": {
@@ -8867,6 +8870,8 @@
     "pageHost": {
       "reload": "Reload",
       "options": "Plugin options",
+      "showInTopBar": "Show in Top Bar",
+      "showInTopBarTooltip": "Show this page in the top tab bar. Reorder it in Settings → Module Visibility.",
       "loading": "Opening page…",
       "openFailed": "Failed to open the page",
       "unresponsiveTitle": "The page stopped responding",

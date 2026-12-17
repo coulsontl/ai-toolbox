@@ -4,6 +4,8 @@ import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { useSettingsStore } from '@/stores';
+import { buildPluginPageTabKey } from '@/utils/codingTabOrder';
 import {
   checkPluginUpdates,
   closePluginPage,
@@ -66,6 +68,7 @@ import {
   getPluginsPathForTab,
   getPluginsWorkbenchPath,
   isPluginsPath,
+  isPluginsPathPinnedToTopTab,
   rememberLastPluginsPath,
   resolvePluginsRoute,
   type PluginsPageTab,
@@ -96,6 +99,7 @@ const PluginsPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { isActive: keepAliveActive } = useKeepAlive();
+  const { visibleTabs, setVisibleTabs } = useSettingsStore();
   const route = resolvePluginsRoute(location.pathname);
   const activeTab = route.kind === 'tab' ? route.tab : null;
   const routeKind = route.kind;
@@ -313,9 +317,12 @@ const PluginsPage: React.FC = () => {
       return;
     }
     if (isPluginsPath(location.pathname)) {
-      rememberLastPluginsPath(`${location.pathname}${location.search}`);
+      rememberLastPluginsPath(
+        `${location.pathname}${location.search}`,
+        (pathname) => isPluginsPathPinnedToTopTab(pathname, visibleTabs, registeredPages),
+      );
     }
-  }, [location.pathname, location.search, navigate]);
+  }, [location.pathname, location.search, navigate, registeredPages, visibleTabs]);
 
   React.useEffect(() => {
     if (!activeTab) {
@@ -890,6 +897,24 @@ const PluginsPage: React.FC = () => {
     navigate(getPluginsCustomPagePath(page.pluginId, page.pageId));
   };
 
+  const handleTogglePagePin = React.useCallback(
+    (page: RegisteredPluginPage, checked: boolean) => {
+      const pageTabKey = buildPluginPageTabKey(page.pluginId, page.pageId);
+      if (checked) {
+        if (visibleTabs.includes(pageTabKey)) {
+          return;
+        }
+        void setVisibleTabs([...visibleTabs, pageTabKey]);
+        return;
+      }
+      if (!visibleTabs.includes(pageTabKey)) {
+        return;
+      }
+      void setVisibleTabs(visibleTabs.filter((key) => key !== pageTabKey));
+    },
+    [setVisibleTabs, visibleTabs],
+  );
+
   return (
     <div
       className={styles.pluginsPage}
@@ -949,6 +974,10 @@ const PluginsPage: React.FC = () => {
                 {mountedPages.map((entry) => {
                   const pageVisible =
                     isPageRoute && keepAliveActive && entry.key === activePageKey;
+                  const pageTabKey = buildPluginPageTabKey(
+                    entry.page.pluginId,
+                    entry.page.pageId,
+                  );
                   return (
                     <PluginPageFrame
                       key={entry.key}
@@ -959,6 +988,8 @@ const PluginsPage: React.FC = () => {
                       visible={pageVisible}
                       theme={bridgeTheme}
                       options={optionsForPage(entry)}
+                      pinnedToTop={visibleTabs.includes(pageTabKey)}
+                      onTogglePinToTop={(checked) => handleTogglePagePin(entry.page, checked)}
                       pendingAction={pendingActions[entry.key] ?? null}
                       onRetrySession={() => void openPageSession(entry.page)}
                       onOptionsChanged={handlePageOptionsChanged}

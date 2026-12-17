@@ -4,9 +4,12 @@ import test from 'node:test';
 import {
   buildCodingTabOrder,
   buildPluginCustomTabKey,
+  buildPluginPageTabKey,
   isPluginAgentTabKey,
   isPluginCustomTabKey,
   isPluginDynamicTabKey,
+  isPluginPageTabKey,
+  PLUGIN_PAGE_TAB_PREFIX,
   rebuildVisibleTabsAfterCodingReorder,
   rebuildVisibleTabsAfterCodingToggle,
   resolveOrderedCodingSubTabs,
@@ -33,7 +36,33 @@ test('isPluginCustomTabKey only matches the custom tab prefix', () => {
 test('isPluginDynamicTabKey matches both plugin tab families', () => {
   assert.equal(isPluginDynamicTabKey('agent:foo'), true);
   assert.equal(isPluginDynamicTabKey('tab:demo:notes'), true);
+  assert.equal(isPluginDynamicTabKey('page:demo:notes'), true);
   assert.equal(isPluginDynamicTabKey('opencode'), false);
+});
+
+test('isPluginPageTabKey only matches the plugin page tab prefix', () => {
+  assert.equal(isPluginPageTabKey('page:demo:notes'), true);
+  assert.equal(isPluginPageTabKey('page:'), true);
+  assert.equal(isPluginPageTabKey('page'), false);
+  assert.equal(isPluginPageTabKey('tab:demo:notes'), false);
+  assert.equal(isPluginPageTabKey('agent:foo'), false);
+});
+
+test('buildPluginPageTabKey keeps Windows local-path plugin ids CSS-selector safe', () => {
+  const key = buildPluginPageTabKey('\\\\?\\D:\\GitHub\\FanDesk\\aitoolbox-plugin', 'notes');
+
+  assert.ok(key.startsWith(PLUGIN_PAGE_TAB_PREFIX));
+  assert.equal(key.includes('\\'), false);
+  assert.equal(key.includes('"'), false);
+  assert.equal(key.includes(' '), false);
+});
+
+test('buildPluginPageTabKey keeps slug keys readable and separates pages', () => {
+  assert.equal(buildPluginPageTabKey('demo-plugin', 'notes'), 'page:demo-plugin:notes');
+  assert.notEqual(
+    buildPluginPageTabKey('demo-plugin', 'notes'),
+    buildPluginPageTabKey('demo-plugin', 'stats'),
+  );
 });
 
 test('buildPluginCustomTabKey keeps Windows local-path plugin ids CSS-selector safe', () => {
@@ -381,4 +410,144 @@ test('rebuildVisibleTabsAfterCodingToggle keeps a sorted custom slot while toggl
   );
 
   assert.deepEqual(visibleTabs, ['opencode', 'tab:demo:notes', 'claudecode']);
+});
+
+test('resolveOrderedCodingSubTabs orders plugin shortcut tabs and pinned pages by visibleTabs', () => {
+  const ordered = resolveOrderedCodingSubTabs(
+    [...BUILTIN_TABS, pluginTab('pluginAccounts'), pluginTab('pluginRoutes')],
+    [pluginTab('page:demo:notes')],
+    ['opencode', 'pluginAccounts', 'page:demo:notes', 'codex', 'pluginRoutes'],
+  );
+
+  assert.deepEqual(keysOf(ordered), [
+    'opencode',
+    'pluginAccounts',
+    'page:demo:notes',
+    'codex',
+    'pluginRoutes',
+  ]);
+});
+
+test('resolveOrderedCodingSubTabs hides plugin shortcuts that are not in visibleTabs', () => {
+  const ordered = resolveOrderedCodingSubTabs(
+    [...BUILTIN_TABS, pluginTab('pluginAccounts'), pluginTab('pluginRoutes')],
+    [],
+    ['opencode', 'claudecode'],
+  );
+
+  assert.deepEqual(keysOf(ordered), ['opencode', 'claudecode']);
+});
+
+test('buildCodingTabOrder keeps plugin shortcuts and pinned pages in visible order', () => {
+  const order = buildCodingTabOrder(
+    ['opencode', 'claudecode', 'pluginAccounts', 'pluginRoutes'],
+    ['page:demo:notes'],
+    ['opencode', 'pluginAccounts', 'page:demo:notes', 'claudecode', 'pluginRoutes'],
+  );
+
+  assert.deepEqual(order, [
+    'opencode',
+    'pluginAccounts',
+    'page:demo:notes',
+    'claudecode',
+    'pluginRoutes',
+  ]);
+});
+
+test('rebuildVisibleTabsAfterCodingToggle toggles plugin shortcut tabs like built-ins', () => {
+  const builtin = ['opencode', 'claudecode', 'pluginAccounts', 'pluginRoutes'];
+  const order = ['opencode', 'pluginAccounts', 'claudecode', 'pluginRoutes'];
+
+  const toggledOn = rebuildVisibleTabsAfterCodingToggle(
+    order,
+    ['opencode', 'claudecode', 'pluginRoutes'],
+    'pluginAccounts',
+    true,
+    builtin,
+    [],
+    [],
+  );
+  assert.deepEqual(toggledOn, ['opencode', 'pluginAccounts', 'claudecode', 'pluginRoutes']);
+
+  const toggledOff = rebuildVisibleTabsAfterCodingToggle(
+    order,
+    ['opencode', 'pluginAccounts', 'claudecode', 'pluginRoutes'],
+    'pluginAccounts',
+    false,
+    builtin,
+    [],
+    [],
+  );
+  assert.deepEqual(toggledOff, ['opencode', 'claudecode', 'pluginRoutes']);
+});
+
+test('rebuildVisibleTabsAfterCodingReorder persists a pinned page dragged between built-ins', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingReorder(
+    ['opencode', 'page:demo:notes', 'pluginAccounts', 'claudecode'],
+    ['opencode', 'pluginAccounts', 'claudecode', 'gateway'],
+    ['opencode', 'claudecode', 'pluginAccounts', 'pluginRoutes'],
+    ['page:demo:notes'],
+    ['gateway'],
+  );
+
+  assert.deepEqual(visibleTabs, [
+    'opencode',
+    'page:demo:notes',
+    'pluginAccounts',
+    'claudecode',
+    'gateway',
+  ]);
+});
+
+test('rebuildVisibleTabsAfterCodingReorder keeps the slot of a temporarily disabled plugin page', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingReorder(
+    ['opencode', 'pluginAccounts', 'claudecode'],
+    ['opencode', 'page:demo:notes', 'pluginAccounts', 'claudecode'],
+    ['opencode', 'claudecode', 'pluginAccounts', 'pluginRoutes'],
+    [],
+    [],
+  );
+
+  assert.deepEqual(visibleTabs, [
+    'opencode',
+    'page:demo:notes',
+    'pluginAccounts',
+    'claudecode',
+  ]);
+});
+
+test('rebuildVisibleTabsAfterCodingToggle keeps a temporarily disabled plugin page slot', () => {
+  const visibleTabs = rebuildVisibleTabsAfterCodingToggle(
+    ['opencode', 'page:demo:notes', 'claudecode'],
+    ['opencode', 'page:demo:notes', 'claudecode'],
+    'claudecode',
+    false,
+    ['opencode', 'claudecode'],
+    [],
+    [],
+  );
+
+  assert.deepEqual(visibleTabs, ['opencode', 'page:demo:notes']);
+});
+
+test('buildCodingTabOrder restores a temporarily disabled pinned plugin page to its slot', () => {
+  const builtin = ['opencode', 'pluginAccounts', 'claudecode'];
+  const visibleTabs = ['opencode', 'page:demo:notes', 'pluginAccounts', 'claudecode'];
+  const previousOrder = [...visibleTabs];
+
+  const whileDisabled = buildCodingTabOrder(builtin, [], visibleTabs, previousOrder);
+  assert.deepEqual(whileDisabled, ['opencode', 'pluginAccounts', 'claudecode']);
+
+  const reEnabled = buildCodingTabOrder(
+    builtin,
+    ['page:demo:notes'],
+    visibleTabs,
+    whileDisabled,
+  );
+  assert.deepEqual(reEnabled, [
+    'opencode',
+    'page:demo:notes',
+    'pluginAccounts',
+    'claudecode',
+  ]);
 });

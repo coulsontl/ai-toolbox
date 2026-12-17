@@ -1,3 +1,9 @@
+import type { RegisteredPluginPage } from '../../../../services/pluginsApi';
+import { buildPluginPageTabKey } from '../../../../utils/codingTabOrder.ts';
+
+export const PLUGIN_ACCOUNTS_TAB_KEY = 'pluginAccounts';
+export const PLUGIN_ROUTES_TAB_KEY = 'pluginRoutes';
+
 export type PluginsPageTab =
   | 'installed'
   | 'accounts'
@@ -71,19 +77,70 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
 export const DEFAULT_PLUGINS_PATH = PLUGIN_TABS[0].path;
 
 let lastPluginsPath = DEFAULT_PLUGINS_PATH;
+let lastUnpinnedPluginsPath = DEFAULT_PLUGINS_PATH;
+
+const stripPathQuery = (pathWithSearch: string): string =>
+  pathWithSearch.split(/[?#]/, 1)[0] ?? '';
 
 export const isPluginsPath = (pathname: string) =>
   pathname === '/plugins' || pathname.startsWith('/plugins/');
 
-/** Remember the last concrete `/plugins/...` sub-route visited in this session. */
-export const rememberLastPluginsPath = (pathWithSearch: string) => {
-  const pathname = pathWithSearch.split(/[?#]/, 1)[0] ?? '';
-  if (pathname !== '/plugins' && pathname.startsWith('/plugins/')) {
-    lastPluginsPath = pathWithSearch;
+/**
+ * Remember the last concrete `/plugins/...` sub-route visited in this session.
+ *
+ * `isPinnedToTopTab` lets the caller say whether a route is currently pinned
+ * to the top tab bar. Routes that are not accounts/routes/plugin-page
+ * candidates are always remembered as unpinned; candidates are remembered as
+ * unpinned when the predicate says they are not pinned, so the top-bar Plugins
+ * button can still return to them after they become a pinned top tab.
+ */
+export const rememberLastPluginsPath = (
+  pathWithSearch: string,
+  isPinnedToTopTab?: (pathname: string) => boolean,
+) => {
+  const pathname = stripPathQuery(pathWithSearch);
+  if (pathname === '/plugins' || !pathname.startsWith('/plugins/')) {
+    return;
+  }
+  lastPluginsPath = pathWithSearch;
+  const isPinned = isPinnedToTopTab
+    ? isPinnedToTopTab(pathname)
+    : resolvePluginTopTabKeyForPath(pathname) !== null;
+  if (!isPinned) {
+    lastUnpinnedPluginsPath = pathWithSearch;
   }
 };
 
 export const getLastPluginsPath = () => lastPluginsPath;
+
+/**
+ * Where the toolbar Plugins button should navigate. A route currently pinned
+ * to the top tab bar owns the Plugins highlight, so the button falls back to
+ * the last unpinned plugin route, then to the default installed tab.
+ */
+export const getPluginsButtonTargetPath = (
+  visibleTabs: readonly string[],
+  pages?: readonly RegisteredPluginPage[],
+): string => {
+  if (!isStoredPluginsPathPinned(lastPluginsPath, visibleTabs, pages)) {
+    return lastPluginsPath;
+  }
+  if (!isStoredPluginsPathPinned(lastUnpinnedPluginsPath, visibleTabs, pages)) {
+    return lastUnpinnedPluginsPath;
+  }
+  return DEFAULT_PLUGINS_PATH;
+};
+
+const isStoredPluginsPathPinned = (
+  pathWithSearch: string,
+  visibleTabs: readonly string[],
+  pages?: readonly RegisteredPluginPage[],
+): boolean => isPluginsPathPinnedToTopTab(stripPathQuery(pathWithSearch), visibleTabs, pages);
+
+export const resetPluginsNavigationHistoryForTest = () => {
+  lastPluginsPath = DEFAULT_PLUGINS_PATH;
+  lastUnpinnedPluginsPath = DEFAULT_PLUGINS_PATH;
+};
 
 export const resolvePluginsTabFromPath = (pathname: string): PluginsPageTab => {
   const matchedTab = PLUGIN_TABS.find(
@@ -170,4 +227,63 @@ export const resolvePluginsRoute = (pathname: string): PluginsRoute => {
     }
   }
   return { kind: 'tab', tab: resolvePluginsTabFromPath(pathname) };
+};
+
+/**
+ * Resolve the registered plugin page a `/plugins/page/...` pathname points at.
+ * An omitted page id resolves to the plugin's first registered page.
+ */
+export const resolveMatchedPluginPage = (
+  pathname: string,
+  pages: readonly RegisteredPluginPage[],
+): RegisteredPluginPage | null => {
+  const route = resolvePluginsRoute(stripPathQuery(pathname));
+  if (route.kind !== 'page') {
+    return null;
+  }
+  const candidates = pages.filter((page) => page.pluginId === route.pluginId);
+  if (route.pageId) {
+    return candidates.find((page) => page.pageId === route.pageId) ?? null;
+  }
+  return candidates[0] ?? null;
+};
+
+/**
+ * Resolve the top-bar tab key a `/plugins/*` pathname belongs to, or null when
+ * the route is not one of the opt-in top-bar candidates.
+ */
+export const resolvePluginTopTabKeyForPath = (
+  pathname: string,
+  pages?: readonly RegisteredPluginPage[],
+): string | null => {
+  const normalizedPathname = stripPathQuery(pathname);
+  const route = resolvePluginsRoute(normalizedPathname);
+  if (route.kind === 'tab') {
+    if (route.tab === 'accounts') {
+      return PLUGIN_ACCOUNTS_TAB_KEY;
+    }
+    if (route.tab === 'routes') {
+      return PLUGIN_ROUTES_TAB_KEY;
+    }
+    return null;
+  }
+  if (pages) {
+    const matchedPage = resolveMatchedPluginPage(normalizedPathname, pages);
+    return matchedPage
+      ? buildPluginPageTabKey(matchedPage.pluginId, matchedPage.pageId)
+      : null;
+  }
+  if (route.pageId) {
+    return buildPluginPageTabKey(route.pluginId, route.pageId);
+  }
+  return null;
+};
+
+export const isPluginsPathPinnedToTopTab = (
+  pathname: string,
+  visibleTabs: readonly string[],
+  pages?: readonly RegisteredPluginPage[],
+): boolean => {
+  const topTabKey = resolvePluginTopTabKeyForPath(pathname, pages);
+  return topTabKey !== null && visibleTabs.includes(topTabKey);
 };
