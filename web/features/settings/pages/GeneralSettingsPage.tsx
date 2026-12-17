@@ -5,7 +5,6 @@ import {
   Bot as AgentIcon,
   Database as DatabaseIcon,
   FolderOpen,
-  Globe as NetworkIcon,
   Info as AboutIcon,
   LayoutGrid as ModulesIcon,
   Puzzle,
@@ -133,7 +132,7 @@ import styles from './GeneralSettingsPage.module.less';
 
 const { Text } = Typography;
 
-export const SETTINGS_SECTIONS = ['general', 'modules', 'agent', 'network', 'data', 'about'] as const;
+export const SETTINGS_SECTIONS = ['general', 'modules', 'agent', 'data', 'about'] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
 export const isSettingsSection = (value: string | null | undefined): value is SettingsSection =>
@@ -1483,7 +1482,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     { key: 'general', label: t('settings.nav.general'), icon: <GeneralIcon size={16} /> },
     { key: 'modules', label: t('settings.nav.modules'), icon: <ModulesIcon size={16} /> },
     { key: 'agent', label: t('settings.nav.agent'), icon: <AgentIcon size={16} /> },
-    { key: 'network', label: t('settings.nav.network'), icon: <NetworkIcon size={16} /> },
     { key: 'data', label: t('settings.nav.data'), icon: <DatabaseIcon size={16} /> },
     { key: 'about', label: t('settings.nav.about'), icon: <AboutIcon size={16} /> },
   ];
@@ -1728,53 +1726,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   const agentSection = <ControlApiSettingsCard />;
 
-  const networkSection = (
-    <Card
-      title={<CardTitle icon={<ApiOutlined style={{ color: '#fa8c16' }} />} title={t('settings.cards.proxy')} />}
-      className={styles.card}
-    >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.proxy.modeLabel')}</Text>
-          <Select
-            value={proxyMode}
-            onChange={(value: ProxyMode) => void handleProxyModeChange(value)}
-            style={{ width: 160 }}
-            options={[
-              { value: 'direct', label: t('settings.proxy.modeDirect') },
-              { value: 'custom', label: t('settings.proxy.modeCustom') },
-              { value: 'system', label: t('settings.proxy.modeSystem') },
-            ]}
-          />
-        </div>
-        {isCustomProxyMode ? (
-          <>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <Input
-                value={proxyInput}
-                onChange={(e) => setProxyInput(e.target.value)}
-                onBlur={handleProxySave}
-                onPressEnter={handleProxySave}
-                placeholder={t('settings.proxy.urlPlaceholder')}
-                style={{ flex: 1 }}
-              />
-              <Button
-                onClick={handleProxyTest}
-                loading={proxyTesting}
-                disabled={!proxyInput}
-              >
-                {proxyTesting ? t('settings.proxy.testing') : t('settings.proxy.testConnection')}
-              </Button>
-            </div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {t('settings.proxy.hint')}
-            </Text>
-          </>
-        ) : null}
-      </div>
-    </Card>
-  );
-
   const dataSection = (
     <Card
       title={<CardTitle icon={<CloudServerOutlined style={{ color: '#52c41a' }} />} title={t('settings.nav.data')} />}
@@ -1873,16 +1824,13 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
                     modelCount: modelCatalogStatus.modelCount,
                   })}
                 </Text>
+                <Text type="secondary">
+                  {`· ${t('settings.modelCatalog.lastUpdated')} ${formatModelCatalogTime(modelCatalogStatus.updatedAt ?? null)}`}
+                </Text>
               </>
             ) : (
               <span>{t('common.loading')}</span>
             )}
-          </div>
-        </div>
-        <div className={styles.dataDirRow}>
-          <Text type="secondary">{t('settings.modelCatalog.lastUpdated')}</Text>
-          <div className={styles.dataDirValue}>
-            <span>{formatModelCatalogTime(modelCatalogStatus?.updatedAt ?? null)}</span>
           </div>
         </div>
         <Text type="secondary" className={styles.dataDirHint}>
@@ -1940,6 +1888,50 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           </Text>
         </div>
       )}
+
+      <Divider />
+
+      {/* Network Proxy */}
+      <SectionTitle icon={<ApiOutlined style={{ color: '#fa8c16' }} />} title={t('settings.cards.proxy')} />
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <Text>{t('settings.proxy.modeLabel')}</Text>
+          <Select
+            value={proxyMode}
+            onChange={(value: ProxyMode) => void handleProxyModeChange(value)}
+            style={{ width: 160 }}
+            options={[
+              { value: 'direct', label: t('settings.proxy.modeDirect') },
+              { value: 'custom', label: t('settings.proxy.modeCustom') },
+              { value: 'system', label: t('settings.proxy.modeSystem') },
+            ]}
+          />
+        </div>
+        {isCustomProxyMode ? (
+          <>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <Input
+                value={proxyInput}
+                onChange={(e) => setProxyInput(e.target.value)}
+                onBlur={handleProxySave}
+                onPressEnter={handleProxySave}
+                placeholder={t('settings.proxy.urlPlaceholder')}
+                style={{ flex: 1 }}
+              />
+              <Button
+                onClick={handleProxyTest}
+                loading={proxyTesting}
+                disabled={!proxyInput}
+              >
+                {proxyTesting ? t('settings.proxy.testing') : t('settings.proxy.testConnection')}
+              </Button>
+            </div>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {t('settings.proxy.hint')}
+            </Text>
+          </>
+        ) : null}
+      </div>
     </Card>
   );
 
@@ -2093,7 +2085,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     general: generalSection,
     modules: modulesSection,
     agent: agentSection,
-    network: networkSection,
     data: dataSection,
     about: aboutSection,
   };

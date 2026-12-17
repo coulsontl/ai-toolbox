@@ -22,7 +22,7 @@
 - 默认 mappings 的初始化放在 hook 里做一次性补全，避免后端返回空映射后页面无法操作。
 - WSL/SSH 模块 tab 的可见性依赖 `visibleTabs`，这样同步 UI 和主功能页的启用范围保持一致。
 - 应用设置页（`/settings`）与网关设置 Tab 共用 `web/components/layout/SettingsSplitLayout` 的左右分类外壳：应用页用 `variant="page"` 并依赖路由 `contentPadding: 'none'` 自己滚动右侧；网关设置用 `variant="embedded"`，左侧导航按 `--gateway-header-height` 粘性定位并撑到视口底部，避免与 `GatewayPage` 顶栏形成双滚动条，也避免短页面留下孤立的侧栏色块。导航可收起为图标栏（窄屏自动恢复横向胶囊条），收起按钮固定在该栏顶部 header（与插件中心 `PluginSidebar` 一致，不再放底部），header 还显示调用方传入的纯文字 `title`（不放品牌图标，与插件中心一致）；网关侧栏标题用 `gateway.page.tabs.settings`（「设置」），避免与 `GatewayPage` 顶栏的「网关」重复；选中态同样复用插件中心的柔和 accent 底 + 主色蓝字（暗色模式用半透明 accent 底），不要再改回实心主色底 + 白字。新增分类只扩展两侧的 `items` 与右侧内容，不要各写一份侧栏样式。
-- `/settings` 的分类状态写入 `?section=`（`general | modules | agent | network | data | about`），并保留旧的 `?section=gateway` → `/gateway/settings` 重定向。`BackupSettingsModal`、`RemoteBackupRestoreModal`、`PluginRestoreConflictModal`、`UpdateProgressModal` 必须挂在 `SettingsSplitLayout` 外侧，切换分类不得卸载或打断备份/恢复/更新。恢复冲突弹窗内的提示条使用 `InlineNotice`，禁止 antd `<Alert>`。网关设置切换分类前必须先 `flushSave`，把 200ms debounce 内未落盘的改动立即提交。
+- `/settings` 的分类状态写入 `?section=`（`general | modules | agent | data | about`），并保留旧的 `?section=gateway` → `/gateway/settings` 重定向。网络代理已并入「数据与备份」分类（`data`）卡片，旧 `?section=network` 会重定向到 `?section=data`。`BackupSettingsModal`、`RemoteBackupRestoreModal`、`PluginRestoreConflictModal`、`UpdateProgressModal` 必须挂在 `SettingsSplitLayout` 外侧，切换分类不得卸载或打断备份/恢复/更新。恢复冲突弹窗内的提示条使用 `InlineNotice`，禁止 antd `<Alert>`。网关设置切换分类前必须先 `flushSave`，把 200ms debounce 内未落盘的改动立即提交。
 
 ## 关键流程
 
