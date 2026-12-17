@@ -9014,8 +9014,8 @@ wire_api = "chat"
                         "contextWindow": 64000
                     },
                     {
-                        "model": "kimi-k2",
-                        "displayName": "Kimi K2"
+                        "model": "no-such-model",
+                        "displayName": "Unknown Model"
                     }
                 ]
             }
@@ -9051,7 +9051,8 @@ wire_api = "chat"
             Some("deepseek-v4-flash")
         );
         assert!(catalog["models"][0].get("model_messages").is_some());
-        // kimi-k2 is unknown to the preset models, so the entry falls back to
+        // no-such-model is unknown to both the curated presets and the
+        // models.dev catalog, so the entry falls back to
         // CODEX_DEFAULT_CONTEXT_WINDOW (272_000). The fallback must not be
         // written as `max_context_window`: Codex clamps its own config-level
         // `model_context_window` override to that max, which would pin the
