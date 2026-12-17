@@ -40,8 +40,8 @@ pub struct ConversionContext {
     /// upstream protocol. Upstream usage stays authoritative in the final
     /// `message_delta`, and the usage collector does not record this value.
     pub estimated_prompt_tokens: Option<u64>,
-    /// Anthropic tool input-schema hints for rectifying Gemini tool calls on
-    /// the response path of an Anthropic -> Gemini conversion.
+    /// Source request tool input-schema hints for rectifying Gemini tool calls
+    /// on the response path of any non-Gemini -> Gemini conversion.
     pub gemini_tool_schema_hints: HashMap<String, GeminiToolSchemaHint>,
 }
 
@@ -285,6 +285,9 @@ pub fn convert_request_value_with_context(
         ));
     }
     if route.source == AiProtocol::OpenAiResponses {
+        let gemini_tool_schema_hints = (route.target == AiProtocol::GeminiNative)
+            .then(|| extract_gemini_tool_schema_hints(route.source, &value))
+            .unwrap_or_default();
         let namespace_tool_context = build_namespace_tool_context_from_request(&value)?;
         let request_value =
             rewrite_responses_request_for_namespace_context(value, &namespace_tool_context);
@@ -295,13 +298,14 @@ pub fn convert_request_value_with_context(
             converted,
             ConversionContext {
                 codex_tool_context: context,
+                gemini_tool_schema_hints,
                 ..ConversionContext::default()
             },
         ));
     }
-    let gemini_tool_schema_hints = (route.source == AiProtocol::AnthropicMessages
+    let gemini_tool_schema_hints = (route.source != AiProtocol::GeminiNative
         && route.target == AiProtocol::GeminiNative)
-        .then(|| extract_gemini_tool_schema_hints(&value))
+        .then(|| extract_gemini_tool_schema_hints(route.source, &value))
         .unwrap_or_default();
     let request = inbound_transformer(route.source).request_to_llm(value)?;
     // An Anthropic client reads the prompt count from `message_start`, which is

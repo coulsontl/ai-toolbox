@@ -16,9 +16,11 @@ use super::super::shared::tool_schema::sanitize_schema_required_null_recursive;
 use super::super::shared::{
     budget_tokens_to_reasoning_effort, extract_error_code, extract_error_message,
     extract_error_type, instruction_hoist_plan, json_string, normalize_function_parameters_owned,
-    placement_for_api_format, reasoning_effort_to_budget_tokens, stop_from_value,
-    tool_arguments_value, tool_choice_from_gemini,
+    placement_for_api_format, reasoning_effort_to_budget_tokens,
+    standalone_in_place_developer_notice, stop_from_value, tool_arguments_value,
+    tool_choice_from_gemini,
 };
+use super::super::types::AiProtocol;
 use super::{synthesize_gemini_tool_id, SYNTHETIC_GEMINI_TOOL_ID_PREFIX};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -29,7 +31,15 @@ pub struct GeminiToolSchemaHint {
     pub required_keys: Vec<String>,
 }
 
+/// Extract tool parameter-shape hints from the source request for Gemini
+/// response rectification. Supports the three request shapes that can target
+/// Gemini Native:
+/// - Anthropic Messages: `tools[].name` + `tools[].input_schema`
+/// - OpenAI Chat: `tools[].function.name` + `tools[].function.parameters`
+/// - OpenAI Responses: `tools[].name` + `tools[].parameters` (top-level or
+///   nested under a `function` object)
 pub(crate) fn extract_gemini_tool_schema_hints(
+    source: AiProtocol,
     body: &Value,
 ) -> HashMap<String, GeminiToolSchemaHint> {
     body.get("tools")
@@ -37,8 +47,36 @@ pub(crate) fn extract_gemini_tool_schema_hints(
         .into_iter()
         .flatten()
         .filter_map(|tool| {
-            let name = tool.get("name").and_then(Value::as_str)?;
-            let input_schema = tool.get("input_schema").and_then(Value::as_object)?;
+            let (name, input_schema) = match source {
+                AiProtocol::AnthropicMessages => (
+                    tool.get("name").and_then(Value::as_str)?,
+                    tool.get("input_schema")?,
+                ),
+                AiProtocol::OpenAiChat => {
+                    let function = tool.get("function")?;
+                    (
+                        function.get("name").and_then(Value::as_str)?,
+                        function.get("parameters")?,
+                    )
+                }
+                AiProtocol::OpenAiResponses => {
+                    let nested_function = tool.get("function");
+                    let name = tool
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            nested_function
+                                .and_then(|function| function.get("name"))
+                                .and_then(Value::as_str)
+                        })?;
+                    let parameters = tool.get("parameters").or_else(|| {
+                        nested_function.and_then(|function| function.get("parameters"))
+                    })?;
+                    (name, parameters)
+                }
+                AiProtocol::GeminiNative => return None,
+            };
+            let input_schema = input_schema.as_object()?;
             let properties = input_schema.get("properties").and_then(Value::as_object)?;
             if properties.is_empty() {
                 return None;
@@ -303,12 +341,11 @@ fn resolve_gemini_request_tool_ids(contents: &mut [Value]) {
 }
 
 fn reasoning_effort_from_gemini_thinking_config(config: &Value) -> Option<String> {
-    if config.get("includeThoughts").and_then(Value::as_bool) == Some(false) {
-        return Some("none".to_string());
-    }
+    // `includeThoughts` only controls whether thought summaries are returned;
+    // it does not turn thinking on or off, so it must never map to `none`.
     if let Some(level) = config.get("thinkingLevel").and_then(Value::as_str) {
-        return match level.to_ascii_lowercase().as_str() {
-            "none" => Some("none".to_string()),
+        return match level.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some("none".to_string()),
             "minimal" | "low" => Some("low".to_string()),
             "medium" => Some("medium".to_string()),
             "high" => Some("high".to_string()),
@@ -316,6 +353,14 @@ fn reasoning_effort_from_gemini_thinking_config(config: &Value) -> Option<String
         };
     }
     let budget = config.get("thinkingBudget").and_then(Value::as_i64)?;
+    if budget == 0 {
+        return Some("none".to_string());
+    }
+    if budget < 0 {
+        // Negative budgets (e.g. `-1`) mean dynamic thinking on Gemini 2.5;
+        // keep downstream defaults instead of turning thinking off.
+        return None;
+    }
     Some(budget_tokens_to_reasoning_effort(budget).to_string())
 }
 
@@ -772,12 +817,12 @@ pub fn llm_request_to_gemini(request: Request) -> Value {
             continue;
         }
         if message.role == "system" || message.role == "developer" {
-            let text = match message.content {
+            let text = match &message.content {
                 MessageContent::Empty => String::new(),
-                MessageContent::Text(text) => text,
+                MessageContent::Text(text) => text.clone(),
                 MessageContent::Parts(parts) => parts
-                    .into_iter()
-                    .filter_map(|part| part.text)
+                    .iter()
+                    .filter_map(|part| part.text.as_deref())
                     .filter(|text| !text.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -786,6 +831,35 @@ pub fn llm_request_to_gemini(request: Request) -> Value {
                 continue;
             }
             if hoist_plan.get(msg_index).copied().unwrap_or(true) {
+                // A standalone developer notice (<command_sessions>,
+                // <current_time_reminder>) keeps its history position instead
+                // of rewriting systemInstruction and the cached prefix.
+                // Never split a functionCall from its functionResponse, and
+                // never rewrite an older user turn: flush pending tool results
+                // as their own turn, then append a fresh user turn.
+                if !(awaiting_tool_responses && pending_tool_results.is_empty()) {
+                    if let Some(notice) =
+                        standalone_in_place_developer_notice(&message.content)
+                    {
+                        if !pending_tool_results.is_empty() {
+                            append_gemini_tool_result_batch(
+                                &mut contents,
+                                &mut pending_tool_results,
+                                &tool_names_by_id,
+                                &tool_call_order,
+                                supports_multimodal_function_response,
+                            );
+                        }
+                        if !contents.is_empty() {
+                            contents.push(json!({
+                                "role": "user",
+                                "parts": [{ "text": notice }]
+                            }));
+                            awaiting_tool_responses = false;
+                            continue;
+                        }
+                    }
+                }
                 system_chunks.push(text);
             } else if awaiting_tool_responses || !pending_tool_results.is_empty() {
                 // Keep mid-conversation system reminders after functionResponse
@@ -1320,7 +1394,7 @@ fn gemini_3_thinking_level(
                 "high"
             }
         }
-        "high" | "xhigh" | "extra_high" | "max" => "high",
+        "high" | "xhigh" | "extra_high" | "max" | "ultra" => "high",
         _ if budget_tokens <= 0 => {
             if accepts_minimal {
                 "minimal"

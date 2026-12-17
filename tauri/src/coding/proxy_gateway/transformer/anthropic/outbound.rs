@@ -14,7 +14,7 @@ use super::super::shared::tool_media::{
     inline_image_data, plan_tool_result_blocks, ToolImage, ToolImageScope, ToolResultBlock,
 };
 use super::super::shared::{
-    normalize_function_parameters_owned, standalone_command_sessions_snapshot,
+    normalize_function_parameters_owned, standalone_in_place_developer_notice,
     stop_to_anthropic_value, tool_arguments_value, tool_choice_to_anthropic,
 };
 use super::super::traits::OutboundTransformer;
@@ -68,10 +68,11 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
         // requests pass through), so this path only serves Chat/Responses/Gemini
         // sources, whose instruction content is stable across turns.
         if message.role == "system" || message.role == "developer" {
-            // A standalone Codex command-sessions snapshot stays where it
-            // appeared; hoisting it into `system` rewrites the cached prefix.
-            if let Some(snapshot) = standalone_command_sessions_snapshot(&message.content) {
-                if place_anthropic_command_sessions_snapshot(&mut messages, snapshot) {
+            // A standalone in-place developer notice (command session snapshot
+            // or current time reminder) stays where it appeared; hoisting it
+            // into `system` rewrites the cached prefix.
+            if let Some(notice) = standalone_in_place_developer_notice(&message.content) {
+                if place_anthropic_in_place_developer_notice(&mut messages, notice) {
                     index += 1;
                     continue;
                 }
@@ -316,13 +317,13 @@ pub fn llm_request_to_anthropic(request: Request) -> Result<Value, ProtocolConve
     Ok(body)
 }
 
-/// Keeps a standalone Codex command-sessions snapshot where it appeared and
-/// reports whether it was placed.
+/// Keeps a standalone in-place developer notice (command session snapshot or
+/// current time reminder) where it appeared and reports whether it was placed.
 ///
 /// After a tool result it goes inside that result so the tool-use/tool-result
-/// pair stays intact; otherwise it becomes a user text message. A snapshot
+/// pair stays intact; otherwise it becomes a user text message. A notice
 /// before any message or directly after a tool call is left to the caller.
-fn place_anthropic_command_sessions_snapshot(messages: &mut Vec<Value>, text: &str) -> bool {
+fn place_anthropic_in_place_developer_notice(messages: &mut Vec<Value>, text: &str) -> bool {
     let Some(last) = messages.last_mut() else {
         return false;
     };

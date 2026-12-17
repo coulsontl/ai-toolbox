@@ -2002,6 +2002,43 @@ pub(super) async fn route_request_with_options(
     response
 }
 
+fn maybe_reject_classifier_retry_loop(
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+) -> Option<DebugHttpResponse> {
+    if route.is_agent()
+        || !matches!(
+            route.cli_key,
+            GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop
+        )
+        || !request.method.eq_ignore_ascii_case("POST")
+        || source_protocol_from_route(route) != Some(AiProtocol::AnthropicMessages)
+        || !route.forwarded_path.ends_with("/messages")
+    {
+        return None;
+    }
+    let body = serde_json::from_slice::<Value>(&request.body).ok()?;
+    if !classifier_guard::classifier_retry_loop(&body) {
+        return None;
+    }
+    let mut response = json_response(
+        400,
+        "Bad Request",
+        privacy_error_value(
+            route,
+            400,
+            "classifier_loop_detected",
+            classifier_guard::CLASSIFIER_LOOP_MESSAGE,
+        ),
+        route.route_name,
+        None,
+        "local classifier loop guard blocked a repeated classifier failure",
+    );
+    response.cli_key = Some(route.cli_key);
+    response.error_category = Some("classifier_loop_detected".to_string());
+    Some(response)
+}
+
 async fn route_request_with_options_inner(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
@@ -2159,35 +2196,8 @@ async fn route_request_with_options_inner(
         return response;
     }
 
-    if !route.is_agent()
-        && matches!(
-            route.cli_key,
-            GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop
-        )
-        && request.method.eq_ignore_ascii_case("POST")
-        && route.forwarded_path.ends_with("/messages")
-        && source_protocol_from_route(&route) == Some(AiProtocol::AnthropicMessages)
-    {
-        if let Ok(body) = serde_json::from_slice::<Value>(&request.body) {
-            if classifier_guard::classifier_retry_loop(&body) {
-                let mut response = json_response(
-                    400,
-                    "Bad Request",
-                    privacy_error_value(
-                        &route,
-                        400,
-                        "classifier_loop_detected",
-                        classifier_guard::CLASSIFIER_LOOP_MESSAGE,
-                    ),
-                    route.route_name,
-                    None,
-                    "local classifier loop guard blocked a repeated classifier failure",
-                );
-                response.cli_key = Some(route.cli_key);
-                response.error_category = Some("classifier_loop_detected".to_string());
-                return response;
-            }
-        }
+    if let Some(response) = maybe_reject_classifier_retry_loop(request, &route) {
+        return response;
     }
 
     // Asynchronous gateway hooks run first (they may await I/O), then the
@@ -4332,10 +4342,13 @@ async fn send_resolved_endpoint_request(
                     return response;
                 }
 
-                if let Some(failure_kind) = classify_success_protocol_error(&response)
+                let protocol_error_kind = classify_success_protocol_error(&response);
+                let is_2xx_protocol_error = protocol_error_kind.is_some();
+                if let Some(failure_kind) = protocol_error_kind
                     .or_else(|| classify_empty_success_response(&response))
                     .or_else(|| classify_status_failure(response.status_code))
                 {
+                    let original_status_code = response.status_code;
                     let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
                         && response.status_code == 429;
                     let hard_quota =
@@ -4346,7 +4359,18 @@ async fn send_resolved_endpoint_request(
                         None
                     };
                     let category = model_health::classify_failure(failure_kind).category;
-                    if failure_kind == GatewayFailureKind::EmptyResponse {
+                    if is_2xx_protocol_error {
+                        response = protocol_error_failure_response(
+                            route,
+                            provider,
+                            requested_model,
+                            upstream_model_id,
+                            response,
+                            attempt_count,
+                            provider_retry_count.saturating_add(1),
+                            false,
+                        );
+                    } else if failure_kind == GatewayFailureKind::EmptyResponse {
                         response = empty_success_failure_response(
                             route,
                             provider,
@@ -4360,7 +4384,7 @@ async fn send_resolved_endpoint_request(
                     }
                     response.error_category = Some(category.to_string());
                     if should_retry_status_or_kind(
-                        Some(response.status_code),
+                        Some(original_status_code),
                         failure_kind,
                         &retryable_status_codes,
                     ) {
@@ -4566,6 +4590,9 @@ async fn forward_plugin_inference(
     auth_key: Option<&AuthenticatedApiKey>,
     options: &GatewayRequestOptions,
 ) -> DebugHttpResponse {
+    if let Some(response) = maybe_reject_classifier_retry_loop(request, route) {
+        return response;
+    }
     let live = options.live_request.as_deref();
     let RequestMiddlewareRun {
         state: middleware_state,
@@ -5707,10 +5734,13 @@ async fn forward_model_router_targets(
                         return ModelRouterOutcome::TerminalFailure(response);
                     }
 
-                    if let Some(failure_kind) = classify_success_protocol_error(&response)
+                    let protocol_error_kind = classify_success_protocol_error(&response);
+                    let is_2xx_protocol_error = protocol_error_kind.is_some();
+                    if let Some(failure_kind) = protocol_error_kind
                         .or_else(|| classify_empty_success_response(&response))
                         .or_else(|| classify_status_failure(response.status_code))
                     {
+                        let original_status_code = response.status_code;
                         // 429 facts must be read before `response` moves into the
                         // failure envelope or `last_failure_response`.
                         let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
@@ -5723,7 +5753,19 @@ async fn forward_model_router_targets(
                             None
                         };
                         let category = model_health::classify_failure(failure_kind).category;
-                        if failure_kind == GatewayFailureKind::EmptyResponse {
+                        if is_2xx_protocol_error {
+                            response = protocol_error_failure_response(
+                                route,
+                                &provider,
+                                &requested_model,
+                                &upstream_model_id,
+                                response,
+                                retry_state.attempt_count,
+                                provider_retry_count.saturating_add(1),
+                                retry_state.attempted_provider_count > 1,
+                            );
+                            apply_billing_meta(&mut response);
+                        } else if failure_kind == GatewayFailureKind::EmptyResponse {
                             response = empty_success_failure_response(
                                 route,
                                 &provider,
@@ -5737,13 +5779,17 @@ async fn forward_model_router_targets(
                             apply_billing_meta(&mut response);
                         }
                         response.error_category = Some(category.to_string());
-                        if !disable_health_mutation {
+                        // A 2xx failure envelope is a valid protocol delivery from
+                        // the selected upstream, not evidence that its model is
+                        // unhealthy. Match the streaming 2xx SSE policy and skip
+                        // health scoring while still retrying/failing over.
+                        if !disable_health_mutation && !is_2xx_protocol_error {
                             manager.model_router().record_failure(&target.id);
                             retry_state.health_changed |=
                                 record_health_failure(context, &health_key, failure_kind);
                         }
                         if should_retry_status_or_kind(
-                            Some(response.status_code),
+                            Some(original_status_code),
                             failure_kind,
                             &retryable_status_codes,
                         ) {
@@ -8500,10 +8546,13 @@ async fn forward_to_upstream(
                         return response;
                     }
 
-                    if let Some(failure_kind) = classify_success_protocol_error(&response)
+                    let protocol_error_kind = classify_success_protocol_error(&response);
+                    let is_2xx_protocol_error = protocol_error_kind.is_some();
+                    if let Some(failure_kind) = protocol_error_kind
                         .or_else(|| classify_empty_success_response(&response))
                         .or_else(|| classify_status_failure(response.status_code))
                     {
+                        let original_status_code = response.status_code;
                         // 429 facts must be read before `response` moves into the
                         // failure envelope or `last_failure_response`.
                         let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
@@ -8516,7 +8565,18 @@ async fn forward_to_upstream(
                             None
                         };
                         let category = model_health::classify_failure(failure_kind).category;
-                        if failure_kind == GatewayFailureKind::EmptyResponse {
+                        if is_2xx_protocol_error {
+                            response = protocol_error_failure_response(
+                                route,
+                                &provider,
+                                &requested_model,
+                                &upstream_model_id,
+                                response,
+                                retry_state.attempt_count,
+                                provider_retry_count.saturating_add(1),
+                                retry_state.attempted_provider_count > 1,
+                            );
+                        } else if failure_kind == GatewayFailureKind::EmptyResponse {
                             response = empty_success_failure_response(
                                 route,
                                 &provider,
@@ -8529,12 +8589,16 @@ async fn forward_to_upstream(
                             );
                         }
                         response.error_category = Some(category.to_string());
-                        if !options.disable_health_mutation {
+                        // A 2xx failure envelope is a valid protocol delivery from
+                        // the selected upstream, not evidence that its model is
+                        // unhealthy. Match the streaming 2xx SSE policy and skip
+                        // health scoring while still retrying/failing over.
+                        if !options.disable_health_mutation && !is_2xx_protocol_error {
                             retry_state.health_changed |=
                                 record_health_failure(context, &health_key, failure_kind);
                         }
                         if should_retry_status_or_kind(
-                            Some(response.status_code),
+                            Some(original_status_code),
                             failure_kind,
                             &retryable_status_codes,
                         ) {
@@ -9710,27 +9774,45 @@ async fn send_upstream_request(
             aggregated
         } else {
             let encoding = get_content_encoding_from_header_map(response.headers());
-            let raw_body = response
-                .bytes_with_timeout(Some(Duration::from_secs(non_streaming_timeout_secs.max(1))))
+            let (raw_body, error_body_read_timed_out) = if status.is_success() {
+                let raw_body = response
+                    .bytes_with_timeout(Some(Duration::from_secs(non_streaming_timeout_secs.max(1))))
+                    .await
+                    .map_err(|mut error| {
+                        error.upstream_request_body = Some(upstream_body_snapshot.clone());
+                        error
+                    })?;
+                (raw_body, false)
+            } else {
+                read_upstream_response_body_bounded(
+                    response,
+                    Duration::from_secs(non_streaming_timeout_secs.max(1).min(10)),
+                    status,
+                )
                 .await
                 .map_err(|mut error| {
                     error.upstream_request_body = Some(upstream_body_snapshot.clone());
                     error
-                })?;
-            match maybe_decompress_encoded_body(
-                encoding.as_deref(),
-                raw_body,
-                MAX_DECOMPRESSED_BODY_BYTES,
-            ) {
-                Ok((body, _)) => body,
-                Err(error) => {
-                    return Err(GatewayForwardError {
-                        message: format!("Failed to decompress upstream response body: {error}"),
-                        kind: GatewayFailureKind::GatewayParse,
-                        upstream_request_body: Some(upstream_body_snapshot.clone()),
-                        upstream_response_body: None,
-                        upstream_response_body_bytes: 0,
-                    });
+                })?
+            };
+            if error_body_read_timed_out {
+                Vec::new()
+            } else {
+                match maybe_decompress_encoded_body(
+                    encoding.as_deref(),
+                    raw_body,
+                    MAX_DECOMPRESSED_BODY_BYTES,
+                ) {
+                    Ok((body, _)) => body,
+                    Err(error) => {
+                        return Err(GatewayForwardError {
+                            message: format!("Failed to decompress upstream response body: {error}"),
+                            kind: GatewayFailureKind::GatewayParse,
+                            upstream_request_body: Some(upstream_body_snapshot.clone()),
+                            upstream_response_body: None,
+                            upstream_response_body_bytes: 0,
+                        });
+                    }
                 }
             }
         };
@@ -11346,9 +11428,7 @@ async fn build_gateway_response(
         && provider.target_protocol == AiProtocol::OpenAiResponses;
     let should_fill_grok_responses_required_fields = status.is_success()
         && provider.cli_key == GatewayCliKey::Grok
-        && provider.target_protocol == AiProtocol::OpenAiResponses
-        && source_protocol == Some(AiProtocol::OpenAiResponses)
-        && response_conversion_route.is_none();
+        && source_protocol == Some(AiProtocol::OpenAiResponses);
 
     let aggregation_kind = sse_aggregation_kind_for_non_streaming_client(
         request,
@@ -14480,9 +14560,24 @@ fn sse_data_json(value: &Value) -> Vec<u8> {
 ///
 /// Returns `None` only when no envelope is found; never panicks on malformed input.
 fn extract_upstream_error_detail(body: &[u8]) -> Option<(String, String)> {
+    extract_upstream_error_detail_with(body, extract_error_detail_from_value)
+}
+
+/// Streaming probe snapshots keep the pre-existing surface rule: only a classic
+/// top-level `error` envelope yields a concrete reason, while protocol-failure
+/// envelopes (for example `response.failed` events) keep the generic probe
+/// message.
+fn extract_streaming_upstream_error_detail(body: &[u8]) -> Option<(String, String)> {
+    extract_upstream_error_detail_with(body, extract_classic_error_detail_from_value)
+}
+
+fn extract_upstream_error_detail_with(
+    body: &[u8],
+    extract_detail: fn(&Value) -> Option<(String, String)>,
+) -> Option<(String, String)> {
     // Plain JSON envelope (non-SSE 2xx body or a single self-contained chunk).
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        if let Some(detail) = extract_error_detail_from_value(&value) {
+        if let Some(detail) = extract_detail(&value) {
             return Some(detail);
         }
     }
@@ -14493,13 +14588,13 @@ fn extract_upstream_error_detail(body: &[u8]) -> Option<(String, String)> {
         find_sse_block_delimiter_with_complete(rest.as_bytes(), true)
     {
         let block = &rest[..index + delimiter_len];
-        if let Some(detail) = sse_block_error_detail(block) {
+        if let Some(detail) = sse_block_error_detail(block, extract_detail) {
             return Some(detail);
         }
         rest = &rest[index + delimiter_len..];
     }
     if !rest.trim().is_empty() {
-        if let Some(detail) = sse_block_error_detail(rest) {
+        if let Some(detail) = sse_block_error_detail(rest, extract_detail) {
             return Some(detail);
         }
     }
@@ -14512,7 +14607,7 @@ fn extract_upstream_error_detail(body: &[u8]) -> Option<(String, String)> {
             .map(str::trim)
             .unwrap_or_else(|| line.trim());
         if let Ok(value) = serde_json::from_str::<Value>(payload) {
-            if let Some(detail) = extract_error_detail_from_value(&value) {
+            if let Some(detail) = extract_detail(&value) {
                 return Some(detail);
             }
         }
@@ -14521,15 +14616,17 @@ fn extract_upstream_error_detail(body: &[u8]) -> Option<(String, String)> {
 }
 
 /// Extract `(type, message)` from a single SSE block's `data:` payload.
-fn sse_block_error_detail(block: &str) -> Option<(String, String)> {
+fn sse_block_error_detail(
+    block: &str,
+    extract_detail: fn(&Value) -> Option<(String, String)>,
+) -> Option<(String, String)> {
     let payload = sse_data_payload(block)?;
     let value = serde_json::from_str::<Value>(payload.trim()).ok()?;
-    extract_error_detail_from_value(&value)
+    extract_detail(&value)
 }
 
-/// Pull `(type, message)` out of a parsed envelope value, unwrapping a
-/// stringified-JSON `error.message` when present.
-fn extract_error_detail_from_value(value: &Value) -> Option<(String, String)> {
+/// Classic top-level `error` envelope extraction used by streaming probes.
+fn extract_classic_error_detail_from_value(value: &Value) -> Option<(String, String)> {
     let error = value.get("error").filter(|error| !error.is_null())?;
     let raw_type = error
         .get("type")
@@ -14538,11 +14635,8 @@ fn extract_error_detail_from_value(value: &Value) -> Option<(String, String)> {
         .to_string();
     let raw_message = error
         .get("message")
-        .and_then(|message| message.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("");
-    // Some upstreams wrap the human-readable text as a stringified JSON object
-    // inside `error.message` (e.g. `"{\"message\":\"Too many requests...\"}"`).
-    // Unwrap it when it parses so the surfaced text is the real reason.
     if let Ok(inner) = serde_json::from_str::<Value>(raw_message) {
         let inner_type = inner
             .get("type")
@@ -14560,6 +14654,117 @@ fn extract_error_detail_from_value(value: &Value) -> Option<(String, String)> {
     }
     let message = raw_message.trim();
     (!message.is_empty()).then(|| (raw_type, message.to_string()))
+}
+
+/// Pull `(type, message)` out of a parsed envelope value, unwrapping a
+/// stringified-JSON `error.message` when present.
+///
+/// Accepts both the classic `{"error":{"type":...,"message":...}}` envelope and
+/// the looser failure shapes relays emit with a successful HTTP status:
+/// `{"status":"failed"}` without a nested error object, a top-level
+/// `{"type":"error"}` without an error object, and `{"error":"string"}`. The
+/// error type is derived in `type` → `code` → `status` order, and a missing
+/// message falls back to a generic generation-failure description.
+fn extract_error_detail_from_value(value: &Value) -> Option<(String, String)> {
+    let response_envelope = value.get("response").filter(|response| response.is_object());
+    let error_value = value
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or_else(|| {
+            response_envelope
+                .and_then(|response| response.get("error"))
+                .filter(|error| !error.is_null())
+        });
+    let error_object = error_value.and_then(Value::as_object);
+    let error_string = error_value.and_then(Value::as_str);
+    let reports_failure = error_value.is_some()
+        || value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("error"))
+        || value
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(gateway_response_status_reports_error)
+        || response_envelope.is_some_and(|response| {
+            response
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(gateway_response_status_reports_error)
+                || response
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("error"))
+        });
+    if !reports_failure {
+        return None;
+    }
+
+    let type_from_object = |object: &serde_json::Map<String, Value>| {
+        ["type", "code", "status"]
+            .into_iter()
+            .find_map(|key| {
+                object
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(ToString::to_string)
+            })
+    };
+    let raw_type = error_object
+        .and_then(type_from_object)
+        .or_else(|| value.as_object().and_then(type_from_object))
+        .or_else(|| {
+            response_envelope
+                .and_then(Value::as_object)
+                .and_then(type_from_object)
+        })
+        .unwrap_or_default();
+
+    let raw_message = error_object
+        .and_then(|object| object.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    // Some upstreams wrap the human-readable text as a stringified JSON object
+    // inside `error.message` (e.g. `"{\"message\":\"Too many requests...\"}"`).
+    // Unwrap it when it parses so the surfaced text is the real reason.
+    if let Ok(inner) = serde_json::from_str::<Value>(raw_message) {
+        let inner_type = inner
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(&raw_type)
+            .to_string();
+        let inner_message = inner
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty());
+        if let Some(inner_message) = inner_message {
+            return Some((inner_type, inner_message.to_string()));
+        }
+    }
+    let message = error_string
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .or_else(|| {
+            let trimmed = raw_message.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    response_envelope
+                        .and_then(|response| response.get("message"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+        })
+        .unwrap_or("response generation failed");
+    Some((raw_type, message.to_string()))
 }
 
 fn extract_bailian_text_delta(delta: &mut serde_json::Map<String, Value>) -> String {
@@ -14740,7 +14945,7 @@ fn streaming_first_chunk_failure_response(
     // not affect probing, retry, or failover — those are driven by `GatewayFailureKind`.
     let surfaced_message = captured_upstream_body
         .as_deref()
-        .and_then(extract_upstream_error_detail)
+        .and_then(extract_streaming_upstream_error_detail)
         .map(|(error_type, error_message)| {
             if error_type.is_empty() {
                 format!("Upstream streaming error: {error_message}")
@@ -14851,6 +15056,79 @@ fn empty_success_failure_response(
     failure_response.plugin_account = response.plugin_account.clone();
     // The request-side markers were already collected before the failure, and a
     // failed request is exactly where a user wants to see what was rewritten.
+    failure_response.observations = response.observations;
+    failure_response.aux_task = response.aux_task;
+    failure_response.aux_route_source = response.aux_route_source;
+    failure_response.auxiliary = response.auxiliary;
+    failure_response.privacy_skip = response.privacy_skip;
+    failure_response
+}
+
+fn protocol_error_failure_response(
+    route: &GatewayRoute,
+    provider: &UpstreamProvider,
+    requested_model: &str,
+    upstream_model_id: &str,
+    mut response: DebugHttpResponse,
+    attempt_count: u32,
+    provider_attempt_count: u32,
+    failover: bool,
+) -> DebugHttpResponse {
+    let original_status_code = response.status_code;
+    let fast_cost_multiplier = response.fast_cost_multiplier.clone();
+    let ultrafast_cost_multiplier = response.ultrafast_cost_multiplier.clone();
+    let (detail_type, detail_message) = response
+        .upstream_response_body
+        .as_deref()
+        .and_then(extract_upstream_error_detail)
+        .or_else(|| extract_upstream_error_detail(&response.body))
+        .unwrap_or_else(|| {
+            (
+                "upstream_error".to_string(),
+                "Upstream returned a protocol failure envelope with a successful HTTP status."
+                    .to_string(),
+            )
+        });
+    let mut failure_response = json_response(
+        502,
+        "Bad Gateway",
+        json!({
+            "error": {
+                "type": detail_type,
+                "message": detail_message,
+            }
+        }),
+        route.route_name,
+        response.upstream_url.clone(),
+        "upstream returned a protocol failure envelope with a successful HTTP status",
+    );
+    failure_response.cli_key = Some(route.cli_key);
+    failure_response.provider_id = Some(provider.id.clone());
+    failure_response.provider_name = Some(provider.name.clone());
+    failure_response.provider_type = provider.meta.provider_type.clone();
+    failure_response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
+    failure_response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
+    failure_response.fast_cost_multiplier = fast_cost_multiplier;
+    failure_response.ultrafast_cost_multiplier = ultrafast_cost_multiplier;
+    failure_response.requested_model = Some(requested_model.to_string());
+    failure_response.upstream_model_id = Some(upstream_model_id.to_string());
+    failure_response.target_protocol = response.target_protocol;
+    failure_response.upstream_request_body = response.upstream_request_body.take();
+    // The gateway rewrites the upstream's 2xx into a synthetic 502; record
+    // the original code so request detail can still surface it.
+    failure_response.upstream_status_code = Some(original_status_code);
+    if let Some((body, body_bytes)) = response.upstream_response_body_snapshot() {
+        failure_response.upstream_response_body = Some(body);
+        failure_response.upstream_response_body_bytes = body_bytes;
+    } else if !response.body.is_empty() {
+        failure_response.upstream_response_body = Some(response.body.clone());
+        failure_response.upstream_response_body_bytes = response.body.len() as u64;
+    }
+    failure_response.error_category = response.error_category.clone();
+    failure_response.attempt_count = attempt_count;
+    failure_response.provider_attempt_count = provider_attempt_count;
+    failure_response.failover = failover;
+    failure_response.plugin_account = response.plugin_account.clone();
     failure_response.observations = response.observations;
     failure_response.aux_task = response.aux_task;
     failure_response.aux_route_source = response.aux_route_source;
@@ -17396,7 +17674,7 @@ fn rewrite_sse_block_with_outbound_stream(
     pipeline_context: &mut PipelineContext,
 ) -> Result<Vec<u8>, String> {
     let mut data_parts: Vec<&str> = Vec::new();
-    for line in block.lines() {
+    for line in split_sse_lines(block) {
         if let Some(data) = strip_sse_field(line, "data") {
             data_parts.push(data);
         }
@@ -17482,11 +17760,16 @@ fn rewrite_sse_data_payload(block: &str, restored: &str) -> Vec<u8> {
 }
 
 fn first_line_ending(text: &str) -> Option<&'static str> {
-    let lf_index = text.as_bytes().iter().position(|byte| *byte == b'\n')?;
-    if lf_index > 0 && text.as_bytes().get(lf_index - 1) == Some(&b'\r') {
+    let bytes = text.as_bytes();
+    let index = bytes
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))?;
+    if bytes[index] == b'\n' {
+        Some("\n")
+    } else if bytes.get(index + 1) == Some(&b'\n') {
         Some("\r\n")
     } else {
-        Some("\n")
+        Some("\r")
     }
 }
 
@@ -17494,14 +17777,20 @@ fn split_first_sse_line(text: &str) -> (&str, &'static str, &str) {
     shared_split_first_sse_line(text)
 }
 
+/// The shared SSE block delimiter forms recognized by
+/// `find_sse_block_delimiter`, longest-first so a longer mixed delimiter is
+/// never truncated into a shorter suffix.
+const SSE_BLOCK_DELIMITERS_LONGEST_FIRST: [&str; 8] = [
+    "\r\n\r\n", "\r\n\n", "\r\n\r", "\n\r\n", "\r\r\n", "\n\n", "\n\r", "\r\r",
+];
+
 fn split_sse_trailing_delimiter(block: &str) -> (&str, &str) {
-    if let Some(body) = block.strip_suffix("\r\n\r\n") {
-        (body, "\r\n\r\n")
-    } else if let Some(body) = block.strip_suffix("\n\n") {
-        (body, "\n\n")
-    } else {
-        (block, "")
+    for delimiter in SSE_BLOCK_DELIMITERS_LONGEST_FIRST {
+        if let Some(body) = block.strip_suffix(delimiter) {
+            return (body, delimiter);
+        }
     }
+    (block, "")
 }
 
 #[derive(Debug, Clone)]
@@ -18122,14 +18411,14 @@ fn clamp_outbound_reasoning_effort_for_bare_model(
     }
     if !matches!(
         lower.as_str(),
-        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
     ) {
         return effort.to_string();
     }
     if bare_model == "gpt-5-pro" || bare_model.starts_with("gpt-5-pro-") {
         return "high".to_string();
     }
-    let mut clamped = lower.as_str();
+    let mut clamped = if lower == "ultra" { "max" } else { lower.as_str() };
     if clamped == "max" && !supports_max_reasoning_effort_for_bare_model(bare_model) {
         clamped = "xhigh";
     }
@@ -19566,7 +19855,7 @@ fn map_deepseek_reasoning_effort(value: &str) -> Option<&'static str> {
     }
     match normalized.as_str() {
         "minimal" | "low" => Some("low"),
-        "max" => Some("max"),
+        "max" | "ultra" => Some("max"),
         _ => Some("high"),
     }
 }
@@ -19592,7 +19881,7 @@ fn apply_openrouter_openai_chat_reasoning_effort(object: &mut serde_json::Map<St
 
 fn map_openrouter_reasoning_effort(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "max" | "xhigh" => Some("xhigh"),
+        "max" | "xhigh" | "ultra" => Some("xhigh"),
         "high" => Some("high"),
         "medium" => Some("medium"),
         "low" => Some("low"),
@@ -20766,7 +21055,7 @@ fn map_codex_chat_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&
     match mode.unwrap_or("passthrough") {
         "deepseek" => match effort.as_str() {
             "minimal" | "low" => Some("low"),
-            "max" => Some("max"),
+            "max" | "ultra" => Some("max"),
             _ => Some("high"),
         },
         "low_high" => match effort.as_str() {
@@ -20774,7 +21063,7 @@ fn map_codex_chat_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&
             _ => Some("high"),
         },
         "openrouter" => match effort.as_str() {
-            "max" | "xhigh" => Some("xhigh"),
+            "max" | "xhigh" | "ultra" => Some("xhigh"),
             "high" => Some("high"),
             "medium" => Some("medium"),
             "low" => Some("low"),
@@ -20788,6 +21077,7 @@ fn map_codex_chat_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&
             "high" => Some("high"),
             "xhigh" => Some("xhigh"),
             "max" => Some("max"),
+            "ultra" => Some("ultra"),
             _ => None,
         },
     }
@@ -21531,6 +21821,10 @@ fn build_plugin_target_url(
     Ok(url)
 }
 
+fn is_gemini_generate_action_path(path: &str) -> bool {
+    path.contains(":generateContent") || path.contains(":streamGenerateContent")
+}
+
 fn build_provider_target_url(
     provider: &UpstreamProvider,
     forwarded_path: &str,
@@ -21541,7 +21835,8 @@ fn build_provider_target_url(
 ) -> Result<reqwest::Url, String> {
     let use_gemini_native_resolver = provider.target_protocol == AiProtocol::GeminiNative
         && provider.custom_path.is_none()
-        && provider.plugin_provider.is_none();
+        && provider.plugin_provider.is_none()
+        && (conversion_route.is_some() || is_gemini_generate_action_path(forwarded_path));
     if provider.is_full_url && !use_gemini_native_resolver {
         let query = converted_route_query(route_query, conversion_route, target_streaming);
         return build_full_target_url(&provider.base_url, query.as_deref());
@@ -24790,6 +25085,71 @@ data: {data}\r\n\r\n"
             block.as_bytes(),
             "no-op reverse middleware must preserve the complete SSE block byte-for-byte"
         );
+    }
+
+    struct TestOutboundStreamRewriteMiddleware;
+
+    impl Middleware for TestOutboundStreamRewriteMiddleware {
+        fn needs_outbound_stream(&self, _ctx: &PipelineContext) -> bool {
+            true
+        }
+
+        fn on_outbound_stream(
+            &self,
+            chunk: &mut Value,
+            _ctx: &mut PipelineContext,
+        ) -> Result<(), String> {
+            if let Some(object) = chunk.as_object_mut() {
+                object.insert("outbound_rewritten".to_string(), Value::Bool(true));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rewrite_sse_block_handles_bare_cr_and_mixed_delimiters_with_outbound_stream() {
+        let pipeline = Pipeline::new(vec![Arc::new(TestOutboundStreamRewriteMiddleware)]);
+        let mut pipeline_context = PipelineContext::default();
+        let data = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "hi"}
+        })
+        .to_string();
+        for (line_ending, delimiter) in [
+            ("\r", "\r\r"),
+            ("\r", "\r\r\n"),
+            ("\r\n", "\r\n\n"),
+            ("\r\n", "\r\n\r\n"),
+            ("\r\n", "\r\n\r"),
+            ("\n", "\n\n"),
+            ("\n", "\n\r"),
+            ("\n", "\n\r\n"),
+        ] {
+            let block =
+                format!("event: content_block_delta{line_ending}data: {data}{delimiter}");
+            let rewritten = rewrite_sse_block_with_outbound_stream(
+                &block,
+                &pipeline,
+                &mut pipeline_context,
+            )
+            .unwrap();
+            let out = String::from_utf8(rewritten).unwrap();
+            assert!(
+                out.ends_with(delimiter),
+                "delimiter {delimiter:?} must be preserved: {out:?}"
+            );
+            assert!(
+                out.starts_with(&format!("event: content_block_delta{line_ending}")),
+                "event line and ending {line_ending:?} must be preserved: {out:?}"
+            );
+            let data_payload = split_sse_lines(&out)
+                .into_iter()
+                .find_map(|line| strip_sse_field(line, "data"))
+                .expect("rewritten block must keep a data line");
+            let parsed: Value = serde_json::from_str(data_payload).unwrap();
+            assert_eq!(parsed["outbound_rewritten"], true, "{out:?}");
+            assert_eq!(parsed["type"], "content_block_delta", "{out:?}");
+        }
     }
 
     #[tokio::test]
@@ -31238,6 +31598,25 @@ data: {data}\r\n\r\n"
     /// (openai/codex#40799); on a Chat target it keeps its long-standing
     /// "do not think" meaning instead of becoming an unrecognized effort.
     #[test]
+    fn codex_chat_reasoning_effort_maps_ultra_tier() {
+        assert_eq!(map_deepseek_reasoning_effort("ultra"), Some("max"));
+        assert_eq!(map_openrouter_reasoning_effort("ultra"), Some("xhigh"));
+        assert_eq!(
+            map_codex_chat_reasoning_effort("ultra", Some("deepseek")),
+            Some("max")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("ultra", Some("openrouter")),
+            Some("xhigh")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("ultra", Some("low_high")),
+            Some("high")
+        );
+        assert_eq!(map_codex_chat_reasoning_effort("ultra", None), Some("ultra"));
+    }
+
+    #[test]
     fn codex_chat_reasoning_config_maps_disabled_effort_to_disabled_thinking() {
         let body = br#"{
             "model":"deepseek-reasoner",
@@ -31788,6 +32167,23 @@ data: {data}\r\n\r\n"
         assert!(value.get("reasoning_effort").is_none());
         assert_eq!(value["reasoning"]["effort"], "none");
         assert_eq!(value["reasoning"]["exclude"], false);
+
+        assert_eq!(map_openrouter_reasoning_effort("ultra"), Some("xhigh"));
+        let body = br#"{
+            "model":"openrouter/deepseek-reasoner",
+            "reasoning_effort":"ultra",
+            "messages":[{"role":"user","content":"hi"}]
+        }"#;
+        let body = apply_outbound_adapter_compat_for_provider_type(
+            body.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            "openrouter",
+        )
+        .unwrap();
+        let value = serde_json::from_slice::<Value>(&body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["reasoning"]["effort"], "xhigh");
     }
 
     #[test]
@@ -40481,6 +40877,71 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     }
 
     #[test]
+    fn gemini_native_non_generate_endpoints_keep_original_action_and_path() {
+        let mut provider = provider_for_cli(GatewayCliKey::Gemini);
+        provider.base_url = "https://relay.example/custom/v1beta".to_string();
+        for (forwarded, query, expected) in [
+            (
+                "/v1beta/models/gemini-2.5-flash:countTokens",
+                None,
+                "https://relay.example/custom/v1beta/models/gemini-2.5-flash:countTokens",
+            ),
+            (
+                "/v1beta/models/gemini-2.5-flash:embedContent",
+                Some("key=k"),
+                "https://relay.example/custom/v1beta/models/gemini-2.5-flash:embedContent?key=k",
+            ),
+            (
+                "/v1beta/models:batchEmbedContents",
+                None,
+                "https://relay.example/custom/v1beta/models:batchEmbedContents",
+            ),
+            (
+                "/v1beta/models",
+                None,
+                "https://relay.example/custom/v1beta/models",
+            ),
+        ] {
+            let url =
+                build_provider_target_url(&provider, forwarded, query, None, false, "gemini-2.5-flash")
+                    .unwrap();
+            assert_eq!(url.as_str(), expected, "{forwarded}");
+        }
+
+        let generate = build_provider_target_url(
+            &provider,
+            "/v1beta/models/old-model:generateContent",
+            None,
+            None,
+            false,
+            "gemini-2.5-flash",
+        )
+        .unwrap();
+        assert_eq!(
+            generate.as_str(),
+            "https://relay.example/custom/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+
+        let conversion = Some(ConversionRoute::new(
+            AiProtocol::OpenAiChat,
+            AiProtocol::GeminiNative,
+        ));
+        let converted = build_provider_target_url(
+            &provider,
+            "/v1/chat/completions",
+            None,
+            conversion,
+            true,
+            "gemini-2.5-pro",
+        )
+        .unwrap();
+        assert_eq!(
+            converted.as_str(),
+            "https://relay.example/custom/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
     fn openrouter_404_media_rectifier_matches_only_unsupported_image_endpoint_wording() {
         assert!(should_rectify_unsupported_media(
             404,
@@ -41221,14 +41682,21 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             ("gpt-5-pro", "high", "high"),
             ("gpt-5-pro", "xhigh", "high"),
             ("gpt-5-pro", "max", "high"),
+            ("gpt-5-pro", "ultra", "high"),
             ("openai/gpt-5-pro-2025", "medium", "high"),
             ("gpt-5.4-pro", "low", "medium"),
             ("gpt-5.4-pro", "max", "xhigh"),
+            ("gpt-5.4-pro", "ultra", "xhigh"),
             ("gpt-5.6-sol", "max", "max"),
+            ("gpt-5.6-sol", "ultra", "max"),
             ("gpt-6.2-astra", "max", "max"),
+            ("gpt-6.2-astra", "ultra", "max"),
             ("gpt-5.5", "max", "xhigh"),
+            ("gpt-5.5", "ultra", "xhigh"),
             ("gpt-5.6-codex", "max", "xhigh"),
+            ("gpt-5.6-codex", "ultra", "xhigh"),
             ("openai/gpt-6.2-sol", "max", "max"),
+            ("openai/gpt-6.2-sol", "ultra", "max"),
         ] {
             let value = run_responses(json!({
                 "model": model, "reasoning_effort": effort, "input": "hi"
@@ -41283,7 +41751,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             ("gpt-5-pro", "low", Some("high")),
             ("gpt-5.4-pro", "low", Some("medium")),
             ("gpt-5.5", "max", Some("xhigh")),
+            ("gpt-5.5", "ultra", Some("xhigh")),
             ("gpt-5.6-sol", "max", Some("max")),
+            ("gpt-5.6-sol", "ultra", Some("max")),
             ("gpt-4o", "high", None),
         ] {
             let body = json!({
@@ -42023,6 +42493,276 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         assert_eq!(parts[1]["text"], "hello world!");
     }
 
+    fn insert_custom_channel_takeover_provider(
+        db: &SqliteDbState,
+        cli: crate::db::schema::Cli,
+        api_format: &str,
+        channel_id: &str,
+    ) {
+        use crate::db::helpers::db_create;
+        use crate::db::schema::DbTable;
+
+        db.with_conn(|conn| {
+            db_create(
+                conn,
+                DbTable::CliProvider(cli),
+                &json!({
+                    "name": format!("Custom takeover {channel_id}"),
+                    "category": "custom",
+                    "settings_config": "{}",
+                    "extra_settings_config": "{}",
+                    "is_applied": true,
+                    "is_disabled": false,
+                    "sort_index": 0,
+                    "meta": {
+                        "apiFormat": api_format,
+                        "pluginProvider": {
+                            "pluginSpec": custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+                            "providerId": channel_id,
+                            "accountStrategy": "auto_rotate"
+                        }
+                    }
+                }),
+            )
+        })
+        .expect("insert custom-channel takeover provider");
+    }
+
+    fn single_provider_health_settings() -> ProxyGatewaySettings {
+        ProxyGatewaySettings {
+            request_log_enabled: false,
+            metrics_enabled: false,
+            model_failure_score_threshold: 1,
+            max_retry_count: 0,
+            per_provider_retry_count: 0,
+            ..ProxyGatewaySettings::default()
+        }
+    }
+
+    #[test]
+    fn codex_to_anthropic_non_stream_2xx_failure_envelope_becomes_502_without_health_penalty() {
+        let (base_url, _captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Upstream overloaded"}}"#,
+        );
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "anthropic",
+            &base_url,
+            "public-model",
+            "vendor-model",
+        );
+        insert_custom_channel_takeover_provider(
+            &db,
+            crate::db::schema::Cli::Codex,
+            "openai_responses",
+            &channel_id,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(directory.path());
+        let context = GatewayRuntimeContext::new(
+            single_provider_health_settings(),
+            Some(db.clone()),
+            Some(paths),
+        );
+        let body = br#"{"model":"public-model","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", "/openai/v1/responses", body),
+            &context,
+        ));
+
+        assert_eq!(
+            response.status_code,
+            502,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
+        assert_eq!(body["error"]["message"], "Upstream overloaded", "{body}");
+        assert_eq!(response.upstream_status_code, Some(200));
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("upstream_bad_request")
+        );
+        assert!(
+            response
+                .provider_id
+                .as_deref()
+                .is_some_and(|provider_id| !provider_id.is_empty()),
+            "provider id must be recorded"
+        );
+        assert_eq!(response.requested_model.as_deref(), Some("public-model"));
+        assert!(
+            response
+                .upstream_model_id
+                .as_deref()
+                .is_some_and(|model| !model.is_empty()),
+            "upstream model id must be recorded"
+        );
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install health registry")
+            .lock()
+            .unwrap();
+        assert!(
+            registry.health_items().is_empty(),
+            "a non-stream 2xx failure envelope must not deduct health: {:?}",
+            registry.health_items()
+        );
+    }
+
+    #[test]
+    fn claude_to_responses_non_stream_2xx_failure_envelope_becomes_502_without_health_penalty() {
+        let (base_url, _captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"id":"resp_failed","status":"failed","error":{"type":"server_error","message":"Upstream responses failed"}}"#,
+        );
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-responses",
+            &base_url,
+            "public-model",
+            "vendor-model",
+        );
+        insert_custom_channel_takeover_provider(
+            &db,
+            crate::db::schema::Cli::Claude,
+            "anthropic_messages",
+            &channel_id,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::coding::proxy_gateway::paths::ProxyGatewayPaths::new(directory.path());
+        let context = GatewayRuntimeContext::new(
+            single_provider_health_settings(),
+            Some(db.clone()),
+            Some(paths),
+        );
+        let body = br#"{"model":"public-model","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#;
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", "/anthropic/v1/messages", body),
+            &context,
+        ));
+
+        assert_eq!(
+            response.status_code,
+            502,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["type"], "server_error", "{body}");
+        assert_eq!(body["error"]["message"], "Upstream responses failed", "{body}");
+        assert_eq!(response.upstream_status_code, Some(200));
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("upstream_bad_request")
+        );
+        assert!(
+            response
+                .provider_id
+                .as_deref()
+                .is_some_and(|provider_id| !provider_id.is_empty()),
+            "provider id must be recorded"
+        );
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install health registry")
+            .lock()
+            .unwrap();
+        assert!(
+            registry.health_items().is_empty(),
+            "a non-stream 2xx failure envelope must not deduct health: {:?}",
+            registry.health_items()
+        );
+    }
+
+    #[test]
+    fn direct_plugin_non_stream_2xx_failure_envelope_becomes_502() {
+        let (base_url, _captured) = spawn_mock_json_server(
+            "200 OK",
+            r#"{"error":{"type":"server_error","message":"Relay returned failed"}}"#,
+        );
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            &base_url,
+            "public-model",
+            "vendor-model",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+        let body = br#"{"model":"public-model","stream":false,"messages":[{"role":"user","content":"hi"}]}"#;
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                body,
+            ),
+            &context,
+        ));
+
+        assert_eq!(
+            response.status_code,
+            502,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["type"], "server_error", "{body}");
+        assert_eq!(body["error"]["message"], "Relay returned failed", "{body}");
+        assert_eq!(response.upstream_status_code, Some(200));
+        assert_eq!(
+            response.error_category.as_deref(),
+            Some("upstream_bad_request")
+        );
+        assert_eq!(response.provider_id.as_deref(), Some(channel_id.as_str()));
+    }
+
+    #[test]
+    fn grok_responses_to_chat_non_stream_conversion_fills_output_text_annotations() {
+        let (base_url, _captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            &base_url,
+            "public-model",
+            "vendor-model",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+        let body = br#"{"model":"public-model","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/responses"),
+                body,
+            ),
+            &context,
+        ));
+
+        assert_eq!(
+            response.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        let output_text = value["output"]
+            .as_array()
+            .expect("converted Responses output array")
+            .iter()
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .find(|part| part["type"] == "output_text")
+            .expect("converted output_text part");
+        assert_eq!(output_text["text"], "ok", "{value}");
+        assert_eq!(output_text["annotations"], json!([]), "{value}");
+    }
 }
 
 /// Reject forwarding an upstream request back into this gateway's own listener
@@ -42039,7 +42779,7 @@ async fn ensure_not_self_loopback(
         .await
 }
 
-fn header_preserving_fallback_allowed(
+pub(super) fn header_preserving_fallback_allowed(
     method: &reqwest::Method,
     request_body_written: bool,
     has_custom_proxy: bool,

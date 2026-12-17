@@ -386,6 +386,21 @@ fn check_openai_responses_lossy_item_array(
                 }
             }
         }
+        if let Some(output_parts) = item.get("output").and_then(Value::as_array) {
+            for (part_index, part) in output_parts.iter().enumerate() {
+                let Some(part_type) = part.get("type").and_then(Value::as_str) else {
+                    continue;
+                };
+                if is_openai_responses_item_lossy_for_target(part_type, target) {
+                    issues.push(LossyConversionIssue {
+                        path: format!("{path_prefix}/{index}/output/{part_index}"),
+                        message: format!(
+                            "OpenAI Responses content part type '{part_type}' cannot be represented in {target:?}"
+                        ),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -427,6 +442,7 @@ fn is_openai_responses_item_lossy_for_target(item_type: &str, target: AiProtocol
         | "mcp_list_tools"
         | "mcp_approval_request"
         | "input_file"
+        | "input_audio"
         | "compaction"
         | "compaction_summary" => true,
         _ => false,
@@ -678,6 +694,62 @@ mod tests {
             }),
         );
         assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn detects_responses_input_audio_for_non_responses_targets() {
+        let request = json!({
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "transcribe"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "abc", "format": "wav"}
+                        }
+                    ]
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "def", "format": "mp3"}
+                        }
+                    ]
+                }
+            ]
+        });
+        for target in [
+            AiProtocol::OpenAiChat,
+            AiProtocol::AnthropicMessages,
+            AiProtocol::GeminiNative,
+        ] {
+            let issues = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::OpenAiResponses, target),
+                &request,
+            );
+            assert_eq!(
+                issues
+                    .iter()
+                    .map(|issue| issue.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["/input/0/content/1", "/input/1/output/0"],
+                "{target:?}"
+            );
+            assert!(issues
+                .iter()
+                .all(|issue| issue.message.contains("input_audio")));
+        }
+        let identity = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiResponses),
+            &request,
+        );
+        assert!(identity.is_empty(), "{identity:?}");
     }
 
     #[test]

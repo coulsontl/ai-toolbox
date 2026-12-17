@@ -40,7 +40,10 @@ pub fn normalize_reasoning_effort(value: &str) -> Option<String> {
         "medium" => Some("medium".to_string()),
         "high" => Some("high".to_string()),
         "xhigh" | "extra_high" => Some("xhigh".to_string()),
-        "max" => Some("max".to_string()),
+        // Codex's `ultra` tier is the highest reasoning level; clamp it to
+        // Anthropic's highest accepted effort (`max`), matching cc-switch
+        // `transform_codex_anthropic.rs`.
+        "max" | "ultra" => Some("max".to_string()),
         _ => None,
     }
 }
@@ -377,6 +380,40 @@ mod thinking_plan_tests {
         assert_eq!(
             plan("claude-opus-5-5", "disabled"),
             Some(AnthropicThinkingPlan::EffortOnly { effort: "low" })
+        );
+    }
+
+    #[test]
+    fn ultra_reasoning_effort_maps_like_max_across_model_generations() {
+        assert_eq!(
+            normalize_reasoning_effort("ULTRA"),
+            Some("max".to_string())
+        );
+        assert_eq!(normalize_reasoning_effort("ultra"), Some("max".to_string()));
+        for model in ["claude-sonnet-4-5", "claude-opus-5-5", "claude-opus-4-6"] {
+            assert_eq!(
+                plan(model, "ultra"),
+                plan(model, "max"),
+                "{model} ultra must plan like max"
+            );
+        }
+        assert_eq!(
+            plan("claude-sonnet-4-5-20250929", "ultra"),
+            Some(AnthropicThinkingPlan::Budget {
+                budget_tokens: 64_000
+            })
+        );
+        assert_eq!(
+            plan("claude-opus-5-5", "ultra"),
+            Some(AnthropicThinkingPlan::Adaptive { effort: "max" })
+        );
+        assert_eq!(
+            plan("claude-opus-4-6", "ultra"),
+            Some(AnthropicThinkingPlan::Adaptive { effort: "high" })
+        );
+        assert_eq!(
+            reasoning_effort_to_budget_tokens("ultra", Some(64_000)),
+            Some(64_000)
         );
     }
 

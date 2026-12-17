@@ -7,6 +7,9 @@ use super::super::llm::{
 use super::super::shared::messages::{
     tool_call_extra_content, unwrap_chat_completion_envelope,
 };
+use super::super::shared::signature::{
+    decode_signature_for, SignatureProvider, GEMINI_THOUGHT_SIGNATURE_METADATA_KEY,
+};
 use super::super::shared::system_messages::is_instruction_role;
 use super::super::shared::tool_media::{
     cleaned_tool_result_text, plan_tool_result_images, sanitize_tool_result_document_parts,
@@ -29,6 +32,23 @@ pub struct OpenAiChatOutbound;
 
 const CHAT_CITATIONS_METADATA_KEY: &str = "citations";
 pub(crate) const CHAT_RESPONSE_SOURCE_METADATA_KEY: &str = "openai_chat_response_source";
+const SKIP_GEMINI_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
+
+/// Build the Chat-compatible `extra_content` wrapper for a Gemini functionCall
+/// `thoughtSignature`. Returns `None` for non-Gemini signatures (Anthropic /
+/// OpenAI markers are rejected) and for the compatibility placeholder.
+pub(crate) fn gemini_thought_signature_extra_content(signature: &str) -> Option<Value> {
+    let raw = decode_signature_for(SignatureProvider::Gemini, signature)?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw == SKIP_GEMINI_THOUGHT_SIGNATURE_VALIDATOR {
+        return None;
+    }
+    Some(json!({
+        "google": {
+            "thought_signature": raw
+        }
+    }))
+}
 
 impl InboundTransformer for OpenAiChatInbound {
     fn protocol(&self) -> AiProtocol {
@@ -649,7 +669,7 @@ fn llm_messages_to_chat(messages: Vec<Message>, api_format: Option<ApiFormat>) -
                 seen_tool_call_ids.insert(call.id.clone());
             }
         }
-        converted.push(llm_message_to_chat(message));
+        converted.push(llm_message_to_chat(message, false));
     }
 
     flush_chat_tool_media(&mut converted, &mut pending_media);
@@ -716,7 +736,7 @@ fn flush_chat_tool_media(messages: &mut Vec<Value>, pending_media: &mut Vec<Valu
     }));
 }
 
-fn llm_message_to_chat(message: Message) -> Value {
+fn llm_message_to_chat(message: Message, synthesize_gemini_signature: bool) -> Value {
     // Codex (OpenAI Responses) emits `developer` system instructions. OpenAI's own
     // Chat Completions accepts `developer`, but third-party OpenAI-compatible chat
     // providers (kimi/deepseek/qwen/glm, ...) only recognize `system`. Normalize to
@@ -777,9 +797,18 @@ fn llm_message_to_chat(message: Message) -> Value {
             .tool_calls
             .into_iter()
             .map(|call| {
+                let metadata_extra = synthesize_gemini_signature
+                    .then(|| {
+                        call.transformer_metadata
+                            .get(GEMINI_THOUGHT_SIGNATURE_METADATA_KEY)
+                            .and_then(Value::as_str)
+                            .and_then(gemini_thought_signature_extra_content)
+                    })
+                    .flatten();
                 let extra_content = call
                     .extra_content
-                    .filter(|extra| extra.as_object().is_some_and(|object| !object.is_empty()));
+                    .filter(|extra| extra.as_object().is_some_and(|object| !object.is_empty()))
+                    .or(metadata_extra);
                 if call.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                     let custom = call
                         .response_custom_tool_call
@@ -1212,7 +1241,7 @@ pub fn llm_response_to_chat(response: Response) -> Value {
                 };
                 json!({
                     "index": choice.index,
-                    "message": llm_message_to_chat(choice.message),
+                    "message": llm_message_to_chat(choice.message, true),
                     "finish_reason": finish_reason
                 })
             })

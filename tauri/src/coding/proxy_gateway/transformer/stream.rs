@@ -6,6 +6,7 @@ use super::gemini::{
 use super::kernel::ConversionContext;
 use super::llm::Usage;
 use super::llm::{TOOL_TYPE_FUNCTION, TOOL_TYPE_RESPONSES_CUSTOM_TOOL};
+use super::openai::chat::gemini_thought_signature_extra_content;
 use super::openai::codex_tools::{
     custom_tool_input_from_chat_arguments, is_custom_tool_chat_name, is_tool_search_chat_name,
     response_tool_added_item_from_chat_name, response_tool_done_item_from_chat_name,
@@ -52,6 +53,10 @@ pub enum UnifiedStreamEvent {
     StreamError {
         code: String,
         message: String,
+        /// Upstream-reported `error.type`, when the source dialect carried one.
+        /// A Responses target renders it verbatim instead of hardcoding
+        /// `server_error`; gateway-synthesized errors leave it `None`.
+        error_type: Option<String>,
     },
     Finish {
         reason: Option<String>,
@@ -186,6 +191,7 @@ impl StreamKernel {
                 UnifiedStreamEvent::StreamError {
                     code: "stream_truncated".to_string(),
                     message: "Upstream Anthropic stream ended before a terminal event".to_string(),
+                    error_type: None,
                 },
             );
         }
@@ -228,6 +234,7 @@ impl StreamKernel {
                 code: "stream_truncated".to_string(),
                 message: "Upstream Chat Completions stream ended before sending finish_reason"
                     .to_string(),
+                error_type: None,
             },
         ));
         out
@@ -249,6 +256,7 @@ impl StreamKernel {
                 } else {
                     message.to_string()
                 },
+                error_type: None,
             },
         )
     }
@@ -312,6 +320,7 @@ impl StreamKernel {
                     UnifiedStreamEvent::StreamError {
                         code: "stream_error".to_string(),
                         message: "stream error".to_string(),
+                        error_type: None,
                     },
                 );
             }
@@ -363,11 +372,16 @@ impl StreamKernel {
 
     fn convert_json_value(&mut self, event_name: Option<&str>, value: Value) -> Vec<Vec<u8>> {
         let target = self.target_protocol();
-        if let Some((code, message)) = stream_error_from_value(event_name, &value) {
+        if let Some((code, message, error_type)) = stream_error_from_value(event_name, &value) {
             self.terminated_by_error = true;
-            return self
-                .target
-                .write(target, UnifiedStreamEvent::StreamError { code, message });
+            return self.target.write(
+                target,
+                UnifiedStreamEvent::StreamError {
+                    code,
+                    message,
+                    error_type,
+                },
+            );
         }
         // Last-wins, same policy as `SseUsageCollector`: the terminal snapshot
         // is the upstream's final word on the served tier. Captured before the
@@ -452,6 +466,9 @@ struct SourceStreamState {
     chat_inline_think: InlineThinkSplitter,
     anthropic_tool_by_block: HashMap<usize, SourceToolState>,
     responses_tool_by_item: HashMap<String, SourceToolState>,
+    /// Responses tool item keys whose `extra_content` was already forwarded
+    /// downstream, so a late done/terminal snapshot never repeats it.
+    responses_extra_forwarded: HashSet<String>,
     /// Emitted text/reasoning keyed by streamed Responses item/part aliases,
     /// used to recover missing suffixes from `.done`/terminal snapshots.
     responses_streamed_parts: HashMap<String, String>,
@@ -499,6 +516,9 @@ struct SourceToolState {
     /// Anthropic `content_block_start` already carried the complete tool input,
     /// so later `partial_json` deltas (if any) must not be appended.
     arguments_from_start: bool,
+    /// Provider `extra_content` carried by the source tool item (Responses
+    /// `function_call` / `custom_tool_call`), forwarded to Chat-target chunks.
+    extra_content: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -990,7 +1010,8 @@ impl SourceStreamState {
         if mark_done {
             state.arguments_done = true;
         }
-        let event = if suffix.is_empty() {
+        let extra_content = state.extra_content.take();
+        let event = if suffix.is_empty() && extra_content.is_none() {
             None
         } else {
             Some(UnifiedStreamEvent::ToolCall {
@@ -999,9 +1020,15 @@ impl SourceStreamState {
                 tool_type: state.tool_type.clone(),
                 name: state.name.clone(),
                 arguments: suffix,
-                extra_content: None,
+                extra_content,
             })
         };
+        if event
+            .as_ref()
+            .is_some_and(|event| matches!(event, UnifiedStreamEvent::ToolCall { extra_content: Some(_), .. }))
+        {
+            self.responses_extra_forwarded.insert(key.to_string());
+        }
         if mark_done {
             self.responses_tool_by_item.remove(key);
         }
@@ -1400,6 +1427,10 @@ impl SourceStreamState {
                     .get("output_index")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
+                let extra_content = tool_call_extra_content(item);
+                if extra_content.is_some() {
+                    self.responses_extra_forwarded.insert(key.clone());
+                }
                 let state = SourceToolState {
                     index,
                     id: item
@@ -1422,6 +1453,7 @@ impl SourceStreamState {
                     emitted_arguments_len: 0,
                     arguments_done: false,
                     arguments_from_start: false,
+                    extra_content: None,
                 };
                 // Emit tool header (id+name) on added for both function and custom tools so
                 // sparse streams without deltas still surface the call to target writers.
@@ -1431,7 +1463,7 @@ impl SourceStreamState {
                     tool_type: state.tool_type.clone(),
                     name: state.name.clone(),
                     arguments: String::new(),
-                    extra_content: None,
+                    extra_content,
                 };
                 self.responses_tool_by_item.insert(key, state);
                 vec![event]
@@ -1538,6 +1570,11 @@ impl SourceStreamState {
                         .and_then(Value::as_str)
                         .unwrap_or("call_0")
                         .to_string();
+                    let pending_extra = if self.responses_extra_forwarded.contains(&key) {
+                        None
+                    } else {
+                        tool_call_extra_content(item)
+                    };
                     if let Some(state) = self.responses_tool_by_item.get_mut(&key) {
                         if let Some(arguments) = item
                             .get("arguments")
@@ -1553,6 +1590,40 @@ impl SourceStreamState {
                                 state.name = name.to_string();
                             }
                         }
+                        if let Some(extra_content) = pending_extra {
+                            if state.extra_content.is_none() {
+                                state.extra_content = Some(extra_content);
+                            }
+                        }
+                    } else if let Some(extra_content) = pending_extra {
+                        // The tool was already closed by arguments.done; surface a
+                        // late extra_content once without repeating arguments.
+                        self.responses_extra_forwarded.insert(key.clone());
+                        let tool_index = value
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        return vec![UnifiedStreamEvent::ToolCall {
+                            index: tool_index,
+                            id: item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(&key)
+                                .to_string(),
+                            tool_type: if item_type == "custom_tool_call" {
+                                TOOL_TYPE_RESPONSES_CUSTOM_TOOL.to_string()
+                            } else {
+                                TOOL_TYPE_FUNCTION.to_string()
+                            },
+                            name: item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            arguments: String::new(),
+                            extra_content: Some(extra_content),
+                        }];
                     }
                     return self.emit_responses_tool_arguments_progress(&key, true);
                 }
@@ -1576,7 +1647,12 @@ impl SourceStreamState {
                     error.get("type"),
                     "response_error",
                 );
-                vec![UnifiedStreamEvent::StreamError { code, message }]
+                let error_type = error_type_from_payload(error);
+                vec![UnifiedStreamEvent::StreamError {
+                    code,
+                    message,
+                    error_type,
+                }]
             }
             "response.completed"
             | "response.cancelled"
@@ -1609,6 +1685,60 @@ impl SourceStreamState {
                                     item_id,
                                     Some(output_index),
                                 ));
+                            }
+                            "function_call" | "custom_tool_call" => {
+                                let key = item
+                                    .get("id")
+                                    .or_else(|| item.get("call_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("call_0")
+                                    .to_string();
+                                let pending_extra = if self.responses_extra_forwarded.contains(&key)
+                                {
+                                    None
+                                } else {
+                                    tool_call_extra_content(item)
+                                };
+                                if let Some(state) = self.responses_tool_by_item.get_mut(&key) {
+                                    if let Some(extra_content) = pending_extra {
+                                        if state.extra_content.is_none() {
+                                            state.extra_content = Some(extra_content);
+                                        }
+                                        // The Chat target finishes on the following
+                                        // terminal event with usage, so forward the late
+                                        // extra_content before Finish instead of relying
+                                        // on the EOF flush.
+                                        backfill.extend(
+                                            self.emit_responses_tool_arguments_progress(&key, true),
+                                        );
+                                    }
+                                } else if let Some(extra_content) = pending_extra {
+                                    // The tool was already closed by arguments.done; surface
+                                    // a late extra_content once before Finish without
+                                    // repeating arguments.
+                                    self.responses_extra_forwarded.insert(key.clone());
+                                    backfill.push(UnifiedStreamEvent::ToolCall {
+                                        index: output_index as usize,
+                                        id: item
+                                            .get("call_id")
+                                            .or_else(|| item.get("id"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(&key)
+                                            .to_string(),
+                                        tool_type: if item_type == "custom_tool_call" {
+                                            TOOL_TYPE_RESPONSES_CUSTOM_TOOL.to_string()
+                                        } else {
+                                            TOOL_TYPE_FUNCTION.to_string()
+                                        },
+                                        name: item
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        arguments: String::new(),
+                                        extra_content: Some(extra_content),
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -1644,6 +1774,7 @@ impl SourceStreamState {
                             code: "incomplete_empty_response".to_string(),
                             message: "Upstream returned an incomplete empty response with zero token usage"
                                 .to_string(),
+                            error_type: None,
                         }];
                     }
                 }
@@ -1690,7 +1821,12 @@ impl SourceStreamState {
                         error.get("type"),
                         "response_error",
                     );
-                    return vec![UnifiedStreamEvent::StreamError { code, message }];
+                    let error_type = error_type_from_payload(error);
+                    return vec![UnifiedStreamEvent::StreamError {
+                        code,
+                        message,
+                        error_type,
+                    }];
                 }
                 backfill.push(UnifiedStreamEvent::Finish {
                     reason,
@@ -1713,6 +1849,30 @@ impl SourceStreamState {
             .or_else(|| value.get("type").and_then(Value::as_str))
             .unwrap_or_default()
         {
+            "error" => {
+                let error = value
+                    .get("error")
+                    .filter(|error| !error.is_null())
+                    .unwrap_or(&value);
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|message| !message.trim().is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| error.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "stream error".to_string());
+                let code = stream_code_from_explicit_or_type(
+                    error.get("code"),
+                    error.get("type"),
+                    "stream_error",
+                );
+                let error_type = error_type_from_payload(error);
+                vec![UnifiedStreamEvent::StreamError {
+                    code,
+                    message,
+                    error_type,
+                }]
+            }
             "message_start" => {
                 let message = value.get("message").unwrap_or(&value);
                 if let Some(usage) = message.get("usage").cloned() {
@@ -1775,6 +1935,7 @@ impl SourceStreamState {
                             emitted_arguments_len: 0,
                             arguments_done: false,
                             arguments_from_start,
+                            extra_content: None,
                         },
                     );
                 }
@@ -1899,6 +2060,7 @@ impl SourceStreamState {
             return vec![UnifiedStreamEvent::StreamError {
                 code: "invalid_response".to_string(),
                 message: "Gemini stream responseId is empty".to_string(),
+                error_type: None,
             }];
         }
 
@@ -2837,7 +2999,10 @@ fn confirmed_service_tier_from_value(value: &Value) -> Option<&'static str> {
     }
 }
 
-fn stream_error_from_value(event_name: Option<&str>, value: &Value) -> Option<(String, String)> {
+fn stream_error_from_value(
+    event_name: Option<&str>,
+    value: &Value,
+) -> Option<(String, String, Option<String>)> {
     let is_error_event = event_name == Some("error")
         || value.get("event").and_then(Value::as_str) == Some("error")
         || value.get("type").and_then(Value::as_str) == Some("error");
@@ -2876,8 +3041,21 @@ fn stream_error_from_value(event_name: Option<&str>, value: &Value) -> Option<(S
     } else {
         scanned_code
     };
+    let error_type = error_type_from_payload(error);
 
-    Some((code, message))
+    Some((code, message, error_type))
+}
+
+/// Upstream `error.type` when it names a concrete error kind. The generic
+/// envelope literal `"error"` (Anthropic `{"type":"error","error":{...}}`
+/// outer shape) is not a concrete type.
+fn error_type_from_payload(error: &Value) -> Option<String> {
+    error
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|error_type| !error_type.is_empty() && *error_type != "error")
+        .map(ToString::to_string)
 }
 
 fn stream_error_code_from_value(value: Option<&Value>) -> Option<String> {
@@ -2966,6 +3144,12 @@ struct TargetStreamState {
     /// Tracks Chat target tool indices already opened (`value = name_emitted`)
     /// so subsequent argument deltas omit repeated `id`/`type`/`name`.
     emitted_chat_tools: HashMap<usize, bool>,
+    /// Pending `extra_content` (e.g. synthesized from a Gemini
+    /// `ToolCallSignature`) for the next Chat tool_call chunk of a source tool.
+    pending_chat_tool_extra: HashMap<usize, Value>,
+    /// Source tool indices whose Chat tool_call chunk already carried
+    /// `extra_content`, so later chunks never repeat it.
+    emitted_chat_tool_extra: HashSet<usize>,
     /// Maps source tool indices (Responses `output_index`, Anthropic
     /// content-block index, …) onto the contiguous `0..n-1` Chat
     /// `tool_calls[].index` values clients use to assemble the call array.
@@ -3055,8 +3239,13 @@ impl TargetStreamState {
     }
 
     fn write(&mut self, target: AiProtocol, event: UnifiedStreamEvent) -> Vec<Vec<u8>> {
-        if let UnifiedStreamEvent::StreamError { code, message } = event {
-            return self.write_stream_error(target, code, message);
+        if let UnifiedStreamEvent::StreamError {
+            code,
+            message,
+            error_type,
+        } = event
+        {
+            return self.write_stream_error(target, code, message, error_type);
         }
         match target {
             AiProtocol::AnthropicMessages => self.write_anthropic(event),
@@ -3136,13 +3325,14 @@ impl TargetStreamState {
         target: AiProtocol,
         code: String,
         message: String,
+        error_type: Option<String>,
     ) -> Vec<Vec<u8>> {
         if self.finished {
             return Vec::new();
         }
         self.finished = true;
         if target == AiProtocol::OpenAiResponses {
-            return self.write_responses_stream_error(code, message);
+            return self.write_responses_stream_error(code, message, error_type);
         }
         let code = if code == RATE_LIMIT_TYPE_ONLY_CODE {
             "rate_limit_error".to_string()
@@ -3177,7 +3367,12 @@ impl TargetStreamState {
         }
     }
 
-    fn write_responses_stream_error(&mut self, code: String, message: String) -> Vec<Vec<u8>> {
+    fn write_responses_stream_error(
+        &mut self,
+        code: String,
+        message: String,
+        error_type: Option<String>,
+    ) -> Vec<Vec<u8>> {
         let code = normalize_responses_error_code(code);
         if !self.sent_start {
             return vec![sse_event(
@@ -3189,6 +3384,11 @@ impl TargetStreamState {
                 }),
             )];
         }
+        let error_type = error_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|error_type| !error_type.is_empty())
+            .unwrap_or("server_error");
         let mut response = json!({
             "id": self.id,
             "object": "response",
@@ -3196,7 +3396,7 @@ impl TargetStreamState {
             "model": self.model,
             "output": self.completed_responses_output(),
             "error": {
-                "type": "server_error",
+                "type": error_type,
                 "code": code,
                 "message": message
             }
@@ -3698,8 +3898,13 @@ impl TargetStreamState {
         out: &mut Vec<Vec<u8>>,
         code: &str,
         message: &str,
+        error_type: Option<&str>,
         usage: Option<&Value>,
     ) {
+        let error_type = error_type
+            .map(str::trim)
+            .filter(|error_type| !error_type.is_empty())
+            .unwrap_or("server_error");
         let mut response = json!({
             "id": self.id,
             "object": "response",
@@ -3707,7 +3912,7 @@ impl TargetStreamState {
             "model": self.model,
             "output": self.completed_responses_output(),
             "error": {
-                "type": "server_error",
+                "type": error_type,
                 "code": code,
                 "message": message
             }
@@ -3777,6 +3982,7 @@ impl TargetStreamState {
                     &mut out,
                     "upstream_tool_call_dropped",
                     &message,
+                    None,
                     usage.as_ref(),
                 );
                 return out;
@@ -3788,6 +3994,7 @@ impl TargetStreamState {
                     &mut out,
                     "upstream_reasoning_only_turn",
                     "Upstream returned reasoning without any assistant message or tool call",
+                    None,
                     usage.as_ref(),
                 );
                 return out;
@@ -4304,6 +4511,7 @@ impl TargetStreamState {
                         AiProtocol::AnthropicMessages,
                         "response_error".to_string(),
                         "Response failed".to_string(),
+                        None,
                     );
                 }
                 // Anthropic has no `service_tier` response field to render it
@@ -4334,16 +4542,27 @@ impl TargetStreamState {
                 out
             }
             UnifiedStreamEvent::ReasoningSignature { .. }
-            | UnifiedStreamEvent::ToolCallSignature { .. }
             | UnifiedStreamEvent::RawAnthropicContentBlock { .. }
             | UnifiedStreamEvent::StreamError { .. } => Vec::new(),
+            UnifiedStreamEvent::ToolCallSignature { index, signature } => {
+                if let Some(extra_content) =
+                    gemini_thought_signature_extra_content(&signature)
+                {
+                    if !self.emitted_chat_tool_extra.contains(&index) {
+                        self.pending_chat_tool_extra
+                            .entry(index)
+                            .or_insert(extra_content);
+                    }
+                }
+                Vec::new()
+            }
             UnifiedStreamEvent::ToolCall {
                 index,
                 id,
                 tool_type,
                 name,
                 arguments,
-                extra_content: _,
+                extra_content,
             } => {
                 let mut out = self.ensure_chat_start();
                 // The source index is only an internal correlation key (a
@@ -4351,6 +4570,7 @@ impl TargetStreamState {
                 // first tool can be 1 or 2). Chat clients assemble tool calls
                 // by array position and require contiguous indices from 0.
                 let chat_index = self.chat_tool_index(index);
+                let extra_content = self.chat_tool_extra_for_chunk(index, extra_content);
                 if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                     let mut custom = json!({
                         "call_id": id.clone(),
@@ -4359,15 +4579,19 @@ impl TargetStreamState {
                     if !arguments.is_empty() {
                         custom["input"] = json!(arguments);
                     }
+                    let mut tool_call_entry = json!({
+                        "index": chat_index,
+                        "id": id,
+                        "type": TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
+                        "function": {"name": ""},
+                        "response_custom_tool_call": custom
+                    });
+                    if let Some(extra_content) = extra_content {
+                        tool_call_entry["extra_content"] = extra_content;
+                    }
                     out.push(self.chat_chunk(
                         json!({
-                            "tool_calls": [{
-                                "index": chat_index,
-                                "id": id,
-                                "type": TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
-                                "function": {"name": ""},
-                                "response_custom_tool_call": custom
-                            }]
+                            "tool_calls": [tool_call_entry]
                         }),
                         None,
                     ));
@@ -4389,6 +4613,9 @@ impl TargetStreamState {
                         tool_call_entry["id"] = json!(id);
                     }
                     tool_call_entry["type"] = json!("function");
+                }
+                if let Some(extra_content) = extra_content {
+                    tool_call_entry["extra_content"] = extra_content;
                 }
                 out.push(self.chat_chunk(
                     json!({
@@ -4419,6 +4646,7 @@ impl TargetStreamState {
                 AiProtocol::OpenAiChat,
                 "response_error".to_string(),
                 "Response failed".to_string(),
+                None,
             );
         }
         if self.finished {
@@ -4493,6 +4721,27 @@ impl TargetStreamState {
         self.next_chat_tool_index += 1;
         self.chat_tool_index_by_source.insert(source_index, index);
         index
+    }
+
+    /// Attach `extra_content` to the first Chat chunk of a tool call only:
+    /// explicit event extra wins over a pending signature-derived value, and
+    /// once emitted the source index is suppressed for later chunks.
+    fn chat_tool_extra_for_chunk(
+        &mut self,
+        source_index: usize,
+        event_extra_content: Option<Value>,
+    ) -> Option<Value> {
+        if self.emitted_chat_tool_extra.contains(&source_index) {
+            self.pending_chat_tool_extra.remove(&source_index);
+            return None;
+        }
+        let extra_content = event_extra_content
+            .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
+            .or_else(|| self.pending_chat_tool_extra.remove(&source_index));
+        if extra_content.is_some() {
+            self.emitted_chat_tool_extra.insert(source_index);
+        }
+        extra_content
     }
 
     fn write_responses(&mut self, event: UnifiedStreamEvent) -> Vec<Vec<u8>> {
@@ -4793,6 +5042,7 @@ impl TargetStreamState {
                 AiProtocol::GeminiNative,
                 "response_error".to_string(),
                 "Response failed".to_string(),
+                None,
             );
         }
         if reason.is_some() {

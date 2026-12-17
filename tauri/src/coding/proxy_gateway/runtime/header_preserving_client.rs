@@ -4,7 +4,8 @@ use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, HOST};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -233,13 +234,24 @@ pub(super) async fn send_header_preserving_request(
     proxy_url: Option<&str>,
 ) -> Result<HeaderPreservingResponse, HeaderPreservingError> {
     let started = std::time::Instant::now();
-    let future = send_raw_request(upstream_url, method, preserved_headers, &body, proxy_url);
+    let body_written = Arc::new(AtomicBool::new(false));
+    let future = send_raw_request(
+        upstream_url,
+        method,
+        preserved_headers,
+        &body,
+        proxy_url,
+        body_written.clone(),
+    );
     let mut response = tokio::time::timeout(timeout, future).await.map_err(|_| {
-        HeaderPreservingError::PreWrite {
-            message: format!(
-                "Timed out sending upstream request after {} seconds",
-                timeout.as_secs()
-            ),
+        let message = format!(
+            "Timed out sending upstream request after {} seconds",
+            timeout.as_secs()
+        );
+        if body_written.load(Ordering::Acquire) {
+            HeaderPreservingError::PostWrite { message }
+        } else {
+            HeaderPreservingError::PreWrite { message }
         }
     })??;
     let elapsed = started.elapsed();
@@ -261,6 +273,7 @@ async fn send_raw_request(
     preserved_headers: &[PreservedHeader],
     body: &[u8],
     proxy_url: Option<&str>,
+    body_written: Arc<AtomicBool>,
 ) -> Result<HeaderPreservingResponse, HeaderPreservingError> {
     use tokio::io::AsyncWriteExt;
 
@@ -319,6 +332,7 @@ async fn send_raw_request(
                 message: format!("TLS handshake failed: {error}"),
             })?;
         // From here on, request bytes may reach the upstream.
+        body_written.store(true, Ordering::Release);
         tls_stream.write_all(&raw_request).await.map_err(|error| {
             HeaderPreservingError::PostWrite {
                 message: format!("Write failed: {error}"),
@@ -335,6 +349,7 @@ async fn send_raw_request(
             .map_err(|message| HeaderPreservingError::PostWrite { message })
     } else {
         let mut stream = stream;
+        body_written.store(true, Ordering::Release);
         stream
             .write_all(&raw_request)
             .await
@@ -724,6 +739,80 @@ mod tests {
         assert!(raw_text.contains("X-Custom-Token: abc\r\n"));
         assert!(raw_text.contains("anthropic-version: 2023-06-01\r\n"));
         assert!(raw_text.contains("Content-Length: 2\r\n"));
+    }
+
+    #[tokio::test]
+    async fn timeout_after_request_body_write_is_post_write() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind stalled header server");
+        let address = listener.local_addr().expect("stalled header server addr");
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            let header_end = loop {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => {
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                            break index + 4;
+                        }
+                    }
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name.trim() == "content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            // The complete POST body arrived; hold the socket open without
+            // answering so the outer timeout fires while parsing headers.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let url = reqwest::Url::parse(&format!("http://{address}/v1/messages")).expect("url");
+        let error = send_header_preserving_request(
+            &url,
+            reqwest::Method::POST,
+            &[],
+            b"{}".to_vec(),
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .err()
+        .expect("stalled response headers must time out");
+        assert!(
+            matches!(error, HeaderPreservingError::PostWrite { .. }),
+            "timeout after the body was written must be PostWrite: {error:?}"
+        );
+        assert!(error.request_body_written());
+        assert!(
+            !super::super::upstream::header_preserving_fallback_allowed(
+                &reqwest::Method::POST,
+                error.request_body_written(),
+                false,
+            ),
+            "a written POST must never fall back to a transparent replay"
+        );
     }
 
     #[tokio::test]

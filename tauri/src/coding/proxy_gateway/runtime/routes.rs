@@ -757,6 +757,41 @@ mod tests {
                 "https://host.example/API/v1/responses/compact",
             ),
             (
+                "v1_responses_compact_base_keeps_api_prefix",
+                "https://host.example/API/v1/responses/compact",
+                "/v1/responses/compact",
+                None,
+                "https://host.example/API/v1/responses/compact",
+            ),
+            (
+                "responses_compact_base_with_v1_compact_path",
+                "https://host.example/responses/compact",
+                "/v1/responses/compact",
+                None,
+                "https://host.example/v1/responses/compact",
+            ),
+            (
+                "v1_messages_count_tokens_base_keeps_api_prefix",
+                "https://host.example/API/v1/messages/count_tokens",
+                "/v1/messages/count_tokens",
+                None,
+                "https://host.example/API/v1/messages/count_tokens",
+            ),
+            (
+                "messages_count_tokens_base_with_v1_path",
+                "https://host.example/messages/count_tokens",
+                "/v1/messages/count_tokens",
+                None,
+                "https://host.example/v1/messages/count_tokens",
+            ),
+            (
+                "v1_messages_count_tokens_self_heals",
+                "https://host.example/v1/messages/count_tokens/",
+                "/v1/messages/count_tokens",
+                None,
+                "https://host.example/v1/messages/count_tokens",
+            ),
+            (
                 "plain_v1_version_dedup_is_unchanged",
                 "https://host.example/v1",
                 "/v1/messages",
@@ -1356,12 +1391,16 @@ fn strip_cli_prefix(path: &str, prefix: &str) -> Option<String> {
 /// Full endpoint suffixes a user may paste into a base URL even with the
 /// "full URL" switch off. Longest / most specific first. Matched ignoring
 /// ASCII case and a trailing slash on `base_path`.
-const BASE_URL_FULL_ENDPOINT_SUFFIXES: [&str; 6] = [
+const BASE_URL_FULL_ENDPOINT_SUFFIXES: [&str; 10] = [
+    "/v1/messages/count_tokens",
+    "/v1/responses/compact",
+    "/messages/count_tokens",
     "/v1/chat/completions",
-    "/chat/completions",
     "/claude/v1/messages",
-    "/v1/messages",
+    "/responses/compact",
+    "/chat/completions",
     "/v1/responses",
+    "/v1/messages",
     "/responses",
 ];
 

@@ -5,6 +5,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use super::{append_side_store_sse_bytes, take_sse_block};
+use crate::coding::proxy_gateway::runtime::compat::gemini_chat_schema::GEMINI_SKIP_THOUGHT_SIGNATURE;
+use crate::coding::proxy_gateway::transformer::DEFAULT_GEMINI_THOUGHT_SIGNATURE;
 
 const MAX_GEMINI_SHADOW_SESSIONS: usize = 200;
 const MAX_GEMINI_SHADOW_TURNS_PER_SESSION: usize = 256;
@@ -244,10 +246,9 @@ impl GeminiShadowStore {
             let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
                 continue;
             };
-            let Some(first_fc_part) = parts
-                .iter_mut()
-                .find(|part| part.get("functionCall").is_some())
-            else {
+            let Some(first_fc_part) = parts.iter_mut().find(|part| {
+                part.get("functionCall").is_some() && part_signature(part).is_none()
+            }) else {
                 continue;
             };
             let fc_id = first_fc_part
@@ -283,6 +284,13 @@ impl GeminiShadowStore {
                 })
             });
             if let (Some(sig), Some(obj)) = (sig, first_fc_part.as_object_mut()) {
+                if obj
+                    .get("thought_signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_placeholder_thought_signature)
+                {
+                    obj.remove("thought_signature");
+                }
                 obj.insert("thoughtSignature".to_string(), json!(sig));
                 restored += 1;
             }
@@ -365,7 +373,9 @@ impl GeminiShadowStore {
             let Some(signature) = call
                 .signature
                 .as_deref()
-                .filter(|signature| !signature.is_empty())
+                .filter(|signature| {
+                    !signature.is_empty() && !is_placeholder_thought_signature(signature)
+                })
             else {
                 continue;
             };
@@ -563,10 +573,8 @@ fn merge_text_part(existing: &mut Value, incoming: &Value, incoming_text: &str) 
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let merged = if incoming_text.starts_with(current) {
+    let merged = if incoming_text.len() > current.len() && incoming_text.starts_with(current) {
         incoming_text.to_string()
-    } else if current.starts_with(incoming_text) {
-        current.to_string()
     } else {
         format!("{current}{incoming_text}")
     };
@@ -578,7 +586,9 @@ fn merge_text_part(existing: &mut Value, incoming: &Value, incoming_text: &str) 
         if let Some(signature) = incoming
             .get(key)
             .and_then(Value::as_str)
-            .filter(|signature| !signature.is_empty())
+            .filter(|signature| {
+                !signature.is_empty() && !is_placeholder_thought_signature(signature)
+            })
         {
             existing_obj.insert(key.to_string(), Value::String(signature.to_string()));
         }
@@ -620,11 +630,16 @@ fn merge_function_call_part(parts: &mut Vec<Value>, incoming: &Value) {
                 .iter()
                 .filter(|(key, _)| key.as_str() != "functionCall")
             {
-                if matches!(key.as_str(), "thoughtSignature" | "thought_signature")
-                    && value.as_str().is_some_and(str::is_empty)
-                    && target.contains_key(key)
-                {
-                    continue;
+                if matches!(key.as_str(), "thoughtSignature" | "thought_signature") {
+                    if value
+                        .as_str()
+                        .is_some_and(is_placeholder_thought_signature)
+                    {
+                        continue;
+                    }
+                    if value.as_str().is_some_and(str::is_empty) && target.contains_key(key) {
+                        continue;
+                    }
                 }
                 target.insert(key.clone(), value.clone());
             }
@@ -799,11 +814,15 @@ fn content_has_function_response(content: &Value) -> bool {
         .any(|part| part.get("functionResponse").is_some())
 }
 
+fn is_placeholder_thought_signature(signature: &str) -> bool {
+    signature == GEMINI_SKIP_THOUGHT_SIGNATURE || signature == DEFAULT_GEMINI_THOUGHT_SIGNATURE
+}
+
 fn part_signature(part: &Value) -> Option<&str> {
-    part.get("thoughtSignature")
-        .or_else(|| part.get("thought_signature"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+    ["thoughtSignature", "thought_signature"]
+        .into_iter()
+        .filter_map(|key| part.get(key).and_then(Value::as_str))
+        .find(|value| !value.is_empty() && !is_placeholder_thought_signature(value))
 }
 
 fn canonical_json_key(value: &Value) -> String {
@@ -1504,6 +1523,156 @@ mod tests {
             request["contents"][0]["parts"][1]["functionCall"]["name"],
             "lookup"
         );
+    }
+
+    #[test]
+    fn backfill_replaces_placeholder_thought_signature_with_recorded_real_signature() {
+        for placeholder in [
+            GEMINI_SKIP_THOUGHT_SIGNATURE,
+            DEFAULT_GEMINI_THOUGHT_SIGNATURE,
+        ] {
+            let store = GeminiShadowStore::default();
+            let key = GeminiShadowSessionKey::new("provider-g", "session-placeholder");
+            store.record_response(
+                key.clone(),
+                &json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{
+                                "functionCall": {
+                                    "id": "call_1",
+                                    "name": "read_file",
+                                    "args": {"path": "src/lib.rs"}
+                                },
+                                "thoughtSignature": "real_sig_abc"
+                            }]
+                        }
+                    }]
+                }),
+            );
+
+            let mut request = json!({
+                "contents": [{
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "id": "call_1",
+                            "name": "read_file",
+                            "args": {"path": "src/lib.rs"}
+                        },
+                        "thoughtSignature": placeholder
+                    }]
+                }]
+            });
+            assert_eq!(store.enrich_request(&key, &mut request), 1, "{placeholder}");
+            assert_eq!(
+                request["contents"][0]["parts"][0]["thoughtSignature"],
+                "real_sig_abc",
+                "{placeholder}"
+            );
+        }
+    }
+
+    #[test]
+    fn backfill_never_overwrites_an_existing_real_signature() {
+        let store = GeminiShadowStore::default();
+        let key = GeminiShadowSessionKey::new("provider-g", "session-real");
+        store.record_response(
+            key.clone(),
+            &response_with_calls(&[(
+                "call_1",
+                "read_file",
+                json!({"path": "src/lib.rs"}),
+                "recorded_sig",
+            )]),
+        );
+
+        let mut request = json!({
+            "contents": [{
+                "role": "model",
+                "parts": [{
+                    "functionCall": {
+                        "id": "call_1",
+                        "name": "read_file",
+                        "args": {"path": "src/lib.rs"}
+                    },
+                    "thoughtSignature": "existing_real_sig"
+                }]
+            }]
+        });
+        assert_eq!(store.enrich_request(&key, &mut request), 0);
+        assert_eq!(
+            request["contents"][0]["parts"][0]["thoughtSignature"],
+            "existing_real_sig"
+        );
+    }
+
+    #[tokio::test]
+    async fn placeholder_thought_signature_is_not_cached_from_json_or_sse() {
+        let store = GeminiShadowStore::default();
+        let key = GeminiShadowSessionKey::new("provider-g", "session-placeholder-cache");
+        store.record_response(
+            key.clone(),
+            &response_with_calls(&[(
+                "call_ph",
+                "read_file",
+                json!({}),
+                GEMINI_SKIP_THOUGHT_SIGNATURE,
+            )]),
+        );
+        assert!(
+            store.inner.lock().unwrap().signatures.is_empty(),
+            "a placeholder signature must not enter the JSON signature cache"
+        );
+
+        let stream_store = Arc::new(GeminiShadowStore::default());
+        let stream_key = GeminiShadowSessionKey::new("provider-g", "session-placeholder-sse");
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_stream_ph\",\"name\":\"lookup\",\"args\":{}},\"thoughtSignature\":\"skip_thought_signature_validator\"}]}}]}\n\n"
+        );
+        let inner = Box::pin(stream::iter(vec![Ok(sse.as_bytes().to_vec())]));
+        let mut wrapped = record_gemini_sse_stream(inner, stream_store.clone(), stream_key);
+        while let Some(chunk) = wrapped.next().await {
+            chunk.expect("sse chunk");
+        }
+        assert!(
+            stream_store.inner.lock().unwrap().signatures.is_empty(),
+            "a placeholder signature must not enter the SSE signature cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_stream_preserves_repeated_prefix_text_tokens() {
+        for chunks in [vec!["ha", "ha", "!"], vec!["ab", "a"]] {
+            let store = Arc::new(GeminiShadowStore::default());
+            let key = GeminiShadowSessionKey::new(
+                "provider-g",
+                format!("session-prefix-{}", chunks.concat()),
+            );
+            let mut sse = String::new();
+            for text in chunks.iter().copied() {
+                let chunk =
+                    json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]});
+                sse.push_str(&format!("data: {chunk}\n\n"));
+            }
+            let call = json!({"candidates":[{"content":{"role":"model","parts":[{
+                "functionCall":{"id":format!("call_{}", chunks.concat()),"name":"lookup","args":{}},
+                "thoughtSignature":"sig-prefix"
+            }]}}]});
+            sse.push_str(&format!("data: {call}\n\n"));
+            let inner = Box::pin(stream::iter(vec![Ok(sse.as_bytes().to_vec())]));
+            let mut wrapped = record_gemini_sse_stream(inner, store.clone(), key.clone());
+            while let Some(chunk) = wrapped.next().await {
+                chunk.expect("sse chunk");
+            }
+            let turns = recorded_turns(&store, &key);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                turns[0].assistant_content["parts"][0]["text"],
+                chunks.concat()
+            );
+        }
     }
 
     #[tokio::test]

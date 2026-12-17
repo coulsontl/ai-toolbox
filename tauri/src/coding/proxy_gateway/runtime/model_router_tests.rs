@@ -4726,3 +4726,190 @@ fn model_router_unreadable_agent_task_response_is_terminal_without_failover() {
         .unwrap();
     assert!(registry.health_items().is_empty());
 }
+
+const MODEL_ROUTER_FAILURE_ENVELOPE_REQUEST_BODY: &[u8] =
+    br#"{"model":"smart-model","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+
+fn model_router_failure_envelope_response() -> DebugHttpResponse {
+    json_response(
+        200,
+        "OK",
+        json!({
+            "id": "resp_failed",
+            "status": "failed",
+            "error": {
+                "type": "server_error",
+                "message": "upstream generation failed"
+            }
+        }),
+        "test",
+        None,
+        "upstream 2xx protocol failure envelope",
+    )
+}
+
+#[test]
+fn model_router_non_stream_2xx_failure_envelope_returns_502_without_health_penalty() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![responses_provider_row("channel-a")],
+        |settings| {
+            settings.model_failure_score_threshold = 1;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target_with_id("target-a", "channel-a", 100, 0)],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let _guard = install_test_sender(
+        move |provider_id, _upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move { Ok(model_router_failure_envelope_response()) })
+        },
+    );
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &responses_request(
+            "/plugin/model-router/v1/responses",
+            MODEL_ROUTER_FAILURE_ENVELOPE_REQUEST_BODY,
+        ),
+        &context,
+    ));
+
+    assert_eq!(
+        response.status_code,
+        502,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["type"], "server_error", "{body}");
+    assert_eq!(body["error"]["message"], "upstream generation failed", "{body}");
+    assert_eq!(response.upstream_status_code, Some(200));
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("upstream_bad_request")
+    );
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert!(!response.failover);
+    assert_eq!(*attempts.lock().unwrap(), vec!["channel-a".to_string()]);
+    let registry = context
+        .health_registry
+        .as_ref()
+        .expect("paths install health registry")
+        .lock()
+        .unwrap();
+    assert!(
+        registry.health_items().is_empty(),
+        "a non-stream 2xx failure envelope must not deduct health: {:?}",
+        registry.health_items()
+    );
+}
+
+#[test]
+fn model_router_non_stream_2xx_failure_envelope_fails_over_without_router_failure_penalty() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![
+            responses_provider_row("channel-a"),
+            responses_provider_row("channel-b"),
+        ],
+        |settings| {
+            settings.model_failure_score_threshold = 1;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "adaptive",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 0),
+        ],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(model_router_failure_envelope_response())
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let first = crate::host::async_runtime::block_on(route_request(
+        &responses_request(
+            "/plugin/model-router/v1/responses",
+            MODEL_ROUTER_FAILURE_ENVELOPE_REQUEST_BODY,
+        ),
+        &context,
+    ));
+    assert_eq!(
+        first.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(first.attempt_count, 2);
+    assert!(first.failover);
+    assert_eq!(first.provider_attempts.len(), 2);
+    assert_eq!(first.provider_attempts[0].status_code, Some(502));
+    assert_eq!(
+        first.provider_attempts[0].error_category.as_deref(),
+        Some("upstream_bad_request")
+    );
+    assert!(first.provider_attempts[1].success);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()]
+    );
+    {
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install health registry")
+            .lock()
+            .unwrap();
+        assert!(
+            registry.health_items().is_empty(),
+            "failover caused by a 2xx failure envelope must not deduct health: {:?}",
+            registry.health_items()
+        );
+    }
+
+    // The adaptive route must pick channel-a first again: neither the health
+    // registry nor ModelRouterRuntime::record_failure may have penalized it.
+    let second = crate::host::async_runtime::block_on(route_request(
+        &responses_request(
+            "/plugin/model-router/v1/responses",
+            MODEL_ROUTER_FAILURE_ENVELOPE_REQUEST_BODY,
+        ),
+        &context,
+    ));
+    assert_eq!(
+        second.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![
+            "channel-a".to_string(),
+            "channel-b".to_string(),
+            "channel-a".to_string(),
+            "channel-b".to_string()
+        ],
+        "a 2xx failure envelope must not record a model-router failure penalty"
+    );
+}

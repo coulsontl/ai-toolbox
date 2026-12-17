@@ -2308,6 +2308,658 @@ fn responses_to_chat_keeps_command_sessions_snapshots_out_of_system_prompt() {
 }
 
 #[test]
+fn responses_to_anthropic_keeps_current_time_reminders_out_of_system_prompt() {
+    // Codex persistent mode appends a developer `<current_time_reminder>`
+    // before nearly every request; hoisting it into `system` rewrites the
+    // cached prefix each time.
+    const T0: &str =
+        "<current_time_reminder>It is 2026-01-01 00:00:00 UTC.</current_time_reminder>";
+    const T1: &str =
+        "<current_time_reminder>It is 2026-01-01 00:05:00 UTC.</current_time_reminder>";
+    const T2: &str =
+        "<current_time_reminder>It is 2026-01-01 00:10:00 UTC.</current_time_reminder>";
+    const T3: &str =
+        "<current_time_reminder>It is 2026-01-01 00:15:00 UTC.</current_time_reminder>";
+    let message = |role: &str, text: &str| {
+        json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text", "text": text}]
+        })
+    };
+    let call = |id: &str| {
+        json!({
+            "type": "function_call",
+            "call_id": id,
+            "name": "exec_command",
+            "arguments": "{}"
+        })
+    };
+    let output = |id: &str, output: Value| {
+        json!({
+            "type": "function_call_output",
+            "call_id": id,
+            "output": output
+        })
+    };
+    let steps = [
+        vec![
+            message("developer", "Permissions: read-only"),
+            message("user", "build"),
+            message("developer", T0),
+        ],
+        vec![
+            call("c1"),
+            output("c1", json!("ok")),
+            message("developer", T1),
+        ],
+        vec![
+            call("c2"),
+            output(
+                "c2",
+                json!([
+                    {"type": "input_text", "text": "ok"},
+                    {"type": "input_text", "text": "more"}
+                ]),
+            ),
+            message("developer", T2),
+        ],
+        vec![
+            call("c3"),
+            output("c3", json!("ok")),
+            message("user", "hurry"),
+            message("developer", T3),
+        ],
+    ];
+
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let mut input = Vec::new();
+    let mut previous: Vec<Value> = Vec::new();
+    for step in &steps {
+        input.extend(step.iter().cloned());
+        let converted = convert_request_value(
+            route,
+            json!({
+                "model": "claude-sonnet-5-5",
+                "instructions": "base",
+                "input": input
+            }),
+        )
+        .unwrap();
+        assert_eq!(converted["system"], "base\n\nPermissions: read-only");
+        let messages = converted["messages"].as_array().unwrap().clone();
+        assert_eq!(&messages[..previous.len()], &previous[..]);
+        previous = messages;
+    }
+
+    assert_eq!(
+        previous[0]["content"],
+        json!([
+            {"type": "text", "text": "build"},
+            {"type": "text", "text": T0}
+        ])
+    );
+    assert_eq!(
+        previous[2]["content"],
+        json!([{
+            "type": "tool_result",
+            "tool_use_id": "c1",
+            "content": format!("ok\n\n{T1}")
+        }])
+    );
+    assert_eq!(
+        previous[4]["content"],
+        json!([{
+            "type": "tool_result",
+            "tool_use_id": "c2",
+            "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": "more"},
+                {"type": "text", "text": T2}
+            ]
+        }])
+    );
+    assert_eq!(
+        previous[6]["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": "c3", "content": "ok"},
+            {"type": "text", "text": "hurry"},
+            {"type": "text", "text": T3}
+        ])
+    );
+    let history = json!(previous).to_string();
+    assert_eq!(history.matches("<current_time_reminder>").count(), 4);
+}
+
+#[test]
+fn responses_to_anthropic_hoists_mixed_or_leading_current_time_reminder_into_system() {
+    const T0: &str =
+        "<current_time_reminder>It is 2026-01-01 00:00:00 UTC.</current_time_reminder>";
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+
+    // Reminder before any conversation has no history position to stay at.
+    let leading = convert_request_value(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": T0}
+                ]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "build"}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(leading["system"], format!("base\n\n{T0}"));
+    assert_eq!(leading["messages"].as_array().unwrap().len(), 1);
+
+    // A reminder sharing a multi-part developer message with other
+    // instruction text is not a standalone reminder.
+    let mixed_parts = convert_request_value(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "build"}
+                ]},
+                {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": T0},
+                    {"type": "input_text", "text": "Permissions: read-only"}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_parts["system"],
+        format!("base\n\n{T0}\n\nPermissions: read-only")
+    );
+    assert_eq!(
+        mixed_parts["messages"][2]["content"],
+        json!([{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}])
+    );
+
+    // A reminder concatenated with an instruction in a single text part is
+    // also not a standalone reminder.
+    let mixed_text = convert_request_value(
+        route,
+        json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "base",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "build"}
+                ]},
+                {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": format!("{T0}\n\nPermissions: read-only")}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_text["system"],
+        format!("base\n\n{T0}\n\nPermissions: read-only")
+    );
+
+    // Direct IR: a reminder between an assistant tool_use and its tool result
+    // must not split the pair, so it falls back into the system prompt.
+    use crate::coding::proxy_gateway::transformer::llm::Request;
+    let direct = AnthropicOutbound
+        .request_from_llm(Request {
+            model: "claude-sonnet-5-5".to_string(),
+            messages: vec![
+                Message {
+                    role: "system".to_string(),
+                    content: MessageContent::Text("base".to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: MessageContent::Text("build".to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "assistant".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        tool_type: TOOL_TYPE_FUNCTION.to_string(),
+                        function: FunctionCall {
+                            name: "exec_command".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Message {
+                    role: "developer".to_string(),
+                    content: MessageContent::Text(T0.to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "tool".to_string(),
+                    tool_call_id: Some("c1".to_string()),
+                    content: MessageContent::Text("ok".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(direct["system"], format!("base\n\n{T0}"));
+    let direct_messages = direct["messages"].as_array().unwrap();
+    assert_eq!(direct_messages.len(), 3);
+    assert_eq!(direct_messages[1]["role"], "assistant");
+    assert_eq!(
+        direct_messages[2]["content"],
+        json!([{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}])
+    );
+}
+
+#[test]
+fn responses_to_chat_keeps_current_time_reminders_out_of_system_prompt() {
+    const T0: &str =
+        "<current_time_reminder>It is 2026-01-01 00:00:00 UTC.</current_time_reminder>";
+    const T1: &str =
+        "<current_time_reminder>It is 2026-01-01 00:05:00 UTC.</current_time_reminder>";
+    const T2: &str =
+        "<current_time_reminder>It is 2026-01-01 00:10:00 UTC.</current_time_reminder>";
+    let message = |role: &str, text: &str| {
+        json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text", "text": text}]
+        })
+    };
+    let call = |id: &str| {
+        json!({
+            "type": "function_call",
+            "call_id": id,
+            "name": "exec_command",
+            "arguments": "{}"
+        })
+    };
+    let output = |id: &str| {
+        json!({
+            "type": "function_call_output",
+            "call_id": id,
+            "output": "ok"
+        })
+    };
+    let steps = [
+        vec![
+            message("developer", "Permissions: read-only"),
+            message("user", "build"),
+        ],
+        vec![call("c1"), output("c1"), message("developer", T0)],
+        vec![call("c2"), output("c2"), message("developer", T1)],
+        vec![
+            message("user", "hurry"),
+            message("developer", T2),
+        ],
+    ];
+
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+    let mut input = Vec::new();
+    let mut previous: Vec<Value> = Vec::new();
+    for step in &steps {
+        input.extend(step.iter().cloned());
+        let converted = convert_request_value(
+            route,
+            json!({
+                "model": "deepseek-v4.1-flash",
+                "instructions": "You are Codex.",
+                "input": input
+            }),
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap().clone();
+        assert_eq!(
+            messages[0]["content"],
+            "You are Codex.\n\nPermissions: read-only"
+        );
+        assert_eq!(&messages[..previous.len()], &previous[..]);
+        previous = messages;
+    }
+
+    assert_eq!(previous.len(), 8);
+    assert!(previous[1..]
+        .iter()
+        .all(|message| message["role"].as_str() != Some("system")));
+    assert_eq!(
+        previous[1],
+        json!({"role": "user", "content": [{"type": "text", "text": "build"}]})
+    );
+    assert_eq!(previous[3]["role"], "tool");
+    assert_eq!(previous[3]["content"], format!("ok\n\n{T0}"));
+    assert_eq!(previous[5]["role"], "tool");
+    assert_eq!(previous[5]["content"], format!("ok\n\n{T1}"));
+    assert_eq!(
+        previous[6],
+        json!({"role": "user", "content": [{"type": "text", "text": "hurry"}]})
+    );
+    assert_eq!(previous[7], json!({"role": "user", "content": T2}));
+    let history = json!(previous).to_string();
+    assert_eq!(history.matches("<current_time_reminder>").count(), 3);
+}
+
+#[test]
+fn responses_to_gemini_keeps_in_place_developer_notices_out_of_system_instruction() {
+    const T0: &str =
+        "<current_time_reminder>It is 2026-01-01 00:00:00 UTC.</current_time_reminder>";
+    const T1: &str =
+        "<current_time_reminder>It is 2026-01-01 00:05:00 UTC.</current_time_reminder>";
+    const COMMAND: &str =
+        "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
+    let message = |role: &str, text: &str| {
+        json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text", "text": text}]
+        })
+    };
+    let call = |id: &str| {
+        json!({
+            "type": "function_call",
+            "call_id": id,
+            "name": "exec_command",
+            "arguments": "{}"
+        })
+    };
+    let output = |id: &str| {
+        json!({
+            "type": "function_call_output",
+            "call_id": id,
+            "output": "ok"
+        })
+    };
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative);
+
+    // Multi-turn prefix: reminders and command sessions are kept as fresh
+    // user turns after flushed tool results, never in systemInstruction.
+    let steps = [
+        vec![
+            message("developer", "Permissions: read-only"),
+            message("user", "build"),
+            message("developer", T0),
+        ],
+        vec![
+            call("c1"),
+            output("c1"),
+            message("developer", T1),
+        ],
+        vec![
+            call("c2"),
+            output("c2"),
+            message("developer", COMMAND),
+        ],
+    ];
+    let mut input = Vec::new();
+    let mut previous: Vec<Value> = Vec::new();
+    for step in &steps {
+        input.extend(step.iter().cloned());
+        let converted = convert_request_value(
+            route,
+            json!({
+                "model": "gemini-3-pro",
+                "instructions": "base",
+                "input": input
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            converted["systemInstruction"]["parts"][0]["text"],
+            "base\n\nPermissions: read-only"
+        );
+        let contents = converted["contents"].as_array().unwrap().clone();
+        assert_eq!(&contents[..previous.len()], &previous[..]);
+        previous = contents;
+    }
+    assert_eq!(previous.len(), 8);
+    assert_eq!(previous[0], json!({"role": "user", "parts": [{"text": "build"}]}));
+    assert_eq!(previous[1], json!({"role": "user", "parts": [{"text": T0}]}));
+    assert_eq!(previous[2]["role"], "model");
+    assert_eq!(
+        previous[2]["parts"][0]["functionCall"]["name"],
+        "exec_command"
+    );
+    assert_eq!(previous[3]["role"], "user");
+    assert_eq!(
+        previous[3]["parts"][0]["functionResponse"]["name"],
+        "exec_command"
+    );
+    assert_eq!(previous[4], json!({"role": "user", "parts": [{"text": T1}]}));
+    assert_eq!(previous[5]["role"], "model");
+    assert_eq!(
+        previous[5]["parts"][0]["functionCall"]["name"],
+        "exec_command"
+    );
+    assert_eq!(previous[6]["role"], "user");
+    assert_eq!(
+        previous[6]["parts"][0]["functionResponse"]["name"],
+        "exec_command"
+    );
+    assert_eq!(
+        previous[7],
+        json!({"role": "user", "parts": [{"text": COMMAND}]})
+    );
+    let serialized = json!(previous).to_string();
+    assert_eq!(serialized.matches("<current_time_reminder>").count(), 2);
+    assert_eq!(serialized.matches("<command_sessions>").count(), 1);
+
+    // A Responses-level notice interleaved between a function call and its
+    // output is pulled after the output by the Responses inbound (keeping tool
+    // pairs adjacent); Gemini keeps it out of systemInstruction as a fresh
+    // user turn after the flushed functionResponse.
+    let interleaved = convert_request_value(
+        route,
+        json!({
+            "model": "gemini-3-pro",
+            "instructions": "base",
+            "input": [
+                message("user", "build"),
+                call("c1"),
+                message("developer", T0),
+                output("c1")
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(interleaved["systemInstruction"]["parts"][0]["text"], "base");
+    let interleaved_contents = interleaved["contents"].as_array().unwrap();
+    let roles: Vec<&str> = interleaved_contents
+        .iter()
+        .filter_map(|content| content["role"].as_str())
+        .collect();
+    assert_eq!(roles, vec!["user", "model", "user", "user"]);
+    assert!(interleaved_contents[1]["parts"][0]
+        .get("functionCall")
+        .is_some());
+    assert!(interleaved_contents[2]["parts"][0]
+        .get("functionResponse")
+        .is_some());
+    assert_eq!(
+        interleaved_contents[3],
+        json!({"role": "user", "parts": [{"text": T0}]})
+    );
+
+    // Direct IR: a notice directly between an assistant tool_call and its
+    // tool result must not split the pair, so it falls back into
+    // systemInstruction.
+    use crate::coding::proxy_gateway::transformer::llm::Request;
+    let direct = GeminiOutbound
+        .request_from_llm(Request {
+            model: "gemini-3-pro".to_string(),
+            messages: vec![
+                Message {
+                    role: "system".to_string(),
+                    content: MessageContent::Text("base".to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: MessageContent::Text("build".to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "assistant".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        tool_type: TOOL_TYPE_FUNCTION.to_string(),
+                        function: FunctionCall {
+                            name: "exec_command".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Message {
+                    role: "developer".to_string(),
+                    content: MessageContent::Text(T0.to_string()),
+                    ..Default::default()
+                },
+                Message {
+                    role: "tool".to_string(),
+                    tool_call_id: Some("c1".to_string()),
+                    content: MessageContent::Text("ok".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        direct["systemInstruction"]["parts"][0]["text"],
+        format!("base\n\n{T0}")
+    );
+    let direct_contents = direct["contents"].as_array().unwrap();
+    let roles: Vec<&str> = direct_contents
+        .iter()
+        .filter_map(|content| content["role"].as_str())
+        .collect();
+    assert_eq!(roles, vec!["user", "model", "user"]);
+    assert!(direct_contents[1]["parts"][0].get("functionCall").is_some());
+    assert!(direct_contents[2]["parts"][0]
+        .get("functionResponse")
+        .is_some());
+
+    // A leading notice before any conversation has no history position and
+    // falls back into systemInstruction.
+    for notice in [T0, COMMAND] {
+        let leading = convert_request_value(
+            route,
+            json!({
+                "model": "gemini-3-pro",
+                "instructions": "base",
+                "input": [
+                    message("developer", notice),
+                    message("user", "build")
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            leading["systemInstruction"]["parts"][0]["text"],
+            format!("base\n\n{notice}")
+        );
+        let contents = leading["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(
+            contents[0],
+            json!({"role": "user", "parts": [{"text": "build"}]})
+        );
+    }
+}
+
+#[test]
+fn gemini_keeps_consecutive_developer_notices_after_tool_result_out_of_system_instruction() {
+    use crate::coding::proxy_gateway::transformer::llm::Request;
+    const NOTICE_A: &str =
+        "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
+    const NOTICE_B: &str =
+        "<current_time_reminder>It is 2026-01-01 00:00:00 UTC.</current_time_reminder>";
+    let converted = llm_request_to_gemini(Request {
+        model: "gemini-3-pro".to_string(),
+        messages: vec![
+            Message {
+                role: "system".to_string(),
+                content: MessageContent::Text("base".to_string()),
+                ..Default::default()
+            },
+            Message {
+                role: "user".to_string(),
+                content: MessageContent::Text("build".to_string()),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_string(),
+                    tool_type: TOOL_TYPE_FUNCTION.to_string(),
+                    function: FunctionCall {
+                        name: "exec_command".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: "tool".to_string(),
+                tool_call_id: Some("c1".to_string()),
+                content: MessageContent::Text("ok".to_string()),
+                ..Default::default()
+            },
+            Message {
+                role: "developer".to_string(),
+                content: MessageContent::Text(NOTICE_A.to_string()),
+                ..Default::default()
+            },
+            Message {
+                role: "developer".to_string(),
+                content: MessageContent::Text(NOTICE_B.to_string()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let system_instruction = converted["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .expect("system instruction text");
+    assert_eq!(system_instruction, "base");
+    assert!(!system_instruction.contains("<command_sessions>"));
+    assert!(!system_instruction.contains("<current_time_reminder>"));
+    let contents = converted["contents"].as_array().unwrap();
+    let roles: Vec<&str> = contents
+        .iter()
+        .filter_map(|content| content["role"].as_str())
+        .collect();
+    assert_eq!(roles, vec!["user", "model", "user", "user", "user"]);
+    assert!(contents[1]["parts"][0].get("functionCall").is_some());
+    assert!(contents[2]["parts"][0].get("functionResponse").is_some());
+    assert_eq!(
+        contents[3],
+        json!({"role": "user", "parts": [{"text": NOTICE_A}]})
+    );
+    assert_eq!(
+        contents[4],
+        json!({"role": "user", "parts": [{"text": NOTICE_B}]})
+    );
+}
+
+#[test]
 fn openai_responses_instruction_parts_convert_to_system_text() {
     let converted = convert_request_value(
         ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
@@ -17780,6 +18432,32 @@ fn gemini_thinking_config_capability_matrix_and_newer_versions() {
 }
 
 #[test]
+fn gemini_3_thinking_level_maps_ultra_like_max_with_small_max_tokens() {
+    let convert_with_chat = |model: &str, effort: &str| {
+        convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+            json!({
+                "model": model,
+                "reasoning_effort": effort,
+                "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .unwrap()
+    };
+    for model in ["gemini-3-pro", "gemini-3.0-flash"] {
+        let ultra = convert_with_chat(model, "ultra");
+        let max = convert_with_chat(model, "max");
+        assert_eq!(
+            ultra["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high",
+            "{model}"
+        );
+        assert_eq!(ultra, max, "{model} ultra must map like max");
+    }
+}
+
+#[test]
 fn anthropic_base64_and_url_documents_convert_to_gemini_media_parts() {
     let source = |model: &str| {
         json!({
@@ -18335,4 +19013,706 @@ fn gemini_tool_call_args_are_rectified_in_stream_response() {
         ),
         without_hints
     );
+}
+
+#[test]
+fn responses_ultra_reasoning_effort_keeps_anthropic_thinking_across_generations() {
+    let request = |model: &str, effort: &str| {
+        json!({
+            "model": model,
+            "reasoning": {"effort": effort},
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }],
+            "max_output_tokens": 64_000
+        })
+    };
+    let route =
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    for model in ["claude-sonnet-4-5-20250929", "claude-opus-5-5", "claude-opus-4-6"] {
+        let ultra = convert_request_value(route, request(model, "ultra")).unwrap();
+        let max = convert_request_value(route, request(model, "max")).unwrap();
+        assert_eq!(ultra, max, "{model}: ultra must match max");
+    }
+    let legacy =
+        convert_request_value(route, request("claude-sonnet-4-5-20250929", "ultra")).unwrap();
+    assert_eq!(
+        legacy["thinking"],
+        json!({"type": "enabled", "budget_tokens": 32_000})
+    );
+    let adaptive =
+        convert_request_value(route, request("claude-opus-5-5", "ultra")).unwrap();
+    assert_eq!(adaptive["thinking"]["type"], "adaptive");
+    assert_eq!(adaptive["output_config"]["effort"], "max");
+    let opus_4_6 =
+        convert_request_value(route, request("claude-opus-4-6", "ultra")).unwrap();
+    assert_eq!(opus_4_6["thinking"]["type"], "adaptive");
+    assert_eq!(opus_4_6["output_config"]["effort"], "high");
+}
+
+#[test]
+fn gemini_thinking_config_ignores_include_thoughts_false_and_negative_budgets() {
+    let convert = |thinking_config: Value| {
+        convert_request_value(
+            ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": thinking_config}
+            }),
+        )
+        .unwrap()
+    };
+    let hidden_but_active = convert(json!({
+        "includeThoughts": false,
+        "thinkingBudget": 8192
+    }));
+    assert_eq!(hidden_but_active["reasoning_effort"], "medium");
+    let hidden_only = convert(json!({"includeThoughts": false}));
+    assert!(hidden_only.get("reasoning_effort").is_none());
+    let hidden_level = convert(json!({
+        "includeThoughts": false,
+        "thinkingLevel": "high"
+    }));
+    assert_eq!(hidden_level["reasoning_effort"], "high");
+    let dynamic_budget = convert(json!({
+        "includeThoughts": true,
+        "thinkingBudget": -1
+    }));
+    assert!(dynamic_budget.get("reasoning_effort").is_none());
+    let zero_budget = convert(json!({"thinkingBudget": 0}));
+    assert_eq!(zero_budget["reasoning_effort"], "none");
+    let level_off = convert(json!({"thinkingLevel": "off"}));
+    assert_eq!(level_off["reasoning_effort"], "none");
+    let level_minimal = convert(json!({"thinkingLevel": "minimal"}));
+    assert_eq!(level_minimal["reasoning_effort"], "low");
+}
+
+#[test]
+fn responses_stream_extra_content_is_preserved_in_chat_tool_calls() {
+    let extra = json!({"google": {"thought_signature": "sig-responses-stream"}});
+    let custom_extra = json!({"google": {"thought_signature": "sig-custom-stream"}});
+    let sse = [
+        responses_created_frame("resp_extra"),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "item_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "extra_content": extra
+                }
+            })
+        ),
+        format!(
+            "event: response.function_call_arguments.delta\ndata: {}\n\n",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "item_1",
+                "output_index": 0,
+                "delta": "{}"
+            })
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "id": "item_2",
+                    "type": "custom_tool_call",
+                    "call_id": "call_2",
+                    "name": "apply_patch",
+                    "input": "",
+                    "extra_content": custom_extra
+                }
+            })
+        ),
+        format!(
+            "event: response.custom_tool_call_input.delta\ndata: {}\n\n",
+            json!({
+                "type": "response.custom_tool_call_input.delta",
+                "item_id": "item_2",
+                "output_index": 1,
+                "delta": "*** Begin Patch"
+            })
+        ),
+        format!(
+            "event: response.completed\ndata: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_extra",
+                    "model": "model-a",
+                    "status": "completed",
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                }
+            })
+        ),
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        sse,
+    );
+    let values = sse_data_values(&output);
+    let function_chunks: Vec<&Value> = values
+        .iter()
+        .filter(|value| {
+            value
+                .pointer("/choices/0/delta/tool_calls/0/extra_content")
+                .is_some()
+                && value.pointer("/choices/0/delta/tool_calls/0/type") != Some(&json!("responses_custom_tool"))
+        })
+        .collect();
+    assert_eq!(function_chunks.len(), 1, "{output}");
+    assert_eq!(
+        function_chunks[0]
+            .pointer("/choices/0/delta/tool_calls/0/extra_content"),
+        Some(&extra)
+    );
+    let custom_chunks: Vec<&Value> = values
+        .iter()
+        .filter(|value| {
+            value.pointer("/choices/0/delta/tool_calls/0/response_custom_tool_call")
+                .is_some()
+        })
+        .collect();
+    assert!(!custom_chunks.is_empty(), "{output}");
+    let custom_with_extra: Vec<&Value> = custom_chunks
+        .iter()
+        .copied()
+        .filter(|value| {
+            value
+                .pointer("/choices/0/delta/tool_calls/0/extra_content")
+                .is_some()
+        })
+        .collect();
+    assert_eq!(custom_with_extra.len(), 1, "{output}");
+    assert_eq!(
+        custom_with_extra[0].pointer("/choices/0/delta/tool_calls/0/extra_content"),
+        Some(&custom_extra)
+    );
+}
+
+#[test]
+fn responses_completed_late_extra_content_is_forwarded_before_chat_finish() {
+    let extra = json!({"google": {"thought_signature": "sig-late-terminal"}});
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+    let added = format!(
+        "event: response.output_item.added\ndata: {}\n\n",
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "fc_late",
+                "type": "function_call",
+                "call_id": "call_late",
+                "name": "lookup",
+                "arguments": ""
+            }
+        })
+    );
+    let delta = format!(
+        "event: response.function_call_arguments.delta\ndata: {}\n\n",
+        json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_late",
+            "output_index": 0,
+            "delta": "{\"q\":\"x\"}"
+        })
+    );
+    let done = format!(
+        "event: response.output_item.done\ndata: {}\n\n",
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "fc_late",
+                "type": "function_call",
+                "call_id": "call_late",
+                "name": "lookup",
+                "arguments": "{\"q\":\"x\"}"
+            }
+        })
+    );
+    let completed = format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_late_extra",
+                "model": "model-a",
+                "status": "completed",
+                "output": [{
+                    "id": "fc_late",
+                    "type": "function_call",
+                    "call_id": "call_late",
+                    "name": "lookup",
+                    "arguments": "{\"q\":\"x\"}",
+                    "extra_content": extra
+                }],
+                "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3}
+            }
+        })
+    );
+    for (label, middle) in [
+        ("open tool state", String::new()),
+        ("closed tool state", done),
+    ] {
+        let sse = [
+            responses_created_frame("resp_late_extra"),
+            added.clone(),
+            delta.clone(),
+            middle,
+            completed.clone(),
+        ]
+        .concat();
+        let output = collect_stream(route, sse);
+        let values = sse_data_values(&output);
+        let extra_positions: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| {
+                value.pointer("/choices/0/delta/tool_calls/0/extra_content") == Some(&extra)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(extra_positions.len(), 1, "{label}: {output}");
+        let finish_position = values
+            .iter()
+            .position(|value| {
+                value
+                    .pointer("/choices/0/finish_reason")
+                    .is_some_and(Value::is_string)
+            })
+            .unwrap_or_else(|| panic!("{label}: missing finish chunk: {output}"));
+        assert!(
+            extra_positions[0] < finish_position,
+            "{label}: late extra_content must precede finish_reason: {output}"
+        );
+        assert_eq!(
+            occurrence_count(&output, "sig-late-terminal"),
+            1,
+            "{label}: {output}"
+        );
+    }
+}
+
+#[test]
+fn gemini_stream_and_json_thought_signatures_map_to_chat_extra_content() {
+    let stream_input = [
+        format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gemini_sig_stream",
+                "modelVersion": "gemini-3-pro",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "x"}},
+                            "thoughtSignature": "CgR0ZXN0"
+                        }]
+                    }
+                }]
+            })
+        ),
+        format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gemini_sig_stream",
+                "modelVersion": "gemini-3-pro",
+                "candidates": [{"finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": 3,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 5
+                }
+            })
+        ),
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+        stream_input,
+    );
+    let values = sse_data_values(&output);
+    let extra_values: Vec<&Value> = values
+        .iter()
+        .filter_map(|value| value.pointer("/choices/0/delta/tool_calls/0/extra_content"))
+        .collect();
+    assert_eq!(extra_values.len(), 1, "{output}");
+    assert_eq!(
+        extra_values[0],
+        &json!({"google": {"thought_signature": "CgR0ZXN0"}})
+    );
+
+    let chat = convert_response_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+        json!({
+            "responseId": "gemini_sig_json",
+            "modelVersion": "gemini-3-pro",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "x"}},
+                        "thoughtSignature": "CgR0ZXN0"
+                    }]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 5
+            }
+        }),
+    )
+    .unwrap();
+    let tool_call = &chat["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(
+        tool_call["extra_content"],
+        json!({"google": {"thought_signature": "CgR0ZXN0"}})
+    );
+
+    let placeholder_chat = convert_response_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+        json!({
+            "responseId": "gemini_sig_placeholder",
+            "modelVersion": "gemini-3-pro",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "x"}},
+                        "thoughtSignature": "skip_thought_signature_validator"
+                    }]
+                },
+                "finishReason": "STOP"
+            }]
+        }),
+    )
+    .unwrap();
+    assert!(placeholder_chat["choices"][0]["message"]["tool_calls"][0]
+        .get("extra_content")
+        .is_none());
+}
+
+#[test]
+fn stream_errors_preserve_upstream_type_on_responses_target() {
+    let anthropic_rate_limit = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1}}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        anthropic_rate_limit,
+    );
+    let values = sse_data_values(&output);
+    let failed = values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("response.failed for Anthropic rate limit");
+    assert_eq!(
+        failed["response"]["error"]["type"],
+        "rate_limit_error",
+        "{output}"
+    );
+    assert_eq!(failed["response"]["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(failed["response"]["error"]["message"], "slow down");
+    assert!(!output.contains("event: response.completed"));
+
+    let anthropic_invalid = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1}}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad input\"}}\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        anthropic_invalid,
+    );
+    let failed = sse_data_values(&output)
+        .into_iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("response.failed for Anthropic invalid request");
+    assert_eq!(failed["response"]["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "invalid_request_error"
+    );
+
+    let chat_error = [
+        "data: {\"id\":\"chat_err\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"bad input\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request_error\"}}\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        chat_error,
+    );
+    let failed = sse_data_values(&output)
+        .into_iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("response.failed for Chat error");
+    assert_eq!(failed["response"]["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "invalid_request_error"
+    );
+
+    // Gateway-synthesized failures keep the `server_error` fallback.
+    let reasoning_only = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        [
+            "data: {\"id\":\"chat_reasoning_only\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"id\":\"chat_reasoning_only\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+        ]
+        .concat(),
+    );
+    let failed = sse_data_values(&reasoning_only)
+        .into_iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("reasoning-only response.failed");
+    assert_eq!(failed["response"]["error"]["type"], "server_error");
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "upstream_reasoning_only_turn"
+    );
+}
+
+fn gemini_chat_tool_rectification_request() -> Value {
+    let tools = gemini_tool_rectification_request()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "parameters": tool["input_schema"]
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "model": "gemini-2.5-pro",
+        "messages": [{"role": "user", "content": "use tools"}],
+        "tools": tools
+    })
+}
+
+fn gemini_responses_tool_rectification_request() -> Value {
+    let tools = gemini_tool_rectification_request()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool["name"],
+                "parameters": tool["input_schema"]
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "model": "gemini-2.5-pro",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "use tools"}]
+        }],
+        "tools": tools
+    })
+}
+
+fn chat_response_tool_inputs(response: &Value) -> std::collections::HashMap<String, Value> {
+    response["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("chat tool_calls")
+        .iter()
+        .map(|call| {
+            (
+                call["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                serde_json::from_str::<Value>(
+                    call["function"]["arguments"].as_str().unwrap_or_default(),
+                )
+                .expect("chat tool arguments JSON"),
+            )
+        })
+        .collect()
+}
+
+fn chat_stream_tool_inputs(output: &str) -> std::collections::HashMap<String, Value> {
+    let mut inputs = std::collections::HashMap::new();
+    for value in sse_data_values(output) {
+        let Some(calls) = value
+            .pointer("/choices/0/delta/tool_calls")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for call in calls {
+            let Some(name) = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(arguments) = call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .filter(|arguments| !arguments.is_empty())
+            else {
+                continue;
+            };
+            inputs.insert(
+                name.to_string(),
+                serde_json::from_str::<Value>(arguments).expect("chat stream args JSON"),
+            );
+        }
+    }
+    inputs
+}
+
+fn responses_tool_inputs(response: &Value) -> std::collections::HashMap<String, Value> {
+    response["output"]
+        .as_array()
+        .expect("responses output")
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap_or_default().to_string(),
+                serde_json::from_str::<Value>(
+                    item["arguments"].as_str().unwrap_or_default(),
+                )
+                .expect("responses tool arguments JSON"),
+            )
+        })
+        .collect()
+}
+
+fn responses_stream_tool_inputs(output: &str) -> std::collections::HashMap<String, Value> {
+    let mut inputs = std::collections::HashMap::new();
+    for value in sse_data_values(output) {
+        if value["type"] != "response.output_item.done" {
+            continue;
+        }
+        let item = &value["item"];
+        if item["type"] != "function_call" {
+            continue;
+        }
+        let name = item["name"].as_str().unwrap_or_default().to_string();
+        let arguments = item["arguments"].as_str().unwrap_or_default();
+        if name.is_empty() || arguments.is_empty() {
+            continue;
+        }
+        inputs.insert(
+            name,
+            serde_json::from_str::<Value>(arguments).expect("responses stream args JSON"),
+        );
+    }
+    inputs
+}
+
+#[test]
+fn gemini_tool_call_args_are_rectified_for_chat_and_responses_sources() {
+    let body = gemini_tool_rectification_response_body(true);
+
+    let (_, chat_context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        gemini_chat_tool_rectification_request(),
+    )
+    .unwrap();
+    assert_eq!(chat_context.gemini_tool_schema_hints.len(), 4);
+    assert!(chat_context.gemini_tool_schema_hints.contains_key("Bash"));
+    let chat_response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+        body.clone(),
+        Some(&chat_context),
+    )
+    .unwrap();
+    assert_rectified_tool_inputs(&chat_response_tool_inputs(&chat_response));
+
+    let (_, responses_context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
+        gemini_responses_tool_rectification_request(),
+    )
+    .unwrap();
+    assert_eq!(responses_context.gemini_tool_schema_hints.len(), 4);
+    assert!(responses_context
+        .gemini_tool_schema_hints
+        .contains_key("Skill"));
+    let responses_response = convert_response_value_with_context(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiResponses),
+        body,
+        Some(&responses_context),
+    )
+    .unwrap();
+    assert_rectified_tool_inputs(&responses_tool_inputs(&responses_response));
+
+    // Responses nested `function` object shape is also recognized.
+    let nested = extract_gemini_tool_schema_hints(
+        AiProtocol::OpenAiResponses,
+        &json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "Nested",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"]
+                    }
+                }
+            }]
+        }),
+    );
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested["Nested"].expected_keys, vec!["x".to_string()]);
+}
+
+#[test]
+fn gemini_tool_call_args_are_rectified_in_stream_for_chat_and_responses_sources() {
+    let stream_input = format!(
+        "data: {}\n\n",
+        serde_json::to_string(&gemini_tool_rectification_response_body(true)).unwrap()
+    );
+
+    let (_, chat_context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+        gemini_chat_tool_rectification_request(),
+    )
+    .unwrap();
+    let chat_stream = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiChat),
+        stream_input.clone(),
+        chat_context,
+    );
+    assert_rectified_tool_inputs(&chat_stream_tool_inputs(&chat_stream));
+
+    let (_, responses_context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
+        gemini_responses_tool_rectification_request(),
+    )
+    .unwrap();
+    let responses_stream = collect_stream_with_context(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::OpenAiResponses),
+        stream_input,
+        responses_context,
+    );
+    assert_rectified_tool_inputs(&responses_stream_tool_inputs(&responses_stream));
 }

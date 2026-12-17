@@ -13,7 +13,9 @@
 //! point where generation time starts being observable.
 
 use crate::coding::proxy_gateway::transformer::AiProtocol;
-use crate::coding::proxy_gateway::transformer::{append_utf8_safe, strip_sse_field};
+use crate::coding::proxy_gateway::transformer::{
+    append_utf8_safe, find_sse_block_delimiter_str, split_sse_lines, strip_sse_field,
+};
 use serde_json::Value;
 
 /// A broken/hostile upstream can stream one event forever. Fall back to the
@@ -51,7 +53,7 @@ impl FirstOutputProbe {
             return true;
         }
         append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, chunk);
-        while let Some((block, _)) = take_sse_block(&mut self.buffer) {
+        while let Some(block) = take_sse_block(&mut self.buffer) {
             if sse_block_starts_output(self.protocol, &block) {
                 self.emitted = true;
                 self.buffer.clear();
@@ -76,21 +78,17 @@ impl FirstOutputProbe {
     }
 }
 
-fn take_sse_block(buffer: &mut String) -> Option<(String, &'static str)> {
-    const DELIMITERS: [&str; 4] = ["\r\n\r\n", "\n\n", "\r\n\n", "\n\r\n"];
-    let (idx, delimiter) = DELIMITERS
-        .into_iter()
-        .filter_map(|delimiter| buffer.find(delimiter).map(|pos| (pos, delimiter)))
-        .min_by_key(|(pos, _)| *pos)?;
-    let block = buffer[..idx].to_string();
-    buffer.replace_range(..idx + delimiter.len(), "");
-    Some((block, delimiter))
+fn take_sse_block(buffer: &mut String) -> Option<String> {
+    let (block_end, next_block_start) = find_sse_block_delimiter_str(buffer, false)?;
+    let block = buffer[..block_end].to_string();
+    buffer.replace_range(..next_block_start, "");
+    Some(block)
 }
 
 fn sse_block_starts_output(protocol: Option<AiProtocol>, block: &str) -> bool {
     let mut event = None;
     let mut data = String::new();
-    for line in block.lines() {
+    for line in split_sse_lines(block) {
         if let Some(value) = strip_sse_field(line, "event") {
             event = Some(value.trim().to_string());
         } else if let Some(value) = strip_sse_field(line, "data") {
@@ -439,5 +437,33 @@ mod tests {
         let mut probe = FirstOutputProbe::new(false, None);
         assert!(probe.observe(b"anything"));
         assert!(!probe.observe(b"more"));
+    }
+
+    #[test]
+    fn bare_cr_and_mixed_delimiters_detect_first_output() {
+        let mut probe = FirstOutputProbe::new(true, Some(AiProtocol::AnthropicMessages));
+        assert!(!probe.observe(
+            b"event: message_start\rdata: {\"type\":\"message_start\"}\r\r"
+        ));
+        assert!(probe.observe(
+            b"event: content_block_delta\rdata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi\"}}\r\r"
+        ));
+
+        let mut mixed_probe = FirstOutputProbe::new(true, Some(AiProtocol::OpenAiResponses));
+        assert!(!mixed_probe.observe(
+            b"event: response.created\r\ndata: {\"type\":\"response.created\"}\r\n\n"
+        ));
+        assert!(mixed_probe.observe(
+            b"event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\r\n\n"
+        ));
+    }
+
+    #[test]
+    fn bare_cr_stream_keeps_dangling_cr_pending_until_next_chunk() {
+        let mut probe = FirstOutputProbe::new(true, Some(AiProtocol::AnthropicMessages));
+        assert!(!probe.observe(
+            b"event: content_block_delta\rdata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi\"}}\r"
+        ));
+        assert!(probe.observe(b"\r"));
     }
 }

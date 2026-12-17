@@ -117,6 +117,15 @@ fn chat_system_message_text(message: &Value) -> Option<String> {
     }
 }
 
+/// Whether the whole text is exactly one XML tag block `<open>...</open>`
+/// whose body contains no nested `tag_end` marker.
+fn is_whole_xml_tag_block(text: &str, open: &str, close: &str, tag_end: &str) -> bool {
+    text.trim()
+        .strip_prefix(open)
+        .and_then(|rest| rest.strip_suffix(close))
+        .is_some_and(|body| !body.contains(tag_end))
+}
+
 /// Whether the whole text is exactly one Codex `<command_sessions>` status
 /// snapshot.
 ///
@@ -125,19 +134,44 @@ fn chat_system_message_text(message: &Value) -> Option<String> {
 /// that also contains real instructions (for example permissions) in the
 /// instruction slot.
 pub(crate) fn is_command_sessions_snapshot(text: &str) -> bool {
-    text.trim()
-        .strip_prefix("<command_sessions>")
-        .and_then(|rest| rest.strip_suffix("</command_sessions>"))
-        .is_some_and(|body| !body.contains("command_sessions>"))
+    is_whole_xml_tag_block(
+        text,
+        "<command_sessions>",
+        "</command_sessions>",
+        "command_sessions>",
+    )
 }
 
-/// Returns the snapshot text when the message content is a standalone
-/// command-sessions snapshot with no other text or media alongside it.
-pub(crate) fn standalone_command_sessions_snapshot(content: &MessageContent) -> Option<&str> {
+/// Whether the whole text is exactly one Codex `<current_time_reminder>` block.
+///
+/// Codex persistent mode appends a developer message holding only a timestamp
+/// before nearly every request. Hoisting it into the system prompt rewrites the
+/// already-sent prefix and breaks upstream prefix caching. Matching the whole
+/// text keeps a message that also contains real instructions hoisted.
+pub(crate) fn is_current_time_reminder(text: &str) -> bool {
+    is_whole_xml_tag_block(
+        text,
+        "<current_time_reminder>",
+        "</current_time_reminder>",
+        "current_time_reminder>",
+    )
+}
+
+/// Whether the whole text is a Codex developer notice that should stay where
+/// it appeared in the history (command session snapshot or time reminder).
+pub(crate) fn is_in_place_developer_notice(text: &str) -> bool {
+    is_command_sessions_snapshot(text) || is_current_time_reminder(text)
+}
+
+/// Returns the notice text when the message content is a standalone in-place
+/// developer notice with no other text or media alongside it.
+pub(crate) fn standalone_in_place_developer_notice(
+    content: &MessageContent,
+) -> Option<&str> {
     match content {
-        MessageContent::Text(text) => is_command_sessions_snapshot(text).then_some(text.as_str()),
+        MessageContent::Text(text) => is_in_place_developer_notice(text).then_some(text.as_str()),
         MessageContent::Parts(parts) => {
-            let mut snapshot = None;
+            let mut notice = None;
             for part in parts {
                 if part.image_url.is_some()
                     || part.document.is_some()
@@ -149,12 +183,12 @@ pub(crate) fn standalone_command_sessions_snapshot(content: &MessageContent) -> 
                 if text.trim().is_empty() {
                     continue;
                 }
-                if snapshot.is_some() || !is_command_sessions_snapshot(text) {
+                if notice.is_some() || !is_in_place_developer_notice(text) {
                     return None;
                 }
-                snapshot = Some(text);
+                notice = Some(text);
             }
-            snapshot
+            notice
         }
         MessageContent::Empty => None,
     }
@@ -170,12 +204,12 @@ fn has_non_empty_tool_calls(message: &Value) -> bool {
 }
 
 /// Text of a Chat instruction message when the message is a standalone
-/// `<command_sessions>` snapshot.
-fn standalone_chat_command_sessions_snapshot(message: &Value) -> Option<&str> {
+/// in-place developer notice.
+fn standalone_chat_in_place_developer_notice(message: &Value) -> Option<&str> {
     match message.get("content")? {
-        Value::String(text) => is_command_sessions_snapshot(text).then_some(text.as_str()),
+        Value::String(text) => is_in_place_developer_notice(text).then_some(text.as_str()),
         Value::Array(parts) => {
-            let mut snapshot = None;
+            let mut notice = None;
             for part in parts {
                 let is_text_part = matches!(
                     part.get("type").and_then(Value::as_str),
@@ -188,20 +222,20 @@ fn standalone_chat_command_sessions_snapshot(message: &Value) -> Option<&str> {
                 if text.trim().is_empty() {
                     continue;
                 }
-                if snapshot.is_some() || !is_command_sessions_snapshot(text) {
+                if notice.is_some() || !is_in_place_developer_notice(text) {
                     return None;
                 }
-                snapshot = Some(text);
+                notice = Some(text);
             }
-            snapshot
+            notice
         }
         _ => None,
     }
 }
 
-/// Keeps a standalone command-sessions snapshot where it appeared instead of
+/// Keeps a standalone in-place developer notice where it appeared instead of
 /// hoisting it into the head system prompt.
-fn place_chat_command_sessions_snapshot(rest: &mut Vec<Value>, text: &str) -> bool {
+fn place_chat_in_place_developer_notice(rest: &mut Vec<Value>, text: &str) -> bool {
     let Some(previous) = rest.last_mut() else {
         return false;
     };
@@ -266,10 +300,10 @@ pub(crate) fn normalize_chat_system_messages(
 
         let hoist = placement == InstructionPlacement::MergeToHead || in_leading_run;
         if hoist {
-            // A standalone Codex command-sessions snapshot stays where it
-            // appeared; hoisting it into the head rewrites the cached prefix.
-            if let Some(snapshot) = standalone_chat_command_sessions_snapshot(&message) {
-                if place_chat_command_sessions_snapshot(&mut rest, snapshot) {
+            // A standalone in-place developer notice stays where it appeared;
+            // hoisting it into the head rewrites the cached prefix.
+            if let Some(notice) = standalone_chat_in_place_developer_notice(&message) {
+                if place_chat_in_place_developer_notice(&mut rest, notice) {
                     continue;
                 }
             }
@@ -332,6 +366,12 @@ mod tests {
         "<command_sessions>\nCurrent command sessions for this thread.\n12345: running\n</command_sessions>";
     const COMMAND_NONE: &str =
         "<command_sessions>\nCurrent command sessions for this thread.\nNone.\n</command_sessions>";
+    const TIME_REMINDER_T0: &str =
+        "<current_time_reminder>It is 2026-01-01 00:00:00 UTC.</current_time_reminder>";
+    const TIME_REMINDER_T1: &str =
+        "<current_time_reminder>It is 2026-01-01 00:05:00 UTC.</current_time_reminder>";
+    const TIME_REMINDER_T2: &str =
+        "<current_time_reminder>It is 2026-01-01 00:10:00 UTC.</current_time_reminder>";
 
     fn text_message(role: &str, content: &str) -> Message {
         Message {
@@ -544,15 +584,21 @@ mod tests {
     }
 
     #[test]
-    fn standalone_command_sessions_snapshot_requires_a_single_text_block() {
+    fn standalone_in_place_developer_notice_requires_a_single_text_block() {
         assert_eq!(
-            standalone_command_sessions_snapshot(&MessageContent::Text(
+            standalone_in_place_developer_notice(&MessageContent::Text(
                 COMMAND_RUNNING.to_string()
             )),
             Some(COMMAND_RUNNING)
         );
         assert_eq!(
-            standalone_command_sessions_snapshot(&MessageContent::Text(format!(
+            standalone_in_place_developer_notice(&MessageContent::Text(
+                TIME_REMINDER_T0.to_string()
+            )),
+            Some(TIME_REMINDER_T0)
+        );
+        assert_eq!(
+            standalone_in_place_developer_notice(&MessageContent::Text(format!(
                 "{COMMAND_RUNNING}\nPermissions: read-only"
             ))),
             None
@@ -563,14 +609,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            standalone_command_sessions_snapshot(&MessageContent::Parts(vec![
+            standalone_in_place_developer_notice(&MessageContent::Parts(vec![
                 text_part("  "),
                 text_part(COMMAND_RUNNING),
             ])),
             Some(COMMAND_RUNNING)
         );
         assert_eq!(
-            standalone_command_sessions_snapshot(&MessageContent::Parts(vec![
+            standalone_in_place_developer_notice(&MessageContent::Parts(vec![
                 text_part(COMMAND_RUNNING),
                 text_part("Permissions: read-only"),
             ])),
@@ -582,11 +628,11 @@ mod tests {
             detail: None,
         });
         assert_eq!(
-            standalone_command_sessions_snapshot(&MessageContent::Parts(vec![image_part])),
+            standalone_in_place_developer_notice(&MessageContent::Parts(vec![image_part])),
             None
         );
         assert_eq!(
-            standalone_command_sessions_snapshot(&MessageContent::Empty),
+            standalone_in_place_developer_notice(&MessageContent::Empty),
             None
         );
     }
@@ -706,5 +752,135 @@ mod tests {
             mixed[0]["content"],
             format!("You are Codex.\n\n{COMMAND_RUNNING}\nPermissions: read-only")
         );
+    }
+
+    #[test]
+    fn current_time_reminder_matches_only_a_whole_message() {
+        assert!(is_current_time_reminder(TIME_REMINDER_T0));
+        assert!(is_current_time_reminder(
+            "<current_time_reminder>current_time_reminder: 2026-01-01\n00:00 UTC</current_time_reminder>"
+        ));
+        assert!(is_in_place_developer_notice(TIME_REMINDER_T0));
+        assert!(is_in_place_developer_notice(COMMAND_RUNNING));
+        assert!(!is_in_place_developer_notice("Permissions: read-only"));
+        assert!(!is_current_time_reminder(&format!(
+            "{TIME_REMINDER_T0}\nPermissions: read-only"
+        )));
+        assert!(!is_current_time_reminder(&format!(
+            "{TIME_REMINDER_T0}\n{TIME_REMINDER_T1}"
+        )));
+        assert!(!is_current_time_reminder(&format!(
+            "{TIME_REMINDER_T0}\nPermissions: read-only\n{TIME_REMINDER_T1}"
+        )));
+        assert!(!is_current_time_reminder(
+            "<current_time_reminder>\nIt is 2026-01-01 00:00:00 UTC."
+        ));
+    }
+
+    #[test]
+    fn chat_normalize_time_reminders_never_rewrite_the_sent_prefix() {
+        let tool_call = |id: &str| {
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": "{}"}
+                }]
+            })
+        };
+        let tool_result =
+            |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "ok"});
+        let steps = [
+            vec![
+                json!({"role": "system", "content": "You are Codex."}),
+                json!({"role": "developer", "content": "Permissions: read-only"}),
+                json!({"role": "user", "content": "build"}),
+                json!({"role": "developer", "content": TIME_REMINDER_T0}),
+            ],
+            vec![
+                tool_call("c1"),
+                tool_result("c1"),
+                json!({"role": "developer", "content": TIME_REMINDER_T1}),
+            ],
+            vec![
+                json!({"role": "user", "content": "hurry"}),
+                json!({"role": "developer", "content": TIME_REMINDER_T2}),
+            ],
+        ];
+
+        let mut history = Vec::new();
+        let mut previous: Vec<Value> = Vec::new();
+        for step in &steps {
+            history.extend(step.iter().cloned());
+            let normalized =
+                normalize_chat_system_messages(history.clone(), InstructionPlacement::MergeToHead);
+            assert_eq!(normalized[0]["role"], "system");
+            assert_eq!(
+                normalized[0]["content"],
+                "You are Codex.\n\nPermissions: read-only"
+            );
+            assert!(normalized[1..]
+                .iter()
+                .all(|message| message["role"].as_str() != Some("system")));
+            if !previous.is_empty() {
+                assert_eq!(&normalized[..previous.len()], &previous[..]);
+            }
+            previous = normalized;
+        }
+
+        assert_eq!(previous.len(), 7);
+        assert_eq!(previous[1], json!({"role": "user", "content": "build"}));
+        assert_eq!(
+            previous[2],
+            json!({"role": "user", "content": TIME_REMINDER_T0})
+        );
+        assert_eq!(previous[4]["role"], "tool");
+        assert_eq!(
+            previous[4]["content"],
+            format!("ok\n\n{TIME_REMINDER_T1}")
+        );
+        assert_eq!(previous[5], json!({"role": "user", "content": "hurry"}));
+        assert_eq!(
+            previous[6],
+            json!({"role": "user", "content": TIME_REMINDER_T2})
+        );
+        let history = json!(previous).to_string();
+        assert_eq!(history.matches("<current_time_reminder>").count(), 3);
+
+        // A reminder between a tool call and its result must not split the
+        // pair; it falls back into the system prompt.
+        let between = normalize_chat_system_messages(
+            vec![
+                json!({"role": "system", "content": "S1"}),
+                json!({"role": "user", "content": "U1"}),
+                tool_call("c0"),
+                json!({"role": "developer", "content": TIME_REMINDER_T0}),
+                tool_result("c0"),
+            ],
+            InstructionPlacement::MergeToHead,
+        );
+        let roles: Vec<&str> = between
+            .iter()
+            .filter_map(|message| message["role"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+        assert_eq!(between[0]["content"], format!("S1\n\n{TIME_REMINDER_T0}"));
+        assert_eq!(between[3]["content"], "ok");
+
+        // A leading reminder before any conversation has no history position
+        // and stays in the system prompt.
+        let leading = normalize_chat_system_messages(
+            vec![
+                json!({"role": "developer", "content": TIME_REMINDER_T0}),
+                json!({"role": "user", "content": "U1"}),
+            ],
+            InstructionPlacement::MergeToHead,
+        );
+        assert_eq!(leading.len(), 2);
+        assert_eq!(leading[0]["role"], "system");
+        assert_eq!(leading[0]["content"], TIME_REMINDER_T0);
+        assert_eq!(leading[1], json!({"role": "user", "content": "U1"}));
     }
 }
