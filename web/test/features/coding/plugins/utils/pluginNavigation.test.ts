@@ -9,12 +9,19 @@ import {
   DEFAULT_PLUGINS_PATH,
   getLastPluginsPath,
   getPluginsButtonTargetPath,
+  getPluginsCustomPagePath,
+  getPluginsStandaloneAccountsPath,
+  getPluginsStandalonePagePath,
+  getPluginsStandaloneRoutesPath,
   isPluginsPathPinnedToTopTab,
+  isStandalonePluginsTabPath,
   PLUGIN_ACCOUNTS_TAB_KEY,
+  PLUGINS_STANDALONE_TAB_PREFIX,
   PLUGIN_ROUTES_TAB_KEY,
   rememberLastPluginsPath,
   resetPluginsNavigationHistoryForTest,
   resolveMatchedPluginPage,
+  resolvePluginsRoute,
   resolvePluginTopTabKeyForPath,
 } from '../../../../../features/coding/plugins/utils/pluginNavigation.ts';
 
@@ -42,33 +49,111 @@ const PAGES = [
   makePage('other', 'main'),
 ];
 
-test('resolveMatchedPluginPage matches an explicit page and falls back to the first page', () => {
-  assert.equal(resolveMatchedPluginPage('/plugins/page/demo/stats', PAGES), PAGES[1]);
-  assert.equal(resolveMatchedPluginPage('/plugins/page/demo', PAGES), PAGES[0]);
-  assert.equal(resolveMatchedPluginPage('/plugins/page/demo/missing', PAGES), null);
-  assert.equal(resolveMatchedPluginPage('/plugins/page/unknown', PAGES), null);
-  assert.equal(resolveMatchedPluginPage('/plugins/accounts', PAGES), null);
+test('isStandalonePluginsTabPath detects only /plugins/tab/* pathnames', () => {
+  assert.equal(PLUGINS_STANDALONE_TAB_PREFIX, '/plugins/tab');
+  for (const pathname of [
+    '/plugins/tab',
+    '/plugins/tab/accounts',
+    '/plugins/tab/routes',
+    '/plugins/tab/page/demo/notes',
+  ]) {
+    assert.equal(isStandalonePluginsTabPath(pathname), true, pathname);
+  }
+  for (const pathname of [
+    '/plugins',
+    '/plugins/installed',
+    '/plugins/accounts',
+    '/plugins/routes',
+    '/plugins/page/demo/notes',
+    '/plugins/tabbed',
+    '/settings',
+  ]) {
+    assert.equal(isStandalonePluginsTabPath(pathname), false, pathname);
+  }
+});
+
+test('standalone path builders produce /plugins/tab routes', () => {
+  assert.equal(getPluginsStandaloneAccountsPath(), '/plugins/tab/accounts');
+  assert.equal(getPluginsStandaloneRoutesPath(), '/plugins/tab/routes');
+  assert.equal(getPluginsStandalonePagePath('demo', 'notes'), '/plugins/tab/page/demo/notes');
+  assert.equal(getPluginsStandalonePagePath('demo'), '/plugins/tab/page/demo');
+  assert.equal(getPluginsStandalonePagePath('demo', null), '/plugins/tab/page/demo');
+
+  const localPluginId = '\\\\?\\D:\\GitHub\\demo-plugin';
+  assert.equal(
+    getPluginsStandalonePagePath(localPluginId, 'notes'),
+    `/plugins/tab/page/${encodeURIComponent(localPluginId)}/notes`,
+  );
+  // Plugin-center management deep-links keep their original paths.
+  assert.equal(getPluginsCustomPagePath('demo', 'notes'), '/plugins/page/demo/notes');
+  assert.equal(getPluginsCustomPagePath('demo'), '/plugins/page/demo');
+});
+
+test('resolvePluginsRoute parses standalone and plugin-center paths alike', () => {
+  assert.deepEqual(resolvePluginsRoute('/plugins/tab/accounts'), {
+    kind: 'tab',
+    tab: 'accounts',
+  });
+  assert.deepEqual(resolvePluginsRoute('/plugins/tab/routes'), {
+    kind: 'tab',
+    tab: 'routes',
+  });
+  assert.deepEqual(resolvePluginsRoute('/plugins/tab/page/demo/notes'), {
+    kind: 'page',
+    pluginId: 'demo',
+    pageId: 'notes',
+  });
+  assert.deepEqual(resolvePluginsRoute('/plugins/tab/page/demo'), {
+    kind: 'page',
+    pluginId: 'demo',
+    pageId: null,
+  });
+  assert.deepEqual(resolvePluginsRoute('/plugins/accounts'), {
+    kind: 'tab',
+    tab: 'accounts',
+  });
+  assert.deepEqual(resolvePluginsRoute('/plugins/page/demo/notes'), {
+    kind: 'page',
+    pluginId: 'demo',
+    pageId: 'notes',
+  });
+});
+
+test('resolveMatchedPluginPage matches explicit and first pages on standalone routes', () => {
+  assert.equal(resolveMatchedPluginPage('/plugins/tab/page/demo/stats', PAGES), PAGES[1]);
+  assert.equal(resolveMatchedPluginPage('/plugins/tab/page/demo', PAGES), PAGES[0]);
+  assert.equal(resolveMatchedPluginPage('/plugins/tab/page/demo/missing', PAGES), null);
+  assert.equal(resolveMatchedPluginPage('/plugins/tab/page/unknown', PAGES), null);
+  assert.equal(resolveMatchedPluginPage('/plugins/tab/accounts', PAGES), null);
 });
 
 test('resolveMatchedPluginPage decodes percent-encoded local-path plugin ids', () => {
   const localPluginId = '\\\\?\\D:\\GitHub\\demo-plugin';
   const pages = [makePage(localPluginId, 'notes')];
-  const pathname = `/plugins/page/${encodeURIComponent(localPluginId)}/notes`;
+  const pathname = `/plugins/tab/page/${encodeURIComponent(localPluginId)}/notes`;
 
   assert.equal(resolveMatchedPluginPage(pathname, pages), pages[0]);
 });
 
-test('resolvePluginTopTabKeyForPath maps accounts and routes shortcuts', () => {
-  assert.equal(resolvePluginTopTabKeyForPath('/plugins/accounts'), PLUGIN_ACCOUNTS_TAB_KEY);
-  assert.equal(resolvePluginTopTabKeyForPath('/plugins/accounts/detail'), PLUGIN_ACCOUNTS_TAB_KEY);
-  assert.equal(resolvePluginTopTabKeyForPath('/plugins/routes'), PLUGIN_ROUTES_TAB_KEY);
-  assert.equal(resolvePluginTopTabKeyForPath('/plugins/routes/extra'), PLUGIN_ROUTES_TAB_KEY);
+test('resolvePluginTopTabKeyForPath maps only standalone accounts and routes shortcuts', () => {
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/accounts'), PLUGIN_ACCOUNTS_TAB_KEY);
+  assert.equal(
+    resolvePluginTopTabKeyForPath('/plugins/tab/accounts/detail'),
+    PLUGIN_ACCOUNTS_TAB_KEY,
+  );
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/routes'), PLUGIN_ROUTES_TAB_KEY);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/routes/extra'), PLUGIN_ROUTES_TAB_KEY);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/installed'), null);
 });
 
-test('resolvePluginTopTabKeyForPath returns null for non-shortcut plugin routes', () => {
+test('resolvePluginTopTabKeyForPath ignores plugin-center management paths', () => {
   for (const pathname of [
     '/plugins',
     '/plugins/installed',
+    '/plugins/accounts',
+    '/plugins/accounts/detail',
+    '/plugins/routes',
+    '/plugins/routes/extra',
     '/plugins/api-keys',
     '/plugins/personas',
     '/plugins/market',
@@ -78,127 +163,100 @@ test('resolvePluginTopTabKeyForPath returns null for non-shortcut plugin routes'
   ]) {
     assert.equal(resolvePluginTopTabKeyForPath(pathname), null, pathname);
   }
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/page/demo/stats', PAGES), null);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/page/demo/stats'), null);
 });
 
-test('resolvePluginTopTabKeyForPath resolves page routes against registered pages', () => {
+test('resolvePluginTopTabKeyForPath resolves standalone page routes against registered pages', () => {
   assert.equal(
-    resolvePluginTopTabKeyForPath('/plugins/page/demo/stats', PAGES),
+    resolvePluginTopTabKeyForPath('/plugins/tab/page/demo/stats', PAGES),
     buildPluginPageTabKey('demo', 'stats'),
   );
   // An omitted page id resolves to the plugin's first registered page.
   assert.equal(
-    resolvePluginTopTabKeyForPath('/plugins/page/demo', PAGES),
+    resolvePluginTopTabKeyForPath('/plugins/tab/page/demo', PAGES),
     buildPluginPageTabKey('demo', 'notes'),
   );
   // An unknown page does not resolve when the registry is known.
-  assert.equal(resolvePluginTopTabKeyForPath('/plugins/page/demo/missing', PAGES), null);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/page/demo/missing', PAGES), null);
   // Without a registry, an explicit page id still yields its key.
   assert.equal(
-    resolvePluginTopTabKeyForPath('/plugins/page/demo/missing'),
+    resolvePluginTopTabKeyForPath('/plugins/tab/page/demo/missing'),
     buildPluginPageTabKey('demo', 'missing'),
   );
   // Without a registry or page id there is nothing to resolve.
-  assert.equal(resolvePluginTopTabKeyForPath('/plugins/page/demo'), null);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/page/demo'), null);
 });
 
 test('resolvePluginTopTabKeyForPath encodes local-path ids in the returned key', () => {
   const localPluginId = '\\\\?\\D:\\GitHub\\demo-plugin';
   const key = resolvePluginTopTabKeyForPath(
-    `/plugins/page/${encodeURIComponent(localPluginId)}/notes`,
+    `/plugins/tab/page/${encodeURIComponent(localPluginId)}/notes`,
   );
 
   assert.equal(key, buildPluginPageTabKey(localPluginId, 'notes'));
   assert.equal(key?.includes('\\'), false);
 });
 
-test('isPluginsPathPinnedToTopTab checks the resolved key against visibleTabs', () => {
+test('isPluginsPathPinnedToTopTab only treats standalone paths as top tabs', () => {
   const pageKey = buildPluginPageTabKey('demo', 'notes');
 
-  assert.equal(isPluginsPathPinnedToTopTab('/plugins/accounts', ['pluginAccounts']), true);
-  assert.equal(isPluginsPathPinnedToTopTab('/plugins/accounts', []), false);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/accounts', ['pluginAccounts']), true);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/accounts', []), false);
   assert.equal(
-    isPluginsPathPinnedToTopTab('/plugins/accounts?provider=demo', ['pluginAccounts']),
+    isPluginsPathPinnedToTopTab('/plugins/tab/accounts?provider=demo', ['pluginAccounts']),
     true,
   );
-  assert.equal(isPluginsPathPinnedToTopTab('/plugins/routes', ['pluginRoutes']), true);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/routes', ['pluginRoutes']), true);
+  assert.equal(
+    isPluginsPathPinnedToTopTab('/plugins/tab/page/demo/notes', [pageKey], PAGES),
+    true,
+  );
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/page/demo/notes', [], PAGES), false);
+  assert.equal(
+    isPluginsPathPinnedToTopTab('/plugins/tab/page/demo', [pageKey], PAGES),
+    true,
+  );
+
+  // Plugin-center management paths are owned by the Plugins button, never a top tab.
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/accounts', ['pluginAccounts']), false);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/routes', ['pluginRoutes']), false);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/page/demo/notes', [pageKey], PAGES), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/installed', ['plugins']), false);
-  assert.equal(
-    isPluginsPathPinnedToTopTab('/plugins/page/demo/notes', [pageKey], PAGES),
-    true,
-  );
-  assert.equal(isPluginsPathPinnedToTopTab('/plugins/page/demo/notes', [], PAGES), false);
-  assert.equal(
-    isPluginsPathPinnedToTopTab('/plugins/page/demo', [pageKey], PAGES),
-    true,
-  );
 });
 
 test('getPluginsButtonTargetPath defaults to the installed tab', () => {
   resetPluginsNavigationHistoryForTest();
 
-  assert.equal(getPluginsButtonTargetPath([]), DEFAULT_PLUGINS_PATH);
+  assert.equal(getPluginsButtonTargetPath(), DEFAULT_PLUGINS_PATH);
 });
 
-test('rememberLastPluginsPath ignores /plugins and non-plugin routes', () => {
+test('rememberLastPluginsPath ignores /plugins, non-plugin routes, and standalone tabs', () => {
   resetPluginsNavigationHistoryForTest();
 
   rememberLastPluginsPath('/plugins');
   rememberLastPluginsPath('/settings');
+  rememberLastPluginsPath('/plugins/tab/accounts');
+  rememberLastPluginsPath('/plugins/tab/routes');
+  rememberLastPluginsPath('/plugins/tab/page/demo/notes');
 
   assert.equal(getLastPluginsPath(), DEFAULT_PLUGINS_PATH);
-  assert.equal(getPluginsButtonTargetPath([]), DEFAULT_PLUGINS_PATH);
+  assert.equal(getPluginsButtonTargetPath(), DEFAULT_PLUGINS_PATH);
 });
 
-test('getPluginsButtonTargetPath restores the last unpinned route including query', () => {
+test('rememberLastPluginsPath remembers only plugin-center management routes with query', () => {
   resetPluginsNavigationHistoryForTest();
 
   rememberLastPluginsPath('/plugins/market');
   rememberLastPluginsPath('/plugins/accounts?provider=demo');
 
-  // The tool returns to the last visited route while it is not a top tab.
-  assert.equal(getPluginsButtonTargetPath([]), '/plugins/accounts?provider=demo');
-  // Once that route is pinned, it falls back to the last unpinned route.
-  assert.equal(getPluginsButtonTargetPath(['pluginAccounts']), '/plugins/market');
-});
+  assert.equal(getLastPluginsPath(), '/plugins/accounts?provider=demo');
+  assert.equal(getPluginsButtonTargetPath(), '/plugins/accounts?provider=demo');
 
-test('getPluginsButtonTargetPath records unpinned candidates when the predicate says so', () => {
-  resetPluginsNavigationHistoryForTest();
+  // Visiting a standalone top-bar tab never replaces the management target.
+  rememberLastPluginsPath('/plugins/tab/accounts');
+  rememberLastPluginsPath('/plugins/tab/page/demo/notes');
 
-  rememberLastPluginsPath('/plugins/accounts', () => false);
-  rememberLastPluginsPath('/plugins/routes', () => true);
-
-  assert.equal(getPluginsButtonTargetPath(['pluginRoutes']), '/plugins/accounts');
-});
-
-test('getPluginsButtonTargetPath falls back to installed when every remembered route is pinned', () => {
-  resetPluginsNavigationHistoryForTest();
-
-  rememberLastPluginsPath('/plugins/accounts', () => false);
-  rememberLastPluginsPath('/plugins/routes', () => true);
-
-  assert.equal(
-    getPluginsButtonTargetPath(['pluginAccounts', 'pluginRoutes']),
-    DEFAULT_PLUGINS_PATH,
-  );
-});
-
-test('getPluginsButtonTargetPath treats pinned plugin pages as top tabs', () => {
-  resetPluginsNavigationHistoryForTest();
-  const pageKey = buildPluginPageTabKey('demo', 'notes');
-
-  rememberLastPluginsPath('/plugins/market', () => false);
-  // An omitted pageId route still preserves the previous unpinned target when pinned.
-  rememberLastPluginsPath('/plugins/page/demo', (pathname) =>
-    isPluginsPathPinnedToTopTab(pathname, [pageKey], PAGES));
-  assert.equal(getPluginsButtonTargetPath([pageKey], PAGES), '/plugins/market');
-
-  rememberLastPluginsPath('/plugins/page/demo/notes', () => true);
-  assert.equal(getPluginsButtonTargetPath([pageKey], PAGES), '/plugins/market');
-
-  rememberLastPluginsPath('/plugins/page/demo/notes', () => false);
-  assert.equal(
-    getPluginsButtonTargetPath([], PAGES),
-    '/plugins/page/demo/notes',
-  );
-  assert.equal(getPluginsButtonTargetPath([pageKey], PAGES), DEFAULT_PLUGINS_PATH);
+  assert.equal(getLastPluginsPath(), '/plugins/accounts?provider=demo');
+  assert.equal(getPluginsButtonTargetPath(), '/plugins/accounts?provider=demo');
 });

@@ -68,7 +68,7 @@ import {
   getPluginsPathForTab,
   getPluginsWorkbenchPath,
   isPluginsPath,
-  isPluginsPathPinnedToTopTab,
+  isStandalonePluginsTabPath,
   rememberLastPluginsPath,
   resolvePluginsRoute,
   type PluginsPageTab,
@@ -106,6 +106,9 @@ const PluginsPage: React.FC = () => {
   const routePluginId = route.kind === 'page' ? route.pluginId : null;
   const routePageId = route.kind === 'page' ? route.pageId : null;
   const isPageRoute = route.kind === 'page';
+  // `/plugins/tab/*` routes render as full standalone top-bar tabs: no plugin
+  // center sidebar, and plugin pages also hide the page top bar.
+  const isStandaloneTab = isStandalonePluginsTabPath(location.pathname);
   const bridgeTheme = usePluginBridgeTheme();
 
   const [installedPlugins, setInstalledPlugins] = React.useState<InstalledPluginRecord[]>([]);
@@ -317,12 +320,9 @@ const PluginsPage: React.FC = () => {
       return;
     }
     if (isPluginsPath(location.pathname)) {
-      rememberLastPluginsPath(
-        `${location.pathname}${location.search}`,
-        (pathname) => isPluginsPathPinnedToTopTab(pathname, visibleTabs, registeredPages),
-      );
+      rememberLastPluginsPath(`${location.pathname}${location.search}`);
     }
-  }, [location.pathname, location.search, navigate, registeredPages, visibleTabs]);
+  }, [location.pathname, location.search, navigate]);
 
   React.useEffect(() => {
     if (!activeTab) {
@@ -358,9 +358,14 @@ const PluginsPage: React.FC = () => {
       && !pagesError
       && !routePage
     ) {
+      // When the plugin center entry is hidden, a standalone tab whose page
+      // disappeared is evicted by MainLayout's route guard instead.
+      if (isStandaloneTab && !visibleTabs.includes('plugins')) {
+        return;
+      }
       navigate(DEFAULT_PLUGINS_PATH, { replace: true });
     }
-  }, [navigate, pagesError, pagesLoaded, routeKind, routePage]);
+  }, [isStandaloneTab, navigate, pagesError, pagesLoaded, routeKind, routePage, visibleTabs]);
 
   const clearRecycleTimer = React.useCallback((key: string) => {
     const timer = recycleTimersRef.current.get(key);
@@ -915,43 +920,54 @@ const PluginsPage: React.FC = () => {
     [setVisibleTabs, visibleTabs],
   );
 
+  const pageClassName = [
+    styles.pluginsPage,
+    isStandaloneTab
+      ? (isPageRoute ? styles.pluginsPageStandalonePage : styles.pluginsPageStandaloneManage)
+      : '',
+  ].filter(Boolean).join(' ');
+
   return (
     <div
-      className={styles.pluginsPage}
+      className={pageClassName}
       style={{ ['--plugins-header-height' as string]: '0px' }}
     >
       <div className={styles.workspace}>
-        <PluginSidebar
-          collapsed={effectiveCollapsed}
-          overlay={sidebarOverlay}
-          onToggleCollapsed={() => {
-            if (narrow) {
-              setNarrowOpen((current) => !current);
-              return;
-            }
-            setSidebarCollapsed((current) => !current);
-          }}
-          activeTab={activeTab}
-          activePageKey={activePageKey}
-          counts={tabCounts}
-          pages={registeredPages}
-          onSelectTab={handleSelectTab}
-          onSelectPage={handleSelectPage}
-          onInstall={() => openInstallModal()}
-          onRefresh={() => void handleRefresh()}
-          refreshing={refreshing}
-          bunStatus={bunStatus}
-          bunBusy={bunBusy}
-          onBunClick={() => void handleBunClick()}
-        />
-        {sidebarOverlay ? (
-          <button
-            type="button"
-            className={styles.scrim}
-            aria-label={t('plugins.sidebar.closeMenu')}
-            onClick={() => setNarrowOpen(false)}
-          />
-        ) : null}
+        {isStandaloneTab ? null : (
+          <>
+            <PluginSidebar
+              collapsed={effectiveCollapsed}
+              overlay={sidebarOverlay}
+              onToggleCollapsed={() => {
+                if (narrow) {
+                  setNarrowOpen((current) => !current);
+                  return;
+                }
+                setSidebarCollapsed((current) => !current);
+              }}
+              activeTab={activeTab}
+              activePageKey={activePageKey}
+              counts={tabCounts}
+              pages={registeredPages}
+              onSelectTab={handleSelectTab}
+              onSelectPage={handleSelectPage}
+              onInstall={() => openInstallModal()}
+              onRefresh={() => void handleRefresh()}
+              refreshing={refreshing}
+              bunStatus={bunStatus}
+              bunBusy={bunBusy}
+              onBunClick={() => void handleBunClick()}
+            />
+            {sidebarOverlay ? (
+              <button
+                type="button"
+                className={styles.scrim}
+                aria-label={t('plugins.sidebar.closeMenu')}
+                onClick={() => setNarrowOpen(false)}
+              />
+            ) : null}
+          </>
+        )}
 
         <div
           className={`${styles.stage} ${styles.stagePage}`}
@@ -990,6 +1006,7 @@ const PluginsPage: React.FC = () => {
                       options={optionsForPage(entry)}
                       pinnedToTop={visibleTabs.includes(pageTabKey)}
                       onTogglePinToTop={(checked) => handleTogglePagePin(entry.page, checked)}
+                      standalone={isStandaloneTab}
                       pendingAction={pendingActions[entry.key] ?? null}
                       onRetrySession={() => void openPageSession(entry.page)}
                       onOptionsChanged={handlePageOptionsChanged}

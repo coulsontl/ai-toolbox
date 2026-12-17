@@ -63,6 +63,8 @@ interface PluginPageFrameProps {
   /** Whether this page currently owns a top-bar tab. */
   pinnedToTop: boolean;
   onTogglePinToTop: (checked: boolean) => void;
+  /** Fill the top-bar tab without the plugin-center page top bar. */
+  standalone?: boolean;
   /** A `magpie.actions` event to hand to this page once it is ready. */
   pendingAction?: PluginPagePendingAction | null;
   onRetrySession: () => void;
@@ -88,6 +90,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   options,
   pinnedToTop,
   onTogglePinToTop,
+  standalone = false,
   pendingAction,
   onRetrySession,
   onOptionsChanged,
@@ -769,61 +772,66 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   const showLoading = sessionLoading && !sessionError && !bridgeError;
 
   return (
-    <div className={styles.frame} style={{ display: visible ? 'flex' : 'none' }}>
-      <header className={styles.topbar}>
-        <PluginPageGlyph
-          iconDataUrl={page.iconDataUrl}
-          pluginIcon={page.pluginIcon}
-          pluginName={page.pluginName || page.packageName}
-          title={title}
-          size={24}
-        />
-        <div className={styles.heading}>
-          <span className={styles.title} title={title}>{title}</span>
-          <span className={styles.meta}>
-            <span className={styles.pluginName} title={page.pluginName || page.packageName}>
-              {page.pluginName || page.packageName}
-            </span>
-            {page.pluginVersion ? (
-              <span className={styles.version}>v{page.pluginVersion}</span>
-            ) : null}
-          </span>
-        </div>
-        <div className={styles.actions}>
-          <Tooltip title={t('plugins.pageHost.showInTopBarTooltip')}>
-            <label className={styles.pinToggle}>
-              <Switch
-                size="small"
-                checked={pinnedToTop}
-                onChange={onTogglePinToTop}
-                aria-label={t('plugins.pageHost.showInTopBar')}
-              />
-              <span className={styles.pinToggleLabel}>
-                {t('plugins.pageHost.showInTopBar')}
+    <div
+      className={`${styles.frame} ${standalone ? styles.frameStandalone : ''}`}
+      style={{ display: visible ? 'flex' : 'none' }}
+    >
+      {standalone ? null : (
+        <header className={styles.topbar}>
+          <PluginPageGlyph
+            iconDataUrl={page.iconDataUrl}
+            pluginIcon={page.pluginIcon}
+            pluginName={page.pluginName || page.packageName}
+            title={title}
+            size={24}
+          />
+          <div className={styles.heading}>
+            <span className={styles.title} title={title}>{title}</span>
+            <span className={styles.meta}>
+              <span className={styles.pluginName} title={page.pluginName || page.packageName}>
+                {page.pluginName || page.packageName}
               </span>
-            </label>
-          </Tooltip>
-          <span className={styles.actionsDivider} aria-hidden="true" />
-          <button
-            type="button"
-            className={styles.toolButton}
-            aria-label={t('plugins.pageHost.reload')}
-            onClick={handleReload}
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-            <span className={styles.toolLabel}>{t('plugins.pageHost.reload')}</span>
-          </button>
-          <button
-            type="button"
-            className={styles.toolButton}
-            aria-label={t('plugins.pageHost.options')}
-            onClick={() => onOpenOptions(page.pluginId)}
-          >
-            <Settings2 size={14} aria-hidden="true" />
-            <span className={styles.toolLabel}>{t('plugins.pageHost.options')}</span>
-          </button>
-        </div>
-      </header>
+              {page.pluginVersion ? (
+                <span className={styles.version}>v{page.pluginVersion}</span>
+              ) : null}
+            </span>
+          </div>
+          <div className={styles.actions}>
+            <Tooltip title={t('plugins.pageHost.showInTopBarTooltip')}>
+              <label className={styles.pinToggle}>
+                <Switch
+                  size="small"
+                  checked={pinnedToTop}
+                  onChange={onTogglePinToTop}
+                  aria-label={t('plugins.pageHost.showInTopBar')}
+                />
+                <span className={styles.pinToggleLabel}>
+                  {t('plugins.pageHost.showInTopBar')}
+                </span>
+              </label>
+            </Tooltip>
+            <span className={styles.actionsDivider} aria-hidden="true" />
+            <button
+              type="button"
+              className={styles.toolButton}
+              aria-label={t('plugins.pageHost.reload')}
+              onClick={handleReload}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              <span className={styles.toolLabel}>{t('plugins.pageHost.reload')}</span>
+            </button>
+            <button
+              type="button"
+              className={styles.toolButton}
+              aria-label={t('plugins.pageHost.options')}
+              onClick={() => onOpenOptions(page.pluginId)}
+            >
+              <Settings2 size={14} aria-hidden="true" />
+              <span className={styles.toolLabel}>{t('plugins.pageHost.options')}</span>
+            </button>
+          </div>
+        </header>
+      )}
 
       <div className={styles.body}>
         {showFrame && session && frameSrc ? (

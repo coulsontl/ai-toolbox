@@ -26,8 +26,9 @@ import { ImageButton } from '@/features/coding/image';
 import { GatewayButton } from '@/features/coding/gateway';
 import { PluginsButton } from '@/features/coding/plugins';
 import {
-  getPluginsButtonTargetPath,
+  getLastPluginsPath,
   isPluginsPathPinnedToTopTab,
+  isStandalonePluginsTabPath,
   resolvePluginTopTabKeyForPath,
 } from '@/features/coding/plugins/utils/pluginNavigation';
 import { ensureExtensionTrayClickListener } from '@/features/coding/plugins/utils/extensionTrayEvents';
@@ -274,8 +275,10 @@ const MainLayout: React.FC = () => {
     if (direct) {
       return direct;
     }
-    // A plugin page URL may omit `pageId` (`/plugins/page/:pluginId`), which
-    // does not literally match the pinned tab path; resolve the page first.
+    // A standalone plugin page URL may omit `pageId`
+    // (`/plugins/tab/page/:pluginId`), which does not literally match the
+    // pinned tab path; resolve the page first. Plugin-center management paths
+    // resolve to null here and are owned by the toolbar Plugins button.
     if (isPluginsPage) {
       const topTabKey = resolvePluginTopTabKeyForPath(pathname, pluginPages);
       if (topTabKey) {
@@ -416,25 +419,31 @@ const MainLayout: React.FC = () => {
   }, [isGatewayPage, isGatewayVisible, navigate, subTabs]);
 
   React.useEffect(() => {
-    if (!isPluginsPage || isPluginsVisible) {
+    if (!isPluginsPage) {
       return;
     }
-    // Opt-in top-bar plugin tabs stay reachable even when the right-side
-    // Plugins entry is hidden.
-    if (isPluginsPathPinnedToTopTab(location.pathname, visibleTabs, pluginPages)) {
+    if (isStandalonePluginsTabPath(location.pathname)) {
+      // Opt-in top-bar plugin tabs stay reachable even when the right-side
+      // Plugins entry is hidden.
+      if (isPluginsPathPinnedToTopTab(location.pathname, visibleTabs, pluginPages)) {
+        return;
+      }
+      // A cold-start standalone plugin page cannot be checked against the page
+      // registry yet; wait for it instead of evicting a pinned page.
+      if (
+        location.pathname.startsWith('/plugins/tab/page/')
+        && !pluginPagesReady
+        && visibleTabs.some(isPluginPageTabKey)
+      ) {
+        return;
+      }
+      navigate(subTabs[0]?.path ?? '/settings', { replace: true });
       return;
     }
-    // A cold-start plugin page cannot be checked against the page registry yet;
-    // wait for it instead of evicting a page that is actually pinned.
-    if (
-      location.pathname.startsWith('/plugins/page/')
-      && !pluginPagesReady
-      && visibleTabs.some(isPluginPageTabKey)
-    ) {
-      return;
+    // Plugin-center management paths stay gated by the right-side entry.
+    if (!isPluginsVisible) {
+      navigate(subTabs[0]?.path ?? '/settings', { replace: true });
     }
-
-    navigate(subTabs[0]?.path ?? '/settings', { replace: true });
   }, [
     isPluginsPage,
     isPluginsVisible,
@@ -527,7 +536,7 @@ const MainLayout: React.FC = () => {
       'plugins',
       <PluginsButton
         hasActiveTopTab={isPluginsPathInTopTabs}
-        targetPath={getPluginsButtonTargetPath(visibleTabs, pluginPages)}
+        targetPath={getLastPluginsPath()}
       />,
     );
   }

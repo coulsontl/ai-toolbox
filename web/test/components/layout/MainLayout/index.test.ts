@@ -12,8 +12,21 @@ const generalSettingsSource = readSource(
 const settingsApiSource = readSource('../../../../services/settingsApi.ts');
 const runtimeVisibleTabsSource = readSource('../../../../utils/runtimeVisibleTabs.ts');
 const toolbarCollapseSource = readSource('../../../../utils/toolbarCollapse.ts');
+const modulesSource = readSource('../../../../constants/modules.tsx');
+const pluginsPageSource = readSource(
+  '../../../../features/coding/plugins/pages/PluginsPage.tsx',
+);
+const pluginsPageStylesSource = readSource(
+  '../../../../features/coding/plugins/pages/PluginsPage.module.less',
+);
 const pluginPageFrameSource = readSource(
   '../../../../features/coding/plugins/components/PluginPageFrame.tsx',
+);
+const pluginPageFrameStylesSource = readSource(
+  '../../../../features/coding/plugins/components/PluginPageFrame.module.less',
+);
+const usePluginPagesSource = readSource(
+  '../../../../features/coding/shared/plugins/usePluginPages.ts',
 );
 const pluginAccountsViewSource = readSource(
   '../../../../features/coding/plugins/components/PluginAccountsView.tsx',
@@ -176,6 +189,12 @@ test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsBut
     mainLayoutSource,
     /\[\.\.\.\(codingModule\?\.subTabs \|\| \[\]\), \.\.\.PLUGIN_SHORTCUT_SUB_TABS\]/,
   );
+  assert.match(modulesSource, /key: 'pluginAccounts'[^\n]*path: '\/plugins\/tab\/accounts'/);
+  assert.match(modulesSource, /key: 'pluginRoutes'[^\n]*path: '\/plugins\/tab\/routes'/);
+  assert.match(
+    usePluginPagesSource,
+    /path: getPluginsStandalonePagePath\(page\.pluginId, page\.pageId\)/,
+  );
   assert.match(mainLayoutSource, /usePluginPages\(\)/);
   assert.match(
     mainLayoutSource,
@@ -206,7 +225,7 @@ test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsBut
   assert.match(mainLayoutSource, /tab\.key\.startsWith\('page:'\)/);
   assert.match(
     mainLayoutSource,
-    /<PluginsButton\s+hasActiveTopTab=\{isPluginsPathInTopTabs\}\s+targetPath=\{getPluginsButtonTargetPath\(visibleTabs, pluginPages\)\}\s*\/>/,
+    /<PluginsButton\s+hasActiveTopTab=\{isPluginsPathInTopTabs\}\s+targetPath=\{getLastPluginsPath\(\)\}\s*\/>/,
   );
   assert.match(
     mainLayoutSource,
@@ -216,10 +235,37 @@ test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsBut
     mainLayoutSource,
     /isPluginsPathPinnedToTopTab\(location\.pathname, visibleTabs, pluginPages\)/,
   );
+  assert.match(mainLayoutSource, /isStandalonePluginsTabPath\(location\.pathname\)/);
+  assert.match(mainLayoutSource, /location\.pathname\.startsWith\('\/plugins\/tab\/page\/'\)/);
   assert.match(mainLayoutSource, /visibleTabs\.some\(isPluginPageTabKey\)/);
 
   assert.equal(zhLocale.settings.tabVisibility.pluginPageTabHint !== undefined, true);
   assert.equal(enLocale.settings.tabVisibility.pluginPageTabHint !== undefined, true);
+});
+
+test('standalone top-bar plugin tabs render without plugin-center chrome', () => {
+  // PluginsPage hides the sidebar/scrim in standalone mode and switches root
+  // padding per route kind; management mode keeps the existing sidebar.
+  assert.match(pluginsPageSource, /const isStandaloneTab = isStandalonePluginsTabPath\(location\.pathname\);/);
+  assert.match(pluginsPageSource, /\{isStandaloneTab \? null : \(/);
+  assert.match(pluginsPageSource, /styles\.pluginsPageStandalonePage/);
+  assert.match(pluginsPageSource, /styles\.pluginsPageStandaloneManage/);
+  assert.match(pluginsPageSource, /standalone=\{isStandaloneTab\}/);
+  assert.match(pluginsPageStylesSource, /\.pluginsPageStandalonePage\s*\{[^}]*padding: 0;/);
+  assert.match(
+    pluginsPageStylesSource,
+    /\.pluginsPageStandalonePage\s*\{[^}]*background: var\(--color-bg-container\);/,
+  );
+  assert.match(pluginsPageStylesSource, /\.pluginsPageStandaloneManage\s*\{[^}]*padding: 16px 24px 0;/);
+
+  // PluginPageFrame hides the whole top bar in standalone mode and drops the
+  // rounded card border so the iframe fills the viewport.
+  assert.match(pluginPageFrameSource, /standalone\?: boolean;/);
+  assert.match(pluginPageFrameSource, /standalone = false/);
+  assert.match(pluginPageFrameSource, /\{standalone \? null : \(/);
+  assert.match(pluginPageFrameSource, /standalone \? styles\.frameStandalone : ''/);
+  assert.match(pluginPageFrameStylesSource, /\.frameStandalone\s*\{[^}]*border: 0;/);
+  assert.match(pluginPageFrameStylesSource, /\.frameStandalone\s*\{[^}]*border-radius: 0;/);
 });
 
 test('Module Visibility exposes plugin shortcuts and pinned plugin pages on the left row', () => {
@@ -237,6 +283,14 @@ test('Module Visibility exposes plugin shortcuts and pinned plugin pages on the 
     /pluginPageSubTabs\.filter\(\(tab\) => visibleTabs\.includes\(tab\.key\)\)/,
   );
   assert.match(generalSettingsSource, /pluginPagePathByKey/);
+  assert.match(
+    generalSettingsSource,
+    /getPluginPageTabKey\(page\),\s*getPluginsCustomPagePath\(page\.pluginId, page\.pageId\)/,
+  );
+  assert.match(
+    generalSettingsSource,
+    /const handlePluginPageChipClick = \(key: string\) => \{\s*if \(!visibleTabs\.includes\('plugins'\)\)/,
+  );
   assert.match(generalSettingsSource, /buildCodingTabOrder\(\s*LEFT_TOGGLEABLE_TABS/);
   assert.match(
     generalSettingsSource,

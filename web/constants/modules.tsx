@@ -61,8 +61,8 @@ export const MODULES: Module[] = [
  * toggled in Settings -> Module Visibility like a regular CLI tab.
  */
 export const PLUGIN_SHORTCUT_SUB_TABS: SubTab[] = [
-  { key: 'pluginAccounts', labelKey: 'subModules.pluginAccounts', path: '/plugins/accounts' },
-  { key: 'pluginRoutes', labelKey: 'subModules.pluginRoutes', path: '/plugins/routes' },
+  { key: 'pluginAccounts', labelKey: 'subModules.pluginAccounts', path: '/plugins/tab/accounts' },
+  { key: 'pluginRoutes', labelKey: 'subModules.pluginRoutes', path: '/plugins/tab/routes' },
 ];
 
 export const SETTINGS_MODULE: Module = {

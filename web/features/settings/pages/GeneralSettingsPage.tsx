@@ -50,7 +50,11 @@ import { useRuntimeStore } from '@/stores/runtimeStore';
 import { AdminAccountSection } from '@/features/auth';
 import InlineNotice from '@/components/common/InlineNotice';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
-import { usePluginPages } from '@/features/coding/shared/plugins/usePluginPages';
+import {
+  getPluginPageTabKey,
+  usePluginPages,
+} from '@/features/coding/shared/plugins/usePluginPages';
+import { getPluginsCustomPagePath } from '@/features/coding/plugins';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
 import { BackupSettingsModal, ControlApiSettingsCard, PluginRestoreConflictModal, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
@@ -382,7 +386,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setRightToolbarOrder,
   } = useSettingsStore();
   const { subTabs: pluginCustomSubTabs } = usePluginCustomTabs();
-  const { subTabs: pluginPageSubTabs } = usePluginPages();
+  const { pages: pluginPages, subTabs: pluginPageSubTabs } = usePluginPages();
   const { capabilities } = useRuntimeStore();
 
   const isWindows = React.useMemo(() => platform() === 'windows', []);
@@ -1401,11 +1405,14 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   }, [pinnedPluginPageTabs, pluginAgentTabs, pluginCustomSubTabs]);
   const pluginPagePathByKey = React.useMemo(() => {
     const paths = new Map<string, string>();
-    for (const pageTab of pinnedPluginPageTabs) {
-      paths.set(pageTab.key, pageTab.path);
+    for (const page of pluginPages) {
+      paths.set(
+        getPluginPageTabKey(page),
+        getPluginsCustomPagePath(page.pluginId, page.pageId),
+      );
     }
     return paths;
-  }, [pinnedPluginPageTabs]);
+  }, [pluginPages]);
   const activePluginTabKeys = React.useMemo(
     () => [...pluginTabLabelByKey.keys()],
     [pluginTabLabelByKey],
@@ -1491,9 +1498,14 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     message.info(t('settings.tabVisibility.pluginsEntryHiddenHint'));
   };
 
-  // Pinned plugin pages are top-bar tabs, so the chip opens that page directly
-  // even when the right-side Plugins entry is hidden.
+  // Pinned plugin page chips open the plugin center page directly so the
+  // header's "show in top bar" switch is visible; when the right-side Plugins
+  // entry is hidden, warn instead of letting the route guard redirect away.
   const handlePluginPageChipClick = (key: string) => {
+    if (!visibleTabs.includes('plugins')) {
+      message.info(t('settings.tabVisibility.pluginsEntryHiddenHint'));
+      return;
+    }
     const pagePath = pluginPagePathByKey.get(key);
     if (pagePath) {
       navigate(pagePath);

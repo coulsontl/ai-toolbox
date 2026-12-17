@@ -5,7 +5,7 @@ import { listPluginPages, type RegisteredPluginPage } from '@/services';
 import type { SubTab } from '@/constants';
 import PluginPageGlyph from '@/features/coding/plugins/components/PluginPageGlyph';
 import { getPluginPageTitle } from '@/features/coding/plugins/utils/pluginFormatters';
-import { getPluginsCustomPagePath } from '@/features/coding/plugins/utils/pluginNavigation';
+import { getPluginsStandalonePagePath } from '@/features/coding/plugins/utils/pluginNavigation';
 import { buildPluginPageTabKey } from '@/utils/codingTabOrder';
 
 export { isPluginPageTabKey } from '@/utils/codingTabOrder';
@@ -95,7 +95,7 @@ export const usePluginPages = (): PluginPagesState => {
         title,
         size: 16,
       }),
-      path: getPluginsCustomPagePath(page.pluginId, page.pageId),
+      path: getPluginsStandalonePagePath(page.pluginId, page.pageId),
     };
   }), [i18n.language, pages]);
 

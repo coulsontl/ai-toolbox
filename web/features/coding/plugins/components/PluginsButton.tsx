@@ -23,8 +23,9 @@ const PluginsButton: React.FC<PluginsButtonProps> = ({
   const isActive = location.pathname.startsWith('/plugins') && !hasActiveTopTab;
 
   const handleClick = () => {
-    // Stay on the current plugins sub-route when already inside `/plugins`,
-    // and restore the last visited sub-route when returning from another tab.
+    // Stay on the current plugin-center sub-route when already inside the
+    // management view, and return to the last management sub-route from a
+    // standalone top-bar plugin tab or another module.
     if (isActive) {
       return;
     }

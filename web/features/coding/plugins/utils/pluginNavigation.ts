@@ -4,6 +4,12 @@ import { buildPluginPageTabKey } from '../../../../utils/codingTabOrder.ts';
 export const PLUGIN_ACCOUNTS_TAB_KEY = 'pluginAccounts';
 export const PLUGIN_ROUTES_TAB_KEY = 'pluginRoutes';
 
+/**
+ * Prefix of routes rendered as full standalone top-bar tabs (no plugin-center
+ * sidebar or page top bar). The management routes stay under `/plugins/*`.
+ */
+export const PLUGINS_STANDALONE_TAB_PREFIX = '/plugins/tab';
+
 export type PluginsPageTab =
   | 'installed'
   | 'accounts'
@@ -77,7 +83,6 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
 export const DEFAULT_PLUGINS_PATH = PLUGIN_TABS[0].path;
 
 let lastPluginsPath = DEFAULT_PLUGINS_PATH;
-let lastUnpinnedPluginsPath = DEFAULT_PLUGINS_PATH;
 
 const stripPathQuery = (pathWithSearch: string): string =>
   pathWithSearch.split(/[?#]/, 1)[0] ?? '';
@@ -85,61 +90,43 @@ const stripPathQuery = (pathWithSearch: string): string =>
 export const isPluginsPath = (pathname: string) =>
   pathname === '/plugins' || pathname.startsWith('/plugins/');
 
+export const isStandalonePluginsTabPath = (pathname: string): boolean =>
+  pathname === PLUGINS_STANDALONE_TAB_PREFIX
+  || pathname.startsWith(`${PLUGINS_STANDALONE_TAB_PREFIX}/`);
+
+/** Strip the `/tab` segment so standalone routes reuse the workspace parser. */
+const normalizePluginsRoutePathname = (pathname: string): string => {
+  if (!isStandalonePluginsTabPath(pathname)) {
+    return pathname;
+  }
+  const rest = pathname.slice(PLUGINS_STANDALONE_TAB_PREFIX.length);
+  return rest ? `/plugins${rest}` : '/plugins';
+};
+
 /**
- * Remember the last concrete `/plugins/...` sub-route visited in this session.
- *
- * `isPinnedToTopTab` lets the caller say whether a route is currently pinned
- * to the top tab bar. Routes that are not accounts/routes/plugin-page
- * candidates are always remembered as unpinned; candidates are remembered as
- * unpinned when the predicate says they are not pinned, so the top-bar Plugins
- * button can still return to them after they become a pinned top tab.
+ * Remember the last concrete plugin-center management sub-route visited in
+ * this session. Standalone top-bar routes (`/plugins/tab/*`) are ignored so
+ * the toolbar Plugins button always returns to the management workspace.
  */
-export const rememberLastPluginsPath = (
-  pathWithSearch: string,
-  isPinnedToTopTab?: (pathname: string) => boolean,
-) => {
+export const rememberLastPluginsPath = (pathWithSearch: string) => {
   const pathname = stripPathQuery(pathWithSearch);
-  if (pathname === '/plugins' || !pathname.startsWith('/plugins/')) {
+  if (
+    pathname === '/plugins'
+    || !pathname.startsWith('/plugins/')
+    || isStandalonePluginsTabPath(pathname)
+  ) {
     return;
   }
   lastPluginsPath = pathWithSearch;
-  const isPinned = isPinnedToTopTab
-    ? isPinnedToTopTab(pathname)
-    : resolvePluginTopTabKeyForPath(pathname) !== null;
-  if (!isPinned) {
-    lastUnpinnedPluginsPath = pathWithSearch;
-  }
 };
 
 export const getLastPluginsPath = () => lastPluginsPath;
 
-/**
- * Where the toolbar Plugins button should navigate. A route currently pinned
- * to the top tab bar owns the Plugins highlight, so the button falls back to
- * the last unpinned plugin route, then to the default installed tab.
- */
-export const getPluginsButtonTargetPath = (
-  visibleTabs: readonly string[],
-  pages?: readonly RegisteredPluginPage[],
-): string => {
-  if (!isStoredPluginsPathPinned(lastPluginsPath, visibleTabs, pages)) {
-    return lastPluginsPath;
-  }
-  if (!isStoredPluginsPathPinned(lastUnpinnedPluginsPath, visibleTabs, pages)) {
-    return lastUnpinnedPluginsPath;
-  }
-  return DEFAULT_PLUGINS_PATH;
-};
-
-const isStoredPluginsPathPinned = (
-  pathWithSearch: string,
-  visibleTabs: readonly string[],
-  pages?: readonly RegisteredPluginPage[],
-): boolean => isPluginsPathPinnedToTopTab(stripPathQuery(pathWithSearch), visibleTabs, pages);
+/** Where the toolbar Plugins button navigates: the last plugin-center sub-route. */
+export const getPluginsButtonTargetPath = () => getLastPluginsPath();
 
 export const resetPluginsNavigationHistoryForTest = () => {
   lastPluginsPath = DEFAULT_PLUGINS_PATH;
-  lastUnpinnedPluginsPath = DEFAULT_PLUGINS_PATH;
 };
 
 export const resolvePluginsTabFromPath = (pathname: string): PluginsPageTab => {
@@ -175,6 +162,22 @@ const PLUGINS_PAGE_PREFIX = '/plugins/page/';
 /** Deep-link to a plugin page; the page id is optional for a plugin's first page. */
 export const getPluginsCustomPagePath = (pluginId: string, pageId?: string | null) => {
   const basePath = `${PLUGINS_PAGE_PREFIX}${encodeURIComponent(pluginId)}`;
+  return pageId ? `${basePath}/${encodeURIComponent(pageId)}` : basePath;
+};
+
+const PLUGINS_STANDALONE_PAGE_PREFIX = `${PLUGINS_STANDALONE_TAB_PREFIX}/page/`;
+
+/** Standalone top-bar route for the accounts management view. */
+export const getPluginsStandaloneAccountsPath = () =>
+  `${PLUGINS_STANDALONE_TAB_PREFIX}/accounts`;
+
+/** Standalone top-bar route for the model routes management view. */
+export const getPluginsStandaloneRoutesPath = () =>
+  `${PLUGINS_STANDALONE_TAB_PREFIX}/routes`;
+
+/** Standalone top-bar route for one plugin page, optionally its first page. */
+export const getPluginsStandalonePagePath = (pluginId: string, pageId?: string | null) => {
+  const basePath = `${PLUGINS_STANDALONE_PAGE_PREFIX}${encodeURIComponent(pluginId)}`;
   return pageId ? `${basePath}/${encodeURIComponent(pageId)}` : basePath;
 };
 
@@ -215,8 +218,9 @@ const decodePathPart = (value: string): string => {
 
 /** Resolve any `/plugins/**` pathname to a management tab or a plugin page. */
 export const resolvePluginsRoute = (pathname: string): PluginsRoute => {
-  if (pathname.startsWith(PLUGINS_PAGE_PREFIX)) {
-    const rest = pathname.slice(PLUGINS_PAGE_PREFIX.length);
+  const normalizedPathname = normalizePluginsRoutePathname(pathname);
+  if (normalizedPathname.startsWith(PLUGINS_PAGE_PREFIX)) {
+    const rest = normalizedPathname.slice(PLUGINS_PAGE_PREFIX.length);
     const [rawPluginId = '', rawPageId = ''] = rest.split('/');
     if (rawPluginId) {
       return {
@@ -226,7 +230,7 @@ export const resolvePluginsRoute = (pathname: string): PluginsRoute => {
       };
     }
   }
-  return { kind: 'tab', tab: resolvePluginsTabFromPath(pathname) };
+  return { kind: 'tab', tab: resolvePluginsTabFromPath(normalizedPathname) };
 };
 
 /**
@@ -249,14 +253,19 @@ export const resolveMatchedPluginPage = (
 };
 
 /**
- * Resolve the top-bar tab key a `/plugins/*` pathname belongs to, or null when
- * the route is not one of the opt-in top-bar candidates.
+ * Resolve the top-bar tab key a `/plugins/tab/*` pathname belongs to, or null
+ * when the route is not a standalone top-bar candidate. Plugin-center
+ * management paths (`/plugins/accounts`, `/plugins/page/...`) always return
+ * null: they are owned by the toolbar Plugins button.
  */
 export const resolvePluginTopTabKeyForPath = (
   pathname: string,
   pages?: readonly RegisteredPluginPage[],
 ): string | null => {
   const normalizedPathname = stripPathQuery(pathname);
+  if (!isStandalonePluginsTabPath(normalizedPathname)) {
+    return null;
+  }
   const route = resolvePluginsRoute(normalizedPathname);
   if (route.kind === 'tab') {
     if (route.tab === 'accounts') {
