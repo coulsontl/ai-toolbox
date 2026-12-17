@@ -407,11 +407,19 @@ fn read_only_request_detail(
 
 /// A direct custom channel pointing at the mock upstream.
 fn create_test_custom_channel(db: &SqliteDbState, base_url: &str) -> String {
+    create_test_custom_channel_with_protocol(db, "openai-chat", base_url)
+}
+
+fn create_test_custom_channel_with_protocol(
+    db: &SqliteDbState,
+    protocol: &str,
+    base_url: &str,
+) -> String {
     custom_channels::create_custom_channel(
         db,
         custom_channels::CustomChannelCreateInput {
             name: "Custom Channel".to_string(),
-            protocol: "openai-chat".to_string(),
+            protocol: protocol.to_string(),
             base_url: base_url.to_string(),
             api_key: "sk-test-1234567890".to_string(),
             key_strategy: None,
@@ -498,6 +506,148 @@ fn spawn_mock_chat_upstream() -> (String, Arc<Mutex<String>>) {
         let _ = stream.flush();
     });
     (format!("http://{addr}"), captured)
+}
+
+type MockReply = (String, Vec<(String, String)>, String);
+
+const CHAT_COMPLETION_OK_BODY: &str = r#"{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"public-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+
+const ANTHROPIC_MESSAGE_OK_BODY: &str = r#"{"id":"msg_test","type":"message","role":"assistant","model":"vendor-model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+
+fn mock_reply(
+    status_line: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> MockReply {
+    (
+        status_line.to_string(),
+        headers
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect(),
+        body.to_string(),
+    )
+}
+
+/// Scripted local HTTP upstream that records every request it receives and
+/// repeats the last reply if more requests arrive.
+fn spawn_scripted_chat_upstream(
+    replies: Vec<MockReply>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    assert!(!replies.is_empty(), "at least one scripted reply is required");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let addr = listener.local_addr().expect("mock address");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    std::thread::spawn(move || {
+        let mut reply_index = 0_usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let mut header_end: Option<(usize, usize)> = None;
+            loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(_) => break,
+                };
+                request.extend_from_slice(&buffer[..read]);
+                if header_end.is_none() {
+                    if let Some(end) = header_end_index(&request) {
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.trim() == "content-length" {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        header_end = Some((end, length));
+                    }
+                }
+                if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
+                    break;
+                }
+            }
+            sink.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&request).to_string());
+            let (status_line, headers, body) =
+                &replies[reply_index.min(replies.len().saturating_sub(1))];
+            reply_index += 1;
+            let mut response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (name, value) in headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            response.push_str("\r\n");
+            response.push_str(body);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+fn send_direct_custom_channel_request(
+    context: &GatewayRuntimeContext,
+    channel_id: &str,
+) -> DebugHttpResponse {
+    let body = chat_body(json!({
+        "model": "public-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    let path = format!("/plugin/{channel_id}/v1/chat/completions");
+    let request = debug_request("POST", &path, &body);
+    crate::host::async_runtime::block_on(route_request(&request, context))
+}
+
+fn rate_limit_response(retry_after: Option<&str>, body: Value) -> DebugHttpResponse {
+    let mut response = json_response(
+        429,
+        "Too Many Requests",
+        body,
+        "test",
+        None,
+        "simulated upstream 429",
+    );
+    if let Some(retry_after) = retry_after {
+        response
+            .headers
+            .push(("Retry-After".to_string(), retry_after.to_string()));
+    }
+    response
+}
+
+fn streaming_chunk_response(chunks: Vec<Vec<u8>>) -> DebugHttpResponse {
+    let mut response = json_response(200, "OK", json!({}), "test", None, "simulated stream");
+    response.headers = vec![("Content-Type".to_string(), "text/event-stream".to_string())];
+    response.is_streaming = true;
+    response.body_stream = Some(Box::pin(futures_util::stream::iter(
+        chunks
+            .into_iter()
+            .map(Ok::<Vec<u8>, String>)
+            .collect::<Vec<_>>(),
+    )));
+    response
+}
+
+fn empty_non_stream_response() -> DebugHttpResponse {
+    let mut response = json_response(200, "OK", json!({}), "test", None, "simulated empty reply");
+    response.body = Vec::new();
+    response
 }
 
 fn insert_plugin_provider_record(
@@ -3468,4 +3618,787 @@ fn model_router_channel_resolve_failure_counts_as_attempt_and_marks_failover() {
         response.provider_attempts[0].error_category.as_deref(),
         Some("channel_resolve_failed")
     );
+}
+
+// ---- unified retry engine: model-router target retries ----------------------
+
+#[test]
+fn model_router_retries_the_same_target_before_failing_over() {
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        settings.per_provider_retry_count = 1;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+        // Direct `/plugin/model-router` borrows Kimi's conversion pipeline; its
+        // retry settings must come from the global defaults, not this override.
+        settings.app_configs.insert(
+            GatewayCliKey::Kimi,
+            AppProxyConfig {
+                per_provider_retry_count: Some(0),
+                max_retry_count: Some(0),
+                retry_interval_secs: Some(3600),
+                ..AppProxyConfig::default()
+            },
+        );
+    });
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Ok(gateway_backend_error_body())
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 2);
+    assert!(!response.failover, "a same-target retry is not a failover");
+    assert_eq!(response.provider_attempts.len(), 2);
+
+    let failed = &response.provider_attempts[0];
+    assert_eq!(failed.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(failed.status_code, Some(502));
+    assert!(!failed.success);
+    assert_eq!(failed.error_category.as_deref(), Some("upstream_5xx"));
+    assert_eq!(failed.attempt_count, 1);
+    assert_eq!(failed.total_attempt_count, 1);
+    assert_eq!(failed.retry_wait_ms, None);
+
+    let succeeded = &response.provider_attempts[1];
+    assert_eq!(succeeded.provider_id.as_deref(), Some("channel-a"));
+    assert!(succeeded.success);
+    assert_eq!(succeeded.status_code, Some(200));
+    assert_eq!(succeeded.attempt_count, 2);
+    assert_eq!(succeeded.total_attempt_count, 2);
+    assert_eq!(succeeded.retry_wait_ms, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn model_router_retry_budget_truncates_across_targets() {
+    let (_dir, db, context) = setup_with_settings(
+        vec![provider_row("channel-a"), provider_row("channel-b")],
+        |settings| {
+            settings.per_provider_retry_count = 5;
+            settings.max_retry_count = 1;
+            settings.retry_interval_secs = 0;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let called = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = called.clone();
+    let _guard =
+        install_test_sender(move |provider_id, _upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id);
+            Box::pin(async { Ok(gateway_backend_error_body()) })
+        });
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 502);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 2);
+    assert!(!response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(
+        *called.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-a".to_string()],
+        "max_retry_count=1 allows one same-target retry and stops before the second target"
+    );
+}
+
+#[test]
+fn model_router_non_final_429_fails_over_immediately() {
+    let (_dir, db, context) = setup_with_settings(
+        vec![provider_row("channel-a"), provider_row("channel-b")],
+        |settings| {
+            settings.per_provider_retry_count = 1;
+            settings.max_retry_count = 4;
+            settings.retry_interval_secs = 0;
+            settings.rate_limit_retry_budget_secs = 5;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(rate_limit_response(
+                        Some("5"),
+                        json!({"error": {"message": "rate limited"}}),
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()],
+        "a non-final 429 target must fail over without waiting"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a non-final 429 must not sleep before failing over"
+    );
+}
+
+#[test]
+fn model_router_final_target_waits_out_recoverable_429_within_budget() {
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        settings.per_provider_retry_count = 0;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+        settings.rate_limit_retry_budget_secs = 5;
+    });
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Ok(rate_limit_response(
+                        Some("1"),
+                        json!({"error": {"message": "limited"}}),
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 2);
+    assert!(!response.failover);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(response.provider_attempts[0].retry_wait_ms, None);
+    assert_eq!(response.provider_attempts[1].retry_wait_ms, Some(1000));
+}
+
+#[test]
+fn model_router_hard_quota_429_fails_over_without_waiting() {
+    let (_dir, db, context) = setup_with_settings(
+        vec![provider_row("channel-a"), provider_row("channel-b")],
+        |settings| {
+            settings.per_provider_retry_count = 1;
+            settings.max_retry_count = 4;
+            settings.retry_interval_secs = 0;
+            settings.rate_limit_retry_budget_secs = 5;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(rate_limit_response(
+                        Some("5"),
+                        json!({"error": {"code": "insufficient_quota", "message": "quota exhausted"}}),
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()]
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a hard-quota 429 must not wait before failing over"
+    );
+}
+
+#[test]
+fn model_router_hard_quota_429_returns_without_retry() {
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        settings.per_provider_retry_count = 2;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+        settings.rate_limit_retry_budget_secs = 5;
+    });
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |_provider_id, _upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(rate_limit_response(
+                    Some("5"),
+                    json!({"error": {"code": "insufficient_quota", "message": "quota exhausted"}}),
+                ))
+            })
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 429);
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert!(!response.failover);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("rate_limit")
+    );
+    assert!(
+        response.provider_attempts[0]
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("quota exhausted")
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn model_router_streaming_first_chunk_failure_fails_over() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(streaming_chunk_response(Vec::new()))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()]
+    );
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(response.provider_attempts[0].status_code, Some(502));
+    assert!(!response.provider_attempts[0].success);
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("timeout")
+    );
+    assert!(response.provider_attempts[1].success);
+}
+
+#[test]
+fn model_router_streaming_protocol_error_fails_over() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(streaming_chunk_response(vec![
+                        b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"},\"output\":[]}}\n\n"
+                            .to_vec(),
+                    ]))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()]
+    );
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(response.provider_attempts[0].status_code, Some(502));
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("upstream_bad_request")
+    );
+    assert!(response.provider_attempts[1].success);
+}
+
+#[test]
+fn model_router_empty_non_stream_response_fails_over() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a"), provider_row("channel-b")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target_with_id("target-a", "channel-a", 100, 0),
+            target_with_id("target-b", "channel-b", 100, 1),
+        ],
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(empty_non_stream_response())
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = send_chat(&context, None);
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.provider_id.as_deref(), Some("channel-b"));
+    assert_eq!(response.attempt_count, 2);
+    assert!(response.failover);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-b".to_string()]
+    );
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(response.provider_attempts[0].status_code, Some(502));
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("empty_response")
+    );
+    assert!(response.provider_attempts[1].success);
+}
+
+// ---- unified retry engine: model-router first in CLI takeover chain ---------
+
+fn anthropic_takeover_request(model: &str) -> DebugHttpRequest {
+    debug_request(
+        "POST",
+        "/anthropic/v1/messages",
+        &serde_json::to_vec(&json!({
+            "model": model,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("anthropic body"),
+    )
+}
+
+fn insert_custom_channel_takeover_provider(
+    db: &SqliteDbState,
+    cli: Cli,
+    name: &str,
+    sort_index: i64,
+    channel_id: &str,
+) {
+    insert_plugin_provider_record_with_meta(
+        db,
+        cli,
+        name,
+        sort_index,
+        channel_id,
+        custom_channels::CUSTOM_CHANNEL_PLUGIN_SPEC,
+        json!({"apiFormat": "anthropic_messages"}),
+    );
+}
+
+#[test]
+fn model_router_first_takeover_degrades_to_next_cli_provider_after_all_targets_fail() {
+    let (base_url, captured) =
+        spawn_scripted_chat_upstream(vec![mock_reply("200 OK", ANTHROPIC_MESSAGE_OK_BODY, &[])]);
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let channel_id = create_test_custom_channel_with_protocol(&db, "anthropic", &base_url);
+    insert_model_router_takeover_provider(&db);
+    insert_custom_channel_takeover_provider(&db, Cli::Claude, "Fallback custom", 1, &channel_id);
+    install_route(
+        &db,
+        "public-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let router_calls = Arc::new(AtomicUsize::new(0));
+    let counter = router_calls.clone();
+    let _guard = install_test_sender(move |_provider_id, _model, _protocol, _base_url| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(gateway_backend_error_body()) })
+    });
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(router_calls.load(Ordering::SeqCst), 1);
+    assert!(response.failover);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 2);
+    let failed = &response.provider_attempts[0];
+    assert_eq!(failed.provider_id.as_deref(), Some("channel-a"));
+    assert!(!failed.success);
+    assert_eq!(failed.status_code, Some(502));
+    assert_eq!(failed.total_attempt_count, 1);
+    let succeeded = &response.provider_attempts[1];
+    assert!(succeeded.success);
+    assert_eq!(succeeded.provider_name.as_deref(), Some("Fallback custom"));
+    assert_eq!(succeeded.status_code, Some(200));
+    assert_eq!(succeeded.total_attempt_count, 2);
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn model_router_first_takeover_shares_retry_budget_with_outer_fallback() {
+    let (base_url, _captured) =
+        spawn_scripted_chat_upstream(vec![mock_reply("200 OK", ANTHROPIC_MESSAGE_OK_BODY, &[])]);
+    let (_dir, db, context) = setup_with_settings(vec![provider_row("channel-a")], |settings| {
+        settings.per_provider_retry_count = 5;
+        settings.max_retry_count = 2;
+        settings.retry_interval_secs = 0;
+    });
+    let channel_id = create_test_custom_channel_with_protocol(&db, "anthropic", &base_url);
+    insert_model_router_takeover_provider(&db);
+    insert_custom_channel_takeover_provider(&db, Cli::Claude, "Fallback custom", 1, &channel_id);
+    install_route(
+        &db,
+        "public-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let router_calls = Arc::new(AtomicUsize::new(0));
+    let counter = router_calls.clone();
+    let _guard = install_test_sender(move |_provider_id, _model, _protocol, _base_url| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(gateway_backend_error_body()) })
+    });
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(response.status_code, 502);
+    assert_eq!(
+        router_calls.load(Ordering::SeqCst),
+        3,
+        "one initial attempt plus max_retry_count=2 retries"
+    );
+    assert_eq!(response.attempt_count, 3);
+    assert_eq!(response.provider_attempt_count, 3);
+    assert_eq!(response.provider_attempts.len(), 3);
+    assert_eq!(
+        _captured.lock().unwrap().len(),
+        0,
+        "the outer fallback must not be attempted after the shared retry budget is spent"
+    );
+}
+
+#[test]
+fn model_router_first_takeover_model_not_found_degrades_when_outer_candidate_exists() {
+    let (base_url, captured) =
+        spawn_scripted_chat_upstream(vec![mock_reply("200 OK", ANTHROPIC_MESSAGE_OK_BODY, &[])]);
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let channel_id = create_test_custom_channel_with_protocol(&db, "anthropic", &base_url);
+    insert_model_router_takeover_provider(&db);
+    insert_custom_channel_takeover_provider(&db, Cli::Claude, "Fallback custom", 1, &channel_id);
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert!(response.failover);
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert!(response.provider_attempts[0].success);
+    assert_eq!(
+        response.provider_attempts[0].provider_name.as_deref(),
+        Some("Fallback custom")
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn model_router_first_takeover_model_not_found_returns_404_when_only_candidate() {
+    let (_dir, db, context) = setup(Vec::new());
+    insert_model_router_takeover_provider(&db);
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(response.status_code, 404);
+    assert_eq!(response.error_category.as_deref(), Some("model_not_found"));
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(body["error"], "model_not_found");
+}
+
+#[test]
+fn model_router_last_takeover_preserves_prior_provider_attempts_on_early_failure() {
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "502 Bad Gateway",
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"upstream overloaded"}}"#,
+        &[],
+    )]);
+    let (_dir, db, context) = setup(Vec::new());
+    let channel_id = create_test_custom_channel_with_protocol(&db, "anthropic", &base_url);
+    insert_custom_channel_takeover_provider(&db, Cli::Claude, "Primary custom", 0, &channel_id);
+    insert_plugin_provider_record(
+        &db,
+        Cli::Claude,
+        "模型路由",
+        1,
+        "model-router",
+        "builtin:model-router",
+    );
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &anthropic_takeover_request("public-model"),
+        &context,
+    ));
+    assert_eq!(response.status_code, 404, "{:?}", response.body);
+    assert_eq!(response.error_category.as_deref(), Some("model_not_found"));
+    assert_eq!(response.attempt_count, 1);
+    assert!(response.failover);
+    assert_eq!(response.provider_attempts.len(), 1);
+    let failed = &response.provider_attempts[0];
+    assert_eq!(failed.provider_name.as_deref(), Some("Primary custom"));
+    assert_eq!(failed.status_code, Some(502));
+    assert!(!failed.success);
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+// ---- unified retry engine: direct single-channel plugin routes --------------
+
+#[test]
+fn direct_custom_channel_retries_same_provider_on_502() {
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply(
+            "502 Bad Gateway",
+            r#"{"error":{"message":"upstream overloaded"}}"#,
+            &[],
+        ),
+        mock_reply("200 OK", CHAT_COMPLETION_OK_BODY, &[]),
+    ]);
+    let (_dir, db, context) = setup_with_settings(Vec::new(), |settings| {
+        settings.per_provider_retry_count = 1;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+    });
+    let channel_id = create_test_custom_channel(&db, &base_url);
+
+    let response = send_direct_custom_channel_request(&context, &channel_id);
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 2);
+    assert!(!response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+
+    let failed = &response.provider_attempts[0];
+    assert_eq!(failed.status_code, Some(502));
+    assert!(!failed.success);
+    assert_eq!(failed.error_category.as_deref(), Some("upstream_5xx"));
+    assert_eq!(failed.attempt_count, 1);
+    assert_eq!(failed.total_attempt_count, 1);
+
+    let succeeded = &response.provider_attempts[1];
+    assert_eq!(succeeded.status_code, Some(200));
+    assert!(succeeded.success);
+    assert_eq!(succeeded.attempt_count, 2);
+    assert_eq!(succeeded.total_attempt_count, 2);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn direct_custom_channel_waits_out_recoverable_429_within_budget() {
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply(
+            "429 Too Many Requests",
+            r#"{"error":{"message":"rate limited"}}"#,
+            &[("Retry-After", "1")],
+        ),
+        mock_reply("200 OK", CHAT_COMPLETION_OK_BODY, &[]),
+    ]);
+    let (_dir, db, context) = setup_with_settings(Vec::new(), |settings| {
+        settings.per_provider_retry_count = 0;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+        settings.rate_limit_retry_budget_secs = 5;
+    });
+    let channel_id = create_test_custom_channel(&db, &base_url);
+
+    let response = send_direct_custom_channel_request(&context, &channel_id);
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 2);
+    assert!(!response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(response.provider_attempts[1].retry_wait_ms, Some(1000));
+    assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn direct_custom_channel_hard_quota_429_is_not_retried() {
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![mock_reply(
+        "429 Too Many Requests",
+        r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#,
+        &[("Retry-After", "1")],
+    )]);
+    let (_dir, db, context) = setup_with_settings(Vec::new(), |settings| {
+        settings.per_provider_retry_count = 2;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+        settings.rate_limit_retry_budget_secs = 5;
+    });
+    let channel_id = create_test_custom_channel(&db, &base_url);
+
+    let started = std::time::Instant::now();
+    let response = send_direct_custom_channel_request(&context, &channel_id);
+    assert_eq!(response.status_code, 429);
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert!(!response.failover);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("rate_limit")
+    );
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        1,
+        "a hard-quota 429 must not be retried"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn direct_custom_channel_ignores_borrowed_cli_app_config_overrides() {
+    let (base_url, captured) = spawn_scripted_chat_upstream(vec![
+        mock_reply(
+            "502 Bad Gateway",
+            r#"{"error":{"message":"upstream overloaded"}}"#,
+            &[],
+        ),
+        mock_reply("200 OK", CHAT_COMPLETION_OK_BODY, &[]),
+    ]);
+    let (_dir, db, context) = setup_with_settings(Vec::new(), |settings| {
+        settings.per_provider_retry_count = 1;
+        settings.max_retry_count = 4;
+        settings.retry_interval_secs = 0;
+        // `/plugin/<channel_id>/v1/chat/completions` borrows Kimi's pipeline.
+        // These per-CLI retry overrides must not reach the direct plugin route.
+        settings.app_configs.insert(
+            GatewayCliKey::Kimi,
+            AppProxyConfig {
+                per_provider_retry_count: Some(0),
+                max_retry_count: Some(0),
+                retry_interval_secs: Some(3600),
+                ..AppProxyConfig::default()
+            },
+        );
+    });
+    let channel_id = create_test_custom_channel(&db, &base_url);
+
+    let response = send_direct_custom_channel_request(&context, &channel_id);
+    assert_eq!(response.status_code, 200, "{:?}", response.body);
+    assert_eq!(response.attempt_count, 2);
+    assert_eq!(response.provider_attempt_count, 2);
+    assert_eq!(captured.lock().unwrap().len(), 2);
 }

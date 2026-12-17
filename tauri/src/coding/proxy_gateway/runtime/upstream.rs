@@ -61,9 +61,9 @@ use crate::coding::proxy_gateway::transformer::{
 };
 use crate::coding::proxy_gateway::types::{
     normalize_service_tier, service_tier_wire_value, CodexChatReasoningMeta,
-    GatewayAuxiliaryMetadata, GatewayCliKey, GatewayFailoverEvent, GatewayProviderAttempt,
-    GatewayProxyMode, GatewayStreamOutcome, ProviderGatewayMeta, ProviderModelHealthKey,
-    ProxyGatewaySettings,
+    EffectiveAppProxyConfig, GatewayAuxiliaryMetadata, GatewayCliKey, GatewayFailoverEvent,
+    GatewayProviderAttempt, GatewayProxyMode, GatewayStreamOutcome, ProviderGatewayMeta,
+    ProviderModelHealthKey, ProxyGatewaySettings,
 };
 use crate::coding::proxy_gateway::usage_parser::{
     flattened_flush_boundary, for_each_flattened_sse_field, from_response_body_with_provider_type,
@@ -3942,6 +3942,12 @@ fn apply_custom_channel_override(
 
 /// Send one already-resolved direct endpoint provider (Bun plugin or custom
 /// channel) and shape the reply like the direct plugin route expects.
+///
+/// A direct `/plugin/<provider_id>/...` route is a single-channel route, so it
+/// uses the same retry loop as one candidate in `forward_to_upstream`: same
+/// provider retries, 429 automatic wait budget, streaming first-chunk checks
+/// and success/empty response classification. Internal multi-account/multi-key
+/// rotation still happens first inside `send_upstream_request`.
 #[allow(clippy::too_many_arguments)]
 async fn send_resolved_endpoint_request(
     context: &GatewayRuntimeContext,
@@ -3954,69 +3960,402 @@ async fn send_resolved_endpoint_request(
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
+    live: Option<&super::live_requests::LiveRequestGuard>,
 ) -> DebugHttpResponse {
     let settings = context.settings_snapshot();
-    let app_config = settings.effective_app_config(route.cli_key);
+    let app_config = effective_app_config_for_route(&settings, route);
+    let retryable_status_codes =
+        crate::coding::proxy_gateway::retryable_status::retryable_status_code_set(
+            &settings.retryable_status_codes,
+        )
+        .unwrap_or_else(|_| {
+            crate::coding::proxy_gateway::retryable_status::default_retryable_status_codes()
+                .into_iter()
+                .collect()
+        });
     let upstream_response_snapshot_limit = settings
         .store_response_body
         .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
-    let result = send_upstream_request(
-        context,
-        request,
-        db,
-        route,
-        provider,
-        requested_model,
-        upstream_model_id,
-        UpstreamAttemptConfig {
-            thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
-            responses_encrypted_content_rectifier_enabled: settings
-                .responses_encrypted_content_rectifier_enabled,
-            thinking_budget_rectifier_enabled: settings.thinking_budget_rectifier_enabled,
-            cache_injection_enabled: settings.cache_injection_enabled,
-            codex_compaction_native_passthrough_enabled: settings
-                .codex_compaction_native_passthrough_enabled,
-            force_strip_responses_opaque_state: None,
-            non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
-            streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
-            upstream_response_snapshot_limit,
-            privacy: privacy,
-        },
-        middleware_state,
-        custom_channel_keys,
-    )
-    .await;
+    let mut attempt_count = 0_u32;
+    let mut retry_count = 0_u32;
+    let mut provider_retry_count = 0_u32;
+    let mut rate_limit_retry_count = 0_u32;
+    let mut next_attempt_retry_wait: Option<Duration> = None;
+    let mut force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError> = None;
+    let mut is_opaque_state_rectifier_retry = false;
+    let mut rate_limit_budget_remaining =
+        Duration::from_secs(settings.rate_limit_retry_budget_secs);
+    let mut provider_attempts: Vec<GatewayProviderAttempt> = Vec::new();
+    let mut last_failure_response: Option<DebugHttpResponse> = None;
 
-    match result {
-        Ok(mut response) => {
-            response.cli_key = Some(route.cli_key);
-            response.provider_id = Some(provider.id.clone());
-            response.provider_name = Some(provider.name.clone());
-            response.provider_type = provider.meta.provider_type.clone();
-            response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
-            response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
-            response.requested_model = Some(requested_model.to_string());
-            response.upstream_model_id = Some(upstream_model_id.to_string());
-            response.attempt_count = 1;
-            response.provider_attempt_count = 1;
-            response
+    loop {
+        if !is_opaque_state_rectifier_retry
+            && attempt_count > 0
+            && retry_count >= app_config.max_retry_count
+        {
+            break;
         }
-        Err(error) => {
-            if matches!(
-                error.kind,
-                GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
-            ) {
-                local_request_schema_failure_response(
-                    route,
-                    provider,
-                    requested_model,
-                    upstream_model_id,
-                    error,
-                    1,
-                    1,
-                    false,
-                )
-            } else {
+        let current_attempt_is_rectifier_retry =
+            std::mem::take(&mut is_opaque_state_rectifier_retry);
+        if !current_attempt_is_rectifier_retry {
+            attempt_count = attempt_count.saturating_add(1);
+            if attempt_count > 1 {
+                retry_count = retry_count.saturating_add(1);
+            }
+        }
+        let attempt_retry_wait = next_attempt_retry_wait.take();
+        let attempt_started_at = Utc::now();
+        let attempt_started = Instant::now();
+        if let Some(live) = live {
+            live.note_attempt_start(&provider.id, &provider.name, upstream_model_id, attempt_count);
+        }
+        let result = send_upstream_request(
+            context,
+            request,
+            db,
+            route,
+            provider,
+            requested_model,
+            upstream_model_id,
+            UpstreamAttemptConfig {
+                thinking_rectifier_enabled: settings.thinking_rectifier_enabled,
+                responses_encrypted_content_rectifier_enabled: settings
+                    .responses_encrypted_content_rectifier_enabled,
+                thinking_budget_rectifier_enabled: settings.thinking_budget_rectifier_enabled,
+                cache_injection_enabled: settings.cache_injection_enabled,
+                codex_compaction_native_passthrough_enabled: settings
+                    .codex_compaction_native_passthrough_enabled,
+                force_strip_responses_opaque_state: force_strip_responses_opaque_state.clone(),
+                non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
+                streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
+                upstream_response_snapshot_limit,
+                privacy,
+            },
+            middleware_state,
+            custom_channel_keys,
+        )
+        .await;
+
+        match result {
+            Ok(mut response) => {
+                response.cli_key = Some(route.cli_key);
+                response.provider_id = Some(provider.id.clone());
+                response.provider_name = Some(provider.name.clone());
+                response.provider_type = provider.meta.provider_type.clone();
+                response.cost_multiplier = Some(provider.meta.cost_multiplier.clone());
+                response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
+                response.requested_model = Some(requested_model.to_string());
+                response.upstream_model_id = Some(upstream_model_id.to_string());
+                response.attempt_count = attempt_count;
+                response.provider_attempt_count = provider_retry_count.saturating_add(1);
+                response.failover = false;
+
+                if response.is_streaming {
+                    match validate_streaming_first_chunk(
+                        &mut response,
+                        app_config.streaming_first_byte_timeout_secs,
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(error) => {
+                            let failure_kind = error.kind;
+                            let category = model_health::classify_failure(failure_kind).category;
+                            let is_2xx_sse_protocol_error = failure_kind
+                                == GatewayFailureKind::UpstreamBadRequest
+                                && error.message == FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE
+                                && (200..300).contains(&response.status_code)
+                                && response_is_sse_header_pairs(&response.headers);
+                            let mut unreadable_agent_task = false;
+                            if is_2xx_sse_protocol_error
+                                && settings.responses_encrypted_content_rectifier_enabled
+                                && provider.target_protocol == AiProtocol::OpenAiResponses
+                                && !route_is_openai_responses_compact(route)
+                            {
+                                if let Some(opaque_err) = error
+                                    .upstream_response_body
+                                    .as_deref()
+                                    .and_then(detect_responses_opaque_state_error_in_sse)
+                                    .filter(|opaque_err| {
+                                        opaque_state_retry_allows_request(
+                                            opaque_err,
+                                            response.upstream_request_body.as_deref(),
+                                        )
+                                    })
+                                    .map(|mut opaque_err| {
+                                        if ProviderBodyCompat::from_provider_meta(
+                                            Some(&provider.meta),
+                                            provider.target_protocol,
+                                        ) != Some(ProviderBodyCompat::CodexOfficial)
+                                        {
+                                            opaque_err.replace_compaction = true;
+                                        }
+                                        opaque_err
+                                    })
+                                {
+                                    if let Some(sent_body) =
+                                        response.upstream_request_body.as_deref()
+                                    {
+                                        if opaque_err.should_cache_cipher {
+                                            context
+                                                .side_stores
+                                                .remember_rejected_responses_ciphers(
+                                                    provider_config_identity(provider),
+                                                    sent_body,
+                                                    opaque_err
+                                                        .message
+                                                        .as_deref()
+                                                        .unwrap_or_default(),
+                                                );
+                                        }
+                                        if force_strip_responses_opaque_state.is_some() {
+                                            unreadable_agent_task =
+                                                current_input_is_encrypted_agent_task(sent_body);
+                                        } else {
+                                            match build_responses_encrypted_content_rectified_body(
+                                                sent_body,
+                                                &opaque_err,
+                                            ) {
+                                                Ok(Some(_)) => {
+                                                    force_strip_responses_opaque_state =
+                                                        Some(opaque_err.clone());
+                                                    is_opaque_state_rectifier_retry = true;
+                                                    if let Some(live) = live {
+                                                        live.note_retrying();
+                                                    }
+                                                    continue;
+                                                }
+                                                Ok(None) => {
+                                                    unreadable_agent_task =
+                                                        current_input_is_encrypted_agent_task(
+                                                            sent_body,
+                                                        );
+                                                }
+                                                Err(_) => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if unreadable_agent_task {
+                                let terminal = unreadable_agent_task_terminal_from_stream(
+                                    route,
+                                    provider,
+                                    response,
+                                    error.upstream_response_body.clone(),
+                                );
+                                provider_attempts.push(provider_attempt_log(
+                                    &terminal,
+                                    AttemptTiming::finish(
+                                        attempt_started_at,
+                                        attempt_started,
+                                        attempt_retry_wait,
+                                    ),
+                                    context,
+                                ));
+                                let mut terminal = terminal;
+                                terminal.provider_attempts = provider_attempts;
+                                return terminal;
+                            }
+                            let failure_response = streaming_first_chunk_failure_response(
+                                route,
+                                provider,
+                                requested_model,
+                                upstream_model_id,
+                                response,
+                                error,
+                                category,
+                                attempt_count,
+                                provider_retry_count.saturating_add(1),
+                                false,
+                            );
+                            provider_attempts.push(provider_attempt_log(
+                                &failure_response,
+                                AttemptTiming::finish(
+                                    attempt_started_at,
+                                    attempt_started,
+                                    attempt_retry_wait,
+                                ),
+                                context,
+                            ));
+                            last_failure_response = Some(failure_response);
+                            if can_retry_current_provider(
+                                failure_kind,
+                                provider_retry_count,
+                                app_config.per_provider_retry_count,
+                                retry_count,
+                                app_config.max_retry_count,
+                            ) {
+                                if let Some(live) = live {
+                                    live.note_retrying();
+                                }
+                                provider_retry_count = provider_retry_count.saturating_add(1);
+                                next_attempt_retry_wait =
+                                    wait_before_retry(app_config.retry_interval_secs).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if is_unreadable_agent_task_response(&response) {
+                    provider_attempts.push(provider_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                        context,
+                    ));
+                    response.provider_attempts = provider_attempts;
+                    return response;
+                }
+
+                if let Some(failure_kind) = classify_success_protocol_error(&response)
+                    .or_else(|| classify_empty_success_response(&response))
+                    .or_else(|| classify_status_failure(response.status_code))
+                {
+                    let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
+                        && response.status_code == 429;
+                    let hard_quota =
+                        is_rate_limit && is_hard_quota_rate_limit_response(&response);
+                    let retry_after = if is_rate_limit {
+                        retry_after_from_headers(&response.headers)
+                    } else {
+                        None
+                    };
+                    let category = model_health::classify_failure(failure_kind).category;
+                    if failure_kind == GatewayFailureKind::EmptyResponse {
+                        response = empty_success_failure_response(
+                            route,
+                            provider,
+                            requested_model,
+                            upstream_model_id,
+                            response,
+                            attempt_count,
+                            provider_retry_count.saturating_add(1),
+                            false,
+                        );
+                    }
+                    response.error_category = Some(category.to_string());
+                    if should_retry_status_or_kind(
+                        Some(response.status_code),
+                        failure_kind,
+                        &retryable_status_codes,
+                    ) {
+                        provider_attempts.push(provider_attempt_log(
+                            &response,
+                            AttemptTiming::finish(
+                                attempt_started_at,
+                                attempt_started,
+                                attempt_retry_wait,
+                            ),
+                            context,
+                        ));
+                        last_failure_response = Some(response);
+                        let explicit_retry_allowed = !hard_quota
+                            && can_retry_current_provider(
+                                failure_kind,
+                                provider_retry_count,
+                                app_config.per_provider_retry_count,
+                                retry_count,
+                                app_config.max_retry_count,
+                            );
+                        if explicit_retry_allowed {
+                            if is_rate_limit && rate_limit_budget_remaining > Duration::ZERO {
+                                if let Some(wait) = rate_limit_retry_wait(
+                                    retry_after,
+                                    rate_limit_retry_count.saturating_add(1),
+                                    app_config.retry_interval_secs,
+                                    rate_limit_budget_remaining,
+                                ) {
+                                    rate_limit_retry_count =
+                                        rate_limit_retry_count.saturating_add(1);
+                                    provider_retry_count = provider_retry_count.saturating_add(1);
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
+                                    tokio::time::sleep(wait).await;
+                                    rate_limit_budget_remaining =
+                                        rate_limit_budget_remaining.saturating_sub(wait);
+                                    next_attempt_retry_wait = Some(wait);
+                                    continue;
+                                }
+                            } else {
+                                if let Some(live) = live {
+                                    live.note_retrying();
+                                }
+                                provider_retry_count = provider_retry_count.saturating_add(1);
+                                next_attempt_retry_wait =
+                                    wait_before_retry(app_config.retry_interval_secs).await;
+                                continue;
+                            }
+                        } else if is_rate_limit
+                            && !hard_quota
+                            && rate_limit_budget_remaining > Duration::ZERO
+                            && retry_count < app_config.max_retry_count
+                        {
+                            if let Some(wait) = rate_limit_retry_wait(
+                                retry_after,
+                                rate_limit_retry_count.saturating_add(1),
+                                app_config.retry_interval_secs,
+                                rate_limit_budget_remaining,
+                            ) {
+                                rate_limit_retry_count = rate_limit_retry_count.saturating_add(1);
+                                provider_retry_count = provider_retry_count.saturating_add(1);
+                                if let Some(live) = live {
+                                    live.note_retrying();
+                                }
+                                tokio::time::sleep(wait).await;
+                                rate_limit_budget_remaining =
+                                    rate_limit_budget_remaining.saturating_sub(wait);
+                                next_attempt_retry_wait = Some(wait);
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    provider_attempts.push(provider_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                        context,
+                    ));
+                    response.provider_attempts = provider_attempts;
+                    return response;
+                }
+
+                provider_attempts.push(provider_attempt_log(
+                    &response,
+                    AttemptTiming::finish(attempt_started_at, attempt_started, attempt_retry_wait),
+                    context,
+                ));
+                response.provider_attempts = provider_attempts;
+                return response;
+            }
+            Err(error) => {
+                if matches!(
+                    error.kind,
+                    GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
+                ) {
+                    let mut response = local_request_schema_failure_response(
+                        route,
+                        provider,
+                        requested_model,
+                        upstream_model_id,
+                        error,
+                        attempt_count,
+                        provider_retry_count.saturating_add(1),
+                        false,
+                    );
+                    response.provider_attempts = provider_attempts;
+                    return response;
+                }
                 let category = model_health::classify_failure(error.kind).category;
                 let mut response = json_response(
                     502,
@@ -4039,12 +4378,61 @@ async fn send_resolved_endpoint_request(
                 response.upstream_response_body = error.upstream_response_body;
                 response.upstream_response_body_bytes = error.upstream_response_body_bytes;
                 response.error_category = Some(category.to_string());
-                response.attempt_count = 1;
-                response.provider_attempt_count = 1;
-                response
+                response.attempt_count = attempt_count;
+                response.provider_attempt_count = provider_retry_count.saturating_add(1);
+                response.failover = false;
+                provider_attempts.push(provider_attempt_log(
+                    &response,
+                    AttemptTiming::finish(attempt_started_at, attempt_started, attempt_retry_wait),
+                    context,
+                ));
+                last_failure_response = Some(response);
+                if can_retry_current_provider(
+                    error.kind,
+                    provider_retry_count,
+                    app_config.per_provider_retry_count,
+                    retry_count,
+                    app_config.max_retry_count,
+                ) {
+                    if let Some(live) = live {
+                        live.note_retrying();
+                    }
+                    provider_retry_count = provider_retry_count.saturating_add(1);
+                    next_attempt_retry_wait =
+                        wait_before_retry(app_config.retry_interval_secs).await;
+                    continue;
+                }
+                break;
             }
         }
     }
+
+    if let Some(mut response) = last_failure_response {
+        response.provider_attempts = provider_attempts;
+        response.failover = false;
+        return response;
+    }
+
+    let mut response = json_response(
+        502,
+        "Bad Gateway",
+        json!({
+            "error": "upstream_forward_failed",
+            "message": "Direct plugin forwarding exhausted its retry budget before any attempt.",
+        }),
+        route.route_name,
+        None,
+        "plugin upstream forwarding failed before a response was available",
+    );
+    response.cli_key = Some(route.cli_key);
+    response.provider_id = Some(provider.id.clone());
+    response.provider_name = Some(provider.name.clone());
+    response.requested_model = Some(requested_model.to_string());
+    response.upstream_model_id = Some(upstream_model_id.to_string());
+    response.attempt_count = attempt_count;
+    response.provider_attempt_count = provider_retry_count.saturating_add(1);
+    response.provider_attempts = provider_attempts;
+    response
 }
 
 /// Forward one `/plugin/<provider_id>` inference request. The provider is
@@ -4105,7 +4493,9 @@ async fn forward_plugin_inference(
     // The built-in model router fans the request out over its enabled route
     // targets; there is no single Bun-hosted endpoint to resolve here.
     if is_model_router_provider(&plugin_route.provider_id, None) {
-        let response = forward_model_router_targets(
+        let settings = context.settings_snapshot();
+        let mut retry_state = RequestRetryState::new(settings.rate_limit_retry_budget_secs);
+        let outcome = forward_model_router_targets(
             request,
             db,
             context,
@@ -4115,8 +4505,18 @@ async fn forward_plugin_inference(
             None,
             auth_key,
             live,
+            &mut retry_state,
+            false,
+            options.disable_health_mutation,
+            options.provider_override_id.is_some(),
         )
         .await;
+        save_health_registry_if_needed(context, retry_state.health_changed);
+        let response = match outcome {
+            ModelRouterOutcome::Served(response)
+            | ModelRouterOutcome::TerminalFailure(response)
+            | ModelRouterOutcome::ContinueFailover(response) => response,
+        };
         return finish_plugin_inference_response(
             context,
             request,
@@ -4204,9 +4604,6 @@ async fn forward_plugin_inference(
             .upstream_model_id
             .clone()
             .unwrap_or_else(|| requested_model.clone());
-        if let Some(live) = live {
-            live.note_attempt_start(&provider.id, &provider.name, &upstream_model_id, 1);
-        }
         let response = send_resolved_endpoint_request(
             context,
             request,
@@ -4218,6 +4615,7 @@ async fn forward_plugin_inference(
             privacy.as_ref(),
             &middleware_state,
             Some(&custom_channel_keys),
+            live,
         )
         .await;
         return finish_plugin_inference_response(
@@ -4334,9 +4732,6 @@ async fn forward_plugin_inference(
         .upstream_model_id
         .clone()
         .unwrap_or_else(|| requested_model.clone());
-    if let Some(live) = live {
-        live.note_attempt_start(&provider.id, &provider.name, &upstream_model_id, 1);
-    }
     let response = send_resolved_endpoint_request(
         context,
         request,
@@ -4348,6 +4743,7 @@ async fn forward_plugin_inference(
         privacy.as_ref(),
         &middleware_state,
         None,
+        live,
     )
     .await;
     finish_plugin_inference_response(
@@ -4554,6 +4950,68 @@ fn model_router_not_found_response(
     response
 }
 
+/// Router-level early failures that carry a meaningful HTTP status may degrade
+/// to the next outer CLI candidate when the status is retryable. Router-synthesized
+/// "could not serve right now" failures always degrade. Deterministic local
+/// failures stay terminal.
+fn attach_prior_retry_state(
+    mut response: DebugHttpResponse,
+    retry_state: &RequestRetryState,
+) -> DebugHttpResponse {
+    if !retry_state.provider_attempts.is_empty()
+        || retry_state.attempt_count > 0
+        || retry_state.attempted_provider_count > 0
+    {
+        response.provider_attempts = retry_state.provider_attempts.clone();
+        response.attempt_count = retry_state.attempt_count;
+        response.failover = true;
+    }
+    response
+}
+
+fn model_router_error_outcome(
+    response: DebugHttpResponse,
+    retryable_status_codes: &std::collections::BTreeSet<u16>,
+) -> ModelRouterOutcome {
+    let code = response.error_category.as_deref();
+    if code == Some("model_not_found") {
+        if response.status_code == 404 && retryable_status_codes.contains(&404) {
+            return ModelRouterOutcome::ContinueFailover(response);
+        }
+        return ModelRouterOutcome::TerminalFailure(response);
+    }
+    if matches!(
+        code,
+        Some("model_router_no_matching_targets") | Some("model_router_targets_unavailable")
+    ) {
+        return ModelRouterOutcome::ContinueFailover(response);
+    }
+    ModelRouterOutcome::TerminalFailure(response)
+}
+
+fn model_router_attempt_log(
+    response: &DebugHttpResponse,
+    timing: AttemptTiming,
+    context: &GatewayRuntimeContext,
+    sticky_hit: Option<bool>,
+) -> GatewayProviderAttempt {
+    GatewayProviderAttempt {
+        provider_id: response.provider_id.clone(),
+        provider_name: response.provider_name.clone(),
+        upstream_model_id: response.upstream_model_id.clone(),
+        status_code: Some(response.status_code),
+        success: (200..400).contains(&response.status_code) && response.error_category.is_none(),
+        error_category: response.error_category.clone(),
+        error_message: extract_attempt_error_summary(response, context),
+        attempt_count: response.provider_attempt_count.max(1),
+        total_attempt_count: response.attempt_count.max(1),
+        started_at: Some(timing.started_at),
+        duration_ms: Some(timing.duration_ms),
+        retry_wait_ms: timing.retry_wait_ms,
+        sticky_hit,
+    }
+}
+
 /// Expand one request over the route's channel chain: sticky preference
 /// first, then priority layers under the effective load-balancer strategy,
 /// falling through to the next channel whenever an attempt fails.
@@ -4563,6 +5021,10 @@ fn model_router_not_found_response(
 /// takeover provider's `cost_multiplier` / `pricing_model_source` / tier
 /// multipliers must be inherited explicitly. Direct `/plugin/model-router`
 /// routes pass `None` and use the per-CLI app-config defaults.
+///
+/// `retry_state` is shared with the outer CLI failover loop: attempt/retry
+/// counters, the per-request 429 wait budget, provider attempts and the last
+/// failure survive across model-router targets and outer candidates.
 #[allow(clippy::too_many_arguments)]
 async fn forward_model_router_targets(
     request: &DebugHttpRequest,
@@ -4574,7 +5036,22 @@ async fn forward_model_router_targets(
     billing_meta: Option<&ProviderGatewayMeta>,
     auth_key: Option<&AuthenticatedApiKey>,
     live: Option<&super::live_requests::LiveRequestGuard>,
-) -> DebugHttpResponse {
+    retry_state: &mut RequestRetryState,
+    has_outer_candidates: bool,
+    disable_health_mutation: bool,
+    is_connectivity_test: bool,
+) -> ModelRouterOutcome {
+    let settings = context.settings_snapshot();
+    let app_config = effective_app_config_for_route(&settings, route);
+    let retryable_status_codes =
+        crate::coding::proxy_gateway::retryable_status::retryable_status_code_set(
+            &settings.retryable_status_codes,
+        )
+        .unwrap_or_else(|_| {
+            crate::coding::proxy_gateway::retryable_status::default_retryable_status_codes()
+                .into_iter()
+                .collect()
+        });
     let requested_model = extract_requested_model(request, route)
         .map(|model| model.trim().to_string())
         .unwrap_or_default();
@@ -4587,39 +5064,79 @@ async fn forward_model_router_targets(
         Ok(Some(record)) if record.enabled => record,
         // An exact route that exists but is disabled stays authoritative: the
         // `[1m]` fallback only applies when no exact route exists at all.
-        Ok(Some(_)) => return model_router_not_found_response(route, &requested_model),
+        Ok(Some(_)) => {
+            return model_router_error_outcome(
+                attach_prior_retry_state(
+                    model_router_not_found_response(route, &requested_model),
+                    retry_state,
+                ),
+                &retryable_status_codes,
+            )
+        }
         Ok(None) => {
             let stripped_model = strip_one_m_context_marker(&requested_model);
             if stripped_model == requested_model.as_str() || stripped_model.trim().is_empty() {
-                return model_router_not_found_response(route, &requested_model);
+                return model_router_error_outcome(
+                    attach_prior_retry_state(
+                        model_router_not_found_response(route, &requested_model),
+                        retry_state,
+                    ),
+                    &retryable_status_codes,
+                );
             }
             match model_router::get_model_route_by_model_id(db, stripped_model) {
                 Ok(Some(record)) if record.enabled => record,
-                Ok(_) => return model_router_not_found_response(route, &requested_model),
+                Ok(_) => {
+                    return model_router_error_outcome(
+                        attach_prior_retry_state(
+                            model_router_not_found_response(route, &requested_model),
+                            retry_state,
+                        ),
+                        &retryable_status_codes,
+                    )
+                }
                 Err(error) => {
-                    return plugin_failure_response(route, 502, "model_router_unavailable", &error)
+                    return ModelRouterOutcome::TerminalFailure(attach_prior_retry_state(
+                        plugin_failure_response(route, 502, "model_router_unavailable", &error),
+                        retry_state,
+                    ))
                 }
             }
         }
         Err(error) => {
-            return plugin_failure_response(route, 502, "model_router_unavailable", &error)
+            return ModelRouterOutcome::TerminalFailure(attach_prior_retry_state(
+                plugin_failure_response(route, 502, "model_router_unavailable", &error),
+                retry_state,
+            ))
         }
     };
     if !route_record.targets.iter().any(|target| target.enabled) {
-        return model_router_not_found_response(route, &requested_model);
+        return model_router_error_outcome(
+            attach_prior_retry_state(
+                model_router_not_found_response(route, &requested_model),
+                retry_state,
+            ),
+            &retryable_status_codes,
+        );
     }
     let Some(manager) = context.plugin_manager.as_ref() else {
-        return plugin_failure_response(
-            route,
-            503,
-            "plugin_runtime_missing",
-            "The plugin runtime is not available in this build session.",
-        );
+        return ModelRouterOutcome::TerminalFailure(attach_prior_retry_state(
+            plugin_failure_response(
+                route,
+                503,
+                "plugin_runtime_missing",
+                "The plugin runtime is not available in this build session.",
+            ),
+            retry_state,
+        ));
     };
     let policy = match manager.settings() {
         Ok(settings) => ModelRouterPolicy::from_settings(&settings),
         Err(error) => {
-            return plugin_failure_response(route, 500, "plugin_settings_unavailable", &error)
+            return ModelRouterOutcome::TerminalFailure(attach_prior_retry_state(
+                plugin_failure_response(route, 500, "plugin_settings_unavailable", &error),
+                retry_state,
+            ))
         }
     };
     refresh_health_registry(context);
@@ -4663,24 +5180,32 @@ async fn forward_model_router_targets(
     );
     if targets.is_empty() {
         if any_enabled_matches_conditions && auth_key.is_some() {
-            return plugin_failure_response(
-                route,
-                403,
-                "api_key_channel_forbidden",
-                "This API key is not allowed to use any channel of this model route.",
-            );
+            return ModelRouterOutcome::TerminalFailure(attach_prior_retry_state(
+                plugin_failure_response(
+                    route,
+                    403,
+                    "api_key_channel_forbidden",
+                    "This API key is not allowed to use any channel of this model route.",
+                ),
+                retry_state,
+            ));
         }
         if route_record.targets.iter().any(|target| target.enabled) {
-            return plugin_failure_response(
-                route,
-                503,
-                "model_router_no_matching_targets",
-                "No model route channel matched the configured conditions for this request.",
+            return model_router_error_outcome(
+                attach_prior_retry_state(
+                    plugin_failure_response(
+                        route,
+                        503,
+                        "model_router_no_matching_targets",
+                        "No model route channel matched the configured conditions for this request.",
+                    ),
+                    retry_state,
+                ),
+                &retryable_status_codes,
             );
         }
     }
 
-    let settings = context.settings_snapshot();
     // Inherit the owning provider's billing metadata; fall back to the per-CLI
     // app-config defaults when the route is a direct `/plugin/model-router` hit.
     let cost_multiplier = billing_meta
@@ -4703,27 +5228,21 @@ async fn forward_model_router_targets(
         response.fast_cost_multiplier = fast_cost_multiplier.clone();
         response.ultrafast_cost_multiplier = ultrafast_cost_multiplier.clone();
     };
-    let retryable_status_codes =
-        crate::coding::proxy_gateway::retryable_status::retryable_status_code_set(
-            &settings.retryable_status_codes,
-        )
-        .unwrap_or_else(|_| {
-            crate::coding::proxy_gateway::retryable_status::default_retryable_status_codes()
-                .into_iter()
-                .collect()
-        });
     let upstream_response_snapshot_limit = settings
         .store_response_body
         .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
     let raw_request_path = request.path.split('?').next().unwrap_or_default();
     let wants_count_tokens = raw_request_path.ends_with("/count_tokens");
 
-    let mut attempt_count = 0_u32;
-    let mut provider_attempts: Vec<GatewayProviderAttempt> = Vec::new();
-    let mut last_failure_response: Option<DebugHttpResponse> = None;
-    let mut last_failure_provider: Option<(String, Option<String>)> = None;
+    let target_count = targets.len();
     let mut unsupported_count_tokens: Option<(String, AiProtocol)> = None;
-    for selected in targets {
+    let mut last_failure_response: Option<DebugHttpResponse> = None;
+    'targets: for (target_index, selected) in targets.into_iter().enumerate() {
+        let is_final_candidate =
+            !has_outer_candidates && is_last_candidate(target_index, target_count);
+        if retry_state.attempt_count > 0 && retry_state.retry_count >= app_config.max_retry_count {
+            break 'targets;
+        }
         let target = selected.target;
         let sticky_hit = selected.sticky_hit.then_some(true);
         let plugin_spec = target.plugin_spec.trim();
@@ -4742,8 +5261,15 @@ async fn forward_model_router_targets(
         {
             Ok(endpoint) => endpoint,
             Err(error) => {
-                attempt_count += 1;
-                manager.model_router().record_failure(&target.id);
+                retry_state.attempt_count = retry_state.attempt_count.saturating_add(1);
+                if retry_state.attempt_count > 1 {
+                    retry_state.retry_count = retry_state.retry_count.saturating_add(1);
+                }
+                retry_state.attempted_provider_count =
+                    retry_state.attempted_provider_count.saturating_add(1);
+                if !disable_health_mutation {
+                    manager.model_router().record_failure(&target.id);
+                }
                 let error_message = sanitize_attempt_error_text(context, &error);
                 log::warn!(
                     "Model route target '{}' (channel '{}', model '{}') failed to resolve its channel: {}",
@@ -4752,7 +5278,7 @@ async fn forward_model_router_targets(
                     target.target_model,
                     error_message,
                 );
-                provider_attempts.push(GatewayProviderAttempt {
+                retry_state.provider_attempts.push(GatewayProviderAttempt {
                     provider_id: Some(target.provider_id.clone()),
                     provider_name: None,
                     upstream_model_id: Some(target.target_model.clone()),
@@ -4761,13 +5287,13 @@ async fn forward_model_router_targets(
                     error_category: Some("channel_resolve_failed".to_string()),
                     error_message: Some(error_message),
                     attempt_count: 1,
-                    total_attempt_count: attempt_count,
+                    total_attempt_count: retry_state.attempt_count,
                     started_at: Some(resolve_started_at),
                     duration_ms: Some(duration_millis(resolve_started.elapsed())),
                     retry_wait_ms: None,
                     sticky_hit,
                 });
-                last_failure_provider = Some((target.provider_id.clone(), None));
+                retry_state.last_failure_provider = Some((target.provider_id.clone(), None));
                 if let Some(live) = live {
                     live.note_retrying();
                 }
@@ -4845,219 +5371,567 @@ async fn forward_model_router_targets(
             continue;
         }
         let health_key = model_router_health_key(route, &target);
-        attempt_count += 1;
-        if let Some(live) = live {
-            live.note_attempt_start(
-                &provider.id,
-                &provider.name,
+        retry_state.attempted_provider_count =
+            retry_state.attempted_provider_count.saturating_add(1);
+        let mut provider_retry_count = 0_u32;
+        let mut rate_limit_retry_count = 0_u32;
+        let mut next_attempt_retry_wait: Option<Duration> = None;
+        let mut force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError> = None;
+        let mut is_opaque_state_rectifier_retry = false;
+        loop {
+            if !is_opaque_state_rectifier_retry
+                && retry_state.attempt_count > 0
+                && retry_state.retry_count >= app_config.max_retry_count
+            {
+                break 'targets;
+            }
+            let current_attempt_is_rectifier_retry =
+                std::mem::take(&mut is_opaque_state_rectifier_retry);
+            if !current_attempt_is_rectifier_retry {
+                retry_state.attempt_count = retry_state.attempt_count.saturating_add(1);
+                if retry_state.attempt_count > 1 {
+                    retry_state.retry_count = retry_state.retry_count.saturating_add(1);
+                }
+            }
+            let attempt_retry_wait = next_attempt_retry_wait.take();
+            let attempt_started_at = Utc::now();
+            let attempt_started = Instant::now();
+            if let Some(live) = live {
+                live.note_attempt_start(
+                    &provider.id,
+                    &provider.name,
+                    &upstream_model_id,
+                    retry_state.attempt_count,
+                );
+            }
+            manager.model_router().record_attempt(&target.id);
+            let result = send_model_router_target_request(
+                context,
+                request,
+                db,
+                route,
+                &mut provider,
+                &requested_model,
                 &upstream_model_id,
-                attempt_count,
-            );
-        }
-        manager.model_router().record_attempt(&target.id);
-        let attempt_started_at = Utc::now();
-        let attempt_started = Instant::now();
-        let result = send_model_router_target_request(
-            context,
-            request,
-            db,
-            route,
-            &mut provider,
-            &requested_model,
-            &upstream_model_id,
-            &settings,
-            upstream_response_snapshot_limit,
-            privacy,
-            middleware_state,
-            custom_channel_keys.as_ref(),
-        )
-        .await;
-        match result {
-            Ok(mut response) => {
-                response.cli_key = Some(route.cli_key);
-                response.provider_id = Some(provider.id.clone());
-                response.provider_name = Some(provider.name.clone());
-                response.provider_type = provider.meta.provider_type.clone();
-                apply_billing_meta(&mut response);
-                // Keep the client's original spelling (`[1m]` included) so the
-                // Anthropic response rewrite echoes what Claude Code asked for.
-                response.requested_model = Some(requested_model.clone());
-                response.upstream_model_id = Some(upstream_model_id.clone());
-                response.attempt_count = attempt_count;
-                response.provider_attempt_count = 1;
-                response.failover = attempt_count > 1;
-                let timing = AttemptTiming::finish(attempt_started_at, attempt_started, None);
-                if let Some(failure_kind) = classify_status_failure(response.status_code) {
-                    let category = model_health::classify_failure(failure_kind).category;
-                    response.error_category = Some(category.to_string());
-                    manager.model_router().record_failure(&target.id);
-                    let changed = record_health_failure(context, &health_key, failure_kind);
-                    save_health_registry_if_needed(context, changed);
-                    let error_message = extract_attempt_error_summary(&response, context);
-                    provider_attempts.push(GatewayProviderAttempt {
-                        provider_id: Some(provider.id.clone()),
-                        provider_name: Some(provider.name.clone()),
-                        upstream_model_id: Some(upstream_model_id.clone()),
-                        status_code: Some(response.status_code),
-                        success: false,
-                        error_category: response.error_category.clone(),
-                        error_message: error_message.clone(),
-                        attempt_count: 1,
-                        total_attempt_count: attempt_count,
-                        started_at: Some(timing.started_at),
-                        duration_ms: Some(timing.duration_ms),
-                        retry_wait_ms: timing.retry_wait_ms,
-                        sticky_hit,
-                    });
-                    if should_retry_status_or_kind(
-                        Some(response.status_code),
-                        failure_kind,
-                        &retryable_status_codes,
-                    ) {
-                        log::warn!(
-                            "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed with status {} ({}): {}",
-                            route_record.model_id,
-                            target.id,
-                            provider.id,
-                            provider.name,
-                            upstream_model_id,
-                            response.status_code,
-                            category,
-                            error_message.as_deref().unwrap_or("no upstream error message"),
+                &settings,
+                upstream_response_snapshot_limit,
+                privacy,
+                middleware_state,
+                custom_channel_keys.as_ref(),
+                force_strip_responses_opaque_state.clone(),
+            )
+            .await;
+            match result {
+                Ok(mut response) => {
+                    response.cli_key = Some(route.cli_key);
+                    response.provider_id = Some(provider.id.clone());
+                    response.provider_name = Some(provider.name.clone());
+                    response.provider_type = provider.meta.provider_type.clone();
+                    apply_billing_meta(&mut response);
+                    // Keep the client's original spelling (`[1m]` included) so the
+                    // Anthropic response rewrite echoes what Claude Code asked for.
+                    response.requested_model = Some(requested_model.clone());
+                    response.upstream_model_id = Some(upstream_model_id.clone());
+                    response.attempt_count = retry_state.attempt_count;
+                    response.provider_attempt_count = provider_retry_count.saturating_add(1);
+                    response.failover = retry_state.attempted_provider_count > 1;
+
+                    if response.is_streaming {
+                        match validate_streaming_first_chunk(
+                            &mut response,
+                            app_config.streaming_first_byte_timeout_secs,
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(error) => {
+                                let failure_kind = error.kind;
+                                let category =
+                                    model_health::classify_failure(failure_kind).category;
+                                // A protocol failure envelope is a valid HTTP/SSE delivery
+                                // from the selected upstream, not evidence that its model is
+                                // unhealthy. Keep the failure response/category unchanged,
+                                // but do not let repeated 2xx SSE envelopes cool the model.
+                                let is_2xx_sse_protocol_error = failure_kind
+                                    == GatewayFailureKind::UpstreamBadRequest
+                                    && error.message == FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE
+                                    && (200..300).contains(&response.status_code)
+                                    && response_is_sse_header_pairs(&response.headers);
+                                let mut unreadable_agent_task = false;
+                                if is_2xx_sse_protocol_error
+                                    && settings.responses_encrypted_content_rectifier_enabled
+                                    && provider.target_protocol == AiProtocol::OpenAiResponses
+                                    && !route_is_openai_responses_compact(route)
+                                {
+                                    if let Some(opaque_err) = error
+                                        .upstream_response_body
+                                        .as_deref()
+                                        .and_then(detect_responses_opaque_state_error_in_sse)
+                                        .filter(|opaque_err| {
+                                            opaque_state_retry_allows_request(
+                                                opaque_err,
+                                                response.upstream_request_body.as_deref(),
+                                            )
+                                        })
+                                        .map(|mut opaque_err| {
+                                            if ProviderBodyCompat::from_provider_meta(
+                                                Some(&provider.meta),
+                                                provider.target_protocol,
+                                            ) != Some(ProviderBodyCompat::CodexOfficial)
+                                            {
+                                                opaque_err.replace_compaction = true;
+                                            }
+                                            opaque_err
+                                        })
+                                    {
+                                        if let Some(sent_body) =
+                                            response.upstream_request_body.as_deref()
+                                        {
+                                            if opaque_err.should_cache_cipher {
+                                                context
+                                                    .side_stores
+                                                    .remember_rejected_responses_ciphers(
+                                                        provider_config_identity(&provider),
+                                                        sent_body,
+                                                        opaque_err
+                                                            .message
+                                                            .as_deref()
+                                                            .unwrap_or_default(),
+                                                    );
+                                            }
+                                            if force_strip_responses_opaque_state.is_some() {
+                                                unreadable_agent_task =
+                                                    current_input_is_encrypted_agent_task(
+                                                        sent_body,
+                                                    );
+                                            } else {
+                                                match build_responses_encrypted_content_rectified_body(
+                                                    sent_body,
+                                                    &opaque_err,
+                                                ) {
+                                                    Ok(Some(_)) => {
+                                                        force_strip_responses_opaque_state =
+                                                            Some(opaque_err.clone());
+                                                        is_opaque_state_rectifier_retry = true;
+                                                        if let Some(live) = live {
+                                                            live.note_retrying();
+                                                        }
+                                                        continue;
+                                                    }
+                                                    Ok(None) => {
+                                                        unreadable_agent_task =
+                                                            current_input_is_encrypted_agent_task(
+                                                                sent_body,
+                                                            );
+                                                    }
+                                                    Err(_) => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if unreadable_agent_task {
+                                    let mut terminal =
+                                        unreadable_agent_task_terminal_from_stream(
+                                            route,
+                                            &provider,
+                                            response,
+                                            error.upstream_response_body.clone(),
+                                        );
+                                    apply_billing_meta(&mut terminal);
+                                    retry_state.provider_attempts.push(model_router_attempt_log(
+                                        &terminal,
+                                        AttemptTiming::finish(
+                                            attempt_started_at,
+                                            attempt_started,
+                                            attempt_retry_wait,
+                                        ),
+                                        context,
+                                        sticky_hit,
+                                    ));
+                                    terminal.provider_attempts =
+                                        retry_state.provider_attempts.clone();
+                                    return ModelRouterOutcome::TerminalFailure(terminal);
+                                }
+                                if !is_2xx_sse_protocol_error && !disable_health_mutation {
+                                    manager.model_router().record_failure(&target.id);
+                                    retry_state.health_changed |=
+                                        record_health_failure(context, &health_key, failure_kind);
+                                }
+                                let mut failure_response = streaming_first_chunk_failure_response(
+                                    route,
+                                    &provider,
+                                    &requested_model,
+                                    &upstream_model_id,
+                                    response,
+                                    error,
+                                    category,
+                                    retry_state.attempt_count,
+                                    provider_retry_count.saturating_add(1),
+                                    retry_state.attempted_provider_count > 1,
+                                );
+                                apply_billing_meta(&mut failure_response);
+                                let error_message =
+                                    extract_attempt_error_summary(&failure_response, context);
+                                retry_state.provider_attempts.push(model_router_attempt_log(
+                                    &failure_response,
+                                    AttemptTiming::finish(
+                                        attempt_started_at,
+                                        attempt_started,
+                                        attempt_retry_wait,
+                                    ),
+                                    context,
+                                    sticky_hit,
+                                ));
+                                log::warn!(
+                                    "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed before first streaming chunk ({}): {}",
+                                    route_record.model_id,
+                                    target.id,
+                                    provider.id,
+                                    provider.name,
+                                    upstream_model_id,
+                                    category,
+                                    error_message
+                                        .as_deref()
+                                        .unwrap_or("no upstream error message"),
+                                );
+                                last_failure_response = Some(failure_response);
+                                retry_state.last_failure_provider =
+                                    Some((provider.id.clone(), Some(provider.name.clone())));
+                                if can_retry_current_provider(
+                                    failure_kind,
+                                    provider_retry_count,
+                                    app_config.per_provider_retry_count,
+                                    retry_state.retry_count,
+                                    app_config.max_retry_count,
+                                ) {
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
+                                    provider_retry_count =
+                                        provider_retry_count.saturating_add(1);
+                                    next_attempt_retry_wait =
+                                        wait_before_retry(app_config.retry_interval_secs).await;
+                                    continue;
+                                }
+                                if let Some(live) = live {
+                                    live.note_retrying();
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if is_unreadable_agent_task_response(&response) {
+                        retry_state.provider_attempts.push(model_router_attempt_log(
+                            &response,
+                            AttemptTiming::finish(
+                                attempt_started_at,
+                                attempt_started,
+                                attempt_retry_wait,
+                            ),
+                            context,
+                            sticky_hit,
+                        ));
+                        response.provider_attempts = retry_state.provider_attempts.clone();
+                        return ModelRouterOutcome::TerminalFailure(response);
+                    }
+
+                    if let Some(failure_kind) = classify_success_protocol_error(&response)
+                        .or_else(|| classify_empty_success_response(&response))
+                        .or_else(|| classify_status_failure(response.status_code))
+                    {
+                        // 429 facts must be read before `response` moves into the
+                        // failure envelope or `last_failure_response`.
+                        let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
+                            && response.status_code == 429;
+                        let hard_quota =
+                            is_rate_limit && is_hard_quota_rate_limit_response(&response);
+                        let retry_after = if is_rate_limit {
+                            retry_after_from_headers(&response.headers)
+                        } else {
+                            None
+                        };
+                        let category = model_health::classify_failure(failure_kind).category;
+                        if failure_kind == GatewayFailureKind::EmptyResponse {
+                            response = empty_success_failure_response(
+                                route,
+                                &provider,
+                                &requested_model,
+                                &upstream_model_id,
+                                response,
+                                retry_state.attempt_count,
+                                provider_retry_count.saturating_add(1),
+                                retry_state.attempted_provider_count > 1,
+                            );
+                            apply_billing_meta(&mut response);
+                        }
+                        response.error_category = Some(category.to_string());
+                        if !disable_health_mutation {
+                            manager.model_router().record_failure(&target.id);
+                            retry_state.health_changed |=
+                                record_health_failure(context, &health_key, failure_kind);
+                        }
+                        if should_retry_status_or_kind(
+                            Some(response.status_code),
+                            failure_kind,
+                            &retryable_status_codes,
+                        ) {
+                            let error_message =
+                                extract_attempt_error_summary(&response, context);
+                            retry_state.provider_attempts.push(model_router_attempt_log(
+                                &response,
+                                AttemptTiming::finish(
+                                    attempt_started_at,
+                                    attempt_started,
+                                    attempt_retry_wait,
+                                ),
+                                context,
+                                sticky_hit,
+                            ));
+                            log::warn!(
+                                "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed with status {} ({}): {}",
+                                route_record.model_id,
+                                target.id,
+                                provider.id,
+                                provider.name,
+                                upstream_model_id,
+                                response.status_code,
+                                category,
+                                error_message
+                                    .as_deref()
+                                    .unwrap_or("no upstream error message"),
+                            );
+                            last_failure_response = Some(response);
+                            retry_state.last_failure_provider =
+                                Some((provider.id.clone(), Some(provider.name.clone())));
+                            // A hard quota 429 cannot recover on this target:
+                            // skip both the explicit retry and the automatic
+                            // wait, then let the normal failover path run.
+                            let explicit_retry_allowed = !hard_quota
+                                && can_retry_current_provider(
+                                    failure_kind,
+                                    provider_retry_count,
+                                    app_config.per_provider_retry_count,
+                                    retry_state.retry_count,
+                                    app_config.max_retry_count,
+                                );
+                            if explicit_retry_allowed {
+                                if is_rate_limit
+                                    && retry_state.rate_limit_budget_remaining > Duration::ZERO
+                                {
+                                    // Budget enabled: failover candidates move
+                                    // on immediately; only the final candidate
+                                    // may wait. A wait that does not fit the
+                                    // remaining budget abandons this retry
+                                    // instead of truncating it.
+                                    if is_final_candidate {
+                                        if let Some(wait) = rate_limit_retry_wait(
+                                            retry_after,
+                                            rate_limit_retry_count.saturating_add(1),
+                                            app_config.retry_interval_secs,
+                                            retry_state.rate_limit_budget_remaining,
+                                        ) {
+                                            rate_limit_retry_count =
+                                                rate_limit_retry_count.saturating_add(1);
+                                            provider_retry_count =
+                                                provider_retry_count.saturating_add(1);
+                                            if let Some(live) = live {
+                                                live.note_retrying();
+                                            }
+                                            tokio::time::sleep(wait).await;
+                                            retry_state.rate_limit_budget_remaining =
+                                                retry_state
+                                                    .rate_limit_budget_remaining
+                                                    .saturating_sub(wait);
+                                            next_attempt_retry_wait = Some(wait);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    // Budget disabled: keep the legacy fixed
+                                    // explicit retry interval on any candidate.
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
+                                    provider_retry_count =
+                                        provider_retry_count.saturating_add(1);
+                                    next_attempt_retry_wait =
+                                        wait_before_retry(app_config.retry_interval_secs).await;
+                                    continue;
+                                }
+                            } else if is_rate_limit
+                                && !hard_quota
+                                && is_final_candidate
+                                && !is_connectivity_test
+                                && retry_state.rate_limit_budget_remaining > Duration::ZERO
+                                && retry_state.retry_count < app_config.max_retry_count
+                            {
+                                if let Some(wait) = rate_limit_retry_wait(
+                                    retry_after,
+                                    rate_limit_retry_count.saturating_add(1),
+                                    app_config.retry_interval_secs,
+                                    retry_state.rate_limit_budget_remaining,
+                                ) {
+                                    rate_limit_retry_count =
+                                        rate_limit_retry_count.saturating_add(1);
+                                    provider_retry_count =
+                                        provider_retry_count.saturating_add(1);
+                                    if let Some(live) = live {
+                                        live.note_retrying();
+                                    }
+                                    tokio::time::sleep(wait).await;
+                                    retry_state.rate_limit_budget_remaining =
+                                        retry_state
+                                            .rate_limit_budget_remaining
+                                            .saturating_sub(wait);
+                                    next_attempt_retry_wait = Some(wait);
+                                    continue;
+                                }
+                            }
+                            if let Some(live) = live {
+                                live.note_retrying();
+                            }
+                            break;
+                        }
+                        retry_state.provider_attempts.push(model_router_attempt_log(
+                            &response,
+                            AttemptTiming::finish(
+                                attempt_started_at,
+                                attempt_started,
+                                attempt_retry_wait,
+                            ),
+                            context,
+                            sticky_hit,
+                        ));
+                        response.provider_attempts = retry_state.provider_attempts.clone();
+                        return ModelRouterOutcome::TerminalFailure(response);
+                    }
+
+                    if !disable_health_mutation {
+                        manager.model_router().record_success(
+                            session_key.as_deref(),
+                            &route_record.model_id,
+                            &target.id,
+                            policy.sticky_ttl(),
                         );
-                        last_failure_provider =
-                            Some((provider.id.clone(), Some(provider.name.clone())));
-                        last_failure_response = Some(response);
+                        retry_state.health_changed |= record_health_success(context, &health_key);
+                    }
+                    if response.failover {
+                        emit_failover_event(
+                            context,
+                            route.cli_key,
+                            retry_state.last_failure_provider.clone(),
+                            &response,
+                        );
+                    }
+                    retry_state.provider_attempts.push(model_router_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                        context,
+                        sticky_hit,
+                    ));
+                    response.provider_attempts = retry_state.provider_attempts.clone();
+                    return ModelRouterOutcome::Served(response);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
+                    ) =>
+                {
+                    let mut response = local_request_schema_failure_response(
+                        route,
+                        &provider,
+                        &requested_model,
+                        &upstream_model_id,
+                        error,
+                        retry_state.attempt_count,
+                        provider_retry_count.saturating_add(1),
+                        retry_state.attempted_provider_count > 1,
+                    );
+                    retry_state.provider_attempts.push(model_router_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                        context,
+                        sticky_hit,
+                    ));
+                    response.provider_attempts = retry_state.provider_attempts.clone();
+                    return ModelRouterOutcome::TerminalFailure(response);
+                }
+                Err(error) => {
+                    let failure_kind = error.kind;
+                    let category = model_health::classify_failure(failure_kind).category;
+                    if !disable_health_mutation {
+                        manager.model_router().record_failure(&target.id);
+                        retry_state.health_changed |=
+                            record_health_failure(context, &health_key, failure_kind);
+                    }
+                    let mut response = model_router_transport_failure_response(
+                        route,
+                        &provider,
+                        &requested_model,
+                        &upstream_model_id,
+                        error,
+                        category,
+                    );
+                    apply_billing_meta(&mut response);
+                    response.attempt_count = retry_state.attempt_count;
+                    response.provider_attempt_count = provider_retry_count.saturating_add(1);
+                    response.failover = retry_state.attempted_provider_count > 1;
+                    let error_message = extract_attempt_error_summary(&response, context);
+                    retry_state.provider_attempts.push(model_router_attempt_log(
+                        &response,
+                        AttemptTiming::finish(
+                            attempt_started_at,
+                            attempt_started,
+                            attempt_retry_wait,
+                        ),
+                        context,
+                        sticky_hit,
+                    ));
+                    log::warn!(
+                        "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed before a response was available ({}): {}",
+                        route_record.model_id,
+                        target.id,
+                        provider.id,
+                        provider.name,
+                        upstream_model_id,
+                        category,
+                        error_message
+                            .as_deref()
+                            .unwrap_or("no upstream error message"),
+                    );
+                    last_failure_response = Some(response);
+                    retry_state.last_failure_provider =
+                        Some((provider.id.clone(), Some(provider.name.clone())));
+                    if can_retry_current_provider(
+                        failure_kind,
+                        provider_retry_count,
+                        app_config.per_provider_retry_count,
+                        retry_state.retry_count,
+                        app_config.max_retry_count,
+                    ) {
                         if let Some(live) = live {
                             live.note_retrying();
                         }
+                        provider_retry_count = provider_retry_count.saturating_add(1);
+                        next_attempt_retry_wait =
+                            wait_before_retry(app_config.retry_interval_secs).await;
                         continue;
                     }
-                    response.provider_attempts = provider_attempts;
-                    return response;
-                }
-                manager.model_router().record_success(
-                    session_key.as_deref(),
-                    &route_record.model_id,
-                    &target.id,
-                    policy.sticky_ttl(),
-                );
-                let changed = record_health_success(context, &health_key);
-                save_health_registry_if_needed(context, changed);
-                emit_failover_event(
-                    context,
-                    route.cli_key,
-                    last_failure_provider.clone(),
-                    &response,
-                );
-                provider_attempts.push(GatewayProviderAttempt {
-                    provider_id: Some(provider.id.clone()),
-                    provider_name: Some(provider.name.clone()),
-                    upstream_model_id: Some(upstream_model_id.clone()),
-                    status_code: Some(response.status_code),
-                    success: true,
-                    error_category: None,
-                    error_message: None,
-                    attempt_count: 1,
-                    total_attempt_count: attempt_count,
-                    started_at: Some(timing.started_at),
-                    duration_ms: Some(timing.duration_ms),
-                    retry_wait_ms: timing.retry_wait_ms,
-                    sticky_hit,
-                });
-                response.provider_attempts = provider_attempts;
-                return response;
-            }
-            Err(error)
-                if matches!(
-                    error.kind,
-                    GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
-                ) =>
-            {
-                let category = if error.message.starts_with("privacy_") {
-                    "privacy_request_blocked"
-                } else {
-                    "request_schema"
-                };
-                let error_message = sanitize_attempt_error_text(context, &error.message);
-                let timing = AttemptTiming::finish(attempt_started_at, attempt_started, None);
-                provider_attempts.push(GatewayProviderAttempt {
-                    provider_id: Some(provider.id.clone()),
-                    provider_name: Some(provider.name.clone()),
-                    upstream_model_id: Some(upstream_model_id.clone()),
-                    status_code: Some(400),
-                    success: false,
-                    error_category: Some(category.to_string()),
-                    error_message: Some(error_message),
-                    attempt_count: 1,
-                    total_attempt_count: attempt_count,
-                    started_at: Some(timing.started_at),
-                    duration_ms: Some(timing.duration_ms),
-                    retry_wait_ms: timing.retry_wait_ms,
-                    sticky_hit,
-                });
-                let mut response = local_request_schema_failure_response(
-                    route,
-                    &provider,
-                    &requested_model,
-                    &upstream_model_id,
-                    error,
-                    attempt_count,
-                    1,
-                    attempt_count > 1,
-                );
-                response.provider_attempts = provider_attempts;
-                return response;
-            }
-            Err(error) => {
-                manager.model_router().record_failure(&target.id);
-                let changed = record_health_failure(context, &health_key, error.kind);
-                save_health_registry_if_needed(context, changed);
-                let category = model_health::classify_failure(error.kind).category;
-                let raw_message = error
-                    .upstream_response_body
-                    .as_deref()
-                    .and_then(|body| serde_json::from_slice::<Value>(body).ok())
-                    .and_then(|value| json_error_message(&value))
-                    .unwrap_or_else(|| error.message.clone());
-                let error_message = sanitize_attempt_error_text(context, &raw_message);
-                let timing = AttemptTiming::finish(attempt_started_at, attempt_started, None);
-                provider_attempts.push(GatewayProviderAttempt {
-                    provider_id: Some(provider.id.clone()),
-                    provider_name: Some(provider.name.clone()),
-                    upstream_model_id: Some(upstream_model_id.clone()),
-                    status_code: Some(502),
-                    success: false,
-                    error_category: Some(category.to_string()),
-                    error_message: Some(error_message.clone()),
-                    attempt_count: 1,
-                    total_attempt_count: attempt_count,
-                    started_at: Some(timing.started_at),
-                    duration_ms: Some(timing.duration_ms),
-                    retry_wait_ms: timing.retry_wait_ms,
-                    sticky_hit,
-                });
-                log::warn!(
-                    "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed before a response was available ({}): {}",
-                    route_record.model_id,
-                    target.id,
-                    provider.id,
-                    provider.name,
-                    upstream_model_id,
-                    category,
-                    error_message,
-                );
-                last_failure_provider = Some((provider.id.clone(), Some(provider.name.clone())));
-                last_failure_response = Some(model_router_transport_failure_response(
-                    route,
-                    &provider,
-                    &requested_model,
-                    &upstream_model_id,
-                    error,
-                    category,
-                ));
-                if let Some(live) = live {
-                    live.note_retrying();
+                    if let Some(live) = live {
+                        live.note_retrying();
+                    }
+                    break;
                 }
             }
         }
@@ -5065,14 +5939,16 @@ async fn forward_model_router_targets(
 
     if let Some(mut response) = last_failure_response {
         response.requested_model = Some(requested_model.clone());
-        response.attempt_count = attempt_count;
-        response.provider_attempt_count = 1;
-        response.failover = attempt_count > 1;
+        response.attempt_count = retry_state.attempt_count;
+        if response.provider_attempt_count == 0 {
+            response.provider_attempt_count = 1;
+        }
+        response.failover = retry_state.attempted_provider_count > 1;
         // The response already carries the metadata from the failure path;
         // re-applying keeps the final return explicit.
         apply_billing_meta(&mut response);
-        response.provider_attempts = provider_attempts;
-        return response;
+        response.provider_attempts = retry_state.provider_attempts.clone();
+        return ModelRouterOutcome::ContinueFailover(response);
     }
 
     let mut response = if let Some((provider_id, protocol)) = unsupported_count_tokens {
@@ -5094,14 +5970,18 @@ async fn forward_model_router_targets(
             "No model route channel could be resolved for this request",
         )
     };
-    if !provider_attempts.is_empty() {
+    if !retry_state.provider_attempts.is_empty() {
         response.requested_model = Some(requested_model.clone());
-        response.attempt_count = attempt_count;
+        response.attempt_count = retry_state.attempt_count;
         response.provider_attempt_count = 1;
-        response.failover = attempt_count > 1;
-        response.provider_attempts = provider_attempts;
+        response.failover = retry_state.attempted_provider_count > 1;
+        response.provider_attempts = retry_state.provider_attempts.clone();
     }
-    response
+    if response.error_category.as_deref() == Some("unsupported_endpoint") {
+        ModelRouterOutcome::TerminalFailure(response)
+    } else {
+        ModelRouterOutcome::ContinueFailover(response)
+    }
 }
 
 /// Send one already-resolved model route attempt. Tests replace the transport
@@ -5120,6 +6000,7 @@ async fn send_model_router_target_request(
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
+    force_strip_responses_opaque_state: Option<ResponsesEncryptedContentError>,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     #[cfg(test)]
     if let Some(sender) = MODEL_ROUTER_TEST_SENDER.with(|slot| slot.borrow().clone()) {
@@ -5134,7 +6015,7 @@ async fn send_model_router_target_request(
         .await
         .map_err(|(message, kind)| GatewayForwardError::new(message, kind));
     }
-    let app_config = settings.effective_app_config(route.cli_key);
+    let app_config = effective_app_config_for_route(settings, route);
     send_upstream_request(
         context,
         request,
@@ -5151,7 +6032,7 @@ async fn send_model_router_target_request(
             cache_injection_enabled: settings.cache_injection_enabled,
             codex_compaction_native_passthrough_enabled: settings
                 .codex_compaction_native_passthrough_enabled,
-            force_strip_responses_opaque_state: None,
+            force_strip_responses_opaque_state,
             non_streaming_timeout_secs: app_config.non_streaming_timeout_secs,
             streaming_idle_timeout_secs: app_config.streaming_idle_timeout_secs,
             upstream_response_snapshot_limit,
@@ -6862,6 +7743,54 @@ impl AttemptTiming {
     }
 }
 
+/// Timeout/retry configuration for one route. Direct plugin routes borrow a
+/// native CLI pipeline only for protocol conversion, so they use the global
+/// defaults instead of that borrowed CLI's per-app override.
+fn effective_app_config_for_route(
+    settings: &ProxyGatewaySettings,
+    route: &GatewayRoute,
+) -> EffectiveAppProxyConfig {
+    if route.plugin_provider_id.is_some() {
+        settings.global_app_config()
+    } else {
+        settings.effective_app_config(route.cli_key)
+    }
+}
+
+/// Request-scoped retry bookkeeping shared across outer CLI failover
+/// candidates, model-router targets and direct single-channel retries.
+struct RequestRetryState {
+    attempt_count: u32,
+    retry_count: u32,
+    attempted_provider_count: u32,
+    rate_limit_budget_remaining: Duration,
+    provider_attempts: Vec<GatewayProviderAttempt>,
+    last_failure_response: Option<DebugHttpResponse>,
+    last_failure_provider: Option<(String, Option<String>)>,
+    health_changed: bool,
+}
+
+impl RequestRetryState {
+    fn new(rate_limit_retry_budget_secs: u64) -> Self {
+        Self {
+            attempt_count: 0,
+            retry_count: 0,
+            attempted_provider_count: 0,
+            rate_limit_budget_remaining: Duration::from_secs(rate_limit_retry_budget_secs),
+            provider_attempts: Vec::new(),
+            last_failure_response: None,
+            last_failure_provider: None,
+            health_changed: false,
+        }
+    }
+}
+
+enum ModelRouterOutcome {
+    Served(DebugHttpResponse),
+    TerminalFailure(DebugHttpResponse),
+    ContinueFailover(DebugHttpResponse),
+}
+
 async fn forward_to_upstream(
     request: &DebugHttpRequest,
     db: &SqliteDbState,
@@ -6981,31 +7910,6 @@ async fn forward_to_upstream(
             .is_some_and(|selection| selection.mode == GatewayProxyMode::Single);
     let mut providers = provider_candidates.providers;
 
-    // A model-router takeover is itself a routing layer: delegate to its
-    // sticky / load-balancer / failover chain instead of treating it as one
-    // plugin channel. The remaining candidates behind it are that chain's
-    // targets, not additional providers.
-    if aggregate_selection.is_none()
-        && providers
-            .first()
-            .is_some_and(is_model_router_upstream_provider)
-    {
-        // Takeover routes are authenticated by the CLI's own local manifest;
-        // plugin API keys never apply to them.
-        return forward_model_router_targets(
-            request,
-            db,
-            context,
-            route,
-            privacy,
-            middleware_state,
-            Some(&providers[0].meta),
-            None,
-            live,
-        )
-        .await;
-    }
-
     // Aggregate routing is shared with the Responses WebSocket transport so
     // HTTP requests use the persisted slug table, bare-name ambiguity policy,
     // and candidate ordering shared by this request pipeline.
@@ -7082,18 +7986,11 @@ async fn forward_to_upstream(
         });
     // Per-request budget for the automatic 429 wait-and-retry. Only actual
     // sleeps consume it, and it never resets when the candidate changes.
-    let mut rate_limit_budget_remaining =
-        Duration::from_secs(settings.rate_limit_retry_budget_secs);
+    let mut retry_state = RequestRetryState::new(settings.rate_limit_retry_budget_secs);
     let upstream_response_snapshot_limit = settings
         .store_response_body
         .then(|| settings.log_max_body_size_kb.saturating_mul(1024) as usize);
     refresh_health_registry(context);
-    let mut health_changed = false;
-    let mut attempt_count = 0_u32;
-    let mut retry_count = 0_u32;
-    let mut attempted_provider_count = 0_u32;
-    let mut last_failure_response = None;
-    let mut provider_attempts = Vec::new();
     let mut skipped_by_health = Vec::new();
     let mut skipped_by_declaration = Vec::new();
     // The single-provider shortcut below means "this deployment has one
@@ -7129,17 +8026,16 @@ async fn forward_to_upstream(
         let current_is_last_candidate = is_last_candidate(candidate_index, candidate_count);
         // A model-router candidate is a routing layer, not a Bun-hosted plugin
         // channel: sending the literal "model-router" provider id to the
-        // plugin host could never resolve. The first-position case returns
-        // above; this branch covers failover reaching a router that sits later
-        // in the chain, and skips the health/catalog filters that would reject
-        // the virtual provider.
+        // plugin host could never resolve. It joins the same request-wide retry
+        // budget as every other candidate, and a router-level failure that is
+        // retryable may still degrade to the next outer CLI candidate.
         if is_model_router_upstream_provider(&provider) {
-            // Respect the request-wide retry budget exactly like a normal
-            // candidate would before its next attempt.
-            if attempt_count > 0 && retry_count >= app_config.max_retry_count {
+            if retry_state.attempt_count > 0
+                && retry_state.retry_count >= app_config.max_retry_count
+            {
                 break 'providers;
             }
-            let mut response = forward_model_router_targets(
+            let outcome = forward_model_router_targets(
                 request,
                 db,
                 context,
@@ -7149,27 +8045,36 @@ async fn forward_to_upstream(
                 Some(&provider.meta),
                 None,
                 live,
+                &mut retry_state,
+                !current_is_last_candidate,
+                options.disable_health_mutation,
+                options.provider_override_id.is_some(),
             )
             .await;
-            if attempt_count > 0 || !provider_attempts.is_empty() {
-                let prior_attempt_count = attempt_count;
-                let mut merged_attempts = std::mem::take(&mut provider_attempts);
-                for attempt in response.provider_attempts.iter_mut() {
-                    attempt.total_attempt_count = attempt
-                        .total_attempt_count
-                        .saturating_add(prior_attempt_count);
+            match outcome {
+                ModelRouterOutcome::Served(response)
+                | ModelRouterOutcome::TerminalFailure(response) => {
+                    save_health_registry_if_needed(context, retry_state.health_changed);
+                    return response;
                 }
-                merged_attempts.append(&mut response.provider_attempts);
-                response.provider_attempts = merged_attempts;
-                response.attempt_count = response
-                    .attempt_count
-                    .saturating_add(prior_attempt_count);
-                response.failover = true;
+                ModelRouterOutcome::ContinueFailover(response) => {
+                    if !current_is_last_candidate {
+                        // Keep the router's failure as the fallback response in
+                        // case every later candidate is skipped, and count the
+                        // router itself as an attempted candidate even when it
+                        // failed before issuing any target attempt.
+                        retry_state.last_failure_response = Some(response);
+                        retry_state.attempted_provider_count =
+                            retry_state.attempted_provider_count.max(1);
+                        if let Some(live) = live {
+                            live.note_retrying();
+                        }
+                        continue 'providers;
+                    }
+                    save_health_registry_if_needed(context, retry_state.health_changed);
+                    return response;
+                }
             }
-            if attempted_provider_count > 0 {
-                response.failover = true;
-            }
-            return response;
         }
         // Aggregate mode never runs the per-CLI default/family mapping: the
         // prefix (or the published slug) already names the exact upstream
@@ -7286,7 +8191,7 @@ async fn forward_to_upstream(
             continue;
         }
 
-        attempted_provider_count = attempted_provider_count.saturating_add(1);
+        retry_state.attempted_provider_count = retry_state.attempted_provider_count.saturating_add(1);
         let mut provider_retry_count = 0_u32;
         let mut rate_limit_retry_count = 0_u32;
         let mut next_attempt_retry_wait: Option<Duration> = None;
@@ -7294,8 +8199,8 @@ async fn forward_to_upstream(
         let mut is_opaque_state_rectifier_retry = false;
         loop {
             if !is_opaque_state_rectifier_retry
-                && attempt_count > 0
-                && retry_count >= app_config.max_retry_count
+                && retry_state.attempt_count > 0
+                && retry_state.retry_count >= app_config.max_retry_count
             {
                 break 'providers;
             }
@@ -7303,9 +8208,9 @@ async fn forward_to_upstream(
             let current_attempt_is_rectifier_retry =
                 std::mem::take(&mut is_opaque_state_rectifier_retry);
             if !current_attempt_is_rectifier_retry {
-                attempt_count = attempt_count.saturating_add(1);
-                if attempt_count > 1 {
-                    retry_count = retry_count.saturating_add(1);
+                retry_state.attempt_count = retry_state.attempt_count.saturating_add(1);
+                if retry_state.attempt_count > 1 {
+                    retry_state.retry_count = retry_state.retry_count.saturating_add(1);
                 }
             }
             let attempt_retry_wait = next_attempt_retry_wait.take();
@@ -7337,7 +8242,7 @@ async fn forward_to_upstream(
                     &provider.id,
                     &provider.name,
                     &upstream_model_id,
-                    attempt_count,
+                    retry_state.attempt_count,
                 );
             }
             match send_upstream_request(
@@ -7380,9 +8285,9 @@ async fn forward_to_upstream(
                     response.upstream_model_id = Some(upstream_model_id.clone());
                     response.aux_task = aux_task.as_ref().map(|task| task.kind());
                     response.aux_route_source = aux_route_source.clone();
-                    response.attempt_count = attempt_count;
+                    response.attempt_count = retry_state.attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
-                    response.failover = attempted_provider_count > 1;
+                    response.failover = retry_state.attempted_provider_count > 1;
 
                     if response.is_streaming {
                         match validate_streaming_first_chunk(
@@ -7493,14 +8398,14 @@ async fn forward_to_upstream(
                                     }
                                 }
                                 if unreadable_agent_task {
-                                    save_health_registry_if_needed(context, health_changed);
+                                    save_health_registry_if_needed(context, retry_state.health_changed);
                                     let terminal = unreadable_agent_task_terminal_from_stream(
                                         route,
                                         &provider,
                                         response,
                                         error.upstream_response_body.clone(),
                                     );
-                                    provider_attempts.push(provider_attempt_log(
+                                    retry_state.provider_attempts.push(provider_attempt_log(
                                         &terminal,
                                         AttemptTiming::finish(
                                             attempt_started_at,
@@ -7510,11 +8415,11 @@ async fn forward_to_upstream(
                                         context,
                                     ));
                                     let mut terminal = terminal;
-                                    terminal.provider_attempts = provider_attempts;
+                                    terminal.provider_attempts = retry_state.provider_attempts;
                                     return terminal;
                                 }
                                 if !options.disable_health_mutation && !is_2xx_sse_protocol_error {
-                                    health_changed |=
+                                    retry_state.health_changed |=
                                         record_health_failure(context, &health_key, failure_kind);
                                 }
                                 let failure_response = streaming_first_chunk_failure_response(
@@ -7525,11 +8430,11 @@ async fn forward_to_upstream(
                                     response,
                                     error,
                                     category,
-                                    attempt_count,
+                                    retry_state.attempt_count,
                                     provider_retry_count.saturating_add(1),
-                                    attempted_provider_count > 1,
+                                    retry_state.attempted_provider_count > 1,
                                 );
-                                provider_attempts.push(provider_attempt_log(
+                                retry_state.provider_attempts.push(provider_attempt_log(
                                     &failure_response,
                                     AttemptTiming::finish(
                                         attempt_started_at,
@@ -7538,12 +8443,14 @@ async fn forward_to_upstream(
                                     ),
                                     context,
                                 ));
-                                last_failure_response = Some(failure_response);
+                                retry_state.last_failure_response = Some(failure_response);
+                                retry_state.last_failure_provider =
+                                    Some((provider.id.clone(), Some(provider.name.clone())));
                                 if can_retry_current_provider(
                                     failure_kind,
                                     provider_retry_count,
                                     app_config.per_provider_retry_count,
-                                    retry_count,
+                                    retry_state.retry_count,
                                     app_config.max_retry_count,
                                 ) {
                                     if let Some(live) = live {
@@ -7568,8 +8475,8 @@ async fn forward_to_upstream(
                         // or failover can change the answer. Earlier providers'
                         // health changes still need the same persistence as
                         // every other terminal return.
-                        save_health_registry_if_needed(context, health_changed);
-                        provider_attempts.push(provider_attempt_log(
+                        save_health_registry_if_needed(context, retry_state.health_changed);
+                        retry_state.provider_attempts.push(provider_attempt_log(
                             &response,
                             AttemptTiming::finish(
                                 attempt_started_at,
@@ -7578,7 +8485,7 @@ async fn forward_to_upstream(
                             ),
                             context,
                         ));
-                        response.provider_attempts = provider_attempts;
+                        response.provider_attempts = retry_state.provider_attempts;
                         return response;
                     }
 
@@ -7605,14 +8512,14 @@ async fn forward_to_upstream(
                                 &requested_model,
                                 &upstream_model_id,
                                 response,
-                                attempt_count,
+                                retry_state.attempt_count,
                                 provider_retry_count.saturating_add(1),
-                                attempted_provider_count > 1,
+                                retry_state.attempted_provider_count > 1,
                             );
                         }
                         response.error_category = Some(category.to_string());
                         if !options.disable_health_mutation {
-                            health_changed |=
+                            retry_state.health_changed |=
                                 record_health_failure(context, &health_key, failure_kind);
                         }
                         if should_retry_status_or_kind(
@@ -7620,7 +8527,7 @@ async fn forward_to_upstream(
                             failure_kind,
                             &retryable_status_codes,
                         ) {
-                            provider_attempts.push(provider_attempt_log(
+                            retry_state.provider_attempts.push(provider_attempt_log(
                                 &response,
                                 AttemptTiming::finish(
                                     attempt_started_at,
@@ -7629,7 +8536,9 @@ async fn forward_to_upstream(
                                 ),
                                 context,
                             ));
-                            last_failure_response = Some(response);
+                            retry_state.last_failure_response = Some(response);
+                            retry_state.last_failure_provider =
+                                Some((provider.id.clone(), Some(provider.name.clone())));
                             // A hard quota 429 cannot recover on this provider:
                             // skip both the explicit retry and the automatic
                             // wait, then let the normal failover path run.
@@ -7638,11 +8547,11 @@ async fn forward_to_upstream(
                                     failure_kind,
                                     provider_retry_count,
                                     app_config.per_provider_retry_count,
-                                    retry_count,
+                                    retry_state.retry_count,
                                     app_config.max_retry_count,
                                 );
                             if explicit_retry_allowed {
-                                if is_rate_limit && rate_limit_budget_remaining > Duration::ZERO {
+                                if is_rate_limit && retry_state.rate_limit_budget_remaining > Duration::ZERO {
                                     // Budget enabled: failover candidates move
                                     // on immediately; only the final candidate
                                     // may wait. A wait that does not fit the
@@ -7653,7 +8562,7 @@ async fn forward_to_upstream(
                                             retry_after,
                                             rate_limit_retry_count.saturating_add(1),
                                             app_config.retry_interval_secs,
-                                            rate_limit_budget_remaining,
+                                            retry_state.rate_limit_budget_remaining,
                                         ) {
                                             rate_limit_retry_count =
                                                 rate_limit_retry_count.saturating_add(1);
@@ -7663,8 +8572,8 @@ async fn forward_to_upstream(
                                                 live.note_retrying();
                                             }
                                             tokio::time::sleep(wait).await;
-                                            rate_limit_budget_remaining =
-                                                rate_limit_budget_remaining.saturating_sub(wait);
+                                            retry_state.rate_limit_budget_remaining =
+                                                retry_state.rate_limit_budget_remaining.saturating_sub(wait);
                                             next_attempt_retry_wait = Some(wait);
                                             continue;
                                         }
@@ -7687,8 +8596,8 @@ async fn forward_to_upstream(
                                 // report the real upstream status immediately;
                                 // only their explicit retry path still applies.
                                 && options.provider_override_id.is_none()
-                                && rate_limit_budget_remaining > Duration::ZERO
-                                && retry_count < app_config.max_retry_count
+                                && retry_state.rate_limit_budget_remaining > Duration::ZERO
+                                && retry_state.retry_count < app_config.max_retry_count
                             {
                                 // Failover mode switches candidates immediately;
                                 // only the last candidate waits. Single mode's
@@ -7697,7 +8606,7 @@ async fn forward_to_upstream(
                                     retry_after,
                                     rate_limit_retry_count.saturating_add(1),
                                     app_config.retry_interval_secs,
-                                    rate_limit_budget_remaining,
+                                    retry_state.rate_limit_budget_remaining,
                                 ) {
                                     rate_limit_retry_count =
                                         rate_limit_retry_count.saturating_add(1);
@@ -7706,8 +8615,8 @@ async fn forward_to_upstream(
                                         live.note_retrying();
                                     }
                                     tokio::time::sleep(wait).await;
-                                    rate_limit_budget_remaining =
-                                        rate_limit_budget_remaining.saturating_sub(wait);
+                                    retry_state.rate_limit_budget_remaining =
+                                        retry_state.rate_limit_budget_remaining.saturating_sub(wait);
                                     next_attempt_retry_wait = Some(wait);
                                     continue;
                                 }
@@ -7719,18 +8628,18 @@ async fn forward_to_upstream(
                         }
                     } else {
                         if !options.disable_health_mutation {
-                            health_changed |= record_health_success(context, &health_key);
+                            retry_state.health_changed |= record_health_success(context, &health_key);
                         }
                     }
 
-                    save_health_registry_if_needed(context, health_changed);
+                    save_health_registry_if_needed(context, retry_state.health_changed);
                     emit_failover_event_if_needed(
                         context,
                         route.cli_key,
-                        last_failure_response.as_ref(),
+                        retry_state.last_failure_response.as_ref(),
                         &response,
                     );
-                    provider_attempts.push(provider_attempt_log(
+                    retry_state.provider_attempts.push(provider_attempt_log(
                         &response,
                         AttemptTiming::finish(
                             attempt_started_at,
@@ -7739,7 +8648,7 @@ async fn forward_to_upstream(
                         ),
                         context,
                     ));
-                    response.provider_attempts = provider_attempts;
+                    response.provider_attempts = retry_state.provider_attempts;
                     return response;
                 }
                 Err(error) => {
@@ -7748,24 +8657,24 @@ async fn forward_to_upstream(
                         error.kind,
                         GatewayFailureKind::RequestSchema | GatewayFailureKind::GatewayParse
                     ) {
-                        save_health_registry_if_needed(context, health_changed);
+                        save_health_registry_if_needed(context, retry_state.health_changed);
                         let mut response = local_request_schema_failure_response(
                             route,
                             &provider,
                             &requested_model,
                             &upstream_model_id,
                             error,
-                            attempt_count,
+                            retry_state.attempt_count,
                             provider_retry_count.saturating_add(1),
-                            attempted_provider_count > 1,
+                            retry_state.attempted_provider_count > 1,
                         );
                         response.privacy_skip = privacy_skip.clone();
-                        response.provider_attempts = provider_attempts;
+                        response.provider_attempts = retry_state.provider_attempts;
                         return response;
                     }
                     let category = model_health::classify_failure(error.kind).category;
                     if !options.disable_health_mutation {
-                        health_changed |= record_health_failure(context, &health_key, error.kind);
+                        retry_state.health_changed |= record_health_failure(context, &health_key, error.kind);
                     }
                     let mut response = json_response(
                         502,
@@ -7797,11 +8706,11 @@ async fn forward_to_upstream(
                     response.upstream_response_body = error.upstream_response_body;
                     response.upstream_response_body_bytes = error.upstream_response_body_bytes;
                     response.error_category = Some(category.to_string());
-                    response.attempt_count = attempt_count;
+                    response.attempt_count = retry_state.attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
-                    response.failover = attempted_provider_count > 1;
+                    response.failover = retry_state.attempted_provider_count > 1;
                     response.privacy_skip = privacy_skip.clone();
-                    provider_attempts.push(provider_attempt_log(
+                    retry_state.provider_attempts.push(provider_attempt_log(
                         &response,
                         AttemptTiming::finish(
                             attempt_started_at,
@@ -7810,12 +8719,14 @@ async fn forward_to_upstream(
                         ),
                         context,
                     ));
-                    last_failure_response = Some(response);
+                    retry_state.last_failure_response = Some(response);
+                    retry_state.last_failure_provider =
+                        Some((provider.id.clone(), Some(provider.name.clone())));
                     if can_retry_current_provider(
                         error.kind,
                         provider_retry_count,
                         app_config.per_provider_retry_count,
-                        retry_count,
+                        retry_state.retry_count,
                         app_config.max_retry_count,
                     ) {
                         if let Some(live) = live {
@@ -7835,9 +8746,9 @@ async fn forward_to_upstream(
         }
     }
 
-    save_health_registry_if_needed(context, health_changed);
-    if let Some(mut response) = last_failure_response {
-        response.provider_attempts = provider_attempts;
+    save_health_registry_if_needed(context, retry_state.health_changed);
+    if let Some(mut response) = retry_state.last_failure_response {
+        response.provider_attempts = retry_state.provider_attempts;
         return response;
     }
 
@@ -7875,7 +8786,7 @@ async fn forward_to_upstream(
         }
         response.aux_route_source = Some("none".to_string());
         response.error_category = Some("aux_task_model_missing".to_string());
-        response.provider_attempts = provider_attempts;
+        response.provider_attempts = retry_state.provider_attempts;
         return response;
     }
 
@@ -7902,7 +8813,7 @@ async fn forward_to_upstream(
         response.cli_key = Some(route.cli_key);
         response.requested_model = Some(requested_model);
         response.error_category = Some("model_not_declared".to_string());
-        response.provider_attempts = provider_attempts;
+        response.provider_attempts = retry_state.provider_attempts;
         return response;
     }
 
@@ -7922,7 +8833,7 @@ async fn forward_to_upstream(
     response.cli_key = Some(route.cli_key);
     response.requested_model = Some(requested_model);
     response.error_category = Some("cooling_down".to_string());
-    response.provider_attempts = provider_attempts;
+    response.provider_attempts = retry_state.provider_attempts;
     response
 }
 

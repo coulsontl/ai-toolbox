@@ -2104,3 +2104,34 @@ export function buildModelRouterProviderRow(
     models: enabledRoutes.map(modelRouterProviderModel),
   };
 }
+
+/** Retry-related gateway fields shown read-only in the router settings modal. */
+export interface ModelRouterGatewayRetrySettings {
+  per_provider_retry_count: number;
+  max_retry_count: number;
+  retry_interval_secs: number;
+  rate_limit_retry_budget_secs: number;
+}
+
+/**
+ * Compact read-only summary of the gateway retry policy for the model router
+ * settings modal. The router keeps no retry knobs of its own; this mirrors the
+ * values the gateway will apply so users know where they are configured.
+ */
+export function formatModelRouterRetrySummary(
+  gatewaySettings: ModelRouterGatewayRetrySettings,
+  t: TFunction,
+): string {
+  const retryCounts = {
+    perProvider: gatewaySettings.per_provider_retry_count,
+    maxRetry: gatewaySettings.max_retry_count,
+    interval: gatewaySettings.retry_interval_secs,
+  };
+  if (gatewaySettings.rate_limit_retry_budget_secs > 0) {
+    return t('plugins.routes.settings.retrySummary', {
+      ...retryCounts,
+      budget: gatewaySettings.rate_limit_retry_budget_secs,
+    });
+  }
+  return t('plugins.routes.settings.retrySummaryBudgetDisabled', retryCounts);
+}

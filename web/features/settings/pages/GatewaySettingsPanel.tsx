@@ -1144,6 +1144,7 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
 
           {activeSection === 'cli' ? (
           <Section icon={<Terminal size={15} aria-hidden="true" />} title={t('settings.gateway.sections.cli')}>
+            <p className={styles.perCliHint}>{t('settings.gateway.hints.perCliOverride')}</p>
             <div className={styles.perCliGrid}>
               {CLI_OPTIONS.map((option) => {
                 const cliConfig = draftSettings.app_configs?.[option.key] ?? {};

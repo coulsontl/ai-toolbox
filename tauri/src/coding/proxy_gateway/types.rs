@@ -969,6 +969,21 @@ pub struct EffectiveAppProxyConfig {
 }
 
 impl ProxyGatewaySettings {
+    /// Global defaults for timeouts and retry policy, without any per-CLI
+    /// `app_configs` override. Direct plugin routes (`/plugin/<id>...`) borrow a
+    /// native CLI conversion pipeline but have no CLI identity of their own, so
+    /// they must not inherit an unrelated CLI's per-app override.
+    pub fn global_app_config(&self) -> EffectiveAppProxyConfig {
+        EffectiveAppProxyConfig {
+            streaming_first_byte_timeout_secs: self.streaming_first_byte_timeout_secs,
+            streaming_idle_timeout_secs: self.streaming_idle_timeout_secs,
+            non_streaming_timeout_secs: self.non_streaming_timeout_secs,
+            per_provider_retry_count: self.per_provider_retry_count,
+            max_retry_count: self.max_retry_count,
+            retry_interval_secs: self.retry_interval_secs,
+        }
+    }
+
     pub fn effective_app_config(&self, cli_key: GatewayCliKey) -> EffectiveAppProxyConfig {
         let app_config = self.app_configs.get(&cli_key);
         EffectiveAppProxyConfig {

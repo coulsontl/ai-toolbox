@@ -33,6 +33,7 @@ import {
   filterModelRoutes,
   flattenModelRouteConditions,
   formatModelRouteConditionSummary,
+  formatModelRouterRetrySummary,
   formatPricingDecimal,
   getAllowedOperatorsForConditionField,
   getDefaultConditionItemForField,
@@ -2130,5 +2131,38 @@ test('formatModelRouteConditionSummary drops symbolic operator prefixes', () => 
   assert.equal(
     formatModelRouteConditionSummary(condition, symbolicT),
     'Prompt tokens 大于 1000 AND Stream 等于 Yes',
+  );
+});
+
+test('formatModelRouterRetrySummary renders retry values and disabled 429 budget', () => {
+  const retryTemplates: Record<string, string> = {
+    'plugins.routes.settings.retrySummary':
+      'Per-channel {{perProvider}} · Max {{maxRetry}} · Interval {{interval}}s · 429 budget {{budget}}s',
+    'plugins.routes.settings.retrySummaryBudgetDisabled':
+      'Per-channel {{perProvider}} · Max {{maxRetry}} · Interval {{interval}}s · 429 wait off',
+  };
+  const retryT = ((key: string, values?: Record<string, unknown>) => (
+    (retryTemplates[key] ?? key).replace(
+      /\{\{(\w+)\}\}/g,
+      (_, name: string) => String(values?.[name] ?? ''),
+    )
+  )) as unknown as TFunction;
+  const baseSettings = {
+    per_provider_retry_count: 2,
+    max_retry_count: 5,
+    retry_interval_secs: 1,
+    rate_limit_retry_budget_secs: 60,
+  };
+
+  assert.equal(
+    formatModelRouterRetrySummary(baseSettings, retryT),
+    'Per-channel 2 · Max 5 · Interval 1s · 429 budget 60s',
+  );
+  assert.equal(
+    formatModelRouterRetrySummary(
+      { ...baseSettings, rate_limit_retry_budget_secs: 0 },
+      retryT,
+    ),
+    'Per-channel 2 · Max 5 · Interval 1s · 429 wait off',
   );
 });

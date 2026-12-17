@@ -1316,10 +1316,10 @@
         "sessionUsageSyncInterval": "本地会话扫描间隔"
       },
       "fieldHelp": {
-        "perProviderRetry": "当前渠道失败后，最多在同一渠道额外重试多少次；达到后在故障转移模式下切到下一个渠道，单渠道代理则返回错误。",
-        "maxRetry": "单次请求跨所有渠道累计允许的额外重试次数，用来限制整体耗时。",
+        "perProviderRetry": "当前渠道失败后，最多在同一渠道额外重试多少次；达到后在故障转移模式下切到下一个渠道，单渠道代理则返回错误。对模型路由指单个目标渠道的重试次数；直连插件渠道与自定义渠道同样适用。",
+        "maxRetry": "单次请求跨所有渠道累计允许的额外重试次数，用来限制整体耗时。同时约束 CLI 接管渠道、模型路由目标链以及二者嵌套降级时的整次请求累计重试上限。",
         "retryInterval": "同一渠道重试前等待的时间；设为 0 表示立即重试。",
-        "retryableStatusCodes": "决定哪些上游 HTTP 状态码会触发同渠道重试或跨渠道故障转移。支持逗号分隔和区间，例如 400,429,500-599；仅允许 400-599。连接失败、超时和空响应不受此列表影响。",
+        "retryableStatusCodes": "决定哪些上游 HTTP 状态码会触发同渠道重试或跨渠道故障转移。支持逗号分隔和区间，例如 400,429,500-599；仅允许 400-599。连接失败、超时和空响应不受此列表影响。统一作用于 CLI 接管、模型路由与直连渠道。",
         "firstByteTimeout": "流式上游返回 200 后，等待首个 chunk 的最长时间。",
         "idleTimeout": "流式响应过程中两次 chunk 之间允许的最长空闲时间。",
         "nonStreamingTimeout": "非流式请求等待完整上游响应的最长时间。",
@@ -1328,7 +1328,7 @@
         "baseCooldown": "模型首次熔断后的最短冷却时间，冷却结束后进入探测。",
         "maxCooldown": "连续熔断时冷却时间的上限，避免退避无限增长。",
         "probeSuccess": "冷却结束后需要连续成功多少次，才恢复为健康状态。",
-        "rateLimitRetryBudget": "仅对上游 HTTP 429 生效：优先按 Retry-After 等待，缺失时按重试间隔做指数退避；累计等待不超过此预算，超出剩余预算的单次等待不截断而是直接返回原 429。故障转移模式下非最后候选会立即切换，只有最后一个候选等待。0 关闭该自动等待重试，显式重试恢复旧的固定间隔行为。"
+        "rateLimitRetryBudget": "仅对上游 HTTP 429 生效：优先按 Retry-After 等待，缺失时按重试间隔做指数退避；累计等待不超过此预算，超出剩余预算的单次等待不截断而是直接返回原 429。多候选（含模型路由目标链）下只有最后一个候选按预算等待，其余立即切换；直连单渠道同样生效。0 关闭该自动等待重试，显式重试恢复旧的固定间隔行为。"
       },
       "hints": {
         "host": "MVP 仅允许 127.0.0.1 / localhost",
@@ -1349,7 +1349,8 @@
         "codexCompactionNativePassthroughDefault": "默认开启，仅用于 Responses 协议上游。",
         "codexCompactionNativePassthrough": "开启后，Codex 压缩轮次先把 compaction_trigger 原样转发给上游：上游回了自己的 compaction 项就原样返回（原生压缩），否则网关改写为摘要请求自行封装，并在日志里标注 native / fallback / simulated；关闭后所有压缩轮次直接由网关模拟，不再探测上游。需要协议转换的上游始终由网关模拟。",
         "skipUndeclaredModels": "开启后，模型目录里没有列出本次请求模型的站点会被直接跳过（不产生错误请求、不计入健康度），而不是先试一次再失败。前提是至少有一个站点维护了模型目录，否则该开关不生效。",
-        "sessionUsageSyncInterval": "后台扫描本地 CLI 会话日志的间隔，默认 30 秒，允许 5–3600 秒；修改后即时生效。"
+        "sessionUsageSyncInterval": "后台扫描本地 CLI 会话日志的间隔，默认 30 秒，允许 5–3600 秒；修改后即时生效。",
+        "perCliOverride": "按 CLI 覆盖仅作用于经网关接管的对应 CLI 流量；直连 /plugin/*（模型路由与单渠道直连）始终使用「转发与容错」中的全局默认，不受按 CLI 覆盖影响。"
       },
       "perCli": {
         "firstByte": "首包",
@@ -8267,7 +8268,13 @@
         "saving": "保存中…",
         "saveSuccess": "默认路由策略已保存",
         "saveFailed": "保存失败：{{error}}",
-        "loadFailed": "设置加载失败：{{error}}"
+        "loadFailed": "设置加载失败：{{error}}",
+        "retryPolicy": "容错与重试",
+        "retryPolicyHelp": "模型路由只负责选择与排序渠道，失败重试、429 退避等待、首包超时与模型冷却统一沿用网关「转发与容错」设置。通过 CLI 接管进入时，若该 CLI 配置了按 CLI 覆盖则以该 CLI 为准；直连 `/plugin/model-router` 始终使用全局默认。",
+        "retrySummary": "单渠道重试 {{perProvider}} 次 · 最大重试 {{maxRetry}} 次 · 间隔 {{interval}} 秒 · 429 预算 {{budget}} 秒",
+        "retrySummaryBudgetDisabled": "单渠道重试 {{perProvider}} 次 · 最大重试 {{maxRetry}} 次 · 间隔 {{interval}} 秒 · 429 等待已关闭",
+        "retryFallback": "沿用网关「转发与容错」设置",
+        "openGatewaySettings": "前往网关设置"
       },
       "developer": {
         "anthropic": "Anthropic",

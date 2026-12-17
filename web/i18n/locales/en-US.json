@@ -1316,10 +1316,10 @@
         "sessionUsageSyncInterval": "Local session scan interval"
       },
       "fieldHelp": {
-        "perProviderRetry": "Extra retries allowed on the same channel after it fails; after this limit, failover mode switches to the next channel and single-channel proxy returns an error.",
-        "maxRetry": "Total extra retries allowed across all channels for one request, limiting overall latency.",
+        "perProviderRetry": "Extra retries allowed on the same channel after it fails; after this limit, failover mode switches to the next channel and single-channel proxy returns an error. For model routing this is the retry count per target channel; direct plugin and custom channels use the same setting.",
+        "maxRetry": "Total extra retries allowed across all channels for one request, limiting overall latency. It also caps the cumulative retries for CLI takeover channels, model router target chains, and nested fallback between the two.",
         "retryInterval": "Time to wait before retrying the same channel; set to 0 to retry immediately.",
-        "retryableStatusCodes": "Which upstream HTTP status codes may trigger same-channel retry or cross-channel failover. Supports comma-separated values and ranges such as 400,429,500-599; only 400-599 are allowed. Connection failures, timeouts, and empty responses are not controlled by this list.",
+        "retryableStatusCodes": "Which upstream HTTP status codes may trigger same-channel retry or cross-channel failover. Supports comma-separated values and ranges such as 400,429,500-599; only 400-599 are allowed. Connection failures, timeouts, and empty responses are not controlled by this list. Applies uniformly to CLI takeover, model routing, and direct channels.",
         "firstByteTimeout": "Maximum time to wait for the first upstream chunk after a streaming HTTP 200 response.",
         "idleTimeout": "Maximum idle time allowed between chunks during a streaming response.",
         "nonStreamingTimeout": "Maximum time to wait for a complete non-streaming upstream response.",
@@ -1328,7 +1328,7 @@
         "baseCooldown": "Minimum cooldown after the first circuit break. The model enters probing after the cooldown.",
         "maxCooldown": "Upper bound for cooldown after repeated circuit breaks, so backoff cannot grow without limit.",
         "probeSuccess": "Number of consecutive successful probes required before the model is treated as healthy again.",
-        "rateLimitRetryBudget": "Only applies to upstream HTTP 429: wait for Retry-After when present, otherwise back off exponentially from the retry interval. The cumulative wait stays within this budget; a wait that would exceed it is not shortened and the original 429 is returned. In failover mode only the final candidate waits; earlier candidates move on immediately. 0 disables the automatic wait-and-retry and restores the legacy fixed retry interval for explicit per-channel retries."
+        "rateLimitRetryBudget": "Only applies to upstream HTTP 429: wait for Retry-After when present, otherwise back off exponentially from the retry interval. The cumulative wait stays within this budget; a wait that would exceed it is not shortened and the original 429 is returned. With multiple candidates (including model router target chains) only the final candidate waits within the budget, while the others move on immediately; direct single-channel requests use the same budget. 0 disables the automatic wait-and-retry and restores the legacy fixed retry interval for explicit per-channel retries."
       },
       "hints": {
         "host": "MVP allows only 127.0.0.1 / localhost",
@@ -1349,7 +1349,8 @@
         "codexCompactionNativePassthroughDefault": "On by default. Only for upstreams using the Responses protocol.",
         "codexCompactionNativePassthrough": "While on, a Codex compaction turn forwards the compaction_trigger to the upstream first: the upstream's own compaction item is relayed as-is (native compaction), otherwise the Gateway rewrites the turn into a summary request and seals its own item, labelled native / fallback / simulated in the request log. While off, every compaction turn is simulated by the Gateway without probing the upstream. Upstreams reached through a protocol conversion are always simulated.",
         "skipUndeclaredModels": "When on, a site whose model catalog does not list the requested model is skipped outright — no wasted request, no health penalty — instead of being tried and failed. Requires at least one site to maintain a model catalog, otherwise the switch does nothing.",
-        "sessionUsageSyncInterval": "How often local CLI session logs are scanned in the background. Defaults to 30 seconds; allowed range is 5–3600 seconds. Changes take effect immediately."
+        "sessionUsageSyncInterval": "How often local CLI session logs are scanned in the background. Defaults to 30 seconds; allowed range is 5–3600 seconds. Changes take effect immediately.",
+        "perCliOverride": "Per-CLI overrides apply only to taken-over traffic for that CLI; direct /plugin/* requests (model routing and single-channel direct) always use the global defaults in Forwarding & Resilience and are not affected by per-CLI overrides."
       },
       "perCli": {
         "firstByte": "First byte",
@@ -8270,7 +8271,13 @@
         "saving": "Saving…",
         "saveSuccess": "Default routing settings saved",
         "saveFailed": "Save failed: {{error}}",
-        "loadFailed": "Failed to load settings: {{error}}"
+        "loadFailed": "Failed to load settings: {{error}}",
+        "retryPolicy": "Fault tolerance & retry",
+        "retryPolicyHelp": "Model routing only chooses and orders channels. Retries, 429 backoff waits, first-byte timeouts and model cooldowns all follow the Gateway's \"Forwarding & resilience\" settings. When traffic arrives through CLI takeover and that CLI has per-CLI overrides, those overrides apply; direct `/plugin/model-router` requests always use the global defaults.",
+        "retrySummary": "Per-channel retries {{perProvider}} · Max retries {{maxRetry}} · Interval {{interval}}s · 429 budget {{budget}}s",
+        "retrySummaryBudgetDisabled": "Per-channel retries {{perProvider}} · Max retries {{maxRetry}} · Interval {{interval}}s · 429 wait off",
+        "retryFallback": "Follows the Gateway's \"Forwarding & resilience\" settings",
+        "openGatewaySettings": "Open Gateway settings"
       },
       "developer": {
         "anthropic": "Anthropic",

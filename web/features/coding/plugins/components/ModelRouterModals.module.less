@@ -31,6 +31,28 @@
   gap: 12px;
 }
 
+/* Multi-line read-only content aligns its label to the first line. */
+.formFieldRowTop {
+  align-items: start;
+}
+
+/* Gateway retry reference: compact summary line + lightweight link. */
+.retryReference {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.retrySummary {
+  min-width: 0;
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .selectWide {
   min-width: 280px;
   max-width: 100%;

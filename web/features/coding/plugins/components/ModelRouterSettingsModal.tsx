@@ -1,19 +1,25 @@
 import React from 'react';
 import { App, InputNumber, Modal, Select, Spin } from 'antd';
-import { Copy, Save } from 'lucide-react';
+import { ArrowRight, Copy, Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import FieldHelp from '@/components/common/FieldHelp';
 import {
   getPluginModelRouterSettings,
+  getProxyGatewaySettings,
   savePluginModelRouterSettings,
   type ModelRouterDefaultLoadBalancerStrategy,
   type ModelRouterDefaultStickyMode,
   type PluginModelRouterSettings,
+  type ProxyGatewaySettings,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import { formatPluginError } from '../utils/pluginFormatters';
-import { deriveModelRouterEndpoints } from '../utils/modelRouteHelpers';
+import {
+  deriveModelRouterEndpoints,
+  formatModelRouterRetrySummary,
+} from '../utils/modelRouteHelpers';
 import modalStyles from './PluginModals.module.less';
 import styles from './ModelRouterModals.module.less';
 
@@ -34,11 +40,13 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
   onSaved,
 }) => {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const publicUrl = useRuntimeStore((state) => state.capabilities.publicUrl);
   const { message } = App.useApp();
 
   const initializedRef = React.useRef(false);
   const [current, setCurrent] = React.useState<PluginModelRouterSettings | null>(settings);
+  const [gatewaySettings, setGatewaySettings] = React.useState<ProxyGatewaySettings | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [strategy, setStrategy] = React.useState<ModelRouterDefaultLoadBalancerStrategy>('adaptive');
@@ -96,6 +104,30 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
       disposed = true;
     };
   }, [open, settings]);
+
+  // Read-only reference values from the gateway; a failure falls back silently
+  // to the "follows gateway settings" hint and never blocks this form.
+  React.useEffect(() => {
+    if (!open) {
+      setGatewaySettings(null);
+      return;
+    }
+    let disposed = false;
+    getProxyGatewaySettings()
+      .then((next) => {
+        if (!disposed) {
+          setGatewaySettings(next);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setGatewaySettings(null);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [open]);
 
   const strategyOptions = React.useMemo<Array<{
     value: ModelRouterDefaultLoadBalancerStrategy;
@@ -314,6 +346,33 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
                         : t('plugins.routes.settings.quick60')}
                   </button>
                 ))}
+              </div>
+            </div>
+          </div>
+
+          <div className={`${styles.formFieldRow} ${styles.formFieldRowTop}`}>
+            <span className={modalStyles.formLabel}>
+              {t('plugins.routes.settings.retryPolicy')}
+              <FieldHelp text={t('plugins.routes.settings.retryPolicyHelp')} />
+            </span>
+            <div className={modalStyles.formControl}>
+              <div className={styles.retryReference}>
+                <span className={styles.retrySummary}>
+                  {gatewaySettings
+                    ? formatModelRouterRetrySummary(gatewaySettings, t)
+                    : t('plugins.routes.settings.retryFallback')}
+                </span>
+                <button
+                  type="button"
+                  className={modalStyles.textButton}
+                  onClick={() => {
+                    onClose();
+                    navigate('/gateway/settings');
+                  }}
+                >
+                  <span>{t('plugins.routes.settings.openGatewaySettings')}</span>
+                  <ArrowRight size={13} aria-hidden="true" />
+                </button>
               </div>
             </div>
           </div>
