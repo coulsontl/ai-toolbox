@@ -2406,6 +2406,12 @@ impl PrivacyUsageTracker {
         self.gateway_generated = gateway_generated;
     }
 
+    fn reset(&mut self) {
+        self.usage = TokenUsage::default();
+        self.input_from_delta = false;
+        self.start_input_authoritative = false;
+    }
+
     fn usage(&self) -> TokenUsage {
         self.usage.clone()
     }
@@ -3072,6 +3078,12 @@ impl PrivacyRequest {
     pub(crate) fn observe_usage(&self, bytes: &[u8]) {
         if let Ok(mut state) = self.state.lock() {
             state.usage.observe(bytes, self.cli_key);
+        }
+    }
+
+    pub(crate) fn reset_usage(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.usage.reset();
         }
     }
 

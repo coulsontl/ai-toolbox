@@ -799,6 +799,104 @@ enum StreamingProbeDecision {
     ProtocolError,
 }
 
+/// Whether a first-chunk probe failure is a protocol failure envelope delivered
+/// through a valid 2xx SSE reply. Such a failure is eligible for the opaque-state
+/// rectifier and is exempt from model-health cooling (matching the existing
+/// `forward_to_upstream` policy).
+fn is_2xx_sse_protocol_error_response(
+    failure_kind: GatewayFailureKind,
+    error: &GatewayForwardError,
+    response: &DebugHttpResponse,
+) -> bool {
+    failure_kind == GatewayFailureKind::UpstreamBadRequest
+        && error.message == FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE
+        && (200..300).contains(&response.status_code)
+        && response_is_sse_header_pairs(&response.headers)
+}
+
+/// Decision for one HTTP 200 SSE pre-first-output protocol rejection on a
+/// Responses target.
+#[derive(Debug, Clone)]
+enum ResponsesOpaqueStateStreamDecision {
+    /// Strip opaque state and retry the same endpoint once.
+    Retry(ResponsesEncryptedContentError),
+    /// The turn's own encrypted sub-agent task is the only unreadable state;
+    /// answer with the local terminal 400 instead of retrying or failing over.
+    UnreadableAgentTask,
+    /// Not a rectifiable opaque-state rejection; handle as a regular failure.
+    NotOpaqueState,
+}
+
+/// Shared opaque-state rectifier decision for 2xx SSE first-chunk failures.
+///
+/// Used by the failover chain, the model router and direct custom-channel /
+/// plugin endpoints so all three perform the same detection, negative-cache
+/// recording, body-rebuild check and RECT-023 terminal decision.
+fn decide_responses_opaque_state_stream_retry(
+    context: &GatewayRuntimeContext,
+    provider: &UpstreamProvider,
+    route: &GatewayRoute,
+    responses_encrypted_content_rectifier_enabled: bool,
+    failure_kind: GatewayFailureKind,
+    error: &GatewayForwardError,
+    response: &DebugHttpResponse,
+    already_force_stripped: bool,
+) -> ResponsesOpaqueStateStreamDecision {
+    if !is_2xx_sse_protocol_error_response(failure_kind, error, response)
+        || !responses_encrypted_content_rectifier_enabled
+        || provider.target_protocol != AiProtocol::OpenAiResponses
+        || route_is_openai_responses_compact(route)
+    {
+        return ResponsesOpaqueStateStreamDecision::NotOpaqueState;
+    }
+    let Some(sent_body) = response.upstream_request_body.as_deref() else {
+        return ResponsesOpaqueStateStreamDecision::NotOpaqueState;
+    };
+    let Some(mut opaque_error) = error
+        .upstream_response_body
+        .as_deref()
+        .and_then(detect_responses_opaque_state_error_in_sse)
+        .filter(|opaque_error| {
+            opaque_state_retry_allows_request(opaque_error, Some(sent_body))
+        })
+    else {
+        return ResponsesOpaqueStateStreamDecision::NotOpaqueState;
+    };
+    if ProviderBodyCompat::from_provider_meta(Some(&provider.meta), provider.target_protocol)
+        != Some(ProviderBodyCompat::CodexOfficial)
+    {
+        opaque_error.replace_compaction = true;
+    }
+    if opaque_error.should_cache_cipher {
+        context.side_stores.remember_rejected_responses_ciphers(
+            provider_config_identity(provider),
+            sent_body,
+            opaque_error.message.as_deref().unwrap_or_default(),
+        );
+    }
+    if already_force_stripped {
+        // RECT-023: reasoning was already stripped once and the upstream still
+        // rejects the same opaque state. If this turn's own input is an
+        // encrypted sub-agent task, nothing retryable is left.
+        return if current_input_is_encrypted_agent_task(sent_body) {
+            ResponsesOpaqueStateStreamDecision::UnreadableAgentTask
+        } else {
+            ResponsesOpaqueStateStreamDecision::NotOpaqueState
+        };
+    }
+    match build_responses_encrypted_content_rectified_body(sent_body, &opaque_error) {
+        Ok(Some(_)) => ResponsesOpaqueStateStreamDecision::Retry(opaque_error),
+        Ok(None) => {
+            if current_input_is_encrypted_agent_task(sent_body) {
+                ResponsesOpaqueStateStreamDecision::UnreadableAgentTask
+            } else {
+                ResponsesOpaqueStateStreamDecision::NotOpaqueState
+            }
+        }
+        Err(_) => ResponsesOpaqueStateStreamDecision::NotOpaqueState,
+    }
+}
+
 struct StreamingSemanticProbe {
     enabled: bool,
     buffer: Vec<u8>,
@@ -967,6 +1065,15 @@ fn sse_event_name(block: &str) -> Option<String> {
     })
 }
 
+/// Whether one Responses WebSocket event frame carries meaningful output.
+///
+/// Reuses the HTTP 200 SSE first-chunk probe predicate so the WebSocket
+/// opaque-state rectifier holds back exactly the same lifecycle frames
+/// (`response.created` / `in_progress` / `queued` / empty part adds).
+pub(super) fn websocket_event_has_meaningful_content(value: &Value) -> bool {
+    sse_value_has_meaningful_content(None, value)
+}
+
 fn sse_value_has_meaningful_content(event_name: Option<&str>, value: &Value) -> bool {
     // Failure envelopes are NOT "meaningful success content". They are detected
     // separately by gateway_body_reports_error / classify_success_protocol_error.
@@ -996,8 +1103,11 @@ fn sse_value_has_meaningful_content(event_name: Option<&str>, value: &Value) -> 
     match event_type {
         "response.created"
         | "response.in_progress"
+        | "response.queued"
         | "response.output_item.added"
         | "response.content_part.added"
+        | "response.reasoning_summary_part.added"
+        | "response.reasoning_summary_part.done"
         | "response.output_text.done"
         | "response.reasoning_summary_text.done"
         | "response.function_call_arguments.done"
@@ -1023,7 +1133,14 @@ fn sse_value_has_meaningful_content(event_name: Option<&str>, value: &Value) -> 
 
 fn responses_sse_event_has_meaningful_content(event_type: &str, value: &Value) -> bool {
     match event_type {
-        "response.created" | "response.in_progress" | "response.content_part.added" => false,
+        "response.created"
+        | "response.in_progress"
+        | "response.queued"
+        | "response.content_part.added"
+        | "response.reasoning_summary_part.added" => false,
+        "response.reasoning_summary_part.done" => value
+            .get("part")
+            .is_some_and(content_part_has_meaningful_content),
         "response.output_text.delta" | "response.reasoning_summary_text.delta" => value
             .get("delta")
             .and_then(Value::as_str)
@@ -4061,101 +4178,45 @@ async fn send_resolved_endpoint_request(
                         Err(error) => {
                             let failure_kind = error.kind;
                             let category = model_health::classify_failure(failure_kind).category;
-                            let is_2xx_sse_protocol_error = failure_kind
-                                == GatewayFailureKind::UpstreamBadRequest
-                                && error.message == FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE
-                                && (200..300).contains(&response.status_code)
-                                && response_is_sse_header_pairs(&response.headers);
-                            let mut unreadable_agent_task = false;
-                            if is_2xx_sse_protocol_error
-                                && settings.responses_encrypted_content_rectifier_enabled
-                                && provider.target_protocol == AiProtocol::OpenAiResponses
-                                && !route_is_openai_responses_compact(route)
-                            {
-                                if let Some(opaque_err) = error
-                                    .upstream_response_body
-                                    .as_deref()
-                                    .and_then(detect_responses_opaque_state_error_in_sse)
-                                    .filter(|opaque_err| {
-                                        opaque_state_retry_allows_request(
-                                            opaque_err,
-                                            response.upstream_request_body.as_deref(),
-                                        )
-                                    })
-                                    .map(|mut opaque_err| {
-                                        if ProviderBodyCompat::from_provider_meta(
-                                            Some(&provider.meta),
-                                            provider.target_protocol,
-                                        ) != Some(ProviderBodyCompat::CodexOfficial)
-                                        {
-                                            opaque_err.replace_compaction = true;
-                                        }
-                                        opaque_err
-                                    })
-                                {
-                                    if let Some(sent_body) =
-                                        response.upstream_request_body.as_deref()
-                                    {
-                                        if opaque_err.should_cache_cipher {
-                                            context
-                                                .side_stores
-                                                .remember_rejected_responses_ciphers(
-                                                    provider_config_identity(provider),
-                                                    sent_body,
-                                                    opaque_err
-                                                        .message
-                                                        .as_deref()
-                                                        .unwrap_or_default(),
-                                                );
-                                        }
-                                        if force_strip_responses_opaque_state.is_some() {
-                                            unreadable_agent_task =
-                                                current_input_is_encrypted_agent_task(sent_body);
-                                        } else {
-                                            match build_responses_encrypted_content_rectified_body(
-                                                sent_body,
-                                                &opaque_err,
-                                            ) {
-                                                Ok(Some(_)) => {
-                                                    force_strip_responses_opaque_state =
-                                                        Some(opaque_err.clone());
-                                                    is_opaque_state_rectifier_retry = true;
-                                                    if let Some(live) = live {
-                                                        live.note_retrying();
-                                                    }
-                                                    continue;
-                                                }
-                                                Ok(None) => {
-                                                    unreadable_agent_task =
-                                                        current_input_is_encrypted_agent_task(
-                                                            sent_body,
-                                                        );
-                                                }
-                                                Err(_) => {}
-                                            }
-                                        }
+                            match decide_responses_opaque_state_stream_retry(
+                                context,
+                                provider,
+                                route,
+                                settings.responses_encrypted_content_rectifier_enabled,
+                                failure_kind,
+                                &error,
+                                &response,
+                                force_strip_responses_opaque_state.is_some(),
+                            ) {
+                                ResponsesOpaqueStateStreamDecision::Retry(opaque_error) => {
+                                    force_strip_responses_opaque_state = Some(opaque_error);
+                                    is_opaque_state_rectifier_retry = true;
+                                    if let Some(live) = live {
+                                        live.note_retrying();
                                     }
+                                    continue;
                                 }
-                            }
-                            if unreadable_agent_task {
-                                let terminal = unreadable_agent_task_terminal_from_stream(
-                                    route,
-                                    provider,
-                                    response,
-                                    error.upstream_response_body.clone(),
-                                );
-                                provider_attempts.push(provider_attempt_log(
-                                    &terminal,
-                                    AttemptTiming::finish(
-                                        attempt_started_at,
-                                        attempt_started,
-                                        attempt_retry_wait,
-                                    ),
-                                    context,
-                                ));
-                                let mut terminal = terminal;
-                                terminal.provider_attempts = provider_attempts;
-                                return terminal;
+                                ResponsesOpaqueStateStreamDecision::UnreadableAgentTask => {
+                                    let terminal = unreadable_agent_task_terminal_from_stream(
+                                        route,
+                                        provider,
+                                        response,
+                                        error.upstream_response_body.clone(),
+                                    );
+                                    provider_attempts.push(provider_attempt_log(
+                                        &terminal,
+                                        AttemptTiming::finish(
+                                            attempt_started_at,
+                                            attempt_started,
+                                            attempt_retry_wait,
+                                        ),
+                                        context,
+                                    ));
+                                    let mut terminal = terminal;
+                                    terminal.provider_attempts = provider_attempts;
+                                    return terminal;
+                                }
+                                ResponsesOpaqueStateStreamDecision::NotOpaqueState => {}
                             }
                             let failure_response = streaming_first_chunk_failure_response(
                                 route,
@@ -5452,107 +5513,57 @@ async fn forward_model_router_targets(
                                 // from the selected upstream, not evidence that its model is
                                 // unhealthy. Keep the failure response/category unchanged,
                                 // but do not let repeated 2xx SSE envelopes cool the model.
-                                let is_2xx_sse_protocol_error = failure_kind
-                                    == GatewayFailureKind::UpstreamBadRequest
-                                    && error.message == FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE
-                                    && (200..300).contains(&response.status_code)
-                                    && response_is_sse_header_pairs(&response.headers);
-                                let mut unreadable_agent_task = false;
-                                if is_2xx_sse_protocol_error
-                                    && settings.responses_encrypted_content_rectifier_enabled
-                                    && provider.target_protocol == AiProtocol::OpenAiResponses
-                                    && !route_is_openai_responses_compact(route)
-                                {
-                                    if let Some(opaque_err) = error
-                                        .upstream_response_body
-                                        .as_deref()
-                                        .and_then(detect_responses_opaque_state_error_in_sse)
-                                        .filter(|opaque_err| {
-                                            opaque_state_retry_allows_request(
-                                                opaque_err,
-                                                response.upstream_request_body.as_deref(),
-                                            )
-                                        })
-                                        .map(|mut opaque_err| {
-                                            if ProviderBodyCompat::from_provider_meta(
-                                                Some(&provider.meta),
-                                                provider.target_protocol,
-                                            ) != Some(ProviderBodyCompat::CodexOfficial)
-                                            {
-                                                opaque_err.replace_compaction = true;
-                                            }
-                                            opaque_err
-                                        })
-                                    {
-                                        if let Some(sent_body) =
-                                            response.upstream_request_body.as_deref()
-                                        {
-                                            if opaque_err.should_cache_cipher {
-                                                context
-                                                    .side_stores
-                                                    .remember_rejected_responses_ciphers(
-                                                        provider_config_identity(&provider),
-                                                        sent_body,
-                                                        opaque_err
-                                                            .message
-                                                            .as_deref()
-                                                            .unwrap_or_default(),
-                                                    );
-                                            }
-                                            if force_strip_responses_opaque_state.is_some() {
-                                                unreadable_agent_task =
-                                                    current_input_is_encrypted_agent_task(
-                                                        sent_body,
-                                                    );
-                                            } else {
-                                                match build_responses_encrypted_content_rectified_body(
-                                                    sent_body,
-                                                    &opaque_err,
-                                                ) {
-                                                    Ok(Some(_)) => {
-                                                        force_strip_responses_opaque_state =
-                                                            Some(opaque_err.clone());
-                                                        is_opaque_state_rectifier_retry = true;
-                                                        if let Some(live) = live {
-                                                            live.note_retrying();
-                                                        }
-                                                        continue;
-                                                    }
-                                                    Ok(None) => {
-                                                        unreadable_agent_task =
-                                                            current_input_is_encrypted_agent_task(
-                                                                sent_body,
-                                                            );
-                                                    }
-                                                    Err(_) => {}
-                                                }
-                                            }
+                                match decide_responses_opaque_state_stream_retry(
+                                    context,
+                                    &provider,
+                                    route,
+                                    settings.responses_encrypted_content_rectifier_enabled,
+                                    failure_kind,
+                                    &error,
+                                    &response,
+                                    force_strip_responses_opaque_state.is_some(),
+                                ) {
+                                    ResponsesOpaqueStateStreamDecision::Retry(opaque_error) => {
+                                        force_strip_responses_opaque_state = Some(opaque_error);
+                                        is_opaque_state_rectifier_retry = true;
+                                        if let Some(live) = live {
+                                            live.note_retrying();
                                         }
+                                        continue;
                                     }
-                                }
-                                if unreadable_agent_task {
-                                    let mut terminal =
-                                        unreadable_agent_task_terminal_from_stream(
-                                            route,
-                                            &provider,
-                                            response,
-                                            error.upstream_response_body.clone(),
+                                    ResponsesOpaqueStateStreamDecision::UnreadableAgentTask => {
+                                        let mut terminal =
+                                            unreadable_agent_task_terminal_from_stream(
+                                                route,
+                                                &provider,
+                                                response,
+                                                error.upstream_response_body.clone(),
+                                            );
+                                        apply_billing_meta(&mut terminal);
+                                        retry_state.provider_attempts.push(
+                                            model_router_attempt_log(
+                                                &terminal,
+                                                AttemptTiming::finish(
+                                                    attempt_started_at,
+                                                    attempt_started,
+                                                    attempt_retry_wait,
+                                                ),
+                                                context,
+                                                sticky_hit,
+                                            ),
                                         );
-                                    apply_billing_meta(&mut terminal);
-                                    retry_state.provider_attempts.push(model_router_attempt_log(
-                                        &terminal,
-                                        AttemptTiming::finish(
-                                            attempt_started_at,
-                                            attempt_started,
-                                            attempt_retry_wait,
-                                        ),
-                                        context,
-                                        sticky_hit,
-                                    ));
-                                    terminal.provider_attempts =
-                                        retry_state.provider_attempts.clone();
-                                    return ModelRouterOutcome::TerminalFailure(terminal);
+                                        terminal.provider_attempts =
+                                            retry_state.provider_attempts.clone();
+                                        return ModelRouterOutcome::TerminalFailure(terminal);
+                                    }
+                                    ResponsesOpaqueStateStreamDecision::NotOpaqueState => {}
                                 }
+                                let is_2xx_sse_protocol_error =
+                                    is_2xx_sse_protocol_error_response(
+                                        failure_kind,
+                                        &error,
+                                        &response,
+                                    );
                                 if !is_2xx_sse_protocol_error && !disable_health_mutation {
                                     manager.model_router().record_failure(&target.id);
                                     retry_state.health_changed |=
@@ -8305,97 +8316,38 @@ async fn forward_to_upstream(
                                 // from the selected upstream, not evidence that its model is
                                 // unhealthy. Keep the failure response/category unchanged,
                                 // but do not let repeated 2xx SSE envelopes cool the model.
-                                let is_2xx_sse_protocol_error = failure_kind
-                                    == GatewayFailureKind::UpstreamBadRequest
-                                    && error.message == FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE
-                                    && (200..300).contains(&response.status_code)
-                                    && response_is_sse_header_pairs(&response.headers);
+                                let is_2xx_sse_protocol_error = is_2xx_sse_protocol_error_response(
+                                    failure_kind,
+                                    &error,
+                                    &response,
+                                );
                                 // HTTP 200 SSE pre-first-output opaque-state rejection
                                 // (e.g. Azure foreign resource, invalid encrypted_content,
                                 // or foreign item id prefix): strip opaque state and retry
                                 // once on the same provider without cooling health.
                                 let mut unreadable_agent_task = false;
-                                if is_2xx_sse_protocol_error
-                                    && settings.responses_encrypted_content_rectifier_enabled
-                                    && provider.target_protocol == AiProtocol::OpenAiResponses
-                                    && !route_is_openai_responses_compact(route)
-                                {
-                                    if let Some(opaque_err) = error
-                                        .upstream_response_body
-                                        .as_deref()
-                                        .and_then(detect_responses_opaque_state_error_in_sse)
-                                        .filter(|opaque_err| {
-                                            opaque_state_retry_allows_request(
-                                                opaque_err,
-                                                response.upstream_request_body.as_deref(),
-                                            )
-                                        })
-                                        .map(|mut opaque_err| {
-                                            if ProviderBodyCompat::from_provider_meta(
-                                                Some(&provider.meta),
-                                                provider.target_protocol,
-                                            ) != Some(ProviderBodyCompat::CodexOfficial)
-                                            {
-                                                opaque_err.replace_compaction = true;
-                                            }
-                                            opaque_err
-                                        })
-                                    {
-                                        if let Some(sent_body) =
-                                            response.upstream_request_body.as_deref()
-                                        {
-                                            if opaque_err.should_cache_cipher {
-                                                context
-                                                    .side_stores
-                                                    .remember_rejected_responses_ciphers(
-                                                        provider_config_identity(&provider),
-                                                        sent_body,
-                                                        opaque_err
-                                                            .message
-                                                            .as_deref()
-                                                            .unwrap_or_default(),
-                                                    );
-                                            }
-                                            if force_strip_responses_opaque_state.is_some() {
-                                                // RECT-023: the reasoning was already
-                                                // stripped once and the upstream still
-                                                // rejects the same opaque state. If the
-                                                // turn's own input is an encrypted
-                                                // sub-agent task, nothing retryable is
-                                                // left; answer the explicit terminal 400.
-                                                unreadable_agent_task =
-                                                    current_input_is_encrypted_agent_task(
-                                                        sent_body,
-                                                    );
-                                            } else {
-                                                match build_responses_encrypted_content_rectified_body(
-                                                    sent_body,
-                                                    &opaque_err,
-                                                ) {
-                                                    Ok(Some(_)) => {
-                                                        force_strip_responses_opaque_state =
-                                                            Some(opaque_err.clone());
-                                                        is_opaque_state_rectifier_retry = true;
-                                                        if let Some(live) = live {
-                                                            live.note_retrying();
-                                                        }
-                                                        continue;
-                                                    }
-                                                    Ok(None) => {
-                                                        // Only the sub-agent task is left
-                                                        // unreadable: no retry or failover
-                                                        // can change the answer, so answer
-                                                        // locally like the 4xx / 2xx paths.
-                                                        unreadable_agent_task =
-                                                            current_input_is_encrypted_agent_task(
-                                                                sent_body,
-                                                            );
-                                                    }
-                                                    Err(_) => {}
-                                                }
-                                            }
+                                match decide_responses_opaque_state_stream_retry(
+                                    context,
+                                    &provider,
+                                    route,
+                                    settings.responses_encrypted_content_rectifier_enabled,
+                                    failure_kind,
+                                    &error,
+                                    &response,
+                                    force_strip_responses_opaque_state.is_some(),
+                                ) {
+                                    ResponsesOpaqueStateStreamDecision::Retry(opaque_error) => {
+                                        force_strip_responses_opaque_state = Some(opaque_error);
+                                        is_opaque_state_rectifier_retry = true;
+                                        if let Some(live) = live {
+                                            live.note_retrying();
                                         }
+                                        continue;
                                     }
+                                    ResponsesOpaqueStateStreamDecision::UnreadableAgentTask => {
+                                        unreadable_agent_task = true;
+                                    }
+                                    ResponsesOpaqueStateStreamDecision::NotOpaqueState => {}
                                 }
                                 if unreadable_agent_task {
                                     save_health_registry_if_needed(context, retry_state.health_changed);
@@ -10005,92 +9957,11 @@ async fn send_upstream_request(
             }
         };
 
-        let thinking_signature_rejection = if route.cli_key == GatewayCliKey::Claude {
-            should_rectify_thinking_signature(status_code, &body)
-        } else {
-            // Codex/other CLI replaying Responses history into an Anthropic
-            // target: require the self-evident encrypted-state wording instead
-            // of the broad `invalid request` fallback.
-            should_rectify_encrypted_reasoning_state(status_code, &body)
-        };
-        if should_attempt_thinking_signature_rectifier && thinking_signature_rejection {
-            if let Some(rectified) = build_retry_upstream_body(
-                request,
-                requested_model,
-                upstream_model_id,
-                true,
-                cache_injection_enabled,
-                route,
-                source_protocol,
-                provider.target_protocol,
-                conversion_route,
-                Some(&provider.meta),
-                Some(context),
-                Some(provider),
-                route_declares_streaming(route),
-                compact_compat,
-                remote_compaction,
-                &pre_on_provider_body,
-            )? {
-                let mut rectified_body = rectified.body;
-                let mut rectified_header_mutations = HeaderMutations::default();
-                if let Some(middleware) = context.middleware() {
-                    if middleware.has_provider_hooks() {
-                        let info = middleware_request_info_for_protocol(
-                            request,
-                            route,
-                            Some(provider.target_protocol),
-                            source_protocol,
-                        );
-                        let target = ProviderTarget {
-                            id: provider.id.clone(),
-                            name: provider.name.clone(),
-                            account: plugin_account.clone().unwrap_or_default(),
-                            model: upstream_model_id.to_string(),
-                        };
-                        let (next_body, mutations) = middleware
-                            .run_on_provider_with_headers(
-                                &rectified_body,
-                                &info,
-                                &target,
-                                middleware_state,
-                            )
-                            .await;
-                        rectified_body = next_body;
-                        rectified_header_mutations = mutations;
-                    }
-                }
-                let rectified_body = match privacy {
-                    Some(privacy) => {
-                        privacy
-                            .prepare(&rectified_body, &provider.id)
-                            .map_err(|message| {
-                                privacy.fail();
-                                GatewayForwardError::new(message, GatewayFailureKind::RequestSchema)
-                            })?
-                    }
-                    None => rectified_body,
-                };
-                let rectified_headers = headers_with_middleware_mutations(
-                    &base_headers,
-                    middleware_state,
-                    rectified_header_mutations,
-                );
-                let retry = RectifiedRetryBody {
-                    headers: &rectified_headers,
-                    body: rectified_body,
-                    conversion_context: Some(rectified.conversion_context),
-                    lossy_warnings: rectified.lossy_warnings,
-                    pipeline: rectified.pipeline,
-                    pipeline_context: rectified.pipeline_context,
-                    observations: rectified.observations,
-                    remote_compaction: None,
-                };
-                return execute_rectified_retry(&retry_transport, provider, &attempt, retry, false)
-                    .await;
-            }
-        }
-
+        // Responses opaque-state detection runs before the Claude
+        // thinking-signature rectifier: a Claude -> Responses request rejected
+        // for unreadable encrypted state must not fall into Claude's broad
+        // `invalid request` fallback and lose its top-level `reasoning` config.
+        let mut responses_opaque_state_detected = false;
         if should_attempt_responses_encrypted_content_rectifier {
             // `array_above_max_length` is a generic param-shaped error: only
             // treat it as a reasoning rejection when the sent body actually
@@ -10137,6 +10008,7 @@ async fn send_upstream_request(
                             replace_compaction: true,
                         })
                     });
+            responses_opaque_state_detected = encrypted_content_error.is_some();
             if let Some(encrypted_content_error) = encrypted_content_error {
                 if encrypted_content_error.should_cache_cipher {
                     context.side_stores.remember_rejected_responses_ciphers(
@@ -10193,6 +10065,107 @@ async fn send_upstream_request(
                         ),
                         plugin_account_guard.selected(plugin_account.as_ref()),
                     ));
+                }
+            }
+        }
+
+        // Only fall through to the thinking-signature rectifier when the
+        // Responses detector did not already claim this rejection. An error
+        // that matched (even if the rebuild found nothing left to strip) must
+        // not be rewritten by Claude's broad `invalid request` fallback.
+        if !responses_opaque_state_detected && should_attempt_thinking_signature_rectifier {
+            let thinking_signature_rejection = if route.cli_key == GatewayCliKey::Claude {
+                should_rectify_thinking_signature(status_code, &body)
+            } else {
+                // Codex/other CLI replaying Responses history into an Anthropic
+                // target: require the self-evident encrypted-state wording instead
+                // of the broad `invalid request` fallback.
+                should_rectify_encrypted_reasoning_state(status_code, &body)
+            };
+            if thinking_signature_rejection {
+                if let Some(rectified) = build_retry_upstream_body(
+                    request,
+                    requested_model,
+                    upstream_model_id,
+                    true,
+                    cache_injection_enabled,
+                    route,
+                    source_protocol,
+                    provider.target_protocol,
+                    conversion_route,
+                    Some(&provider.meta),
+                    Some(context),
+                    Some(provider),
+                    route_declares_streaming(route),
+                    compact_compat,
+                    remote_compaction,
+                    &pre_on_provider_body,
+                )? {
+                    let mut rectified_body = rectified.body;
+                    let mut rectified_header_mutations = HeaderMutations::default();
+                    if let Some(middleware) = context.middleware() {
+                        if middleware.has_provider_hooks() {
+                            let info = middleware_request_info_for_protocol(
+                                request,
+                                route,
+                                Some(provider.target_protocol),
+                                source_protocol,
+                            );
+                            let target = ProviderTarget {
+                                id: provider.id.clone(),
+                                name: provider.name.clone(),
+                                account: plugin_account.clone().unwrap_or_default(),
+                                model: upstream_model_id.to_string(),
+                            };
+                            let (next_body, mutations) = middleware
+                                .run_on_provider_with_headers(
+                                    &rectified_body,
+                                    &info,
+                                    &target,
+                                    middleware_state,
+                                )
+                                .await;
+                            rectified_body = next_body;
+                            rectified_header_mutations = mutations;
+                        }
+                    }
+                    let rectified_body = match privacy {
+                        Some(privacy) => {
+                            privacy
+                                .prepare(&rectified_body, &provider.id)
+                                .map_err(|message| {
+                                    privacy.fail();
+                                    GatewayForwardError::new(
+                                        message,
+                                        GatewayFailureKind::RequestSchema,
+                                    )
+                                })?
+                        }
+                        None => rectified_body,
+                    };
+                    let rectified_headers = headers_with_middleware_mutations(
+                        &base_headers,
+                        middleware_state,
+                        rectified_header_mutations,
+                    );
+                    let retry = RectifiedRetryBody {
+                        headers: &rectified_headers,
+                        body: rectified_body,
+                        conversion_context: Some(rectified.conversion_context),
+                        lossy_warnings: rectified.lossy_warnings,
+                        pipeline: rectified.pipeline,
+                        pipeline_context: rectified.pipeline_context,
+                        observations: rectified.observations,
+                        remote_compaction: None,
+                    };
+                    return execute_rectified_retry(
+                        &retry_transport,
+                        provider,
+                        &attempt,
+                        retry,
+                        false,
+                    )
+                    .await;
                 }
             }
         }
@@ -14904,7 +14877,7 @@ fn should_attempt_responses_encrypted_content_rectifier(
         && target_protocol == AiProtocol::OpenAiResponses
         && !route_is_openai_responses_compact(route)
         && !should_stream_response(request, route, headers, status_code)
-        && ((400..500).contains(&status_code) || status_code == 502)
+        && ((400..500).contains(&status_code) || matches!(status_code, 500 | 502))
 }
 
 /// Renders a sealed compaction item as the SSE lifecycle a streaming client waits on.
@@ -16294,8 +16267,20 @@ fn prepare_websocket_request_with_model(
             object.insert(key.to_string(), value.clone());
         }
     }
+    let mut body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    // Responses WebSocket turns share the HTTP negative cache: pre-strip
+    // reasoning items whose ciphertext a given provider configuration already
+    // rejected. `strip_known_invalid_responses_ciphers` only edits `input`, so
+    // the control fields copied above stay intact.
+    if context
+        .settings_snapshot()
+        .responses_encrypted_content_rectifier_enabled
+    {
+        strip_known_invalid_responses_ciphers(context, provider, &mut body)
+            .map_err(|error| error.message)?;
+    }
     Ok(PreparedWebSocketRequest {
-        body: serde_json::to_vec(&payload).map_err(|error| error.to_string())?,
+        body,
         upstream_model,
         xai_namespace_restore_map: prepared.xai_namespace_restore_map,
         observations: prepared.observations,
@@ -17898,6 +17883,12 @@ fn apply_openai_responses_provider_body_compat(
     object: &mut serde_json::Map<String, Value>,
     provider_kind: Option<ProviderBodyCompat>,
 ) {
+    // This Gateway's own signature markers live in `encrypted_content` as
+    // `ai-toolbox.sig.<provider>:...`. No real Responses upstream can decrypt
+    // them, so strip those reasoning items for every Responses target. Plain
+    // reasoning without a ciphertext (e.g. DeepSeek text reasoning) and native
+    // `gAAAA...` ciphertext must stay untouched.
+    strip_ai_toolbox_signed_reasoning_items(object);
     if provider_kind == Some(ProviderBodyCompat::CodexOfficial) {
         apply_codex_official_responses_body_compat(object);
     }
@@ -17912,6 +17903,27 @@ fn apply_openai_responses_provider_body_compat(
     ) {
         object.remove("metadata");
     }
+}
+
+/// Removes `input[]` reasoning items carrying this Gateway's internal
+/// `ai-toolbox.sig.*` `encrypted_content` marker. Returns the removed count.
+fn strip_ai_toolbox_signed_reasoning_items(
+    object: &mut serde_json::Map<String, Value>,
+) -> usize {
+    let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let original_len = input.len();
+    input.retain(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return true;
+        }
+        !item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| content.starts_with("ai-toolbox.sig."))
+    });
+    original_len - input.len()
 }
 
 fn apply_codex_official_responses_body_compat(object: &mut serde_json::Map<String, Value>) {
@@ -30934,6 +30946,10 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
 
     #[test]
     fn thinking_signature_rectifier_rebuilds_converted_body_after_matching_error() {
+        // No signature: any signed Claude thinking block carries the gateway's
+        // internal `ai-toolbox.sig.*` marker, which is stripped for every
+        // Responses target before the request is sent. This fixture keeps an
+        // unsigned thinking block so the retry's thinking cleanup is observable.
         let request = debug_request(
             br#"{
                 "model":"gpt-5",
@@ -30943,8 +30959,8 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
                     {
                         "role":"assistant",
                         "content":[
-                            {"type":"thinking","thinking":"hidden","signature":"sig-a"},
-                            {"type":"text","text":"visible","signature":"sig-b"}
+                            {"type":"thinking","thinking":"hidden"},
+                            {"type":"text","text":"visible"}
                         ]
                     }
                 ]
@@ -31001,10 +31017,16 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             !rectified.to_string().contains("hidden"),
             "rectifier retry should remove thinking text"
         );
-        assert!(
-            !rectified.to_string().contains("sig-a"),
-            "rectifier retry should remove thinking signatures"
-        );
+        assert!(original["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
+        assert!(!rectified["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
         assert!(rectified.to_string().contains("visible"));
     }
 
@@ -31069,29 +31091,95 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             400,
             br#"{"error":{"message":"Invalid JSON schema: strict must be a boolean"}}"#
         ));
-        assert!(!should_rectify_responses_encrypted_content(
+        // 500/502 only accept self-identifying encrypted-state rejections;
+        // other 5xx codes are never treated as state rejections.
+        assert!(should_rectify_responses_encrypted_content(
             500,
             br#"{"error":{"message":"The encrypted content could not be verified"}}"#
+        ));
+        assert!(!should_rectify_responses_encrypted_content(
+            503,
+            br#"{"error":{"message":"The encrypted content could not be verified"}}"#
+        ));
+        assert!(!should_rectify_responses_encrypted_content(
+            500,
+            br#"{"error":{"message":"Internal server error"}}"#
         ));
     }
 
     #[test]
-    fn responses_encrypted_content_rectifier_matches_only_the_pinned_502_wording() {
-        // The ChatGPT backend answers an undecodable function-output fragment
-        // with this exact sentence and HTTP 502.
-        assert!(should_rectify_responses_encrypted_content(
-            502,
-            br#"{"error":{"message":"Encrypted function output content could not be decrypted or decoded."}}"#
-        ));
+    fn responses_encrypted_content_rectifier_matches_self_evident_500_and_502_rejections() {
+        for status in [500, 502] {
+            // The ChatGPT backend answers an undecodable function-output
+            // fragment with this exact sentence.
+            let detected = detect_responses_encrypted_content_error(
+                status,
+                br#"{"error":{"message":"Encrypted function output content could not be decrypted or decoded."}}"#,
+            )
+            .expect("pinned function output rejection");
+            assert!(detected.strip_reasoning);
+            assert!(
+                !detected.should_cache_cipher,
+                "the pinned function-output wording is not cipher cache evidence"
+            );
+
+            let detected = detect_responses_encrypted_content_error(
+                status,
+                br#"{"error":{"code":"invalid_encrypted_content","message":"cannot read state"}}"#,
+            )
+            .expect("structured invalid_encrypted_content rejection");
+            assert!(detected.strip_reasoning);
+            assert!(detected.should_cache_cipher);
+            assert!(!detected.replace_compaction);
+
+            let detected = detect_responses_encrypted_content_error(
+                status,
+                br#"{"error":{"param":"encrypted_content","message":"cannot read state"}}"#,
+            )
+            .expect("structured encrypted_content param rejection");
+            assert!(detected.strip_reasoning);
+            assert!(detected.should_cache_cipher);
+
+            let detected = detect_responses_encrypted_content_error(
+                status,
+                br#"{"error":{"message":"The encrypted content for item rs_0907853f could not be verified. Reason: Encrypted content item_id did not match the target item id."}}"#,
+            )
+            .expect("item_id mismatch rejection");
+            assert!(detected.strip_reasoning);
+            assert!(detected.should_cache_cipher);
+
+            let detected = detect_responses_encrypted_content_error(
+                status,
+                br#"{"error":{"message":"The encrypted content for item cmp_0123456789abcdef could not be verified."}}"#,
+            )
+            .expect("compaction rejection");
+            assert!(detected.replace_compaction);
+
+            // Generic 500/502 and narrow 4xx-only shapes must not trigger.
+            for body in [
+                br#"{"error":{"message":"upstream overloaded"}}"#.as_slice(),
+                br#"{"code":"invalid-argument","error":"Invalid value for temperature"}"#.as_slice(),
+                br#"{"error":{"code":"invalid_id_prefix","message":"bad id prefix"}}"#.as_slice(),
+                br#"{"error":{"code":"array_above_max_length","message":"array too long"}}"#.as_slice(),
+                br#"{"error":{"message":"Expected an ID that begins with 'msg_'"}}"#.as_slice(),
+            ] {
+                assert!(
+                    detect_responses_encrypted_content_error(status, body).is_none(),
+                    "status {status} must not match non-self-evident body: {}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+        assert!(detect_responses_encrypted_content_error(
+            503,
+            br#"{"error":{"code":"invalid_encrypted_content","message":"cannot read state"}}"#
+        )
+        .is_none());
         // Any other 502 is an upstream failure, not a statement about the
         // replayed state, so it must not trigger the rectifier.
         assert!(!should_rectify_responses_encrypted_content(
             502,
-            br#"{"error":{"message":"The encrypted content could not be verified"}}"#
-        ));
-        assert!(!should_rectify_responses_encrypted_content(
-            500,
-            br#"{"error":{"message":"Encrypted function output content could not be decrypted or decoded."}}"#
+            br#"{"error":{"message":"Bad gateway upstream connection reset"}}"#
         ));
     }
 
@@ -32165,8 +32253,18 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             &request,
             &route,
             &headers,
-            500,
+            501,
         ));
+        for status in [500, 502] {
+            assert!(should_attempt_responses_encrypted_content_rectifier(
+                true,
+                AiProtocol::OpenAiResponses,
+                &request,
+                &route,
+                &headers,
+                status,
+            ));
+        }
         assert!(should_filter_known_invalid_responses_ciphers(
             true,
             AiProtocol::OpenAiResponses,
@@ -36319,6 +36417,86 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 
     const CHAT_OK_BODY: &str = r#"{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
 
+    /// A mock upstream answering a fixed script of chunked SSE responses,
+    /// one per connection.
+    fn spawn_scripted_sse_mock_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock address");
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            for (status_line, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let mut header_end: Option<(usize, usize)> = None;
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    if header_end.is_none() {
+                        if let Some(end) = header_end_index(&request) {
+                            let headers =
+                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.trim() == "content-length" {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            header_end = Some((end, length));
+                        }
+                    }
+                    if header_end.is_some_and(|(end, length)| request.len() >= end + length) {
+                        break;
+                    }
+                }
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                if stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                for chunk in body.as_bytes().chunks(37) {
+                    if stream
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .is_err()
+                        || stream.write_all(chunk).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
     fn authorization_of(request: &str) -> String {
         request
             .lines()
@@ -38152,6 +38330,405 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         assert!(context.magpie_session_route("session-0").is_none());
         assert!(context.magpie_session_route("session-200").is_some());
         assert!(context.magpie_session_route("session-299").is_some());
+    }
+
+    #[test]
+    fn responses_lifecycle_events_are_not_meaningful_until_reasoning_summary_has_text() {
+        for event_type in [
+            "response.queued",
+            "response.reasoning_summary_part.added",
+        ] {
+            let value = json!({
+                "type": event_type,
+                "response": {"id": "resp_1", "status": "queued", "output": []},
+                "part": {"type": "summary_text", "text": "already present"}
+            });
+            assert!(
+                !sse_value_has_meaningful_content(Some(event_type), &value),
+                "{event_type} must not commit the first chunk"
+            );
+            assert!(!responses_sse_event_has_meaningful_content(event_type, &value));
+        }
+        for part in [
+            Value::Null,
+            json!({"type": "summary_text", "text": ""}),
+            json!({"type": "summary_text", "text": "   "}),
+        ] {
+            let value = json!({
+                "type": "response.reasoning_summary_part.done",
+                "part": part
+            });
+            assert!(
+                !sse_value_has_meaningful_content(
+                    Some("response.reasoning_summary_part.done"),
+                    &value
+                ),
+                "an empty summary part must not commit: {value}"
+            );
+        }
+        let completed_part = json!({"type": "summary_text", "text": "plan"});
+        let value = json!({
+            "type": "response.reasoning_summary_part.done",
+            "part": completed_part
+        });
+        assert!(sse_value_has_meaningful_content(
+            Some("response.reasoning_summary_part.done"),
+            &value
+        ));
+    }
+
+    #[tokio::test]
+    async fn streaming_first_chunk_does_not_commit_response_queued_before_failure_envelope() {
+        let queued = concat!(
+            "event: response.queued\n",
+            "data: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\",\"output\":[]}}\n\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let failed = concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"The encrypted content for item rs_0907853f could not be verified.\"}}}\n\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let stream: DebugBodyStream =
+            Box::pin(futures_util::stream::iter(vec![Ok(queued), Ok(failed)]));
+        let mut response = streaming_debug_response(stream);
+
+        let error = validate_streaming_first_chunk(&mut response, 1)
+            .await
+            .expect_err("response.queued must not commit a stream that then fails");
+        assert_eq!(error.kind, GatewayFailureKind::UpstreamBadRequest);
+        assert_eq!(error.message, FIRST_CHUNK_PROTOCOL_ERROR_MESSAGE);
+        let snapshot = error
+            .upstream_response_body
+            .as_deref()
+            .expect("queued prefix must be part of the failure snapshot");
+        let opaque = detect_responses_opaque_state_error_in_sse(snapshot)
+            .expect("the failure envelope after queued must be detectable");
+        assert!(opaque.strip_reasoning);
+        assert!(opaque.should_cache_cipher);
+    }
+
+    #[tokio::test]
+    async fn streaming_first_chunk_lifecycle_only_stream_fails_as_empty() {
+        let lifecycle = concat!(
+            "event: response.queued\n",
+            "data: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\",\"output\":[]}}\n\n",
+            "event: response.reasoning_summary_part.added\n",
+            "data: {\"type\":\"response.reasoning_summary_part.added\",\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+            "event: response.reasoning_summary_part.done\n",
+            "data: {\"type\":\"response.reasoning_summary_part.done\",\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let stream: DebugBodyStream =
+            Box::pin(futures_util::stream::iter(vec![Ok(lifecycle)]));
+        let mut response = streaming_debug_response(stream);
+
+        let error = validate_streaming_first_chunk(&mut response, 1)
+            .await
+            .expect_err("lifecycle events alone carry no output");
+        assert_eq!(error.kind, GatewayFailureKind::EmptyResponse);
+    }
+
+    #[test]
+    fn every_responses_target_strips_ai_toolbox_signed_reasoning_items() {
+        let body = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type":"reasoning","encrypted_content":"ai-toolbox.sig.anthropic:private-signature","summary":[{"type":"summary_text","text":"hidden"}]},
+                {"type":"reasoning","encrypted_content":"ai-toolbox.sig.openai_responses:opaque"},
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"plain text reasoning"}]},
+                {"type":"reasoning","encrypted_content":"gAAAA-native-cipher"},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"visible"}]}
+            ]
+        });
+        let encoded = serde_json::to_vec(&body).unwrap();
+
+        for provider_type in [None, Some("deepseek"), Some("custom")] {
+            let after = match provider_type {
+                Some(provider_type) => apply_outbound_adapter_compat_for_provider_type(
+                    encoded.clone(),
+                    None,
+                    AiProtocol::OpenAiResponses,
+                    provider_type,
+                )
+                .unwrap(),
+                None => apply_outbound_adapter_compat(
+                    encoded.clone(),
+                    None,
+                    AiProtocol::OpenAiResponses,
+                )
+                .unwrap(),
+            };
+            let value: Value = serde_json::from_slice(&after).unwrap();
+            let input = value["input"].as_array().unwrap();
+            assert_eq!(input.len(), 3, "{provider_type:?}: {value}");
+            assert!(!value.to_string().contains("ai-toolbox.sig."), "{value}");
+            assert!(input.iter().any(|item| {
+                item["type"] == "reasoning"
+                    && item["summary"][0]["text"] == "plain text reasoning"
+            }));
+            assert!(input
+                .iter()
+                .any(|item| item["encrypted_content"] == "gAAAA-native-cipher"));
+            assert!(input
+                .iter()
+                .any(|item| item["type"] == "message" && item["content"][0]["text"] == "visible"));
+        }
+
+        // CodexOfficial keeps its stricter scrub as well.
+        let codex_after = apply_outbound_adapter_compat_for_provider_type(
+            encoded,
+            None,
+            AiProtocol::OpenAiResponses,
+            "openai-codex",
+        )
+        .unwrap();
+        let codex_value: Value = serde_json::from_slice(&codex_after).unwrap();
+        let codex_input = codex_value["input"].as_array().unwrap();
+        assert_eq!(codex_input.len(), 2, "{codex_value}");
+        assert!(codex_input
+            .iter()
+            .any(|item| item["encrypted_content"] == "gAAAA-native-cipher"));
+        assert!(!codex_value.to_string().contains("ai-toolbox.sig."));
+        assert!(!codex_value.to_string().contains("plain text reasoning"));
+    }
+
+    #[test]
+    fn websocket_responses_preparation_strips_known_invalid_ciphers_when_rectifier_enabled() {
+        let provider = provider_for_cli(GatewayCliKey::Codex);
+        let rejected_body = serde_json::to_vec(&json!({
+            "input": [{"type":"reasoning","id":"rs_1","encrypted_content":"cipher-known-bad"}]
+        }))
+        .unwrap();
+        let request_body = json!({
+            "type": "response.create",
+            "generate": true,
+            "model": "gpt-5",
+            "stream_id": "stream-1",
+            "previous_response_id": "resp_prev",
+            "event_id": "evt-1",
+            "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-known-bad"},
+                {"type":"reasoning","id":"rs_2","encrypted_content":"cipher-fresh"}
+            ]
+        });
+        let request = debug_request(serde_json::to_vec(&request_body).unwrap().as_slice());
+
+        let enabled_context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings {
+                responses_encrypted_content_rectifier_enabled: true,
+                ..ProxyGatewaySettings::default()
+            },
+            None,
+            None,
+        );
+        enabled_context.side_stores.remember_rejected_responses_ciphers(
+            provider_config_identity(&provider),
+            &rejected_body,
+            "The encrypted content for item rs_1 could not be verified.",
+        );
+        let prepared = prepare_websocket_request(
+            &request,
+            &provider,
+            &enabled_context,
+            false,
+            RemoteCompactionCompat::none(),
+        )
+        .expect("prepare websocket request");
+        let sent: Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(sent["type"], "response.create");
+        assert_eq!(sent["generate"], json!(true));
+        assert_eq!(sent["stream_id"], "stream-1");
+        assert_eq!(sent["previous_response_id"], "resp_prev");
+        assert_eq!(sent["event_id"], "evt-1");
+        assert!(!sent.to_string().contains("cipher-known-bad"), "{sent}");
+        assert!(sent.to_string().contains("cipher-fresh"), "{sent}");
+        assert_eq!(sent["input"].as_array().unwrap().len(), 2, "{sent}");
+
+        let disabled_context = GatewayRuntimeContext::new(
+            ProxyGatewaySettings {
+                responses_encrypted_content_rectifier_enabled: false,
+                ..ProxyGatewaySettings::default()
+            },
+            None,
+            None,
+        );
+        disabled_context
+            .side_stores
+            .remember_rejected_responses_ciphers(
+                provider_config_identity(&provider),
+                &rejected_body,
+                "The encrypted content for item rs_1 could not be verified.",
+            );
+        let prepared_disabled = prepare_websocket_request(
+            &request,
+            &provider,
+            &disabled_context,
+            false,
+            RemoteCompactionCompat::none(),
+        )
+        .expect("prepare websocket request");
+        let sent_disabled: Value = serde_json::from_slice(&prepared_disabled.body).unwrap();
+        assert!(sent_disabled.to_string().contains("cipher-known-bad"));
+        assert_eq!(sent_disabled["input"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn direct_plugin_responses_streaming_opaque_state_rejection_is_retried() {
+        let failed = concat!(
+            "event: response.queued\n",
+            "data: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\",\"output\":[]}}\n\n",
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"The encrypted content for item rs_1 could not be verified.\"}}}\n\n"
+        );
+        let success = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"
+        );
+        let (base_url, captured) = spawn_scripted_sse_mock_server(vec![
+            ("200 OK", failed),
+            ("200 OK", success),
+            ("200 OK", success),
+        ]);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-responses",
+            &base_url,
+            "model-a",
+            "",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let request_body = br#"{"model":"model-a","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs_1","encrypted_content":"cipher-old"},{"type":"reasoning","id":"rs_2","encrypted_content":"cipher-fresh"}]}"#;
+        let path = format!("/plugin/{channel_id}/v1/responses");
+
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", &path, request_body),
+            &context,
+        ));
+        assert_eq!(
+            response.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let repeated = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", &path, request_body),
+            &context,
+        ));
+        assert_eq!(
+            repeated.status_code,
+            200,
+            "{}",
+            String::from_utf8_lossy(&repeated.body)
+        );
+
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the first request retries once, the repeated request sends once"
+        );
+        let bodies: Vec<Value> = requests
+            .iter()
+            .map(|raw| {
+                serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("request body"))
+                    .expect("request body json")
+            })
+            .collect();
+        assert!(
+            bodies[0]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "rs_1"),
+            "the first attempt must carry the reasoning item: {}",
+            bodies[0]
+        );
+        assert!(
+            !bodies[1]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"),
+            "the streaming retry must strip reasoning items: {}",
+            bodies[1]
+        );
+        let third_input = bodies[2]["input"].as_array().unwrap();
+        assert!(
+            !third_input.iter().any(|item| item["id"] == "rs_1"),
+            "the negative cache must pre-strip the rejected cipher: {}",
+            bodies[2]
+        );
+        assert!(
+            third_input
+                .iter()
+                .any(|item| item["id"] == "rs_2" && item["encrypted_content"] == "cipher-fresh"),
+            "the negative cache must keep other ciphers: {}",
+            bodies[2]
+        );
+    }
+
+    #[test]
+    fn direct_plugin_responses_streaming_rect023_is_terminal_without_third_attempt() {
+        let failed = concat!(
+            "event: response.queued\n",
+            "data: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\",\"output\":[]}}\n\n",
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"The encrypted content could not be verified\"}}}\n\n"
+        );
+        let (base_url, captured) =
+            spawn_scripted_sse_mock_server(vec![("200 OK", failed), ("200 OK", failed)]);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-responses",
+            &base_url,
+            "model-a",
+            "",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None);
+        let request_body = br#"{"model":"model-a","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs_1","encrypted_content":"cipher-old"},{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-task"}]}]}"#;
+        let path = format!("/plugin/{channel_id}/v1/responses");
+
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path("POST", &path, request_body),
+            &context,
+        ));
+        assert_eq!(
+            response.status_code,
+            400,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["code"], "unreadable_encrypted_agent_task");
+
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            2,
+            "RECT-023 must not send a third attempt"
+        );
+        let retry_body: Value =
+            serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).expect("retry body"))
+                .expect("retry body json");
+        assert!(!retry_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
+        assert!(retry_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "agent_message"));
     }
 }
 

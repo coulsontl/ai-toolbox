@@ -43,10 +43,14 @@ impl InvalidResponsesCipherStore {
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
             return 0;
         };
-        let encrypted_contents = encrypted_reasoning_contents(&value);
+        let encrypted_items = encrypted_reasoning_items(&value);
         let reported_contents = extract_reported_encrypted_contents(error_message);
-        let rejected_contents =
-            select_rejected_encrypted_contents(&encrypted_contents, &reported_contents);
+        let reported_item_ids = extract_reported_item_ids(error_message);
+        let rejected_contents = select_rejected_encrypted_contents(
+            &encrypted_items,
+            &reported_contents,
+            &reported_item_ids,
+        );
         let keys = rejected_contents
             .into_iter()
             .map(|encrypted_content| cipher_key(provider_config_identity, encrypted_content))
@@ -121,14 +125,27 @@ impl InvalidResponsesCipherStore {
     }
 }
 
-fn encrypted_reasoning_contents(body: &Value) -> Vec<&str> {
-    let mut seen = HashSet::new();
+struct ReasoningCipherItem<'a> {
+    item_id: Option<&'a str>,
+    encrypted_content: &'a str,
+}
+
+fn encrypted_reasoning_items(body: &Value) -> Vec<ReasoningCipherItem<'_>> {
     body.get("input")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(encrypted_reasoning_content)
-        .filter(|encrypted_content| seen.insert(*encrypted_content))
+        .filter_map(|item| {
+            let encrypted_content = encrypted_reasoning_content(item)?;
+            let item_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|item_id| !item_id.is_empty());
+            Some(ReasoningCipherItem {
+                item_id,
+                encrypted_content,
+            })
+        })
         .collect()
 }
 
@@ -140,36 +157,145 @@ fn encrypted_reasoning_content(item: &Value) -> Option<&str> {
 }
 
 fn select_rejected_encrypted_contents<'a>(
-    encrypted_contents: &[&'a str],
+    encrypted_items: &[ReasoningCipherItem<'a>],
     reported_contents: &[ReportedEncryptedContent<'_>],
+    reported_item_ids: &[&str],
 ) -> Vec<&'a str> {
     if !reported_contents.is_empty() {
-        let matches = encrypted_contents
-            .iter()
-            .copied()
-            .filter(|encrypted_content| {
-                reported_contents.iter().any(|reported| match reported {
-                    ReportedEncryptedContent::Full(reported_content) => {
-                        encrypted_content == reported_content
-                    }
-                    ReportedEncryptedContent::Truncated { prefix, suffix } => {
-                        encrypted_content.starts_with(prefix) && encrypted_content.ends_with(suffix)
-                    }
-                })
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-        if matches.len() == 1 {
-            return matches;
-        }
-        if matches.len() > 1 {
-            return Vec::new();
+        let matches = encrypted_contents_matching_reported(encrypted_items, reported_contents);
+        if !matches.is_empty() {
+            return if matches.len() == 1 {
+                matches
+            } else {
+                Vec::new()
+            };
         }
     }
 
-    (encrypted_contents.len() == 1)
-        .then(|| encrypted_contents.to_vec())
+    let item_id_matches =
+        encrypted_contents_matching_reported_item_ids(encrypted_items, reported_item_ids);
+    if !item_id_matches.is_empty() {
+        return if item_id_matches.len() == 1 {
+            item_id_matches
+        } else {
+            Vec::new()
+        };
+    }
+
+    let unique_contents = unique_encrypted_contents(encrypted_items);
+    (unique_contents.len() == 1)
+        .then_some(unique_contents)
         .unwrap_or_default()
+}
+
+fn encrypted_contents_matching_reported<'a>(
+    encrypted_items: &[ReasoningCipherItem<'a>],
+    reported_contents: &[ReportedEncryptedContent<'_>],
+) -> Vec<&'a str> {
+    let mut matches = Vec::new();
+    for item in encrypted_items {
+        let matched = reported_contents.iter().any(|reported| match reported {
+            ReportedEncryptedContent::Full(reported_content) => {
+                item.encrypted_content == *reported_content
+            }
+            ReportedEncryptedContent::Truncated { prefix, suffix } => {
+                item.encrypted_content.starts_with(prefix)
+                    && item.encrypted_content.ends_with(suffix)
+            }
+        });
+        if matched && !matches.contains(&item.encrypted_content) {
+            matches.push(item.encrypted_content);
+            if matches.len() > 1 {
+                break;
+            }
+        }
+    }
+    matches
+}
+
+fn encrypted_contents_matching_reported_item_ids<'a>(
+    encrypted_items: &[ReasoningCipherItem<'a>],
+    reported_item_ids: &[&str],
+) -> Vec<&'a str> {
+    if reported_item_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for item in encrypted_items {
+        let Some(item_id) = item.item_id else {
+            continue;
+        };
+        if !reported_item_ids
+            .iter()
+            .any(|reported_id| *reported_id == item_id)
+        {
+            continue;
+        }
+        if !matches.contains(&item.encrypted_content) {
+            matches.push(item.encrypted_content);
+            if matches.len() > 1 {
+                break;
+            }
+        }
+    }
+    matches
+}
+
+fn unique_encrypted_contents<'a>(encrypted_items: &[ReasoningCipherItem<'a>]) -> Vec<&'a str> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for item in encrypted_items {
+        if seen.insert(item.encrypted_content) {
+            unique.push(item.encrypted_content);
+        }
+    }
+    unique
+}
+
+/// Candidate reasoning item ids named by an error message.
+///
+/// Covers every standalone token made of cipher-token characters (so short ids
+/// such as `rs_1` work too) and the de-quoted token that follows a lowercase
+/// `item ` keyword.
+fn extract_reported_item_ids(message: &str) -> Vec<&str> {
+    let mut item_ids = Vec::new();
+    let mut token_start = None;
+    for (index, character) in message
+        .char_indices()
+        .chain(std::iter::once((message.len(), ' ')))
+    {
+        if is_cipher_token_character(character) {
+            token_start.get_or_insert(index);
+        } else if let Some(start) = token_start.take() {
+            item_ids.push(&message[start..index]);
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    let mut search_start = 0;
+    while let Some(offset) = lower[search_start..].find("item ") {
+        let after = search_start + offset + "item ".len();
+        let rest = message[after..].trim_start();
+        if let Some(first) = rest.chars().next() {
+            let token = if matches!(first, '\'' | '"' | '`') {
+                rest[first.len_utf8()..]
+                    .split(first)
+                    .next()
+                    .unwrap_or_default()
+            } else {
+                let end = rest
+                    .char_indices()
+                    .find(|(_, character)| !is_cipher_token_character(*character))
+                    .map(|(index, _)| index)
+                    .unwrap_or(rest.len());
+                &rest[..end]
+            };
+            if !token.is_empty() {
+                item_ids.push(token);
+            }
+        }
+        search_start = after;
+    }
+    item_ids
 }
 
 fn extract_reported_encrypted_contents(message: &str) -> Vec<ReportedEncryptedContent<'_>> {
@@ -675,6 +801,177 @@ mod tests {
                 provider,
                 &body,
                 "encrypted_content could not be decrypted",
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn remembers_only_the_cipher_of_the_reasoning_item_id_named_by_the_error() {
+        let store = InvalidResponsesCipherStore::default();
+        let provider = [1; 32];
+        let body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"},
+                {"type":"reasoning","id":"rs_2","encrypted_content":"cipher-b"}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            store.remember_rejected_from_body(
+                provider,
+                &body,
+                "The encrypted content for item rs_1 could not be verified.",
+            ),
+            1
+        );
+        let mut next_body = serde_json::from_slice::<Value>(&body).unwrap();
+        assert_eq!(store.strip_known_from_body(provider, &mut next_body), 1);
+        assert_eq!(next_body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(next_body["input"][0]["encrypted_content"], "cipher-b");
+    }
+
+    #[test]
+    fn remembers_reasoning_item_id_from_a_long_item_id_error_message() {
+        let store = InvalidResponsesCipherStore::default();
+        let provider = [1; 32];
+        let body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_0907853f","encrypted_content":"cipher-first"},
+                {"type":"reasoning","id":"rs_deadbeef","encrypted_content":"cipher-second"}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            store.remember_rejected_from_body(
+                provider,
+                &body,
+                "The encrypted content for item rs_0907853f could not be verified. Reason: Encrypted content item_id did not match the target item id.",
+            ),
+            1
+        );
+        let mut next_body = serde_json::from_slice::<Value>(&body).unwrap();
+        assert_eq!(store.strip_known_from_body(provider, &mut next_body), 1);
+        assert_eq!(next_body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(next_body["input"][0]["encrypted_content"], "cipher-second");
+    }
+
+    #[test]
+    fn remembers_reasoning_item_id_wrapped_in_quotes() {
+        let provider = [1; 32];
+        let body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"},
+                {"type":"reasoning","id":"rs_2","encrypted_content":"cipher-b"}
+            ]
+        }))
+        .unwrap();
+
+        for message in [
+            "The encrypted content for item 'rs_2' could not be verified.",
+            "The encrypted content for item \"rs_2\" could not be verified.",
+            "The encrypted content for item `rs_2` could not be verified.",
+        ] {
+            let store = InvalidResponsesCipherStore::default();
+            assert_eq!(
+                store.remember_rejected_from_body(provider, &body, message),
+                1,
+                "quoted item id should be extracted from: {message}"
+            );
+            let mut next_body = serde_json::from_slice::<Value>(&body).unwrap();
+            assert_eq!(store.strip_known_from_body(provider, &mut next_body), 1);
+            assert_eq!(next_body["input"].as_array().unwrap().len(), 1);
+            assert_eq!(next_body["input"][0]["encrypted_content"], "cipher-a");
+        }
+    }
+
+    #[test]
+    fn ambiguous_ciphers_for_one_reported_item_id_are_not_cached() {
+        let store = InvalidResponsesCipherStore::default();
+        let provider = [1; 32];
+        let body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"},
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-b"}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            store.remember_rejected_from_body(
+                provider,
+                &body,
+                "The encrypted content for item rs_1 could not be verified.",
+            ),
+            0
+        );
+        let mut next_body = serde_json::from_slice::<Value>(&body).unwrap();
+        assert_eq!(store.strip_known_from_body(provider, &mut next_body), 0);
+    }
+
+    #[test]
+    fn matching_item_id_with_one_unique_cipher_is_a_single_candidate() {
+        let store = InvalidResponsesCipherStore::default();
+        let provider = [1; 32];
+        let body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"},
+                {"type":"reasoning","id":"rs_2","encrypted_content":"cipher-b"},
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            store.remember_rejected_from_body(
+                provider,
+                &body,
+                "The encrypted content for item rs_1 could not be verified.",
+            ),
+            1
+        );
+        let mut next_body = serde_json::from_slice::<Value>(&body).unwrap();
+        let stripped = store.strip_known_from_body(provider, &mut next_body);
+        assert_eq!(stripped, 2);
+        assert_eq!(next_body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(next_body["input"][0]["encrypted_content"], "cipher-b");
+    }
+
+    #[test]
+    fn unknown_reasoning_item_id_falls_back_to_a_single_request_cipher() {
+        let store = InvalidResponsesCipherStore::default();
+        let provider = [1; 32];
+        let body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"},
+                {"type":"reasoning","id":"rs_2","encrypted_content":"cipher-b"}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            store.remember_rejected_from_body(
+                provider,
+                &body,
+                "The encrypted content could not be verified for item rs_missing.",
+            ),
+            0
+        );
+
+        let single_body = serde_json::to_vec(&json!({
+            "input": [
+                {"type":"reasoning","id":"rs_1","encrypted_content":"cipher-a"},
+                {"type":"message","content":"hello"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            store.remember_rejected_from_body(
+                provider,
+                &single_body,
+                "The encrypted content could not be verified for item rs_missing.",
             ),
             1
         );

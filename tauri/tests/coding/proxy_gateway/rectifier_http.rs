@@ -878,6 +878,240 @@ async fn replayed_capsule_is_remasked_before_the_rectifier_retry() {
 }
 
 #[tokio::test]
+async fn responses_5xx_self_evident_rejection_is_retried_without_reasoning_items() {
+    for (status, error_body) in [
+        (
+            500_u16,
+            br#"{"error":{"code":"invalid_encrypted_content","message":"cannot read state"}}"#
+                .as_slice(),
+        ),
+        (
+            502_u16,
+            br#"{"error":{"message":"The encrypted content for item rs_0907853f could not be verified. Reason: Encrypted content item_id did not match the target item id."}}"#
+                .as_slice(),
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            let mut first = accept_upstream(&listener).await;
+            let first_body = read_mock_request(&mut first, "/v1/responses ").await;
+            assert!(
+                first_body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["type"] == "reasoning"),
+                "the first attempt must carry the reasoning item: {first_body}"
+            );
+            write_mock_reply(&mut first, status, error_body, false).await;
+            drop(first);
+
+            let mut retry = accept_upstream(&listener).await;
+            let retry_body = read_mock_request(&mut retry, "/v1/responses ").await;
+            assert!(
+                !retry_body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["type"] == "reasoning"),
+                "the retry must not replay reasoning items: {retry_body}"
+            );
+            assert!(
+                retry_body.to_string().contains("visible"),
+                "non-reasoning content must survive the retry: {retry_body}"
+            );
+            write_mock_reply(
+                &mut retry,
+                200,
+                &serde_json::to_vec(&responses_reply()).unwrap(),
+                false,
+            )
+            .await;
+        });
+
+        let gateway = RunningGateway::new_for_api_format(
+            &upstream_url,
+            "custom",
+            BodyLogging::Disabled,
+            "openai_responses",
+        );
+        let client = http_client::create_client_no_proxy(10).unwrap();
+        let response = client
+            .post(&gateway.url)
+            .json(&responses_request())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.bytes().await.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        upstream.await.unwrap();
+    }
+}
+
+fn claude_request_with_thinking(with_thinking_block: bool) -> Value {
+    let mut assistant_content = vec![json!({"type": "text", "text": "visible"})];
+    if with_thinking_block {
+        // An unsigned thinking block converts to a plain reasoning summary.
+        // A signed one would carry the gateway's internal `ai-toolbox.sig.*`
+        // marker, which every Responses target strips before sending.
+        assistant_content.insert(
+            0,
+            json!({
+                "type": "thinking",
+                "thinking": "private thought"
+            }),
+        );
+    }
+    json!({
+        "model": "fixture-model",
+        "max_tokens": 1024,
+        "stream": false,
+        "thinking": {"type": "enabled", "budget_tokens": 4096},
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": assistant_content},
+            {"role": "user", "content": "continue"}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn claude_to_responses_prefers_encrypted_content_rectifier_and_keeps_reasoning_config() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut first = accept_upstream(&listener).await;
+        let first_body = read_mock_request(&mut first, "/v1/responses ").await;
+        assert!(
+            first_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"
+                    && item.to_string().contains("private thought")),
+            "the first attempt must carry the converted reasoning state: {first_body}"
+        );
+        let first_reasoning = first_body["reasoning"].clone();
+        assert!(
+            first_reasoning.is_object(),
+            "thinking budget must produce a top-level reasoning config: {first_body}"
+        );
+        // This wording matches both the Responses opaque-state detector and
+        // Claude's broad thinking-signature matcher.
+        write_mock_reply(
+            &mut first,
+            400,
+            br#"{"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_1 could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}"#,
+            false,
+        )
+        .await;
+        drop(first);
+
+        let mut retry = accept_upstream(&listener).await;
+        let retry_body = read_mock_request(&mut retry, "/v1/responses ").await;
+        assert!(
+            !retry_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"),
+            "the retry must strip reasoning items: {retry_body}"
+        );
+        assert_eq!(
+            retry_body["reasoning"], first_reasoning,
+            "the Responses rectifier must keep the top-level reasoning config: {retry_body}"
+        );
+        assert!(
+            !retry_body.to_string().contains("private thought"),
+            "the retry must not replay the stripped reasoning summary: {retry_body}"
+        );
+        assert!(
+            retry_body.to_string().contains("visible"),
+            "non-reasoning content must survive: {retry_body}"
+        );
+        write_mock_reply(
+            &mut retry,
+            200,
+            &serde_json::to_vec(&responses_reply()).unwrap(),
+            false,
+        )
+        .await;
+    });
+
+    let gateway = RunningGateway::new_for_claude_with_api_format(
+        &upstream_url,
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&claude_request_with_thinking(true))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_to_responses_does_not_fall_back_to_thinking_rectifier_when_nothing_to_strip() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut first = accept_upstream(&listener).await;
+        let first_body = read_mock_request(&mut first, "/v1/responses ").await;
+        assert!(
+            first_body.get("reasoning").is_some(),
+            "the request must carry a reasoning config: {first_body}"
+        );
+        assert!(
+            !first_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"),
+            "this fixture must not carry replayed reasoning items: {first_body}"
+        );
+        write_mock_reply(
+            &mut first,
+            400,
+            br#"{"error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified"}}"#,
+            false,
+        )
+        .await;
+        drop(first);
+
+        let unexpected = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(
+            unexpected.is_err(),
+            "an opaque-state error with nothing to strip must not fall through to the thinking rectifier"
+        );
+    });
+
+    let gateway = RunningGateway::new_for_claude_with_api_format(
+        &upstream_url,
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&claude_request_with_thinking(false))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
 async fn responses_sse_first_event_rejection_is_retried_without_reasoning() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let upstream_url = format!("http://{}", listener.local_addr().unwrap());

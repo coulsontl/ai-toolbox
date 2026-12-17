@@ -4102,3 +4102,938 @@ async fn real_codex_auxiliary_http_failure_terminates() {
     gateway.abort();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn websocket_opaque_state_rejection_retries_once_without_reasoning_and_caches_cipher() {
+    const REJECTED_ITEM_ID: &str =
+        "rs_0907853fbaa34f04016b223e0aa25c87d0ea3c7b8bb798075d";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+
+        // Round 1, first attempt: both reasoning items reach the upstream.
+        let first = receive_json(&mut socket).await;
+        assert_eq!(first["type"], "response.create");
+        assert_eq!(first["stream_id"], "lane-1");
+        let first_reasoning_ids = first["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .filter_map(|item| item["id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(first_reasoning_ids, vec![REJECTED_ITEM_ID, "rs_other"]);
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","stream_id":"lane-1","response":{"id":"resp_rejected"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.queued","stream_id":"lane-1","response":{"id":"resp_rejected"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({
+                "type": "response.failed",
+                "stream_id": "lane-1",
+                "response": {
+                    "id": "resp_rejected",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_encrypted_content",
+                        "message": format!("The encrypted content for item {REJECTED_ITEM_ID} could not be verified. Reason: Encrypted content item_id did not match the target item id."),
+                    }
+                }
+            }),
+        )
+        .await;
+
+        // Same socket retry: every reasoning item is stripped, envelope kept.
+        let retry = receive_json(&mut socket).await;
+        assert_eq!(retry["type"], "response.create");
+        assert_eq!(retry["stream_id"], "lane-1");
+        assert!(
+            retry["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["type"] != "reasoning"),
+            "the rectified retry must drop every reasoning item: {retry}"
+        );
+        assert!(
+            retry["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "message"),
+            "ordinary input must survive the rewrite: {retry}"
+        );
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","stream_id":"lane-1","response":{"id":"resp_ok"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.output_text.delta","stream_id":"lane-1","response_id":"resp_ok","delta":"recovered"}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.completed","stream_id":"lane-1","response":{"id":"resp_ok","status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}),
+        )
+        .await;
+
+        // Round 2: the negative cache pre-strips only the rejected cipher.
+        let second = receive_json(&mut socket).await;
+        assert_eq!(second["type"], "response.create");
+        assert_eq!(second["stream_id"], "lane-1");
+        let second_reasoning_ids = second["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .filter_map(|item| item["id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            second_reasoning_ids,
+            vec!["rs_other"],
+            "only the rejected cipher may be pre-stripped before sending: {second}"
+        );
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","stream_id":"lane-1","response":{"id":"resp_cached"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.output_text.delta","stream_id":"lane-1","response_id":"resp_cached","delta":"cached"}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.completed","stream_id":"lane-1","response":{"id":"resp_cached","status":"completed","usage":{"input_tokens":4,"output_tokens":1}}}),
+        )
+        .await;
+
+        while let Some(message) = socket.next().await {
+            match message {
+                Ok(Message::Text(text)) => {
+                    assert!(
+                        !text.contains("response.create"),
+                        "a successful turn must not be retried: {text}"
+                    );
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    let make_request = |text: &str| {
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "stream_id": "lane-1",
+            "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":text}]},
+                {
+                    "type": "reasoning",
+                    "id": REJECTED_ITEM_ID,
+                    "summary": [{"type": "summary_text", "text": "earlier thought"}],
+                    "encrypted_content": "gAAAAABq-rejected-cipher-Pg=="
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_other",
+                    "summary": [{"type": "summary_text", "text": "older thought"}],
+                    "encrypted_content": "gAAAAABq-other-cipher-Aw=="
+                }
+            ]
+        })
+    };
+
+    // Round 1: the rejected attempt is never leaked; the retry's frames are.
+    send_json(&mut client, make_request("first turn")).await;
+    let mut first_frames = Vec::new();
+    loop {
+        let frame = receive_json(&mut client).await;
+        let terminal = matches!(
+            frame["type"].as_str(),
+            Some("response.completed" | "response.failed" | "error")
+        );
+        first_frames.push(frame);
+        if terminal {
+            break;
+        }
+    }
+    assert_eq!(
+        first_frames[0]["type"], "response.created",
+        "the held first attempt must not leak: {first_frames:?}"
+    );
+    assert_eq!(
+        first_frames[0]["response"]["id"], "resp_ok",
+        "the client must see only the retry's response: {first_frames:?}"
+    );
+    assert!(
+        first_frames
+            .iter()
+            .all(|frame| frame["response"]["id"] != "resp_rejected"),
+        "the rejected response leaked to the client: {first_frames:?}"
+    );
+    assert!(first_frames.iter().any(|frame| {
+        frame["type"] == "response.output_text.delta" && frame["delta"] == "recovered"
+    }));
+    assert_eq!(
+        first_frames.last().unwrap()["type"],
+        "response.completed"
+    );
+
+    // Round 2: one upstream attempt, pre-stripped by the negative cache.
+    send_json(&mut client, make_request("second turn")).await;
+    let mut second_frames = Vec::new();
+    loop {
+        let frame = receive_json(&mut client).await;
+        let terminal = matches!(
+            frame["type"].as_str(),
+            Some("response.completed" | "response.failed" | "error")
+        );
+        second_frames.push(frame);
+        if terminal {
+            break;
+        }
+    }
+    assert_eq!(second_frames[0]["response"]["id"], "resp_cached");
+    assert!(second_frames.iter().any(|frame| {
+        frame["type"] == "response.output_text.delta" && frame["delta"] == "cached"
+    }));
+    assert_eq!(
+        second_frames.last().unwrap()["type"],
+        "response.completed"
+    );
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+    assert!(
+        context.health_items().unwrap_or_default().is_empty(),
+        "a rectified rejection must not penalize model health"
+    );
+}
+
+#[tokio::test]
+async fn websocket_unscoped_error_frame_for_single_pending_turn_triggers_opaque_rectifier() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let first = receive_json(&mut socket).await;
+        assert_eq!(first["type"], "response.create");
+        assert_eq!(first["stream_id"], "lane-1");
+        assert!(first["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
+        // Unscoped error frame: no stream_id and no response_id.
+        send_json(
+            &mut socket,
+            json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "code": "invalid_encrypted_content",
+                    "message": "The encrypted content for item rs_1 could not be verified."
+                }
+            }),
+        )
+        .await;
+
+        // The same socket must carry the rectified retry.
+        let retry = receive_json(&mut socket).await;
+        assert_eq!(retry["type"], "response.create");
+        assert_eq!(retry["stream_id"], "lane-1");
+        assert!(
+            retry["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["type"] != "reasoning"),
+            "the retry must strip every reasoning item: {retry}"
+        );
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","stream_id":"lane-1","response":{"id":"resp_retry_ok"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.output_text.delta","stream_id":"lane-1","response_id":"resp_retry_ok","delta":"recovered"}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.completed","stream_id":"lane-1","response":{"id":"resp_retry_ok","status":"completed","usage":{"input_tokens":3,"output_tokens":1}}}),
+        )
+        .await;
+        while let Some(message) = socket.next().await {
+            match message {
+                Ok(Message::Text(text)) => {
+                    assert!(
+                        !text.contains("response.create"),
+                        "no second retry may follow: {text}"
+                    );
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "stream_id": "lane-1",
+            "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "gAAAAABq-rs1-cipher-Pg=="
+                }
+            ]
+        }),
+    )
+    .await;
+    let mut frames = Vec::new();
+    loop {
+        let frame = receive_json(&mut client).await;
+        let terminal = matches!(
+            frame["type"].as_str(),
+            Some("response.completed" | "response.failed" | "error")
+        );
+        frames.push(frame);
+        if terminal {
+            break;
+        }
+    }
+    assert_eq!(
+        frames[0]["response"]["id"], "resp_retry_ok",
+        "the connection must survive and deliver the retry response: {frames:?}"
+    );
+    assert!(
+        frames.iter().all(|frame| frame["type"] != "error"),
+        "the unscoped rejection must not reach the client: {frames:?}"
+    );
+    assert_eq!(frames.last().unwrap()["type"], "response.completed");
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_encrypted_sub_agent_task_returns_terminal_unreadable_error_without_health_penalty()
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let request = receive_json(&mut socket).await;
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["stream_id"], "lane-1");
+        let last_input = request["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_input["type"], "agent_message");
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","stream_id":"lane-1","response":{"id":"resp_task_rejected"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({
+                "type": "response.failed",
+                "stream_id": "lane-1",
+                "response": {
+                    "id": "resp_task_rejected",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_encrypted_content",
+                        "message": "The encrypted content for item amsg_task could not be verified."
+                    }
+                }
+            }),
+        )
+        .await;
+        while let Some(message) = socket.next().await {
+            match message {
+                Ok(Message::Text(text)) => {
+                    panic!("RECT-023 must not retry on the same socket: {text}");
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "stream_id": "lane-1",
+            "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"delegate task"}]},
+                {
+                    "type": "agent_message",
+                    "id": "amsg_task",
+                    "content": [{
+                        "type": "encrypted_content",
+                        "encrypted_content": "gAAAAABq-agent-task-cipher"
+                    }]
+                }
+            ]
+        }),
+    )
+    .await;
+    let frame = receive_json(&mut client).await;
+    assert_eq!(frame["type"], "error", "{frame}");
+    assert_eq!(frame["status"], 400, "{frame}");
+    assert_eq!(
+        frame["error"]["code"], "unreadable_encrypted_agent_task",
+        "{frame}"
+    );
+    assert_eq!(
+        frame["error"]["message"], UNREADABLE_AGENT_TASK_MESSAGE,
+        "{frame}"
+    );
+    assert_eq!(frame["stream_id"], "lane-1");
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    assert_eq!(
+        detail.summary.stream_outcome,
+        Some(GatewayStreamOutcome::Failed)
+    );
+    assert_eq!(
+        detail.summary.error_category.as_deref(),
+        Some("request_schema"),
+        "RECT-023 is a local request-schema verdict"
+    );
+    assert!(
+        context
+            .health_items()
+            .unwrap_or_default()
+            .iter()
+            .all(|item| item.failure_score == 0),
+        "RECT-023 must not penalize model health"
+    );
+}
+
+#[tokio::test]
+async fn websocket_opaque_rectifier_disabled_forwards_rejection_unchanged() {
+    const MESSAGE: &str = "The encrypted content for item rs_1 could not be verified.";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    context
+        .settings
+        .write()
+        .unwrap()
+        .responses_encrypted_content_rectifier_enabled = false;
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let request = receive_json(&mut socket).await;
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["stream_id"], "lane-1");
+        assert!(request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
+        send_json(
+            &mut socket,
+            json!({
+                "type": "response.failed",
+                "stream_id": "lane-1",
+                "response": {
+                    "id": "resp_disabled",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_encrypted_content",
+                        "message": MESSAGE,
+                    }
+                }
+            }),
+        )
+        .await;
+        while let Some(message) = socket.next().await {
+            match message {
+                Ok(Message::Text(text)) => {
+                    panic!("a disabled rectifier must not retry: {text}");
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "stream_id": "lane-1",
+            "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "gAAAAABq-rs1-cipher-Pg=="
+                }
+            ]
+        }),
+    )
+    .await;
+    let frame = receive_json(&mut client).await;
+    assert_eq!(frame["type"], "response.failed", "{frame}");
+    assert_eq!(frame["response"]["id"], "resp_disabled");
+    assert_eq!(
+        frame["response"]["error"]["code"],
+        "invalid_encrypted_content"
+    );
+    assert_eq!(frame["response"]["error"]["message"], MESSAGE);
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_opaque_rectifier_does_not_retry_after_meaningful_output() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let request = receive_json(&mut socket).await;
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["stream_id"], "lane-1");
+        assert!(request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","stream_id":"lane-1","response":{"id":"resp_partial"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.output_text.delta","stream_id":"lane-1","response_id":"resp_partial","delta":"partial output"}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({
+                "type": "response.failed",
+                "stream_id": "lane-1",
+                "response": {
+                    "id": "resp_partial",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_encrypted_content",
+                        "message": "The encrypted content for item rs_1 could not be verified."
+                    }
+                }
+            }),
+        )
+        .await;
+        while let Some(message) = socket.next().await {
+            match message {
+                Ok(Message::Text(text)) => {
+                    panic!(
+                        "meaningful output must commit the stream without a retry: {text}"
+                    );
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "stream_id": "lane-1",
+            "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "gAAAAABq-rs1-cipher-Pg=="
+                }
+            ]
+        }),
+    )
+    .await;
+    let mut frames = Vec::new();
+    loop {
+        let frame = receive_json(&mut client).await;
+        let terminal = matches!(
+            frame["type"].as_str(),
+            Some("response.completed" | "response.failed" | "error")
+        );
+        frames.push(frame);
+        if terminal {
+            break;
+        }
+    }
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "response.created",
+            "response.output_text.delta",
+            "response.failed"
+        ],
+        "the committed stream must reach the client in order: {frames:?}"
+    );
+    assert_eq!(frames[1]["delta"], "partial output");
+    assert_eq!(
+        frames[2]["response"]["error"]["code"],
+        "invalid_encrypted_content"
+    );
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_privacy_restore_failure_during_opaque_holding_terminates_immediately() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        false,
+    );
+    privacy_tests::enable_privacy(&context);
+    context
+        .settings
+        .write()
+        .unwrap()
+        .responses_encrypted_content_rectifier_enabled = true;
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let request = receive_json(&mut socket).await;
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["stream_id"], "lane-1");
+        assert!(request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning"));
+        send_json(
+            &mut socket,
+            json!({
+                "type": "response.reasoning_summary_part.added",
+                "stream_id": "lane-1",
+                "response_id": "resp_privacy_bad",
+                "item_id": "rs_1",
+                "summary_index": 0,
+                "part": {
+                    "type": "summary_text",
+                    "text": "__AITB_PRIV_0000000000000000__"
+                }
+            }),
+        )
+        .await;
+        // Keep the socket open: the client must receive the synthesized
+        // failure without waiting for another frame or an upstream disconnect.
+        let _ = socket.next().await;
+    });
+
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "stream_id": "lane-1",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "gAAAAABq-rs1-cipher-Pg=="
+                }
+            ]
+        }),
+    )
+    .await;
+    let failed = receive_json(&mut client).await;
+    assert_eq!(failed["type"], "response.failed", "{failed}");
+    assert_eq!(
+        failed["response"]["error"]["code"], "privacy_restore_failed",
+        "{failed}"
+    );
+    assert_eq!(failed["response"]["id"], "resp_privacy_bad", "{failed}");
+    assert_eq!(failed["stream_id"], "lane-1", "{failed}");
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let details = recorded_details(&context);
+    assert_eq!(details.len(), 1);
+    assert_eq!(
+        details[0].summary.stream_outcome,
+        Some(GatewayStreamOutcome::Failed)
+    );
+    assert_eq!(
+        details[0].summary.error_category.as_deref(),
+        Some("privacy_restore_failed")
+    );
+    assert!(details[0].privacy.as_ref().unwrap().failed);
+    assert!(
+        context
+            .health_items()
+            .unwrap_or_default()
+            .iter()
+            .all(|item| item.failure_score == 0),
+        "a privacy restore failure must not penalize model health"
+    );
+}
+
+#[tokio::test]
+async fn websocket_opaque_state_retry_resets_discarded_attempt_usage_and_envelope_id() {
+    async fn run_case(stream_id: Option<&'static str>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (_directory, context, provider_id) = test_context(
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            "openai_responses",
+            false,
+        );
+        privacy_tests::enable_privacy(&context);
+        context
+            .settings
+            .write()
+            .unwrap()
+            .responses_encrypted_content_rectifier_enabled = true;
+        let upstream_stream_id = stream_id;
+        let upstream = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let request = receive_json(&mut socket).await;
+            assert_eq!(request["type"], "response.create");
+            assert!(request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "reasoning"));
+            let with_stream_id = |mut frame: Value| {
+                if let Some(stream_id) = upstream_stream_id {
+                    frame["stream_id"] = json!(stream_id);
+                }
+                frame
+            };
+            // Discarded attempt: carries both usage and a premium served tier.
+            send_json(
+                &mut socket,
+                with_stream_id(json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": "resp_rejected",
+                        "status": "in_progress",
+                        "service_tier": "priority",
+                        "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
+                    }
+                })),
+            )
+            .await;
+            send_json(
+                &mut socket,
+                with_stream_id(json!({
+                    "type": "response.failed",
+                    "response": {
+                        "id": "resp_rejected",
+                        "status": "failed",
+                        "error": {
+                            "code": "invalid_encrypted_content",
+                            "message": "The encrypted content for item rs_1 could not be verified."
+                        }
+                    }
+                })),
+            )
+            .await;
+
+            // Same socket retry: the retry carries its own id and usage.
+            let retry = receive_json(&mut socket).await;
+            assert_eq!(retry["type"], "response.create");
+            if let Some(stream_id) = upstream_stream_id {
+                assert_eq!(retry["stream_id"], stream_id);
+            }
+            assert!(
+                retry["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["type"] != "reasoning"),
+                "the rectified retry must drop every reasoning item: {retry}"
+            );
+            send_json(
+                &mut socket,
+                with_stream_id(json!({
+                    "type": "response.created",
+                    "response": {"id": "resp_retry_ok", "status": "in_progress"}
+                })),
+            )
+            .await;
+            send_json(
+                &mut socket,
+                with_stream_id(json!({
+                    "type": "response.output_text.delta",
+                    "response_id": "resp_retry_ok",
+                    "delta": "recovered"
+                })),
+            )
+            .await;
+            send_json(
+                &mut socket,
+                with_stream_id(json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_retry_ok",
+                        "status": "completed",
+                        "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
+                    }
+                })),
+            )
+            .await;
+            while let Some(message) = socket.next().await {
+                match message {
+                    Ok(Message::Text(text)) => {
+                        assert!(
+                            !text.contains("response.create"),
+                            "a successful retry must not be retried again: {text}"
+                        );
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut client, gateway) = gateway_connection(context.clone()).await;
+        let mut request = json!({
+            "type": "response.create",
+            "model": "test-model",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": privacy_tests::SECRET}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "thought"}],
+                    "encrypted_content": "gAAAAABq-rs1-cipher-Pg=="
+                }
+            ]
+        });
+        if let Some(stream_id) = stream_id {
+            request["stream_id"] = json!(stream_id);
+        }
+        send_json(&mut client, request).await;
+        let mut frames = Vec::new();
+        loop {
+            let frame = receive_json(&mut client).await;
+            let terminal = matches!(
+                frame["type"].as_str(),
+                Some("response.completed" | "response.failed" | "error")
+            );
+            frames.push(frame);
+            if terminal {
+                break;
+            }
+        }
+        assert_eq!(
+            frames[0]["response"]["id"], "resp_retry_ok",
+            "the client must only see the retry response (stream_id={stream_id:?}): {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame["response"]["id"] != "resp_rejected"),
+            "the rejected attempt leaked to the client (stream_id={stream_id:?}): {frames:?}"
+        );
+        assert_eq!(frames.last().unwrap()["type"], "response.completed");
+        let _ = client.close(None).await;
+        gateway.await.unwrap();
+        upstream.await.unwrap();
+
+        let details = recorded_details(&context);
+        assert_eq!(details.len(), 1);
+        let detail = &details[0];
+        assert!(detail.summary.success, "stream_id={stream_id:?}");
+        assert_eq!(
+            detail.summary.trace_id,
+            format!("SESSION:codex:{provider_id}:resp_retry_ok"),
+            "the usage envelope must come from the retry (stream_id={stream_id:?})"
+        );
+        assert_eq!(
+            detail.summary.service_tier, None,
+            "the discarded attempt's served tier must not survive (stream_id={stream_id:?})"
+        );
+        assert_eq!(detail.summary.input_tokens, Some(7), "stream_id={stream_id:?}");
+        assert_eq!(detail.summary.output_tokens, Some(3), "stream_id={stream_id:?}");
+        assert_eq!(detail.summary.total_tokens, Some(10), "stream_id={stream_id:?}");
+        let privacy = detail.privacy.as_ref().expect("privacy detail");
+        assert!(privacy.matched_values >= 1, "stream_id={stream_id:?}");
+    }
+
+    run_case(Some("lane-1")).await;
+    run_case(None).await;
+}

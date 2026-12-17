@@ -67,6 +67,42 @@ fn ok_response(provider_id: &str, upstream_model_id: &str) -> DebugHttpResponse 
     )
 }
 
+fn responses_provider_row(id: &str) -> PluginProviderRow {
+    let mut row = provider_row(id);
+    row.npm = "@ai-sdk/openai".to_string();
+    for model in &mut row.models {
+        model.npm = "@ai-sdk/openai".to_string();
+    }
+    row
+}
+
+fn sse_test_response(
+    chunks: Vec<&'static str>,
+    upstream_request_body: Vec<u8>,
+) -> DebugHttpResponse {
+    let mut response = json_response(
+        200,
+        "OK",
+        json!({}),
+        "test",
+        None,
+        "model router streaming test sender",
+    );
+    response.headers = vec![(
+        "Content-Type".to_string(),
+        "text/event-stream".to_string(),
+    )];
+    response.is_streaming = true;
+    let stream = futures_util::stream::iter(
+        chunks
+            .into_iter()
+            .map(|chunk| Ok::<Vec<u8>, String>(chunk.as_bytes().to_vec())),
+    );
+    response.body_stream = Some(Box::pin(stream));
+    response.upstream_request_body = Some(upstream_request_body);
+    response
+}
+
 fn debug_request(method: &str, path: &str, body: &[u8]) -> DebugHttpRequest {
     DebugHttpRequest {
         id: 7,
@@ -4401,4 +4437,292 @@ fn direct_custom_channel_ignores_borrowed_cli_app_config_overrides() {
     assert_eq!(response.attempt_count, 2);
     assert_eq!(response.provider_attempt_count, 2);
     assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+const RESPONSES_QUEUED_CHUNK: &str = concat!(
+    "event: response.queued\n",
+    "data: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_1\",\"status\":\"queued\",\"output\":[]}}\n\n"
+);
+const RESPONSES_OPAQUE_FAILED_CHUNK: &str = concat!(
+    "event: response.failed\n",
+    "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"The encrypted content could not be verified\"}}}\n\n"
+);
+const RESPONSES_SUCCESS_CHUNK: &str = concat!(
+    "event: response.output_text.delta\n",
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"
+);
+
+fn responses_request(path: &str, body: &[u8]) -> DebugHttpRequest {
+    debug_request("POST", path, body)
+}
+
+#[test]
+fn model_router_retries_same_target_on_2xx_sse_opaque_state_rejection() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![
+            responses_provider_row("channel-a"),
+            responses_provider_row("channel-b"),
+        ],
+        |settings| {
+            settings.model_failure_score_threshold = 1;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target("channel-a", 100, 0),
+            target("channel-b", 100, 1),
+        ],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, _upstream_model_id, protocol, _base_url| {
+            assert_eq!(protocol, AiProtocol::OpenAiResponses);
+            log.lock().unwrap().push(provider_id);
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    let upstream_body = serde_json::to_vec(&json!({
+                        "model": "vendor-model",
+                        "input": [
+                            {"type":"message","role":"user","content":"hi"},
+                            {"type":"reasoning","id":"rs_1","encrypted_content":"gAAAA-old"}
+                        ]
+                    }))
+                    .unwrap();
+                    Ok(sse_test_response(
+                        vec![RESPONSES_QUEUED_CHUNK, RESPONSES_OPAQUE_FAILED_CHUNK],
+                        upstream_body,
+                    ))
+                } else {
+                    let upstream_body = serde_json::to_vec(&json!({
+                        "model": "vendor-model",
+                        "input": [{"type":"message","role":"user","content":"hi"}]
+                    }))
+                    .unwrap();
+                    Ok(sse_test_response(
+                        vec![RESPONSES_SUCCESS_CHUNK],
+                        upstream_body,
+                    ))
+                }
+            })
+        },
+    );
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &responses_request(
+            "/plugin/model-router/v1/responses",
+            br#"{"model":"smart-model","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(
+        response.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert!(!response.failover);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert!(response.provider_attempts[0].success);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-a".to_string()],
+        "the opaque-state retry must stay on the same target"
+    );
+    let registry = context
+        .health_registry
+        .as_ref()
+        .expect("paths install health registry")
+        .lock()
+        .unwrap();
+    assert!(
+        registry.health_items().is_empty(),
+        "a retried 2xx SSE opaque-state rejection must not score health"
+    );
+}
+
+#[test]
+fn model_router_rect023_stream_rejection_is_terminal_without_failover_or_health_penalty() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![
+            responses_provider_row("channel-a"),
+            responses_provider_row("channel-b"),
+        ],
+        |settings| {
+            settings.model_failure_score_threshold = 1;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target("channel-a", 100, 0),
+            target("channel-b", 100, 1),
+        ],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, _upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if call < 2 {
+                    let upstream_body = serde_json::to_vec(&json!({
+                        "model": "vendor-model",
+                        "input": [
+                            {"type":"message","role":"user","content":"hi"},
+                            {"type":"reasoning","id":"rs_1","encrypted_content":"gAAAA-old"},
+                            {"type":"agent_message","author":"/root","recipient":"/root/worker",
+                             "content":[{"type":"encrypted_content","encrypted_content":"gAAAA-task"}]}
+                        ]
+                    }))
+                    .unwrap();
+                    Ok(sse_test_response(
+                        vec![RESPONSES_QUEUED_CHUNK, RESPONSES_OPAQUE_FAILED_CHUNK],
+                        upstream_body,
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, "vendor-model"))
+                }
+            })
+        },
+    );
+    let request = responses_request(
+        "/plugin/model-router/v1/responses",
+        br#"{"model":"smart-model","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs_1","encrypted_content":"gAAAA-old"},{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"encrypted_content","encrypted_content":"gAAAA-task"}]}]}"#,
+    );
+
+    let response = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(response.status_code, 400);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "unreadable_encrypted_agent_task");
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempt_count, 1);
+    assert!(!response.failover);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert!(!response.provider_attempts[0].success);
+    assert_eq!(response.provider_attempts[0].total_attempt_count, 1);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec!["channel-a".to_string(), "channel-a".to_string()],
+        "RECT-023 must not retry a third time or fail over to channel-b"
+    );
+    {
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install health registry")
+            .lock()
+            .unwrap();
+        assert!(
+            registry.health_items().is_empty(),
+            "the local terminal 400 must not score health"
+        );
+    }
+
+    // With a threshold of 1, any recorded health failure would cool channel-a
+    // and the next request would skip straight to channel-b.
+    let next = crate::host::async_runtime::block_on(route_request(&request, &context));
+    assert_eq!(
+        next.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&next.body)
+    );
+    assert_eq!(next.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(next.attempt_count, 1);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![
+            "channel-a".to_string(),
+            "channel-a".to_string(),
+            "channel-a".to_string()
+        ]
+    );
+}
+
+#[test]
+fn model_router_unreadable_agent_task_response_is_terminal_without_failover() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![
+            responses_provider_row("channel-a"),
+            responses_provider_row("channel-b"),
+        ],
+        |settings| {
+            settings.model_failure_score_threshold = 1;
+        },
+    );
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![
+            target("channel-a", 100, 0),
+            target("channel-b", 100, 1),
+        ],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock().unwrap().push(provider_id.clone());
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(json_response(
+                        400,
+                        "Bad Request",
+                        json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "unreadable_encrypted_agent_task",
+                                "message": "The sub-agent task is encrypted."
+                            }
+                        }),
+                        "test",
+                        None,
+                        "local terminal verdict",
+                    ))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let response = crate::host::async_runtime::block_on(route_request(
+        &responses_request(
+            "/plugin/model-router/v1/responses",
+            br#"{"model":"smart-model","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+        ),
+        &context,
+    ));
+    assert_eq!(response.status_code, 400);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "unreadable_encrypted_agent_task");
+    assert_eq!(response.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(response.attempt_count, 1);
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert!(!response.failover);
+    assert_eq!(*attempts.lock().unwrap(), vec!["channel-a".to_string()]);
+    let registry = context
+        .health_registry
+        .as_ref()
+        .expect("paths install health registry")
+        .lock()
+        .unwrap();
+    assert!(registry.health_items().is_empty());
 }

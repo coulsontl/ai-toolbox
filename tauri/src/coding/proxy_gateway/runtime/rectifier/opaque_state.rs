@@ -238,26 +238,71 @@ pub(in crate::coding::proxy_gateway::runtime) fn detect_responses_encrypted_cont
     status_code: u16,
     body: &[u8],
 ) -> Option<ResponsesEncryptedContentError> {
-    if status_code == 502 {
-        // A generic 502 says the upstream failed, not that the replayed state
-        // was rejected; only the pinned wording licenses a rectifier retry.
-        let message = extract_error_message_from_body(body)?;
-        return message
-            .to_ascii_lowercase()
-            .contains(ENCRYPTED_FUNCTION_OUTPUT_REJECTION)
-            .then_some(ResponsesEncryptedContentError {
-                message: Some(message),
-                strip_reasoning: true,
-                strip_item_ids: false,
-                should_cache_cipher: false,
-                requires_plaintext_reasoning: false,
-                replace_compaction: false,
-            });
+    if matches!(status_code, 500 | 502) {
+        // A generic 5xx says the upstream failed, not that the replayed state
+        // was rejected; only a self-identifying encrypted-state rejection
+        // licenses a rectifier retry. Narrow, non-self-evident 4xx shapes
+        // (`invalid-argument`, `invalid_id_prefix`, `array_above_max_length`,
+        // prefix/id wording, third-party compaction fallback) never qualify.
+        return detect_responses_self_evident_encrypted_state_error(body);
     }
     if !(400..500).contains(&status_code) {
         return None;
     }
     detect_responses_opaque_state_error_body(body)
+}
+
+/// Detection for HTTP 500 / 502 self-identifying encrypted-state rejections.
+///
+/// Only structured encrypted-content evidence (or the fixed function-output
+/// wording) counts: a generic server error must never trigger the rectifier.
+fn detect_responses_self_evident_encrypted_state_error(
+    body: &[u8],
+) -> Option<ResponsesEncryptedContentError> {
+    let parsed_body = serde_json::from_slice::<Value>(body).ok();
+    let message = parsed_body
+        .as_ref()
+        .and_then(extract_error_message_from_value)
+        .or_else(|| extract_error_message_from_body(body));
+    let error_code = parsed_body
+        .as_ref()
+        .and_then(|value| string_at_error_or_top_level(value, "code"));
+    let error_param = parsed_body
+        .as_ref()
+        .and_then(|value| string_at_error_or_top_level(value, "param"));
+    let replace_compaction = message.as_deref().is_some_and(message_names_compaction);
+    if error_code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_encrypted_content"))
+        || error_param.is_some_and(|param| param.eq_ignore_ascii_case("encrypted_content"))
+    {
+        return Some(ResponsesEncryptedContentError {
+            message,
+            strip_reasoning: true,
+            strip_item_ids: false,
+            should_cache_cipher: true,
+            requires_plaintext_reasoning: false,
+            replace_compaction,
+        });
+    }
+    let message = message?;
+    let lower = message.to_ascii_lowercase();
+    if lower.contains(ENCRYPTED_FUNCTION_OUTPUT_REJECTION) {
+        return Some(ResponsesEncryptedContentError {
+            message: Some(message),
+            strip_reasoning: true,
+            strip_item_ids: false,
+            should_cache_cipher: false,
+            requires_plaintext_reasoning: false,
+            replace_compaction,
+        });
+    }
+    message_reports_unreadable_encrypted_state(&lower).then_some(ResponsesEncryptedContentError {
+        message: Some(message),
+        strip_reasoning: true,
+        strip_item_ids: false,
+        should_cache_cipher: true,
+        requires_plaintext_reasoning: false,
+        replace_compaction,
+    })
 }
 
 pub(in crate::coding::proxy_gateway::runtime) fn detect_responses_opaque_state_error_body(
@@ -484,6 +529,61 @@ pub(in crate::coding::proxy_gateway::runtime) fn body_carries_plaintext_reasonin
                         .is_some_and(|content| !content.is_empty())
             })
         })
+}
+
+/// Whether a Responses request replays opaque state an upstream may reject:
+/// reasoning items, compaction envelopes, encrypted function-output or
+/// agent-message fragments, or foreign per-item ids. Requests without any
+/// opaque state stay on the unbuffered WebSocket path.
+pub(in crate::coding::proxy_gateway::runtime) fn body_carries_opaque_state(
+    body: &[u8],
+) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    value
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(item_carries_opaque_state))
+}
+
+fn item_carries_opaque_state(item: &Value) -> bool {
+    let item_type = item
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if item_type == "reasoning" || is_compaction_item_type(item_type) {
+        return true;
+    }
+    let has_encrypted_field = ["encrypted_content", "encrypted_function_args"]
+        .iter()
+        .any(|field| {
+            item.get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|content| !content.trim().is_empty())
+        });
+    if has_encrypted_field {
+        return true;
+    }
+    if matches!(
+        item_type,
+        "function_call_output" | "custom_tool_call_output"
+    ) && item
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(is_encrypted_content_part))
+    {
+        return true;
+    }
+    if item_type == "agent_message"
+        && item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(is_encrypted_content_part))
+    {
+        return true;
+    }
+    item_type != "item_reference" && item.get("id").is_some()
 }
 
 /// Whether a detected opaque-state rejection may be repaired for this request.

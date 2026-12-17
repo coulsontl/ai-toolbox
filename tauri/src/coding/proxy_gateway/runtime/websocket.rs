@@ -16,6 +16,7 @@ use super::http_io::{
 use super::live_requests::LiveRequestInit;
 use super::observability::record_gateway_observability_with_transport;
 use super::providers::{GatewayProviderSelection, UpstreamProvider};
+use super::rectifier::*;
 use super::routes::{match_gateway_route, GatewayRoute};
 use super::{upstream, GatewayRuntimeContext, NEXT_REQUEST_ID};
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
@@ -65,6 +66,12 @@ const WEBSOCKET_DISABLED_REASON: &str =
     "Codex WebSocket support is disabled in gateway settings; use HTTP/SSE.";
 const AGGREGATE_WEBSOCKET_REASON: &str =
     "Codex aggregate mode uses HTTP/SSE because the model is selected after the WebSocket handshake.";
+/// Frames and bytes an opaque-state rectifier turn may hold back while it
+/// waits for the first substantive upstream event. Exceeding either bound
+/// commits the stream and forwards everything held together with the event
+/// that crossed the limit.
+const MAX_OPAQUE_RECTIFIER_HELD_FRAMES: usize = 64;
+const MAX_OPAQUE_RECTIFIER_HELD_BYTES: usize = 256 * 1024;
 
 fn socket_config_with_limit(max_message_bytes: usize) -> WebSocketConfig {
     WebSocketConfig::default()
@@ -859,6 +866,11 @@ struct PendingTurn {
     /// which case the upstream's own stream is consumed and replaced by a
     /// synthesized `compaction` item.
     compaction: Option<CompactionTurn>,
+    /// Set for an ordinary turn whose request carries opaque Responses state.
+    /// While the upstream has produced only lifecycle frames the relay holds
+    /// them back so a rejection can be rectified on the same socket without
+    /// leaking the discarded attempt to Codex.
+    opaque_rectifier: Option<OpaqueRectifierTurn>,
     /// Route-key auxiliary turns run as a one-shot HTTP request instead of
     /// sharing the pinned upstream WebSocket, so they must not be judged by the
     /// WebSocket first-byte/idle timers. The HTTP request has its own timeout.
@@ -946,7 +958,277 @@ impl CompactionTurn {
     }
 }
 
+/// A turn's in-flight opaque-state rectification state.
+///
+/// The request is sent as-is first. Lifecycle frames are held until the
+/// upstream shows substantive output; if it answers with an opaque-state
+/// rejection instead, the turn is rebuilt without the rejected state and
+/// re-sent once on the same socket.
+#[derive(Debug)]
+struct OpaqueRectifierTurn {
+    /// Whether lifecycle frames of the current attempt are still held back.
+    holding: bool,
+    /// Lifecycle frames withheld from the client for the current attempt.
+    held_frames: Vec<Vec<u8>>,
+    /// Whether the single rectified retry of this turn has been sent.
+    retried: bool,
+    /// Set between sending the retry and its first response id. The response
+    /// that follows is a different response, so the lane must adopt its id
+    /// instead of rejecting it as a stray event.
+    awaiting_new_response_id: bool,
+    /// The pre-privacy `response.create` body sent on the current attempt.
+    /// Rebuilt bodies decode our own capsules back to plaintext, so every
+    /// retry must be masked again before it goes on the wire.
+    sent_plain_body: Vec<u8>,
+}
+
+impl OpaqueRectifierTurn {
+    fn new(sent_plain_body: Vec<u8>) -> Self {
+        Self {
+            holding: true,
+            held_frames: Vec::new(),
+            retried: false,
+            awaiting_new_response_id: false,
+            sent_plain_body,
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.sent_plain_body.len()
+            + self.held_frames.iter().map(Vec::len).sum::<usize>()
+    }
+
+    fn release(&mut self) -> Vec<Vec<u8>> {
+        self.holding = false;
+        std::mem::take(&mut self.held_frames)
+    }
+
+    fn would_overflow(&self, frames: &[Vec<u8>]) -> bool {
+        let incoming_bytes = frames.iter().map(Vec::len).sum::<usize>();
+        self.held_frames.len() + frames.len() > MAX_OPAQUE_RECTIFIER_HELD_FRAMES
+            || self
+                .held_frames
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+                .saturating_add(incoming_bytes)
+                > MAX_OPAQUE_RECTIFIER_HELD_BYTES
+    }
+}
+
+enum OpaqueRectifierDecision {
+    /// No holding rectifier governs this frame; forward it normally.
+    Inactive,
+    /// Lifecycle frame stored; send nothing to the client this cycle.
+    Held,
+    /// Forward these released held frames before the current frame.
+    Release(Vec<Vec<u8>>),
+    /// Send this rectified body upstream and discard the rejected attempt.
+    Retry(Vec<u8>),
+    /// Deliver this local terminal error frame and finish as request_schema.
+    LocalError(String),
+}
+
+fn websocket_local_error_frame(stream_id: Option<&str>, code: &str, message: &str) -> String {
+    let mut payload = json!({
+        "type": "error",
+        "status": 400,
+        "error": {
+            "type": "invalid_request_error",
+            "code": code,
+            "message": message,
+        }
+    });
+    if let Some(stream_id) = stream_id {
+        payload["stream_id"] = json!(stream_id);
+    }
+    payload.to_string()
+}
+
+fn detect_opaque_state_rejection(
+    value: &Value,
+) -> Option<ResponsesEncryptedContentError> {
+    let error = value
+        .pointer("/response/error")
+        .filter(|error| !error.is_null())
+        .or_else(|| value.get("error").filter(|error| !error.is_null()))
+        .unwrap_or(value);
+    let body = serde_json::to_vec(error).ok()?;
+    detect_responses_opaque_state_error_body(&body)
+}
+
 impl PendingTurn {
+    /// Applies the opaque-state rectifier to one upstream frame while the
+    /// turn is holding lifecycle frames. Returns what the relay must do next.
+    fn apply_opaque_rectifier_frame(
+        &mut self,
+        provider: &UpstreamProvider,
+        context: &GatewayRuntimeContext,
+        value: Option<&Value>,
+        terminal: Option<SseTerminalKind>,
+        model_locked: bool,
+        current_frames: Vec<Vec<u8>>,
+    ) -> OpaqueRectifierDecision {
+        let Some(rectifier) = self.opaque_rectifier.as_ref() else {
+            return OpaqueRectifierDecision::Inactive;
+        };
+        if !rectifier.holding {
+            return OpaqueRectifierDecision::Inactive;
+        }
+
+        if terminal == Some(SseTerminalKind::Failed) && !model_locked {
+            let rejection = value
+                .and_then(detect_opaque_state_rejection)
+                .filter(|rejection| {
+                    opaque_state_retry_allows_request(
+                        rejection,
+                        Some(&rectifier.sent_plain_body),
+                    )
+                });
+            let Some(mut rejection) = rejection else {
+                let rectifier = self
+                    .opaque_rectifier
+                    .as_mut()
+                    .expect("holding opaque rectifier");
+                return OpaqueRectifierDecision::Release(rectifier.release());
+            };
+            if ProviderBodyCompat::from_provider_meta(
+                Some(&provider.meta),
+                AiProtocol::OpenAiResponses,
+            ) != Some(ProviderBodyCompat::CodexOfficial)
+            {
+                rejection.replace_compaction = true;
+            }
+            if rejection.should_cache_cipher {
+                context.side_stores.remember_rejected_responses_ciphers(
+                    upstream::provider_config_identity(provider),
+                    &rectifier.sent_plain_body,
+                    rejection.message.as_deref().unwrap_or_default(),
+                );
+            }
+            let already_retried = rectifier.retried;
+            let is_agent_task =
+                current_input_is_encrypted_agent_task(&rectifier.sent_plain_body);
+            if already_retried {
+                if is_agent_task {
+                    // RECT-023: the turn's own sub-agent task is the only
+                    // unreadable state left after the retry stripped the rest.
+                    if let Some(rectifier) = self.opaque_rectifier.as_mut() {
+                        rectifier.holding = false;
+                        rectifier.held_frames.clear();
+                    }
+                    self.failure_kind = Some(GatewayFailureKind::RequestSchema);
+                    self.response.error_category = Some("request_schema".to_string());
+                    self.response.note = UNREADABLE_AGENT_TASK_MESSAGE.to_string();
+                    return OpaqueRectifierDecision::LocalError(websocket_local_error_frame(
+                        self.metadata.stream_id.as_deref(),
+                        UNREADABLE_AGENT_TASK_CODE,
+                        UNREADABLE_AGENT_TASK_MESSAGE,
+                    ));
+                }
+                let rectifier = self
+                    .opaque_rectifier
+                    .as_mut()
+                    .expect("holding opaque rectifier");
+                return OpaqueRectifierDecision::Release(rectifier.release());
+            }
+            let built = build_responses_encrypted_content_rectified_body(
+                &rectifier.sent_plain_body,
+                &rejection,
+            );
+            match built {
+                Ok(Some(rectified_plain)) => {
+                    let privacy = self.response.privacy.clone();
+                    let wire_body = match &privacy {
+                        Some(privacy) => match privacy.prepare(&rectified_plain, &provider.id) {
+                            Ok(body) => body,
+                            Err(message) => {
+                                privacy.fail();
+                                if let Some(rectifier) = self.opaque_rectifier.as_mut() {
+                                    rectifier.holding = false;
+                                    rectifier.held_frames.clear();
+                                }
+                                self.failure_kind = Some(GatewayFailureKind::RequestSchema);
+                                self.response.error_category =
+                                    Some("request_schema".to_string());
+                                self.response.note = message.clone();
+                                return OpaqueRectifierDecision::LocalError(
+                                    websocket_local_error_frame(
+                                        self.metadata.stream_id.as_deref(),
+                                        "privacy_request_blocked",
+                                        &message,
+                                    ),
+                                );
+                            }
+                        },
+                        None => rectified_plain.clone(),
+                    };
+                    if let Some(rectifier) = self.opaque_rectifier.as_mut() {
+                        rectifier.retried = true;
+                        rectifier.holding = true;
+                        rectifier.held_frames.clear();
+                        rectifier.awaiting_new_response_id = true;
+                        rectifier.sent_plain_body = rectified_plain;
+                    }
+                    self.response.token_usage =
+                        crate::coding::proxy_gateway::usage_parser::TokenUsage::default();
+                    self.response.served_service_tier = None;
+                    self.metadata.response_id = None;
+                    if let Some(privacy) = &privacy {
+                        privacy.reset_usage();
+                    }
+                    self.response.upstream_request_body = Some(wire_body.clone());
+                    self.failure_kind = None;
+                    self.response.error_category = None;
+                    self.response.note.clear();
+                    self.metadata.error_status = None;
+                    self.privacy_restorer = privacy
+                        .clone()
+                        .map(crate::coding::proxy_gateway::privacy::stream::EventRestorer::new);
+                    OpaqueRectifierDecision::Retry(wire_body)
+                }
+                Ok(None) if is_agent_task => {
+                    if let Some(rectifier) = self.opaque_rectifier.as_mut() {
+                        rectifier.holding = false;
+                        rectifier.held_frames.clear();
+                    }
+                    self.failure_kind = Some(GatewayFailureKind::RequestSchema);
+                    self.response.error_category = Some("request_schema".to_string());
+                    self.response.note = UNREADABLE_AGENT_TASK_MESSAGE.to_string();
+                    OpaqueRectifierDecision::LocalError(websocket_local_error_frame(
+                        self.metadata.stream_id.as_deref(),
+                        UNREADABLE_AGENT_TASK_CODE,
+                        UNREADABLE_AGENT_TASK_MESSAGE,
+                    ))
+                }
+                _ => {
+                    let rectifier = self
+                        .opaque_rectifier
+                        .as_mut()
+                        .expect("holding opaque rectifier");
+                    OpaqueRectifierDecision::Release(rectifier.release())
+                }
+            }
+        } else if terminal.is_some()
+            || value.is_none()
+            || value.is_some_and(upstream::websocket_event_has_meaningful_content)
+            || rectifier.would_overflow(&current_frames)
+        {
+            let rectifier = self
+                .opaque_rectifier
+                .as_mut()
+                .expect("holding opaque rectifier");
+            OpaqueRectifierDecision::Release(rectifier.release())
+        } else {
+            let rectifier = self
+                .opaque_rectifier
+                .as_mut()
+                .expect("holding opaque rectifier");
+            rectifier.held_frames.extend(current_frames);
+            OpaqueRectifierDecision::Held
+        }
+    }
+
     fn record_upstream_event(&mut self, bytes: &[u8], settings: &ProxyGatewaySettings) {
         self.received_event = true;
         self.last_event = Instant::now();
@@ -1022,6 +1304,10 @@ impl PendingTurn {
                 .upstream_request_body
                 .as_ref()
                 .map_or(0, Vec::len)
+            + self
+                .opaque_rectifier
+                .as_ref()
+                .map_or(0, OpaqueRectifierTurn::memory_bytes)
     }
 
     fn finish(
@@ -1448,7 +1734,13 @@ impl PendingTurns {
             let awaiting_new_response_id = turn
                 .compaction
                 .as_mut()
-                .is_some_and(|compaction| std::mem::take(&mut compaction.awaiting_new_response_id));
+                .is_some_and(|compaction| std::mem::take(&mut compaction.awaiting_new_response_id))
+                || turn
+                    .opaque_rectifier
+                    .as_mut()
+                    .is_some_and(|rectifier| {
+                        std::mem::take(&mut rectifier.awaiting_new_response_id)
+                    });
             if !awaiting_new_response_id
                 && turn
                     .metadata
@@ -1461,6 +1753,29 @@ impl PendingTurns {
             turn.metadata.response_id = Some(response_id.to_string());
         }
         Some(lane)
+    }
+    /// Lane of the single in-flight turn while its opaque-state rectifier is
+    /// still holding lifecycle frames. Used to attribute an unscoped upstream
+    /// `error` frame to that turn instead of tearing down the connection.
+    fn single_pending_holding_opaque_lane(&self) -> Option<String> {
+        let mut pending_count = 0_usize;
+        let mut holding_lane = None;
+        for (lane, queue) in &self.lanes {
+            pending_count += queue.len();
+            if pending_count > 1 {
+                return None;
+            }
+            if queue.len() == 1
+                && queue.front().is_some_and(|turn| {
+                    turn.opaque_rectifier
+                        .as_ref()
+                        .is_some_and(|rectifier| rectifier.holding)
+                })
+            {
+                holding_lane = Some(lane.clone());
+            }
+        }
+        (pending_count == 1).then_some(holding_lane).flatten()
     }
     fn full(&self, additional_bytes: usize) -> bool {
         self.lanes.values().map(VecDeque::len).sum::<usize>() >= MAX_PENDING_REQUESTS
@@ -2197,6 +2512,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 restore_map: HashMap::new(),
                                 privacy_restorer: None,
                                 compaction: None,
+                                opaque_rectifier: None,
                                 aux_http_in_flight: true,
                                 persona_rewrite,
                             };
@@ -2310,6 +2626,20 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             continue;
                         }
 
+                        let compaction = if remote_compaction.is_passthrough() {
+                            Some(CompactionTurn::pass_through())
+                        } else if remote_compaction.is_summarize() {
+                            Some(CompactionTurn::summarize())
+                        } else {
+                            None
+                        };
+                        // Only an ordinary turn whose prepared request replays
+                        // opaque state needs lifecycle-frame buffering.
+                        let keep_plain_body = !warmup
+                            && compaction.is_none()
+                            && context
+                                .settings_snapshot()
+                                .responses_encrypted_content_rectifier_enabled;
                         let privacy_restorer = response
                             .privacy
                             .clone()
@@ -2317,10 +2647,27 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         let prepared = privacy.as_ref().map_err(Clone::clone).and_then(|privacy| {
                             upstream::prepare_websocket_request(&request, &provider, context, apply_mapping, remote_compaction)
                                 .and_then(|prepared| {
-                                    let body = if let Some(privacy) = privacy {
-                                        privacy.prepare(&prepared.body, &provider.id).inspect_err(|_| privacy.fail())?
-                                    } else { prepared.body };
-                                    Ok((body, prepared.upstream_model, prepared.xai_namespace_restore_map, prepared.observations))
+                                    let plain_body = prepared.body;
+                                    let (body, sent_plain_body) = match privacy {
+                                        Some(privacy) => {
+                                            let body = privacy
+                                                .prepare(&plain_body, &provider.id)
+                                                .inspect_err(|_| privacy.fail())?;
+                                            (body, keep_plain_body.then_some(plain_body))
+                                        }
+                                        None => {
+                                            let sent_plain_body =
+                                                keep_plain_body.then(|| plain_body.clone());
+                                            (plain_body, sent_plain_body)
+                                        }
+                                    };
+                                    Ok((
+                                        body,
+                                        sent_plain_body,
+                                        prepared.upstream_model,
+                                        prepared.xai_namespace_restore_map,
+                                        prepared.observations,
+                                    ))
                                 })
                         });
                         let mut turn = PendingTurn {
@@ -2339,24 +2686,35 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             failure_kind: None,
                             restore_map: HashMap::new(),
                             privacy_restorer,
-                            compaction: if remote_compaction.is_passthrough() {
-                                Some(CompactionTurn::pass_through())
-                            } else if remote_compaction.is_summarize() {
-                                Some(CompactionTurn::summarize())
-                            } else {
-                                None
-                            },
+                            compaction,
+                            opaque_rectifier: None,
                             aux_http_in_flight: false,
                             persona_rewrite,
                         };
-                        let prepared = prepared.and_then(|(body, model, map, observations)| {
-                            if pending.full(turn.request.body.len().saturating_add(body.len())) {
-                                return Err("Too many pending WebSocket requests".to_string());
-                            }
-                            Ok((body, model, map, observations))
-                        });
+                        let prepared = prepared.and_then(
+                            |(body, sent_plain_body, model, map, observations)| {
+                                let additional_bytes = turn
+                                    .request
+                                    .body
+                                    .len()
+                                    .saturating_add(body.len())
+                                    .saturating_add(
+                                        sent_plain_body.as_ref().map_or(0, Vec::len),
+                                    );
+                                if pending.full(additional_bytes) {
+                                    return Err("Too many pending WebSocket requests".to_string());
+                                }
+                                Ok((body, sent_plain_body, model, map, observations))
+                            },
+                        );
                         match prepared {
-                            Ok((body, model, map, observations)) => {
+                            Ok((body, sent_plain_body, model, map, observations)) => {
+                                if let Some(plain_body) = sent_plain_body {
+                                    if body_carries_opaque_state(&plain_body) {
+                                        turn.opaque_rectifier =
+                                            Some(OpaqueRectifierTurn::new(plain_body));
+                                    }
+                                }
                                 if let Some(live) = turn.response.live_request.as_ref() {
                                     live.note_attempt_start(&provider.id, &provider.name, &model, 1);
                                 }
@@ -2549,7 +2907,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     Some(Ok(Message::Text(text))) => {
                         last_data = Instant::now();
                         let value = serde_json::from_str::<Value>(&text).ok();
-                        let lane = value.as_ref().and_then(|value| pending.event_lane(value));
+                        let mut lane = value.as_ref().and_then(|value| pending.event_lane(value));
                         // The relay pins a Responses WebSocket to the model of its
                         // first successful turn and rejects a later model switch
                         // with a 400. Codex reuses one socket for a whole session,
@@ -2565,12 +2923,44 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             continue;
                         }
                         // Determine scope before popping a default-lane terminal.
-                        let connection_error = lane.is_none()
+                        let mut connection_error = lane.is_none()
                             && value.as_ref().is_some_and(|value| {
                                 value.get("type").and_then(Value::as_str) == Some("error")
                                     && value.get("stream_id").is_none()
                                     && value.get("response_id").is_none()
                             });
+                        // An unscoped error frame while one opaque-state turn is
+                        // holding lifecycle frames is that turn's rejection, not a
+                        // connection failure: attribute it to the turn so the
+                        // rectifier can retry or return RECT-023 without tearing
+                        // down the socket.
+                        if connection_error {
+                            if let (Some(value), Some(only_lane)) = (
+                                value.as_ref(),
+                                pending.single_pending_holding_opaque_lane(),
+                            ) {
+                                let is_rejection =
+                                    detect_opaque_state_rejection(value).is_some_and(
+                                        |rejection| {
+                                            pending
+                                                .lanes
+                                                .get(&only_lane)
+                                                .and_then(|queue| queue.front())
+                                                .and_then(|turn| turn.opaque_rectifier.as_ref())
+                                                .is_some_and(|rectifier| {
+                                                    opaque_state_retry_allows_request(
+                                                        &rejection,
+                                                        Some(&rectifier.sent_plain_body),
+                                                    )
+                                                })
+                                        },
+                                    );
+                                if is_rejection {
+                                    lane = Some(only_lane);
+                                    connection_error = false;
+                                }
+                            }
+                        }
                         let mut terminal = classify_sse_event_fields(None, &text);
                         let settings = context.settings_snapshot();
                         let mut outgoing = match &value {
@@ -2580,6 +2970,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             _ => text.as_bytes().to_vec(),
                         };
                         let mut restored_messages = None;
+                        let mut opaque_decision = OpaqueRectifierDecision::Inactive;
                         if let Some(turn) = lane
                             .as_ref()
                             .and_then(|lane| pending.lanes.get_mut(lane))
@@ -2620,16 +3011,52 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     }
                                 }
                             }
+                            let mut privacy_restore_failed = false;
                             if let Some(restorer) = &mut turn.privacy_restorer {
                                 restored_messages = Some(match restorer.push_json(&outgoing) {
                                     Ok(messages) => messages,
                                     Err(error) => {
+                                        privacy_restore_failed = true;
                                         turn.failure_kind = Some(GatewayFailureKind::RequestSchema);
                                         turn.response.error_category = Some("privacy_restore_failed".into());
                                         turn.response.note = error.clone();
                                         vec![json!({"type":"response.failed","stream_id":turn.metadata.stream_id,"response":{"id":turn.metadata.response_id,"status":"failed","error":{"code":"privacy_restore_failed","message":error}}}).to_string().into_bytes()]
                                     }
                                 });
+                            }
+                            if turn
+                                .opaque_rectifier
+                                .as_ref()
+                                .is_some_and(|rectifier| rectifier.holding)
+                            {
+                                if privacy_restore_failed {
+                                    let rectifier = turn
+                                        .opaque_rectifier
+                                        .as_mut()
+                                        .expect("holding opaque rectifier");
+                                    opaque_decision =
+                                        OpaqueRectifierDecision::Release(rectifier.release());
+                                } else {
+                                    let current_frames = match &restored_messages {
+                                        Some(restored) => restored.clone(),
+                                        None => vec![outgoing.clone()],
+                                    };
+                                    opaque_decision = turn.apply_opaque_rectifier_frame(
+                                        &provider,
+                                        context,
+                                        value.as_ref(),
+                                        terminal,
+                                        model_locked,
+                                        current_frames,
+                                    );
+                                    if matches!(
+                                        opaque_decision,
+                                        OpaqueRectifierDecision::Retry(_)
+                                            | OpaqueRectifierDecision::LocalError(_)
+                                    ) {
+                                        restored_messages = None;
+                                    }
+                                }
                             }
                             if let Some(compaction) = &mut turn.compaction {
                                 if let Some(value) = &value {
@@ -2650,6 +3077,74 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                         None => compaction.attempt_frames.push(outgoing.clone()),
                                     }
                                 }
+                            }
+                        }
+                        let mut held_frames_to_release = Vec::new();
+                        match opaque_decision {
+                            OpaqueRectifierDecision::Inactive => {}
+                            OpaqueRectifierDecision::Held => continue,
+                            OpaqueRectifierDecision::Retry(body) => {
+                                if send_message(
+                                    &mut upstream_socket,
+                                    Message::Text(
+                                        String::from_utf8(body).map_err(io_error)?.into(),
+                                    ),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break (
+                                        GatewayStreamOutcome::Failed,
+                                        "upstream_disconnected",
+                                        "Could not send the opaque-state retry",
+                                    );
+                                }
+                                continue;
+                            }
+                            OpaqueRectifierDecision::LocalError(frame) => {
+                                let frame_bytes = frame.as_bytes().to_vec();
+                                if send_message(
+                                    &mut downstream,
+                                    Message::Text(frame.into()),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    if let Some(lane) = &lane {
+                                        if let Some(turn) = pending.pop(lane) {
+                                            turn.finish(
+                                                context,
+                                                GatewayStreamOutcome::Canceled,
+                                                Some("client_disconnected"),
+                                                "Could not deliver WebSocket response to client",
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    break (
+                                        GatewayStreamOutcome::Canceled,
+                                        "client_disconnected",
+                                        "Could not deliver WebSocket response to client",
+                                    );
+                                }
+                                last_downstream_frame = Instant::now();
+                                if let Some(lane) = &lane {
+                                    if let Some(mut turn) = pending.pop(lane) {
+                                        turn.record_delivered_event(&frame_bytes, &settings);
+                                        turn.metadata.error_status = Some(400);
+                                        turn.finish(
+                                            context,
+                                            GatewayStreamOutcome::Failed,
+                                            Some("request_schema"),
+                                            "",
+                                            true,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            OpaqueRectifierDecision::Release(held) => {
+                                held_frames_to_release = held;
                             }
                         }
                         if connection_error {
@@ -2810,12 +3305,10 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 restored_messages.into_iter().flatten().chain(passthrough).collect()
                             }
                         };
-                        for message in forwarded {
+                        for message in held_frames_to_release {
                             sent = send_message(&mut downstream, Message::Text(String::from_utf8(message.clone()).map_err(io_error)?.into())).await;
                             if sent.is_err() { break; }
-                            delivered_terminal = if privacy_transformed {
-                                classify_sse_event_fields(None, std::str::from_utf8(&message).unwrap_or_default()).or(delivered_terminal)
-                            } else { terminal };
+                            delivered_terminal = classify_sse_event_fields(None, std::str::from_utf8(&message).unwrap_or_default()).or(delivered_terminal);
                             if let Some(lane) = &lane {
                                 if let Some(turn) = pending
                                     .lanes
@@ -2823,6 +3316,24 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     .and_then(|queue| queue.front_mut())
                                 {
                                     turn.record_delivered_event(&message, &settings);
+                                }
+                            }
+                        }
+                        if sent.is_ok() {
+                            for message in forwarded {
+                                sent = send_message(&mut downstream, Message::Text(String::from_utf8(message.clone()).map_err(io_error)?.into())).await;
+                                if sent.is_err() { break; }
+                                delivered_terminal = if privacy_transformed {
+                                    classify_sse_event_fields(None, std::str::from_utf8(&message).unwrap_or_default()).or(delivered_terminal)
+                                } else { terminal };
+                                if let Some(lane) = &lane {
+                                    if let Some(turn) = pending
+                                        .lanes
+                                        .get_mut(lane)
+                                        .and_then(|queue| queue.front_mut())
+                                    {
+                                        turn.record_delivered_event(&message, &settings);
+                                    }
                                 }
                             }
                         }
