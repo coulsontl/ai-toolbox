@@ -53,6 +53,8 @@ pub struct ToolCall {
     pub response_custom_tool_call: Option<ResponseCustomToolCall>,
     pub index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<Value>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub transformer_metadata: HashMap<String, Value>,

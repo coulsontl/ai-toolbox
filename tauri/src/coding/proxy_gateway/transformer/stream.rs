@@ -1,7 +1,7 @@
 use super::gemini::{
     gemini_finish_to_openai_finish, gemini_object_arguments_value, gemini_stream_error,
     gemini_usage_to_llm, llm_usage_to_gemini, merge_gemini_function_call_part,
-    synthesize_gemini_tool_id,
+    rectify_gemini_tool_call_args, synthesize_gemini_tool_id, GeminiToolSchemaHint,
 };
 use super::kernel::ConversionContext;
 use super::llm::Usage;
@@ -12,13 +12,12 @@ use super::openai::codex_tools::{
     response_tool_item_id_from_chat_name, CodexToolContext,
 };
 use super::openai::responses::shared::sanitize_responses_function_arguments;
+use super::shared::messages::{tool_call_extra_content, InlineThinkSplitter};
 use super::shared::signature::{
     decode_signature_for, encode_signature, responses_encrypted_content_from_signature,
     SignatureProvider, DEFAULT_GEMINI_THOUGHT_SIGNATURE,
 };
-use super::shared::{
-    extract_reasoning_field_text, split_leading_think_block, strip_leading_think_open_tag,
-};
+use super::shared::extract_reasoning_field_text;
 use super::sse::{parse_sse_block, sse_done, sse_event, SseBuffer, MAX_SSE_EVENT_BYTES};
 use super::types::{AiProtocol, ConversionRoute};
 use serde_json::{json, Value};
@@ -45,6 +44,7 @@ pub enum UnifiedStreamEvent {
         tool_type: String,
         name: String,
         arguments: String,
+        extra_content: Option<Value>,
     },
     RawAnthropicContentBlock {
         block: Value,
@@ -61,6 +61,9 @@ pub enum UnifiedStreamEvent {
         /// after conversion — the gateway's usage collector reads the tier off
         /// the converted stream, and the IR `Response` has no tier field.
         service_tier: Option<String>,
+        /// Chat tool calls whose function name was empty/whitespace and were
+        /// therefore dropped instead of emitted.
+        dropped_tool_calls: usize,
     },
 }
 
@@ -77,6 +80,8 @@ pub struct StreamKernel {
     /// tier never passes through the IR, and the client-facing stream is what
     /// the collector observes after conversion.
     confirmed_service_tier: Option<String>,
+    /// Monotonic `sequence_number` stamped onto synthesized Responses events.
+    responses_sequence_number: u64,
 }
 
 impl StreamKernel {
@@ -86,14 +91,22 @@ impl StreamKernel {
     }
 
     pub fn with_context(route: ConversionRoute, context: ConversionContext) -> Self {
+        let gemini_tool_schema_hints = context.gemini_tool_schema_hints.clone();
+        let mut target = TargetStreamState::with_conversion_context(context);
+        target.chat_to_responses = route.source == AiProtocol::OpenAiChat
+            && route.target == AiProtocol::OpenAiResponses;
         Self {
             route,
-            source: SourceStreamState::default(),
-            target: TargetStreamState::with_conversion_context(context),
+            source: SourceStreamState {
+                gemini_tool_schema_hints,
+                ..SourceStreamState::default()
+            },
+            target,
             sse_buffer: SseBuffer::new(),
             terminated_by_error: false,
             done_received: false,
             confirmed_service_tier: None,
+            responses_sequence_number: 0,
         }
     }
 
@@ -115,11 +128,11 @@ impl StreamKernel {
         // unfinished tail.
         if !self.terminated_by_error && self.sse_buffer.pending_bytes() > MAX_SSE_EVENT_BYTES {
             self.sse_buffer.clear();
-            out.extend(self.fail(&format!(
+            out.extend(self.fail_unstamped(&format!(
                 "Upstream SSE event exceeds {MAX_SSE_EVENT_BYTES} bytes"
             )));
         }
-        out
+        self.stamp_responses_frames(out)
     }
 
     pub fn finish(&mut self) -> Vec<Vec<u8>> {
@@ -128,14 +141,16 @@ impl StreamKernel {
             return Vec::new();
         }
         let tail = self.sse_buffer.take_tail();
-        if tail.trim().is_empty() {
-            return self.finish_after_source();
-        }
-        let mut out = self.convert_block(&tail);
-        if !self.done_received {
-            out.extend(self.finish_after_source());
-        }
-        out
+        let out = if tail.trim().is_empty() {
+            self.finish_after_source()
+        } else {
+            let mut out = self.convert_block(&tail);
+            if !self.done_received {
+                out.extend(self.finish_after_source());
+            }
+            out
+        };
+        self.stamp_responses_frames(out)
     }
 
     /// Finalizes after the source bytes are exhausted. An Anthropic source
@@ -143,6 +158,15 @@ impl StreamKernel {
     /// as incomplete instead of letting the target writer default to `stop`.
     fn finish_after_source(&mut self) -> Vec<Vec<u8>> {
         let target = self.target_protocol();
+        if target == AiProtocol::OpenAiResponses
+            && self.source_protocol() == AiProtocol::OpenAiChat
+            && !self.source.terminal_seen
+            && !self.target.finished
+            && !self.terminated_by_error
+            && !self.done_received
+        {
+            return self.finish_chat_truncated_responses();
+        }
         if target != AiProtocol::OpenAiResponses
             || self.source_protocol() != AiProtocol::AnthropicMessages
             || self.source.terminal_seen
@@ -178,7 +202,43 @@ impl StreamKernel {
         out
     }
 
+    fn finish_chat_truncated_responses(&mut self) -> Vec<Vec<u8>> {
+        let target = AiProtocol::OpenAiResponses;
+        let confirmed_service_tier = self.confirmed_service_tier.clone();
+        let (events, usage, _dropped_tool_calls) = self.source.flush_chat_chunks();
+        self.target.pending_responses_service_tier = confirmed_service_tier;
+        let mut out = Vec::new();
+        for event in events {
+            out.extend(self.target.write(target, event));
+        }
+        if self.target.has_actionable_responses_output() {
+            out.extend(self.target.finish_responses_response(
+                Some("length".to_string()),
+                usage,
+                true,
+            ));
+            return out;
+        }
+        out.extend(self.target.ensure_responses_start());
+        self.target.responses_failed_usage =
+            usage.as_ref().map(|usage| chat_usage_to_responses(Some(usage)));
+        out.extend(self.target.write(
+            target,
+            UnifiedStreamEvent::StreamError {
+                code: "stream_truncated".to_string(),
+                message: "Upstream Chat Completions stream ended before sending finish_reason"
+                    .to_string(),
+            },
+        ));
+        out
+    }
+
     pub fn fail(&mut self, message: &str) -> Vec<Vec<u8>> {
+        let out = self.fail_unstamped(message);
+        self.stamp_responses_frames(out)
+    }
+
+    fn fail_unstamped(&mut self, message: &str) -> Vec<Vec<u8>> {
         self.terminated_by_error = true;
         self.target.write(
             self.target_protocol(),
@@ -191,6 +251,51 @@ impl StreamKernel {
                 },
             },
         )
+    }
+
+    /// Synthesized Responses streams must carry a monotonically increasing
+    /// `sequence_number` on every JSON event object. Native Responses passthrough
+    /// never enters `StreamKernel`; identity routes return the inner stream
+    /// directly.
+    fn stamp_responses_frames(&mut self, frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        if self.route.target != AiProtocol::OpenAiResponses
+            || self.route.source == AiProtocol::OpenAiResponses
+        {
+            return frames;
+        }
+        frames
+            .into_iter()
+            .map(|frame| self.stamp_responses_frame(frame))
+            .collect()
+    }
+
+    fn stamp_responses_frame(&mut self, frame: Vec<u8>) -> Vec<u8> {
+        let Ok(text) = std::str::from_utf8(&frame) else {
+            return frame;
+        };
+        let parsed = parse_sse_block(text);
+        if parsed.data.trim().is_empty() || parsed.data.trim() == "[DONE]" {
+            return frame;
+        }
+        let Ok(mut value) = serde_json::from_str::<Value>(&parsed.data) else {
+            return frame;
+        };
+        let Some(object) = value.as_object_mut() else {
+            return frame;
+        };
+        match object.get("sequence_number").and_then(Value::as_u64) {
+            Some(sequence_number) => {
+                self.responses_sequence_number = sequence_number.saturating_add(1);
+            }
+            None => {
+                object.insert(
+                    "sequence_number".to_string(),
+                    json!(self.responses_sequence_number),
+                );
+                self.responses_sequence_number = self.responses_sequence_number.saturating_add(1);
+            }
+        }
+        sse_event(parsed.event.as_deref(), &value)
     }
 
     fn convert_block(&mut self, block: &str) -> Vec<Vec<u8>> {
@@ -342,17 +447,21 @@ struct SourceStreamState {
     ready_tool_indices: BTreeSet<usize>,
     /// Tools that already had their identity-open ToolCall emitted.
     chat_tool_opened: HashSet<usize>,
+    chat_tool_extra_content: HashMap<usize, Value>,
     chat_seen_tool_call: bool,
-    chat_inline_think_mode: InlineThinkMode,
-    chat_inline_think_buffer: String,
+    chat_inline_think: InlineThinkSplitter,
     anthropic_tool_by_block: HashMap<usize, SourceToolState>,
     responses_tool_by_item: HashMap<String, SourceToolState>,
+    /// Emitted text/reasoning keyed by streamed Responses item/part aliases,
+    /// used to recover missing suffixes from `.done`/terminal snapshots.
+    responses_streamed_parts: HashMap<String, String>,
     responses_seen_output: bool,
     gemini_accumulated_text: String,
     gemini_accumulated_reasoning: String,
     gemini_seen_tool_call: bool,
     gemini_next_tool_index: usize,
     gemini_pending_tool_parts: Vec<Value>,
+    gemini_tool_schema_hints: HashMap<String, GeminiToolSchemaHint>,
     pending_chat_finish_reason: Option<String>,
     /// Real Chat usage seen before any `finish_reason` (or without a staged
     /// reason). Held for `finish_chat` instead of ending the stream early; a
@@ -392,19 +501,82 @@ struct SourceToolState {
     arguments_from_start: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum InlineThinkMode {
-    #[default]
-    Detecting,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponsesStreamedPartKind {
     Text,
+    Summary,
     Reasoning,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThinkPrefixDecision {
-    NeedMore,
-    Reasoning,
-    Text,
+impl ResponsesStreamedPartKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Summary => "summary",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
+fn responses_streamed_aliases(
+    kind: ResponsesStreamedPartKind,
+    item_id: Option<&str>,
+    output_index: Option<u64>,
+    part_index: u64,
+) -> Vec<String> {
+    let kind = kind.as_str();
+    let mut aliases = Vec::new();
+    if let Some(output_index) = output_index {
+        aliases.push(format!("{kind}:out:{output_index}:{part_index}"));
+    }
+    if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
+        aliases.push(format!("{kind}:item:{item_id}:{part_index}"));
+    }
+    if aliases.is_empty() {
+        aliases.push(format!("{kind}:legacy:{part_index}"));
+    }
+    aliases
+}
+
+fn append_responses_streamed_part(
+    streamed: &mut HashMap<String, String>,
+    aliases: &[String],
+    delta: &str,
+) {
+    let existing = aliases
+        .iter()
+        .find_map(|alias| streamed.get(alias))
+        .cloned()
+        .unwrap_or_default();
+    let updated = format!("{existing}{delta}");
+    for alias in aliases {
+        streamed.insert(alias.clone(), updated.clone());
+    }
+}
+
+fn recover_responses_streamed_part(
+    streamed: &mut HashMap<String, String>,
+    aliases: &[String],
+    complete: &str,
+) -> String {
+    let emitted = aliases
+        .iter()
+        .find_map(|alias| streamed.get(alias))
+        .cloned()
+        .unwrap_or_default();
+    let missing = complete
+        .strip_prefix(emitted.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let updated = if missing.is_empty() {
+        emitted
+    } else {
+        format!("{emitted}{missing}")
+    };
+    for alias in aliases {
+        streamed.insert(alias.clone(), updated.clone());
+    }
+    missing
 }
 
 fn is_anthropic_provider_local_stream_block(block_type: &str) -> bool {
@@ -579,6 +751,9 @@ impl SourceStreamState {
                         if let Some(name) = custom.get("name").and_then(Value::as_str) {
                             self.chat_tool_names.insert(index, name.to_string());
                         }
+                        if let Some(extra) = tool_call_extra_content(tool_call) {
+                            self.chat_tool_extra_content.insert(index, extra);
+                        }
                         let input = custom
                             .get("input")
                             .and_then(Value::as_str)
@@ -602,6 +777,9 @@ impl SourceStreamState {
                     }
                     if let Some(name) = function.get("name").and_then(Value::as_str) {
                         self.chat_tool_names.insert(index, name.to_string());
+                    }
+                    if let Some(extra) = tool_call_extra_content(tool_call) {
+                        self.chat_tool_extra_content.insert(index, extra);
                     }
                     let arguments = function
                         .get("arguments")
@@ -633,9 +811,12 @@ impl SourceStreamState {
                 if let Some(name) = function_call
                     .get("name")
                     .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
+                    .filter(|name| !name.trim().is_empty())
                 {
                     self.chat_tool_names.insert(index, name.to_string());
+                }
+                if let Some(extra) = tool_call_extra_content(function_call) {
+                    self.chat_tool_extra_content.insert(index, extra);
                 }
                 let arguments = function_call
                     .get("arguments")
@@ -654,7 +835,7 @@ impl SourceStreamState {
                 if !self
                     .chat_tool_names
                     .get(&index)
-                    .map(String::is_empty)
+                    .map(|name| name.trim().is_empty())
                     .unwrap_or(true)
                     || !arguments.is_empty()
                 {
@@ -676,6 +857,7 @@ impl SourceStreamState {
                 out.extend(self.flush_chat_inline_think_at_boundary());
                 // Flush any remaining ready tools in order before finish.
                 out.extend(self.flush_ready_tool_calls_force());
+                let dropped_tool_calls = self.dropped_chat_tool_calls();
                 // Merge with a reason staged by an earlier finish chunk so a
                 // later generic `stop` cannot overwrite `tool_calls`/`length`.
                 let reason = merge_chat_finish_reason(
@@ -689,6 +871,7 @@ impl SourceStreamState {
                         reason,
                         usage: Some(usage),
                         service_tier: None,
+                        dropped_tool_calls,
                     });
                 } else {
                     // Wait for a possible final usage tail; do not consume an
@@ -698,6 +881,7 @@ impl SourceStreamState {
                         reason,
                         usage: None,
                         service_tier: None,
+                        dropped_tool_calls,
                     });
                 }
                 emitted_finish_in_chunk = true;
@@ -709,12 +893,14 @@ impl SourceStreamState {
                 if let Some(reason) = self.pending_chat_finish_reason.take() {
                     out.extend(self.flush_chat_inline_think_at_boundary());
                     out.extend(self.flush_ready_tool_calls_force());
+                    let dropped_tool_calls = self.dropped_chat_tool_calls();
                     self.last_chat_usage = None;
                     self.chat_emitted_finish = true;
                     out.push(UnifiedStreamEvent::Finish {
                         reason: Some(reason),
                         usage: Some(usage),
                         service_tier: None,
+                        dropped_tool_calls,
                     });
                 } else {
                     self.last_chat_usage = Some(usage);
@@ -759,6 +945,7 @@ impl SourceStreamState {
                 tool_type: state.tool_type,
                 name: state.name,
                 arguments: std::mem::take(&mut state.arguments),
+                extra_content: None,
             });
         }
         out
@@ -812,6 +999,7 @@ impl SourceStreamState {
                 tool_type: state.tool_type.clone(),
                 name: state.name.clone(),
                 arguments: suffix,
+                extra_content: None,
             })
         };
         if mark_done {
@@ -820,10 +1008,28 @@ impl SourceStreamState {
         event.into_iter().collect()
     }
 
-    fn finish_chat(&mut self) -> Vec<UnifiedStreamEvent> {
+    fn dropped_chat_tool_calls(&self) -> usize {
+        self.chat_tool_types
+            .keys()
+            .filter(|index| !self.chat_tool_opened.contains(index))
+            .filter(|index| {
+                self.chat_tool_names
+                    .get(index)
+                    .is_none_or(|name| name.trim().is_empty())
+            })
+            .count()
+    }
+
+    fn flush_chat_chunks(&mut self) -> (Vec<UnifiedStreamEvent>, Option<Value>, usize) {
         let mut out = self.flush_chat_inline_think_at_boundary();
         out.extend(self.flush_ready_tool_calls_force());
-        if let Some(usage) = self.last_chat_usage.take() {
+        let dropped_tool_calls = self.dropped_chat_tool_calls();
+        (out, self.last_chat_usage.take(), dropped_tool_calls)
+    }
+
+    fn finish_chat(&mut self) -> Vec<UnifiedStreamEvent> {
+        let (mut out, usage, dropped_tool_calls) = self.flush_chat_chunks();
+        if let Some(usage) = usage {
             // The upstream reported real usage before its `finish_reason` (or
             // never sent one). Emit it now so the terminal event still carries
             // the counts instead of losing them at EOF / `[DONE]`.
@@ -839,6 +1045,7 @@ impl SourceStreamState {
                 reason: Some(reason),
                 usage: Some(usage),
                 service_tier: None,
+                dropped_tool_calls,
             });
             return out;
         }
@@ -852,6 +1059,7 @@ impl SourceStreamState {
                 }),
                 usage: None,
                 service_tier: None,
+                dropped_tool_calls,
             });
         }
         out
@@ -888,12 +1096,12 @@ impl SourceStreamState {
             .or_else(|| tool_call.pointer("/function/name"))
             .or_else(|| tool_call.get("name"))
             .and_then(Value::as_str)
-            .is_some_and(|name| !name.is_empty());
+            .is_some_and(|name| !name.trim().is_empty());
         if let Some(last) = self.chat_tool_last_index {
             let last_has_name = self
                 .chat_tool_names
                 .get(&last)
-                .is_some_and(|name| !name.is_empty());
+                .is_some_and(|name| !name.trim().is_empty());
             if !has_name || !last_has_name {
                 return last;
             }
@@ -915,7 +1123,7 @@ impl SourceStreamState {
         let has_name = self
             .chat_tool_names
             .get(&index)
-            .is_some_and(|name| !name.is_empty());
+            .is_some_and(|name| !name.trim().is_empty());
         let has_id = self
             .chat_tool_ids
             .get(&index)
@@ -984,7 +1192,8 @@ impl SourceStreamState {
             .chat_tool_names
             .iter()
             .filter_map(|(index, name)| {
-                (!name.is_empty() && !self.chat_tool_opened.contains(index)).then_some(*index)
+                (!name.trim().is_empty() && !self.chat_tool_opened.contains(index))
+                    .then_some(*index)
             })
             .collect::<Vec<_>>();
         indices.sort_unstable();
@@ -993,6 +1202,7 @@ impl SourceStreamState {
 
     fn emit_chat_tool_call(&mut self, index: usize) -> UnifiedStreamEvent {
         let arguments = self.chat_tool_arguments.remove(&index).unwrap_or_default();
+        let extra_content = self.chat_tool_extra_content.remove(&index);
         UnifiedStreamEvent::ToolCall {
             index,
             id: self
@@ -1012,92 +1222,18 @@ impl SourceStreamState {
                 .cloned()
                 .unwrap_or_default(),
             arguments,
+            extra_content,
         }
     }
 
     fn parse_chat_content_delta(&mut self, delta: &str) -> Vec<UnifiedStreamEvent> {
-        match self.chat_inline_think_mode {
-            InlineThinkMode::Text => vec![UnifiedStreamEvent::TextDelta(delta.to_string())],
-            InlineThinkMode::Detecting => {
-                self.chat_inline_think_buffer.push_str(delta);
-                match leading_think_prefix_decision(&self.chat_inline_think_buffer) {
-                    ThinkPrefixDecision::NeedMore => Vec::new(),
-                    ThinkPrefixDecision::Reasoning => {
-                        self.chat_inline_think_mode = InlineThinkMode::Reasoning;
-                        self.drain_complete_chat_inline_think()
-                    }
-                    ThinkPrefixDecision::Text => {
-                        self.chat_inline_think_mode = InlineThinkMode::Text;
-                        let text = std::mem::take(&mut self.chat_inline_think_buffer);
-                        if text.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![UnifiedStreamEvent::TextDelta(text)]
-                        }
-                    }
-                }
-            }
-            InlineThinkMode::Reasoning => {
-                self.chat_inline_think_buffer.push_str(delta);
-                self.drain_complete_chat_inline_think()
-            }
-        }
-    }
-
-    fn drain_complete_chat_inline_think(&mut self) -> Vec<UnifiedStreamEvent> {
-        let Some((reasoning, answer)) = split_leading_think_block(&self.chat_inline_think_buffer)
-        else {
-            return Vec::new();
-        };
-        self.chat_inline_think_mode = InlineThinkMode::Text;
-        self.chat_inline_think_buffer.clear();
-
-        let mut out = Vec::new();
-        if !reasoning.is_empty() {
-            out.push(UnifiedStreamEvent::ReasoningDelta(reasoning));
-        }
-        if !answer.is_empty() {
-            out.push(UnifiedStreamEvent::TextDelta(answer));
-        }
-        out
+        let (reasoning, text) = self.chat_inline_think.push(delta);
+        inline_think_events(reasoning, text)
     }
 
     fn flush_chat_inline_think_at_boundary(&mut self) -> Vec<UnifiedStreamEvent> {
-        match self.chat_inline_think_mode {
-            InlineThinkMode::Text => Vec::new(),
-            InlineThinkMode::Detecting => {
-                self.chat_inline_think_mode = InlineThinkMode::Text;
-                let text = std::mem::take(&mut self.chat_inline_think_buffer);
-                if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![UnifiedStreamEvent::TextDelta(text)]
-                }
-            }
-            InlineThinkMode::Reasoning => {
-                let buffered = std::mem::take(&mut self.chat_inline_think_buffer);
-                self.chat_inline_think_mode = InlineThinkMode::Text;
-                if let Some((reasoning, answer)) = split_leading_think_block(&buffered) {
-                    let mut out = Vec::new();
-                    if !reasoning.is_empty() {
-                        out.push(UnifiedStreamEvent::ReasoningDelta(reasoning));
-                    }
-                    if !answer.is_empty() {
-                        out.push(UnifiedStreamEvent::TextDelta(answer));
-                    }
-                    return out;
-                }
-                let reasoning = strip_leading_think_open_tag(&buffered)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or(buffered.trim());
-                if reasoning.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![UnifiedStreamEvent::ReasoningDelta(reasoning.to_string())]
-                }
-            }
-        }
+        let (reasoning, text) = self.chat_inline_think.flush();
+        inline_think_events(reasoning, text)
     }
 
     fn parse_responses(
@@ -1125,24 +1261,111 @@ impl SourceStreamState {
                         .to_string(),
                 }]
             }
-            "response.output_text.delta" => value
-                .get("delta")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .map(|text| {
+            "response.output_text.delta" => {
+                let Some(text) = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                else {
+                    return Vec::new();
+                };
+                let aliases = responses_streamed_aliases(
+                    ResponsesStreamedPartKind::Text,
+                    value.get("item_id").and_then(Value::as_str),
+                    value.get("output_index").and_then(Value::as_u64),
+                    value
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                append_responses_streamed_part(&mut self.responses_streamed_parts, &aliases, text);
+                self.responses_seen_output = true;
+                vec![UnifiedStreamEvent::TextDelta(text.to_string())]
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let Some(text) = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                else {
+                    return Vec::new();
+                };
+                let (kind, index_field) = if event_type == "response.reasoning_summary_text.delta" {
+                    (ResponsesStreamedPartKind::Summary, "summary_index")
+                } else {
+                    (ResponsesStreamedPartKind::Reasoning, "content_index")
+                };
+                let aliases = responses_streamed_aliases(
+                    kind,
+                    value.get("item_id").and_then(Value::as_str),
+                    value.get("output_index").and_then(Value::as_u64),
+                    value.get(index_field).and_then(Value::as_u64).unwrap_or(0),
+                );
+                append_responses_streamed_part(&mut self.responses_streamed_parts, &aliases, text);
+                self.responses_seen_output = true;
+                vec![UnifiedStreamEvent::ReasoningDelta(text.to_string())]
+            }
+            "response.output_text.done" | "response.content_part.done" => {
+                let complete = if event_type == "response.output_text.done" {
+                    value.get("text").and_then(Value::as_str)
+                } else {
+                    let part = value.get("part").unwrap_or(&Value::Null);
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("refusal") => part.get("refusal").and_then(Value::as_str),
+                        _ => part.get("text").and_then(Value::as_str),
+                    }
+                };
+                let Some(complete) = complete else {
+                    return Vec::new();
+                };
+                let aliases = responses_streamed_aliases(
+                    ResponsesStreamedPartKind::Text,
+                    value.get("item_id").and_then(Value::as_str),
+                    value.get("output_index").and_then(Value::as_u64),
+                    value
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                let missing = recover_responses_streamed_part(
+                    &mut self.responses_streamed_parts,
+                    &aliases,
+                    complete,
+                );
+                if missing.is_empty() {
+                    Vec::new()
+                } else {
                     self.responses_seen_output = true;
-                    vec![UnifiedStreamEvent::TextDelta(text.to_string())]
-                })
-                .unwrap_or_default(),
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => value
-                .get("delta")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .map(|text| {
+                    vec![UnifiedStreamEvent::TextDelta(missing)]
+                }
+            }
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                let Some(complete) = value.get("text").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                let (kind, index_field) = if event_type == "response.reasoning_summary_text.done" {
+                    (ResponsesStreamedPartKind::Summary, "summary_index")
+                } else {
+                    (ResponsesStreamedPartKind::Reasoning, "content_index")
+                };
+                let aliases = responses_streamed_aliases(
+                    kind,
+                    value.get("item_id").and_then(Value::as_str),
+                    value.get("output_index").and_then(Value::as_u64),
+                    value.get(index_field).and_then(Value::as_u64).unwrap_or(0),
+                );
+                let missing = recover_responses_streamed_part(
+                    &mut self.responses_streamed_parts,
+                    &aliases,
+                    complete,
+                );
+                if missing.is_empty() {
+                    Vec::new()
+                } else {
                     self.responses_seen_output = true;
-                    vec![UnifiedStreamEvent::ReasoningDelta(text.to_string())]
-                })
-                .unwrap_or_default(),
+                    vec![UnifiedStreamEvent::ReasoningDelta(missing)]
+                }
+            }
             "response.output_item.added" => {
                 let item = value.get("item").unwrap_or(&value);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -1208,6 +1431,7 @@ impl SourceStreamState {
                     tool_type: state.tool_type.clone(),
                     name: state.name.clone(),
                     arguments: String::new(),
+                    extra_content: None,
                 };
                 self.responses_tool_by_item.insert(key, state);
                 vec![event]
@@ -1277,21 +1501,34 @@ impl SourceStreamState {
             "response.output_item.done" => {
                 let item = value.get("item").unwrap_or(&value);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("item_id").and_then(Value::as_str));
+                let output_index = value.get("output_index").and_then(Value::as_u64);
+                if item_type == "message" {
+                    let Some(content) = item.get("content") else {
+                        return Vec::new();
+                    };
+                    return self.recover_responses_message_content(content, item_id, output_index);
+                }
                 if item_type == "reasoning" {
-                    return item
+                    let mut out =
+                        self.recover_responses_reasoning_parts(item, item_id, output_index);
+                    if let Some(signature) = item
                         .get("encrypted_content")
                         .and_then(Value::as_str)
                         .filter(|signature| !signature.is_empty())
-                        .map(|signature| {
-                            self.responses_seen_output = true;
-                            vec![UnifiedStreamEvent::ReasoningSignature {
-                                signature: encode_signature(
-                                    SignatureProvider::OpenAiResponses,
-                                    signature,
-                                ),
-                            }]
-                        })
-                        .unwrap_or_default();
+                    {
+                        self.responses_seen_output = true;
+                        out.push(UnifiedStreamEvent::ReasoningSignature {
+                            signature: encode_signature(
+                                SignatureProvider::OpenAiResponses,
+                                signature,
+                            ),
+                        });
+                    }
+                    return out;
                 }
                 if item_type == "function_call" || item_type == "custom_tool_call" {
                     let key = item
@@ -1334,9 +1571,11 @@ impl SourceStreamState {
                     .map(ToString::to_string)
                     .or_else(|| error.as_str().map(ToString::to_string))
                     .unwrap_or_else(|| "Response failed".to_string());
-                let code = stream_error_code_from_value(error.get("code"))
-                    .or_else(|| stream_error_code_from_value(error.get("type")))
-                    .unwrap_or_else(|| "response_error".to_string());
+                let code = stream_code_from_explicit_or_type(
+                    error.get("code"),
+                    error.get("type"),
+                    "response_error",
+                );
                 vec![UnifiedStreamEvent::StreamError { code, message }]
             }
             "response.completed"
@@ -1345,6 +1584,36 @@ impl SourceStreamState {
             | "response.incomplete" => {
                 let response = value.get("response").unwrap_or(&value);
                 let output_items = response.get("output").and_then(Value::as_array);
+                let mut backfill = Vec::new();
+                if let Some(items) = output_items {
+                    for (array_index, item) in items.iter().enumerate() {
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                        let item_id = item.get("id").and_then(Value::as_str);
+                        let output_index = item
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(array_index as u64);
+                        match item_type {
+                            "message" => {
+                                if let Some(content) = item.get("content") {
+                                    backfill.extend(self.recover_responses_message_content(
+                                        content,
+                                        item_id,
+                                        Some(output_index),
+                                    ));
+                                }
+                            }
+                            "reasoning" => {
+                                backfill.extend(self.recover_responses_reasoning_parts(
+                                    item,
+                                    item_id,
+                                    Some(output_index),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let has_tool_call = !self.responses_tool_by_item.is_empty()
                     || output_items
                         .map(|items| {
@@ -1416,16 +1685,20 @@ impl SourceStreamState {
                         .map(ToString::to_string)
                         .or_else(|| error.as_str().map(ToString::to_string))
                         .unwrap_or_else(|| "Response failed".to_string());
-                    let code = stream_error_code_from_value(error.get("code"))
-                        .or_else(|| stream_error_code_from_value(error.get("type")))
-                        .unwrap_or_else(|| "response_error".to_string());
+                    let code = stream_code_from_explicit_or_type(
+                        error.get("code"),
+                        error.get("type"),
+                        "response_error",
+                    );
                     return vec![UnifiedStreamEvent::StreamError { code, message }];
                 }
-                vec![UnifiedStreamEvent::Finish {
+                backfill.push(UnifiedStreamEvent::Finish {
                     reason,
                     usage: response.get("usage").cloned(),
                     service_tier: None,
-                }]
+                    dropped_tool_calls: 0,
+                });
+                backfill
             }
             _ => Vec::new(),
         }
@@ -1534,6 +1807,7 @@ impl SourceStreamState {
                             tool_type: state.tool_type.clone(),
                             name: state.name.clone(),
                             arguments: partial_json.to_string(),
+                            extra_content: None,
                         }];
                     }
                 }
@@ -1574,6 +1848,7 @@ impl SourceStreamState {
                     reason: Some(mapped_reason.to_string()),
                     usage,
                     service_tier: None,
+                    dropped_tool_calls: 0,
                 });
                 out
             }
@@ -1595,6 +1870,7 @@ impl SourceStreamState {
                     tool_type: state.tool_type,
                     name: state.name,
                     arguments: std::mem::take(&mut state.arguments),
+                    extra_content: None,
                 }]
             }
             "message_stop" => {
@@ -1605,6 +1881,7 @@ impl SourceStreamState {
                         reason: None,
                         usage: Some(anthropic_usage_value_to_unified(&usage)),
                         service_tier: None,
+                        dropped_tool_calls: 0,
                     });
                 }
                 out
@@ -1657,6 +1934,7 @@ impl SourceStreamState {
                 reason: Some("refusal".to_string()),
                 usage: gemini_stream_usage(value.get("usageMetadata")),
                 service_tier: None,
+                dropped_tool_calls: 0,
             });
             return out;
         }
@@ -1739,6 +2017,7 @@ impl SourceStreamState {
                     ),
                     usage: gemini_stream_usage(value.get("usageMetadata")),
                     service_tier: None,
+                    dropped_tool_calls: 0,
                 });
             }
         }
@@ -1761,7 +2040,123 @@ impl SourceStreamState {
                 ),
                 usage: gemini_stream_usage(value.get("usageMetadata")),
                 service_tier: None,
+                dropped_tool_calls: 0,
             });
+        }
+        out
+    }
+
+    fn recover_responses_message_content(
+        &mut self,
+        content: &Value,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+    ) -> Vec<UnifiedStreamEvent> {
+        let mut out = Vec::new();
+        if let Some(complete) = content.as_str() {
+            let aliases = responses_streamed_aliases(
+                ResponsesStreamedPartKind::Text,
+                item_id,
+                output_index,
+                0,
+            );
+            let missing = recover_responses_streamed_part(
+                &mut self.responses_streamed_parts,
+                &aliases,
+                complete,
+            );
+            if !missing.is_empty() {
+                self.responses_seen_output = true;
+                out.push(UnifiedStreamEvent::TextDelta(missing));
+            }
+            return out;
+        }
+        let Some(parts) = content.as_array() else {
+            return out;
+        };
+        for (part_index, part) in parts.iter().enumerate() {
+            let part_type = part.get("type").and_then(Value::as_str).unwrap_or_default();
+            let complete = match part_type {
+                "output_text" | "text" => part.get("text").and_then(Value::as_str),
+                "refusal" => part.get("refusal").and_then(Value::as_str),
+                _ => None,
+            };
+            let Some(complete) = complete else {
+                continue;
+            };
+            let aliases = responses_streamed_aliases(
+                ResponsesStreamedPartKind::Text,
+                item_id,
+                output_index,
+                part_index as u64,
+            );
+            let missing = recover_responses_streamed_part(
+                &mut self.responses_streamed_parts,
+                &aliases,
+                complete,
+            );
+            if !missing.is_empty() {
+                self.responses_seen_output = true;
+                out.push(UnifiedStreamEvent::TextDelta(missing));
+            }
+        }
+        out
+    }
+
+    fn recover_responses_reasoning_parts(
+        &mut self,
+        item: &Value,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+    ) -> Vec<UnifiedStreamEvent> {
+        let mut out = Vec::new();
+        for (field, kind) in [
+            ("summary", ResponsesStreamedPartKind::Summary),
+            ("content", ResponsesStreamedPartKind::Reasoning),
+        ] {
+            let Some(value) = item.get(field) else {
+                continue;
+            };
+            if let Some(complete) = value.as_str() {
+                let aliases = responses_streamed_aliases(kind, item_id, output_index, 0);
+                let missing = recover_responses_streamed_part(
+                    &mut self.responses_streamed_parts,
+                    &aliases,
+                    complete,
+                );
+                if !missing.is_empty() {
+                    self.responses_seen_output = true;
+                    out.push(UnifiedStreamEvent::ReasoningDelta(missing));
+                }
+                continue;
+            }
+            let Some(parts) = value.as_array() else {
+                continue;
+            };
+            for (part_index, part) in parts.iter().enumerate() {
+                let complete = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.as_str());
+                let Some(complete) = complete else {
+                    continue;
+                };
+                let aliases = responses_streamed_aliases(
+                    kind,
+                    item_id,
+                    output_index,
+                    part_index as u64,
+                );
+                let missing = recover_responses_streamed_part(
+                    &mut self.responses_streamed_parts,
+                    &aliases,
+                    complete,
+                );
+                if !missing.is_empty() {
+                    self.responses_seen_output = true;
+                    out.push(UnifiedStreamEvent::ReasoningDelta(missing));
+                }
+            }
         }
         out
     }
@@ -1778,6 +2173,22 @@ impl SourceStreamState {
                     signature: encode_signature(SignatureProvider::Gemini, signature),
                 });
             }
+            let function_name = function_call
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut arguments = function_call
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !self.gemini_tool_schema_hints.is_empty() {
+                rectify_gemini_tool_call_args(
+                    &function_name,
+                    &mut arguments,
+                    &self.gemini_tool_schema_hints,
+                );
+            }
             events.push(UnifiedStreamEvent::ToolCall {
                 index,
                 id: function_call
@@ -1787,12 +2198,9 @@ impl SourceStreamState {
                     .map(ToString::to_string)
                     .unwrap_or_else(synthesize_gemini_tool_id),
                 tool_type: TOOL_TYPE_FUNCTION.to_string(),
-                name: function_call
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                arguments: function_call.get("args").unwrap_or(&json!({})).to_string(),
+                name: function_name,
+                arguments: arguments.to_string(),
+                extra_content: None,
             });
         }
         events
@@ -2076,20 +2484,18 @@ fn unified_usage_to_gemini_metadata(usage: Option<Value>) -> Option<Value> {
     usage.map(|value| llm_usage_to_gemini(Some(&unified_value_to_usage(&value))))
 }
 
-fn leading_think_prefix_decision(buffer: &str) -> ThinkPrefixDecision {
-    let trimmed = buffer.trim_start();
-    if trimmed.is_empty() {
-        return ThinkPrefixDecision::NeedMore;
+fn inline_think_events(
+    reasoning: Option<String>,
+    text: Option<String>,
+) -> Vec<UnifiedStreamEvent> {
+    let mut out = Vec::new();
+    if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+        out.push(UnifiedStreamEvent::ReasoningDelta(reasoning));
     }
-
-    let normalized = trimmed.to_ascii_lowercase();
-    if normalized.starts_with("<think>") || normalized.starts_with("<thinking>") {
-        return ThinkPrefixDecision::Reasoning;
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        out.push(UnifiedStreamEvent::TextDelta(text));
     }
-    if "<think>".starts_with(&normalized) || "<thinking>".starts_with(&normalized) {
-        return ThinkPrefixDecision::NeedMore;
-    }
-    ThinkPrefixDecision::Text
+    out
 }
 
 fn extract_mistral_thinking_part_text(part: &Value) -> String {
@@ -2463,10 +2869,13 @@ fn stream_error_from_value(event_name: Option<&str>, value: &Value) -> Option<(S
                 "stream error".to_string()
             }
         });
-    let code = stream_error_code_from_value(error.get("code"))
-        .or_else(|| stream_error_code_from_value(error.get("type")))
-        .or_else(|| stream_error_code_from_value(value.get("code")))
-        .unwrap_or_else(|| "stream_error".to_string());
+    let scanned_code =
+        stream_code_from_explicit_or_type(error.get("code"), error.get("type"), "");
+    let code = if scanned_code.is_empty() {
+        stream_error_code_from_value(value.get("code")).unwrap_or_else(|| "stream_error".to_string())
+    } else {
+        scanned_code
+    };
 
     Some((code, message))
 }
@@ -2479,6 +2888,56 @@ fn stream_error_code_from_value(value: Option<&Value>) -> Option<String> {
         }
         Value::Number(number) => Some(number.to_string()),
         _ => None,
+    }
+}
+
+/// Internal marker for an error whose upstream had no explicit code and only
+/// reported `type: "rate_limit_error"`. Responses targets normalize it to
+/// `rate_limit_exceeded`; other targets keep `rate_limit_error`.
+const RATE_LIMIT_TYPE_ONLY_CODE: &str = "gateway_internal_type_rate_limit_error";
+
+fn stream_code_from_explicit_or_type(
+    code: Option<&Value>,
+    error_type: Option<&Value>,
+    fallback: &str,
+) -> String {
+    if let Some(code) = stream_error_code_from_value(code) {
+        return code;
+    }
+    match stream_error_code_from_value(error_type) {
+        Some(error_type) if error_type == "rate_limit_error" => {
+            RATE_LIMIT_TYPE_ONLY_CODE.to_string()
+        }
+        Some(error_type) => error_type,
+        None => fallback.to_string(),
+    }
+}
+
+fn normalize_responses_error_code(code: String) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return "proxy_error".to_string();
+    }
+    if trimmed == RATE_LIMIT_TYPE_ONLY_CODE {
+        return "rate_limit_exceeded".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn responses_message_content_has_actionable_text(content: &Value) -> bool {
+    match content {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(parts) => parts.iter().any(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("output_text" | "text" | "refusal")
+            ) && ["text", "refusal"].iter().any(|key| {
+                part.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+            })
+        }),
+        _ => false,
     }
 }
 
@@ -2513,6 +2972,9 @@ struct TargetStreamState {
     chat_tool_index_by_source: HashMap<usize, usize>,
     next_chat_tool_index: usize,
     seen_response_tools: HashMap<usize, TargetResponseToolState>,
+    /// Indices of tools whose first delta arrived while a message item was
+    /// open, mapped to the tool name seen so far (drives `phase`).
+    responses_tools_started_after_text: HashMap<usize, String>,
     responses_next_output_index: usize,
     responses_reasoning_started: bool,
     responses_reasoning_done: bool,
@@ -2537,6 +2999,12 @@ struct TargetStreamState {
     /// Service tier the source stream confirmed, staged for the terminal
     /// `response.completed` snapshot this target renders.
     pending_responses_service_tier: Option<String>,
+    /// True only for the Chat -> Responses conversion route.
+    chat_to_responses: bool,
+    /// Chat tool calls dropped because their names were missing/blank.
+    dropped_tool_calls: usize,
+    /// Usage to preserve on a `response.failed` emitted by the truncation gate.
+    responses_failed_usage: Option<Value>,
     pending_gemini_reasoning_signature: Option<String>,
     pending_gemini_tool_signatures: HashMap<usize, String>,
     pending_gemini_tools: HashMap<usize, TargetGeminiToolState>,
@@ -2562,6 +3030,7 @@ struct TargetResponseToolState {
     response_item_name: String,
     arguments: String,
     reasoning_content: String,
+    extra_content: Option<Value>,
     done: bool,
     /// The stream ended before this tool block closed; its arguments may be
     /// partial, so the item is reported as incomplete.
@@ -2630,6 +3099,7 @@ impl TargetStreamState {
                 reason: Some("stop".to_string()),
                 usage: None,
                 service_tier: None,
+                dropped_tool_calls: 0,
             },
         )
     }
@@ -2671,8 +3141,16 @@ impl TargetStreamState {
             return Vec::new();
         }
         self.finished = true;
+        if target == AiProtocol::OpenAiResponses {
+            return self.write_responses_stream_error(code, message);
+        }
+        let code = if code == RATE_LIMIT_TYPE_ONLY_CODE {
+            "rate_limit_error".to_string()
+        } else {
+            code
+        };
         match target {
-            AiProtocol::OpenAiResponses => self.write_responses_stream_error(code, message),
+            AiProtocol::OpenAiResponses => unreachable!("handled above"),
             AiProtocol::AnthropicMessages => vec![sse_event(
                 Some("error"),
                 &json!({
@@ -2700,6 +3178,7 @@ impl TargetStreamState {
     }
 
     fn write_responses_stream_error(&mut self, code: String, message: String) -> Vec<Vec<u8>> {
+        let code = normalize_responses_error_code(code);
         if !self.sent_start {
             return vec![sse_event(
                 Some("error"),
@@ -2710,22 +3189,26 @@ impl TargetStreamState {
                 }),
             )];
         }
+        let mut response = json!({
+            "id": self.id,
+            "object": "response",
+            "status": "failed",
+            "model": self.model,
+            "output": self.completed_responses_output(),
+            "error": {
+                "type": "server_error",
+                "code": code,
+                "message": message
+            }
+        });
+        if let Some(usage) = self.responses_failed_usage.take() {
+            response["usage"] = usage;
+        }
         vec![sse_event(
             Some("response.failed"),
             &json!({
                 "type": "response.failed",
-                "response": {
-                    "id": self.id,
-                    "object": "response",
-                    "status": "failed",
-                    "model": self.model,
-                    "output": self.completed_responses_output(),
-                    "error": {
-                        "type": "server_error",
-                        "code": code,
-                        "message": message
-                    }
-                }
+                "response": response
             }),
         )]
     }
@@ -2974,13 +3457,16 @@ impl TargetStreamState {
             "annotations": [],
             "text": text.clone()
         });
-        let item = json!({
+        let mut item = json!({
             "id": item_id.clone(),
             "type": "message",
             "status": "completed",
             "role": "assistant",
             "content": [content_part.clone()]
         });
+        if let Some(phase) = self.responses_message_phase() {
+            item["phase"] = json!(phase);
+        }
         out.push(sse_event(
             Some("response.output_text.done"),
             &json!({
@@ -3064,6 +3550,7 @@ impl TargetStreamState {
             let tool_arguments = sanitize_responses_function_arguments(&tool_name, &tool.arguments);
             tool.arguments = tool_arguments.clone();
             let tool_reasoning_content = tool.reasoning_content.clone();
+            let tool_extra_content = tool.extra_content.clone();
             let response_item_id = tool.response_item_id.clone();
             let mut done_item = if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                 direct_custom_tool_done_item(
@@ -3085,6 +3572,12 @@ impl TargetStreamState {
             };
             if !tool_reasoning_content.trim().is_empty() {
                 done_item["reasoning_content"] = json!(tool_reasoning_content);
+            }
+            if let Some(extra_content) = tool_extra_content
+                .as_ref()
+                .filter(|value| value.as_object().is_some_and(|map| !map.is_empty()))
+            {
+                done_item["extra_content"] = extra_content.clone();
             }
             let is_custom_tool = tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL
                 || is_custom_tool_chat_name(&tool_name, self.codex_tool_context.as_ref());
@@ -3141,6 +3634,99 @@ impl TargetStreamState {
         }
     }
 
+    fn responses_message_phase(&self) -> Option<&'static str> {
+        if !self.chat_to_responses {
+            return None;
+        }
+        let pending = self
+            .pending_responses_finish_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        if matches!(
+            pending,
+            Some(
+                "length"
+                    | "max_tokens"
+                    | "model_context_window_exceeded"
+                    | "content_filter"
+                    | "refusal"
+                    | "sensitive"
+                    | "cancelled"
+                    | "canceled"
+                    | "error"
+            )
+        ) {
+            return None;
+        }
+        if self.has_valid_named_responses_tool()
+            || self
+                .responses_tools_started_after_text
+                .values()
+                .any(|name| !name.trim().is_empty())
+        {
+            return Some("commentary");
+        }
+        if pending == Some("stop") {
+            return Some("final_answer");
+        }
+        None
+    }
+
+    fn has_valid_named_responses_tool(&self) -> bool {
+        self.seen_response_tools
+            .values()
+            .any(|tool| !tool.name.trim().is_empty())
+    }
+
+    fn has_actionable_responses_output(&self) -> bool {
+        if self.has_valid_named_responses_tool() {
+            return true;
+        }
+        if self.responses_completed_messages.iter().any(|(_, item)| {
+            item.get("content")
+                .is_some_and(responses_message_content_has_actionable_text)
+        }) {
+            return true;
+        }
+        self.responses_message_output_index.is_some()
+            && !self.responses_message_text.trim().is_empty()
+    }
+
+    fn responses_failed_event(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        code: &str,
+        message: &str,
+        usage: Option<&Value>,
+    ) {
+        let mut response = json!({
+            "id": self.id,
+            "object": "response",
+            "status": "failed",
+            "model": self.model,
+            "output": self.completed_responses_output(),
+            "error": {
+                "type": "server_error",
+                "code": code,
+                "message": message
+            }
+        });
+        if let Some(usage) = usage {
+            response["usage"] = chat_usage_to_responses(Some(usage));
+        }
+        if let Some(service_tier) = self.pending_responses_service_tier.as_ref() {
+            response["service_tier"] = json!(service_tier);
+        }
+        out.push(sse_event(
+            Some("response.failed"),
+            &json!({
+                "type": "response.failed",
+                "response": response
+            }),
+        ));
+    }
+
     fn finish_responses_response(
         &mut self,
         reason: Option<String>,
@@ -3169,6 +3755,44 @@ impl TargetStreamState {
             .pending_responses_finish_reason
             .take()
             .unwrap_or_else(|| "stop".to_string());
+        let truncated_or_failed = matches!(
+            finish_reason.as_str(),
+            "length"
+                | "max_tokens"
+                | "model_context_window_exceeded"
+                | "content_filter"
+                | "refusal"
+                | "sensitive"
+                | "cancelled"
+                | "canceled"
+                | "error"
+        );
+        if self.chat_to_responses && !truncated_or_failed {
+            if self.dropped_tool_calls > 0 && !self.has_valid_named_responses_tool() {
+                let message = format!(
+                    "Upstream returned {} tool call(s) without a function name, leaving no usable tool call in this turn",
+                    self.dropped_tool_calls
+                );
+                self.responses_failed_event(
+                    &mut out,
+                    "upstream_tool_call_dropped",
+                    &message,
+                    usage.as_ref(),
+                );
+                return out;
+            }
+            if self.responses_reasoning_output_index.is_some()
+                && !self.has_actionable_responses_output()
+            {
+                self.responses_failed_event(
+                    &mut out,
+                    "upstream_reasoning_only_turn",
+                    "Upstream returned reasoning without any assistant message or tool call",
+                    usage.as_ref(),
+                );
+                return out;
+            }
+        }
         if finish_reason == "error" {
             let mut response = json!({
                 "id": self.id,
@@ -3313,6 +3937,13 @@ impl TargetStreamState {
         );
         if !tool.reasoning_content.trim().is_empty() {
             item["reasoning_content"] = json!(tool.reasoning_content);
+        }
+        if let Some(extra_content) = tool
+            .extra_content
+            .as_ref()
+            .filter(|value| value.as_object().is_some_and(|map| !map.is_empty()))
+        {
+            item["extra_content"] = extra_content.clone();
         }
         item
     }
@@ -3618,6 +4249,7 @@ impl TargetStreamState {
                 tool_type: _,
                 name,
                 arguments,
+                extra_content: _,
             } => {
                 if let Some(start) = self.ensure_anthropic_start() {
                     out.push(start);
@@ -3665,6 +4297,7 @@ impl TargetStreamState {
                 reason,
                 usage,
                 service_tier: _,
+                dropped_tool_calls: _,
             } => {
                 if reason.as_deref() == Some("error") {
                     return self.write_stream_error(
@@ -3710,6 +4343,7 @@ impl TargetStreamState {
                 tool_type,
                 name,
                 arguments,
+                extra_content: _,
             } => {
                 let mut out = self.ensure_chat_start();
                 // The source index is only an internal correlation key (a
@@ -3768,6 +4402,7 @@ impl TargetStreamState {
                 reason,
                 usage,
                 service_tier,
+                dropped_tool_calls: _,
             } => self.write_chat_finish(reason, usage, service_tier, false),
         }
     }
@@ -3942,13 +4577,31 @@ impl TargetStreamState {
                 tool_type,
                 name,
                 arguments,
+                extra_content,
             } => {
                 let mut out = Vec::new();
                 let reasoning_for_tool = self.responses_reasoning_summary.clone();
                 self.finish_responses_reasoning_item(&mut out);
-                self.finish_responses_message_item(&mut out);
+                let is_new_tool = !self.seen_response_tools.contains_key(&index);
+                if is_new_tool {
+                    let message_open =
+                        self.responses_message_output_index.is_some() && !self.responses_message_done;
+                    if message_open {
+                        self.responses_tools_started_after_text
+                            .insert(index, name.clone());
+                    } else if let Some(existing_name) =
+                        self.responses_tools_started_after_text.get_mut(&index)
+                    {
+                        if existing_name.trim().is_empty() && !name.trim().is_empty() {
+                            *existing_name = name.clone();
+                        }
+                    }
+                    self.finish_responses_message_item(&mut out);
+                }
                 out.extend(self.ensure_responses_start());
-                if !self.seen_response_tools.contains_key(&index) {
+                let extra_for_tool = extra_content
+                    .filter(|value| value.as_object().is_some_and(|map| !map.is_empty()));
+                if is_new_tool {
                     let output_index = self.next_responses_output_index();
                     let response_item_id = if tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                         direct_custom_tool_item_id(&id)
@@ -3981,6 +4634,7 @@ impl TargetStreamState {
                             response_item_name: name.clone(),
                             arguments: String::new(),
                             reasoning_content: reasoning_for_tool,
+                            extra_content: extra_for_tool.clone(),
                             done: false,
                             truncated: false,
                         },
@@ -4005,6 +4659,9 @@ impl TargetStreamState {
                     if !name.is_empty() {
                         state.name = name.clone();
                         state.response_item_name = name.clone();
+                    }
+                    if extra_for_tool.is_some() {
+                        state.extra_content = extra_for_tool;
                     }
                     state.arguments.push_str(&arguments);
                     item_id = state.response_item_id.clone();
@@ -4037,8 +4694,10 @@ impl TargetStreamState {
                 reason,
                 usage,
                 service_tier,
+                dropped_tool_calls,
             } => {
                 self.pending_responses_service_tier = service_tier;
+                self.dropped_tool_calls = dropped_tool_calls;
                 self.finish_responses_response(reason, usage, false)
             }
         }
@@ -4092,6 +4751,7 @@ impl TargetStreamState {
                 tool_type,
                 name,
                 arguments,
+                extra_content: _,
             } => {
                 let tool = self.pending_gemini_tools.entry(index).or_default();
                 if !id.is_empty() {
@@ -4110,6 +4770,7 @@ impl TargetStreamState {
                 reason,
                 usage,
                 service_tier: _,
+                dropped_tool_calls: _,
             } => {
                 // Gemini has no `service_tier` response field to render it
                 // into; the tier is OpenAI-family only.

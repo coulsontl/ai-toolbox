@@ -8,11 +8,13 @@ use crate::coding::proxy_gateway::transformer::shared::signature::{
     responses_encrypted_content_from_signature, signature_from_responses_encrypted_content,
 };
 use crate::coding::proxy_gateway::transformer::shared::tool_media::{
-    is_tool_result_error_marker, plan_tool_result_blocks, ToolImageScope, ToolResultBlock,
-    TOOL_RESULT_ERROR_MARKER,
+    is_tool_result_error_marker, plan_tool_result_blocks, sanitize_tool_result_document_parts,
+    ToolImageScope, ToolResultBlock, TOOL_RESULT_ERROR_MARKER,
 };
+use crate::coding::proxy_gateway::transformer::shared::messages::tool_call_extra_content;
+use crate::coding::proxy_gateway::transformer::shared::tool_schema::normalize_responses_function_parameters_owned;
 use crate::coding::proxy_gateway::transformer::shared::{
-    flatten_namespace_tool_name, normalize_function_parameters_owned, tool_choice_from_openai,
+    flatten_namespace_tool_name, tool_choice_from_openai,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -1144,6 +1146,7 @@ pub(super) fn responses_call_to_tool_call(item: &Value, index: usize) -> ToolCal
                 input,
             }),
             index,
+            extra_content: tool_call_extra_content(item),
             ..Default::default()
         };
     }
@@ -1169,6 +1172,7 @@ pub(super) fn responses_call_to_tool_call(item: &Value, index: usize) -> ToolCal
         tool_type: TOOL_TYPE_FUNCTION.to_string(),
         function: FunctionCall { name, arguments },
         index,
+        extra_content: tool_call_extra_content(item),
         ..Default::default()
     }
 }
@@ -1341,10 +1345,11 @@ pub(super) fn append_llm_message_as_responses_input(
             "function_call_output"
         };
         let is_error = message.tool_call_is_error == Some(true);
-        let media_blocks = plan_tool_result_blocks(&message.content, ToolImageScope::AnyImage);
+        let content = sanitize_tool_result_document_parts(message.content);
+        let media_blocks = plan_tool_result_blocks(&content, ToolImageScope::AnyImage);
         let output = match media_blocks {
             Some(blocks) => responses_tool_output_with_media(blocks),
-            None => match message.content {
+            None => match content {
                 MessageContent::Text(text) => Value::String(text),
                 other => Value::String(serde_json::to_string(&other).unwrap_or_default()),
             },
@@ -1616,6 +1621,9 @@ pub(crate) fn responses_compaction_item_from_part(part: MessageContentPart) -> V
 }
 
 pub(super) fn tool_call_to_responses_item(tool_call: ToolCall) -> Value {
+    let extra_content = tool_call
+        .extra_content
+        .filter(|extra| extra.as_object().is_some_and(|object| !object.is_empty()));
     if tool_call.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
         let custom = tool_call
             .response_custom_tool_call
@@ -1625,7 +1633,7 @@ pub(super) fn tool_call_to_responses_item(tool_call: ToolCall) -> Value {
                 input: tool_call.function.arguments.clone(),
             });
         let call_id = custom.call_id;
-        return json!({
+        let mut item = json!({
             "type": "custom_tool_call",
             "id": responses_custom_tool_call_item_id(&call_id),
             "call_id": call_id,
@@ -1633,20 +1641,28 @@ pub(super) fn tool_call_to_responses_item(tool_call: ToolCall) -> Value {
             "input": custom.input,
             "status": "completed"
         });
+        if let Some(extra_content) = extra_content {
+            item["extra_content"] = extra_content;
+        }
+        return item;
     }
     let call_id = tool_call.id;
     let arguments = sanitize_responses_function_arguments(
         &tool_call.function.name,
         &tool_call.function.arguments,
     );
-    json!({
+    let mut item = json!({
         "type": "function_call",
         "id": responses_function_call_item_id(&call_id),
         "call_id": call_id,
         "name": tool_call.function.name,
         "arguments": arguments,
         "status": "completed"
-    })
+    });
+    if let Some(extra_content) = extra_content {
+        item["extra_content"] = extra_content;
+    }
+    item
 }
 
 pub(super) fn responses_function_call_item_id(call_id: &str) -> String {
@@ -1724,7 +1740,7 @@ pub(super) fn responses_function_parameters(
     parameters: Option<Value>,
     strict: Option<bool>,
 ) -> Value {
-    let mut parameters = normalize_function_parameters_owned(parameters);
+    let mut parameters = normalize_responses_function_parameters_owned(parameters);
     let Some(object) = parameters.as_object_mut() else {
         return parameters;
     };

@@ -60,7 +60,7 @@
 - Grok：effective `apiFormat` -> selected model `api_backend` -> 默认 `OpenAiChat`。
 - Kimi：effective meta `apiFormat` -> 默认 `OpenAiChat`；不从接管后的客户端协议推断真实上游。
 - Gemini：effective `apiFormat` -> settings `api_format/apiFormat` -> 默认 `GeminiNative`。
-- Copilot：请求级动态特例，模型名 `gpt-<major>` 且 major >= 5 但不是 `gpt-5-mini` 时，本次请求切到 `OpenAiResponses`；其它走 `OpenAiChat`。这只改变本次 effective provider，不改 provider 记录。
+- Copilot：请求级动态特例。模型名先剥 `[1M]`/`[1m]`、trim、取最后一个 `/` 后的片段、trim 并转小写；以 `mai-` 或 `grok-` 开头时本次请求切到 `OpenAiResponses`；否则若以 `gpt-` 开头、取前缀连续 ASCII 数字得到 major 且 `major >= 5`、且不是 `gpt-5-mini` 时切到 `OpenAiResponses`；其余（包括 `gpt-5-mini` 及非 GPT 模型）走 `OpenAiChat`。这只改变本次 effective provider，不改 provider 记录。回归：`copilot_responses_model_rules_include_mai_grok_and_provider_prefixes`、`copilot_model_uses_responses_api_matches_axonhub_rule`。
 
 源码入口：`runtime/providers.rs`、`runtime/upstream.rs::effective_upstream_provider_for_request()`。
 
@@ -137,12 +137,12 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 6. 写入或改写最终上游 `model`：先查 provider 精确模型改写规则（2.6），未命中再走各 CLI family/default 映射，最终剥离 `[1M]` / `[1m]`。
 7. Gemini source 转非 Gemini target 且 route streaming 时写 `stream=true`。
 8. thinking rectifier 重试路径才清理推理回放状态。Claude 入站仍执行 `strip_thinking_blocks`；新增覆盖 `target_protocol=AnthropicMessages` 且 `source_protocol=OpenAiResponses` 的路径（Codex→Anthropic 桥接，含 agent 路由），转换前整条删除 `input[].type=reasoning`，并在 target 为 Anthropic 时删除顶层 `reasoning` 配置（否则不可关闭 thinking 的模型会在重试重建时本地转换失败）。识别上，Claude 路径保留原有 `invalid request` 宽兜底；Responses→Anthropic 路径只接受 encrypted-state 与标准 thinking/signature 固定措辞。正常请求不会预先删除 thinking/reasoning。
-9. `/responses/compact` 走 compact 专项 compat；Codex remote compaction v2 的 `compaction_trigger` 轮次按原生开关/协议/拒绝记忆决定原样探测或改写摘要（见 §1.6.1），不走 compact facade；普通跨协议请求调用 `convert_request_body_with_context()`；同协议请求直通当前 body。
+9. `/responses/compact` 走 compact 专项 compat；Codex remote compaction v2 的 `compaction_trigger` 轮次按原生开关/协议/拒绝记忆决定原样探测或改写摘要（见 §1.6.1），不走 compact facade；Responses source 转 Chat/Anthropic 时，在展开自家 `compaction` capsule 之后、协议转换之前，把剩余外源 `compaction` / `compaction_summary` / `context_compaction` item 中带可回放正文的项替换为说明性 user 消息（见 §2.11）；普通跨协议请求调用 `convert_request_body_with_context()`；同协议请求直通当前 body。
 10. target Gemini 时可由 `GeminiShadowStore` 回放上一轮带 `thoughtSignature` 的 model functionCall。
-11. target OpenAI Responses 时执行 `prompt_cache_key` fallback。
+11. target OpenAI Responses 时执行 `prompt_cache_key` fallback（含 GPT-6.2/6.3 指令提升与稳定前缀 hash cache key，见 §2.3）。
 12. target OpenAI Chat 时先缓存被 strip 前的 `prompt_cache_key`，再跑 provider pipeline。
 13. target OpenAI Chat 后置 `prompt_cache_key` allowlist reinject。
-14. xAI native Responses passthrough gate 命中时执行 namespace flatten 和 sanitize。
+14. xAI native Responses passthrough gate 命中时执行 namespace flatten 和 sanitize（并先按 provider default/声明模型做未知模型回退，见 §5.2）；Copilot `grok-*` 与 OpenCode Go `muse-*` 的 native Responses 复用同一 namespace flatten/restore 管线（见 §5.2、§5.17）。
 15. target Anthropic 且 `cache_injection_enabled=true` 时注入 cache_control（`runtime/cache_injector.rs`）。注入必须先做 `normalize_message_contents` + `sanitize_unsupported_cache_controls`，再按 Anthropic 的 4 断点上限裁剪（先丢最早的 message 断点，再丢最早的 tools/system 断点）；结构断点只在缺失时补，且按剩余预算补（tools 优先于 system，总数绝不越过 4 个上限），message anchor 只在客户端一个断点都没给时才规划。planner 标最新可缓存消息，`messages.len() >= 4` 且预算有余时再标倒数第 2 条 `user` 消息（cc-switch `b9263a80`），不使用距末尾 20 block 的窗口锚点；客户端已自规划的断点位置跨轮稳定，重新规划会让前缀 hash 每轮变化、每次请求都付满额 cache write（AxonHub `7444f537`）。回归：`preserves_client_structural_breakpoints_and_fills_message_anchors`、`continuous_tool_loop_anchors_latest_and_prior_user`、`short_history_below_four_messages_only_marks_latest_message`、`long_history_ending_with_assistant_marks_latest_assistant_and_second_last_user`、`does_not_duplicate_when_latest_fallback_lands_on_prior_user`、`skips_prior_user_when_only_one_budget_slot_remains`、`latest_and_prior_user_skip_thinking_redacted_thinking_and_empty_text`、`keeps_client_message_breakpoints_without_replanning`、`trims_excess_client_breakpoints_deterministically`、`keeps_structural_anchors_within_breakpoint_limit`、`keeps_string_system_untouched_when_budget_is_spent`。
 
 ### 2.1 outbound adapter 顺序
@@ -150,17 +150,17 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 `runtime/upstream.rs::apply_outbound_adapter_compat_value()` 当前顺序：
 
 1. `filter_private_outbound_fields()` 递归移除 `_` 开头内部字段，但在 JSON Schema `properties`、`patternProperties`、`definitions`、`$defs` 下保留属性名。
-2. 用 `ProviderBodyCompat::from_provider_meta()` 识别 provider 方言。
-3. 用 `ReasoningFieldPolicy::from_provider_meta()` 计算 OpenAI Chat assistant reasoning 字段策略。
-4. 读取 explicit/legacy/inferred `codexChatReasoning`。
-5. provider body compat before generic。
-6. target OpenAI Chat 时执行 Codex Chat reasoning 配置。
-7. target OpenAI Chat 时执行通用第三方 Chat 兼容清理。
-8. 有 conversion route 且非 Gemini source 时，无 tools 清理 `tool_choice/parallel_tool_calls` 或 Anthropic `tool_choice`；Anthropic target 且 tool_choice 强制 tool_use 时移除顶层 `thinking`。
-9. provider body compat after generic；target OpenAI Chat 时接着执行 `gemini_chat_schema::apply_chat_tool_schema_compat()`（Gemini 模型 enum 适配与 `encrypted` 关键字清理，详见 §2.2）。
-10. target OpenAI Chat 时执行 reasoning field policy，再执行 DeepSeek final reasoning gate。
+2. 用 `ProviderBodyCompat::from_provider_meta()` 识别 provider 方言；用 `ReasoningFieldPolicy::from_provider_meta()` 计算 OpenAI Chat assistant reasoning 字段策略；读取 explicit `codexChatReasoning`，缺失时按明确 effective providerType/apiFormat 做 inference（仅 target Chat 可能得到配置）。
+3. target `OpenAiResponses` 时：先把 GPT-6.2/6.3 顶层 `instructions` 提升为输入数组首条 `developer` 消息（无 `previous_response_id` 且模型为 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6.3-astra` 时；见 §2.3）；再按显式 provider/已知模型门控剥离 Codex hosted `web_search` 工具（见 §2.2）。
+4. provider body compat before generic（Moonshot Chat 分支在此执行 `JSON Schema → json_object`、固定采样剥离、tool reasoning 回填和 `$ref` 兄弟节点包装，见 §5.4）。
+5. target `OpenAiChat` 时执行 Codex Chat reasoning 配置。
+6. target `OpenAiChat` 时执行通用第三方 Chat 兼容清理（`normalize_openai_chat_for_provider_compat`：删 `verbosity`/`prompt_cache_key`、按 DeepSeek / 显式 `preserveReasoningEffort` / reasoning 配置决定是否保留顶层 `reasoning_effort`、清洗 tools/messages、合并 system）。只有解析后的上游模型是 Gemini 时保留 `extra_content`/`extraContent` 中的 Google `thought_signature`（伪造的 `ai-toolbox.sig.*` 仍剥离），见 §2.2。
+7. 有 conversion route 且 source 不是 `GeminiNative` 时清理无 tools 的 tool controls（Chat/Responses：`tool_choice`、`parallel_tool_calls`；Anthropic：`tool_choice`）；Anthropic target 且 `tool_choice` 强制 tool_use 时移除顶层 `thinking`。
+8. provider body compat after generic（仅 target `OpenAiChat` 生效：LongCat content array 归一）；target `OpenAiChat` 时接着执行 `gemini_chat_schema::apply_chat_tool_schema_compat()`（Gemini 模型 enum 适配与 `encrypted` 关键字清理），再执行 `fill_gemini_thought_signature_fallback()`（仅 Gemini 3+ 模型，见 §2.2）。
+9. target `OpenAiChat` 时执行 reasoning field policy（`reasoning` / `reasoning_content` / `none`），再执行 DeepSeek final reasoning gate。
+10. target `OpenAiChat` 或 `OpenAiResponses` 时执行模型级 reasoning effort 归一（`normalize_outbound_reasoning_effort_for_model`，见 §6）。
 11. 执行预测式图片/多模态兼容策略。
-12. Ollama target 最后投影到 Ollama `/api/chat` wire format。
+12. Ollama target 且 target Chat 时最后投影到 Ollama `/api/chat` wire format。
 
 ### 2.2 OpenAI Chat 通用兼容
 
@@ -173,7 +173,10 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 - system content parts 压成 string。
 - 多个 system 合并到首条；Anthropic Messages 来源（Claude Code）例外：只合并前导连续块，块之后的 system/developer 保持原 index、role 降级为 `user`（`InstructionPlacement`，见 `docs/gateway-protocol-conversion.md` §19.7 F-15）。另有与来源无关的 `<command_sessions>` 例外：整段正文恰为 Codex `<command_sessions>…</command_sessions>` 快照且消息仅含单一非空文本块的 `system`/`developer`（Codex 0.174+ 后台命令状态快照，`shared/system_messages.rs::is_command_sessions_snapshot` / `standalone_command_sessions_snapshot`）即使在 `MergeToHead` 模式下也不并入首条 system：前一条是 `tool`（字符串 content）时以空行追加到其尾部，否则原位改为 `user` 文本消息；若处于会话最前、紧跟带非空 `tool_calls` 的 `assistant`（不拆开调用与结果）或与其它指令/媒体混在同一消息，则回退并入 system（cc-switch `dfc189fd8`，Refs #10394）。
 - tool call arguments 空值补 `"{}"`。
-- 删除 Google 私有 `thought_signature/thoughtSignature`，以及 `google`、`extra_content/extra_fields` 中包含 signature 的容器。
+- 删除 Google 私有 `thought_signature/thoughtSignature`：顶层非空 `thought_signature`/`thoughtSignature` 与 `google` 对象中的非空签名总是删除；`extra_content`/`extraContent` 中的 Google 签名仅在解析后的上游模型是 Gemini（模型 tail 大小写不敏感以 `gemini` 开头）时保留，但其中伪造的 `ai-toolbox.sig.*` 签名仍删除，非 Gemini 模型则整段删除；`extra_fields`/`extraFields` 内层 `extra_content`/`extraContent` 的 Google 签名总是删除（回归：`outbound_adapter_preserves_gemini_thought_signatures_and_fills_missing_fallback`、`chat_tool_call_extra_content_roundtrips_through_responses_and_chat_paths`、`responses_tool_call_extra_content_roundtrips_for_function_and_custom_items`）。
+- Gemini 3+ Chat 工具调用签名回退：`fill_gemini_thought_signature_fallback()` 只对数字 major >= 3 的 Gemini 模型生效（支持 relay 前缀、大小写不敏感；`gemini-3.8-flash`、`gemini-4-argon`、`gemini-10` 命中，`gemini-2.5-pro`、`gemma-*` 不命中）。在最后一条 `user` 消息之后的每个 assistant 消息中，检查其首个 `tool_calls[0]` 是否已有非空 `extra_content.google.thought_signature`；缺失时补 `extra_content.google.thought_signature = "skip_thought_signature_validator"`（已有签名保留，并行批次的后续调用不动，损坏的 `extra_content`/`google` 结构会修复为 object）。非 Gemini 3+ 模型 body 字节不变。回归：`detects_gemini_models_and_numeric_version_threshold`、`gemini_fallback_fills_first_call_of_each_current_turn_step`、`gemini_fallback_skips_non_gemini_3_models_without_touching_body`、`gemini_fallback_accepts_relay_prefixes_and_repairs_bad_extra_content`。
+- Codex hosted `web_search` 工具剥离（仅 target Responses，位于 provider body compat before generic 之前）：`should_strip_codex_hosted_web_search()` 对 `CodexOfficial` 返回 false；对 `Copilot`、`Mimo`、`Longcat`、`Ollama` 返回 true；对归一化后的显式 `providerType`（trim、lowercase、`_` → `-`）`stepfun`、`teleai`、`xfyun`、`qianfan` 返回 true；对模型 tail 大小写不敏感以 `gemini`、`mimo`、`longcat`、`qwen3-coder` 开头返回 true；其余保持原样。`strip_codex_hosted_web_search()` 删除 `tools` 中 `type=="web_search"` 的项；若 `tools` 因此为空则删除 `tools` 键；若 `tool_choice` 是指向 `web_search` 的对象，或工具清空后仍存在 `tool_choice`，一并删除 `tool_choice`。回归：`codex_hosted_web_search_is_stripped_only_for_explicit_providers_and_known_models`。范围边界（FIX-35）：显式 provider/模型前缀剥离门控已全部落地；`ProviderGatewayMeta` 的 `web_search` 配置开关字段未在本次扩展，不按 URL/host 对自定义供应商猜测拒收，后续按需补配置开关。
+- 历史非法工具调用由公共 Chat writer 折叠：`transformer/openai/chat.rs::llm_request_to_chat()` 调用 `preserve_invalid_tool_calls_as_text()`，把 `function.arguments` 不是合法 JSON object 的历史 assistant `tool_calls` 改成 assistant 文本说明并移除其对应 `role:"tool"` 结果（对应结果正文并入该 assistant 的说明文本）；合法历史字节不变，重复执行幂等。回归：`chat_preserve_invalid_tool_calls_folds_malformed_history_and_is_idempotent`、`chat_preserve_invalid_tool_calls_reused_call_id_belongs_to_valid_call`、`responses_invalid_tool_arguments_fold_into_chat_text_history`。
 - 删除不支持 tool call 及对应 tool result。
 - 删除空 assistant message。
 
@@ -197,10 +200,13 @@ Gemini 的通用工具语义见架构文档 §8.5：同批结果归为一个 use
 
 ### 2.3 prompt cache
 
-- OpenAI Responses target：最终 body 没有 `prompt_cache_key` 时，从稳定 session 线索 fallback；显式值不覆盖。
+- OpenAI Responses target：最终 body 没有非空 `prompt_cache_key` 时，按以下优先级 fallback；显式值不覆盖：
+  1. GPT-6.2/6.3 稳定前缀 key（仅模型 tail 为 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6.3-astra`、无 `previous_response_id`、且 provider kind 不是 `CodexOfficial` / `Copilot` / `Xai`）：先执行指令提升（见下），再对 `b"ai-toolbox:responses-pck:v1\0"` + bare model + `tools` 数组的递归键排序规范 JSON（缺失/空为 `[]`）+ 首条 `developer` 输入消息的非空文本（string 直接取，array 拼接非空文本 part 以 `\n` 连接，按 UTF-8 安全截断至 4096 字节）做 SHA-256，取前 16 字节 lowercase hex 生成 `aitb-pck-<32hex>`。`tools` 为空且无首条 developer 文本时不生成。
+  2. `gateway_session_id_hint(request, &value)` 提供的稳定 session 线索。
+- GPT-6.2/6.3 指令提升（target Responses，位于 outbound adapter 与 prompt_cache_key fallback 两处）：仅当解析后的模型 tail 为 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6.3-astra`、无 `previous_response_id` 且顶层 `instructions` 为非空字符串时，把 `instructions` 写成 `input` 数组第 0 条的 `message`（`role:"developer"`；CodexOfficial 的 `content` 直接是字符串，其它 provider 为 `[{"type":"input_text","text":...}]`），并从顶层删除 `instructions`。按 `input` 原形态保留用户输入：数组在首位插入；字符串包装成标准 user message（CodexOfficial `content` 为原字符串，其它 provider 为 `[{"type":"input_text","text":...}]`）；单个对象保留为第二项；缺失或 `null` 时新建 `[developer]`；其它非预期标量类型不改写请求也不删除 `instructions`。
 - OpenAI Chat target：默认 strip `prompt_cache_key`；只有 allowlist providerType 才 reinject，当前包括 `openai`、`openai-chat`、`kimi`、`kimi-coding`、`moonshot`、`moonshot-v1`、`moonshot-coding`。优先使用 explicit pre-strip key，其次 session hint；没有线索不写默认值或随机值。
 
-测试：`responses_prompt_cache_key_falls_back_to_session_header`、`responses_prompt_cache_key_keeps_explicit_request_value`、`chat_prompt_cache_key_strips_by_default_without_allowlist`、`chat_prompt_cache_key_reinjects_explicit_for_allowlisted_provider`、`chat_prompt_cache_key_reinjects_session_when_allowlisted_and_no_explicit`。
+测试：`responses_prompt_cache_key_falls_back_to_session_header`、`responses_prompt_cache_key_keeps_explicit_request_value`、`chat_prompt_cache_key_strips_by_default_without_allowlist`、`chat_prompt_cache_key_reinjects_explicit_for_allowlisted_provider`、`chat_prompt_cache_key_reinjects_session_when_allowlisted_and_no_explicit`、`gpt_62_responses_lifts_instructions_and_injects_stable_prompt_cache_key`。
 
 ### 2.4 图片/多模态兼容
 
@@ -217,14 +223,14 @@ Gemini 的通用工具语义见架构文档 §8.5：同批结果归为一个 use
 
 上游错误后的反应式 rectifier：
 
-- 只在 HTTP 400/415/422/501 时尝试同 provider 重试。
+- 在 HTTP 400/415/422/501 时尝试同 provider 重试；HTTP 404 仅保留一个窄分支：除 OpenRouter 风格的图片能力拒收原话外不作为媒体整流触发条件。`should_rectify_unsupported_media(404, body)` 仅当错误文本（小写）包含 `no endpoints found that support image input` 时返回 true（OpenRouter 将无支持图片输入的 endpoint 报成 404）；其它 404 仍按普通 not-found 进入失败/ failover 语义。
 - 触发条件二选一：
   1. 错误文本明确 image/media/vision/attachment unsupported；
   2. 自证性 text-only 短语 `only support text` / `only supports text` / `text only` / `text-only`（无需提到 image；覆盖火山 `Model only support text input`），或 GLM 中文校验错 `content.type 参数非法` + `取值范围 ['text']`（cc-switch `4a0baf69`）。
 - 替换 OpenAI/Anthropic image/image_url、Responses `input_image`、Gemini image `inlineData/fileData` 为 `[Unsupported Image]`，并替换 user/assistant 中的非图片媒体 `file` / `input_file` / `input_audio` / `document` 为 `[Unsupported Media]`（预测式纯文本模型与反应式重试共用）。
 - 保留 `cache_control`。
 
-测试：`unsupported_media_rectifier_*`、`predictive_media_policy_*`、`agent_provider_models_reach_the_predictive_image_policy`、`known_text_only_model_matches_glm_5_2_exact_tail_not_multimodal_variant`、`predictive_media_policy_replaces_images_for_glm_5_2_when_heuristic_enabled`、`glm_chinese_text_only_error_and_non_image_media_stripping`。
+测试：`unsupported_media_rectifier_*`、`predictive_media_policy_*`、`agent_provider_models_reach_the_predictive_image_policy`、`known_text_only_model_matches_glm_5_2_exact_tail_not_multimodal_variant`、`predictive_media_policy_replaces_images_for_glm_5_2_when_heuristic_enabled`、`glm_chinese_text_only_error_and_non_image_media_stripping`、`openrouter_404_media_rectifier_matches_only_unsupported_image_endpoint_wording`。
 
 ### 2.5 middleware
 
@@ -383,6 +389,27 @@ Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的�
 
 - 共享编辑器 `web/features/coding/shared/providerServiceTiers/`（`ServiceTierOverridesCollapse` + `serviceTierOverridesUtils`），经 `ProviderFormSections` 的 `showModelServiceTiers` 挂载，当前只在 Codex provider 表单接线；official 渠道保存时强制清空。切换 gateway profile 时该 key 保留（`mergeGatewayProfileReferenceIntoMeta` 的 delete 白名单不含它）。
 
+### 2.10 Claude auto-mode 安全分类器重试环本地拦截
+
+背景：Claude Code 的 auto-mode 安全分类器不可用时，会把失败的分类器 tool_result 回填给模型并重试；连续三轮都失败时每轮只会重放同样的历史并持续消耗 token。`runtime/compat/classifier_guard.rs` 在转发前识别这一精确形状并本地返回 400，不发送上游请求。
+
+触发条件（`classifier_retry_loop(body)`）：
+
+- 本地前置校验：非 agent 路由、CLI 为 Claude 或 ClaudeDesktop、POST、`forwarded_path` 以 `/messages` 结尾、source protocol 为 `AnthropicMessages`、body 可解析为 JSON。调用点在 `runtime/upstream.rs` 的路由入口处理阶段，先于任何上游请求。
+- body 的 `tools` 必须是非空数组。
+- 从 `messages` 末尾反向扫描：连续出现至少 3 组「assistant 消息 + 紧随其后的失败 user 轮」；每个 user 消息的 `content` 必须是非空数组且每个 block 都是 `type=="tool_result"`、`is_error==true`，且其 `content` 是包含目标文案的字符串或含匹配 `type=="text"` block 的数组；匹配文案为 `is temporarily unavailable, so auto mode cannot determine the safety of ` 或 `The auto mode classifier is temporarily unavailable, so `。
+- 同一 user 轮内的并行多个失败 `tool_result` 只计为一轮；新的 user 消息、成功结果或任何非分类器错误会重置/中断计数；非 assistant/user 角色或非数组 content 立即返回 false。
+
+本地响应：HTTP 400 JSON envelope（`privacy_error_value` 按入站协议成形），`error.code = "classifier_loop_detected"`，`error.message = CLASSIFIER_LOOP_MESSAGE`，请求记录 `error_category = "classifier_loop_detected"`，不扣 provider 健康。
+
+回归：`classifier_guard.rs` 模块单测 `stops_after_three_failed_turns`、`a_new_user_message_or_success_resets_the_streak`、`classifier_calls_and_other_tool_errors_are_not_blocked`、`parallel_tool_failures_count_as_one_turn`、`recognizes_text_blocks_but_not_successful_or_mixed_results`；集成测试 `tauri/tests/coding/proxy_gateway/rectifier_http.rs::claude_classifier_loop_is_rejected_locally_without_upstream_request`（确认上游未收到请求）。
+
+### 2.11 外源 Responses compaction 跨协议回放
+
+- 仅 Responses source 转换为 Chat 或 Anthropic 时生效：在展开自家 remote compaction capsule（`remote_compaction.expands_capsules()`）之后、`convert_request_body_with_context()` 之前，`replace_foreign_compaction_items_for_conversion()` 扫描 `input[]`，对仍剩余的 `compaction` / `compaction_summary` / `context_compaction` 项：若 `compaction_item_replay_text()` 能抽出可回放正文，则整项替换为同一条说明性 user 消息（`compaction_context_message`）；无法抽出正文的项保持原样交给 transformer。
+- 自家 capsule 已在更早步骤展开为可读上下文；Responses→Responses 原生直通完全不经过该函数，压缩项及密文原样保留；Responses→Gemini 不属于此替换路径。
+- 回归：`foreign_compaction_is_replayed_as_user_message_only_for_non_responses_conversions`。
+
 ## 3. 通用响应侧兼容
 
 响应事实源是 `runtime/upstream.rs::build_gateway_response()`。
@@ -396,26 +423,30 @@ Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的�
 3. 缺少 Content-Type 时，才 fallback 到 request `stream:true` 或 Gemini route streaming。
 4. Ollama `application/x-ndjson` / `application/x-json-stream` 或请求显式 `stream:true`（修复 `ollama.com` 返回 `application/json` 的 NDJSON 流，AxonHub `9aca39c0`）进入 Ollama NDJSON -> Chat SSE 转换，只对 Ollama provider_kind 生效。
 
+非流式客户端路径（`aggregate_sse_stream_for_non_streaming_client()`）采用「前缀嗅探 + 立即切流式聚合」：仅保留有限前缀（`MAX_DECOMPRESSED_BODY_BYTES` 上限）判断是否为完整 JSON object；一旦首个非空白字节不是 `{`，或前缀超过嗅探窗口，立即把已缓冲前缀与剩余流 `chain` 后交给对应的 `aggregate_*_sse_stream()` 边读边聚合，不再把整条流无界缓存进 `chunks`。若流自然结束且 trim 后以 `{` 开头并能解析为完整 JSON object，则跳过 SSE 聚合直接原样返回该 JSON（即使上游 `Content-Type` 是 `text/event-stream`）；完整 JSON 路径的 raw body 快照始终受 `raw_body_limit` 约束。回归：`sse_aggregation_returns_complete_json_object_with_sse_content_type`、`sse_aggregation_streams_event_prefixed_body_and_oversized_json_candidate`（单测）、`tauri/tests/coding/proxy_gateway/rectifier_http.rs::responses_json_body_with_sse_content_type_is_preserved`（集成）。
+
 ### 3.2 SSE wrapper 顺序
 
-当前流式路径顺序：
+当前流式路径顺序（未标注的包装器都只在非 content-encoded 文本流上执行）：
 
-1. 第三方 native Responses（非 `CodexOfficial`）迟到工具参数补全适配器（`runtime/compat/codex_responses.rs::wrap_late_arguments_repair_sse_stream`，仅在 HTTP 2xx 且空 `done` 早于增量时暂存补齐）。
-2. xAI native Responses 2xx 恢复（namespace restore + 完成态 `function_call` 整浮点参数转整数）。
-3. Gemini shadow record。
-4. Bailian OpenAI Chat SSE filter。
-5. xAI/Grok OpenAI Chat SSE filter。
-6. Ollama NDJSON -> OpenAI Chat SSE。
-7. protocol SSE conversion。
-8. Codex Responses SSE record（按客户端 session/thread 头隔离作用域）。
-9. request-scoped reverse pipeline middleware。
-10. 客户端写入前：Claude / Claude Desktop 的成功 Anthropic Messages SSE `model` 回写（`runtime/compat/anthropic_response_model.rs`；不比较网关转发的上游模型，仅当响应体中的 `model` 与请求模型不同时才改写字节；保留 event/id/retry/comment 与换行风格，不含 `"model"` 的事件原字节透传；非 identity `Content-Encoding` 的流跳过该包装器）。
+1. Copilot Responses 稳定 item id 包装器（`runtime/compat/copilot_responses.rs::wrap_copilot_responses_stable_item_id_sse_stream`；仅 HTTP 2xx、provider kind 为 Copilot、target `OpenAiResponses` 且非 content-encoded）：按 `output_index` 记录首个非空 item id，把后续 `response.output_item.added` / `response.output_item.done` 的 `item.id`、同 `output_index` 事件的 `item_id` 以及 `response.output[].id` 统一改写为首次出现的 id；`response.created` 重置映射；保留 framing（含裸 `\r`/`\r\r`）、`[DONE]`、非法 JSON、空行/注释块，未完成事件缓冲上限 64 MiB。模块回归：`stabilizes_item_ids_across_lifecycle_events`、`resets_on_response_created_and_preserves_invalid_json`、`rewrites_bare_cr_events_with_double_cr_delimiters_across_chunks`。
+2. 第三方 native Responses（非 `CodexOfficial`）迟到工具参数补全适配器（`runtime/compat/codex_responses.rs::wrap_late_arguments_repair_sse_stream`，仅在 HTTP 2xx 且空 `done` 早于增量时暂存补齐）。
+3. xAI native Responses / 复用路径的 2xx 恢复（`wrap_namespace_restore_sse_stream`：namespace restore + 完成态 `function_call` 整浮点参数转整数；仅当 2xx 且 namespace restore map 非空，或 xAI native Responses 无转换路由，或 Copilot `grok-*` target Responses）。
+4. Gemini shadow record。
+5. Bailian OpenAI Chat SSE filter。
+6. xAI/Grok OpenAI Chat SSE filter。
+7. Ollama NDJSON -> OpenAI Chat SSE。
+8. protocol SSE conversion。
+9. Codex Responses SSE record（按客户端 session/thread 头隔离作用域）。
+10. request-scoped reverse pipeline middleware。
+11. Grok Build Responses 必需字段与 `sequence_number` 包装器（`runtime/compat/grok_responses.rs::wrap_grok_responses_sse_stream`；仅 HTTP 2xx、CLI 为 Grok、target `OpenAiResponses`、source `OpenAiResponses` 且无 conversion route）：递归补齐缺失字段——`type=="output_text"` 的 `annotations: []`、`type=="function_call"` 或事件 `type=="response.function_call_arguments.done"` 的 `arguments: ""`，已有值绝不覆盖；为带字符串 `type` 的 JSON 事件补齐逐流严格递增的 `sequence_number`（从 0 开始；已有数值保留并让计数器推进到 `existing+1` 之后，不回退/不复用）；无变化的块原字节返回，保留 `[DONE]`、非法 JSON、空行/注释块与 framing（含裸 `\r`/`\r\r`），未完成事件缓冲上限 64 MiB。非流 JSON 路径与强制 SSE 聚合后的 Grok 响应同样由 `ensure_required_fields_in_json_body()` 补齐字段（非法 JSON 原样返回）。模块回归：`adds_required_fields_recursively_without_overwriting`、`sequence_numbers_fill_gaps_and_follow_upstream_numbers`、`sse_wrapper_fills_fields_sequences_and_preserves_framing`、`sse_wrapper_handles_bare_cr_events_with_double_cr_delimiters_across_chunks`、`json_body_fills_fields_and_preserves_invalid_json`；集成回归：`tauri/tests/coding/proxy_gateway/rectifier_http.rs::grok_native_responses_fills_missing_fields_and_sequence_numbers`。
+12. 客户端写入前：Claude / Claude Desktop 的成功 Anthropic Messages SSE `model` 回写（`runtime/compat/anthropic_response_model.rs`；不比较网关转发的上游模型，仅当响应体中的 `model` 与请求模型不同时才改写字节；保留 event/id/retry/comment 与换行风格，不含 `"model"` 的事件原字节透传；非 identity `Content-Encoding` 的流跳过该包装器）。
 
 provider raw stream filter 必须发生在 protocol SSE conversion 之前。
 
 跨协议转换回 Anthropic 客户端时，`message_start.usage.input_tokens` 是请求级估算（`transformer/llm/estimate.rs`，口径见 `docs/gateway-protocol-conversion.md` §9/§10），没有估算时回退 1；它只影响这一帧，最终 `message_delta` 仍是上游真实计数，usage 记录与隐私脱敏都会剥掉该帧 usage。Chat 上游的空对象、全 `null` 或全零 `usage`（包括 `choices:[]` usage-only 占位）不能触发终态，必须等至少一个正计数或正常 EOF。
 
-StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、Anthropic model 回写包装器、pipeline 反向包装器 `wrap_pipeline_outbound_sse_stream`）的未完成事件缓冲受 `transformer/sse.rs::MAX_SSE_EVENT_BYTES`（64 MiB）约束：StreamKernel 以目标协议错误事件终止；四个 wrapper 在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后并以各自 `Err(String)` 形态终止，避免 writer 在首个错误处丢弃已排队的完整事件。provider 专用的 Bailian/xAI Chat raw filter 使用各自的既有缓冲，不在该上限内。完整但超限的单事件仍走既有解析路径。
+StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_repair_sse_stream`、`wrap_namespace_restore_sse_stream`、`wrap_copilot_responses_stable_item_id_sse_stream`、`wrap_grok_responses_sse_stream`、Anthropic model 回写包装器、pipeline 反向包装器 `wrap_pipeline_outbound_sse_stream`）的未完成事件缓冲受 `transformer/sse.rs::MAX_SSE_EVENT_BYTES`（64 MiB）约束：StreamKernel 以目标协议错误事件终止；这些 wrapper 在排空完整事件后检查未完成缓冲，超限时把错误排在已解析事件之后并以各自 `Err(String)` 形态终止，避免 writer 在首个错误处丢弃已排队的完整事件。provider 专用的 Bailian/xAI Chat raw filter 使用各自的既有缓冲，不在该上限内。完整但超限的单事件仍走既有解析路径。
 
 非 identity `Content-Encoding` 的流式响应（上游忽略 `Accept-Encoding: identity`，或自定义头覆盖了它）按路径区分处理：
 - **隐私关闭 + 同协议直通**：不做解压，跳过上述全部文本 SSE 包装器与记录器、跳过首块语义探测，原字节连同 `Content-Encoding` 透传；writer 不向压缩流追加明文错误事件，干净 EOF 记为 Completed（TTFT 回退首 chunk、usage 留空）。
@@ -425,7 +456,7 @@ StreamKernel 与本轮涉及的 runtime SSE 包装器（`wrap_late_arguments_rep
 
 `write_streaming_body` 的 `first_token_ms` 是语义首输出时间：只有首个真正携带模型输出的 SSE 事件才计时（`runtime/first_output.rs::FirstOutputProbe`），Anthropic 的 `message_start` / `ping` / 空 `content_block_start`、Responses 的 `response.created` 与非工具 `output_item.added`、usage-only chunk 等生命周期帧不计入；Chat 的 role-only delta 计入；非 SSE 流仍按首 chunk；退化扁平 SSE 回退首 chunk。Codex Responses WebSocket 的投递帧复用同一值判定（`value_starts_output`），不再以 `response.created` 首帧计时。前端对 `success === false` 的请求不展示 TPS。
 
-Codex history 与 Gemini shadow 的旁路 SSE 记录器也遵循同一 SSE 分帧不变量：当缓冲区同时出现 `\n\n` 和 `\r\n\r\n` 时，必须消费物理位置更早的 delimiter，不能因固定换行优先级把多个 provider event 合并。回归测试为两个 side store 模块中的 `takes_physically_earliest_sse_delimiter`。
+Codex history 与 Gemini shadow 的旁路 SSE 记录器也遵循同一 SSE 分帧不变量：当缓冲区同时出现 `\n\n` 和 `\r\n\r\n` 时，必须消费物理位置更早的 delimiter，不能因固定换行优先级把多个 provider event 合并。裸 `\r` / `\r\r` / `\r\r\n` 分帧与拆行统一复用 `transformer/sse.rs` 共享 helper（`find_sse_block_delimiter*`、`split_sse_lines`、`split_first_sse_line`），并贯通 Copilot/Grok/Codex/xAI Responses 包装器、`GeminiShadowStore`、`usage_parser` 与 upstream SSE 解析。回归测试为两个 side store 模块中的 `takes_physically_earliest_sse_delimiter`，以及 `gemini_shadow.rs::records_bare_cr_sse_stream_with_double_cr_delimiters`、`copilot_responses.rs::rewrites_bare_cr_events_with_double_cr_delimiters_across_chunks`、`grok_responses.rs::sse_wrapper_handles_bare_cr_events_with_double_cr_delimiters_across_chunks`、`codex_responses.rs::late_arguments_repair_handles_bare_cr_events_with_double_cr_delimiters`、`usage_parser.rs::bare_cr_and_double_cr_blocks_are_framed_and_classified_across_chunks`、`transformer/sse.rs::shared_block_delimiter_helper_handles_cr_framing_and_complete_tail`。
 
 ### 3.3 非流 JSON 顺序
 
@@ -455,6 +486,22 @@ Responses 非流 response output 中的多个 `reasoning` item 由 transformer �
 | `lossy_rejection_enabled` | `false` | 有损转换默认放过并写 warning；显式开启后才硬拒绝 |
 
 xAI native Responses passthrough 不是用户开关控制，而是严格自动门控，详见 5.2。
+
+### 3.4.1 Responses 可选采样参数拒收的一次性整流
+
+非配置开关的独立 rectifier（`runtime/rectifier/optional_sampling_param.rs`）：
+
+- 仅 target `OpenAiResponses` 且上游返回 HTTP 400 或 422 时，才尝试识别并同 provider 重试一次；不限于 Claude source。
+- 错误正文必须不超过 64 KiB 且是结构化 JSON `{error:{param,code,type,message}}`；`param` 只能是 `temperature` 或 `top_p`。
+- 明确值/范围类错误永不触发：`code` 为 `invalid_value` / `invalid_parameter_value` / `invalid_enum_value` / `unsupported_value` 时返回 None；`message` 含 `value`/`values`/`range`/`between`/`minimum`/`maximum`/`min`/`max` 单词、`must be`、`only the default` 或 `only 1` 等值限定词时也不触发。
+- 仅在自证参数本身不受支持时触发：`code` 为 `unsupported_parameter` / `unknown_parameter` / `unrecognized_parameter`；或 `error.type` 同时含 `unsupported` 与 `parameter` 且不含 `value`；或 `message` 含 `unsupported parameter` / `unknown parameter` / `parameter is not supported` / `parameter not supported` 且无上述值限定词。
+- 命中后用 `strip_optional_sampling_param()` 只删除被拒的那一个顶层字段（另一个采样字段保留），经 `execute_rectified_retry(..., false)` 同 provider 重试一次，不叠加其它整流器。
+- 回归：模块单测 `accepts_explicit_unsupported_parameter_codes_and_messages`、`rejects_value_range_and_unrelated_errors`、`strips_only_the_rejected_top_level_field`；集成测试 `tauri/tests/coding/proxy_gateway/rectifier_http.rs::claude_responses_optional_sampling_param_retry_removes_only_rejected_field`。
+
+### 3.5 响应读取与传输保护
+
+- 非 2xx 错误正文读取超时上限 10 秒：非流路径按 `body_read_timeout_secs = max(1)` 计算正常超时，成功响应使用该正常值；非成功状态读取错误正文时使用 `min(10)` 秒上限。HeaderPreserving 路径的 `bytes_with_timeout(Some(timeout))` 取调用方超时与内部 body budget 的较小值，超时错误映射为 `GatewayFailureKind::Timeout` 并保留 `Timed out reading upstream response body` 前缀（不再忽略调用方上限、也不阻塞 60s/600s）。若等待正文超时且匹配 `error_body_read_timeout()`（超时类的 `Timed out reading upstream response body` / `Timed out reading plugin response body`），不把原始非 2xx 重新分类为连接错误：置空错误正文、记录 `error_body_read_timed_out`、保留原始 HTTP status 与响应头；超时时不保存上游正文快照。rectifier 候选缓冲分支同样用 `max(1).min(10)` 秒，超时后返回保留原 status 与空正文的缓冲响应，而不是返回传输错误。回归：`timeout_helpers_recognize_body_read_timeouts_without_reclassifying_connection_errors`、`bytes_with_timeout_honors_caller_deadline_over_long_body_timeout`、`header_preserving_body_read_honors_caller_timeout_and_degrade_preserves_status`。
+- 已写出 POST 请求体不做透明重放：header-preserving fallback 判定 `header_preserving_fallback_allowed(method, request_body_written, has_custom_proxy)` 仅在无 custom proxy 且（方法为安全方法，或请求体尚未写出）时允许回退到全局客户端重发一次；对已写出 body 的 POST 等不安全方法不再重放，避免上游重复处理。回归：`header_preserving_fallback_never_replays_written_unsafe_methods`。
 
 ## 4. 当前 profile 概览
 
@@ -496,7 +543,8 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧：
 
 - Codex official Responses body 强制 `stream=true`、`store=false`、`parallel_tool_calls=true`。
-- 移除 `max_tokens`、`max_completion_tokens`、`max_output_tokens`、`metadata`、`user`（Chat 侧客户端可能带顶层 `user`，ChatGPT Codex 后端对该字段返回 400；AxonHub `147e6791`）。`max_output_tokens` 同样不被 ChatGPT Codex 后端接受；跨协议转换（Chat/Anthropic → Responses）后再进入该 compat 也必须剥离，且 `build_provider_pipeline` 对 CodexOfficial 的 Responses 目标跳过 `EnsureMaxTokensMiddleware` 以免被重新加回。回归 `provider_body_compat_codex_official_responses_forces_required_fields`、`codex_official_compat_strips_max_output_tokens_from_converted_sources`。
+- 移除 `max_tokens`、`max_completion_tokens`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`（Chat 侧客户端可能带顶层 `user`，ChatGPT Codex 后端对该字段返回 400；AxonHub `147e6791`）。`max_output_tokens`、`temperature`、`top_p` 同样不被 ChatGPT Codex 后端接受；跨协议转换（Chat/Anthropic → Responses）后再进入该 compat 也必须剥离，且 `build_provider_pipeline` 对 CodexOfficial 的 Responses 目标跳过 `EnsureMaxTokensMiddleware` 以免被重新加回。回归 `provider_body_compat_codex_official_responses_forces_required_fields`、`codex_official_compat_strips_max_output_tokens_from_converted_sources`、`codex_official_responses_compat_strips_sampling_and_fills_instructions_tools`。
+- 缺失时补齐默认 `instructions: ""` 与 `tools: []`；客户端已有的非空 `instructions` 或 `tools` 原样保留。
 - 确保 `include` 包含 `reasoning.encrypted_content`。
 - 确保 `reasoning.summary="auto"`。
 - headers 补 `Accept: text/event-stream`。
@@ -514,7 +562,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - issue #318 的部分 Codex 镜像中转站导出体包含无 `\n\n` 的单行空格分隔 SSE，以及 `codex.rate_limits` / `codex.response.metadata` / `codex.event.balance` 自定义事件；不能凭 HTTP 200、非零 usage 或上游扣费推断成功。`response.reasoning_summary_part.done` 等中间事件里的 item `status=incomplete` 不能提前结束流，但真实 failed/canceled/error 必须保留。
 - 无实际 reverse 改写时，出站 pipeline 直接按原 chunk 透传，不等待 SSE 分隔符或 EOF，避免把持续上游数据误计为空闲。需要 CCH 回填的 Anthropic reverse 路径仍按帧改写，遇到 transport error 要先冲刷已读尾部。真正上游停流的 `stream_idle_timeout` 不属于这项兼容。
 - 终态/usage collector 按完整事件跨任意网络分片拼接，约 256 KiB 扫描并释放完成事件，单个未完成事件的硬上限为 16 MiB；未闭合 JSON 中的伪 `event:` / `data:` 不得被当成新事件。终态只从实际送达的字节确认，关闭正文日志或截断日志不能改变判定；详见架构主文档的 #318 专项边界。标准分隔符包住的退化扁平事件也必须走 usage fallback，不能只补 terminal 而丢计费数据。
-- 回归：`usage_parser.rs::large_terminal_event_survives_every_network_chunk_size` / `partial_flattened_json_does_not_classify_quoted_field_tokens`，`runtime/http_io.rs::large_flattened_terminal_reaches_client_independently_of_body_logging` / `charged_200_stream_keeps_real_non_success_terminal_outcomes`，以及 `runtime/upstream.rs` 的 `reverse_sse_*`。补充回归：`flattened_events_with_a_final_blank_line_keep_usage`、`terminal_in_failed_write_is_not_counted_as_delivered`。
+- 回归：`usage_parser.rs::large_terminal_event_survives_every_network_chunk_size` / `partial_flattened_json_does_not_classify_quoted_field_tokens` / `bare_cr_and_double_cr_blocks_are_framed_and_classified_across_chunks`，`runtime/http_io.rs::large_flattened_terminal_reaches_client_independently_of_body_logging` / `charged_200_stream_keeps_real_non_success_terminal_outcomes`，以及 `runtime/upstream.rs` 的 `reverse_sse_*`。补充回归：`flattened_events_with_a_final_blank_line_keep_usage`、`terminal_in_failed_write_is_not_counted_as_delivered`。
 - 同一批中转站的 chunked framing 也可能不规范（终止 chunk 缺失、chunk size 行异常、连接提前断开），触发 hyper body 解码层在流中途报错（reqwest 路径统一显示 `error decoding response body`；header-preserving/hyper-util 路径显示 `error reading a body from connection` / `connection closed before message completed`）。`runtime/http_io.rs::is_demotable_stream_body_error()` 会把这类错误 demote 成干净流 EOF，不再注入合成 error event 破坏客户端已收到的流；成败仍按终态事件是否送达判定。这不是 provider 专属规则，对所有上游生效；见架构主文档「流中途 body 解码错误 demote 为干净 EOF」。
 
 源码：
@@ -551,6 +599,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 请求侧，native Responses：
 
+- 未知请求模型回退（`rewrite_xai_unknown_request_model`，在 xAI sanitize 之前执行；`apply_xai_responses_passthrough_with_model_fallback` 负责串起两步）：若 provider default model（`upstream_default_model`）缺失/空白则不改写；请求 `model` 非空且（与 default 大小写不敏感相等、或最后一个 `/` 段以 `grok` 开头且大小写不敏感、或在 `provider.meta.declared_models` 中大小写不敏感命中）时保留原值；否则（缺失、空白或未知 OpenAI/角色/CJK 名称）改写为 provider default model。xAI native Responses 与 Copilot `grok-*` Responses 路径共用该入口。回归：`xai_responses.rs::rewrite_xai_unknown_request_model_cases`、`passthrough_with_model_fallback_rewrites_then_sanitizes`、`upstream.rs::xai_responses_passthrough_rewrites_unknown_model_with_provider_default`。
 - 从原始 namespace tools 建 request-local restore map。
 - namespace children function 提升为顶层 function，名称使用 `flatten_namespace_tool_name()`。
 - 同步改写 input history 的 `function_call.name/namespace`。
@@ -566,11 +615,17 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - 折叠含非 object 分支的根级 `oneOf`/`anyOf` function 参数 schema（多 object 分支 `required` 取交集），对 `automation_update` 强制安全 object schema 与 `strict:false`。
 - 递归将 Codex multi-agent `agent_message` 项改写为普通 `user` `message`（展开 `encrypted_content` 为 `input_text`）。
 
+复用路径（原生 Responses 直通且 target/source 均为 Responses、无 conversion route）：
+
+- Copilot 且解析后模型 tail 以 `grok-` 开头：使用完整 xAI sanitize + namespace flatten/restore（含未知模型回退；不改变动态 target 选择），回归 `copilot_grok_native_responses_uses_xai_sanitize_and_restore_map`。
+- OpenCode Go（`providerType=opencode-go|opencodego|opencode-zen`）且模型 tail 大小写不敏感以 `muse-` 开头：只执行与 xAI 相同的 request namespace flatten（namespace children 提升为顶层 flat function、历史 `function_call.name/namespace` 同步改写、冲突 fail closed），保留 request restore map 在 2xx JSON/SSE 上恢复 namespace；不执行 xAI 字段清理（如 `safety_identifier` / `prompt_cache_retention` 保留），其它模型（如 `other-model`、`gpt-5`）body 字节不变。回归：`opencode_muse_native_responses_flattens_namespaces_without_xai_sanitize`。
+
 响应侧：
 
 - xAI Chat SSE filter 丢弃 choices 中全是空 delta、无 finish_reason、无 usage 的 chunk。
 - native Responses JSON/SSE 只在 HTTP 2xx 恢复 function_call namespace，并对完成态 `function_call` / `function_call_arguments.done` 的整浮点参数改写为整数（含 `>= 2^64` 守卫，跳过 `*.delta`）；3xx/4xx/5xx 不恢复。
 - SSE restore 对 `[DONE]` 原样透传。
+- Grok Build 原样透传时的 Responses 必需字段/sequence 补齐独立于 xAI sanitize，见 §3.2 第 11 步。
 
 开关/默认：
 
@@ -580,6 +635,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - `runtime/compat/xai_responses.rs`
 - `runtime/upstream.rs::should_apply_xai_responses_passthrough()`
+- `runtime/upstream.rs::apply_xai_responses_passthrough_if_needed()`
 - `runtime/upstream.rs::maybe_filter_xai_openai_chat_sse_stream()`
 
 测试：
@@ -588,10 +644,12 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `xai_responses_passthrough_gate_requires_explicit_responses_source`
 - `xai_responses_passthrough_scrubs_native_responses_body`
 - `xai_responses_passthrough_skips_non_xai_provider`
+- `xai_responses_passthrough_rewrites_unknown_model_with_provider_default`
 - `xai_stream_filter_drops_empty_delta_chunks`
 - `provider_body_compat_xai_chat_strips_model_specific_unsupported_fields`
 - `provider_body_compat_xai_chat_strips_grok_45_and_prefixed_model_ids`
-- `runtime/compat/xai_responses.rs` 内 namespace flatten/restore/sanitize 单测
+- `runtime/compat/xai_responses.rs` 内 namespace flatten/restore/sanitize 单测（含 `rewrite_xai_unknown_request_model_cases`、`passthrough_with_model_fallback_rewrites_then_sanitizes`）
+- `copilot_grok_native_responses_uses_xai_sanitize_and_restore_map`、`opencode_muse_native_responses_flattens_namespaces_without_xai_sanitize`
 
 ### 5.3 DeepSeek
 
@@ -652,6 +710,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧：
 
 - OpenAI Chat target：`response_format.type=json_schema` 降为 `json_object`；对 `kimi-k2.6`、`kimi-k2.7-code*`、`kimi-k3*` 移除固定采样参数 `temperature`/`top_p`/`presence_penalty`/`frequency_penalty`（AxonHub `10ae626f`）；assistant 有 tool_calls 且无非空 `reasoning_content` 时补 `"tool call"`。
+- OpenAI Chat target 的 Moonshot/Kimi JSON Schema `$ref` 兄弟节点包装（before generic 阶段调用 `runtime/compat/gemini_chat_schema.rs::wrap_moonshot_ref_siblings_in_chat_tools()`）：只处理 `tools[].function.parameters`；只沿 schema 关键字递归（不进入 `default` / `examples` / `enum` / `const` 数据值和未知关键字）；当节点含字符串 `$ref` 且对象键数 >1（存在兄弟关键字）时，把 `$ref` 移入 `allOf`（已有 `allOf` 数组则追加 `{"$ref": ...}`，否则新建数组），兄弟关键字保留在原节点；裸 `$ref` 节点和已含 `allOf` 的节点处理幂等，重复执行不再变化。回归：模块单测 `moonshot_wraps_ref_siblings_in_properties_and_defs`、`moonshot_leaves_bare_refs_and_ref_free_schemas_untouched`、`moonshot_appends_ref_to_existing_all_of_and_handles_root_ref`、`moonshot_does_not_enter_data_values_or_unknown_keywords`、`moonshot_only_rewrites_chat_tool_function_parameters`；上游回归 `moonshot_chat_wraps_ref_siblings_into_all_of`。
 - 原生 Responses target：走 `codex_responses::repair_strict_tool_history` 修复工具批次内的空助手消息与中插说明。
 - Anthropic target：规范化 assistant tool_use 历史 thinking。
 - Codex -> Chat reasoning 矩阵可用 `thinking` + `reasoning_content`。
@@ -917,7 +976,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - OpenAI Chat target：删除 `metadata`。
 - OpenAI Responses target：删除 `metadata`。
-- profile 可声明 Codex -> Chat reasoning 配置。
+- Codex -> Chat reasoning inferred 配置：平台明确为 ModelScope（providerType/apiFormat 含 `modelscope`）时，`supports_thinking=true`、`supports_effort=false`，`thinking_param="enable_thinking"`，不写顶层 `reasoning_effort`，output 期望 `reasoning_content`（与 SiliconFlow/Qwen 族同形）。即请求同时带 `reasoning_effort` 和 thinking 意图时，只写 `enable_thinking: true` 并剥掉 effort。回归：`provider_reasoning_config_matrix_covers_modelscope_opencode_mistral`。
 
 响应侧：
 
@@ -928,6 +987,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - `provider_compat_modelscope_removes_metadata_for_chat_and_responses`
 - `provider_body_compat_detects_canonical_provider_type_aliases`
+- `provider_reasoning_config_matrix_covers_modelscope_opencode_mistral`
 
 ### 5.15 Anthropic Direct / Bedrock / Vertex
 
@@ -994,14 +1054,27 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧：
 
 - target Gemini + streaming 自动补 `alt=sse`。
-- Gemini API version 从 provider base URL 推断，支持 `v1` / `v1beta` / `v1alpha`。
+- Gemini API version 从 provider base URL 推断，支持 `v1` / `v1beta` / `v1alpha`；Gemini 原生 URL 归一化与 base URL full endpoint 剥离见 §7。
 - Gemini source 转非 Gemini target 时过滤 `alt=sse` 和 `key=` query。
 - Gemini Vertex target 删除 `contents[].parts[].functionCall.id` 和 `functionResponse.id`；删除前依据同轮原生调用 ID 排列 functionResponse，匿名结果再匹配尚未被显式 ID 占用的同名调用位置，不能把已移除合成 ID 的结果统一排到末尾。Gemini 2.x 后随 marker/inline media 与 Gemini 3.x nested media 必须随各自结果一起移动。同名工具逆序完成时，直接删 ID 会交换结果归属。该规则仅由 `GeminiVertex` provider compat 触发，普通 Gemini 保留原生 ID 与结果提交顺序。
+- `thinkingConfig` 能力矩阵（`transformer/gemini/convert.rs::gemini_thinking_control()`，按模型名数字 major 版本判定，不再依赖字符串前缀猜测）：
+  - 模型 tail 归一化为 lowercase 最后一个 `/` 片段并剥 `gemini-`；非聊天模型（`-` 分段含 `image`、`tts`、`live`、`audio`、`transcribe`、`translate`、`embedding`、`imagen`）以及本身带 thinking level 后缀的 relay alias（`-minimal`、`-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-none`、`-off`、`-nothinking`、`-no-thinking`）不写 `thinkingConfig`。
+  - major >= 3（Gemini 3.x 及未来数字 major，例如 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-10`）写 `thinkingLevel`：`minimal` 仅对 `flash-lite*` 或 (3,0)/(3,6) 的 `flash*` 允许；`medium` 对 3.0 `pro*` 不允许（此时降为 `high`）；其它 3.x 均允许 `minimal`/`medium`。effort / budget 到 level 的映射：`none`/`off`/`disabled`/`minimal`/`min` → 允许则 `minimal` 否则 `low`；`low` → `low`；`medium` → 允许则 `medium` 否则 `high`；`high`/`xhigh`/`extra_high`/`max` → `high`；无显式 effort 时按 budget：`<=0` → `minimal`/`low`，`<=4096` → `low`，`<=10240` → `medium`/`high`，`>10240` → `high`。
+  - Gemini 2.5：`pro*` 使用 budget 模式（关闭时 `off=128`），`flash*` 使用 budget 模式（关闭时 `off=0`）；其它版本或 family（如 `gemini-2.0-*`、`gemma-*`）不写 `thinkingConfig`。
+  - `is_gemini_3_or_newer_model` 与 Gemini 3+ Chat 签名回退使用同一数字 major >= 3 判定。回归：`kernel_tests.rs::gemini_thinking_config_capability_matrix_and_newer_versions`。
+- Anthropic `document` 内容块转 Gemini Native（`transformer/anthropic/inbound.rs::anthropic_document_to_llm_part()` + `transformer/gemini/convert.rs::gemini_document_media_part()`）：`source.type=="text"` 保持文本文档转 text；`source.type=="base64"` 生成 data URL `data:{media_type|application/pdf};base64,{data}`，Gemini 出站转 `inlineData {mimeType,data}`；`source.type=="url"` 保留 URL 与可选 `media_type`，Gemini 出站转 `fileData {mimeType,fileUri}`（`mimeType` 可为空字符串）；`cache_control` 保留；document media 在 media plan 之前从 user content / tool result 中抽出并按顺序附加到输出 parts。有损检测 `shared/lossy.rs::is_anthropic_content_block_lossy_for_target()` 递归检查 `tool_result.content` 数组内嵌 part，只对目标 `GeminiNative` 把 base64/url document 视为无损；目标 Chat / Responses 仍按嵌套路径 `/messages/{i}/content/{j}/content/{k}` 标记为有损（text document 三目标均不报有损）。非 Gemini 出站的安全兜底：Chat `llm_message_to_chat()` 与 Responses `append_llm_message_as_responses_input()` 的 tool 输出先剥离 IR `document` part——剩余全为 text 时合并为纯文本、空则 `""`、其它情况仅序列化安全剩余 part，避免内部 `DocumentUrl` JSON/base64 倾倒入 tool output；不含 document part 时行为逐字节不变。回归：`kernel_tests.rs::anthropic_base64_and_url_documents_convert_to_gemini_media_parts`、`kernel_tests.rs::anthropic_tool_result_documents_stay_out_of_chat_and_responses_tool_output`、`shared/lossy.rs::allows_anthropic_base64_and_url_documents_for_gemini_native_only`、`shared/lossy.rs::detects_nested_tool_result_documents_for_non_gemini_targets`。
+- Gemini 工具参数整流（request-scoped hints，仅 `route.source == AnthropicMessages && route.target == GeminiNative`）：`transformer/kernel.rs::convert_request_value_with_context()` 从原始 Anthropic `tools[]` 的 `name` 与 `input_schema.properties` 键 / `required` 抽取 `GeminiToolSchemaHint { expected_keys, required_keys }`，存入 `ConversionContext.gemini_tool_schema_hints`；响应路径在非流 `gemini_response_to_llm_with_hints()` 与流式 `SourceStreamState.gemini_tool_schema_hints` 复用同一 `rectify_gemini_tool_call_args()`。规则（hint 缺失、args 非 object/空、expected_keys 空均不处理）：
+  1. 期望参数含 `skill` 且 args 缺 `skill` 时，把 `name` 重命名为 `skill`；
+  2. 期望参数不含 `parameters` 时，从 `parameters` object 中取出缺失的期望键（单元素数组解包为标量）写入 args 顶层，取出任意键后删除 `parameters`；
+  3. 仅当所有 `required_keys` 已存在时，若 args 只剩一个非期望键，把它重命名为首个缺失 required key（当 `expected_keys.len()==1 && args.len()==1` 时重命名为唯一 expected key）；
+  4. 其它情况保持原参数不变。没有 hints（或非 Anthropic→Gemini 上下文）时 Gemini args 字节保持不变。
+  回归：`kernel_tests.rs::gemini_tool_call_args_are_rectified_in_non_stream_response`、`gemini_tool_call_args_are_rectified_in_stream_response`。
 
 响应侧：
 
-- target Gemini 的原始 SSE 可被 `GeminiShadowStore` 旁路记录，用于后续 reliable session 的 thoughtSignature shadow 回放。
+- target Gemini 的原始 SSE 可被 `GeminiShadowStore` 旁路记录，用于后续 reliable session 的 thoughtSignature shadow 回放（会话键与签名缓存边界见 `docs/gateway-protocol-conversion.md` §13.2）。
 - Gemini response/SSE 的协议结构转换由 transformer 处理。工具快照只在非空原生 ID 相同时合并；无 ID 的独立调用逐次保留，不能按函数名 deduplicate。正常 SSE 暂存工具快照、持续输出文本/reasoning，在终态输出完整工具参数；非流客户端的 forced SSE 由 runtime 聚合，复用同一纯协议 helper。回归：`gemini_sse_aggregate_*`、`outbound_adapter_*vertex*` 及 `tauri/tests/coding/proxy_gateway/`。
+- Gemini forced SSE 文本按累计快照差分：`GeminiSseAggregate` 按 `thought` 标记分别累计可见文本与 reasoning 文本；每个 text part 的 `text` 视为当前累计快照，若新快照严格更长且以已累计文本为前缀，只输出新增后缀 delta，否则原样输出整段快照并重置累计值（`gemini_cumulative_text_delta()`）；同 `thought` 类型的连续文本合并到 `parts` 中最后一个同类型 text part 并更新其 `thoughtSignature`，切换 signal 时新建 part。`functionCall` 按原生 ID 合并且 args 对象做键合并（无 ID 的独立调用逐次保留）。保留 fail-closed（无 terminal finishReason 且无 blocked promptFeedback 视为连接失败）。回归：`gemini_sse_aggregate_cumulative_text_appends_only_new_suffix`。
 
 测试：
 
@@ -1009,6 +1082,14 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `gemini_vertex_provider_kind_requires_gemini_native_target`
 - `conversion_route_rewrites_claude_to_gemini_native_generate_content_path`
 - `conversion_route_rewrites_claude_to_gemini_native_streaming_path_and_query`
+- `gemini_thinking_config_capability_matrix_and_newer_versions`
+- `anthropic_base64_and_url_documents_convert_to_gemini_media_parts`
+- `anthropic_tool_result_documents_stay_out_of_chat_and_responses_tool_output`
+- `allows_anthropic_base64_and_url_documents_for_gemini_native_only`
+- `detects_nested_tool_result_documents_for_non_gemini_targets`
+- `gemini_tool_call_args_are_rectified_in_non_stream_response`
+- `gemini_tool_call_args_are_rectified_in_stream_response`
+- `gemini_sse_aggregate_cumulative_text_appends_only_new_suffix`
 
 ### 5.17 GitHub Copilot
 
@@ -1018,9 +1099,8 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 请求侧，target protocol：
 
-- 请求级模型 `gpt-<major>` 且 major >= 5、并且不是 `gpt-5-mini` -> OpenAI Responses。
-- 其它模型 -> OpenAI Chat。
-- warmup 降级到 `gpt-5-mini` 只在 provider 是 Copilot、请求头包含 `anthropic-beta`、body 不是 compact、initiator 为 user、无 tools 时执行。
+- 模型名先剥 `[1M]`/`[1m]`、trim、取最后一个 `/` 后的片段、trim 并转小写；以 `mai-` 或 `grok-` 开头 -> OpenAI Responses；否则以 `gpt-` 开头、取连续 ASCII 数字 major 且 `major >= 5`、不是 `gpt-5-mini` -> OpenAI Responses；其余（包括 `gpt-5-mini` 与非 GPT 模型）-> OpenAI Chat。回归 `copilot_responses_model_rules_include_mai_grok_and_provider_prefixes`、`copilot_model_uses_responses_api_matches_axonhub_rule`。
+- warmup 降级到 `DEFAULT_COPILOT_WARMUP_MODEL`（`gpt-5-mini`）必须严格匹配单 token 探针形状（`should_downgrade_copilot_warmup_request`）：provider 是 Copilot；请求头含 `anthropic-beta`；body 可解析；`max_tokens == 1`；不是 compact 请求；body 推导的 initiator 为 `user`；`tools` 缺失或为空；`messages` 恰好 1 条，且其 content 要么是字符串 `"."`，要么恰好一个 block `{type:"text", text:"Hi", cache_control:{type:"ephemeral"}}`。其它任何形态都不降级。回归 `copilot_warmup_requires_exact_single_token_probe_shape`。
 
 请求侧，token/header：
 
@@ -1037,7 +1117,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
   - `X-Github-Api-Version`
   - `X-Vscode-User-Agent-Library-Version`
 - body 有图片时写 `Copilot-Vision-Request: true`。
-- 按 body/header 计算 `X-Initiator`。
+- 按 body/header 计算 `X-Initiator`：body 含 `input`（数组，或单个 object 按单条 item 处理）时严格从 Responses `input` 反向扫描判定，不套用 Claude compact/subagent 启发式（`copilot_initiator_from_responses_input()`）：从末尾向前，item `type` 为 `function_call_output` / `custom_tool_call_output` / `tool_search_output` / `tool_result` 或以 `_call_output` 结尾 -> `"agent"`；`role=="user"` -> `"user"`；`role` 为 `assistant`/`system`/`developer` 跳过继续向前；`type` 为 `reasoning`/`function_call`/`custom_tool_call`/`tool_search_call` 跳过；未知且无 role -> `"user"`；全无命中默认 `"user"`。body 无 `input` 时，先走 compact/subagent 启发式，再按 Chat `messages` 反向扫描：末尾 tool -> `"agent"`，user 且 content 含 `[Tool result for ` 标记 -> `"agent"`，其它 user -> `"user"`，其它角色 -> `"agent"`，无消息 -> `"user"`。回归 `copilot_responses_initiator_reverse_scans_input_without_claude_heuristics`。
 - subagent 写 `X-Interaction-Type: conversation-subagent`。
 - 基于 session/body 生成确定性 interaction/request/task ids。
 
@@ -1049,10 +1129,13 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - Chat orphan tool message 降级成 user 文本 `[Tool result for ...]`。
 - Responses orphan `function_call_output` 降级成 user message。
 - Responses `function_call` item `id=call_id`；缺 name 时 name=`function`。
+- Anthropic Messages body 进入 Copilot adapter 前/时执行 `merge_copilot_tool_results_in_value()`（Anthropic source 转换后的 `messages`）：阶段一在每个 user 消息中，若 content 数组同时含 `tool_result` 与 `text` block，则把 text block 吸收进 tool_result——两者数量相等时按出现顺序 zip 追加到对应 tool_result，否则全部追加到最后一个 tool_result；追加时空白 text 忽略，tool_result 原 content 为字符串则 `+\n+text`，为数组则 push `{type:"text",text}`，其它类型改为字符串；阶段二把连续且只含 `tool_result` block 的 user 消息合并为一条 user 消息。回归 `copilot_merge_tool_results_absorbs_text_and_merges_consecutive_tool_turns`、`copilot_anthropic_upstream_body_merges_tool_results_through_adapter`。
+- Copilot 动态路由到 Responses 的 `grok-*` 模型使用 xAI native Responses 的 namespace flatten + sanitize + restore（见 §5.2），回归 `copilot_grok_native_responses_uses_xai_sanitize_and_restore_map`。
 
 响应侧：
 
 - 没有专用 response wrapper；动态 route 后按 target protocol 的通用 response conversion。
+- target `OpenAiResponses` 的 2xx SSE 挂载 `runtime/compat/copilot_responses.rs::wrap_copilot_responses_stable_item_id_sse_stream`（顺序与细节见 §3.2 第 1 步）：按 `output_index` 稳定 item id，避免同一输出项在 `output_item.added` / `delta` 事件 / `output_item.done` / `response.output[]` 中使用不同 id。
 
 注意：
 
@@ -1062,15 +1145,22 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 测试：
 
 - `copilot_model_uses_responses_api_matches_axonhub_rule`
+- `copilot_responses_model_rules_include_mai_grok_and_provider_prefixes`
 - `copilot_effective_provider_switches_chat_and_responses_by_model`
 - `copilot_warmup_downgrades_model_before_route_selection`
 - `copilot_warmup_does_not_downgrade_tool_or_agent_requests`
+- `copilot_warmup_requires_exact_single_token_probe_shape`
 - `copilot_token_exchange_detection_is_explicit_or_github_token_shaped`
 - `copilot_token_exchange_sends_github_token_and_caches_response`
 - `copilot_openai_chat_body_normalizes_model_and_sanitizes_orphan_tool_message`
 - `copilot_responses_body_normalizes_function_item_ids_and_orphan_outputs`
 - `copilot_headers_override_forwarded_fingerprint_and_infer_agent_turn`
 - `copilot_headers_detect_compact_subagent_and_vision`
+- `copilot_merge_tool_results_absorbs_text_and_merges_consecutive_tool_turns`
+- `copilot_anthropic_upstream_body_merges_tool_results_through_adapter`
+- `copilot_responses_initiator_reverse_scans_input_without_claude_heuristics`
+- `copilot_grok_native_responses_uses_xai_sanitize_and_restore_map`
+- `runtime/compat/copilot_responses.rs::stabilizes_item_ids_across_lifecycle_events`、`resets_on_response_created_and_preserves_invalid_json`
 
 ### 5.18 Ollama
 
@@ -1141,6 +1231,16 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `codex_chat_reasoning_custom_qwen_model_does_not_infer_provider_compat`
 - `codex_chat_reasoning_custom_provider_model_names_do_not_infer_provider_compat`
 
+### 5.20 OpenCode Zen / OpenCode Go / Mistral 等推理方言
+
+这些渠道没有独立的 `ProviderBodyCompat` 分支，兼容由明确 effective `providerType`/`apiFormat` 的 Codex→Chat reasoning inference 与 reasoning field policy 触发（不按模型名或 URL 猜测）：
+
+- OpenCode（providerType/apiFormat 含 `opencode`，含 `opencode-go` / `opencode-zen`）：target Chat 时 `supports_thinking=true`、`supports_effort=true`、`thinking_param="none"`（不写开关字段）、`effort_param="reasoning_effort"`（顶层）、`effort_value_mode="zen"`、`output_format="reasoning_content"`。`zen` 模式当前没有专属裁剪表，走默认透传映射：`reasoning_effort` 按调用方传入值下发（例如 `high` 保持 `high`）。**已知边界**：按模型 `reasoningLevels` 裁剪尚未落地（审计 FIX-32 已注明），不能在本文声称已支持。
+- OpenCode Muse 的 native Responses namespace flatten/restore 见 §5.2。
+- Mistral（providerType/apiFormat 含 `mistral`）：target Chat 时 Codex→Chat reasoning inference 返回 `supports_thinking=false`、`supports_effort=false`、`thinking_param="none"`、`effort_param="none"`、`effort_value_mode=None`、`output_format="auto"`，不写 `reasoning_effort` / `thinking` / `enable_thinking`，并清理 assistant 历史的 `reasoning_content` / `reasoning`；`ReasoningFieldPolicy::from_provider_meta()` 对归一化 `providerType`（lowercase、去 `_`/`-`）为 `mistral` 时默认返回 `ReasoningFieldPolicy::None`，除非 meta 显式配置 `reasoningField` 覆盖（显式值始终优先）。
+- ModelScope 推理配置见 §5.14。
+- 回归：`provider_reasoning_config_matrix_covers_modelscope_opencode_mistral`（同时断言 Mistral 的 `ReasoningFieldPolicy::None` 与历史 reasoning 字段剥离）、`provider_body_compat_openai_chat_applies_reasoning_field_policy`。
+
 ## 6. Codex Chat reasoning 矩阵
 
 该矩阵只对 target OpenAI Chat 生效，入口是 `runtime/upstream.rs::apply_codex_chat_reasoning_config()` 和 `infer_codex_chat_reasoning_config()`。
@@ -1175,6 +1275,7 @@ effort 映射：
 - `deepseek`：`minimal/low -> low`、`medium/high/xhigh -> high`、`max -> max`。
 - `low_high`：`minimal/low -> low`，其它 -> `high`。
 - `openrouter`：`max/xhigh -> xhigh`，`high/medium/low/minimal` 保留，其它 none。
+- `zen`：OpenCode/OpenCode Zen 当前无专属裁剪表，走默认透传映射（传入值原样下发）；按模型 `reasoningLevels` 裁剪尚未实现（FIX-32）。
 - `passthrough`：支持 `minimal/low/medium/high/xhigh/max`。
 
 inferred provider：
@@ -1186,12 +1287,25 @@ inferred provider：
 - Kimi/Moonshot -> `thinking`，不支持 effort，output `reasoning_content`。
 - GLM/Z.ai/Zhipu -> `thinking`，不支持 effort。
 - Qwen/DashScope/Bailian -> `enable_thinking`。
+- ModelScope -> `enable_thinking`，不支持 effort，output `reasoning_content`。
+- OpenCode / OpenCode Go / OpenCode Zen -> `thinking_param=none`，顶层 `reasoning_effort`，`effort_value_mode=zen`（当前透传），output `reasoning_content`。
+- Mistral -> 不支持 thinking/effort，`thinking_param=none`、`effort_param=none`，output `auto`，并清理历史 reasoning 字段。
 - MiniMax -> `reasoning_split`，output `reasoning_details`。
 - MiMo -> `thinking`。
 
+模型级 effort 裁剪与已知非推理模型过滤（`normalize_outbound_reasoning_effort_for_model`，在 outbound adapter 中对 target `OpenAiChat` 与 `OpenAiResponses` 都执行，晚于 reasoning field policy / DeepSeek final gate）：
+
+- 归一化模型名 `bare_model = model_tail_lowercase(model)`：剥 `[1M]`/`[1m]`、trim、取最后一个 `/` 之后的片段、trim、转小写；空值直接返回。
+- 已知非推理模型（`is_known_non_reasoning_effort_model`）：`chatgpt-4*`、`llama*`，以及 `gpt-<数字>` 且 major < 5（例如 `gpt-4o`、`gpt-3.5-turbo`）；`gpt-oss-*` 有意不匹配。命中时删除顶层 `reasoning_effort`，删除 `reasoning.effort`，若 `reasoning` 对象因此为空则删除 `reasoning`，但保留 `reasoning` 中其它键（如 `summary`）。
+- 其它模型对 `reasoning_effort` 与 `reasoning.effort` 分别执行同一裁剪：trim+lowercase；`none`/`off`/`disabled` 原样保留；未知档位值原样保留；有效档位 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`：
+  - `gpt-5-pro` 或以 `gpt-5-pro-` 开头：任意有效档位一律收敛为 `high`；
+  - `max` 仅当 `supports_max_reasoning_effort_for_bare_model()` 为真时保留：bare 以 `gpt-` 开头，按首个 `-` 分成 version 与 variant，variant 必须属于 `""` / `sol` / `terra` / `luna` / `astra`，version 按 `major.minor`（无点号 minor 按 0）解析后满足 `major > 5 || (major == 5 && minor >= 6)`；否则 `max` 降为 `xhigh`（例如 `gpt-5.5`、`gpt-5.6-codex` 降为 `xhigh`，`gpt-5.6-sol`、`gpt-6.2-astra`、`gpt-6.3-astra` 保留 `max`）；
+  - bare 以 `gpt-` 开头且以 `-pro` 结尾或包含 `-pro-`，且裁剪结果为 `low` 时提升为 `medium`（例如 `gpt-5.4-pro` 的 `low -> medium`、`max -> xhigh`）。
+- 该裁剪同时作用于 `reasoning_effort` 与 `reasoning.effort`，不修改 `reasoning.summary` 等其它字段。回归：`outbound_reasoning_effort_clamps_by_target_model`。
+
 默认 reasoning field 额外漏记行为：
 
-- 未显式配置时默认 `reasoning_content`；`providerType=openrouter|nanogpt`（及常见别名）默认 `reasoning`。
+- 未显式配置时默认 `reasoning_content`；`providerType=openrouter|nanogpt`（及常见别名）默认 `reasoning`；归一化后为 `mistral` 时默认 `none`（`ReasoningFieldPolicy::None`，清除 assistant 历史 `reasoning` / `reasoning_content`）。显式 `meta.reasoningField` 始终优先于上述推断。
 - `long_cat` / `long-cat` 归一化后等效 `longcat`。
 - 未知 `providerType` 的 Anthropic target 默认按 Direct 语义处理（注入 Direct 风格 `anthropic-version` / web_search beta 规则），而不是 silently no-op。
 
@@ -1209,6 +1323,8 @@ inferred provider：
 - `provider_compat_siliconflow_uses_enable_thinking_without_reasoning_effort`
 - `provider_compat_stepfun_uses_per_model_effort_tiers`
 - `provider_compat_minimax_uses_reasoning_split_and_reasoning_details_output`
+- `provider_reasoning_config_matrix_covers_modelscope_opencode_mistral`
+- `outbound_reasoning_effort_clamps_by_target_model`
 - `codex_chat_reasoning_config_maps_disabled_effort_to_disabled_thinking`
 - `codex_official_responses_compat_preserves_disabled_reasoning_effort`
 - `third_party_native_responses_passthrough_keeps_disabled_reasoning_effort`
@@ -1253,6 +1369,8 @@ inferred provider：
 - Anthropic Vertex -> `/publishers/anthropic/models/{model}:rawPredict` 或 `:streamRawPredict`。
 - Copilot -> 按本次 dynamic target 选择 `/chat/completions`、`/responses` 或 `/responses/compact`。
 - 通用 URL 拼接与版本段去重：`build_target_url`（以及同语义的 `coding/open_code/models_api.rs::join_connectivity_url`、`plugins/custom_channels.rs::join_probe_url`）保留 `v1beta` / `v1alpha` 分支；当 base URL 的 path 末段严格匹配 `v<1+位 ASCII 数字>`（大小写不敏感的 `v`/`V`，如 `/v2`、`/api/v3`、`/api/coding/paas/v4`；不匹配 `/v`、`/v2ray`、`/api/anthropic`、`/api/compatible`、`/coding`；无 path 的纯 host 不视为版本段）且转发路径为 `/v1` 或 `/v1/...` 时，剥离转发路径前导 `/v1` 再拼接。
+- Base URL 末尾完整 endpoint 后缀剥离（`runtime/routes.rs::strip_full_endpoint_suffix_from_base_path()`，在 `build_target_url` 解析 base URL 后、版本段去重之前对 trim 尾部 `/` 的 base path 执行）：按最长优先顺序（`/claude/v1/messages` 先于 `/v1/messages`）大小写不敏感地剥掉末尾一个 `BASE_URL_FULL_ENDPOINT_SUFFIXES` 成员——`/v1/chat/completions`、`/chat/completions`、`/claude/v1/messages`、`/v1/messages`、`/v1/responses`、`/responses`，并保留其前的前缀（例如 `https://opencode.ai/zen/go/v1/chat/completions` + `/v1/messages` 得到 `https://opencode.ai/zen/go/v1/messages`；`/API/V1/Chat/Completions/` 保留 `/API` 前缀后拼转发路径；`/api/v1/messages` 保留 `/api`；`/claude/v1/messages` 作为完整 endpoint 后缀会先被剥离，自愈 base 最终为 `/v1/messages`；`/v1/messages` 与 `/v1/chat/completions` 自愈不重复）。回归：`build_target_url_strips_full_endpoint_suffixes_from_base_path`。
+- Gemini Native URL 归一化（`runtime/routes.rs::resolve_gemini_native_url()`）：模型 id 经 `normalize_gemini_model_id()` 剥一个前导 `/` 再剥一个 `models/`（`//models/...` 只剥一层）；base path 经 `normalize_gemini_base_path()` 去掉尾部 `/`，去掉根级或 OpenAI 兼容后缀（`/v1beta/openai/chat/completions`、`/v1/openai/chat/completions`、`/v1beta/openai/responses`、`/v1/openai/responses`、`/openai/chat/completions`、`/openai/responses`、`/v1beta/openai`、`/v1/openai`、`/openai`、`/v1beta/models`、`/v1/models`、`/v1alpha/models`、`/models`、`/v1beta`、`/v1alpha`、`/v1`），或在 `/v1beta/models/`、`/v1/models/`、`/v1alpha/models/`、`/models/` 首次出现处截断，只保留自定义代理前缀（如 `/google/v1beta/openai/chat/completions` → `/google`；`/custom/path` 不变）。重建 canonical `/{api_version}/models/{model}:{generateContent|streamGenerateContent}`（api_version 空回退 `v1beta`），streaming 默认补 `alt=sse`（extra query 或 base URL 自带任意大小写 `alt` 参数时均不重复），合并 base 与 endpoint/extra query，删 fragment。`is_full_url=true` 时先经 `should_normalize_gemini_full_url()` 判断：空路径或 `/`、结构化 `/models/<模型>:generateContent|:streamGenerateContent`（含 relay host）、OpenAI 兼容 chat/responses endpoint，以及 Google host（`generativelanguage.googleapis.com`、`aiplatform.googleapis.com`、`*-aiplatform.googleapis.com`）上的 `/v1beta`、`/v1beta/models`、`/v1beta/openai`、`/v1`、`/v1/models`、`/models`、`/v1/openai`、`/openai` 才归一化；Vertex publisher 路径（`/projects/.../locations/.../publishers/google/models/*:action`）与不透明 relay 路径（如 `/custom/generate-content`、`/custom/models/invoke`、`/custom/v1`、lookalike host `aiplatform.example.com/v1`）原样保留配置 path，仅合并 query（streaming 追加 `alt=sse`，base URL 已有 `alt` 时同样不重复）。回归：`normalize_gemini_model_id_cases`、`normalize_gemini_base_path_cases`、`should_normalize_gemini_full_url_cases`、`resolve_gemini_native_url_builds_and_normalizes_endpoints`、`resolve_gemini_native_url_preserves_opaque_and_vertex_full_urls`，以及 `gemini_native_resolver_normalizes_model_and_structured_full_url`。
 - 插件 provider（`plugin_provider.is_some()` 且未命中 `is_full_url` / `custom_path`）：遵循 OpenCode / AI SDK / Magpie 基址契约，插件声明的 `base_url` 已是最终 API 根（如 WorkBuddy `https://copilot.tencent.com/v2`、`https://copilot.tencent.com/v1`，或 `https://api.githubcopilot.com`）；转发前剥离前导 `/v1`（Gemini target 额外剥离 `/v1beta` / `/v1alpha` / `/v1`）后直接拼到 `base_url` 之后，不再追加额外版本段，query 沿用 `converted_route_query` / 原始 query，并保留合并 `base_url` 自带 query。`build_plugin_target_url` 若发现 `base_url` path 已以待拼接的 `relative_path` 结尾（大小写不敏感、带 `/` 边界，例如 `magpie-bohr` 的 `.../chat/completions?tag=...`），不再重复追加该后缀，并继续合并 `base_url` query 与请求 query；仅共享前缀（如 base 止于 `/v1`、后缀 `/responses`）仍正常追加。回归：`build_target_url_dedups_generic_api_version_segments`、`plugin_provider_target_url_follows_the_ai_sdk_base_url_contract`、`plugin_provider_gemini_target_url_strips_the_version_segment`、`plugin_provider_target_url_handles_base_boundaries_and_queries`、`plugin_provider_cross_protocol_targets_match_the_base_url_contract`、`plugin_target_url_does_not_duplicate_an_existing_endpoint_suffix`、`join_connectivity_url_dedups_generic_api_version_segments`、`join_probe_url_dedups_generic_api_version_segments`。
 - 插件直连 models 路由：`GET /plugin/<id>/v1/models` 与 `/v1beta/models` 只读 `PluginProviderRow`（`list_plugin_provider_rows` + `find_plugin_provider_row`），不依赖 `base_url`、不做端点解析，也不启动 Bun（回归 `plugin_model_catalog_ignores_an_empty_provider_api_base`）。推理请求的端点由 `resolve_plugin_provider_endpoint_for_account` 解析，优先采纳已启用且已登录账号的 `loader.baseURL`（宿主 `load` RPC），再依次回退 `model.url` → `row.api` → `loader.has_fetch` 占位 `https://plugin.invalid`；非 HTTP(S) 自定义 scheme 的静态 URL（如 `agy://local`）仅在插件提供 `loader.fetch` 时采用，未登录时按无静态基址报 `is not signed in and declares no static API base URL`，已登录但无 `fetch` 报 `declares non-HTTP base URL ... without a plugin fetch handler`；仅当存在已启用且已登录账号且静态基址为空、宿主已运行、或对应 `row.spec` 是已启用安装插件时才询问宿主。回归：`loader_base_url_wins_over_model_url_and_provider_api`、`anthropic_loader_base_gets_v1_when_the_model_url_does`、`empty_base_errors_distinguish_missing_sign_in`、`non_http_model_url_requires_sign_in_or_custom_fetch`、`cold_start_static_provider_with_uninstalled_spec_stays_on_the_static_base`、`only_enabled_installed_plugins_trigger_the_loader_rpc`、`disabled_accounts_never_supply_a_loader_base_url`。
 
@@ -1315,6 +1433,23 @@ single/failover 模式下，网关总开关与 provider 的原始 `supports_webs
 - 本地 HTTP 隐私错误按入站协议格式化：OpenAI `error.message/type/code`、Anthropic 顶层 `type:error`、Gemini 数字 code/status；非法 JSON、请求签名拒绝和响应还原失败都保持客户端可解析的 envelope。
 - 完全关闭后的新请求沿用既有兼容链路；旧上游历史不会被改写。引用过期映射或其它 provider 的 `previous_response_id` 需要新建会话。
 - 回归包括 `privacy/tests.rs`、`runtime/websocket/privacy_tests.rs`、`runtime/websocket/privacy_matrix_tests.rs`：七入口 × 四种目标协议 × 开关两态 × JSON/SSE/HTTP 强制 SSE 聚合，以及本节 Ollama、legacy completion、协议错误和开启保护后的 single/failover WS 426→HTTP 往返。
+
+### 7.3 本地监听安全边界：浏览器来源守卫与自环检测
+
+本地网关入站与出站 URL 校验共用 `to_canonical()` 归一 IPv4-mapped IPv6 地址（`::ffff:127.0.0.1` 视为 loopback）。
+
+浏览器来源守卫（`runtime.rs::check_local_browser_guard()`，入站请求路由前执行）：
+
+- `/health` 豁免。
+- 任一请求头为非空 `Origin` 时返回 403 `browser_origin_rejected`；`Sec-Fetch-Site` 值为 `cross-site`（去空白、大小写不敏感）同样返回 403 并记录 `error_category = "browser_origin_rejected"`。不检查 `User-Agent`，不依赖同源/同 host 判断。
+- `Host` 校验：`is_allowed_gateway_host()` 放行合法 IP 字面量、`localhost`/`*.localhost`/`*.local`/`*.internal` 和配置的 `configured_host`；仅在监听地址确实是 loopback 时拒绝其余公网域名。`is_loopback_listener = listen_addr.is_none_or(|addr| addr.ip().to_canonical().is_loopback())`，因此绑定 `0.0.0.0`（通配监听，`is_loopback()` 为 false）时接受公网/反向代理 `Host`，保留 split-port 反向代理部署；没有"对端必须同 host"的 peer 限制。纯 IPv4-mapped loopback（`[::ffff:127.0.0.1]`）经 `to_canonical()` 判为 loopback 并拒绝公网 `Host`。回归：`browser_guard_treats_ipv4_mapped_loopback_as_loopback_and_keeps_wildcard_public_hosts`。
+
+自环检测（`self_loop.rs`，避免 provider base URL 指向网关自身形成递归请求）：
+
+- `is_listener_address(target, listener)`：两侧先 `to_canonical()`；相等为真；loopback listener 匹配 loopback 或 unspecified target；unspecified listener（如 `0.0.0.0`）匹配 loopback、unspecified 或可本地绑定的接口地址（`UdpSocket::bind((target, 0)).is_ok()`）；其它为假。
+- `url_matches_listener(url, listen_addr)`：端口必须等于监听端口；`localhost` / `*.localhost` 匹配 canonical loopback 或 unspecified listener；IP 字面量走 `is_listener_address`；域名同步阶段不判自环。
+- `ensure_url_not_self_loopback_async()`：先跑同步守卫；端口不同直接放行且不做 DNS；空白 host、IP 字面量、`localhost`/`*.localhost` 不再解析；同端口域名才异步 `tokio::net::lookup_host((host, listen_port))`，任一解析地址命中 listener 即返回 `self_loopback_error(listen_addr)`——错误消息只暴露监听端口，不回显 URL、host 或 key。`/plugin/<id>` 路由的本地自引用豁免仍只在提取 helper 中按 listener 地址/端口/路径前缀判定，不扩大到普通 provider URL。
+- 回归：`matches_ipv4_mapped_addresses_and_wildcard_listener_interface_ips`、`async_guard_checks_dns_aliases_only_for_matching_ports`、`ensure_not_self_loopback_blocks_listener_and_allows_other_ports`。
 
 ## 8. 维护流程
 

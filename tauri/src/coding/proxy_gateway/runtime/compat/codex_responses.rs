@@ -42,7 +42,8 @@ use serde_json::{json, Map, Value};
 use super::super::http_io::DebugBodyStream;
 use super::provider_kind::ProviderBodyCompat;
 use crate::coding::proxy_gateway::transformer::{
-    append_utf8_safe, strip_sse_field, MAX_SSE_EVENT_BYTES,
+    append_utf8_safe, find_sse_block_delimiter_str, split_first_sse_line, split_sse_lines,
+    strip_sse_field, MAX_SSE_EVENT_BYTES,
 };
 use crate::coding::proxy_gateway::usage_parser::flattened_flush_boundary;
 
@@ -650,14 +651,25 @@ impl<'de, 'a> Visitor<'de> for DedupVisitor<'a> {
 pub(super) fn take_sse_block_preserving_delimiter(
     buffer: &mut String,
 ) -> Option<(String, &'static str)> {
-    const DELIMITERS: [&str; 4] = ["\r\n\r\n", "\n\n", "\r\n\n", "\n\r\n"];
-    let (idx, delimiter) = DELIMITERS
-        .into_iter()
-        .filter_map(|delim| buffer.find(delim).map(|pos| (pos, delim)))
-        .min_by_key(|(pos, _)| *pos)?;
-    let block = buffer[..idx].to_string();
-    buffer.replace_range(..idx + delimiter.len(), "");
+    let (block_end, next_start) = find_sse_block_delimiter_str(buffer, false)?;
+    let delimiter = static_sse_delimiter(&buffer[block_end..next_start]);
+    let block = buffer[..block_end].to_string();
+    buffer.replace_range(..next_start, "");
     Some((block, delimiter))
+}
+
+fn static_sse_delimiter(delimiter: &str) -> &'static str {
+    match delimiter {
+        "\n\n" => "\n\n",
+        "\r\n\r\n" => "\r\n\r\n",
+        "\r\n\n" => "\r\n\n",
+        "\n\r\n" => "\n\r\n",
+        "\n\r" => "\n\r",
+        "\r\n\r" => "\r\n\r",
+        "\r\r\n" => "\r\r\n",
+        "\r\r" => "\r\r",
+        _ => "\n\n",
+    }
 }
 
 pub(super) fn rewrite_sse_block_data_preserving_framing(
@@ -669,16 +681,7 @@ pub(super) fn rewrite_sse_block_data_preserving_framing(
     let mut wrote_data = false;
     let mut rest = block;
     while !rest.is_empty() {
-        let (line, ending, next) = match rest.find('\n') {
-            Some(pos) => {
-                if pos > 0 && rest.as_bytes()[pos - 1] == b'\r' {
-                    (&rest[..pos - 1], "\r\n", &rest[pos + 1..])
-                } else {
-                    (&rest[..pos], "\n", &rest[pos + 1..])
-                }
-            }
-            None => (rest, "", ""),
-        };
+        let (line, ending, next) = split_first_sse_line(rest);
         if strip_sse_field(line, "data").is_some() {
             if !wrote_data {
                 out.push_str("data: ");
@@ -705,7 +708,7 @@ pub(super) fn rewrite_sse_block_data_preserving_framing(
 /// line without `\n`), NOT when a normal `data: {...}` chunk is merely waiting
 /// for its trailing `\n\n`.
 pub(crate) fn is_degenerate_flattened_sse_line(buffer: &str) -> bool {
-    if buffer.is_empty() || buffer.contains('\n') {
+    if buffer.is_empty() || buffer.contains('\n') || buffer.contains('\r') {
         return false;
     }
     if buffer.contains("event:") && buffer.contains("data:") {
@@ -738,7 +741,7 @@ struct LateArgsBlock {
 impl LateArgsBlock {
     fn parse(raw: &str, delimiter: &'static str) -> Self {
         let mut data_parts = Vec::new();
-        for line in raw.lines() {
+        for line in split_sse_lines(raw) {
             if let Some(data) = strip_sse_field(line, "data") {
                 data_parts.push(data);
             }
@@ -1201,7 +1204,7 @@ fn wrap_late_arguments_repair_sse_stream_with_limit(
                             take_sse_block_preserving_delimiter(&mut state.buffer)
                         {
                             if block.trim().is_empty()
-                                || block.lines().all(|line| {
+                                || split_sse_lines(&block).into_iter().all(|line| {
                                     let trimmed = line.trim();
                                     trimmed.is_empty() || trimmed.starts_with(':')
                                 })
@@ -1622,6 +1625,53 @@ mod tests {
             text.contains(r#"\"path\":\"README.md\""#),
             "flushed done events must contain backfilled arguments: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn late_arguments_repair_handles_bare_cr_events_with_double_cr_delimiters() {
+        let block = |event: &str, payload: Value| format!("event: {event}\rdata: {payload}\r\r");
+        let sse = [
+            block(
+                "response.function_call_arguments.done",
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":""}),
+            ),
+            block(
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read","arguments":""}}),
+            ),
+            block(
+                "response.function_call_arguments.delta",
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\":\"README.md\"}"}),
+            ),
+            block(
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":"resp_cr","status":"completed","output":[]}}),
+            ),
+        ]
+        .concat();
+        let split = sse.find("\r\r").expect("delimiter") + 1;
+        let input = Box::pin(stream::iter(vec![
+            Ok(sse.as_bytes()[..split].to_vec()),
+            Ok(sse.as_bytes()[split..].to_vec()),
+        ]));
+        let mut wrapped = wrap_late_arguments_repair_sse_stream(input);
+        let mut out = Vec::new();
+        while let Some(chunk) = wrapped.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        let text = String::from_utf8(out).unwrap();
+        let done_pos = text.find("response.function_call_arguments.done").unwrap();
+        let delta_pos = text.find("response.function_call_arguments.delta").unwrap();
+        assert!(
+            delta_pos < done_pos,
+            "delta must precede flushed done events: {text:?}"
+        );
+        assert!(
+            text.contains(r#"\"path\":\"README.md\""#),
+            "flushed done events must contain backfilled arguments: {text:?}"
+        );
+        assert!(text.contains("\r\r"), "double-CR delimiter must be preserved: {text:?}");
+        assert!(!text.contains('\n'), "bare-CR framing must stay newline-free: {text:?}");
     }
 
     #[tokio::test]

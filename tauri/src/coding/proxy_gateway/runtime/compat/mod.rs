@@ -1,9 +1,12 @@
 pub(super) mod anthropic_response_model;
+pub(super) mod classifier_guard;
 pub(super) mod codex_aux_response;
 pub(super) mod codex_aux_task;
 pub(super) mod codex_remote_compaction;
 pub(super) mod codex_responses;
 pub(super) mod codex_responses_compact;
+pub(super) mod copilot_responses;
 pub(super) mod gemini_chat_schema;
+pub(super) mod grok_responses;
 pub(super) mod provider_kind;
 pub(super) mod xai_responses;

@@ -6674,7 +6674,8 @@ fn chat_stream_tool_call_uses_synthetic_id_only_at_eof_without_real_id() {
         .expect("responses tool item added");
     assert_eq!(added["item"]["call_id"], "call_0");
     assert_eq!(added["item"]["name"], "lookup");
-    assert_eq!(occurrence_count(&output, "event: response.completed"), 1);
+    assert_eq!(occurrence_count(&output, "event: response.incomplete"), 1);
+    assert_eq!(occurrence_count(&output, "event: response.completed"), 0);
 }
 
 #[test]
@@ -15659,23 +15660,30 @@ fn anthropic_plain_text_document_converts_to_chat_responses_and_gemini() {
         source,
     )
     .unwrap();
-    let gemini_user_texts = gemini["contents"][0]["parts"]
+    let gemini_user_parts = gemini["contents"][0]["parts"]
         .as_array()
-        .expect("gemini user content parts")
+        .expect("gemini user content parts");
+    let gemini_user_texts = gemini_user_parts
         .iter()
-        .map(|part| part["text"].as_str().expect("gemini text part"))
+        .filter_map(|part| part["text"].as_str())
         .collect::<Vec<_>>();
     assert_eq!(
         gemini_user_texts,
         [titled, filename_titled, "Read the log."]
     );
     assert_eq!(
+        gemini_user_parts[2]["inlineData"]["mimeType"],
+        "application/pdf"
+    );
+    assert_eq!(gemini_user_parts[2]["inlineData"]["data"], "JVBERi0xLjQK");
+    assert_eq!(
+        gemini_user_parts[3]["fileData"]["fileUri"],
+        "https://example.com/manual.pdf"
+    );
+    assert_eq!(
         gemini["contents"][2]["parts"][0]["functionResponse"]["response"]["result"],
         untitled
     );
-    let gemini_text = gemini.to_string();
-    assert!(!gemini_text.contains("JVBERi0xLjQK"));
-    assert!(!gemini_text.contains("manual.pdf"));
 }
 
 #[test]
@@ -15870,4 +15878,2461 @@ fn deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_repl
     assert_eq!(replay["input"][1]["call_id"], "call_lookup");
     assert_eq!(replay["input"][2]["type"], "function_call_output");
     assert_eq!(replay["input"][2]["output"], "lookup result");
+}
+
+#[test]
+fn chat_response_missing_or_blank_finish_reason_uses_tool_use_for_anthropic() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages);
+    for finish_reason in [Value::Null, json!("   ")] {
+        let mut body = json!({
+            "id": "chat_finish_fallback",
+            "model": "claude-sonnet-4-5",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "checking",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"}
+                    }]
+                }
+            }]
+        });
+        if !finish_reason.is_null() {
+            body["choices"][0]["finish_reason"] = finish_reason;
+        }
+        let anthropic = convert_response_value(route, body).unwrap();
+        assert_eq!(anthropic["stop_reason"], "tool_use");
+    }
+
+    let no_tool = convert_response_value(
+        route,
+        json!({
+            "id": "chat_no_tool",
+            "model": "claude-sonnet-4-5",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hello"}
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(no_tool["stop_reason"], "end_turn");
+
+    let explicit_stop = convert_response_value(
+        route,
+        json!({
+            "id": "chat_explicit_stop",
+            "model": "claude-sonnet-4-5",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "hello",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(explicit_stop["stop_reason"], "end_turn");
+
+    let explicit_length = convert_response_value(
+        route,
+        json!({
+            "id": "chat_explicit_length",
+            "model": "claude-sonnet-4-5",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "partial"},
+                "finish_reason": "length"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(explicit_length["stop_reason"], "max_tokens");
+}
+
+#[test]
+fn chat_output_text_refusal_parts_and_top_level_refusal_become_anthropic_text() {
+    let anthropic = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "id": "chat_refusal",
+            "model": "claude-sonnet-4-5",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "visible answer"},
+                        {"type": "refusal", "refusal": "cannot comply"}
+                    ],
+                    "refusal": "top level refusal"
+                },
+                "finish_reason": "content_filter"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(anthropic["content"][0]["type"], "text");
+    assert_eq!(anthropic["content"][0]["text"], "visible answer");
+    assert_eq!(anthropic["content"][1]["type"], "text");
+    assert_eq!(
+        anthropic["content"][1]["text"],
+        "cannot comply\ntop level refusal"
+    );
+    assert_eq!(anthropic["stop_reason"], "refusal");
+}
+
+#[test]
+fn clinepass_chat_envelope_unwraps_for_non_stream_response_conversion() {
+    let envelope = json!({
+        "success": true,
+        "id": "outer_response_id",
+        "choices": null,
+        "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+        "data": {
+            "id": "inner_response_id",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hello"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+        }
+    });
+    let responses = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        envelope.clone(),
+    )
+    .unwrap();
+    assert_eq!(responses["id"], "outer_response_id");
+    assert_eq!(responses["model"], "model-a");
+    assert_eq!(responses["output"][0]["content"][0]["text"], "hello");
+    assert_eq!(responses["usage"]["input_tokens"], 9);
+    assert_eq!(responses["usage"]["output_tokens"], 2);
+
+    let anthropic = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        envelope,
+    )
+    .unwrap();
+    assert_eq!(anthropic["content"][0]["text"], "hello");
+    assert_eq!(anthropic["usage"]["input_tokens"], 9);
+    assert_eq!(anthropic["usage"]["output_tokens"], 2);
+}
+
+#[test]
+fn chat_stream_inline_think_emits_safe_reasoning_delta_before_close_and_preserves_indentation() {
+    let mut kernel = StreamKernel::new(ConversionRoute::new(
+        AiProtocol::OpenAiChat,
+        AiProtocol::OpenAiResponses,
+    ));
+    push_stream_chunk(
+        &mut kernel,
+        "data: {\"id\":\"chat_think\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+    );
+    let first = push_stream_chunk(
+        &mut kernel,
+        "data: {\"id\":\"chat_think\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>line one\"}}]}\n\n",
+    );
+    let first_values = sse_data_values(&first);
+    assert!(
+        first_values.iter().any(|value| {
+            value["type"] == "response.reasoning_summary_text.delta"
+                && value["delta"] == "line one"
+        }),
+        "safe reasoning delta must stream before the close tag arrives: {first}"
+    );
+    assert!(!first_values
+        .iter()
+        .any(|value| value["type"] == "response.output_text.delta"));
+
+    let partial_close = push_stream_chunk(
+        &mut kernel,
+        "data: {\"id\":\"chat_think\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"</think\"}}]}\n\n",
+    );
+    let partial_values = sse_data_values(&partial_close);
+    assert!(!partial_values.iter().any(|value| {
+        value["type"] == "response.reasoning_summary_text.delta"
+            || value["type"] == "response.output_text.delta"
+    }));
+
+    let mut output = String::new();
+    output.push_str(&first);
+    output.push_str(&partial_close);
+    output.push_str(&push_stream_chunk(
+        &mut kernel,
+        "data: {\"id\":\"chat_think\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\">\\n    answer\\n  indented code\"},\"finish_reason\":\"stop\"}]}\n\n",
+    ));
+    output.push_str(&finish_stream(&mut kernel));
+    let (content, reasoning) = responses_stream_text_and_reasoning(&output);
+    assert_eq!(reasoning, "line one");
+    assert_eq!(content, "    answer\n  indented code");
+    assert!(!output.contains("<think>"));
+    assert!(!output.contains("</think"));
+}
+
+#[test]
+fn responses_orphan_tool_output_downgrades_to_user_without_any_assistant_tool_call() {
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        json!({
+            "model": "model-a",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "function_call_output", "call_id": "call_orphan", "output": "orphan result"}
+            ]
+        }),
+    )
+    .unwrap();
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["role"], "user");
+    let content = messages[1]["content"].as_str().unwrap();
+    assert!(content.contains("call_orphan"), "content={content}");
+    assert!(content.contains("orphan result"), "content={content}");
+}
+
+#[test]
+fn chat_preserve_invalid_tool_calls_folds_malformed_history_and_is_idempotent() {
+    let mut messages = vec![
+        json!({"role": "system", "content": "system prompt"}),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "prefix"}],
+            "reasoning_content": "analysis",
+            "tool_calls": [
+                {
+                    "id": "bad_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "not-json"}
+                },
+                {
+                    "id": "good_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"q\":\"ok\"}"}
+                },
+                {
+                    "id": "empty_1",
+                    "type": "function",
+                    "function": {"name": "empty_args", "arguments": ""}
+                }
+            ]
+        }),
+        json!({"role": "tool", "tool_call_id": "bad_1", "content": "bad result"}),
+        json!({"role": "tool", "tool_call_id": "good_1", "content": "good result"}),
+        json!({"role": "tool", "tool_call_id": "empty_1", "content": "empty result"}),
+    ];
+    let recovered = crate::coding::proxy_gateway::transformer::openai::chat::preserve_invalid_tool_calls_as_text(
+        &mut messages,
+    );
+    assert_eq!(recovered, 1);
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["reasoning_content"], "analysis");
+    let tool_calls = messages[1]["tool_calls"].as_array().unwrap();
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_calls[0]["id"], "good_1");
+    assert_eq!(tool_calls[1]["id"], "empty_1");
+    let content_parts = messages[1]["content"].as_array().unwrap();
+    assert_eq!(content_parts.len(), 3);
+    assert_eq!(content_parts[0]["text"], "prefix");
+    let note = content_parts[1]["text"].as_str().unwrap();
+    assert!(note.contains("Historical tool call with invalid arguments"));
+    assert!(note.contains("bad_1"));
+    assert!(note.contains("not-json"));
+    let result_context = content_parts[2]["text"].as_str().unwrap();
+    assert!(result_context.contains("Historical tool result for invalid call bad_1"));
+    assert!(result_context.contains("bad result"));
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(messages[3]["role"], "tool");
+
+    let before_second_pass = serde_json::to_vec(&messages).unwrap();
+    let recovered_again = crate::coding::proxy_gateway::transformer::openai::chat::preserve_invalid_tool_calls_as_text(
+        &mut messages,
+    );
+    assert_eq!(recovered_again, 0);
+    assert_eq!(serde_json::to_vec(&messages).unwrap(), before_second_pass);
+}
+
+#[test]
+fn chat_preserve_invalid_tool_calls_reused_call_id_belongs_to_valid_call() {
+    let mut messages = vec![
+        json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "reuse_id",
+                "type": "function",
+                "function": {"name": "first", "arguments": "{\"broken\""}
+            }]
+        }),
+        json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "reuse_id",
+                "type": "function",
+                "function": {"name": "second", "arguments": "{}"}
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": "reuse_id", "content": "result for second"}),
+    ];
+    let recovered = crate::coding::proxy_gateway::transformer::openai::chat::preserve_invalid_tool_calls_as_text(
+        &mut messages,
+    );
+    assert_eq!(recovered, 1);
+    assert!(messages[0].get("tool_calls").is_none());
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Historical tool call with invalid arguments"));
+    assert_eq!(messages[1]["tool_calls"][0]["function"]["name"], "second");
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(messages[2]["tool_call_id"], "reuse_id");
+    assert_eq!(messages[2]["content"], "result for second");
+}
+
+#[test]
+fn responses_invalid_tool_arguments_fold_into_chat_text_history() {
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        json!({
+            "model": "model-a",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {
+                    "type": "function_call",
+                    "call_id": "bad_call",
+                    "name": "lookup",
+                    "arguments": "not-json"
+                },
+                {"type": "function_call_output", "call_id": "bad_call", "output": "tool output"}
+            ]
+        }),
+    )
+    .unwrap();
+    let messages = chat["messages"].as_array().unwrap();
+    assert!(messages.iter().all(|message| message["role"] != "tool"));
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant history message");
+    let content = assistant["content"].as_str().unwrap();
+    assert!(content.contains("Historical tool call with invalid arguments"));
+    assert!(content.contains("bad_call"));
+    assert!(content.contains("Historical tool result for invalid call bad_call"));
+}
+
+#[test]
+fn chat_and_responses_tool_schemas_strip_uri_format_without_touching_literals() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "home": {"type": "string", "format": "uri"},
+            "when": {"type": "string", "format": "date-time"},
+            "nested": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"x": {"type": "string"}}
+            },
+            "nullRequiredClosed": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": null,
+                "properties": {"y": {"type": "string"}}
+            }
+        },
+        "additionalProperties": false,
+        "default": {"format": "uri"},
+        "examples": [{"format": "uri"}],
+        "allOf": [{"properties": {"ref": {"type": "string", "format": "uri"}}}]
+    });
+
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        json!({
+            "model": "model-a",
+            "input": "hi",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": schema.clone()
+            }]
+        }),
+    )
+    .unwrap();
+    let chat_params = &chat["tools"][0]["function"]["parameters"];
+    assert!(chat_params["properties"]["home"].get("format").is_none());
+    assert_eq!(chat_params["properties"]["when"]["format"], "date-time");
+    assert_eq!(chat_params["properties"]["nested"]["required"], json!([]));
+    assert_eq!(
+        chat_params["properties"]["nullRequiredClosed"]["required"],
+        json!([])
+    );
+    assert_eq!(chat_params["required"], json!([]));
+    assert_eq!(chat_params["default"]["format"], "uri");
+    assert_eq!(chat_params["examples"][0]["format"], "uri");
+    assert!(chat_params["allOf"][0]["properties"]["ref"]
+        .get("format")
+        .is_none());
+
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "model-a",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": schema.clone()}
+            }]
+        }),
+    )
+    .unwrap();
+    let responses_params = &responses["tools"][0]["parameters"];
+    assert!(responses_params["properties"]["home"]
+        .get("format")
+        .is_none());
+    assert_eq!(responses_params["properties"]["when"]["format"], "date-time");
+    assert!(responses_params["properties"]["nested"]
+        .get("required")
+        .is_none());
+    assert_eq!(responses_params["default"]["format"], "uri");
+
+    let anthropic = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": schema}
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        anthropic["tools"][0]["input_schema"]["properties"]["home"]["format"],
+        "uri"
+    );
+}
+
+fn chat_stream_text_and_reasoning(output: &str) -> (String, String) {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    for value in sse_data_values(output) {
+        let Some(delta) = value.pointer("/choices/0/delta") else {
+            continue;
+        };
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            content.push_str(text);
+        }
+        if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str) {
+            reasoning.push_str(text);
+        }
+    }
+    (content, reasoning)
+}
+
+#[test]
+fn chat_stream_to_responses_stamps_monotonic_sequence_numbers_and_resets_per_stream() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+    let input = [
+        r#"data: {"id":"chat_seq","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+        r#"data: {"id":"chat_seq","model":"model-a","choices":[{"index":0,"delta":{"content":"hi"}}]}
+
+"#,
+        r#"data: {"id":"chat_seq","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+        "data: [DONE]\n\n",
+    ]
+    .concat();
+    let first = collect_stream(route, input.clone());
+    let values = sse_data_values(&first);
+    assert!(!values.is_empty());
+    for (index, value) in values.iter().enumerate() {
+        assert_eq!(
+            value["sequence_number"],
+            json!(index as u64),
+            "unexpected sequence_number on {value}"
+        );
+    }
+    assert!(first.contains("event: response.created"));
+    assert!(first.contains("event: response.completed"));
+
+    let second = collect_stream(route, input);
+    let second_values = sse_data_values(&second);
+    assert_eq!(second_values[0]["sequence_number"], 0);
+    assert_eq!(
+        second_values.last().unwrap()["sequence_number"],
+        json!((second_values.len() - 1) as u64)
+    );
+}
+
+#[test]
+fn responses_identity_passthrough_does_not_inject_sequence_numbers() {
+    let input = [
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"model-a\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"model-a\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
+    ]
+    .concat();
+    let output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiResponses),
+        input.clone(),
+    );
+    assert_eq!(output, input);
+    assert!(!output.contains("sequence_number"));
+}
+
+#[test]
+fn chat_stream_error_code_maps_rate_limit_for_responses_only() {
+    let rate_limit =
+        "data: {\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"}}\n\n".to_string();
+    let responses = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        rate_limit.clone(),
+    );
+    let values = sse_data_values(&responses);
+    let error_event = values
+        .iter()
+        .find(|value| value["type"] == "error")
+        .expect("responses error event");
+    assert_eq!(error_event["code"], "rate_limit_exceeded");
+    assert_eq!(error_event["message"], "slow down");
+    assert_eq!(error_event["sequence_number"], 0);
+
+    let anthropic = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        rate_limit,
+    );
+    let anthropic_values = sse_data_values(&anthropic);
+    let anthropic_error = anthropic_values
+        .iter()
+        .find(|value| value["type"] == "error")
+        .expect("anthropic error event");
+    assert_eq!(anthropic_error["error"]["type"], "rate_limit_error");
+
+    let explicit = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        "data: {\"error\":{\"message\":\"quota\",\"type\":\"rate_limit_error\",\"code\":\"429\"}}\n\n"
+            .to_string(),
+    );
+    let explicit_values = sse_data_values(&explicit);
+    let explicit_error = explicit_values
+        .iter()
+        .find(|value| value["type"] == "error")
+        .expect("explicit error event");
+    assert_eq!(explicit_error["code"], "429");
+}
+
+#[test]
+fn chat_stream_to_responses_marks_message_phase_for_commentary_and_final_answer() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+    let progress_with_tool = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_phase_tool","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_phase_tool","model":"model-a","choices":[{"index":0,"delta":{"content":"Checking files."}}]}
+
+"#,
+            r#"data: {"id":"chat_phase_tool","model":"model-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    let values = sse_data_values(&progress_with_tool);
+    let message_added = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.added"
+                && value.pointer("/item/type") == Some(&json!("message"))
+        })
+        .expect("message added");
+    assert!(message_added["item"].get("phase").is_none());
+    let message_done = values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done"
+                && value.pointer("/item/type") == Some(&json!("message"))
+        })
+        .expect("message done");
+    assert_eq!(message_done["item"]["phase"], "commentary");
+    let completed = values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("response completed");
+    let completed_message = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .expect("completed message item");
+    assert_eq!(completed_message["phase"], "commentary");
+
+    let plain_stop = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_phase_stop","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_phase_stop","model":"model-a","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    let stop_values = sse_data_values(&plain_stop);
+    let stop_done = stop_values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done"
+                && value.pointer("/item/type") == Some(&json!("message"))
+        })
+        .expect("message done");
+    assert_eq!(stop_done["item"]["phase"], "final_answer");
+    let stop_completed = stop_values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("response completed");
+    assert_eq!(
+        stop_completed["response"]["output"][0]["phase"],
+        "final_answer"
+    );
+
+    let truncated = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_phase_length","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_phase_length","model":"model-a","choices":[{"index":0,"delta":{"content":"Partial"},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    let truncated_values = sse_data_values(&truncated);
+    assert!(truncated_values.iter().all(|value| {
+        value
+            .get("phase")
+            .is_none()
+            && value.pointer("/item/phase").is_none()
+            && value
+                .pointer("/response/output")
+                .and_then(Value::as_array)
+                .is_none_or(|items| items.iter().all(|item| item.get("phase").is_none()))
+    }));
+    assert!(truncated.contains("event: response.incomplete"));
+
+    let tool_then_text = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_phase_after_tool","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_phase_after_tool","model":"model-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}
+
+"#,
+            r#"data: {"id":"chat_phase_after_tool","model":"model-a","choices":[{"index":0,"delta":{"content":"All done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    let after_tool_values = sse_data_values(&tool_then_text);
+    let after_tool_done = after_tool_values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done"
+                && value.pointer("/item/type") == Some(&json!("message"))
+        })
+        .expect("message after tool done");
+    assert_eq!(after_tool_done["item"]["phase"], "commentary");
+
+    let anthropic_stream = collect_stream(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ]
+        .concat(),
+    );
+    assert!(!anthropic_stream.contains("\"phase\""));
+}
+
+#[test]
+fn chat_response_to_responses_marks_phase_only_for_non_truncated_chat_turns() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+    let commentary = convert_response_value(
+        route,
+        json!({
+            "id": "resp_phase_1",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "checking",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(commentary["output"][0]["type"], "message");
+    assert_eq!(commentary["output"][0]["phase"], "commentary");
+
+    let final_answer = convert_response_value(
+        route,
+        json!({
+            "id": "resp_phase_2",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "done"},
+                "finish_reason": "stop"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(final_answer["output"][0]["phase"], "final_answer");
+
+    let truncated = convert_response_value(
+        route,
+        json!({
+            "id": "resp_phase_3",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "partial"},
+                "finish_reason": "length"
+            }]
+        }),
+    )
+    .unwrap();
+    assert!(truncated["output"][0].get("phase").is_none());
+
+    let requests = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "model-a",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "again"}
+            ]
+        }),
+    )
+    .unwrap();
+    let assistant_input = requests["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message" && item["role"] == "assistant")
+        .expect("assistant input message");
+    assert!(assistant_input.get("phase").is_none());
+    assert!(assistant_input.get("status").is_none());
+}
+
+#[test]
+fn chat_response_to_responses_completes_reasoning_id_message_status_and_tool_reasoning_content() {
+    let response_id = "0123456789abcdef0123456789abcdef";
+    let responses = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        json!({
+            "id": response_id,
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "hello",
+                    "reasoning_content": "think step",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        }),
+    )
+    .unwrap();
+    let output = responses["output"].as_array().unwrap();
+    let reasoning = output
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+        .expect("reasoning item");
+    assert_eq!(reasoning["id"], format!("rs_{response_id}_0"));
+    assert_eq!(reasoning["status"], "completed");
+    let message = output
+        .iter()
+        .find(|item| item["type"] == "message")
+        .expect("message item");
+    assert_eq!(message["status"], "completed");
+    let tool = output
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("function call item");
+    assert_eq!(tool["reasoning_content"], "think step");
+}
+
+#[test]
+fn chat_response_to_responses_rejects_reasoning_only_and_blank_tool_name_turns() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+    let reasoning_only = convert_response_value(
+        route,
+        json!({
+            "id": "r1",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "thinking"
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+    );
+    assert!(matches!(
+        reasoning_only,
+        Err(ProtocolConversionError::Transform(message))
+            if message.contains("reasoning without any assistant message or tool call")
+    ));
+
+    let blank_tool = convert_response_value(
+        route,
+        json!({
+            "id": "r2",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "   ", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+    );
+    assert!(matches!(
+        blank_tool,
+        Err(ProtocolConversionError::Transform(message))
+            if message.contains("tool call(s) without a function name")
+    ));
+
+    let truncated_reasoning = convert_response_value(
+        route,
+        json!({
+            "id": "r3",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "thinking"
+                },
+                "finish_reason": "length"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(truncated_reasoning["status"], "incomplete");
+
+    let reasoning_with_text = convert_response_value(
+        route,
+        json!({
+            "id": "r4",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "answer",
+                    "reasoning_content": "thinking"
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(reasoning_with_text["status"], "completed");
+
+    let mixed_tools = convert_response_value(
+        route,
+        json!({
+            "id": "r5",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "bad",
+                            "type": "function",
+                            "function": {"name": " ", "arguments": "{}"}
+                        },
+                        {
+                            "id": "good",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"}
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+    )
+    .unwrap();
+    let tool_items = mixed_tools["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_items.len(), 1);
+    assert_eq!(tool_items[0]["name"], "lookup");
+
+    let refusal_only = convert_response_value(
+        route,
+        json!({
+            "id": "r6",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "thinking",
+                    "refusal": "cannot comply"
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(refusal_only["status"], "completed");
+}
+
+#[test]
+fn chat_stream_to_responses_fails_on_blank_tool_names_and_reasoning_only_turns() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+    let blank_tool = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_stream_dropped","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_stream_dropped","model":"model-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"   ","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    let blank_values = sse_data_values(&blank_tool);
+    let blank_failed = blank_values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("dropped tool response.failed");
+    assert_eq!(
+        blank_failed
+            .pointer("/response/error/code")
+            .and_then(Value::as_str),
+        Some("upstream_tool_call_dropped")
+    );
+    assert!(!blank_tool.contains("event: response.completed"));
+    assert!(!blank_tool.contains("response.output_item.added"));
+
+    let reasoning_only = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_stream_reasoning_only","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_stream_reasoning_only","model":"model-a","choices":[{"index":0,"delta":{"reasoning_content":"thinking"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    let reasoning_values = sse_data_values(&reasoning_only);
+    let reasoning_failed = reasoning_values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("reasoning-only response.failed");
+    assert_eq!(
+        reasoning_failed
+            .pointer("/response/error/code")
+            .and_then(Value::as_str),
+        Some("upstream_reasoning_only_turn")
+    );
+    assert!(!reasoning_only.contains("event: response.completed"));
+
+    let reasoning_with_text = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_stream_reasoning_text","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_stream_reasoning_text","model":"model-a","choices":[{"index":0,"delta":{"content":"<think>thinking</think>answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    assert!(reasoning_with_text.contains("event: response.completed"));
+    assert!(!reasoning_with_text.contains("event: response.failed"));
+
+    let reasoning_with_tool = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_stream_reasoning_tool","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_stream_reasoning_tool","model":"model-a","choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}
+
+"#,
+            r#"data: {"id":"chat_stream_reasoning_tool","model":"model-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+            "data: [DONE]\n\n",
+        ]
+        .concat(),
+    );
+    assert!(reasoning_with_tool.contains("event: response.completed"));
+    assert!(!reasoning_with_tool.contains("event: response.failed"));
+}
+
+#[test]
+fn chat_stream_to_responses_eof_without_finish_reason_marks_incomplete_or_failed_and_preserves_usage()
+{
+    let route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+    let incomplete = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_eof_text","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_eof_text","model":"model-a","choices":[{"index":0,"delta":{"content":"partial answer"}}]}
+
+"#,
+            r#"data: {"id":"chat_eof_text","model":"model-a","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+        ]
+        .concat(),
+    );
+    let incomplete_values = sse_data_values(&incomplete);
+    let incomplete_terminal = incomplete_values
+        .iter()
+        .find(|value| value["type"] == "response.incomplete")
+        .expect("response.incomplete at EOF");
+    assert_eq!(incomplete_terminal["response"]["status"], "incomplete");
+    assert_eq!(
+        incomplete_terminal["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(incomplete_terminal["response"]["usage"]["input_tokens"], 5);
+    assert_eq!(incomplete_terminal["response"]["usage"]["output_tokens"], 2);
+    assert!(!incomplete.contains("event: response.completed"));
+    assert!(incomplete.contains("partial answer"));
+
+    let reasoning_only = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_eof_reasoning","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_eof_reasoning","model":"model-a","choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}
+
+"#,
+            r#"data: {"id":"chat_eof_reasoning","model":"model-a","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}
+
+"#,
+        ]
+        .concat(),
+    );
+    let reasoning_values = sse_data_values(&reasoning_only);
+    let reasoning_failed = reasoning_values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("reasoning-only EOF failed");
+    assert_eq!(
+        reasoning_failed
+            .pointer("/response/error/code")
+            .and_then(Value::as_str),
+        Some("stream_truncated")
+    );
+    assert_eq!(
+        reasoning_failed.pointer("/response/usage/input_tokens"),
+        Some(&json!(5))
+    );
+    assert!(!reasoning_only.contains("event: response.incomplete"));
+    assert!(!reasoning_only.contains("event: response.completed"));
+
+    let no_output = collect_stream(
+        route,
+        r#"data: {"id":"chat_eof_empty","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#
+        .to_string(),
+    );
+    let no_output_values = sse_data_values(&no_output);
+    let no_output_failed = no_output_values
+        .iter()
+        .find(|value| value["type"] == "response.failed")
+        .expect("empty EOF failed");
+    assert_eq!(
+        no_output_failed
+            .pointer("/response/error/code")
+            .and_then(Value::as_str),
+        Some("stream_truncated")
+    );
+
+    let explicit_finish = collect_stream(
+        route,
+        [
+            r#"data: {"id":"chat_eof_explicit","model":"model-a","choices":[{"index":0,"delta":{"role":"assistant"}}]}
+
+"#,
+            r#"data: {"id":"chat_eof_explicit","model":"model-a","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}
+
+"#,
+        ]
+        .concat(),
+    );
+    assert!(explicit_finish.contains("event: response.completed"));
+    assert!(!explicit_finish.contains("event: response.incomplete"));
+    assert!(!explicit_finish.contains("event: response.failed"));
+}
+
+#[test]
+fn chat_tool_call_extra_content_roundtrips_through_responses_and_chat_paths() {
+    let extra_content = json!({"google": {"thought_signature": "sig-1"}});
+    let responses = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        json!({
+            "id": "chat_extra",
+            "model": "model-a",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "extra_content": extra_content.clone(),
+                            "function": {"name": "lookup", "arguments": "{}"}
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "extra_content": {},
+                            "function": {"name": "empty_extra", "arguments": "{}"}
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+    )
+    .unwrap();
+    let output_items = responses["output"].as_array().unwrap();
+    let first = output_items
+        .iter()
+        .find(|item| item["call_id"] == "call_1")
+        .expect("first function call");
+    assert_eq!(first["extra_content"], extra_content);
+    let second = output_items
+        .iter()
+        .find(|item| item["call_id"] == "call_2")
+        .expect("second function call");
+    assert!(second.get("extra_content").is_none());
+
+    let chat_request = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat),
+        json!({
+            "model": "model-a",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": "{}",
+                    "extra_content": extra_content.clone()
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        }),
+    )
+    .unwrap();
+    let chat_messages = chat_request["messages"].as_array().unwrap();
+    let assistant = chat_messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant message");
+    assert_eq!(assistant["tool_calls"][0]["extra_content"], extra_content);
+
+    let stream_extra = json!({"google": {"thought_signature": "sig-stream"}});
+    let stream_input = format!(
+        concat!(
+            "data: {{\"id\":\"chat_extra_stream\",\"model\":\"model-a\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}}}}]}}\n\n",
+            "data: {{\"id\":\"chat_extra_stream\",\"model\":\"model-a\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"extra_content\":{extra},\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}}}\n\n",
+            "data: [DONE]\n\n"
+        ),
+        extra = stream_extra
+    );
+    let streamed = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        stream_input,
+    );
+    let stream_values = sse_data_values(&streamed);
+    let added = stream_values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.added"
+                && value.pointer("/item/type") == Some(&json!("function_call"))
+        })
+        .expect("function call added");
+    assert!(added["item"].get("extra_content").is_none());
+    let done = stream_values
+        .iter()
+        .find(|value| {
+            value["type"] == "response.output_item.done"
+                && value.pointer("/item/type") == Some(&json!("function_call"))
+        })
+        .expect("function call done");
+    assert_eq!(done["item"]["extra_content"], stream_extra);
+    let completed = stream_values
+        .iter()
+        .find(|value| value["type"] == "response.completed")
+        .expect("response completed");
+    let completed_tool = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("completed tool item");
+    assert_eq!(completed_tool["extra_content"], stream_extra);
+}
+
+fn responses_event_frame(event_type: &str, payload: Value) -> String {
+    format!("event: {event_type}\ndata: {payload}\n\n")
+}
+
+fn responses_created_frame(id: &str) -> String {
+    responses_event_frame(
+        "response.created",
+        json!({
+            "type": "response.created",
+            "response": {"id": id, "model": "model-a"}
+        }),
+    )
+}
+
+fn responses_completed_frame(id: &str, output: Value) -> String {
+    responses_event_frame(
+        "response.completed",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": id,
+                "model": "model-a",
+                "status": "completed",
+                "output": output,
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            }
+        }),
+    )
+}
+
+#[test]
+fn responses_missing_text_suffix_is_recovered_from_done_and_terminal_events() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+
+    let done_only = [
+        responses_created_frame("resp_text_done"),
+        responses_event_frame(
+            "response.output_text.done",
+            json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_1",
+                "output_index": 1,
+                "content_index": 0,
+                "text": "hello"
+            }),
+        ),
+        responses_completed_frame(
+            "resp_text_done",
+            json!([{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hello"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (content, _) = chat_stream_text_and_reasoning(&collect_stream(route, done_only));
+    assert_eq!(content, "hello");
+
+    let content_part_done = [
+        responses_created_frame("resp_text_part"),
+        responses_event_frame(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_2",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "par"
+            }),
+        ),
+        responses_event_frame(
+            "response.content_part.done",
+            json!({
+                "type": "response.content_part.done",
+                "item_id": "msg_2",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "partial"}
+            }),
+        ),
+        responses_completed_frame(
+            "resp_text_part",
+            json!([{
+                "id": "msg_2",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "partial"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (content, _) = chat_stream_text_and_reasoning(&collect_stream(route, content_part_done));
+    assert_eq!(content, "partial");
+
+    let item_done = [
+        responses_created_frame("resp_text_item_done"),
+        responses_event_frame(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_3",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "late text"}]
+                }
+            }),
+        ),
+        responses_completed_frame(
+            "resp_text_item_done",
+            json!([{
+                "id": "msg_3",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late text"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (content, _) = chat_stream_text_and_reasoning(&collect_stream(route, item_done));
+    assert_eq!(content, "late text");
+
+    let string_content = [
+        responses_created_frame("resp_text_string"),
+        responses_event_frame(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_4",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "string only"
+                }
+            }),
+        ),
+        responses_completed_frame("resp_text_string", json!([])),
+    ]
+    .concat();
+    let (content, _) = chat_stream_text_and_reasoning(&collect_stream(route, string_content));
+    assert_eq!(content, "string only");
+
+    let terminal_only = [
+        responses_created_frame("resp_text_terminal"),
+        responses_completed_frame(
+            "resp_text_terminal",
+            json!([{
+                "id": "msg_5",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "terminal only"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (content, _) = chat_stream_text_and_reasoning(&collect_stream(route, terminal_only));
+    assert_eq!(content, "terminal only");
+}
+
+#[test]
+fn responses_missing_reasoning_suffix_is_recovered_from_done_and_terminal_events() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+
+    let summary_done = [
+        responses_created_frame("resp_reason_done"),
+        responses_event_frame(
+            "response.reasoning_summary_text.done",
+            json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": "rs_1",
+                "output_index": 0,
+                "summary_index": 0,
+                "text": "summary"
+            }),
+        ),
+        responses_completed_frame(
+            "resp_reason_done",
+            json!([{
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "summary"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (_, reasoning) = chat_stream_text_and_reasoning(&collect_stream(route, summary_done));
+    assert_eq!(reasoning, "summary");
+
+    let reasoning_done = [
+        responses_created_frame("resp_reasoning_text_done"),
+        responses_event_frame(
+            "response.reasoning_text.done",
+            json!({
+                "type": "response.reasoning_text.done",
+                "item_id": "rs_2",
+                "output_index": 0,
+                "content_index": 0,
+                "text": "reason"
+            }),
+        ),
+        responses_completed_frame("resp_reasoning_text_done", json!([])),
+    ]
+    .concat();
+    let (_, reasoning) = chat_stream_text_and_reasoning(&collect_stream(route, reasoning_done));
+    assert_eq!(reasoning, "reason");
+
+    let item_done = [
+        responses_created_frame("resp_reasoning_item_done"),
+        responses_event_frame(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_3",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "sum"
+            }),
+        ),
+        responses_event_frame(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "rs_3",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "summary!"}],
+                    "content": [{"type": "reasoning_text", "text": "body"}]
+                }
+            }),
+        ),
+        responses_completed_frame(
+            "resp_reasoning_item_done",
+            json!([{
+                "id": "rs_3",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "summary!"}],
+                "content": [{"type": "reasoning_text", "text": "body"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (_, reasoning) = chat_stream_text_and_reasoning(&collect_stream(route, item_done));
+    assert_eq!(reasoning, "summary!body");
+
+    let terminal_only = [
+        responses_created_frame("resp_reasoning_terminal"),
+        responses_completed_frame(
+            "resp_reasoning_terminal",
+            json!([{
+                "id": "rs_4",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "terminal reason"}],
+                "content": [{"type": "reasoning_text", "text": "terminal detail"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (_, reasoning) = chat_stream_text_and_reasoning(&collect_stream(route, terminal_only));
+    assert_eq!(reasoning, "terminal reasonterminal detail");
+}
+
+#[test]
+fn responses_matching_delta_streams_add_no_extra_events_and_ignore_drift_snapshots() {
+    let route = ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+
+    let base_text = [
+        responses_created_frame("resp_match_text"),
+        responses_event_frame(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hello"
+            }),
+        ),
+        responses_completed_frame(
+            "resp_match_text",
+            json!([{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hello"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let with_matching_text_done = [
+        responses_created_frame("resp_match_text"),
+        responses_event_frame(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hello"
+            }),
+        ),
+        responses_event_frame(
+            "response.output_text.done",
+            json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "text": "hello"
+            }),
+        ),
+        responses_event_frame(
+            "response.content_part.done",
+            json!({
+                "type": "response.content_part.done",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "hello"}
+            }),
+        ),
+        responses_event_frame(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hello"}]
+                }
+            }),
+        ),
+        responses_completed_frame(
+            "resp_match_text",
+            json!([{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hello"}]
+            }]),
+        ),
+    ]
+    .concat();
+    assert_eq!(
+        collect_stream(route, with_matching_text_done),
+        collect_stream(route, base_text)
+    );
+
+    let base_reasoning = [
+        responses_created_frame("resp_match_reasoning"),
+        responses_event_frame(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "why"
+            }),
+        ),
+        responses_completed_frame(
+            "resp_match_reasoning",
+            json!([{
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "why"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let with_matching_reasoning_done = [
+        responses_created_frame("resp_match_reasoning"),
+        responses_event_frame(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "why"
+            }),
+        ),
+        responses_event_frame(
+            "response.reasoning_summary_text.done",
+            json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": "rs_1",
+                "output_index": 0,
+                "summary_index": 0,
+                "text": "why"
+            }),
+        ),
+        responses_event_frame(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "why"}]
+                }
+            }),
+        ),
+        responses_completed_frame(
+            "resp_match_reasoning",
+            json!([{
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "why"}]
+            }]),
+        ),
+    ]
+    .concat();
+    assert_eq!(
+        collect_stream(route, with_matching_reasoning_done),
+        collect_stream(route, base_reasoning)
+    );
+
+    let drifted = [
+        responses_created_frame("resp_drift"),
+        responses_event_frame(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hello"
+            }),
+        ),
+        responses_event_frame(
+            "response.output_text.done",
+            json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "text": "different"
+            }),
+        ),
+        responses_completed_frame(
+            "resp_drift",
+            json!([{
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "different"}]
+            }]),
+        ),
+    ]
+    .concat();
+    let (content, _) = chat_stream_text_and_reasoning(&collect_stream(route, drifted));
+    assert_eq!(content, "hello");
+}
+
+fn responses_stream_text_and_reasoning(output: &str) -> (String, String) {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    for value in sse_data_values(output) {
+        match value["type"].as_str() {
+            Some("response.output_text.delta") | Some("response.content_part.delta") => {
+                if let Some(text) = value["delta"].as_str() {
+                    content.push_str(text);
+                }
+            }
+            Some("response.reasoning_summary_text.delta")
+            | Some("response.reasoning_text.delta") => {
+                if let Some(text) = value["delta"].as_str() {
+                    reasoning.push_str(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    (content, reasoning)
+}
+
+#[test]
+fn gemini_thinking_config_capability_matrix_and_newer_versions() {
+    let convert_with_chat = |model: &str, effort: &str| {
+        convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+            json!({
+                "model": model,
+                "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .unwrap()
+    };
+
+    // `minimal` is accepted only by Flash-Lite (all generations) and Flash
+    // 3.0 / 3.6.
+    for model in [
+        "gemini-3.0-flash",
+        "gemini-3-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ] {
+        let converted = convert_with_chat(model, "minimal");
+        assert_eq!(
+            converted["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "minimal",
+            "{model}"
+        );
+        assert_eq!(
+            converted["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true,
+            "{model}"
+        );
+        let disabled = convert_with_chat(model, "none");
+        assert_eq!(
+            disabled["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "minimal",
+            "{model}"
+        );
+    }
+
+    // Other 3+ flash/pro models downgrade minimal / none to low.
+    for model in [
+        "gemini-3.8-flash",
+        "gemini-4-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-4-pro",
+    ] {
+        for effort in ["minimal", "none"] {
+            let converted = convert_with_chat(model, effort);
+            assert_eq!(
+                converted["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "low",
+                "{model} effort={effort}"
+            );
+        }
+    }
+
+    // `medium` is rejected only by Gemini 3.0 Pro; later generations keep it.
+    let pro_30_medium = convert_with_chat("gemini-3.0-pro", "medium");
+    assert_eq!(
+        pro_30_medium["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "high"
+    );
+    let pro_4_medium = convert_with_chat("gemini-4-pro", "medium");
+    assert_eq!(
+        pro_4_medium["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "medium"
+    );
+
+    // Non-gemini-<version>-<family> ids and non-chat segments skip thinkingConfig.
+    for model in [
+        "gemma-3-27b",
+        "gemini-pro",
+        "gemini-exp-1206",
+        "gemini-2.5-flash-transcribe",
+        "gemini-3.8-flash-tts",
+    ] {
+        let converted = convert_with_chat(model, "high");
+        assert!(
+            converted
+                .pointer("/generationConfig/thinkingConfig")
+                .is_none(),
+            "{model}"
+        );
+    }
+
+    // Gemini 5 Pro is numerically >= 3: thinkingLevel path stays intact, and
+    // tool-result media nests under functionResponse.parts.
+    let gemini_5 = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+        json!({
+            "model": "gemini-5-pro",
+            "max_tokens": 1024,
+            "output_config": {"effort": "medium"},
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_look",
+                        "name": "look",
+                        "input": {}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_look",
+                        "content": [{
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": "SU1BR0U="
+                            }
+                        }]
+                    }]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini_5["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "medium"
+    );
+    assert!(gemini_5["generationConfig"]["thinkingConfig"]
+        .get("thinkingBudget")
+        .is_none());
+    assert_eq!(
+        gemini_5["contents"][1]["parts"][0]["functionResponse"]["parts"][0]["inlineData"]["data"],
+        "SU1BR0U="
+    );
+}
+
+#[test]
+fn anthropic_base64_and_url_documents_convert_to_gemini_media_parts() {
+    let source = |model: &str| {
+        json!({
+            "model": model,
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "cache_control": {"type": "ephemeral"},
+                            "source": {
+                                "type": "base64",
+                                "data": "JVBERi0xLjQK"
+                            }
+                        },
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "url",
+                                "media_type": "application/pdf",
+                                "url": "https://example.com/manual.pdf"
+                            }
+                        },
+                        {
+                            "type": "document",
+                            "title": "app.log",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "boot ok"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_doc",
+                        "name": "read_file",
+                        "input": {"path": "manual.pdf"}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_doc",
+                        "content": [
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "data": "VE9PTFBERg=="
+                                }
+                            },
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "url",
+                                    "url": "https://example.com/tool.pdf"
+                                }
+                            }
+                        ]
+                    }]
+                }
+            ]
+        })
+    };
+
+    let gemini_3 = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+        source("gemini-3-pro-preview"),
+    )
+    .unwrap();
+    let user_parts = gemini_3["contents"][0]["parts"]
+        .as_array()
+        .expect("gemini user parts");
+    assert_eq!(user_parts.len(), 3);
+    assert_eq!(user_parts[0]["inlineData"]["mimeType"], "application/pdf");
+    assert_eq!(user_parts[0]["inlineData"]["data"], "JVBERi0xLjQK");
+    assert_eq!(user_parts[1]["fileData"]["mimeType"], "application/pdf");
+    assert_eq!(
+        user_parts[1]["fileData"]["fileUri"],
+        "https://example.com/manual.pdf"
+    );
+    assert_eq!(
+        user_parts[2]["text"],
+        "<document title=\"app.log\">\nboot ok\n</document>"
+    );
+    let tool_response_3 = &gemini_3["contents"][2]["parts"][0]["functionResponse"];
+    assert_eq!(
+        tool_response_3["parts"][0]["inlineData"]["mimeType"],
+        "application/pdf"
+    );
+    assert_eq!(
+        tool_response_3["parts"][0]["inlineData"]["data"],
+        "VE9PTFBERg=="
+    );
+    assert_eq!(
+        tool_response_3["parts"][1]["fileData"]["fileUri"],
+        "https://example.com/tool.pdf"
+    );
+
+    let gemini_2_5 = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+        source("gemini-2.5-pro"),
+    )
+    .unwrap();
+    let tool_parts_2_5 = gemini_2_5["contents"][2]["parts"]
+        .as_array()
+        .expect("gemini 2.5 tool parts");
+    assert!(tool_parts_2_5[0]["functionResponse"].get("parts").is_none());
+    assert_eq!(
+        tool_parts_2_5[1]["text"],
+        "[ai-toolbox: media output of tool call call_doc]"
+    );
+    assert_eq!(
+        tool_parts_2_5[2]["inlineData"]["mimeType"],
+        "application/pdf"
+    );
+    assert_eq!(tool_parts_2_5[2]["inlineData"]["data"], "VE9PTFBERg==");
+    assert_eq!(
+        tool_parts_2_5[3]["fileData"]["fileUri"],
+        "https://example.com/tool.pdf"
+    );
+
+    // The IR keeps cache_control and the base64 data URL for Gemini media.
+    let llm = anthropic_request_to_llm(source("gemini-3-pro-preview"));
+    let MessageContent::Parts(parts) = &llm.messages[0].content else {
+        panic!("expected parts");
+    };
+    assert_eq!(parts[0].part_type, "document");
+    assert_eq!(parts[0].cache_control, Some(json!({"type": "ephemeral"})));
+    let document = parts[0].document.as_ref().expect("document part");
+    assert_eq!(document.url, "data:application/pdf;base64,JVBERi0xLjQK");
+    assert_eq!(document.mime_type, "application/pdf");
+}
+
+#[test]
+fn anthropic_tool_result_documents_stay_out_of_chat_and_responses_tool_output() {
+    let request = json!({
+        "model": "claude-sonnet",
+        "max_tokens": 1024,
+        "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "read the files"},
+            {"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "call_doc",
+                "name": "read_file",
+                "input": {}
+            }]},
+            {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "call_doc",
+                "content": [
+                    {"type": "text", "text": "summary line"},
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "U0VDUkVUX0JBU0U2NA=="
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/private.pdf"
+                        }
+                    }
+                ]
+            }]}
+        ]
+    });
+    let leaked_markers = [
+        "document",
+        "part_type",
+        "document_url",
+        "U0VDUkVUX0JBU0U2NA==",
+        "https://example.com/private.pdf",
+    ];
+
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat),
+        request.clone(),
+    )
+    .expect("Chat conversion");
+    let chat_tool_message = chat["messages"]
+        .as_array()
+        .expect("chat messages")
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("chat tool message");
+    let chat_output = chat_tool_message["content"]
+        .as_str()
+        .expect("chat tool output is plain text");
+    assert_eq!(chat_output, "summary line");
+    for marker in leaked_markers {
+        assert!(
+            !chat_output.contains(marker),
+            "Chat tool output leaked {marker}: {chat_output}"
+        );
+    }
+
+    let responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        request.clone(),
+    )
+    .expect("Responses conversion");
+    let responses_tool_output = responses["input"]
+        .as_array()
+        .expect("responses input")
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("responses tool output")["output"]
+        .as_str()
+        .expect("responses tool output is plain text");
+    assert_eq!(responses_tool_output, "summary line");
+    for marker in leaked_markers {
+        assert!(
+            !responses_tool_output.contains(marker),
+            "Responses tool output leaked {marker}: {responses_tool_output}"
+        );
+    }
+
+    let gemini = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+        request,
+    )
+    .expect("Gemini conversion");
+    let gemini_text = gemini.to_string();
+    assert!(gemini_text.contains("\"inlineData\""), "{gemini_text}");
+    assert!(
+        gemini_text.contains("U0VDUkVUX0JBU0U2NA=="),
+        "{gemini_text}"
+    );
+    assert!(gemini_text.contains("\"fileData\""), "{gemini_text}");
+    assert!(
+        gemini_text.contains("https://example.com/private.pdf"),
+        "{gemini_text}"
+    );
+}
+
+fn gemini_tool_rectification_request() -> Value {
+    json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "use tools"}],
+        "tools": [
+            {
+                "name": "Skill",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "skill": {"type": "string"},
+                        "args": {"type": "string"}
+                    },
+                    "required": ["skill"]
+                }
+            },
+            {
+                "name": "Bash",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "number"}
+                    },
+                    "required": ["command"]
+                }
+            },
+            {
+                "name": "Pair",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"type": "string"}
+                    },
+                    "required": ["a"]
+                }
+            },
+            {
+                "name": "ConfigTool",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"mode": {"type": "string"}}
+                        }
+                    },
+                    "required": ["parameters"]
+                }
+            }
+        ]
+    })
+}
+
+fn gemini_tool_rectification_response_body(include_finish_reason: bool) -> Value {
+    let mut candidate = json!({
+        "content": {
+            "role": "model",
+            "parts": [
+                {
+                    "functionCall": {
+                        "id": "call_skill",
+                        "name": "Skill",
+                        "args": {
+                            "name": "git-commit",
+                            "parameters": {
+                                "args": ["详细分析内容 编写提交信息 分多次提交代码"]
+                            }
+                        }
+                    }
+                },
+                {
+                    "functionCall": {
+                        "id": "call_bash",
+                        "name": "Bash",
+                        "args": {"args": "git status"}
+                    }
+                },
+                {
+                    "functionCall": {
+                        "id": "call_pair",
+                        "name": "Pair",
+                        "args": {"x": 1, "y": 2}
+                    }
+                },
+                {
+                    "functionCall": {
+                        "id": "call_config",
+                        "name": "ConfigTool",
+                        "args": {"parameters": {"mode": "safe"}}
+                    }
+                }
+            ]
+        }
+    });
+    if include_finish_reason {
+        candidate["finishReason"] = json!("STOP");
+    }
+    json!({
+        "responseId": "resp_rectify",
+        "modelVersion": "gemini-2.5-pro",
+        "candidates": [candidate],
+        "usageMetadata": {"promptTokenCount": 5, "totalTokenCount": 8}
+    })
+}
+
+fn assert_rectified_tool_inputs(inputs: &std::collections::HashMap<String, Value>) {
+    assert_eq!(
+        inputs.get("Skill"),
+        Some(&json!({
+            "skill": "git-commit",
+            "args": "详细分析内容 编写提交信息 分多次提交代码"
+        }))
+    );
+    assert_eq!(inputs.get("Bash"), Some(&json!({"command": "git status"})));
+    assert_eq!(inputs.get("Pair"), Some(&json!({"x": 1, "y": 2})));
+    assert_eq!(
+        inputs.get("ConfigTool"),
+        Some(&json!({"parameters": {"mode": "safe"}}))
+    );
+}
+
+#[test]
+fn gemini_tool_call_args_are_rectified_in_non_stream_response() {
+    let request_route =
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative);
+    let (_, context) =
+        convert_request_value_with_context(request_route, gemini_tool_rectification_request())
+            .unwrap();
+    assert_eq!(context.gemini_tool_schema_hints.len(), 4);
+
+    let response_route =
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::AnthropicMessages);
+    let body = gemini_tool_rectification_response_body(true);
+    let anthropic = convert_response_value_with_context(
+        response_route,
+        body.clone(),
+        Some(&context),
+    )
+    .unwrap();
+    let inputs = anthropic["content"]
+        .as_array()
+        .expect("anthropic content")
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| {
+            (
+                block["name"].as_str().unwrap_or_default().to_string(),
+                block["input"].clone(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_rectified_tool_inputs(&inputs);
+
+    // Without hints (or without an Anthropic -> Gemini request context) the
+    // Gemini args pass through byte-for-byte unchanged.
+    let without_hints = convert_response_value(response_route, body.clone()).unwrap();
+    let skill = without_hints["content"]
+        .as_array()
+        .expect("anthropic content")
+        .iter()
+        .find(|block| block["name"] == "Skill")
+        .expect("Skill tool_use");
+    assert_eq!(
+        skill["input"],
+        json!({
+            "name": "git-commit",
+            "parameters": {"args": ["详细分析内容 编写提交信息 分多次提交代码"]}
+        })
+    );
+    let bash = without_hints["content"]
+        .as_array()
+        .expect("anthropic content")
+        .iter()
+        .find(|block| block["name"] == "Bash")
+        .expect("Bash tool_use");
+    assert_eq!(bash["input"], json!({"args": "git status"}));
+    let body_bytes = serde_json::to_vec(&body).unwrap();
+    assert_eq!(
+        convert_response_body(response_route, &body_bytes).unwrap(),
+        convert_response_body_with_context(
+            response_route,
+            &body_bytes,
+            Some(&ConversionContext::default()),
+        )
+        .unwrap()
+    );
+
+    let (_, chat_context) = convert_request_value_with_context(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat),
+        gemini_tool_rectification_request(),
+    )
+    .unwrap();
+    assert!(chat_context.gemini_tool_schema_hints.is_empty());
+    let with_empty_chat_context = convert_response_value_with_context(
+        response_route,
+        body,
+        Some(&chat_context),
+    )
+    .unwrap();
+    assert_eq!(without_hints, with_empty_chat_context);
+}
+
+#[test]
+fn gemini_tool_call_args_are_rectified_in_stream_response() {
+    let request_route =
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative);
+    let (_, context) =
+        convert_request_value_with_context(request_route, gemini_tool_rectification_request())
+            .unwrap();
+    let stream_input = format!(
+        "data: {}\n\n",
+        serde_json::to_string(&gemini_tool_rectification_response_body(true)).unwrap()
+    );
+    let response_route = request_route.reverse();
+    let output = collect_stream_with_context(
+        response_route,
+        stream_input.clone(),
+        context,
+    );
+    let mut names_by_index = std::collections::HashMap::new();
+    let mut inputs = std::collections::HashMap::new();
+    for value in sse_data_values(&output) {
+        match value["type"].as_str() {
+            Some("content_block_start")
+                if value["content_block"]["type"].as_str() == Some("tool_use") =>
+            {
+                names_by_index.insert(
+                    value["index"].as_u64().unwrap_or_default(),
+                    value["content_block"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            Some("content_block_delta")
+                if value["delta"]["type"].as_str() == Some("input_json_delta") =>
+            {
+                let index = value["index"].as_u64().unwrap_or_default();
+                let name = names_by_index.get(&index).cloned().unwrap_or_default();
+                let arguments: Value = serde_json::from_str(
+                    value["delta"]["partial_json"]
+                        .as_str()
+                        .unwrap_or_default(),
+                )
+                .expect("partial_json must be valid JSON");
+                inputs.insert(name, arguments);
+            }
+            _ => {}
+        }
+    }
+    assert_rectified_tool_inputs(&inputs);
+
+    // Without hints the streamed arguments are left untouched.
+    let without_hints = collect_stream(response_route, stream_input.clone());
+    let mut raw_inputs = std::collections::HashMap::new();
+    let mut raw_names_by_index = std::collections::HashMap::new();
+    for value in sse_data_values(&without_hints) {
+        match value["type"].as_str() {
+            Some("content_block_start")
+                if value["content_block"]["type"].as_str() == Some("tool_use") =>
+            {
+                raw_names_by_index.insert(
+                    value["index"].as_u64().unwrap_or_default(),
+                    value["content_block"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            Some("content_block_delta")
+                if value["delta"]["type"].as_str() == Some("input_json_delta") =>
+            {
+                let index = value["index"].as_u64().unwrap_or_default();
+                let name = raw_names_by_index.get(&index).cloned().unwrap_or_default();
+                let arguments: Value = serde_json::from_str(
+                    value["delta"]["partial_json"]
+                        .as_str()
+                        .unwrap_or_default(),
+                )
+                .expect("partial_json must be valid JSON");
+                raw_inputs.insert(name, arguments);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        raw_inputs.get("Skill"),
+        Some(&json!({
+            "name": "git-commit",
+            "parameters": {"args": ["详细分析内容 编写提交信息 分多次提交代码"]}
+        }))
+    );
+    assert_eq!(
+        raw_inputs.get("Bash"),
+        Some(&json!({"args": "git status"}))
+    );
+    assert_eq!(
+        collect_stream_with_context(
+            response_route,
+            stream_input,
+            ConversionContext::default(),
+        ),
+        without_hints
+    );
 }

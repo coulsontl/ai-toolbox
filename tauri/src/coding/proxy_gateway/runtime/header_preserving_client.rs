@@ -78,12 +78,21 @@ impl HeaderPreservingResponse {
         &self.headers
     }
 
-    pub(super) async fn bytes(self) -> Result<Vec<u8>, String> {
-        let timeout = if self.body_timeout.is_zero() {
+    /// Read the full non-streaming body. The effective deadline is the smaller
+    /// of the request-level body budget and any caller-supplied cap, so a
+    /// stalled body cannot outlive a caller's error-body read limit.
+    pub(super) async fn bytes_with_timeout(
+        self,
+        timeout_override: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
+        let body_timeout = if self.body_timeout.is_zero() {
             DEFAULT_BODY_IDLE_TIMEOUT
         } else {
             self.body_timeout
         };
+        let timeout = timeout_override.map_or(body_timeout, |override_timeout| {
+            body_timeout.min(override_timeout)
+        });
         let collected = tokio::time::timeout(timeout, async {
             let mut body = self.body;
             let mut out = Vec::new();
@@ -629,8 +638,68 @@ impl<S: Unpin> AsyncWrite for WriteFilter<S> {
 }
 
 #[cfg(test)]
+pub(super) async fn stalled_response_for_test(
+    status: reqwest::StatusCode,
+    body_timeout: Duration,
+    initial_body: &'static [u8],
+) -> HeaderPreservingResponse {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stalled response server");
+    let address = listener.local_addr().expect("stalled response server addr");
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Length: 4096\r\nContent-Type: text/plain\r\n\r\n",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Unknown")
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(initial_body).await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+    });
+    let stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect stalled response server");
+    let mut response = parse_response_from_stream(WriteFilter::new(stream), reqwest::Method::POST)
+        .await
+        .expect("parse stalled response headers");
+    response.body_timeout = body_timeout;
+    response
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bytes_with_timeout_honors_caller_deadline_over_long_body_timeout() {
+        let response = stalled_response_for_test(
+            reqwest::StatusCode::OK,
+            Duration::from_secs(60),
+            b"partial",
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let error = response
+            .bytes_with_timeout(Some(Duration::from_millis(100)))
+            .await
+            .expect_err("stalled body must time out at the caller deadline");
+        assert!(
+            error.starts_with("Timed out reading upstream response body"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "caller deadline must win over the 60s body timeout: {:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn raw_request_preserves_forwarded_header_case() {

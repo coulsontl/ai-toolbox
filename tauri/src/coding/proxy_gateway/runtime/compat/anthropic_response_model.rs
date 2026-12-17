@@ -15,7 +15,9 @@ use super::codex_responses::{
     rewrite_sse_block_data_preserving_framing, take_sse_block_preserving_delimiter,
 };
 use crate::coding::proxy_gateway::transformer::AiProtocol;
-use crate::coding::proxy_gateway::transformer::{append_utf8_safe, MAX_SSE_EVENT_BYTES};
+use crate::coding::proxy_gateway::transformer::{
+    append_utf8_safe, split_sse_lines, MAX_SSE_EVENT_BYTES,
+};
 use crate::coding::proxy_gateway::types::GatewayCliKey;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -105,7 +107,7 @@ fn rewrite_anthropic_sse_block(block: &str, delimiter: &str, client_model: &str)
         return format!("{block}{delimiter}").into_bytes();
     }
     let mut data_parts = Vec::new();
-    for line in block.lines() {
+    for line in split_sse_lines(block) {
         if let Some(data) = line
             .strip_prefix("data:")
             .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))

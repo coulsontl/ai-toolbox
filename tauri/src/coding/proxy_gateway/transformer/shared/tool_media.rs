@@ -1,4 +1,4 @@
-use super::super::llm::MessageContent;
+use super::super::llm::{MessageContent, MessageContentPart};
 use serde_json::{json, Value};
 
 pub(crate) const TOOL_RESULT_MEDIA_MOVED_MARKER: &str =
@@ -51,6 +51,42 @@ pub(crate) enum ToolResultBlock {
         cache_control: Option<Value>,
     },
     Image(ToolImage),
+}
+
+/// Remove internal-IR `document` parts from a tool result before rendering it
+/// for a target that cannot carry documents. Content without document parts is
+/// returned unchanged so existing serialization stays byte-identical; when
+/// documents are removed, plain text parts collapse to text and any remaining
+/// non-text parts serialize without the internal `DocumentUrl` payload.
+pub(crate) fn sanitize_tool_result_document_parts(content: MessageContent) -> MessageContent {
+    let MessageContent::Parts(parts) = content else {
+        return content;
+    };
+    let has_document = parts
+        .iter()
+        .any(|part| part.part_type == "document" || part.document.is_some());
+    if !has_document {
+        return MessageContent::Parts(parts);
+    }
+    let kept: Vec<MessageContentPart> = parts
+        .into_iter()
+        .filter(|part| part.part_type != "document" && part.document.is_none())
+        .collect();
+    if kept.is_empty() {
+        return MessageContent::Text(String::new());
+    }
+    if kept
+        .iter()
+        .all(|part| part.part_type == "text" && part.text.is_some())
+    {
+        let text = kept
+            .into_iter()
+            .filter_map(|part| part.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return MessageContent::Text(text);
+    }
+    MessageContent::Parts(kept)
 }
 
 /// Plans tool-result content as ordered text/image blocks.

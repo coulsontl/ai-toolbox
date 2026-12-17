@@ -11,22 +11,10 @@ use std::sync::Arc;
 const SIDE_STORE_SSE_BUFFER_LIMIT: usize = 1024 * 1024;
 
 fn take_sse_block(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let lf = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|index| (index, 2));
-    let crlf = buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| (index, 4));
-    let position = match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf.0 < lf.0 => crlf,
-        (Some(lf), _) => lf,
-        (None, Some(crlf)) => crlf,
-        (None, None) => return None,
-    };
-    let block = buffer[..position.0].to_vec();
-    buffer.drain(..position.0 + position.1);
+    let (block_end, next_start) =
+        crate::coding::proxy_gateway::transformer::find_sse_block_delimiter(buffer, false)?;
+    let block = buffer[..block_end].to_vec();
+    buffer.drain(..next_start);
     Some(block)
 }
 

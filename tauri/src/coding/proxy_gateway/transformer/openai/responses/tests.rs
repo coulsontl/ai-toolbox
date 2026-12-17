@@ -1,7 +1,7 @@
 use super::shared::{
-    merge_raw_responses_fragments_with_signatures,
-    RESPONSES_COMPACTION_ENCRYPTED_CONTENT_METADATA_KEY, RESPONSES_RAW_TOOLS_METADATA_KEY,
-    RESPONSES_REQUEST_REASONING_CONTEXT_METADATA_KEY,
+    merge_raw_responses_fragments_with_signatures, responses_call_to_tool_call,
+    tool_call_to_responses_item, RESPONSES_COMPACTION_ENCRYPTED_CONTENT_METADATA_KEY,
+    RESPONSES_RAW_TOOLS_METADATA_KEY, RESPONSES_REQUEST_REASONING_CONTEXT_METADATA_KEY,
     RESPONSES_TOOL_SIGNATURES_COMPLETE_METADATA_KEY, RESPONSES_TOOL_SIGNATURES_METADATA_KEY,
 };
 use super::{
@@ -1217,4 +1217,56 @@ fn responses_raw_tool_merge_fails_closed_for_unnameable_structured_tool() {
         !tools.iter().any(|tool| tool["type"] == "web_search"),
         "raw tools must not be reinserted when a structured tool has no signature"
     );
+}
+
+#[test]
+fn responses_tool_call_extra_content_roundtrips_for_function_and_custom_items() {
+    let extra = json!({"google": {"thought_signature": "sig"}});
+    let function_item = json!({
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "lookup",
+        "arguments": "{}",
+        "extra_content": extra
+    });
+    let call = responses_call_to_tool_call(&function_item, 0);
+    assert_eq!(call.extra_content, Some(extra.clone()));
+    let converted = tool_call_to_responses_item(call);
+    assert_eq!(converted["extra_content"], extra);
+
+    let custom_item = json!({
+        "type": "custom_tool_call",
+        "call_id": "call_2",
+        "name": "apply_patch",
+        "input": "patch",
+        "extra_content": {"x": 1}
+    });
+    let call = responses_call_to_tool_call(&custom_item, 1);
+    assert_eq!(call.extra_content, Some(json!({"x": 1})));
+    assert_eq!(call.tool_type, TOOL_TYPE_RESPONSES_CUSTOM_TOOL);
+    let converted = tool_call_to_responses_item(call);
+    assert_eq!(converted["type"], "custom_tool_call");
+    assert_eq!(converted["extra_content"], json!({"x": 1}));
+
+    let empty_extra = json!({
+        "type": "function_call",
+        "call_id": "call_3",
+        "name": "lookup",
+        "arguments": "{}",
+        "extra_content": {}
+    });
+    assert!(responses_call_to_tool_call(&empty_extra, 2)
+        .extra_content
+        .is_none());
+
+    let malformed_extra = json!({
+        "type": "function_call",
+        "call_id": "call_4",
+        "name": "lookup",
+        "arguments": "{}",
+        "extra_content": "not-an-object"
+    });
+    assert!(responses_call_to_tool_call(&malformed_extra, 3)
+        .extra_content
+        .is_none());
 }

@@ -793,3 +793,48 @@ fn builtin_tool_search_and_same_named_function_fail_closed() {
     assert!(error.to_string().contains("built-in tool"));
     assert!(error.to_string().contains("top-level tool"));
 }
+
+#[test]
+fn flat_function_tool_omits_null_description_and_uses_chat_schema_normalization() {
+    let body = json!({
+        "tools": [
+            {
+                "type": "function",
+                "name": "no_desc",
+                "description": null,
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "home": {"type": "string", "format": "uri"}
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "name": "with_desc",
+                "description": "kept description",
+                "parameters": {"type": "object"}
+            }
+        ]
+    });
+    let context = build_codex_tool_context_from_request(&body).unwrap();
+    let tools = context.chat_tools();
+    let no_desc = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "no_desc")
+        .expect("flat tool without description");
+    assert!(no_desc["function"].get("description").is_none());
+    let parameters = &no_desc["function"]["parameters"];
+    assert!(parameters["properties"]["home"].get("format").is_none());
+    assert_eq!(parameters["required"], json!([]));
+
+    let with_desc = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "with_desc")
+        .expect("flat tool with description");
+    assert_eq!(
+        with_desc["function"]["description"],
+        "kept description"
+    );
+}

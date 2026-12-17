@@ -465,7 +465,7 @@ fn inspect_sse_block(
         return;
     };
     let mut data_parts = Vec::new();
-    for line in block.lines() {
+    for line in crate::coding::proxy_gateway::transformer::split_sse_lines(block) {
         let Some((field, value)) = line.split_once(':') else {
             continue;
         };

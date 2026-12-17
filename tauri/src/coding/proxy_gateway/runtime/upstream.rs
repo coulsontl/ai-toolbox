@@ -1,3 +1,4 @@
+use super::compat::classifier_guard;
 use super::compat::codex_aux_response::{build_aux_sse, shape_aux_response};
 use super::compat::codex_aux_task::{classify_codex_aux_task, CodexAuxTask};
 use super::compat::codex_remote_compaction::{
@@ -11,10 +12,14 @@ use super::compat::codex_responses::{
 use super::compat::codex_responses_compact::{
     CodexResponsesCompactCompat, CODEX_RESPONSES_COMPACT_COMPAT_HEADER,
 };
+use super::compat::copilot_responses;
+use super::compat::gemini_chat_schema;
+use super::compat::grok_responses;
 use super::compat::provider_kind::ProviderBodyCompat;
 use super::compat::xai_responses::{
-    apply_xai_responses_passthrough, namespace_restore_map, restore_xai_responses_value,
-    rewrite_xai_hosted_web_search_tool_choice, wrap_namespace_restore_sse_stream, NamespacedName,
+    apply_xai_responses_passthrough_with_model_fallback, flatten_request_namespaces,
+    namespace_restore_map, restore_xai_responses_value, rewrite_xai_hosted_web_search_tool_choice,
+    wrap_namespace_restore_sse_stream, NamespacedName,
 };
 use super::content_encoding::{
     decode_gzip_body_stream, decode_gzip_body_stream_with_prefix,
@@ -41,8 +46,9 @@ use super::providers::{
 use super::rectifier::*;
 use super::routes::{
     build_target_url, match_agent_route, match_gateway_route, match_magpie_compat_route,
-    match_plugin_route, split_request_target, AgentRoute, AgentRouteKind, GatewayRoute,
-    MagpieCompatRoute, MagpieCompatRouteKind, PluginRoute, PluginRouteKind,
+    match_plugin_route, normalize_gemini_model_id, resolve_gemini_native_url, split_request_target,
+    AgentRoute, AgentRouteKind, GatewayRoute, MagpieCompatRoute, MagpieCompatRouteKind,
+    PluginRoute, PluginRouteKind,
 };
 use super::side_stores::{
     record_gemini_sse_stream, record_responses_sse_stream, GeminiShadowSessionKey,
@@ -55,9 +61,10 @@ use crate::coding::proxy_gateway::transformer::{
     anthropic_thinking_cannot_be_disabled, append_utf8_safe, check_lossy_conversion,
     convert_error_response_body, convert_request_body_with_context,
     convert_response_body_with_context, convert_sse_stream_with_context,
+    find_sse_block_delimiter as shared_find_sse_block_delimiter, find_sse_block_delimiter_str,
     merge_gemini_function_call_part, normalize_chat_system_messages, placement_for_protocol,
-    strip_sse_field, AiProtocol, ConversionContext, ConversionRoute, InstructionPlacement,
-    MAX_SSE_EVENT_BYTES,
+    split_first_sse_line as shared_split_first_sse_line, split_sse_lines, strip_sse_field,
+    AiProtocol, ConversionContext, ConversionRoute, InstructionPlacement, MAX_SSE_EVENT_BYTES,
 };
 use crate::coding::proxy_gateway::types::{
     normalize_service_tier, service_tier_wire_value, CodexChatReasoningMeta,
@@ -533,12 +540,17 @@ impl UpstreamResponse {
                         upstream_response_body_bytes: 0,
                     })
             }
-            Self::HeaderPreserving(response) => {
-                // Header-preserving path already applies body_timeout inside bytes().
-                response.bytes().await.map_err(|error| {
-                    GatewayForwardError::new(error, GatewayFailureKind::Connection)
-                })
-            }
+            Self::HeaderPreserving(response) => response
+                .bytes_with_timeout(timeout)
+                .await
+                .map_err(|error| {
+                    let kind = if error.starts_with("Timed out reading upstream response body") {
+                        GatewayFailureKind::Timeout
+                    } else {
+                        GatewayFailureKind::Connection
+                    };
+                    GatewayForwardError::new(error, kind)
+                }),
             Self::Hyper(response) => {
                 let timeout = timeout.unwrap_or_else(|| Duration::from_secs(60));
                 let mut body = response.into_body();
@@ -2145,6 +2157,37 @@ async fn route_request_with_options_inner(
 
     if let Some(response) = route_local_openai_models(request, context, &route, options).await {
         return response;
+    }
+
+    if !route.is_agent()
+        && matches!(
+            route.cli_key,
+            GatewayCliKey::Claude | GatewayCliKey::ClaudeDesktop
+        )
+        && request.method.eq_ignore_ascii_case("POST")
+        && route.forwarded_path.ends_with("/messages")
+        && source_protocol_from_route(&route) == Some(AiProtocol::AnthropicMessages)
+    {
+        if let Ok(body) = serde_json::from_slice::<Value>(&request.body) {
+            if classifier_guard::classifier_retry_loop(&body) {
+                let mut response = json_response(
+                    400,
+                    "Bad Request",
+                    privacy_error_value(
+                        &route,
+                        400,
+                        "classifier_loop_detected",
+                        classifier_guard::CLASSIFIER_LOOP_MESSAGE,
+                    ),
+                    route.route_name,
+                    None,
+                    "local classifier loop guard blocked a repeated classifier failure",
+                );
+                response.cli_key = Some(route.cli_key);
+                response.error_category = Some("classifier_loop_detected".to_string());
+                return response;
+            }
+        }
     }
 
     // Asynchronous gateway hooks run first (they may await I/O), then the
@@ -9423,7 +9466,7 @@ async fn send_upstream_request(
     )
     .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::GatewayParse))?;
 
-    if let Err(message) = ensure_not_self_loopback(&upstream_url, context.listen_addr()) {
+    if let Err(message) = ensure_not_self_loopback(&upstream_url, context.listen_addr()).await {
         return Err(GatewayForwardError::new(
             message,
             GatewayFailureKind::RequestSchema,
@@ -9937,41 +9980,55 @@ async fn send_upstream_request(
             provider,
             status.as_u16(),
         );
+    let should_attempt_optional_sampling_param_rectifier =
+        provider.target_protocol == AiProtocol::OpenAiResponses
+            && matches!(status.as_u16(), 400 | 422);
     if should_attempt_thinking_signature_rectifier
         || should_attempt_responses_encrypted_content_rectifier
         || should_attempt_thinking_budget_rectifier
         || should_attempt_unsupported_media_rectifier
         || should_attempt_compaction_tool_choice_rectifier
+        || should_attempt_optional_sampling_param_rectifier
     {
         let status_code = status.as_u16();
         let status_text = status.canonical_reason().unwrap_or("Unknown").to_string();
         let mut response_headers = filtered_response_headers(response.headers());
         let encoding = get_content_encoding_from_header_map(response.headers());
-        let body = response
-            .bytes_with_timeout(Some(Duration::from_secs(non_streaming_timeout_secs.max(1))))
-            .await
-            .map_err(|mut error| {
+        let (body, error_body_read_timed_out) = match read_upstream_response_body_bounded(
+            response,
+            Duration::from_secs(non_streaming_timeout_secs.max(1).min(10)),
+            status,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(mut error) => {
                 error.upstream_request_body = Some(upstream_body_snapshot.clone());
-                error
-            })?;
-        let body = match maybe_decompress_encoded_body(
-            encoding.as_deref(),
-            body,
-            MAX_DECOMPRESSED_BODY_BYTES,
-        ) {
-            Ok((body, true)) => {
-                strip_decoded_entity_headers(&mut response_headers);
-                body
+                return Err(error);
             }
-            Ok((body, false)) => body,
-            Err(error) => {
-                return Err(GatewayForwardError {
-                    message: format!("Failed to decompress upstream response body: {error}"),
-                    kind: GatewayFailureKind::GatewayParse,
-                    upstream_request_body: Some(upstream_body_snapshot.clone()),
-                    upstream_response_body: None,
-                    upstream_response_body_bytes: 0,
-                });
+        };
+        let body = if error_body_read_timed_out {
+            body
+        } else {
+            match maybe_decompress_encoded_body(
+                encoding.as_deref(),
+                body,
+                MAX_DECOMPRESSED_BODY_BYTES,
+            ) {
+                Ok((body, true)) => {
+                    strip_decoded_entity_headers(&mut response_headers);
+                    body
+                }
+                Ok((body, false)) => body,
+                Err(error) => {
+                    return Err(GatewayForwardError {
+                        message: format!("Failed to decompress upstream response body: {error}"),
+                        kind: GatewayFailureKind::GatewayParse,
+                        upstream_request_body: Some(upstream_body_snapshot.clone()),
+                        upstream_response_body: None,
+                        upstream_response_body_bytes: 0,
+                    });
+                }
             }
         };
 
@@ -10256,6 +10313,36 @@ async fn send_upstream_request(
                     .await;
             }
         }
+
+        if should_attempt_optional_sampling_param_rectifier {
+            let rejected_param = std::str::from_utf8(&body)
+                .ok()
+                .and_then(|text| rejected_optional_sampling_param(status_code, Some(text)));
+            if let Some(rejected_param) = rejected_param {
+                if let Some(rectified_body) =
+                    strip_optional_sampling_param(&upstream_body_snapshot, rejected_param)
+                {
+                    let retry = RectifiedRetryBody {
+                        headers: &request_scoped_headers,
+                        body: rectified_body,
+                        conversion_context: Some(conversion_context.clone()),
+                        lossy_warnings: lossy_warnings.clone(),
+                        pipeline: pipeline.clone(),
+                        pipeline_context: pipeline_context.clone(),
+                        observations: observations.clone(),
+                        remote_compaction: None,
+                    };
+                    return execute_rectified_retry(
+                        &retry_transport,
+                        provider,
+                        &attempt,
+                        retry,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
         let upstream_response_body = body.clone();
         let body = convert_buffered_error_body(
             conversion_route,
@@ -10264,8 +10351,11 @@ async fn send_upstream_request(
             &mut response_headers,
         );
         append_compact_compat_header(&mut response_headers, compact_compat);
-        let stored_upstream_response_body =
-            (upstream_response_body != body).then_some(upstream_response_body);
+        let stored_upstream_response_body = if error_body_read_timed_out {
+            None
+        } else {
+            (upstream_response_body != body).then_some(upstream_response_body)
+        };
         return Ok(with_plugin_account(
             buffered_gateway_response(
                 status_code,
@@ -11007,23 +11097,24 @@ async fn send_request_once(
             .await
             {
                 Ok(response) => return Ok(UpstreamResponse::HeaderPreserving(response)),
-                Err(error) if !has_custom_proxy => {
-                    // Indiscriminate fallback (PreWrite + PostWrite both fall back), mirroring
-                    // cc-switch. A PostWrite failure means the request bytes already left this
-                    // process, so re-sending could result in duplicate billing; the log line
-                    // below calls that out explicitly. The trade-off is deliberate: users report
-                    // "direct connection works, gateway mode always fails", so tolerating a
-                    // potential double-bill is preferable to a hard failure.
-                    //
-                    // The fallback uses a hyper-util Client (not reqwest) configured with
+                Err(error)
+                    if header_preserving_fallback_allowed(
+                        &method,
+                        error.request_body_written(),
+                        has_custom_proxy,
+                    ) =>
+                {
+                    // Fallback uses a hyper-util Client (not reqwest) configured with
                     // `http1_title_case_headers` + `http1_preserve_header_case` so request
                     // headers are sent in Title-Case, preserving compatibility with
                     // case-sensitive upstream relays — mirroring cc-switch's fallback.
+                    // A non-idempotent (unsafe) method whose request bytes already left this
+                    // process must NOT be replayed: the upstream may have accepted it, so a
+                    // second copy could duplicate billing or side effects.
                     if error.request_body_written() {
                         log::warn!(
-                            "Header-preserving upstream request failed after write; \
-                             falling back to hyper-util client (note: upstream request may \
-                             have been received, re-send could result in duplicate billing): {}",
+                            "Safe-idempotent header-preserving upstream request failed after \
+                             write; falling back to hyper-util client: {}",
                             error.message()
                         );
                     } else {
@@ -11083,8 +11174,9 @@ async fn send_request_once(
                     return Ok(UpstreamResponse::Hyper(resp));
                 }
                 Err(error) => {
-                    // A custom proxy is configured; do not bypass it with a direct reqwest
-                    // retry. Surface the original header-preserving failure instead.
+                    // A custom proxy is configured, or a non-safe request body was already
+                    // written (replaying it could duplicate billing). Surface the original
+                    // header-preserving failure instead of retrying.
                     return Err(GatewayForwardError {
                         message: format!(
                             "Header-preserving upstream request failed: {}",
@@ -11226,20 +11318,37 @@ async fn build_gateway_response(
         && (should_stream_response(request, route, response.headers(), status.as_u16())
             || ((200..400).contains(&status.as_u16()) && ollama_wants_stream));
     let response_conversion_route = conversion_route.map(ConversionRoute::reverse);
+    let request_model_tail = serde_json::from_slice::<Value>(&upstream_body_snapshot)
+        .ok()
+        .and_then(|value| value_model_tail_lowercase(&value))
+        .unwrap_or_default();
     // Align with cc-switch / design: restore only on HTTP 2xx, not 3xx.
     // For xAI native Responses, also wrap even with an empty namespace map so
     // completed whole-float tool arguments (e.g. `92116.0`) are normalized.
+    // Copilot routing grok-* to its Responses backend needs the same
+    // namespace/float restore applied on the wire dialect.
     let should_restore_xai_namespaces = status.is_success()
         && (!xai_namespace_restore_map.is_empty()
             || (provider_kind == Some(ProviderBodyCompat::Xai)
                 && source_protocol == Some(AiProtocol::OpenAiResponses)
                 && response_conversion_route.is_none()
-                && provider.target_protocol == AiProtocol::OpenAiResponses));
+                && provider.target_protocol == AiProtocol::OpenAiResponses)
+            || (provider_kind == Some(ProviderBodyCompat::Copilot)
+                && provider.target_protocol == AiProtocol::OpenAiResponses
+                && request_model_tail.starts_with("grok-")));
     let should_repair_late_responses_args = status.is_success()
         && source_protocol == Some(AiProtocol::OpenAiResponses)
         && response_conversion_route.is_none()
         && provider.target_protocol == AiProtocol::OpenAiResponses
         && provider_kind != Some(ProviderBodyCompat::CodexOfficial);
+    let should_stabilize_copilot_responses_item_ids = status.is_success()
+        && provider_kind == Some(ProviderBodyCompat::Copilot)
+        && provider.target_protocol == AiProtocol::OpenAiResponses;
+    let should_fill_grok_responses_required_fields = status.is_success()
+        && provider.cli_key == GatewayCliKey::Grok
+        && provider.target_protocol == AiProtocol::OpenAiResponses
+        && source_protocol == Some(AiProtocol::OpenAiResponses)
+        && response_conversion_route.is_none();
 
     let aggregation_kind = sse_aggregation_kind_for_non_streaming_client(
         request,
@@ -11370,6 +11479,13 @@ async fn build_gateway_response(
             &pipeline_context,
             Some(upstream_body_snapshot.clone()),
         )?;
+        if should_fill_grok_responses_required_fields {
+            let (rewritten, changed) =
+                grok_responses::ensure_required_fields_in_json_body(body.clone());
+            if changed {
+                body = rewritten;
+            }
+        }
         set_response_content_type(&mut response_headers, "application/json");
         append_compact_compat_header(&mut response_headers, compact_compat);
         record_side_store_response(
@@ -11540,6 +11656,13 @@ async fn build_gateway_response(
             Some(snapshot) => snapshot_response_stream(raw_body_stream, snapshot),
             None => raw_body_stream,
         };
+        let raw_body_stream = if should_stabilize_copilot_responses_item_ids
+            && !stream_is_content_encoded
+        {
+            copilot_responses::wrap_copilot_responses_stable_item_id_sse_stream(raw_body_stream)
+        } else {
+            raw_body_stream
+        };
         // Repair late tool-call arguments on third-party native Responses SSE streams.
         let raw_body_stream = if should_repair_late_responses_args && !stream_is_content_encoded {
             wrap_late_arguments_repair_sse_stream(raw_body_stream)
@@ -11608,6 +11731,13 @@ async fn build_gateway_response(
                 pipeline_context.clone(),
             )
         };
+        let body_stream = if should_fill_grok_responses_required_fields
+            && !stream_is_content_encoded
+        {
+            grok_responses::wrap_grok_responses_sse_stream(body_stream)
+        } else {
+            body_stream
+        };
         let gateway_response = DebugHttpResponse {
             privacy: None,
             privacy_skip: None,
@@ -11674,31 +11804,45 @@ async fn build_gateway_response(
 
     let encoding = get_content_encoding_from_header_map(response.headers());
     // Stream-oriented clients have no total Client::timeout; always bound JSON body reads.
-    let upstream_response_body = response
-        .bytes_with_timeout(Some(Duration::from_secs(body_read_timeout_secs.max(1))))
-        .await
-        .map_err(|mut error| {
-            error.upstream_request_body = Some(upstream_body_snapshot.clone());
-            error
-        })?;
-    let upstream_response_body = match maybe_decompress_encoded_body(
-        encoding.as_deref(),
-        upstream_response_body,
-        MAX_DECOMPRESSED_BODY_BYTES,
-    ) {
-        Ok((body, true)) => {
-            strip_decoded_entity_headers(&mut response_headers);
-            body
-        }
-        Ok((body, false)) => body,
-        Err(error) => {
-            return Err(GatewayForwardError {
-                message: format!("Failed to decompress upstream response body: {error}"),
-                kind: GatewayFailureKind::GatewayParse,
-                upstream_request_body: Some(upstream_body_snapshot.clone()),
-                upstream_response_body: None,
-                upstream_response_body_bytes: 0,
-            });
+    // Error responses get a shorter cap: a stuck error page must not delay the
+    // client for the full long non-streaming timeout, and its body only needs
+    // to be best-effort. Successful bodies keep the configured timeout.
+    let body_read_timeout_secs = body_read_timeout_secs.max(1);
+    let read_timeout = if status.is_success() {
+        Duration::from_secs(body_read_timeout_secs)
+    } else {
+        Duration::from_secs(body_read_timeout_secs.min(10))
+    };
+    let (upstream_response_body, error_body_read_timed_out) =
+        match read_upstream_response_body_bounded(response, read_timeout, status).await {
+            Ok(result) => result,
+            Err(mut error) => {
+                error.upstream_request_body = Some(upstream_body_snapshot.clone());
+                return Err(error);
+            }
+        };
+    let upstream_response_body = if error_body_read_timed_out {
+        upstream_response_body
+    } else {
+        match maybe_decompress_encoded_body(
+            encoding.as_deref(),
+            upstream_response_body,
+            MAX_DECOMPRESSED_BODY_BYTES,
+        ) {
+            Ok((body, true)) => {
+                strip_decoded_entity_headers(&mut response_headers);
+                body
+            }
+            Ok((body, false)) => body,
+            Err(error) => {
+                return Err(GatewayForwardError {
+                    message: format!("Failed to decompress upstream response body: {error}"),
+                    kind: GatewayFailureKind::GatewayParse,
+                    upstream_request_body: Some(upstream_body_snapshot.clone()),
+                    upstream_response_body: None,
+                    upstream_response_body_bytes: 0,
+                });
+            }
         }
     };
     let upstream_response_body_bytes = upstream_response_body.len() as u64;
@@ -11816,6 +11960,13 @@ async fn build_gateway_response(
         &pipeline_context,
         Some(upstream_body_snapshot.clone()),
     )?;
+    if should_fill_grok_responses_required_fields {
+        let (rewritten, changed) =
+            grok_responses::ensure_required_fields_in_json_body(body.clone());
+        if changed {
+            body = rewritten;
+        }
+    }
     append_compact_compat_header(&mut response_headers, compact_compat);
     record_side_store_response(
         context,
@@ -11837,8 +11988,11 @@ async fn build_gateway_response(
     // `service_tier` response field, so the converted body would silently drop
     // the upstream's echo.
     let served_tier = served_service_tier(&upstream_response_body).map(ToString::to_string);
-    let stored_upstream_response_body =
-        (upstream_response_body != body).then_some(upstream_response_body);
+    let stored_upstream_response_body = if error_body_read_timed_out {
+        None
+    } else {
+        (upstream_response_body != body).then_some(upstream_response_body)
+    };
     let stored_upstream_response_body_bytes = stored_upstream_response_body
         .as_ref()
         .map(|_| upstream_response_body_bytes)
@@ -12122,17 +12276,97 @@ async fn aggregate_sse_stream_for_non_streaming_client(
     stream: DebugBodyStream,
     raw_body_limit: Option<usize>,
 ) -> Result<(Vec<u8>, Vec<u8>), GatewayForwardError> {
+    aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
+        kind,
+        stream,
+        raw_body_limit,
+        MAX_DECOMPRESSED_BODY_BYTES,
+    )
+    .await
+}
+
+/// Sniff only enough of the stream to decide whether it is one complete JSON
+/// object (some relays label a JSON reply as `text/event-stream`). The moment
+/// the prefix cannot be JSON, or exceeds `sniff_limit`, replay the tiny bounded
+/// prefix together with the live stream into the SSE aggregators so the rest of
+/// the body is consumed incrementally instead of buffered in memory.
+async fn aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
+    kind: SseAggregateKind,
+    mut stream: DebugBodyStream,
+    raw_body_limit: Option<usize>,
+    sniff_limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>), GatewayForwardError> {
+    let mut raw_body = Vec::new();
+    let mut candidate = Vec::new();
+    let mut prefix_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut candidate_complete = true;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|error| GatewayForwardError::new(error, GatewayFailureKind::Connection))?;
+        append_bounded_raw_body(&mut raw_body, &chunk, raw_body_limit);
+        let remaining = sniff_limit.saturating_sub(candidate.len());
+        if chunk.len() > remaining {
+            candidate_complete = false;
+        }
+        if remaining > 0 {
+            let take = chunk.len().min(remaining);
+            candidate.extend_from_slice(&chunk[..take]);
+        }
+        prefix_chunks.push(chunk);
+
+        let starts_with_non_json = candidate
+            .iter()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_some_and(|byte| *byte != b'{');
+        if starts_with_non_json || !candidate_complete {
+            return replay_prefix_into_sse_aggregator(
+                kind,
+                prefix_chunks,
+                stream,
+                raw_body_limit,
+            )
+            .await;
+        }
+    }
+
+    let trimmed_start = candidate
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .map_or(candidate.as_slice(), |start| &candidate[start..]);
+    if trimmed_start.first() == Some(&b'{')
+        && serde_json::from_slice::<Value>(trimmed_start)
+            .ok()
+            .is_some_and(|value| value.is_object())
+    {
+        return Ok((raw_body, candidate));
+    }
+
+    replay_prefix_into_sse_aggregator(kind, prefix_chunks, stream, raw_body_limit).await
+}
+
+async fn replay_prefix_into_sse_aggregator(
+    kind: SseAggregateKind,
+    prefix_chunks: Vec<Vec<u8>>,
+    stream: DebugBodyStream,
+    raw_body_limit: Option<usize>,
+) -> Result<(Vec<u8>, Vec<u8>), GatewayForwardError> {
+    let combined: DebugBodyStream = Box::pin(
+        futures_util::stream::iter(prefix_chunks.into_iter().map(Ok::<Vec<u8>, String>))
+            .chain(stream),
+    );
     match kind {
         SseAggregateKind::OpenAiResponses => {
-            aggregate_openai_responses_sse_stream(stream, raw_body_limit).await
+            aggregate_openai_responses_sse_stream(combined, raw_body_limit).await
         }
         SseAggregateKind::OpenAiChat => {
-            aggregate_openai_chat_sse_stream(stream, raw_body_limit).await
+            aggregate_openai_chat_sse_stream(combined, raw_body_limit).await
         }
         SseAggregateKind::AnthropicMessages => {
-            aggregate_anthropic_sse_stream(stream, raw_body_limit).await
+            aggregate_anthropic_sse_stream(combined, raw_body_limit).await
         }
-        SseAggregateKind::GeminiNative => aggregate_gemini_sse_stream(stream, raw_body_limit).await,
+        SseAggregateKind::GeminiNative => {
+            aggregate_gemini_sse_stream(combined, raw_body_limit).await
+        }
     }
 }
 
@@ -12851,6 +13085,8 @@ struct GeminiCandidateAggregate {
     parts: Vec<Value>,
     finish_reason: Option<String>,
     extra_fields: serde_json::Map<String, Value>,
+    accumulated_visible_text: String,
+    accumulated_reasoning_text: String,
 }
 
 impl GeminiSseAggregate {
@@ -12994,13 +13230,36 @@ impl GeminiSseAggregate {
     }
 }
 
+/// Extract the new text delta from a cumulative Gemini snapshot. When the
+/// snapshot is strictly longer and starts with the previously accumulated text
+/// only the appended suffix is returned; otherwise the whole snapshot is the
+/// delta. Mirrors `parse_gemini`'s cumulative-text rule.
+fn gemini_cumulative_text_delta(accumulated: &mut String, snapshot: &str) -> String {
+    let delta = if snapshot.len() > accumulated.len() && snapshot.starts_with(accumulated.as_str())
+    {
+        snapshot[accumulated.len()..].to_string()
+    } else {
+        snapshot.to_string()
+    };
+    accumulated.clear();
+    accumulated.push_str(snapshot);
+    delta
+}
+
 impl GeminiCandidateAggregate {
     fn merge_part(&mut self, part: &Value) {
+        let mut pending_text_delta = None;
         if let Some(text) = part.get("text").and_then(Value::as_str) {
             let thought = part
                 .get("thought")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let accumulated = if thought {
+                &mut self.accumulated_reasoning_text
+            } else {
+                &mut self.accumulated_visible_text
+            };
+            let delta = gemini_cumulative_text_delta(accumulated, text);
             if let Some(last) = self.parts.iter_mut().rev().find(|candidate_part| {
                 candidate_part.get("text").is_some()
                     && candidate_part
@@ -13009,7 +13268,7 @@ impl GeminiCandidateAggregate {
                         .unwrap_or(false)
                         == thought
             }) {
-                append_json_string_field(last, "text", text);
+                append_json_string_field(last, "text", &delta);
                 if let Some(signature) = part.get("thoughtSignature").cloned() {
                     if let Some(object) = last.as_object_mut() {
                         object.insert("thoughtSignature".to_string(), signature);
@@ -13017,9 +13276,18 @@ impl GeminiCandidateAggregate {
                 }
                 return;
             }
+            pending_text_delta = Some(delta);
         }
         if part.get("functionCall").is_some() {
             merge_gemini_function_call_part(&mut self.parts, part);
+            return;
+        }
+        if let Some(delta) = pending_text_delta {
+            let mut merged_part = part.clone();
+            if let Some(object) = merged_part.as_object_mut() {
+                object.insert("text".to_string(), Value::String(delta));
+            }
+            self.parts.push(merged_part);
             return;
         }
         self.parts.push(part.clone());
@@ -14166,14 +14434,15 @@ impl BailianChatStreamFilterState {
 }
 
 fn find_sse_block_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
-    let lf = buffer.windows(2).position(|window| window == b"\n\n");
-    let crlf = buffer.windows(4).position(|window| window == b"\r\n\r\n");
-    match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf < lf => Some((crlf, 4)),
-        (Some(lf), _) => Some((lf, 2)),
-        (None, Some(crlf)) => Some((crlf, 4)),
-        (None, None) => None,
-    }
+    find_sse_block_delimiter_with_complete(buffer, false)
+}
+
+fn find_sse_block_delimiter_with_complete(
+    buffer: &[u8],
+    complete: bool,
+) -> Option<(usize, usize)> {
+    let (block_end, next_start) = shared_find_sse_block_delimiter(buffer, complete)?;
+    Some((block_end, next_start - block_end))
 }
 
 fn sse_data_payload(block: &str) -> Option<String> {
@@ -14184,8 +14453,8 @@ fn sse_data_payload(block: &str) -> Option<String> {
 /// Per-line `data:` values of an SSE block. Callers use this to recover
 /// several events glued together by a missing blank line (issue #487).
 fn sse_data_lines(block: &str) -> Vec<String> {
-    block
-        .lines()
+    split_sse_lines(block)
+        .into_iter()
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|data| data.trim_start().to_string())
         .collect()
@@ -14220,7 +14489,9 @@ fn extract_upstream_error_detail(body: &[u8]) -> Option<(String, String)> {
     let text = String::from_utf8_lossy(body);
     // Walk every SSE block and surface the first payload that carries an `error`.
     let mut rest = text.as_ref();
-    while let Some((index, delimiter_len)) = find_sse_block_delimiter(rest.as_bytes()) {
+    while let Some((index, delimiter_len)) =
+        find_sse_block_delimiter_with_complete(rest.as_bytes(), true)
+    {
         let block = &rest[..index + delimiter_len];
         if let Some(detail) = sse_block_error_detail(block) {
             return Some(detail);
@@ -15129,7 +15400,7 @@ fn should_rectify_encrypted_reasoning_state(status_code: u16, body: &[u8]) -> bo
 }
 
 fn should_attempt_unsupported_media_rectifier(status_code: u16) -> bool {
-    matches!(status_code, 400 | 415 | 422 | 501)
+    matches!(status_code, 400 | 404 | 415 | 422 | 501)
 }
 
 fn should_rectify_unsupported_media(status_code: u16, body: &[u8]) -> bool {
@@ -15140,6 +15411,11 @@ fn should_rectify_unsupported_media(status_code: u16, body: &[u8]) -> bool {
         return false;
     };
     let lower = message.to_ascii_lowercase();
+    if status_code == 404 {
+        // OpenRouter reports an image-capable-model miss as 404; other 404s
+        // remain ordinary not-found errors and keep failover semantics.
+        return lower.contains("no endpoints found that support image input");
+    }
 
     // Self-evident text-only rejections assert modality limits without mentioning
     // image/media. Domestic gateways often omit the third-person "s"
@@ -16392,6 +16668,11 @@ fn build_upstream_body_for_provider(
             upstream_response_body: None,
             upstream_response_body_bytes: 0,
         })?;
+    if ProviderBodyCompat::from_provider_meta(provider_meta, target_protocol)
+        == Some(ProviderBodyCompat::Copilot)
+    {
+        merge_copilot_tool_results_in_value(&mut value);
+    }
     if compact_compat.should_use_codex_chat_history()
         || conversion_route.is_some_and(should_enrich_codex_history_before_conversion)
     {
@@ -16479,6 +16760,14 @@ fn build_upstream_body_for_provider(
             observations.push_rewrite(super::observations::REWRITE_CAPSULE_EXPANDED, None);
         }
     }
+    if source_protocol == Some(AiProtocol::OpenAiResponses)
+        && matches!(
+            target_protocol,
+            AiProtocol::OpenAiChat | AiProtocol::AnthropicMessages
+        )
+    {
+        replace_foreign_compaction_items_for_conversion(&mut value);
+    }
     if remote_compaction.is_summarize() {
         // The upstream must see a plain summarization turn: Codex's
         // `compaction_trigger` is a private control item no third-party provider
@@ -16534,12 +16823,16 @@ fn build_upstream_body_for_provider(
         }
     }
     if target_protocol == AiProtocol::OpenAiResponses {
-        upstream_body = apply_openai_responses_prompt_cache_key_fallback(request, &upstream_body)
+        upstream_body = apply_openai_responses_prompt_cache_key_fallback(
+            request,
+            provider_meta,
+            &upstream_body,
+        )
             .inspect(|body| {
             if body.len() != upstream_body.len() || body.as_slice() != upstream_body.as_slice() {
                 observations.push_rewrite(
                     super::observations::REWRITE_PROMPT_CACHE_KEY,
-                    Some("injected from the session id".to_string()),
+                    Some("injected from the session id or stable prefix".to_string()),
                 );
             }
         })?;
@@ -16590,6 +16883,7 @@ fn build_upstream_body_for_provider(
         conversion_route,
         target_protocol,
         provider_meta,
+        provider,
     )?;
     // Cross-protocol -> xAI Responses: rewrite forced hosted `web_search`
     // tool_choice after IR conversion (native Responses passthrough already ran
@@ -16657,6 +16951,26 @@ fn build_upstream_body_for_provider(
         xai_namespace_restore_map,
         observations,
     })
+}
+
+/// Responses→Chat/Anthropic conversion cannot carry a foreign compaction item
+/// (its ciphertext belongs to another provider). Replace every remaining
+/// compaction item that has replayable text with the explanatory user message
+/// both capsule replay paths use, so the converted history carries context
+/// without leaking ciphertext. Native Responses passthrough is untouched.
+fn replace_foreign_compaction_items_for_conversion(value: &mut Value) {
+    let Some(input) = value.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in input.iter_mut() {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if !codex_remote_compaction::is_compaction_item_type(item_type) {
+            continue;
+        }
+        if let Some(text) = codex_remote_compaction::compaction_item_replay_text(item) {
+            *item = codex_remote_compaction::compaction_context_message(&text);
+        }
+    }
 }
 
 fn should_apply_third_party_native_responses_passthrough(
@@ -16731,6 +17045,23 @@ fn should_apply_xai_responses_passthrough(
             == Some(ProviderBodyCompat::Xai)
 }
 
+fn model_tail_lowercase(model: &str) -> String {
+    strip_one_m_context_marker(model)
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn value_model_tail_lowercase(value: &Value) -> Option<String> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(model_tail_lowercase)
+}
+
 /// Returns the restore map derived from the body **before** flatten (empty when
 /// not gated or no namespace tools). Mutates `upstream_body` in place on success.
 fn apply_xai_responses_passthrough_if_needed(
@@ -16739,22 +17070,67 @@ fn apply_xai_responses_passthrough_if_needed(
     conversion_route: Option<ConversionRoute>,
     target_protocol: AiProtocol,
     provider_meta: Option<&ProviderGatewayMeta>,
+    provider: Option<&UpstreamProvider>,
 ) -> Result<HashMap<String, NamespacedName>, GatewayForwardError> {
-    if !should_apply_xai_responses_passthrough(
+    if target_protocol != AiProtocol::OpenAiResponses {
+        return Ok(HashMap::new());
+    }
+    let provider_kind = ProviderBodyCompat::from_provider_meta(provider_meta, target_protocol);
+    let native_xai = should_apply_xai_responses_passthrough(
         source_protocol,
         conversion_route,
         target_protocol,
         provider_meta,
-    ) {
+    );
+    let native_responses = source_protocol == Some(AiProtocol::OpenAiResponses)
+        && conversion_route.is_none();
+    let may_be_copilot_grok = provider_kind == Some(ProviderBodyCompat::Copilot);
+    let may_be_opencode_muse = provider_kind == Some(ProviderBodyCompat::OpenCodeGo)
+        && native_responses;
+    if !native_xai && !may_be_copilot_grok && !may_be_opencode_muse {
         return Ok(HashMap::new());
     }
     let Ok(mut value) = serde_json::from_slice::<Value>(upstream_body) else {
         return Ok(HashMap::new());
     };
+    let model_tail = value_model_tail_lowercase(&value).unwrap_or_default();
+    let copilot_grok = may_be_copilot_grok && model_tail.starts_with("grok-");
+    let opencode_muse = may_be_opencode_muse && model_tail.starts_with("muse-");
+    if !native_xai && !copilot_grok && !opencode_muse {
+        return Ok(HashMap::new());
+    }
     // Map from pre-flatten tools so restore matches Chat naming without threading
     // state through ConversionContext.
     let restore_map = namespace_restore_map(&value);
-    apply_xai_responses_passthrough(&mut value).map_err(|message| GatewayForwardError {
+    if opencode_muse && !native_xai {
+        if flatten_request_namespaces(&mut value).map_err(|message| GatewayForwardError {
+            message: format!("OpenCode Muse Responses namespace flatten failed: {message}"),
+            kind: GatewayFailureKind::RequestSchema,
+            upstream_request_body: Some(upstream_body.clone()),
+            upstream_response_body: None,
+            upstream_response_body_bytes: 0,
+        })? {
+            *upstream_body = serde_json::to_vec(&value).map_err(|error| GatewayForwardError {
+                message: format!("Failed to serialize OpenCode Muse Responses body: {error}"),
+                kind: GatewayFailureKind::GatewayParse,
+                upstream_request_body: Some(upstream_body.clone()),
+                upstream_response_body: None,
+                upstream_response_body_bytes: 0,
+            })?;
+        }
+        return Ok(restore_map);
+    }
+    let upstream_default_model =
+        provider.and_then(|provider| provider.model_mapping.default_model.as_deref());
+    let declared_models = provider
+        .map(|provider| provider.meta.declared_models.as_slice())
+        .unwrap_or(&[]);
+    apply_xai_responses_passthrough_with_model_fallback(
+        &mut value,
+        upstream_default_model,
+        declared_models,
+    )
+    .map_err(|message| GatewayForwardError {
         message: format!("xAI Responses passthrough failed: {message}"),
         kind: GatewayFailureKind::RequestSchema,
         upstream_request_body: Some(upstream_body.clone()),
@@ -17056,20 +17432,8 @@ fn take_sse_block_with_delimiter(buffer: &mut String) -> Option<String> {
 }
 
 fn find_sse_text_delimiter(buffer: &str) -> Option<(usize, usize)> {
-    let bytes = buffer.as_bytes();
-    let crlf = bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| (index, 4));
-    let lf = bytes
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|index| (index, 2));
-    match (crlf, lf) {
-        (Some(crlf), Some(lf)) => Some(if crlf.0 <= lf.0 { crlf } else { lf }),
-        (Some(delimiter), None) | (None, Some(delimiter)) => Some(delimiter),
-        (None, None) => None,
-    }
+    let (block_end, next_start) = find_sse_block_delimiter_str(buffer, false)?;
+    Some((block_end, next_start - block_end))
 }
 
 fn rewrite_sse_data_payload(block: &str, restored: &str) -> Vec<u8> {
@@ -17127,14 +17491,7 @@ fn first_line_ending(text: &str) -> Option<&'static str> {
 }
 
 fn split_first_sse_line(text: &str) -> (&str, &'static str, &str) {
-    let Some(lf_index) = text.as_bytes().iter().position(|byte| *byte == b'\n') else {
-        return (text, "", "");
-    };
-    if lf_index > 0 && text.as_bytes().get(lf_index - 1) == Some(&b'\r') {
-        (&text[..lf_index - 1], "\r\n", &text[lf_index + 1..])
-    } else {
-        (&text[..lf_index], "\n", &text[lf_index + 1..])
-    }
+    shared_split_first_sse_line(text)
 }
 
 fn split_sse_trailing_delimiter(block: &str) -> (&str, &str) {
@@ -17247,19 +17604,32 @@ fn gemini_shadow_session_key(
         .map(|session_id| GeminiShadowSessionKey::new(provider.id.clone(), session_id))
 }
 
-fn gateway_session_id_hint(request: &DebugHttpRequest, body: &Value) -> Option<String> {
-    for header_name in [
-        "x-ai-toolbox-session-id",
-        "x-session-id",
-        "x-conversation-id",
-        "chatgpt-conversation-id",
-        // Do not use chatgpt-account-id: account-level ids would share shadow store /
-        // prompt_cache_key across concurrent sessions on the same account.
-    ] {
-        if let Some(value) =
-            header_value_ci(&request.headers, header_name).filter(|value| !value.trim().is_empty())
-        {
-            return Some(value.trim().to_string());
+fn session_id_hint_from_body_value(body: &Value) -> Option<String> {
+    if let Some(user_id) = body
+        .pointer("/metadata/user_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match serde_json::from_str::<Value>(user_id) {
+            Ok(parsed) => {
+                if let Some(session_id) = parsed
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    return Some(session_id.to_string());
+                }
+            }
+            Err(_) => {
+                if let Some((_, suffix)) = user_id.rsplit_once("_session_") {
+                    let suffix = suffix.trim();
+                    if !suffix.is_empty() {
+                        return Some(suffix.to_string());
+                    }
+                }
+            }
         }
     }
     for pointer in [
@@ -17280,27 +17650,274 @@ fn gateway_session_id_hint(request: &DebugHttpRequest, body: &Value) -> Option<S
     None
 }
 
+fn gateway_session_id_hint(request: &DebugHttpRequest, body: &Value) -> Option<String> {
+    for header_name in [
+        "x-ai-toolbox-session-id",
+        // Claude Code session headers.
+        "x-claude-code-session-id",
+        "claude-code-session-id",
+        // Codex session headers; also keeps the legacy aliases.
+        "session_id",
+        "x-session-id",
+        "session-id",
+        "x-conversation-id",
+        "chatgpt-conversation-id",
+        "thread-id",
+        "x-codex-thread-id",
+        // Do not use chatgpt-account-id: account-level ids would share shadow store /
+        // prompt_cache_key across concurrent sessions on the same account.
+    ] {
+        if let Some(value) =
+            header_value_ci(&request.headers, header_name).filter(|value| !value.trim().is_empty())
+        {
+            return Some(value.trim().to_string());
+        }
+    }
+    // Prefer the original client request body (before any protocol conversion
+    // or field re-encoding); fall back to the converted upstream body for
+    // fields such as `cachedContent` that only exist there.
+    if let Ok(raw_body) = serde_json::from_slice::<Value>(&request.body) {
+        if let Some(hint) = session_id_hint_from_body_value(&raw_body) {
+            return Some(hint);
+        }
+    }
+    session_id_hint_from_body_value(body)
+}
+
+fn uses_gpt_62_leading_developer_instructions(model: &str) -> bool {
+    matches!(
+        model_tail_lowercase(model).as_str(),
+        "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra"
+    )
+}
+
+fn has_non_empty_previous_response_id(value: &Value) -> bool {
+    value
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn promote_gpt_62_instructions_to_developer(
+    value: &mut Value,
+    is_codex_official: bool,
+) -> bool {
+    let Some(model) = value.get("model").and_then(Value::as_str) else {
+        return false;
+    };
+    if !uses_gpt_62_leading_developer_instructions(model)
+        || has_non_empty_previous_response_id(value)
+    {
+        return false;
+    }
+    let Some(instructions) = value
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+    else {
+        return false;
+    };
+    let developer_message = if is_codex_official {
+        json!({
+            "type": "message",
+            "role": "developer",
+            "content": instructions,
+        })
+    } else {
+        json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": instructions}],
+        })
+    };
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let existing_input = object.get("input").cloned();
+    let new_input = match existing_input {
+        Some(Value::Array(mut items)) => {
+            items.insert(0, developer_message);
+            items
+        }
+        Some(Value::String(text)) => {
+            let user_message = if is_codex_official {
+                json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": text,
+                })
+            } else {
+                json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                })
+            };
+            vec![developer_message, user_message]
+        }
+        Some(Value::Object(existing)) => vec![developer_message, Value::Object(existing)],
+        Some(Value::Null) | None => vec![developer_message],
+        Some(_) => return false,
+    };
+    object.insert("input".to_string(), Value::Array(new_input));
+    object.remove("instructions");
+    true
+}
+
+fn extract_leading_developer_text(value: &Value) -> Option<String> {
+    let first = value.get("input")?.as_array()?.first()?;
+    if first.get("role").and_then(Value::as_str) != Some("developer") {
+        return None;
+    }
+    match first.get("content") {
+        Some(Value::String(text)) => (!text.is_empty()).then(|| text.clone()),
+        Some(Value::Array(parts)) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push('\n');
+                        }
+                        joined.push_str(text);
+                    }
+                }
+            }
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(boolean) => boolean.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => serde_json::to_string(text).unwrap_or_default(),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(canonical_json_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let fields = entries
+                .into_iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        canonical_json_string(value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{fields}}}")
+        }
+    }
+}
+
+fn derive_stable_gpt_62_responses_prompt_cache_key(
+    value: &Value,
+    bare_model: &str,
+) -> Option<String> {
+    if !matches!(bare_model, "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra") {
+        return None;
+    }
+    if has_non_empty_previous_response_id(value) {
+        return None;
+    }
+    let tools = value
+        .get("tools")
+        .and_then(Value::as_array)
+        .filter(|tools| !tools.is_empty())
+        .map(|tools| Value::Array(tools.clone()))
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let developer_text = extract_leading_developer_text(value);
+    if tools.as_array().is_none_or(|tools| tools.is_empty()) && developer_text.is_none() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"ai-toolbox:responses-pck:v1\0");
+    hasher.update(bare_model.as_bytes());
+    hasher.update(canonical_json_string(&tools).as_bytes());
+    if let Some(developer_text) = developer_text.as_deref() {
+        hasher.update(truncate_utf8_prefix(developer_text, 4096).as_bytes());
+    }
+    let digest = hasher.finalize();
+    let suffix = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(format!("aitb-pck-{suffix}"))
+}
+
 fn apply_openai_responses_prompt_cache_key_fallback(
     request: &DebugHttpRequest,
+    provider_meta: Option<&ProviderGatewayMeta>,
     body: &[u8],
 ) -> Result<Vec<u8>, GatewayForwardError> {
     let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
         return Ok(body.to_vec());
     };
-    let Some(session_id) = gateway_session_id_hint(request, &value) else {
+    let provider_kind =
+        ProviderBodyCompat::from_provider_meta(provider_meta, AiProtocol::OpenAiResponses);
+    let mut changed = promote_gpt_62_instructions_to_developer(
+        &mut value,
+        provider_kind == Some(ProviderBodyCompat::CodexOfficial),
+    );
+    if !value.is_object() {
         return Ok(body.to_vec());
-    };
-    let Value::Object(object) = &mut value else {
-        return Ok(body.to_vec());
-    };
-    let has_prompt_cache_key = object
+    }
+    let has_prompt_cache_key = value
         .get("prompt_cache_key")
         .and_then(Value::as_str)
         .is_some_and(|value| !value.trim().is_empty());
-    if has_prompt_cache_key {
+    if !has_prompt_cache_key {
+        let stable_key = if matches!(
+            provider_kind,
+            Some(
+                ProviderBodyCompat::CodexOfficial
+                    | ProviderBodyCompat::Copilot
+                    | ProviderBodyCompat::Xai
+            )
+        ) {
+            None
+        } else {
+            value.get("model").and_then(Value::as_str).and_then(|model| {
+                let bare_model = model_tail_lowercase(model);
+                derive_stable_gpt_62_responses_prompt_cache_key(&value, &bare_model)
+            })
+        };
+        let key = stable_key.or_else(|| gateway_session_id_hint(request, &value));
+        if let Some(key) = key {
+            if let Value::Object(object) = &mut value {
+                object.insert("prompt_cache_key".to_string(), Value::String(key));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
         return Ok(body.to_vec());
     }
-    object.insert("prompt_cache_key".to_string(), Value::String(session_id));
     serde_json::to_vec(&value).map_err(|error| GatewayForwardError {
         message: format!("Failed to serialize Responses prompt_cache_key fallback body: {error}"),
         kind: GatewayFailureKind::GatewayParse,
@@ -17460,6 +18077,179 @@ pub(super) fn apply_predictive_media_policy_for_test(
     value
 }
 
+/// Whether a GPT model accepts the distinct `max` reasoning effort tier:
+/// GPT 5.6+ bare or as a Sol / Terra / Luna / Astra variant.
+fn supports_max_reasoning_effort_for_bare_model(bare_model: &str) -> bool {
+    let Some(rest) = bare_model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let (version, variant) = rest.split_once('-').unwrap_or((rest, ""));
+    if !matches!(variant, "" | "sol" | "terra" | "luna" | "astra") {
+        return false;
+    }
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => major > 5 || (major == 5 && minor >= 6),
+        _ => false,
+    }
+}
+
+fn is_known_non_reasoning_effort_model(bare_model: &str) -> bool {
+    if bare_model.starts_with("chatgpt-4") || bare_model.starts_with("llama") {
+        return true;
+    }
+    if let Some(rest) = bare_model.strip_prefix("gpt-") {
+        let major_digits = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+        if let Ok(major) = major_digits.parse::<u32>() {
+            // gpt-<5 (gpt-3.5, gpt-4, gpt-4o, gpt-4.1, ...). `gpt-oss-*`
+            // has no numeric major and is intentionally not matched.
+            return major < 5;
+        }
+    }
+    false
+}
+
+fn clamp_outbound_reasoning_effort_for_bare_model(
+    bare_model: &str,
+    effort: &str,
+) -> String {
+    let lower = effort.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "none" | "off" | "disabled") {
+        return effort.to_string();
+    }
+    if !matches!(
+        lower.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        return effort.to_string();
+    }
+    if bare_model == "gpt-5-pro" || bare_model.starts_with("gpt-5-pro-") {
+        return "high".to_string();
+    }
+    let mut clamped = lower.as_str();
+    if clamped == "max" && !supports_max_reasoning_effort_for_bare_model(bare_model) {
+        clamped = "xhigh";
+    }
+    let is_gpt_pro = bare_model.starts_with("gpt-")
+        && (bare_model.ends_with("-pro") || bare_model.contains("-pro-"));
+    if is_gpt_pro && clamped == "low" {
+        clamped = "medium";
+    }
+    clamped.to_string()
+}
+
+fn should_strip_codex_hosted_web_search(
+    value: &Value,
+    provider_meta: Option<&ProviderGatewayMeta>,
+    provider_kind: Option<ProviderBodyCompat>,
+) -> bool {
+    if provider_kind == Some(ProviderBodyCompat::CodexOfficial) {
+        return false;
+    }
+    if matches!(
+        provider_kind,
+        Some(
+            ProviderBodyCompat::Copilot
+                | ProviderBodyCompat::Mimo
+                | ProviderBodyCompat::Longcat
+                | ProviderBodyCompat::Ollama
+        )
+    ) {
+        return true;
+    }
+    if let Some(provider_type) = provider_meta
+        .and_then(|meta| meta.provider_type.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let normalized = provider_type.to_ascii_lowercase().replace('_', "-");
+        if matches!(
+            normalized.as_str(),
+            "stepfun" | "teleai" | "xfyun" | "qianfan"
+        ) {
+            return true;
+        }
+    }
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(model_tail_lowercase)
+        .is_some_and(|model| {
+            ["gemini", "mimo", "longcat", "qwen3-coder"]
+                .iter()
+                .any(|prefix| model.starts_with(prefix))
+        })
+}
+
+/// Remove Codex hosted `web_search` tools from a Responses request. When
+/// `tools` becomes empty the key is removed; a `tool_choice` pointing at
+/// `web_search` (or any `tool_choice` left with no tools) is dropped too.
+fn strip_codex_hosted_web_search(body: &mut Value) -> bool {
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let is_web_search = |tool: &Value| {
+        tool.get("type").and_then(Value::as_str) == Some("web_search")
+    };
+    let mut changed = false;
+    let mut tools_gone = false;
+    if let Some(Value::Array(tools)) = object.get_mut("tools") {
+        let before = tools.len();
+        tools.retain(|tool| !is_web_search(tool));
+        changed = tools.len() != before;
+        tools_gone = changed && tools.is_empty();
+    }
+    if tools_gone {
+        object.remove("tools");
+    }
+    let choice_is_web_search = object.get("tool_choice").is_some_and(is_web_search);
+    if choice_is_web_search || (tools_gone && object.contains_key("tool_choice")) {
+        object.remove("tool_choice");
+        changed = true;
+    }
+    changed
+}
+
+fn normalize_outbound_reasoning_effort_for_model(value: &mut Value) {
+    let Some(model) = value.get("model").and_then(Value::as_str) else {
+        return;
+    };
+    let bare_model = model_tail_lowercase(model);
+    if bare_model.is_empty() {
+        return;
+    }
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if is_known_non_reasoning_effort_model(&bare_model) {
+        object.remove("reasoning_effort");
+        if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+            reasoning.remove("effort");
+            if reasoning.is_empty() {
+                object.remove("reasoning");
+            }
+        }
+        return;
+    }
+    if let Some(effort) = object.get("reasoning_effort").and_then(Value::as_str) {
+        let clamped = clamp_outbound_reasoning_effort_for_bare_model(&bare_model, effort);
+        object.insert("reasoning_effort".to_string(), Value::String(clamped));
+    }
+    if let Some(effort) = object
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .and_then(Value::as_str)
+    {
+        let clamped = clamp_outbound_reasoning_effort_for_bare_model(&bare_model, effort);
+        if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+            reasoning.insert("effort".to_string(), Value::String(clamped));
+        }
+    }
+}
+
 fn apply_outbound_adapter_compat_value(
     value: &mut Value,
     conversion_route: Option<ConversionRoute>,
@@ -17479,6 +18269,15 @@ fn apply_outbound_adapter_compat_value(
             inferred_codex_chat_reasoning.as_ref()
         };
 
+    if target_protocol == AiProtocol::OpenAiResponses {
+        promote_gpt_62_instructions_to_developer(
+            value,
+            provider_kind == Some(ProviderBodyCompat::CodexOfficial),
+        );
+        if should_strip_codex_hosted_web_search(value, provider_meta, provider_kind) {
+            strip_codex_hosted_web_search(value);
+        }
+    }
     apply_provider_body_compat_before_generic(value, target_protocol, provider_kind);
     if target_protocol == AiProtocol::OpenAiChat {
         apply_codex_chat_reasoning_config(value, codex_chat_reasoning);
@@ -17532,6 +18331,12 @@ fn apply_outbound_adapter_compat_value(
     if target_protocol == AiProtocol::OpenAiChat {
         apply_openai_chat_reasoning_field_policy(value, reasoning_policy);
         apply_deepseek_openai_chat_reasoning_policy_after_generic(value, provider_kind);
+    }
+    if matches!(
+        target_protocol,
+        AiProtocol::OpenAiChat | AiProtocol::OpenAiResponses
+    ) {
+        normalize_outbound_reasoning_effort_for_model(value);
     }
     apply_predictive_unsupported_media_policy(value, provider_meta);
     if provider_kind == Some(ProviderBodyCompat::Ollama)
@@ -17612,6 +18417,7 @@ impl ReasoningFieldPolicy {
             .as_deref()
         {
             Some("openrouter" | "nanogpt") => Self::Reasoning,
+            Some("mistral") => Self::None,
             _ => Self::ReasoningContent,
         }
     }
@@ -17794,6 +18600,13 @@ fn apply_provider_body_compat_after_generic(
     // both break the turn upstream. Enum adaptation is gated by the resolved
     // upstream model and every other tool schema stays byte-identical.
     super::compat::gemini_chat_schema::apply_chat_tool_schema_compat(value);
+    if let Some(model) = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    {
+        gemini_chat_schema::fill_gemini_thought_signature_fallback(value, &model);
+    }
 }
 
 fn apply_openai_chat_provider_body_compat_before_generic(
@@ -17813,6 +18626,11 @@ fn apply_openai_chat_provider_body_compat_before_generic(
             convert_response_format_json_schema_to_json_object(object);
             strip_moonshot_fixed_sampling_params(object);
             backfill_tool_call_reasoning_content(object);
+            let mut wrapped = Value::Object(std::mem::take(object));
+            gemini_chat_schema::wrap_moonshot_ref_siblings_in_chat_tools(&mut wrapped);
+            if let Value::Object(restored) = wrapped {
+                *object = restored;
+            }
         }
         Some(ProviderBodyCompat::Zai) => {
             convert_response_format_json_schema_to_json_object(object);
@@ -17954,6 +18772,8 @@ fn apply_codex_official_responses_body_compat(object: &mut serde_json::Map<Strin
     // ChatGPT Codex backend rejects it just like the other token aliases
     // (cc-switch / AxonHub).
     object.remove("max_output_tokens");
+    object.remove("temperature");
+    object.remove("top_p");
     object.remove("metadata");
     // The ChatGPT Codex backend rejects `user` with a 400 Bad Request
     // (AxonHub 147e6791); Chat-source clients may still set it.
@@ -17984,6 +18804,12 @@ fn apply_codex_official_responses_body_compat(object: &mut serde_json::Map<Strin
             .entry("summary".to_string())
             .or_insert_with(|| Value::String("auto".to_string()));
     }
+    object
+        .entry("instructions".to_string())
+        .or_insert_with(|| Value::String(String::new()));
+    object
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
 
     scrub_codex_official_replayed_state(object);
 }
@@ -18110,6 +18936,136 @@ fn dashes_to_dot_in_last_copilot_version(id: &str) -> Option<String> {
         return None;
     }
     Some(format!("{head}.{last_segment}"))
+}
+
+/// Merge Claude-style `tool_result` and `text` blocks inside user messages
+/// for Copilot, then merge consecutive `tool_result`-only user messages.
+/// Phase 1 absorbs text into tool results so Copilot does not treat the turn
+/// as a fresh user request; Phase 2 collapses adjacent tool-result-only turns.
+/// Only Anthropic-shaped `messages` arrays are touched; other shapes are
+/// returned unchanged and the transform is idempotent.
+fn merge_copilot_tool_results_in_value(value: &mut Value) -> bool {
+    let mut changed = false;
+    let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if messages.is_empty() {
+        return false;
+    }
+
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut tool_results = Vec::new();
+        let mut text_blocks = Vec::new();
+        let mut valid = true;
+        for block in content {
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_result") => tool_results.push(block.clone()),
+                Some("text") => text_blocks.push(block.clone()),
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || tool_results.is_empty() || text_blocks.is_empty() {
+            continue;
+        }
+        let merged = if tool_results.len() == text_blocks.len() {
+            for (tool_result, text_block) in tool_results.iter_mut().zip(text_blocks.iter()) {
+                append_text_to_single_copilot_tool_result(tool_result, text_block);
+            }
+            tool_results
+        } else {
+            if let Some(last_tool_result) = tool_results.last_mut() {
+                for text_block in &text_blocks {
+                    append_text_to_single_copilot_tool_result(last_tool_result, text_block);
+                }
+            }
+            tool_results
+        };
+        message["content"] = Value::Array(merged);
+        changed = true;
+    }
+
+    if !messages.windows(2).any(|pair| {
+        is_copilot_tool_result_only_message(&pair[0])
+            && is_copilot_tool_result_only_message(&pair[1])
+    }) {
+        return changed;
+    }
+
+    let mut merged_messages = Vec::with_capacity(messages.len());
+    let mut pending = std::mem::take(messages).into_iter().peekable();
+    while let Some(mut message) = pending.next() {
+        if is_copilot_tool_result_only_message(&message)
+            && pending.peek().is_some_and(is_copilot_tool_result_only_message)
+        {
+            let mut combined_content = std::mem::take(
+                message["content"]
+                    .as_array_mut()
+                    .expect("tool_result-only message has an array content"),
+            );
+            while pending.peek().is_some_and(is_copilot_tool_result_only_message) {
+                let mut next = pending.next().expect("peeked message exists");
+                combined_content.append(
+                    next["content"]
+                        .as_array_mut()
+                        .expect("tool_result-only message has an array content"),
+                );
+            }
+            message = serde_json::json!({
+                "role": "user",
+                "content": combined_content
+            });
+            changed = true;
+        }
+        merged_messages.push(message);
+    }
+    *messages = merged_messages;
+    changed
+}
+
+fn append_text_to_single_copilot_tool_result(tool_result: &mut Value, text_block: &Value) {
+    let text = text_block
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        return;
+    }
+    match tool_result.get_mut("content") {
+        Some(Value::String(existing)) => {
+            existing.push('\n');
+            existing.push_str(text);
+        }
+        Some(Value::Array(parts)) => {
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        _ => {
+            tool_result["content"] = Value::String(text.to_string());
+        }
+    }
+}
+
+fn is_copilot_tool_result_only_message(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks
+                    .iter()
+                    .all(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+        })
 }
 
 fn strip_copilot_openai_chat_thinking_blocks(object: &mut serde_json::Map<String, Value>) {
@@ -18458,6 +19414,13 @@ fn apply_anthropic_provider_body_compat(
     object: &mut serde_json::Map<String, Value>,
     provider_kind: Option<ProviderBodyCompat>,
 ) {
+    if provider_kind == Some(ProviderBodyCompat::Copilot) {
+        let mut wrapped = Value::Object(std::mem::take(object));
+        merge_copilot_tool_results_in_value(&mut wrapped);
+        if let Value::Object(restored) = wrapped {
+            *object = restored;
+        }
+    }
     if provider_kind == Some(ProviderBodyCompat::Zai) {
         clamp_zai_anthropic_user_id(object);
     }
@@ -19223,9 +20186,13 @@ fn normalize_openai_chat_for_provider_compat(
         object.remove("reasoning_effort");
     }
 
+    let preserve_google_thought_signature = object
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(gemini_chat_schema::is_gemini_model);
     sanitize_openai_chat_tools(object);
     if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
-        sanitize_openai_chat_messages(messages, placement);
+        sanitize_openai_chat_messages(messages, placement, preserve_google_thought_signature);
     }
 }
 
@@ -19253,7 +20220,11 @@ fn is_supported_openai_chat_tool(tool: &Value) -> bool {
             .is_some_and(|name| !name.trim().is_empty())
 }
 
-fn sanitize_openai_chat_messages(messages: &mut Vec<Value>, placement: InstructionPlacement) {
+fn sanitize_openai_chat_messages(
+    messages: &mut Vec<Value>,
+    placement: InstructionPlacement,
+    preserve_google_thought_signature: bool,
+) {
     let mut removed_tool_call_ids = Vec::new();
     let mut filtered_messages = Vec::with_capacity(messages.len());
 
@@ -19269,7 +20240,11 @@ fn sanitize_openai_chat_messages(messages: &mut Vec<Value>, placement: Instructi
             if object.get("role").and_then(Value::as_str) == Some("system") {
                 flatten_system_text_parts(object);
             }
-            sanitize_openai_chat_tool_calls(object, &mut removed_tool_call_ids);
+            sanitize_openai_chat_tool_calls(
+                object,
+                &mut removed_tool_call_ids,
+                preserve_google_thought_signature,
+            );
             if should_drop_empty_assistant_message(object) {
                 continue;
             }
@@ -19324,11 +20299,15 @@ fn openai_chat_part_text(part: &Value) -> Option<String> {
 fn sanitize_openai_chat_tool_calls(
     object: &mut serde_json::Map<String, Value>,
     removed_tool_call_ids: &mut Vec<String>,
+    preserve_google_thought_signature: bool,
 ) {
     let mut should_remove_tool_calls = false;
     if let Some(Value::Array(tool_calls)) = object.get_mut("tool_calls") {
         for tool_call in tool_calls.iter_mut() {
-            strip_google_thought_signature_extra_content(tool_call);
+            strip_google_thought_signature_extra_content(
+                tool_call,
+                preserve_google_thought_signature,
+            );
             normalize_openai_chat_tool_call_arguments(tool_call);
         }
         tool_calls.retain(|tool_call| {
@@ -19345,7 +20324,27 @@ fn sanitize_openai_chat_tool_calls(
     }
 }
 
-fn strip_google_thought_signature_extra_content(tool_call: &mut Value) {
+fn google_object_has_forged_signature(google: Option<&Value>) -> bool {
+    google.and_then(Value::as_object).is_some_and(|google| {
+        google
+            .get("thought_signature")
+            .or_else(|| google.get("thoughtSignature"))
+            .and_then(Value::as_str)
+            .is_some_and(|signature| signature.trim().starts_with("ai-toolbox.sig."))
+    })
+}
+
+fn google_extra_content_has_forged_signature(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("google"))
+        .is_some_and(|google| google_object_has_forged_signature(Some(google)))
+}
+
+fn strip_google_thought_signature_extra_content(
+    tool_call: &mut Value,
+    preserve_google_thought_signature: bool,
+) {
     let Some(tool_call_object) = tool_call.as_object_mut() else {
         return;
     };
@@ -19363,7 +20362,12 @@ fn strip_google_thought_signature_extra_content(tool_call: &mut Value) {
         tool_call_object.remove("google");
     }
     for key in ["extra_content", "extraContent"] {
-        if google_extra_content_has_signature(tool_call_object.get(key)) {
+        let should_strip = if preserve_google_thought_signature {
+            google_extra_content_has_forged_signature(tool_call_object.get(key))
+        } else {
+            google_extra_content_has_signature(tool_call_object.get(key))
+        };
+        if should_strip {
             tool_call_object.remove(key);
         }
     }
@@ -19554,13 +20558,44 @@ fn infer_codex_chat_reasoning_config(
         .provider_type
         .as_deref()
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+        .replace('_', "-");
     let api_format = provider_meta
         .api_format
         .as_deref()
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+        .replace('_', "-");
     let platform = format!("{provider_type} {api_format}");
+
+    if platform.contains("modelscope") {
+        return Some(thinking_only_codex_chat_reasoning_config(
+            "enable_thinking",
+            "reasoning_content",
+        ));
+    }
+
+    if platform.contains("opencode") {
+        return Some(CodexChatReasoningMeta {
+            supports_thinking: Some(true),
+            supports_effort: Some(true),
+            thinking_param: Some("none".to_string()),
+            effort_param: Some("reasoning_effort".to_string()),
+            effort_value_mode: Some("zen".to_string()),
+            output_format: Some("reasoning_content".to_string()),
+        });
+    }
+
+    if platform.contains("mistral") {
+        return Some(CodexChatReasoningMeta {
+            supports_thinking: Some(false),
+            supports_effort: Some(false),
+            thinking_param: Some("none".to_string()),
+            effort_param: Some("none".to_string()),
+            effort_value_mode: None,
+            output_format: Some("auto".to_string()),
+        });
+    }
 
     if platform.contains("openrouter") {
         return Some(CodexChatReasoningMeta {
@@ -20123,19 +21158,56 @@ fn should_downgrade_copilot_warmup_request(
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return false;
     };
+    if body.get("max_tokens").and_then(Value::as_u64) != Some(1) {
+        return false;
+    }
     if is_copilot_compact_request(&body) || copilot_initiator_from_body(Some(&body)) != "user" {
         return false;
     }
-    body.get("tools")
+    if body
+        .get("tools")
         .and_then(Value::as_array)
-        .is_none_or(|tools| tools.is_empty())
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return false;
+    }
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let [message] = messages.as_slice() else {
+        return false;
+    };
+    // Claude Code sends "." for its startup check and a temporary-cache "Hi"
+    // for model validation; anything else is a real single-token request.
+    match message.get("content") {
+        Some(Value::String(text)) => text == ".",
+        Some(Value::Array(blocks)) => matches!(
+            blocks.as_slice(),
+            [block]
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && block.get("text").and_then(Value::as_str) == Some("Hi")
+                    && block
+                        .pointer("/cache_control/type")
+                        .and_then(Value::as_str)
+                        == Some("ephemeral")
+        ),
+        _ => false,
+    }
 }
 
 fn copilot_model_uses_responses_api(model: &str) -> bool {
-    let normalized = strip_one_m_context_marker(model)
+    let stripped = strip_one_m_context_marker(model);
+    let stripped = stripped.trim();
+    let bare = stripped
+        .rsplit('/')
+        .next()
+        .unwrap_or(stripped)
         .trim()
         .to_ascii_lowercase();
-    let Some(rest) = normalized.strip_prefix("gpt-") else {
+    if bare.starts_with("mai-") || bare.starts_with("grok-") {
+        return true;
+    }
+    let Some(rest) = bare.strip_prefix("gpt-") else {
         return false;
     };
     let major_digits = rest
@@ -20148,7 +21220,7 @@ fn copilot_model_uses_responses_api(model: &str) -> bool {
     let Ok(major) = major_digits.parse::<u32>() else {
         return false;
     };
-    major >= 5 && !normalized.starts_with("gpt-5-mini")
+    major >= 5 && !bare.starts_with("gpt-5-mini")
 }
 
 async fn resolve_copilot_token_for_provider(
@@ -20467,7 +21539,10 @@ fn build_provider_target_url(
     target_streaming: bool,
     upstream_model_id: &str,
 ) -> Result<reqwest::Url, String> {
-    if provider.is_full_url {
+    let use_gemini_native_resolver = provider.target_protocol == AiProtocol::GeminiNative
+        && provider.custom_path.is_none()
+        && provider.plugin_provider.is_none();
+    if provider.is_full_url && !use_gemini_native_resolver {
         let query = converted_route_query(route_query, conversion_route, target_streaming);
         return build_full_target_url(&provider.base_url, query.as_deref());
     }
@@ -20511,6 +21586,28 @@ fn build_provider_target_url(
         let relative_path =
             plugin_provider_forwarded_path(forwarded_path, provider.target_protocol);
         return build_plugin_target_url(&provider.base_url, relative_path, query.as_deref());
+    }
+
+    if use_gemini_native_resolver {
+        let query = if conversion_route.is_some() {
+            converted_route_query(route_query, conversion_route, target_streaming)
+        } else {
+            route_query.map(str::to_string)
+        };
+        let api_version = gemini_api_version_from_base_url(&provider.base_url);
+        let normalized_model =
+            normalize_gemini_model_id(strip_one_m_context_marker(upstream_model_id.trim()));
+        let resolved = resolve_gemini_native_url(
+            &provider.base_url,
+            &api_version,
+            normalized_model,
+            target_streaming,
+            provider.is_full_url,
+            query.as_deref(),
+        );
+        return reqwest::Url::parse(&resolved).map_err(|error| {
+            format!("Invalid upstream base URL '{}': {error}", provider.base_url)
+        });
     }
 
     if is_deepseek_legacy_completion_forward(provider, forwarded_path) {
@@ -20838,10 +21935,8 @@ fn gemini_native_forwarded_path(
     target_streaming: bool,
     provider_base_url: &str,
 ) -> String {
-    let model = strip_one_m_context_marker(model)
-        .trim()
-        .strip_prefix("models/")
-        .unwrap_or_else(|| strip_one_m_context_marker(model).trim());
+    let stripped_model = strip_one_m_context_marker(model);
+    let model = normalize_gemini_model_id(stripped_model.trim());
     let action = if target_streaming {
         "streamGenerateContent"
     } else {
@@ -21682,14 +22777,20 @@ fn copilot_initiator_from_body(body: Option<&Value>) -> &'static str {
     let Some(body) = body else {
         return "user";
     };
+    // Responses requests classify strictly from `input`; never apply the
+    // Anthropic compact/subagent heuristics to them.
+    if let Some(input) = body.get("input") {
+        return match input {
+            Value::Array(items) => copilot_initiator_from_responses_input(items),
+            Value::Object(_) => copilot_initiator_from_responses_input(std::slice::from_ref(input)),
+            _ => "user",
+        };
+    }
     if detect_copilot_subagent(body) || is_copilot_compact_request(body) {
         return "agent";
     }
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         return copilot_initiator_from_chat_messages(messages);
-    }
-    if let Some(input) = body.get("input").and_then(Value::as_array) {
-        return copilot_initiator_from_responses_input(input);
     }
     "user"
 }
@@ -21713,21 +22814,35 @@ fn copilot_initiator_from_chat_messages(messages: &[Value]) -> &'static str {
 }
 
 fn copilot_initiator_from_responses_input(input: &[Value]) -> &'static str {
-    let Some(last_item) = input.last() else {
-        return "user";
-    };
-    match last_item.get("type").and_then(Value::as_str) {
-        Some("function_call_output" | "tool_result") => "agent",
-        Some("message") => {
-            if last_item.get("role").and_then(Value::as_str) == Some("user") {
-                "user"
-            } else {
-                "agent"
-            }
+    let initiator_for_item = |item: &Value| {
+        let item_type = item.get("type").and_then(Value::as_str);
+        if item_type.is_some_and(|kind| {
+            matches!(
+                kind,
+                "function_call_output"
+                    | "custom_tool_call_output"
+                    | "tool_search_output"
+                    | "tool_result"
+            ) || kind.ends_with("_call_output")
+        }) {
+            return Some("agent");
         }
-        Some(_) => "agent",
-        None => "user",
-    }
+        match item.get("role").and_then(Value::as_str) {
+            Some("user") => Some("user"),
+            Some("assistant" | "system" | "developer") => None,
+            _ => match item_type {
+                Some("reasoning" | "function_call" | "custom_tool_call" | "tool_search_call") => {
+                    None
+                }
+                _ => Some("user"),
+            },
+        }
+    };
+    input
+        .iter()
+        .rev()
+        .find_map(initiator_for_item)
+        .unwrap_or("user")
 }
 
 fn chat_message_content_contains_tool_result_marker(value: Option<&Value>) -> bool {
@@ -22184,7 +23299,9 @@ fn response_body_has_meaningful_content(body: &[u8]) -> bool {
         let text = String::from_utf8_lossy(body);
         if text.contains("data:") || text.contains("event:") {
             let mut rest = text.as_ref();
-            while let Some((index, delimiter_len)) = find_sse_block_delimiter(rest.as_bytes()) {
+            while let Some((index, delimiter_len)) =
+                find_sse_block_delimiter_with_complete(rest.as_bytes(), true)
+            {
                 let block = &rest[..index + delimiter_len];
                 if sse_block_has_meaningful_content(block.as_bytes()) {
                     return true;
@@ -22290,7 +23407,9 @@ pub(super) fn gateway_body_reports_error(body: &[u8]) -> bool {
 
 fn gateway_sse_text_reports_error(text: &str) -> bool {
     let mut rest = text;
-    while let Some((index, delimiter_len)) = find_sse_block_delimiter(rest.as_bytes()) {
+    while let Some((index, delimiter_len)) =
+        find_sse_block_delimiter_with_complete(rest.as_bytes(), true)
+    {
         let block = &rest[..index + delimiter_len];
         if gateway_sse_block_reports_error(block) {
             return true;
@@ -22553,9 +23672,10 @@ fn should_use_header_preserving_raw(upstream_url: &reqwest::Url) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return false;
     }
-    if host
+    let normalized = host.trim_start_matches('[').trim_end_matches(']');
+    if normalized
         .parse::<IpAddr>()
-        .map(|address| address.is_loopback())
+        .map(|address| address.to_canonical().is_loopback())
         .unwrap_or(false)
     {
         return false;
@@ -28228,7 +29348,8 @@ data: {data}\r\n\r\n"
         let request = debug_request_with_headers(
             br#"{
                 "model":"claude-sonnet-4-6",
-                "messages":[{"role":"user","content":"warmup"}]
+                "max_tokens":1,
+                "messages":[{"role":"user","content":"."}]
             }"#,
             vec![("anthropic-beta", "claude-code-20250219")],
         );
@@ -34154,22 +35275,30 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert_eq!(resp_fc["arguments"]["_meta"], "keep");
     }
 
-    #[test]
-    fn ensure_not_self_loopback_blocks_listener_and_allows_other_ports() {
+    #[tokio::test]
+    async fn ensure_not_self_loopback_blocks_listener_and_allows_other_ports() {
         let listener: std::net::SocketAddr = "127.0.0.1:37123".parse().unwrap();
         let self_v4 =
             reqwest::Url::parse("http://127.0.0.1:37123/openai/v1/responses?key=secret").unwrap();
-        let err = ensure_not_self_loopback(&self_v4, Some(listener)).unwrap_err();
+        let err = ensure_not_self_loopback(&self_v4, Some(listener))
+            .await
+            .unwrap_err();
         assert!(!err.contains("secret"), "error must not leak query key");
 
         let self_localhost = reqwest::Url::parse("http://localhost:37123/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&self_localhost, Some(listener)).is_err());
+        assert!(ensure_not_self_loopback(&self_localhost, Some(listener))
+            .await
+            .is_err());
 
         let other_port = reqwest::Url::parse("http://127.0.0.1:38000/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&other_port, Some(listener)).is_ok());
+        assert!(ensure_not_self_loopback(&other_port, Some(listener))
+            .await
+            .is_ok());
 
         let external = reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap();
-        assert!(ensure_not_self_loopback(&external, Some(listener)).is_ok());
+        assert!(ensure_not_self_loopback(&external, Some(listener))
+            .await
+            .is_ok());
     }
 
     #[test]
@@ -39175,17 +40304,1772 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .iter()
             .any(|item| item["type"] == "agent_message"));
     }
+
+    #[test]
+    fn timeout_helpers_recognize_body_read_timeouts_without_reclassifying_connection_errors() {
+        assert!(error_body_read_timeout(&GatewayForwardError::new(
+            "upstream request timed out",
+            GatewayFailureKind::Timeout
+        )));
+        assert!(error_body_read_timeout(&GatewayForwardError::new(
+            "Timed out reading upstream response body after 10 seconds",
+            GatewayFailureKind::Connection
+        )));
+        assert!(error_body_read_timeout(&GatewayForwardError::new(
+            "Timed out reading plugin response body after 10 seconds",
+            GatewayFailureKind::Connection
+        )));
+        assert!(!error_body_read_timeout(&GatewayForwardError::new(
+            "connection reset by peer",
+            GatewayFailureKind::Connection
+        )));
+    }
+
+    #[tokio::test]
+    async fn header_preserving_body_read_honors_caller_timeout_and_degrade_preserves_status() {
+        use super::super::header_preserving_client::stalled_response_for_test;
+
+        let ok_response = stalled_response_for_test(
+            reqwest::StatusCode::OK,
+            Duration::from_secs(60),
+            b"{",
+        )
+        .await;
+        let started = Instant::now();
+        let timeout_error = UpstreamResponse::HeaderPreserving(ok_response)
+            .bytes_with_timeout(Some(Duration::from_millis(100)))
+            .await
+            .expect_err("stalled HeaderPreserving body must time out");
+        assert_eq!(timeout_error.kind, GatewayFailureKind::Timeout);
+        assert!(timeout_error
+            .message
+            .starts_with("Timed out reading upstream response body"));
+        assert!(error_body_read_timeout(&timeout_error));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "caller timeout must beat the 60s body budget: {:?}",
+            started.elapsed()
+        );
+
+        let error_status = reqwest::StatusCode::BAD_GATEWAY;
+        let error_response = stalled_response_for_test(
+            error_status,
+            Duration::from_secs(60),
+            b"upstream gateway error page",
+        )
+        .await;
+        assert_eq!(error_response.status(), error_status);
+        let started = Instant::now();
+        let (body, timed_out) = read_upstream_response_body_bounded(
+            UpstreamResponse::HeaderPreserving(error_response),
+            Duration::from_millis(100),
+            error_status,
+        )
+        .await
+        .expect("non-2xx stalled error body must degrade to an empty body");
+        assert!(timed_out);
+        assert!(body.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "caller timeout must beat the 60s body budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn header_preserving_raw_skips_loopback_hosts_including_ipv4_mapped_ipv6() {
+        for url in [
+            "http://localhost:8080/v1/messages",
+            "http://127.0.0.1:8080/v1/messages",
+            "http://[::1]:8080/v1/messages",
+            "http://[::ffff:127.0.0.1]:8080/v1/messages",
+        ] {
+            assert!(
+                !should_use_header_preserving_raw(&reqwest::Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://api.example.com/v1/messages",
+            "http://10.0.0.1:8080/v1/messages",
+        ] {
+            assert!(
+                should_use_header_preserving_raw(&reqwest::Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_preserving_fallback_never_replays_written_unsafe_methods() {
+        assert!(header_preserving_fallback_allowed(
+            &reqwest::Method::GET,
+            false,
+            false
+        ));
+        assert!(header_preserving_fallback_allowed(
+            &reqwest::Method::GET,
+            true,
+            false
+        ));
+        assert!(header_preserving_fallback_allowed(
+            &reqwest::Method::POST,
+            false,
+            false
+        ));
+        assert!(!header_preserving_fallback_allowed(
+            &reqwest::Method::POST,
+            true,
+            false
+        ));
+        assert!(!header_preserving_fallback_allowed(
+            &reqwest::Method::POST,
+            false,
+            true
+        ));
+        assert!(!header_preserving_fallback_allowed(
+            &reqwest::Method::GET,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn gemini_native_resolver_normalizes_model_and_structured_full_url() {
+        let mut provider = provider_for_cli(GatewayCliKey::Gemini);
+        provider.base_url =
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+                .to_string();
+        provider.is_full_url = true;
+        let url = build_provider_target_url(
+            &provider,
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            None,
+            None,
+            true,
+            "models/gemini-2.5-flash[1m]",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        provider.base_url = "https://relay.example/custom/v1beta".to_string();
+        provider.is_full_url = false;
+        let url = build_provider_target_url(
+            &provider,
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            Some("key=k1"),
+            None,
+            false,
+            "models/gemini-3-pro-preview",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://relay.example/custom/v1beta/models/gemini-3-pro-preview:generateContent?key=k1"
+        );
+        assert_eq!(
+            gemini_native_forwarded_path(
+                "models/gemini-2.5-flash[1m]",
+                true,
+                "https://relay.example/custom/v1"
+            ),
+            "/v1/models/gemini-2.5-flash:streamGenerateContent"
+        );
+    }
+
+    #[test]
+    fn openrouter_404_media_rectifier_matches_only_unsupported_image_endpoint_wording() {
+        assert!(should_rectify_unsupported_media(
+            404,
+            br#"{"error":{"message":"No endpoints found that support image input"}}"#
+        ));
+        assert!(!should_rectify_unsupported_media(
+            404,
+            br#"{"error":{"message":"model not found"}}"#
+        ));
+        assert!(!should_rectify_unsupported_media(
+            404,
+            br#"{"error":{"message":"This endpoint does not support image input"}}"#
+        ));
+        assert!(should_rectify_unsupported_media(
+            400,
+            br#"{"error":{"message":"image input is not supported for this model"}}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_aggregation_returns_complete_json_object_with_sse_content_type() {
+        let json_body = b"  {\"id\":\"resp_json\",\"type\":\"response\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"}}  ".to_vec();
+        let chunks = vec![
+            Ok(json_body[..10].to_vec()),
+            Ok(json_body[10..30].to_vec()),
+            Ok(json_body[30..].to_vec()),
+        ];
+        let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(chunks));
+        let (raw, body) = aggregate_sse_stream_for_non_streaming_client(
+            SseAggregateKind::OpenAiResponses,
+            stream,
+            None,
+        )
+        .await
+        .expect("complete JSON object must bypass SSE aggregation");
+        assert_eq!(raw, json_body);
+        assert_eq!(body, json_body);
+
+        let invalid: DebugBodyStream =
+            Box::pin(futures_util::stream::iter(vec![Ok(b"not json".to_vec())]));
+        assert!(aggregate_sse_stream_for_non_streaming_client(
+            SseAggregateKind::OpenAiResponses,
+            invalid,
+            None,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_aggregation_streams_event_prefixed_body_and_oversized_json_candidate() {
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let split = sse.len() / 3;
+        let stream: DebugBodyStream = Box::pin(futures_util::stream::iter(vec![
+            Ok(sse.as_bytes()[..split].to_vec()),
+            Ok(sse.as_bytes()[split..].to_vec()),
+        ]));
+        let (raw, body) = aggregate_sse_stream_for_non_streaming_client(
+            SseAggregateKind::OpenAiChat,
+            stream,
+            None,
+        )
+        .await
+        .expect("event-prefixed SSE must aggregate");
+        assert_eq!(raw, sse.as_bytes());
+        let value: Value = serde_json::from_slice(&body).expect("aggregated JSON");
+        assert_eq!(value["choices"][0]["message"]["content"], "hi");
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+
+        // A body starting with `{` that exceeds the JSON sniff window switches
+        // to incremental SSE aggregation instead of buffering the whole stream.
+        let prefixed = format!("{{\"junk\":true}}\n\n{sse}");
+        let chunks: Vec<Result<Vec<u8>, String>> = prefixed
+            .as_bytes()
+            .chunks(37)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect();
+        let prefixed_stream: DebugBodyStream = Box::pin(futures_util::stream::iter(chunks));
+        let (_, body) = aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
+            SseAggregateKind::OpenAiChat,
+            prefixed_stream,
+            None,
+            8,
+        )
+        .await
+        .expect("oversized JSON-like prefix must fall back to SSE aggregation");
+        let value: Value = serde_json::from_slice(&body).expect("aggregated JSON");
+        assert_eq!(value["choices"][0]["message"]["content"], "hi");
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+
+        // Invalid JSON starting with `{` is not returned verbatim; it goes to
+        // the SSE aggregator, which fails closed without a terminal event.
+        let invalid: DebugBodyStream = Box::pin(futures_util::stream::iter(vec![
+            Ok(b"{\"broken\":".to_vec()),
+        ]));
+        assert!(aggregate_sse_stream_for_non_streaming_client_with_sniff_limit(
+            SseAggregateKind::OpenAiChat,
+            invalid,
+            None,
+            64,
+        )
+        .await
+        .is_err());
+    }
+
+    #[test]
+    fn copilot_warmup_requires_exact_single_token_probe_shape() {
+        let provider = UpstreamProvider {
+            target_protocol: AiProtocol::OpenAiChat,
+            meta: ProviderGatewayMeta {
+                provider_type: Some("copilot".to_string()),
+                ..ProviderGatewayMeta::default()
+            },
+            ..provider_for_cli(GatewayCliKey::OpenCode)
+        };
+        let probe = |body: &str| {
+            debug_request_with_headers(
+                body.as_bytes(),
+                vec![("anthropic-beta", "claude-code-20250219")],
+            )
+        };
+
+        assert!(should_downgrade_copilot_warmup_request(
+            &provider,
+            &probe(r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#)
+        ));
+        assert!(should_downgrade_copilot_warmup_request(
+            &provider,
+            &probe(r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}"#)
+        ));
+
+        for body in [
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":". "}]}"#,
+            r#"{"model":"claude-sonnet-4-6","max_tokens":2,"messages":[{"role":"user","content":"."}]}"#,
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"."}]}"#,
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"Hi"}]}"#,
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":". "},{"role":"user","content":"."}]}"#,
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1,"tools":[{"name":"Read","input_schema":{}}],"messages":[{"role":"user","content":"."}]}"#,
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}]}"#,
+        ] {
+            assert!(
+                !should_downgrade_copilot_warmup_request(&provider, &probe(body)),
+                "must not downgrade: {body}"
+            );
+        }
+        let missing_beta = debug_request(
+            br#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+        );
+        assert!(!should_downgrade_copilot_warmup_request(
+            &provider,
+            &missing_beta
+        ));
+    }
+
+    #[test]
+    fn copilot_responses_model_rules_include_mai_grok_and_provider_prefixes() {
+        for model in [
+            "mai-1",
+            "openai/mai-1",
+            "grok-4.6",
+            "grok-code-fast-1[1M]",
+            "github/grok-4",
+        ] {
+            assert!(
+                copilot_model_uses_responses_api(model),
+                "{model} should use Responses"
+            );
+        }
+        for model in [
+            "gpt-5-mini",
+            "openai/gpt-5-mini",
+            "claude-sonnet-4.6",
+            "gpt-4o",
+            "gemini-2.5-pro",
+        ] {
+            assert!(
+                !copilot_model_uses_responses_api(model),
+                "{model} should use Chat"
+            );
+        }
+
+        let provider = UpstreamProvider {
+            base_url: "https://api.githubcopilot.com".to_string(),
+            target_protocol: AiProtocol::OpenAiChat,
+            meta: ProviderGatewayMeta {
+                provider_type: Some("copilot".to_string()),
+                ..ProviderGatewayMeta::default()
+            },
+            ..provider_for_cli(GatewayCliKey::OpenCode)
+        };
+        for model in ["mai-1", "grok-4.6", "openai/grok-4.6"] {
+            let effective = effective_upstream_provider_for_request(&provider, model);
+            assert_eq!(
+                effective.target_protocol,
+                AiProtocol::OpenAiResponses,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn copilot_grok_native_responses_uses_xai_sanitize_and_restore_map() {
+        let meta = ProviderGatewayMeta {
+            provider_type: Some("copilot".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let mut body = serde_json::to_vec(&json!({
+            "model": "grok-4.6",
+            "safety_identifier": "client-id",
+            "prompt_cache_retention": "24h",
+            "tools": [
+                {"type": "namespace", "name": "mcp__files__", "tools": [
+                    {"type": "function", "name": "read", "parameters": {}}
+                ]},
+                {"type": "function", "name": "plain", "parameters": {}}
+            ],
+            "input": [
+                {"type": "function_call", "name": "read", "namespace": "mcp__files__",
+                 "call_id": "c1", "arguments": "{}"}
+            ]
+        }))
+        .unwrap();
+        let map = apply_xai_responses_passthrough_if_needed(
+            &mut body,
+            Some(AiProtocol::OpenAiResponses),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(map.contains_key("mcp__files____read"));
+        assert!(value["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "mcp__files____read"));
+        assert!(value.get("safety_identifier").is_none());
+        assert!(value.get("prompt_cache_retention").is_none());
+
+        let mut non_grok = serde_json::to_vec(&json!({
+            "model": "gpt-5",
+            "safety_identifier": "keep",
+            "input": []
+        }))
+        .unwrap();
+        let untouched = non_grok.clone();
+        let map = apply_xai_responses_passthrough_if_needed(
+            &mut non_grok,
+            Some(AiProtocol::OpenAiResponses),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
+        assert!(map.is_empty());
+        assert_eq!(non_grok, untouched);
+    }
+
+    #[test]
+    fn xai_responses_passthrough_rewrites_unknown_model_with_provider_default() {
+        let mut provider = provider_for_cli(GatewayCliKey::Codex);
+        provider.meta.provider_type = Some("xai".to_string());
+        provider.model_mapping.default_model = Some("grok-4.6".to_string());
+        provider.meta.declared_models = vec!["gpt-5.6-sol".to_string()];
+        provider.target_protocol = AiProtocol::OpenAiResponses;
+
+        let mut body = serde_json::to_vec(&json!({
+            "model": "claude-opus-5",
+            "safety_identifier": "remove-me"
+        }))
+        .unwrap();
+        let map = apply_xai_responses_passthrough_if_needed(
+            &mut body,
+            Some(AiProtocol::OpenAiResponses),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&provider.meta),
+            Some(&provider),
+        )
+        .unwrap();
+        assert!(map.is_empty());
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["model"], "grok-4.6");
+        assert!(value.get("safety_identifier").is_none());
+
+        for model in ["grok-4.6", "gpt-5.6-sol", "grok-5"] {
+            let mut body = serde_json::to_vec(&json!({"model": model})).unwrap();
+            apply_xai_responses_passthrough_if_needed(
+                &mut body,
+                Some(AiProtocol::OpenAiResponses),
+                None,
+                AiProtocol::OpenAiResponses,
+                Some(&provider.meta),
+                Some(&provider),
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["model"], model, "{model} must be preserved");
+        }
+
+        provider.model_mapping.default_model = None;
+        let mut body = serde_json::to_vec(&json!({"model": "claude-opus-5"})).unwrap();
+        apply_xai_responses_passthrough_if_needed(
+            &mut body,
+            Some(AiProtocol::OpenAiResponses),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&provider.meta),
+            Some(&provider),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["model"], "claude-opus-5");
+    }
+
+    #[test]
+    fn opencode_muse_native_responses_flattens_namespaces_without_xai_sanitize() {
+        let meta = ProviderGatewayMeta {
+            provider_type: Some("opencode-go".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let mut body = serde_json::to_vec(&json!({
+            "model": "muse-1",
+            "safety_identifier": "keep-me",
+            "tools": [
+                {"type": "namespace", "name": "mcp__files__", "tools": [
+                    {"type": "function", "name": "read", "parameters": {}}
+                ]}
+            ],
+            "input": [
+                {"type": "function_call", "name": "read", "namespace": "mcp__files__",
+                 "call_id": "c1", "arguments": "{}"}
+            ]
+        }))
+        .unwrap();
+        let map = apply_xai_responses_passthrough_if_needed(
+            &mut body,
+            Some(AiProtocol::OpenAiResponses),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(map.contains_key("mcp__files____read"));
+        assert_eq!(value["tools"][0]["name"], "mcp__files____read");
+        assert_eq!(value["safety_identifier"], "keep-me");
+        assert_eq!(value["input"][0]["name"], "mcp__files____read");
+        assert!(value["input"][0].get("namespace").is_none());
+
+        let mut other = serde_json::to_vec(&json!({
+            "model": "other-model",
+            "safety_identifier": "keep",
+            "input": []
+        }))
+        .unwrap();
+        let untouched = other.clone();
+        let map = apply_xai_responses_passthrough_if_needed(
+            &mut other,
+            Some(AiProtocol::OpenAiResponses),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
+        assert!(map.is_empty());
+        assert_eq!(other, untouched);
+    }
+
+    #[test]
+    fn copilot_merge_tool_results_absorbs_text_and_merges_consecutive_tool_turns() {
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "out1"},
+                    {"type": "text", "text": "note1"},
+                    {"type": "tool_result", "tool_use_id": "t2",
+                     "content": [{"type": "text", "text": "orig"}]},
+                    {"type": "text", "text": "note2"}
+                ]},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t3", "content": "three"}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t4", "content": "four"}
+                ]},
+                {"role": "assistant", "content": "done2"},
+                {"role": "user", "metadata": {"keep": true}, "content": [
+                    {"type": "tool_result", "tool_use_id": "t5", "content": "five"}
+                ]}
+            ]
+        });
+        assert!(merge_copilot_tool_results_in_value(&mut body));
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        let first_content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(first_content.len(), 2);
+        assert_eq!(first_content[0]["content"], "out1\nnote1");
+        assert_eq!(
+            first_content[1]["content"],
+            json!([
+                {"type": "text", "text": "orig"},
+                {"type": "text", "text": "note2"}
+            ])
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "t3");
+        assert_eq!(messages[2]["content"][1]["tool_use_id"], "t4");
+        assert_eq!(messages[4]["metadata"], json!({"keep": true}));
+        assert_eq!(messages[4]["content"][0]["tool_use_id"], "t5");
+        let snapshot = body.clone();
+        assert!(!merge_copilot_tool_results_in_value(&mut body));
+        assert_eq!(body, snapshot);
+
+        let mut mismatch = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "base"},
+                {"type": "text", "text": "extra1"},
+                {"type": "text", "text": "extra2"}
+            ]}]
+        });
+        assert!(merge_copilot_tool_results_in_value(&mut mismatch));
+        let content = mismatch["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["content"], "base\nextra1\nextra2");
+
+        let mut non_anthropic = json!({
+            "input": [{"role": "user", "content": [
+                {"type": "tool_result"},
+                {"type": "text", "text": "x"}
+            ]}]
+        });
+        let untouched = non_anthropic.clone();
+        assert!(!merge_copilot_tool_results_in_value(&mut non_anthropic));
+        assert_eq!(non_anthropic, untouched);
+    }
+
+    #[test]
+    fn copilot_anthropic_upstream_body_merges_tool_results_through_adapter() {
+        let request = debug_request(
+            serde_json::to_vec(&json!({
+                "model": "fixture-model",
+                "max_tokens": 128,
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "out"},
+                        {"type": "text", "text": "context note"}
+                    ]}
+                ]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let meta = ProviderGatewayMeta {
+            provider_type: Some("copilot".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let prepared = build_upstream_body_for_provider(
+            &request,
+            "fixture-model",
+            "fixture-model",
+            false,
+            false,
+            GatewayCliKey::Claude,
+            Some(AiProtocol::AnthropicMessages),
+            AiProtocol::AnthropicMessages,
+            None,
+            Some(&meta),
+            None,
+            None,
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&prepared.body).unwrap();
+        let content = value["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "tool_result");
+        assert_eq!(content[0]["content"], "out\ncontext note");
+    }
+
+    #[test]
+    fn copilot_responses_initiator_reverse_scans_input_without_claude_heuristics() {
+        let user = json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "hi"}]});
+        let output = json!({"type": "function_call_output", "call_id": "c1", "output": "ok"});
+        let custom_output =
+            json!({"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"});
+        let search_output =
+            json!({"type": "tool_search_output", "call_id": "s1", "output": "ok"});
+        let reasoning = json!({"type": "reasoning", "summary": []});
+        let call = json!({"type": "function_call", "id": "fc", "call_id": "c1",
+            "name": "read", "arguments": "{}"});
+        let developer = json!({"type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": "sys"}]});
+        let assistant = json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}]});
+
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({"input": [user.clone(), output.clone()]}))),
+            "agent"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({"input": [output.clone(), user.clone()]}))),
+            "user"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({
+                "input": [user.clone(), developer, assistant, reasoning, call]
+            }))),
+            "user"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({
+                "input": [user.clone(), custom_output]
+            }))),
+            "agent"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({
+                "input": [user.clone(), search_output]
+            }))),
+            "agent"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({"input": []}))),
+            "user"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({"input": "plain text"}))),
+            "user"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({
+                "system": "You are a helpful AI assistant tasked with summarizing conversations.",
+                "messages": [{"role": "user", "content": "<command-name>/compact</command-name>"}],
+                "input": [user.clone()]
+            }))),
+            "user"
+        );
+        assert_eq!(
+            copilot_initiator_from_body(Some(&json!({"input": {
+                "type": "function_call_output", "call_id": "c1", "output": "ok"
+            }}))),
+            "agent"
+        );
+        assert_eq!(copilot_initiator_from_body(None), "user");
+    }
+
+    #[test]
+    fn codex_official_responses_compat_strips_sampling_and_fills_instructions_tools() {
+        let body = json!({
+            "model": "gpt-5.1-codex",
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "max_tokens": 512,
+            "max_completion_tokens": 512,
+            "max_output_tokens": 512,
+            "user": "client-user",
+            "stream": false,
+            "input": "hi"
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&body).unwrap(),
+            None,
+            AiProtocol::OpenAiResponses,
+            "openai-codex",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("temperature").is_none());
+        assert!(value.get("top_p").is_none());
+        assert!(value.get("max_tokens").is_none());
+        assert!(value.get("max_completion_tokens").is_none());
+        assert!(value.get("max_output_tokens").is_none());
+        assert!(value.get("user").is_none());
+        assert_eq!(value["instructions"], "");
+        assert_eq!(value["tools"], json!([]));
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["store"], false);
+
+        let keep = json!({
+            "model": "gpt-5.1-codex",
+            "instructions": "keep instructions",
+            "tools": [{"type": "function", "name": "read", "parameters": {}}],
+            "input": "hi"
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&keep).unwrap(),
+            None,
+            AiProtocol::OpenAiResponses,
+            "openai-codex",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["instructions"], "keep instructions");
+        assert_eq!(value["tools"][0]["name"], "read");
+    }
+
+    #[test]
+    fn moonshot_chat_wraps_ref_siblings_into_all_of() {
+        let body = json!({
+            "model": "kimi-k2.5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"$ref": "#/$defs/Target", "description": "the target"}
+                        },
+                        "$defs": {"Target": {"type": "object"}}
+                    }
+                }
+            }]
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&body).unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+            "moonshot",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let target = &value["tools"][0]["function"]["parameters"]["properties"]["target"];
+        assert_eq!(target["description"], "the target");
+        assert_eq!(target["allOf"], json!([{"$ref": "#/$defs/Target"}]));
+        assert!(target.get("$ref").is_none());
+
+        let again = apply_outbound_adapter_compat_for_provider_type(
+            out.clone(),
+            None,
+            AiProtocol::OpenAiChat,
+            "moonshot",
+        )
+        .unwrap();
+        let again_value: Value = serde_json::from_slice(&again).unwrap();
+        assert_eq!(again_value, value);
+
+        let custom = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&body).unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+            "custom",
+        )
+        .unwrap();
+        let custom_value: Value = serde_json::from_slice(&custom).unwrap();
+        assert_eq!(
+            custom_value["tools"][0]["function"]["parameters"]["properties"]["target"]["$ref"],
+            "#/$defs/Target"
+        );
+    }
+
+    #[test]
+    fn provider_reasoning_config_matrix_covers_modelscope_opencode_mistral() {
+        let modelscope_meta = ProviderGatewayMeta {
+            provider_type: Some("modelscope".to_string()),
+            api_format: Some("openai_chat".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let body = apply_outbound_adapter_compat_for_provider(
+            br#"{"model":"Qwen/Qwen3-32B","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&modelscope_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["enable_thinking"], true);
+        assert!(value.get("reasoning_effort").is_none());
+
+        let opencode_meta = ProviderGatewayMeta {
+            provider_type: Some("opencode-go".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let body = apply_outbound_adapter_compat_for_provider(
+            br#"{"model":"glm-5","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&opencode_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        assert!(value.get("thinking").is_none());
+
+        let mistral_meta = ProviderGatewayMeta {
+            provider_type: Some("mistral".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let body = apply_outbound_adapter_compat_for_provider(
+            br#"{"model":"mistral-large-latest","reasoning_effort":"high","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"answer","reasoning_content":"hidden","reasoning":"also hidden"}]}"#.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&mistral_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert!(value.get("thinking").is_none());
+        assert!(value.get("enable_thinking").is_none());
+        assert!(value["messages"][1].get("reasoning_content").is_none());
+        assert!(value["messages"][1].get("reasoning").is_none());
+        assert_eq!(
+            ReasoningFieldPolicy::from_provider_meta(Some(&mistral_meta)),
+            ReasoningFieldPolicy::None
+        );
+    }
+
+    #[test]
+    fn outbound_reasoning_effort_clamps_by_target_model() {
+        let run_responses = |body: Value| -> Value {
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiResponses,
+                None,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        for (model, effort, expected) in [
+            ("gpt-5-pro", "low", "high"),
+            ("gpt-5-pro", "high", "high"),
+            ("gpt-5-pro", "xhigh", "high"),
+            ("gpt-5-pro", "max", "high"),
+            ("openai/gpt-5-pro-2025", "medium", "high"),
+            ("gpt-5.4-pro", "low", "medium"),
+            ("gpt-5.4-pro", "max", "xhigh"),
+            ("gpt-5.6-sol", "max", "max"),
+            ("gpt-6.2-astra", "max", "max"),
+            ("gpt-5.5", "max", "xhigh"),
+            ("gpt-5.6-codex", "max", "xhigh"),
+            ("openai/gpt-6.2-sol", "max", "max"),
+        ] {
+            let value = run_responses(json!({
+                "model": model, "reasoning_effort": effort, "input": "hi"
+            }));
+            assert_eq!(
+                value["reasoning_effort"], expected,
+                "model={model} effort={effort} value={value}"
+            );
+        }
+
+        let value = run_responses(json!({
+            "model": "gpt-5.4-pro",
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "input": "hi"
+        }));
+        assert_eq!(value["reasoning"]["effort"], "medium");
+        assert_eq!(value["reasoning"]["summary"], "auto");
+
+        let value = run_responses(json!({
+            "model": "gpt-5-pro", "reasoning_effort": "disabled", "input": "hi"
+        }));
+        assert_eq!(value["reasoning_effort"], "disabled");
+
+        for model in ["gpt-4o", "chatgpt-4o-latest", "llama-3.1-70b", "openai/gpt-3.5-turbo"] {
+            let value = run_responses(json!({
+                "model": model,
+                "reasoning_effort": "high",
+                "reasoning": {"effort": "high"},
+                "input": "hi"
+            }));
+            assert!(value.get("reasoning_effort").is_none(), "{model}: {value}");
+            assert!(value.get("reasoning").is_none(), "{model}: {value}");
+        }
+        let value = run_responses(json!({
+            "model": "gpt-4o",
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "input": "hi"
+        }));
+        assert!(value["reasoning"].get("effort").is_none());
+        assert_eq!(value["reasoning"]["summary"], "auto");
+        let value = run_responses(json!({
+            "model": "gpt-oss-120b", "reasoning_effort": "high", "input": "hi"
+        }));
+        assert_eq!(value["reasoning_effort"], "high");
+
+        let chat_meta = ProviderGatewayMeta {
+            provider_type: Some("custom".to_string()),
+            preserve_reasoning_effort: Some(true),
+            ..ProviderGatewayMeta::default()
+        };
+        for (model, effort, expected) in [
+            ("gpt-5-pro", "low", Some("high")),
+            ("gpt-5.4-pro", "low", Some("medium")),
+            ("gpt-5.5", "max", Some("xhigh")),
+            ("gpt-5.6-sol", "max", Some("max")),
+            ("gpt-4o", "high", None),
+        ] {
+            let body = json!({
+                "model": model,
+                "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiChat,
+                Some(&chat_meta),
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            match expected {
+                Some(expected) => assert_eq!(
+                    value["reasoning_effort"], expected,
+                    "model={model} effort={effort} value={value}"
+                ),
+                None => assert!(
+                    value.get("reasoning_effort").is_none(),
+                    "model={model} value={value}"
+                ),
+            }
+        }
+    }
+
+
+    #[test]
+    fn gpt_62_promote_preserves_string_object_null_and_missing_inputs() {
+        let mut string_input = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "Be terse.",
+            "input": "hello"
+        });
+        assert!(promote_gpt_62_instructions_to_developer(&mut string_input, false));
+        assert!(string_input.get("instructions").is_none());
+        assert_eq!(string_input["input"][0]["role"], "developer");
+        assert_eq!(
+            string_input["input"][0]["content"],
+            json!([{"type": "input_text", "text": "Be terse."}])
+        );
+        assert_eq!(
+            string_input["input"][1],
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}]
+            })
+        );
+
+        let mut official_string_input = json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "Be terse.",
+            "input": "hello"
+        });
+        assert!(promote_gpt_62_instructions_to_developer(
+            &mut official_string_input,
+            true
+        ));
+        assert!(official_string_input.get("instructions").is_none());
+        assert_eq!(official_string_input["input"][0]["role"], "developer");
+        assert_eq!(official_string_input["input"][0]["content"], "Be terse.");
+        assert_eq!(
+            official_string_input["input"][1],
+            json!({"type": "message", "role": "user", "content": "hello"})
+        );
+
+        let mut object_input = json!({
+            "model": "gpt-6.2-astra",
+            "instructions": "Be terse.",
+            "input": {"type": "message", "role": "user", "content": "object input"}
+        });
+        assert!(promote_gpt_62_instructions_to_developer(&mut object_input, false));
+        assert!(object_input.get("instructions").is_none());
+        assert_eq!(object_input["input"][0]["role"], "developer");
+        assert_eq!(
+            object_input["input"][1],
+            json!({"type": "message", "role": "user", "content": "object input"})
+        );
+
+        let mut missing_input = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "Be terse."
+        });
+        assert!(promote_gpt_62_instructions_to_developer(&mut missing_input, false));
+        assert!(missing_input.get("instructions").is_none());
+        assert_eq!(
+            missing_input["input"],
+            json!([{
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Be terse."}]
+            }])
+        );
+
+        let mut null_input = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "Be terse.",
+            "input": null
+        });
+        assert!(promote_gpt_62_instructions_to_developer(&mut null_input, false));
+        assert!(null_input.get("instructions").is_none());
+        assert_eq!(null_input["input"].as_array().unwrap().len(), 1);
+
+        let mut unexpected_input = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "Be terse.",
+            "input": 42
+        });
+        assert!(!promote_gpt_62_instructions_to_developer(
+            &mut unexpected_input,
+            false
+        ));
+        assert_eq!(unexpected_input["instructions"], "Be terse.");
+        assert_eq!(unexpected_input["input"], 42);
+    }
+
+    #[test]
+    fn gpt_62_responses_lifts_instructions_and_injects_stable_prompt_cache_key() {
+        use sha2::{Digest, Sha256};
+
+        let expected_key = |model: &str, canonical_tools: &str, developer_text: &str| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"ai-toolbox:responses-pck:v1\0");
+            hasher.update(model.as_bytes());
+            hasher.update(canonical_tools.as_bytes());
+            hasher.update(developer_text.as_bytes());
+            let digest = hasher.finalize();
+            let suffix = digest
+                .iter()
+                .take(16)
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            format!("aitb-pck-{suffix}")
+        };
+        let run_fallback = |request: &DebugHttpRequest,
+                            meta: Option<&ProviderGatewayMeta>,
+                            body: &[u8]| {
+            apply_openai_responses_prompt_cache_key_fallback(request, meta, body).unwrap()
+        };
+
+        let body = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "You are helpful.",
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]}]
+        });
+        let body_bytes = serde_json::to_vec(&body).unwrap();
+        let request = debug_request(&body_bytes);
+        let out = run_fallback(&request, None, &body_bytes);
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("instructions").is_none());
+        assert_eq!(value["input"][0]["type"], "message");
+        assert_eq!(value["input"][0]["role"], "developer");
+        assert_eq!(
+            value["input"][0]["content"],
+            json!([{"type": "input_text", "text": "You are helpful."}])
+        );
+        assert_eq!(value["input"][1]["role"], "user");
+        let expected = expected_key(
+            "gpt-6.2-sol",
+            r#"[{"name":"read","type":"function"}]"#,
+            "You are helpful.",
+        );
+        assert_eq!(value["prompt_cache_key"], expected);
+        assert!(expected.starts_with("aitb-pck-") && expected.len() <= 64);
+
+        let second_bytes = serde_json::to_vec(&value).unwrap();
+        let second_request = debug_request(&second_bytes);
+        let second_out = run_fallback(&second_request, None, &second_bytes);
+        let second_value: Value = serde_json::from_slice(&second_out).unwrap();
+        assert_eq!(second_value, value);
+        assert_eq!(second_out, second_bytes);
+
+        let other_tools = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "You are helpful.",
+            "tools": [{"type": "function", "name": "write"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let other_bytes = serde_json::to_vec(&other_tools).unwrap();
+        let other_value: Value = serde_json::from_slice(&run_fallback(
+            &debug_request(&other_bytes),
+            None,
+            &other_bytes,
+        ))
+        .unwrap();
+        assert_ne!(other_value["prompt_cache_key"], expected);
+
+        let other_developer = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "Different system prompt.",
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let other_dev_bytes = serde_json::to_vec(&other_developer).unwrap();
+        let other_dev_value: Value = serde_json::from_slice(&run_fallback(
+            &debug_request(&other_dev_bytes),
+            None,
+            &other_dev_bytes,
+        ))
+        .unwrap();
+        assert_ne!(other_dev_value["prompt_cache_key"], expected);
+
+        let explicit = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "sys",
+            "prompt_cache_key": "explicit-key",
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let explicit_bytes = serde_json::to_vec(&explicit).unwrap();
+        let explicit_value: Value = serde_json::from_slice(&run_fallback(
+            &debug_request(&explicit_bytes),
+            None,
+            &explicit_bytes,
+        ))
+        .unwrap();
+        assert_eq!(explicit_value["prompt_cache_key"], "explicit-key");
+        assert_eq!(explicit_value["input"][0]["role"], "developer");
+        assert!(explicit_value.get("instructions").is_none());
+
+        let previous = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "sys",
+            "previous_response_id": "resp_prev",
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let previous_bytes = serde_json::to_vec(&previous).unwrap();
+        let previous_value: Value = serde_json::from_slice(&run_fallback(
+            &debug_request(&previous_bytes),
+            None,
+            &previous_bytes,
+        ))
+        .unwrap();
+        assert_eq!(previous_value["instructions"], "sys");
+        assert_eq!(previous_value["input"][0]["role"], "user");
+        let previous_key = previous_value["prompt_cache_key"].as_str().unwrap_or_default();
+        assert!(!previous_key.starts_with("aitb-pck-"), "{previous_key}");
+
+        for model in ["gpt-6.1-sol", "gpt-5.6-sol"] {
+            let body = json!({
+                "model": model,
+                "instructions": "sys",
+                "tools": [{"type": "function", "name": "read"}],
+                "input": [{"type": "message", "role": "user", "content": "hi"}]
+            });
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let value: Value = serde_json::from_slice(&run_fallback(
+                &debug_request(&bytes),
+                None,
+                &bytes,
+            ))
+            .unwrap();
+            assert_eq!(value["instructions"], "sys", "{model}");
+            assert_eq!(value["input"][0]["role"], "user", "{model}");
+            assert!(value.get("prompt_cache_key").is_none(), "{model}: {value}");
+        }
+
+        let codex_meta = ProviderGatewayMeta {
+            provider_type: Some("openai-codex".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let codex_body = json!({
+            "model": "gpt-6.2-sol",
+            "instructions": "Codex system",
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let codex_bytes = serde_json::to_vec(&codex_body).unwrap();
+        let codex_value: Value = serde_json::from_slice(&run_fallback(
+            &debug_request(&codex_bytes),
+            Some(&codex_meta),
+            &codex_bytes,
+        ))
+        .unwrap();
+        assert!(codex_value.get("instructions").is_none());
+        assert_eq!(codex_value["input"][0]["role"], "developer");
+        assert_eq!(codex_value["input"][0]["content"], "Codex system");
+        assert!(codex_value.get("prompt_cache_key").is_none());
+
+        let no_tools_or_developer = json!({
+            "model": "gpt-6.2-sol",
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let no_tools_bytes = serde_json::to_vec(&no_tools_or_developer).unwrap();
+        let no_tools_out = run_fallback(
+            &debug_request(&no_tools_bytes),
+            None,
+            &no_tools_bytes,
+        );
+        assert_eq!(no_tools_out, no_tools_bytes);
+
+        let long_developer = format!("a{}", "é".repeat(3000));
+        let truncated_developer = format!("a{}", "é".repeat(2047));
+        let long_body = json!({
+            "model": "gpt-6.2-astra",
+            "instructions": long_developer,
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let long_bytes = serde_json::to_vec(&long_body).unwrap();
+        let long_value: Value = serde_json::from_slice(&run_fallback(
+            &debug_request(&long_bytes),
+            None,
+            &long_bytes,
+        ))
+        .unwrap();
+        assert_eq!(
+            long_value["prompt_cache_key"],
+            expected_key(
+                "gpt-6.2-astra",
+                r#"[{"name":"read","type":"function"}]"#,
+                &truncated_developer,
+            )
+        );
+    }
+
+    #[test]
+    fn codex_hosted_web_search_is_stripped_only_for_explicit_providers_and_known_models() {
+        let body_with_search = json!({
+            "model": "gpt-5",
+            "tools": [
+                {"type": "web_search"},
+                {"type": "function", "name": "read"}
+            ],
+            "tool_choice": {"type": "web_search"}
+        });
+        for kind in [
+            ProviderBodyCompat::Copilot,
+            ProviderBodyCompat::Mimo,
+            ProviderBodyCompat::Longcat,
+            ProviderBodyCompat::Ollama,
+        ] {
+            assert!(
+                should_strip_codex_hosted_web_search(&body_with_search, None, Some(kind)),
+                "{kind:?}"
+            );
+        }
+        assert!(!should_strip_codex_hosted_web_search(
+            &body_with_search,
+            None,
+            Some(ProviderBodyCompat::CodexOfficial)
+        ));
+        for provider_type in ["stepfun", "teleai", "xfyun", "qianfan"] {
+            let meta = ProviderGatewayMeta {
+                provider_type: Some(provider_type.to_string()),
+                ..ProviderGatewayMeta::default()
+            };
+            assert!(
+                should_strip_codex_hosted_web_search(&body_with_search, Some(&meta), None),
+                "{provider_type}"
+            );
+        }
+        for model in [
+            "gemini-2.5-flash",
+            "mimo-v2",
+            "longcat-1",
+            "qwen3-coder-plus",
+            "openai/qwen3-coder",
+        ] {
+            let value = json!({"model": model});
+            assert!(
+                should_strip_codex_hosted_web_search(&value, None, None),
+                "{model}"
+            );
+        }
+        for model in ["gpt-5", "grok-4.6", "glm-5"] {
+            let value = json!({"model": model});
+            assert!(
+                !should_strip_codex_hosted_web_search(&value, None, None),
+                "{model}"
+            );
+        }
+
+        let copilot_meta = ProviderGatewayMeta {
+            provider_type: Some("copilot".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&body_with_search).unwrap(),
+            None,
+            AiProtocol::OpenAiResponses,
+            Some(&copilot_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["tools"], json!([{"type": "function", "name": "read"}]));
+        assert!(value.get("tool_choice").is_none());
+
+        let only_search = json!({
+            "model": "gemini-2.5-flash",
+            "tools": [{"type": "web_search"}],
+            "tool_choice": "auto"
+        });
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&only_search).unwrap(),
+            None,
+            AiProtocol::OpenAiResponses,
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("tools").is_none());
+        assert!(value.get("tool_choice").is_none());
+
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&body_with_search).unwrap(),
+            None,
+            AiProtocol::OpenAiResponses,
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["tools"].as_array().unwrap().len(), 2);
+
+        let mut direct = body_with_search.clone();
+        assert!(strip_codex_hosted_web_search(&mut direct));
+        assert_eq!(direct["tools"], json!([{"type": "function", "name": "read"}]));
+        assert!(direct.get("tool_choice").is_none());
+        assert!(!strip_codex_hosted_web_search(&mut direct));
+    }
+
+    #[test]
+    fn foreign_compaction_is_replayed_as_user_message_only_for_non_responses_conversions() {
+        let request = debug_request(
+            serde_json::to_vec(&json!({
+                "model": "gpt-5",
+                "stream": false,
+                "input": [
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "inspect"}]},
+                    {"type": "compaction", "id": "cmp_foreign",
+                     "encrypted_content": "gAAAA-foreign-cipher"}
+                ]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        let converted = build_upstream_body_for_provider(
+            &request,
+            "gpt-5",
+            "gpt-5",
+            false,
+            false,
+            GatewayCliKey::Codex,
+            Some(AiProtocol::OpenAiResponses),
+            AiProtocol::OpenAiChat,
+            Some(ConversionRoute::new(
+                AiProtocol::OpenAiResponses,
+                AiProtocol::OpenAiChat,
+            )),
+            None,
+            None,
+            None,
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .unwrap();
+        let converted_text = String::from_utf8(converted.body).unwrap();
+        assert!(
+            converted_text.contains(codex_remote_compaction::OPAQUE_COMPACTION_NOTE),
+            "{converted_text}"
+        );
+        assert!(!converted_text.contains("gAAAA-foreign-cipher"), "{converted_text}");
+
+        let native = build_upstream_body_for_provider(
+            &request,
+            "gpt-5",
+            "gpt-5",
+            false,
+            false,
+            GatewayCliKey::Codex,
+            Some(AiProtocol::OpenAiResponses),
+            AiProtocol::OpenAiResponses,
+            None,
+            None,
+            None,
+            None,
+            false,
+            CodexResponsesCompactCompat::none(),
+            RemoteCompactionCompat::none(),
+        )
+        .unwrap();
+        let native_value: Value = serde_json::from_slice(&native.body).unwrap();
+        let input = native_value["input"].as_array().unwrap();
+        assert_eq!(input[1]["type"], "compaction");
+        assert_eq!(input[1]["encrypted_content"], "gAAAA-foreign-cipher");
+    }
+
+    #[test]
+    fn gateway_session_id_hint_extracts_headers_metadata_user_id_and_raw_body() {
+        let empty_body = json!({});
+        let request = debug_request_with_headers(
+            br#"{"metadata":{"session_id":"body-session"}}"#,
+            vec![
+                ("x-session-id", "generic-session"),
+                ("x-claude-code-session-id", "claude-session"),
+                ("x-ai-toolbox-session-id", "toolbox-session"),
+            ],
+        );
+        assert_eq!(
+            gateway_session_id_hint(&request, &empty_body).as_deref(),
+            Some("toolbox-session")
+        );
+
+        let request = debug_request_with_headers(
+            br#"{"metadata":{"session_id":"body-session"}}"#,
+            vec![
+                ("x-session-id", "generic-session"),
+                ("x-claude-code-session-id", "claude-session"),
+            ],
+        );
+        assert_eq!(
+            gateway_session_id_hint(&request, &empty_body).as_deref(),
+            Some("claude-session")
+        );
+
+        let request = debug_request_with_headers(
+            b"{}",
+            vec![
+                ("session_id", "legacy-session"),
+                ("x-session-id", "generic-session"),
+            ],
+        );
+        assert_eq!(
+            gateway_session_id_hint(&request, &empty_body).as_deref(),
+            Some("legacy-session")
+        );
+
+        let request = debug_request_with_headers(
+            br#"{"metadata":{"session_id":"raw-request-session"}}"#,
+            vec![("chatgpt-account-id", "account-should-be-ignored")],
+        );
+        let converted = json!({"cachedContent": "cached-converted-session"});
+        assert_eq!(
+            gateway_session_id_hint(&request, &converted).as_deref(),
+            Some("raw-request-session")
+        );
+
+        let request = debug_request(b"{}");
+        let converted = json!({"cachedContent": "cached-session"});
+        assert_eq!(
+            gateway_session_id_hint(&request, &converted).as_deref(),
+            Some("cached-session")
+        );
+
+        let request = debug_request_with_headers(b"{}", vec![("chatgpt-account-id", "account-123")]);
+        assert_eq!(gateway_session_id_hint(&request, &empty_body), None);
+
+        let metadata_json = json!({
+            "metadata": {"user_id": "{\"session_id\":\"meta-session\",\"device\":\"x\"}"}
+        });
+        assert_eq!(
+            gateway_session_id_hint(&debug_request(b"{}"), &metadata_json).as_deref(),
+            Some("meta-session")
+        );
+        let legacy_user_id = json!({
+            "metadata": {"user_id": "user_abc_session_legacy_42"}
+        });
+        assert_eq!(
+            gateway_session_id_hint(&debug_request(b"{}"), &legacy_user_id).as_deref(),
+            Some("legacy_42")
+        );
+        let plain_user_id = json!({"metadata": {"user_id": "user_plain_id"}});
+        assert_eq!(session_id_hint_from_body_value(&plain_user_id), None);
+
+        let fallback_fields = json!({
+            "metadata": {"user_id": "user_plain_id", "conversation_id": "conversation-1"},
+            "extra_body": {"session_id": "extra-session"}
+        });
+        assert_eq!(
+            session_id_hint_from_body_value(&fallback_fields).as_deref(),
+            Some("conversation-1")
+        );
+        let extra_only = json!({"metadata": {"user_id": "user_plain_id"},
+            "extra_body": {"session_id": "extra-session"}});
+        assert_eq!(
+            session_id_hint_from_body_value(&extra_only).as_deref(),
+            Some("extra-session")
+        );
+        let previous_only = json!({"previous_response_id": "resp_previous"});
+        assert_eq!(
+            session_id_hint_from_body_value(&previous_only).as_deref(),
+            Some("resp_previous")
+        );
+    }
+
+    #[test]
+    fn outbound_adapter_preserves_gemini_thought_signatures_and_fills_missing_fallback() {
+        let body = json!({
+            "model": "gemini-3-pro-preview",
+            "messages": [
+                {"role": "user", "content": "use tools"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {
+                        "id": "call_real", "type": "function",
+                        "function": {"name": "keep", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": "real-signature"}},
+                        "google": {"thought_signature": "strip-google"},
+                        "thought_signature": "strip-top",
+                        "extra_fields": {"extra_content": {"google": {
+                            "thought_signature": "strip-fields"}}}
+                    },
+                    {
+                        "id": "call_forged", "type": "function",
+                        "function": {"name": "forged", "arguments": "{}"},
+                        "extra_content": {"google": {
+                            "thought_signature": "ai-toolbox.sig.anthropic:forged"}}
+                    }
+                ]}
+            ]
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&body).unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+            "custom",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let calls = value["messages"][1]["tool_calls"].as_array().unwrap();
+        assert_eq!(
+            calls[0]["extra_content"]["google"]["thought_signature"],
+            "real-signature"
+        );
+        assert!(calls[0].get("google").is_none());
+        assert!(calls[0].get("thought_signature").is_none());
+        assert!(calls[0].get("extra_fields").is_none());
+        assert!(calls[1].get("extra_content").is_none());
+
+        let fallback_body = json!({
+            "model": "gemini-3-pro-preview",
+            "messages": [
+                {"role": "user", "content": "use tools"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function",
+                     "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_b", "type": "function",
+                     "function": {"name": "b", "arguments": "{}"}}
+                ]}
+            ]
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&fallback_body).unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+            "custom",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let calls = value["messages"][1]["tool_calls"].as_array().unwrap();
+        assert_eq!(
+            calls[0]["extra_content"]["google"]["thought_signature"],
+            "skip_thought_signature_validator"
+        );
+        assert!(calls[1].get("extra_content").is_none());
+
+        let existing_body = json!({
+            "model": "gemini-3-pro-preview",
+            "messages": [
+                {"role": "user", "content": "use tools"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function",
+                     "function": {"name": "a", "arguments": "{}"},
+                     "extra_content": {"google": {"thought_signature": "existing-sig"}}}
+                ]}
+            ]
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&existing_body).unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+            "custom",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "existing-sig"
+        );
+
+        let gemini_25_body = json!({
+            "model": "gemini-2.5-pro",
+            "messages": [
+                {"role": "user", "content": "use tools"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function",
+                     "function": {"name": "a", "arguments": "{}"}}
+                ]}
+            ]
+        });
+        let out = apply_outbound_adapter_compat_for_provider_type(
+            serde_json::to_vec(&gemini_25_body).unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+            "custom",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value["messages"][1]["tool_calls"][0]
+            .get("extra_content")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn gemini_sse_aggregate_cumulative_text_appends_only_new_suffix() {
+        let sse = concat!(
+            "data: {\"responseId\":\"resp_cumulative\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think \"}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_cumulative\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think more\",\"thoughtSignature\":\"sig_1\"}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_cumulative\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hel\"}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_cumulative\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_cumulative\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello world\"}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_cumulative\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"!\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let stream = Box::pin(futures_util::stream::iter(vec![Ok(sse
+            .as_bytes()
+            .to_vec())]));
+        let (raw, body) = aggregate_gemini_sse_stream(stream, None)
+            .await
+            .expect("aggregate cumulative gemini sse");
+        assert_eq!(raw, sse.as_bytes());
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let parts = value["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["thought"], true);
+        assert_eq!(parts[0]["text"], "think more");
+        assert_eq!(parts[0]["thoughtSignature"], "sig_1");
+        assert_eq!(parts[1]["text"], "hello world!");
+    }
+
 }
 
 /// Reject forwarding an upstream request back into this gateway's own listener
 /// (cc-switch cd9c7210) to prevent infinite loopback recursion and OOM. The
 /// error message deliberately omits the URL so query-string API keys never leak.
-fn ensure_not_self_loopback(
+async fn ensure_not_self_loopback(
     upstream_url: &reqwest::Url,
     listen_addr: Option<std::net::SocketAddr>,
 ) -> Result<(), String> {
     let Some(listen_addr) = listen_addr else {
         return Ok(());
     };
-    super::super::self_loop::ensure_url_not_self_loopback(upstream_url, listen_addr)
+    super::super::self_loop::ensure_url_not_self_loopback_async(upstream_url.as_str(), listen_addr)
+        .await
+}
+
+fn header_preserving_fallback_allowed(
+    method: &reqwest::Method,
+    request_body_written: bool,
+    has_custom_proxy: bool,
+) -> bool {
+    !has_custom_proxy && (method.is_safe() || !request_body_written)
+}
+
+fn error_body_read_timeout(error: &GatewayForwardError) -> bool {
+    error.kind == GatewayFailureKind::Timeout
+        || error
+            .message
+            .starts_with("Timed out reading upstream response body")
+        || error
+            .message
+            .starts_with("Timed out reading plugin response body")
+}
+
+/// Read a non-streaming response body under `timeout`. A non-2xx upstream's
+/// stalled error body degrades to an empty body (the caller keeps the original
+/// status), while a successful or non-timeout failure stays an error.
+async fn read_upstream_response_body_bounded(
+    response: UpstreamResponse,
+    timeout: Duration,
+    status: reqwest::StatusCode,
+) -> Result<(Vec<u8>, bool), GatewayForwardError> {
+    match response.bytes_with_timeout(Some(timeout)).await {
+        Ok(body) => Ok((body, false)),
+        Err(error) if error_body_read_timeout(&error) && !status.is_success() => {
+            Ok((Vec::new(), true))
+        }
+        Err(error) => Err(error),
+    }
 }

@@ -1,8 +1,8 @@
 use crate::coding::proxy_gateway::transformer::error::ProtocolConversionError;
 use crate::coding::proxy_gateway::transformer::llm::{Function, Tool, TOOL_TYPE_FUNCTION};
+use crate::coding::proxy_gateway::transformer::shared::tool_schema::normalize_chat_function_parameters;
 use crate::coding::proxy_gateway::transformer::shared::{
-    disambiguated_tool_name, flatten_namespace_tool_name, normalize_function_parameters,
-    CHAT_TOOL_NAME_MAX_LEN,
+    disambiguated_tool_name, flatten_namespace_tool_name, CHAT_TOOL_NAME_MAX_LEN,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -1165,7 +1165,7 @@ fn responses_function_tool_to_chat_tool(tool: &Value, chat_name: &str) -> Option
             "function": function.clone()
         });
         if let Some(object) = chat_tool.get_mut("function").and_then(Value::as_object_mut) {
-            let parameters = normalize_function_parameters(object.get("parameters"));
+            let parameters = normalize_chat_function_parameters(object.get("parameters"));
             object.insert("parameters".to_string(), parameters);
             object.insert("name".to_string(), json!(chat_name));
             if let Some(strict) = tool.get("strict").cloned() {
@@ -1177,9 +1177,11 @@ fn responses_function_tool_to_chat_tool(tool: &Value, chat_name: &str) -> Option
 
     let mut function = json!({
         "name": chat_name,
-        "description": tool.get("description").cloned().unwrap_or(Value::Null),
-        "parameters": normalize_function_parameters(tool.get("parameters"))
+        "parameters": normalize_chat_function_parameters(tool.get("parameters"))
     });
+    if let Some(description) = tool.get("description").filter(|value| !value.is_null()) {
+        function["description"] = description.clone();
+    }
     if let Some(strict) = tool.get("strict") {
         function["strict"] = strict.clone();
     }

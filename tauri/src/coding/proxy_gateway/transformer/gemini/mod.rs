@@ -10,8 +10,9 @@ pub(super) fn synthesize_gemini_tool_id() -> String {
 }
 
 pub(crate) use convert::{
-    gemini_finish_to_openai_finish, gemini_object_arguments_value, gemini_usage_to_llm,
-    llm_usage_to_gemini,
+    extract_gemini_tool_schema_hints, gemini_finish_to_openai_finish,
+    gemini_object_arguments_value, gemini_response_to_llm_with_hints, gemini_usage_to_llm,
+    llm_usage_to_gemini, rectify_gemini_tool_call_args, GeminiToolSchemaHint,
 };
 #[cfg(test)]
 pub use convert::{

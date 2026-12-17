@@ -16,7 +16,8 @@ use super::codex_responses::{
     take_sse_block_preserving_delimiter,
 };
 use crate::coding::proxy_gateway::transformer::{
-    append_utf8_safe, flatten_namespace_tool_name, strip_sse_field, MAX_SSE_EVENT_BYTES,
+    append_utf8_safe, flatten_namespace_tool_name, split_sse_lines, strip_sse_field,
+    MAX_SSE_EVENT_BYTES,
 };
 use crate::coding::proxy_gateway::usage_parser::flattened_flush_boundary;
 use futures_util::StreamExt;
@@ -241,6 +242,69 @@ pub(crate) fn apply_xai_responses_passthrough(body: &mut Value) -> Result<(), St
     Ok(())
 }
 
+/// Remap a request `model` that xAI will not serve onto the provider's
+/// configured upstream default model. Known model names are preserved:
+/// the upstream default itself, any Grok-family SKU (optionally provider
+/// prefixed, e.g. `xai/grok-4.6-fast`), and any entry in `declared_models`
+/// (matched case-insensitively). Missing or empty models are filled with the
+/// upstream default. Returns whether the body changed.
+pub(in crate::coding::proxy_gateway::runtime) fn rewrite_xai_unknown_request_model(
+    value: &mut Value,
+    upstream_default_model: Option<&str>,
+    declared_models: &[String],
+) -> bool {
+    let Some(upstream) = upstream_default_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return false;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    let request = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !request.is_empty()
+        && (request.eq_ignore_ascii_case(upstream)
+            || request_is_grok_model(request)
+            || declared_models
+                .iter()
+                .any(|id| id.trim().eq_ignore_ascii_case(request)))
+    {
+        return false;
+    }
+    obj.insert("model".to_string(), Value::String(upstream.to_string()));
+    true
+}
+
+fn request_is_grok_model(request: &str) -> bool {
+    let mut bare = request.trim();
+    if let Some(index) = bare.rfind('/') {
+        bare = bare[index + 1..].trim();
+    }
+    // Byte-wise prefix check: slicing `bare[..4]` would panic when byte 4
+    // splits a multi-byte code point (e.g. a CJK model name).
+    bare.as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"grok"))
+}
+
+/// Full xAI passthrough with unknown-model fallback applied first. Returns
+/// whether the request model was rewritten.
+pub(in crate::coding::proxy_gateway::runtime) fn apply_xai_responses_passthrough_with_model_fallback(
+    body: &mut Value,
+    upstream_default_model: Option<&str>,
+    declared_models: &[String],
+) -> Result<bool, String> {
+    let rewritten =
+        rewrite_xai_unknown_request_model(body, upstream_default_model, declared_models);
+    apply_xai_responses_passthrough(body)?;
+    Ok(rewritten)
+}
+
 /// Strip xAI-unsupported fields/tools and normalize root union schemas.
 /// Deterministic and idempotent.
 pub(crate) fn sanitize_xai_responses_request(body: &mut Value) -> bool {
@@ -383,7 +447,7 @@ fn wrap_namespace_restore_sse_stream_with_limit(
                             // Keep blank/comment keep-alive blocks byte-equivalent; only
                             // rewrite blocks that contain data JSON.
                             if block.trim().is_empty()
-                                || block.lines().all(|line| {
+                                || split_sse_lines(&block).into_iter().all(|line| {
                                     let trimmed = line.trim();
                                     trimmed.is_empty() || trimmed.starts_with(':')
                                 })
@@ -544,7 +608,7 @@ fn restore_sse_block(
     map: &HashMap<String, NamespacedName>,
 ) -> Vec<u8> {
     let mut data_parts: Vec<&str> = Vec::new();
-    for line in block.lines() {
+    for line in split_sse_lines(block) {
         if let Some(data) = strip_sse_field(line, "data") {
             data_parts.push(data);
         }
@@ -1739,5 +1803,93 @@ mod tests {
             "{error}"
         );
         assert!(out.next().await.is_none());
+    }
+
+    #[test]
+    fn rewrite_xai_unknown_request_model_cases() {
+        let declared = vec!["gpt-5.6-sol".to_string(), "Grok-4.6".to_string()];
+
+        // Empty or missing upstream default is a no-op.
+        let mut body = json!({"model": "gpt-5.6-sol"});
+        assert!(!rewrite_xai_unknown_request_model(&mut body, None, &declared));
+        assert_eq!(body["model"], "gpt-5.6-sol");
+        assert!(!rewrite_xai_unknown_request_model(&mut body, Some("   "), &declared));
+        assert_eq!(body["model"], "gpt-5.6-sol");
+
+        // Known models are preserved: upstream default, already-equal request,
+        // declared catalog entries (case-insensitive), and Grok SKUs.
+        let mut body = json!({"model": "grok-4.6"});
+        assert!(!rewrite_xai_unknown_request_model(&mut body, Some("grok-4.6"), &[]));
+        assert_eq!(body["model"], "grok-4.6");
+        let mut body = json!({"model": "gpt-5.6-sol"});
+        assert!(!rewrite_xai_unknown_request_model(&mut body, Some("grok-4.6"), &declared));
+        assert_eq!(body["model"], "gpt-5.6-sol");
+        let mut body = json!({"model": "GPT-5.6-SOL"});
+        assert!(!rewrite_xai_unknown_request_model(&mut body, Some("grok-4.6"), &declared));
+        assert_eq!(body["model"], "GPT-5.6-SOL");
+        for model in [
+            "grok",
+            "grok-4-fast",
+            "GROK-4.6-FAST",
+            "xai/grok-4.6-fast",
+            "  XAI/GROK-5  ",
+        ] {
+            let mut body = json!({"model": model});
+            assert!(
+                !rewrite_xai_unknown_request_model(&mut body, Some("grok-4.6"), &[]),
+                "{model} must be preserved"
+            );
+            assert_eq!(body["model"], model);
+        }
+
+        // Unknown OpenAI/role SKUs and CJK names are rewritten to the upstream default.
+        for model in ["gpt-5.6-sol", "claude-opus-5-5", "模型名称"] {
+            let mut body = json!({"model": model});
+            assert!(
+                rewrite_xai_unknown_request_model(&mut body, Some("grok-4.6"), &[]),
+                "{model} must be rewritten"
+            );
+            assert_eq!(body["model"], "grok-4.6");
+        }
+
+        // Missing or empty model is filled with the upstream default.
+        for mut body in [json!({}), json!({"model": ""}), json!({"model": "  "})] {
+            assert!(rewrite_xai_unknown_request_model(
+                &mut body,
+                Some("grok-4.6"),
+                &[]
+            ));
+            assert_eq!(body["model"], "grok-4.6");
+        }
+
+        // Non-object values are untouched.
+        let mut value = json!(["not", "an", "object"]);
+        let original = value.clone();
+        assert!(!rewrite_xai_unknown_request_model(
+            &mut value,
+            Some("grok-4.6"),
+            &[]
+        ));
+        assert_eq!(value, original);
+    }
+
+    #[test]
+    fn passthrough_with_model_fallback_rewrites_then_sanitizes() {
+        let mut body = json!({
+            "model": "gpt-5.6-sol",
+            "prompt_cache_retention": "24h",
+            "include": ["output.encrypted_content"],
+            "input": []
+        });
+        let rewritten = apply_xai_responses_passthrough_with_model_fallback(
+            &mut body,
+            Some("grok-4.6"),
+            &[],
+        )
+        .unwrap();
+        assert!(rewritten);
+        assert_eq!(body["model"], "grok-4.6");
+        assert!(body.get("prompt_cache_retention").is_none());
+        assert!(body.get("include").is_none());
     }
 }

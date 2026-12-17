@@ -36,5 +36,8 @@ pub(crate) use shared::system_messages::{
 };
 pub(crate) use shared::thinking_config::anthropic_thinking_cannot_be_disabled;
 pub use shared::tool_schema::flatten_namespace_tool_name;
-pub(crate) use sse::{append_utf8_safe, strip_sse_field, take_sse_block, MAX_SSE_EVENT_BYTES};
+pub(crate) use sse::{
+    append_utf8_safe, find_sse_block_delimiter, find_sse_block_delimiter_str,
+    split_first_sse_line, split_sse_lines, strip_sse_field, take_sse_block, MAX_SSE_EVENT_BYTES,
+};
 pub use types::{AiProtocol, ConversionRoute};

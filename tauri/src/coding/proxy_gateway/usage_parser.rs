@@ -1,3 +1,6 @@
+use super::transformer::{
+    find_sse_block_delimiter as shared_find_sse_block_delimiter, split_sse_lines,
+};
 use super::types::{normalize_service_tier, GatewayCliKey};
 use serde_json::Value;
 
@@ -419,7 +422,9 @@ impl SseUsageCollector {
     /// flattened reader so nothing terminal-shaped is lost.
     fn observe_bytes(&mut self, cli_key: Option<GatewayCliKey>, bytes: &[u8]) {
         let mut rest = bytes;
-        while let Some((position, delimiter_len)) = find_sse_block_delimiter(rest) {
+        while let Some((position, delimiter_len)) =
+            find_sse_block_delimiter_with_complete(rest, true)
+        {
             let block = &rest[..position];
             self.observe_block(block);
             if let Some(cli_key) = cli_key {
@@ -649,8 +654,7 @@ pub fn sse_block_classify_terminal(block: &[u8]) -> Option<SseTerminalKind> {
     let text = String::from_utf8_lossy(block);
     let mut event_name: Option<&str> = None;
     let mut data_lines: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
+    for line in split_sse_lines(&text) {
         if let Some(event) = line.strip_prefix("event:") {
             event_name = Some(event.trim());
         } else if let Some(data) = line.strip_prefix("data:") {
@@ -1026,7 +1030,10 @@ pub(crate) fn from_response_body_with_provider_type_and_origin(
     gateway_generated: bool,
     body: &[u8],
 ) -> TokenUsage {
-    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+    if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
+        if is_chat_completion_envelope(&value) {
+            value = unwrap_chat_completion_envelope(value);
+        }
         if gateway_generated && value.get("type").and_then(Value::as_str) == Some("message_start") {
             let stripped = strip_message_start_usage(&value);
             return from_json_response_with_provider_type(cli_key, &stripped, provider_type);
@@ -1038,6 +1045,32 @@ pub(crate) fn from_response_body_with_provider_type_and_origin(
         SseUsageCollector::with_provider_type_and_origin(provider_type, gateway_generated);
     collector.push_chunk(cli_key, body);
     collector.finish(cli_key)
+}
+
+fn is_chat_completion_envelope(body: &Value) -> bool {
+    !body.get("choices").is_some_and(Value::is_array)
+        && body
+            .get("data")
+            .and_then(|data| data.get("choices"))
+            .is_some_and(Value::is_array)
+}
+
+fn unwrap_chat_completion_envelope(body: Value) -> Value {
+    if !is_chat_completion_envelope(&body) {
+        return body;
+    }
+    let Value::Object(mut outer) = body else {
+        unreachable!("envelope check requires an object");
+    };
+    let Some(Value::Object(mut completion)) = outer.remove("data") else {
+        unreachable!("envelope check requires an object `data`");
+    };
+    for (key, value) in outer {
+        if key != "choices" && !value.is_null() {
+            completion.insert(key, value);
+        }
+    }
+    Value::Object(completion)
 }
 
 fn from_json_response_with_provider_type(
@@ -1526,35 +1559,30 @@ fn max_option(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 
 #[cfg(test)]
 fn take_sse_block(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let (position, delimiter_len) = find_sse_block_delimiter(buffer)?;
+    let (position, delimiter_len) = find_sse_block_delimiter_with_complete(buffer, true)?;
     let block = buffer[..position].to_vec();
     buffer.drain(..position + delimiter_len);
     Some(block)
 }
 
-/// Locate the physically earliest SSE block delimiter (`\n\n` or `\r\n\r\n`)
-/// and return its position plus length.
+/// Locate the earliest SSE block delimiter and return its position plus
+/// delimiter length. Accepts LF/CRLF/mixed and bare-CR (`\r\r`) framing.
 fn find_sse_block_delimiter(bytes: &[u8]) -> Option<(usize, usize)> {
-    let lf = bytes
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|index| (index, 2));
-    let crlf = bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| (index, 4));
-    match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf.0 < lf.0 => Some(crlf),
-        (Some(lf), _) => Some(lf),
-        (None, crlf) => crlf,
-    }
+    find_sse_block_delimiter_with_complete(bytes, false)
+}
+
+fn find_sse_block_delimiter_with_complete(
+    bytes: &[u8],
+    complete: bool,
+) -> Option<(usize, usize)> {
+    let (block_end, next_start) = shared_find_sse_block_delimiter(bytes, complete)?;
+    Some((block_end, next_start - block_end))
 }
 
 fn parse_sse_data_block(block: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(block);
     let mut data_lines = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
+    for line in split_sse_lines(&text) {
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };
@@ -2209,6 +2237,45 @@ data: [DONE]
         assert_eq!(String::from_utf8_lossy(&first), "data: {\"c\":3}");
         let second = take_sse_block(&mut buffer).expect("lf-second block");
         assert_eq!(String::from_utf8_lossy(&second), "data: {\"d\":4}");
+    }
+
+    #[test]
+    fn bare_cr_and_double_cr_blocks_are_framed_and_classified_across_chunks() {
+        let stream = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cr\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\r\r";
+        let split = stream.find("\r\r").expect("delimiter") + 1;
+        let mut collector = SseUsageCollector::default();
+        collector.push_chunk(GatewayCliKey::Codex, stream.as_bytes()[..split].as_ref());
+        assert!(!collector.terminal_event_seen());
+        collector.push_chunk(GatewayCliKey::Codex, stream.as_bytes()[split..].as_ref());
+        assert!(collector.terminal_event_seen());
+        let usage = collector.finish(GatewayCliKey::Codex);
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(4));
+        assert_eq!(usage.envelope_id.as_deref(), Some("resp_cr"));
+
+        assert_eq!(
+            sse_block_classify_terminal(
+                b"event: response.completed\rdata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\r"
+            ),
+            Some(SseTerminalKind::Success)
+        );
+        let parsed = parse_sse_data_block(
+            b"event: message_delta\rdata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\r",
+        )
+        .expect("bare CR block data should parse");
+        assert_eq!(parsed["usage"]["output_tokens"], 7);
+
+        let mut buffer = b"data: {\"a\":1}\r\revent: ping\rdata: {\"b\":2}\r\rdata: tail".to_vec();
+        assert_eq!(
+            String::from_utf8_lossy(&take_sse_block(&mut buffer).expect("first cr block")),
+            "data: {\"a\":1}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&take_sse_block(&mut buffer).expect("second cr block")),
+            "event: ping\rdata: {\"b\":2}"
+        );
+        assert!(take_sse_block(&mut buffer).is_none());
+        assert_eq!(buffer, b"data: tail");
     }
 
     #[test]
@@ -3037,5 +3104,45 @@ data: [DONE]
         );
         assert_eq!(parsed.cache_creation_tokens, Some(1000));
         assert_eq!(parsed.cache_creation_1h_tokens, Some(600));
+    }
+
+    #[test]
+    fn clinepass_chat_envelope_usage_is_parsed_for_openai_compatible_clis() {
+        let envelope = serde_json::json!({
+            "success": true,
+            "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            "data": {
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "hi"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            }
+        });
+        let parsed = from_response_body(
+            GatewayCliKey::Workbuddy,
+            &serde_json::to_vec(&envelope).unwrap(),
+        );
+        assert_eq!(parsed.input_tokens, Some(20));
+        assert_eq!(parsed.output_tokens, Some(5));
+
+        let data_usage_only = serde_json::json!({
+            "success": true,
+            "data": {
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "hi"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+            }
+        });
+        let parsed = from_response_body(
+            GatewayCliKey::Codex,
+            &serde_json::to_vec(&data_usage_only).unwrap(),
+        );
+        assert_eq!(parsed.input_tokens, Some(7));
+        assert_eq!(parsed.output_tokens, Some(3));
     }
 }

@@ -1195,3 +1195,281 @@ data: {"type":"response.completed","response":{"id":"resp_ok","status":"complete
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
     upstream.await.unwrap();
 }
+
+#[tokio::test]
+async fn claude_responses_optional_sampling_param_retry_removes_only_rejected_field() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut first = accept_upstream(&listener).await;
+        let first_body = read_mock_request(&mut first, "/v1/responses ").await;
+        assert_eq!(first_body["temperature"], json!(0.5), "{first_body}");
+        assert_eq!(first_body["top_p"], json!(0.8), "{first_body}");
+        write_mock_reply(
+            &mut first,
+            400,
+            br#"{"error":{"message":"Unsupported parameter: temperature is not supported with this model.","type":"invalid_request_error","param":"temperature","code":"unsupported_parameter"}}"#,
+            false,
+        )
+        .await;
+        drop(first);
+
+        let mut retry = accept_upstream(&listener).await;
+        let retry_body = read_mock_request(&mut retry, "/v1/responses ").await;
+        assert!(
+            retry_body.get("temperature").is_none(),
+            "the rejected sampling field must be removed: {retry_body}"
+        );
+        assert_eq!(
+            retry_body["top_p"],
+            json!(0.8),
+            "unrelated sampling fields must survive: {retry_body}"
+        );
+        assert_eq!(retry_body["model"], "fixture-model");
+        write_mock_reply(
+            &mut retry,
+            200,
+            &serde_json::to_vec(&responses_reply()).unwrap(),
+            false,
+        )
+        .await;
+    });
+
+    let gateway = RunningGateway::new_for_claude_with_api_format(
+        &upstream_url,
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&json!({
+            "model": "fixture-model",
+            "max_tokens": 128,
+            "temperature": 0.5,
+            "top_p": 0.8,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_classifier_loop_is_rejected_locally_without_upstream_request() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = RunningGateway::new_for_claude_with_api_format(
+        &upstream_url,
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let failed_turn = json!({
+        "role": "user",
+        "content": [{
+            "type": "tool_result",
+            "tool_use_id": "toolu_classifier",
+            "is_error": true,
+            "content": "claude-opus-5[1m] is temporarily unavailable, so auto mode cannot determine the safety of Bash right now."
+        }]
+    });
+    let mut messages = vec![json!({"role": "user", "content": "check the connection"})];
+    for _ in 0..3 {
+        messages.push(json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_classifier", "name": "Bash", "input": {}}]
+        }));
+        messages.push(failed_turn.clone());
+    }
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&json!({
+            "model": "fixture-model",
+            "max_tokens": 128,
+            "tools": [{
+                "name": "Bash",
+                "description": "run a shell command",
+                "input_schema": {"type": "object"}
+            }],
+            "messages": messages
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "classifier_loop_detected", "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("after three consecutive tool-result turns")),
+        "{body}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "the local classifier guard must not contact the upstream"
+    );
+}
+
+#[tokio::test]
+async fn responses_json_body_with_sse_content_type_is_preserved() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut upstream_socket = accept_upstream(&listener).await;
+        let _ = read_mock_request(&mut upstream_socket, "/v1/responses ").await;
+        // Some gateways label a plain JSON Document as text/event-stream. A
+        // fragmented JSON object must reach the client intact instead of being
+        // fed to the SSE aggregator.
+        write_mock_reply(
+            &mut upstream_socket,
+            200,
+            &serde_json::to_vec(&responses_reply()).unwrap(),
+            true,
+        )
+        .await;
+    });
+
+    let gateway = RunningGateway::new_for_api_format(
+        &upstream_url,
+        "custom",
+        BodyLogging::Disabled,
+        "openai_responses",
+    );
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&json!({
+            "model": "fixture-model",
+            "stream": false,
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "hi"}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["id"], "resp_ok", "{body}");
+    assert_eq!(body["status"], "completed", "{body}");
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn grok_native_responses_fills_missing_fields_and_sequence_numbers() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut upstream_socket = accept_upstream(&listener).await;
+        let _ = read_mock_request(&mut upstream_socket, "/v1/responses ").await;
+        let events = [
+            (
+                "response.output_text.delta",
+                json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "delta": "ok"
+                }),
+            ),
+            (
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_1",
+                        "call_id": "call_1",
+                        "name": "read"
+                    }
+                }),
+            ),
+            (
+                "response.function_call_arguments.done",
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": "fc_1"
+                }),
+            ),
+            (
+                "response.completed",
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_grok",
+                        "status": "completed",
+                        "output": [
+                            {"type": "message", "role": "assistant",
+                             "content": [{"type": "output_text", "text": "ok"}]},
+                            {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                             "name": "read"}
+                        ]
+                    }
+                }),
+            ),
+        ];
+        let mut sse = String::new();
+        for (event_name, data) in events {
+            sse.push_str(&format!(
+                "event: {event_name}\ndata: {}\n\n",
+                serde_json::to_string(&data).unwrap()
+            ));
+        }
+        write_mock_reply(&mut upstream_socket, 200, sse.as_bytes(), true).await;
+    });
+
+    let gateway = RunningGateway::new_for_grok_responses_with_privacy(
+        &upstream_url,
+        BodyLogging::Disabled,
+    );
+    let client = http_client::create_client_no_proxy(10).unwrap();
+    let response = client
+        .post(&gateway.url)
+        .json(&json!({
+            "model": "fixture-model",
+            "stream": true,
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "inspect"}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(status, 200, "{text}");
+    for sequence_number in 0..=3 {
+        assert!(
+            text.contains(&format!("\"sequence_number\":{sequence_number}")),
+            "missing sequence_number {sequence_number}: {text}"
+        );
+    }
+    assert!(
+        text.contains("\"annotations\":[]"),
+        "missing output_text annotations: {text}"
+    );
+    assert!(
+        text.contains("\"arguments\":\"\""),
+        "missing function call arguments: {text}"
+    );
+    assert!(
+        text.contains("event: response.output_text.delta\ndata: "),
+        "SSE event framing must be preserved: {text}"
+    );
+    upstream.await.unwrap();
+}

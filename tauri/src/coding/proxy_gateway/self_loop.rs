@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use serde_json::Value;
 use crate::host::Manager;
@@ -10,24 +10,28 @@ use super::runtime::{codex_base_url_from_config, ProxyGatewayState};
 use super::settings::load_settings_from_sqlite_state;
 use super::types::{GatewayCliKey, ProxyGatewaySettings, ProxyGatewayStatus};
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || matches!(
-            ip,
-            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        )
-}
-
-/// `0.0.0.0`, `::` and the IPv4-mapped `::ffff:0.0.0.0` all mean "unspecified".
-/// On Windows (and most stacks) connecting to one of them reaches the local
-/// listener, so they must be treated like loopback when the gateway itself is
-/// bound to a loopback address.
-fn is_unspecified_ip(ip: IpAddr) -> bool {
-    ip.is_unspecified()
-        || matches!(
-            ip,
-            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
-        )
+/// Whether `target` reaches a listener bound to `listener`.
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized before
+/// comparison so `::ffff:127.0.0.1` and `127.0.0.1` match each other. A
+/// wildcard listener (`0.0.0.0` / `::`) also accepts connections addressed to
+/// any local interface IP; binding an ephemeral UDP socket is a side-effect
+/// free way to check address ownership without sending traffic.
+fn is_listener_address(target: IpAddr, listener: IpAddr) -> bool {
+    let target = target.to_canonical();
+    let listener = listener.to_canonical();
+    if target == listener {
+        return true;
+    }
+    if listener.is_loopback() {
+        return target.is_loopback() || target.is_unspecified();
+    }
+    if listener.is_unspecified() {
+        return target.is_loopback()
+            || target.is_unspecified()
+            || UdpSocket::bind((target, 0)).is_ok();
+    }
+    false
 }
 
 fn url_matches_listener(url: &reqwest::Url, listen_addr: SocketAddr) -> bool {
@@ -47,13 +51,10 @@ fn url_matches_listener(url: &reqwest::Url, listen_addr: SocketAddr) -> bool {
         .to_ascii_lowercase();
     let listener_ip = listen_addr.ip();
     if normalized == "localhost" || normalized.ends_with(".localhost") {
-        is_loopback_ip(listener_ip) || is_unspecified_ip(listener_ip)
+        let listener_ip = listener_ip.to_canonical();
+        listener_ip.is_loopback() || listener_ip.is_unspecified()
     } else if let Ok(ip) = normalized.parse::<IpAddr>() {
-        if is_loopback_ip(listener_ip) || is_unspecified_ip(listener_ip) {
-            is_loopback_ip(ip) || is_unspecified_ip(ip)
-        } else {
-            ip == listener_ip
-        }
+        is_listener_address(ip, listener_ip)
     } else {
         false
     }
@@ -121,6 +122,13 @@ pub(crate) fn extract_local_gateway_plugin_provider_id(
     None
 }
 
+fn self_loopback_error(listen_addr: SocketAddr) -> String {
+    format!(
+        "Upstream URL targets the proxy gateway's own listening port ({}); refusing to forward to prevent a self-loop",
+        listen_addr.port()
+    )
+}
+
 /// Reject targeting this proxy gateway's own listening socket to prevent
 /// infinite loopback recursion and OOM. The error message deliberately omits
 /// the URL so query-string API keys never leak.
@@ -129,10 +137,46 @@ pub(crate) fn ensure_url_not_self_loopback(
     listen_addr: SocketAddr,
 ) -> Result<(), String> {
     if url_matches_listener(url, listen_addr) {
-        return Err(format!(
-            "Upstream URL targets the proxy gateway's own listening port ({}); refusing to forward to prevent a self-loop",
-            listen_addr.port()
-        ));
+        return Err(self_loopback_error(listen_addr));
+    }
+    Ok(())
+}
+
+/// Async variant for the forwarding path. Runs the synchronous checks first;
+/// when the port matches and the host is a non-`localhost` domain name, DNS
+/// aliases that resolve to a local listener address are rejected too. Port
+/// mismatches never trigger a DNS lookup, and the error never includes the
+/// URL (which may carry API keys in its path or query).
+pub async fn ensure_url_not_self_loopback_async(
+    url: &str,
+    listen_addr: SocketAddr,
+) -> Result<(), String> {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Ok(());
+    };
+    ensure_url_not_self_loopback(&parsed, listen_addr)?;
+    if parsed.port_or_known_default() != Some(listen_addr.port()) {
+        return Ok(());
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return Ok(());
+    };
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return Ok(());
+    }
+    let Ok(mut addresses) = tokio::net::lookup_host((host, listen_addr.port())).await else {
+        return Ok(());
+    };
+    if addresses.any(|address| is_listener_address(address.ip(), listen_addr.ip())) {
+        return Err(self_loopback_error(listen_addr));
     }
     Ok(())
 }
@@ -638,5 +682,124 @@ mod tests {
                 "{url} must be recognized as a plugin route"
             );
         }
+    }
+
+    fn local_non_loopback_ipv4() -> Option<IpAddr> {
+        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    }
+
+    #[test]
+    fn matches_ipv4_mapped_addresses_and_wildcard_listener_interface_ips() {
+        let mapped_listener: SocketAddr = "[::ffff:127.0.0.1]:37123".parse().unwrap();
+        for url in [
+            "http://127.0.0.1:37123/v1?key=private-token",
+            "http://[::ffff:127.0.0.1]:37123/v1",
+            "http://localhost:37123/v1",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            let error = ensure_url_not_self_loopback(&parsed, mapped_listener)
+                .expect_err("mapped loopback listener must reject local targets");
+            assert!(!error.contains("private-token"), "{error}");
+            assert!(!error.contains("key="), "{error}");
+        }
+        let parsed = reqwest::Url::parse("http://127.0.0.1:11434/v1").unwrap();
+        assert!(ensure_url_not_self_loopback(&parsed, mapped_listener).is_ok());
+
+        let concrete_listener: SocketAddr = "192.0.2.10:37123".parse().unwrap();
+        let mapped_target = reqwest::Url::parse("http://[::ffff:192.0.2.10]:37123/v1").unwrap();
+        assert!(ensure_url_not_self_loopback(&mapped_target, concrete_listener).is_err());
+
+        let wildcard_listener: SocketAddr = "0.0.0.0:37123".parse().unwrap();
+        for url in [
+            "http://127.0.0.1:37123/v1",
+            "http://[::ffff:127.0.0.1]:37123/v1",
+            "http://0.0.0.0:37123/v1",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(
+                ensure_url_not_self_loopback(&parsed, wildcard_listener).is_err(),
+                "{url} must be rejected on a wildcard listener"
+            );
+        }
+        let non_local = reqwest::Url::parse("http://192.0.2.10:37123/v1").unwrap();
+        assert!(ensure_url_not_self_loopback(&non_local, wildcard_listener).is_ok());
+        let other_port = reqwest::Url::parse("http://127.0.0.1:11434/v1").unwrap();
+        assert!(ensure_url_not_self_loopback(&other_port, wildcard_listener).is_ok());
+
+        if let Some(local_ip) = local_non_loopback_ipv4() {
+            let local_url =
+                reqwest::Url::parse(&format!("http://{local_ip}:37123/v1")).unwrap();
+            assert!(
+                ensure_url_not_self_loopback(&local_url, wildcard_listener).is_err(),
+                "wildcard listener must reject local interface IP {local_ip}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn async_guard_checks_dns_aliases_only_for_matching_ports() {
+        let listen_addr: SocketAddr = "127.0.0.1:37123".parse().unwrap();
+
+        // Non-matching ports are allowed and must not perform DNS lookups.
+        assert!(
+            ensure_url_not_self_loopback_async(
+                "http://does-not-exist.invalid:11434/v1?key=private-token",
+                listen_addr,
+            )
+            .await
+            .is_ok()
+        );
+
+        // Sync-covered aliases and IP literals are rejected without DNS.
+        for url in [
+            "http://127.0.0.1:37123/v1",
+            "http://localhost:37123/v1",
+            "http://proxy.localhost:37123/v1",
+            "http://[::ffff:127.0.0.1]:37123/v1",
+        ] {
+            assert!(
+                ensure_url_not_self_loopback_async(url, listen_addr).await.is_err(),
+                "{url}"
+            );
+        }
+
+        let mut exercised_dns_alias = false;
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(hostname) = std::env::var("COMPUTERNAME") {
+            candidates.push(hostname);
+        }
+        if let Ok(hostname) = std::env::var("HOSTNAME") {
+            candidates.push(hostname);
+        }
+        candidates.push("localhost.localdomain".to_string());
+        candidates.push("ip6-localhost".to_string());
+        for candidate in candidates {
+            let candidate = candidate.trim().to_string();
+            if candidate.is_empty() || candidate.eq_ignore_ascii_case("localhost") {
+                continue;
+            }
+            let Ok(resolved) = tokio::net::lookup_host((candidate.as_str(), 37123)).await else {
+                continue;
+            };
+            let Some(address) = resolved.into_iter().next() else {
+                continue;
+            };
+            let listener = SocketAddr::new(address.ip(), 37123);
+            let url = format!("http://{candidate}:37123/v1?key=private-token");
+            let error = ensure_url_not_self_loopback_async(&url, listener)
+                .await
+                .expect_err("DNS alias resolving to the listener must be rejected");
+            assert!(!error.contains("private-token"));
+            assert!(!error.contains(&candidate));
+            exercised_dns_alias = true;
+            break;
+        }
+        assert!(
+            exercised_dns_alias,
+            "expected at least one localhost hostname alias to resolve for the DNS check"
+        );
     }
 }

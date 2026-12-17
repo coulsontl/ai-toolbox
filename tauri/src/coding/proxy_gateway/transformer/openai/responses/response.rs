@@ -1,6 +1,8 @@
 use crate::coding::proxy_gateway::transformer::llm::{
-    Choice, Message, MessageContent, MessageContentPart, Response, ResponseError,
+    Choice, Message, MessageContent, MessageContentPart, Response, ResponseError, ToolCall,
+    TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
+use crate::coding::proxy_gateway::transformer::openai::chat::CHAT_RESPONSE_SOURCE_METADATA_KEY;
 use crate::coding::proxy_gateway::transformer::shared::signature::signature_from_responses_encrypted_content;
 use serde_json::{json, Value};
 
@@ -182,12 +184,35 @@ pub fn responses_compact_response_to_llm(body: Value) -> Response {
     response
 }
 
+fn responses_output_tool_name(call: &ToolCall) -> &str {
+    if call.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
+        call.response_custom_tool_call
+            .as_ref()
+            .map(|custom| custom.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(call.function.name.as_str())
+    } else {
+        call.function.name.as_str()
+    }
+}
+
 pub fn llm_response_to_responses(response: Response) -> Value {
     let previous_response_id = response.previous_response_id.clone();
     let response_error = response.error.clone();
+    let from_chat_source = response
+        .transformer_metadata
+        .contains_key(CHAT_RESPONSE_SOURCE_METADATA_KEY);
     let choice = response.choices.first().cloned().unwrap_or_default();
+    let base_response_id = if response.id.is_empty() {
+        "gateway".to_string()
+    } else {
+        response.id.clone()
+    };
     let mut output = Vec::new();
-    if let Some(reasoning_item) = responses_reasoning_item_from_message(&choice.message) {
+    if let Some(mut reasoning_item) = responses_reasoning_item_from_message(&choice.message) {
+        let reasoning_index = output.len();
+        reasoning_item["id"] = json!(format!("rs_{base_response_id}_{reasoning_index}"));
+        reasoning_item["status"] = json!("completed");
         output.push(reasoning_item);
     }
     append_responses_message_content_items(
@@ -197,22 +222,74 @@ pub fn llm_response_to_responses(response: Response) -> Value {
         choice.message.refusal.clone(),
         &mut output,
     );
+    let reasoning_for_tools = choice
+        .message
+        .reasoning_content
+        .as_deref()
+        .or(choice.message.reasoning.as_deref())
+        .filter(|reasoning| !reasoning.trim().is_empty())
+        .map(ToString::to_string);
+    let valid_tool_call_count = choice
+        .message
+        .tool_calls
+        .iter()
+        .filter(|call| {
+            !from_chat_source || !responses_output_tool_name(call).trim().is_empty()
+        })
+        .count();
+    let finish_reason = choice.finish_reason.as_deref().map(str::trim);
+    let truncated_or_failed = matches!(
+        finish_reason,
+        Some(
+            "length"
+                | "max_tokens"
+                | "model_context_window_exceeded"
+                | "content_filter"
+                | "refusal"
+                | "sensitive"
+                | "cancelled"
+                | "canceled"
+                | "error"
+        )
+    );
+    let message_phase = if from_chat_source && !truncated_or_failed {
+        if valid_tool_call_count > 0 {
+            Some("commentary")
+        } else if finish_reason == Some("stop") {
+            Some("final_answer")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Strict Responses upstreams require replayed output message IDs to carry
     // the `msg_` prefix (cc-switch 82c29d09).
-    let base_msg_id = if response.id.is_empty() {
-        "gateway".to_string()
-    } else {
-        response.id.clone()
-    };
+    let base_msg_id = base_response_id.clone();
     for (idx, item) in output.iter_mut().enumerate() {
-        if item.get("type").and_then(Value::as_str) == Some("message")
-            && item.get("id").and_then(Value::as_str).is_none_or(|id| !id.starts_with("msg_"))
-        {
-            item["id"] = json!(format!("msg_{base_msg_id}_{idx}"));
+        if item.get("type").and_then(Value::as_str) == Some("message") {
+            if item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !id.starts_with("msg_"))
+            {
+                item["id"] = json!(format!("msg_{base_msg_id}_{idx}"));
+            }
+            item["status"] = json!("completed");
+            if let Some(phase) = message_phase {
+                item["phase"] = json!(phase);
+            }
         }
     }
     for tool_call in choice.message.tool_calls {
-        output.push(tool_call_to_responses_item(tool_call));
+        if from_chat_source && responses_output_tool_name(&tool_call).trim().is_empty() {
+            continue;
+        }
+        let mut item = tool_call_to_responses_item(tool_call);
+        if let Some(reasoning) = reasoning_for_tools.as_ref() {
+            item["reasoning_content"] = json!(reasoning);
+        }
+        output.push(item);
     }
     let status = if response_error.is_some() {
         "failed"
@@ -245,8 +322,14 @@ pub fn llm_response_to_responses(response: Response) -> Value {
         if !error.error_type.is_empty() {
             error_obj["type"] = json!(error.error_type);
         }
-        if let Some(code) = error.code {
-            error_obj["code"] = json!(code);
+        match error.code.filter(|code| !code.trim().is_empty()) {
+            Some(code) => {
+                error_obj["code"] = json!(code);
+            }
+            None if error.error_type == "rate_limit_error" => {
+                error_obj["code"] = json!("rate_limit_exceeded");
+            }
+            None => {}
         }
         body["error"] = error_obj;
     }

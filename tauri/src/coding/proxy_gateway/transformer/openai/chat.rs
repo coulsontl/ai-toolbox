@@ -4,17 +4,20 @@ use super::super::llm::{
     MessageContentPart, Request, RequestType, Response, ResponseCustomTool, ResponseCustomToolCall,
     StreamOptions, Tool, ToolCall, Usage, TOOL_TYPE_FUNCTION, TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
+use super::super::shared::messages::{
+    tool_call_extra_content, unwrap_chat_completion_envelope,
+};
 use super::super::shared::system_messages::is_instruction_role;
 use super::super::shared::tool_media::{
-    cleaned_tool_result_text, plan_tool_result_images, ToolImage, ToolImageScope,
-    TOOL_RESULT_MEDIA_MOVED_MARKER,
+    cleaned_tool_result_text, plan_tool_result_images, sanitize_tool_result_document_parts,
+    ToolImage, ToolImageScope, TOOL_RESULT_MEDIA_MOVED_MARKER,
 };
+use super::super::shared::tool_schema::normalize_chat_function_parameters_owned;
 use super::super::shared::{
     content_text, extract_error_code, extract_error_message, extract_error_param,
     extract_error_type, extract_reasoning_field_text, normalize_chat_system_messages,
-    normalize_function_parameters_owned, placement_for_api_format,
-    should_emit_openai_request_metadata, split_leading_think_block, stop_from_value, stop_to_value,
-    tool_choice_from_openai, tool_choice_to_openai,
+    placement_for_api_format, should_emit_openai_request_metadata, split_leading_think_block,
+    stop_from_value, stop_to_value, tool_choice_from_openai, tool_choice_to_openai,
 };
 use super::super::traits::{InboundTransformer, OutboundTransformer};
 use super::super::types::AiProtocol;
@@ -25,6 +28,7 @@ pub struct OpenAiChatInbound;
 pub struct OpenAiChatOutbound;
 
 const CHAT_CITATIONS_METADATA_KEY: &str = "citations";
+pub(crate) const CHAT_RESPONSE_SOURCE_METADATA_KEY: &str = "openai_chat_response_source";
 
 impl InboundTransformer for OpenAiChatInbound {
     fn protocol(&self) -> AiProtocol {
@@ -187,12 +191,13 @@ fn chat_message_to_llm(message: &Value) -> Message {
         };
     }
     let mut chunked_thinking_segments: Vec<String> = Vec::new();
+    let mut content_refusals: Vec<String> = Vec::new();
     let content = match message.get("content") {
         Some(Value::Array(parts)) => {
             let mut extracted = Vec::new();
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("text") => extracted.push(MessageContentPart {
+                    Some("text" | "output_text") => extracted.push(MessageContentPart {
                         part_type: "text".to_string(),
                         text: part
                             .get("text")
@@ -208,6 +213,15 @@ fn chat_message_to_llm(message: &Value) -> Message {
                             .and_then(|value| serde_json::from_value::<ImageUrl>(value).ok()),
                         ..Default::default()
                     }),
+                    Some("refusal") => {
+                        if let Some(refusal) = part
+                            .get("refusal")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            content_refusals.push(refusal.to_string());
+                        }
+                    }
                     // Mistral Chat API returns chunked `content` arrays with
                     // `{"type":"thinking","thinking":[{"type":"text","text":...}]}`
                     // (cc-switch 0c1121ce). Extract into unified reasoning.
@@ -261,6 +275,7 @@ fn chat_message_to_llm(message: &Value) -> Message {
                         input,
                     }),
                     index,
+                    extra_content: tool_call_extra_content(call),
                     ..Default::default()
                 });
                 continue;
@@ -286,6 +301,7 @@ fn chat_message_to_llm(message: &Value) -> Message {
                         .to_string(),
                 },
                 index,
+                extra_content: tool_call_extra_content(call),
                 ..Default::default()
             });
         }
@@ -323,6 +339,14 @@ fn chat_message_to_llm(message: &Value) -> Message {
     let (content, inline_reasoning) =
         split_chat_inline_think_content(content, explicit_reasoning.is_none());
     let reasoning = explicit_reasoning.or(inline_reasoning);
+    if let Some(refusal) = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|refusal| !refusal.is_empty())
+    {
+        content_refusals.push(refusal.to_string());
+    }
+    let refusal = content_refusals.join("\n");
 
     Message {
         role,
@@ -331,11 +355,7 @@ fn chat_message_to_llm(message: &Value) -> Message {
             .get("name")
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        refusal: message
-            .get("refusal")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        refusal,
         tool_calls,
         annotations: message
             .get("annotations")
@@ -363,6 +383,23 @@ fn split_chat_inline_think_content(
                 (MessageContent::Text(text), None)
             }
         }
+        MessageContent::Parts(mut parts) => {
+            let Some(part) = parts.iter_mut().find(|part| {
+                matches!(part.part_type.as_str(), "text" | "input_text" | "output_text")
+                    && part.text.as_deref().is_some_and(|text| !text.is_empty())
+            }) else {
+                return (MessageContent::Parts(parts), None);
+            };
+            let Some(text) = part.text.as_deref() else {
+                return (MessageContent::Parts(parts), None);
+            };
+            if let Some((reasoning, answer)) = split_leading_think_block(text) {
+                part.text = Some(answer);
+                (MessageContent::Parts(parts), Some(reasoning))
+            } else {
+                (MessageContent::Parts(parts), None)
+            }
+        }
         other => (other, None),
     }
 }
@@ -370,7 +407,8 @@ fn split_chat_inline_think_content(
 pub fn llm_request_to_chat(request: Request) -> Value {
     let placement = placement_for_api_format(request.api_format);
     let messages = llm_messages_to_chat(request.messages, request.api_format);
-    let messages = normalize_chat_system_messages(messages, placement);
+    let mut messages = normalize_chat_system_messages(messages, placement);
+    preserve_invalid_tool_calls_as_text(&mut messages);
     let mut body = json!({
         "model": request.model,
         "messages": messages,
@@ -463,7 +501,7 @@ pub fn llm_request_to_chat(request: Request) -> Value {
             function_object.insert("description".to_string(), json!(function.description));
             function_object.insert(
                 "parameters".to_string(),
-                normalize_function_parameters_owned(function.parameters),
+                normalize_chat_function_parameters_owned(function.parameters),
             );
             if let Some(strict) = function.strict {
                 function_object.insert("strict".to_string(), json!(strict));
@@ -527,16 +565,13 @@ fn llm_messages_to_chat(messages: Vec<Message>, api_format: Option<ApiFormat>) -
     let mut pending_media = Vec::new();
     let mut deferred_orphan_outputs: Vec<Value> = Vec::new();
     let mut seen_tool_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let has_any_assistant_tool_call = messages.iter().any(|m| !m.tool_calls.is_empty());
     let downgrade_unmatched_ids = matches!(api_format, Some(ApiFormat::OpenAiResponses));
 
     for message in messages {
         if message.role == "tool" {
             let call_id = message.tool_call_id.clone().unwrap_or_default();
             let is_orphan = call_id.trim().is_empty()
-                || (downgrade_unmatched_ids
-                    && has_any_assistant_tool_call
-                    && !seen_tool_call_ids.contains(&call_id));
+                || (downgrade_unmatched_ids && !seen_tool_call_ids.contains(&call_id));
             if is_orphan {
                 // Codex Desktop can emit call-less or orphaned tool outputs
                 // (e.g. `create_thread` / `heartbeat`). Strict Chat upstreams
@@ -695,7 +730,7 @@ fn llm_message_to_chat(message: Message) -> Value {
         let mut result = json!({
             "role": "tool",
             "tool_call_id": message.tool_call_id.unwrap_or_default(),
-            "content": match message.content {
+            "content": match sanitize_tool_result_document_parts(message.content) {
                 MessageContent::Text(text) => text,
                 other => serde_json::to_string(&other).unwrap_or_default(),
             }
@@ -742,6 +777,9 @@ fn llm_message_to_chat(message: Message) -> Value {
             .tool_calls
             .into_iter()
             .map(|call| {
+                let extra_content = call
+                    .extra_content
+                    .filter(|extra| extra.as_object().is_some_and(|object| !object.is_empty()));
                 if call.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
                     let custom = call
                         .response_custom_tool_call
@@ -750,7 +788,7 @@ fn llm_message_to_chat(message: Message) -> Value {
                             name: call.function.name.clone(),
                             input: call.function.arguments.clone(),
                         });
-                    return json!({
+                    let mut value = json!({
                         "id": call.id,
                         "type": TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
                         "function": {
@@ -758,19 +796,231 @@ fn llm_message_to_chat(message: Message) -> Value {
                         },
                         "response_custom_tool_call": custom
                     });
+                    if let Some(extra_content) = extra_content {
+                        value["extra_content"] = extra_content;
+                    }
+                    return value;
                 }
-                json!({
+                let mut value = json!({
                     "id": call.id,
                     "type": "function",
                     "function": {
                         "name": call.function.name,
                         "arguments": call.function.arguments
                     }
-                })
+                });
+                if let Some(extra_content) = extra_content {
+                    value["extra_content"] = extra_content;
+                }
+                value
             })
             .collect::<Vec<_>>());
     }
     result
+}
+
+/// Fold malformed historical tool calls (non-object JSON `function.arguments`)
+/// into assistant text and remove their matching `role: "tool"` results.
+///
+/// Valid history is returned byte-for-byte unchanged, and the repair is
+/// idempotent. Mirrors cc-switch `codex_chat_tool_history.rs`.
+pub(crate) fn preserve_invalid_tool_calls_as_text(messages: &mut Vec<Value>) -> usize {
+    let mut recovered = 0;
+    let mut output = Vec::with_capacity(messages.len());
+    let mut invalid_owners: HashMap<String, usize> = HashMap::new();
+
+    for mut message in std::mem::take(messages) {
+        if message.get("role").and_then(Value::as_str) == Some("assistant") {
+            let mut notes = Vec::new();
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                calls.retain(|call| {
+                    let id = call.get("id").and_then(Value::as_str);
+                    // A later valid attempt can reuse an id. Its result must
+                    // not be consumed by an earlier malformed attempt.
+                    if let Some(id) = id {
+                        invalid_owners.remove(id);
+                    }
+                    if call.get("type").and_then(Value::as_str) != Some("function")
+                        || arguments_are_object(call.pointer("/function/arguments"))
+                    {
+                        return true;
+                    }
+                    if let Some(id) = id.filter(|id| !id.is_empty()) {
+                        invalid_owners.insert(id.to_string(), output.len());
+                    }
+                    let name = call
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unknown>");
+                    let arguments = context_text(call.pointer("/function/arguments"));
+                    notes.push(format!(
+                        "[Historical tool call with invalid arguments; context only, not a new tool invocation]\nname: {name}\ncall_id: {}\narguments: {arguments}",
+                        id.unwrap_or("<missing>")
+                    ));
+                    recovered += 1;
+                    false
+                });
+            }
+            if !notes.is_empty() {
+                if message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    if let Some(object) = message.as_object_mut() {
+                        object.remove("tool_calls");
+                    }
+                }
+                for note in notes {
+                    append_chat_context(&mut message, note);
+                }
+            }
+        } else if message.get("role").and_then(Value::as_str) == Some("tool") {
+            if let Some((id, owner)) = message
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| invalid_owners.get(id).map(|owner| (id, *owner)))
+            {
+                let result = context_text(message.get("content"));
+                append_chat_context(
+                    &mut output[owner],
+                    format!(
+                        "[Historical tool result for invalid call {id}; context only]\n{result}"
+                    ),
+                );
+                continue;
+            }
+        }
+        output.push(message);
+    }
+    *messages = output;
+    recovered
+}
+
+fn arguments_are_object(arguments: Option<&Value>) -> bool {
+    match arguments {
+        Some(Value::Object(_)) => true,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            trimmed.is_empty()
+                || serde_json::from_str::<Value>(trimmed).is_ok_and(|value| value.is_object())
+        }
+        None | Some(Value::Null) => true,
+        _ => false,
+    }
+}
+
+fn context_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => "<missing>".to_string(),
+    }
+}
+
+fn append_chat_context(message: &mut Value, text: String) {
+    match message.get_mut("content") {
+        Some(Value::String(content)) => {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&text);
+        }
+        Some(Value::Array(parts)) => parts.push(json!({"type": "text", "text": text})),
+        _ => message["content"] = json!(text),
+    }
+}
+
+fn responses_tool_call_name(call: &ToolCall) -> &str {
+    if call.tool_type == TOOL_TYPE_RESPONSES_CUSTOM_TOOL {
+        call.response_custom_tool_call
+            .as_ref()
+            .map(|custom| custom.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(call.function.name.as_str())
+    } else {
+        call.function.name.as_str()
+    }
+}
+
+fn chat_message_has_actionable_text(message: &Message) -> bool {
+    if !message.refusal.trim().is_empty() {
+        return true;
+    }
+    match &message.content {
+        MessageContent::Text(text) => !text.trim().is_empty(),
+        MessageContent::Parts(parts) => parts.iter().any(|part| {
+            matches!(
+                part.part_type.as_str(),
+                "text" | "input_text" | "output_text" | "refusal"
+            ) && part
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        }),
+        MessageContent::Empty => false,
+    }
+}
+
+/// Non-stream Chat -> Responses failure gate: a completed turn whose only
+/// tool calls were dropped (missing/blank names), or that emitted reasoning
+/// with no actionable output, must fail conversion.
+pub(crate) fn validate_chat_response_for_responses(
+    response: &Response,
+) -> Result<(), ProtocolConversionError> {
+    if response.error.is_some() {
+        return Ok(());
+    }
+    let Some(choice) = response.choices.first() else {
+        return Ok(());
+    };
+    if matches!(
+        choice.finish_reason.as_deref().map(str::trim),
+        Some(
+            "length"
+                | "max_tokens"
+                | "model_context_window_exceeded"
+                | "content_filter"
+                | "refusal"
+                | "sensitive"
+                | "cancelled"
+                | "canceled"
+                | "error"
+        )
+    ) {
+        return Ok(());
+    }
+
+    let mut dropped_tool_calls = 0usize;
+    let mut valid_tool_calls = 0usize;
+    for call in &choice.message.tool_calls {
+        if responses_tool_call_name(call).trim().is_empty() {
+            dropped_tool_calls += 1;
+        } else {
+            valid_tool_calls += 1;
+        }
+    }
+    if dropped_tool_calls > 0 && valid_tool_calls == 0 {
+        return Err(ProtocolConversionError::Transform(format!(
+            "Upstream returned {dropped_tool_calls} tool call(s) without a function name, leaving no usable tool call in this turn"
+        )));
+    }
+
+    let has_reasoning = choice
+        .message
+        .reasoning_content
+        .as_deref()
+        .or(choice.message.reasoning.as_deref())
+        .is_some_and(|text| !text.is_empty());
+    if has_reasoning
+        && !chat_message_has_actionable_text(&choice.message)
+        && valid_tool_calls == 0
+    {
+        return Err(ProtocolConversionError::Transform(
+            "Upstream returned reasoning without any assistant message or tool call".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn metadata_from_value(value: Option<&Value>) -> HashMap<String, String> {
@@ -814,6 +1064,7 @@ fn llm_content_to_chat_value(content: MessageContent) -> Value {
 }
 
 pub fn chat_response_to_llm(body: Value) -> Response {
+    let body = unwrap_chat_completion_envelope(body);
     let choices = body
         .get("choices")
         .and_then(Value::as_array)
@@ -878,6 +1129,9 @@ pub fn chat_response_to_llm(body: Value) -> Response {
                 .insert(CHAT_CITATIONS_METADATA_KEY.to_string(), json!(citations));
         }
     }
+    response
+        .transformer_metadata
+        .insert(CHAT_RESPONSE_SOURCE_METADATA_KEY.to_string(), json!(true));
     response
 }
 
@@ -1061,4 +1315,39 @@ fn openai_error(error: Value) -> Value {
             "code": extract_error_code(&error).unwrap_or(Value::Null)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_message_to_llm_splits_inline_think_from_first_non_empty_text_part() {
+        let message = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "<think>\nplan\n</think>\nanswer"},
+                {"type": "text", "text": "keep me"}
+            ]
+        });
+        let llm = chat_message_to_llm(&message);
+        assert_eq!(llm.reasoning_content.as_deref(), Some("plan"));
+        match llm.content {
+            MessageContent::Parts(parts) => {
+                assert_eq!(parts.len(), 4);
+                assert_eq!(parts[0].part_type, "image_url");
+                assert_eq!(parts[2].text.as_deref(), Some("answer"));
+                assert_eq!(parts[3].text.as_deref(), Some("keep me"));
+                assert!(parts.iter().all(|part| {
+                    part.text
+                        .as_deref()
+                        .is_none_or(|text| !text.contains("<think>"))
+                }));
+            }
+            other => panic!("expected parts content, got {other:?}"),
+        }
+    }
 }

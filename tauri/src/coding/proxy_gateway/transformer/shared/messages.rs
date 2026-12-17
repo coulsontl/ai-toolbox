@@ -118,31 +118,263 @@ fn extract_reasoning_detail_part_text(value: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Inline think tag pairs: `<think>` (MiniMax M3 etc.) and `<thinking>`
+/// (DeepSeek family etc.). Matching is ASCII case-insensitive.
+const INLINE_THINK_TAG_PAIRS: [(&str, &str); 2] =
+    [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+
+/// Only `\r` / `\n` are separators next to think tags; spaces and tabs may be
+/// meaningful indentation and must never be stripped.
+const THINK_SEPARATORS: [char; 2] = ['\r', '\n'];
+
+fn starts_with_ascii_case_insensitive(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn ends_with_ascii_case_insensitive(text: &str, suffix: &str) -> bool {
+    let Some(start) = text.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    if !text.is_char_boundary(start) {
+        return false;
+    }
+    text[start..].eq_ignore_ascii_case(suffix)
+}
+
+fn find_ascii_case_insensitive(text: &str, needle: &str) -> Option<usize> {
+    let haystack = text.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len())
+        .find(|&start| haystack[start..start + needle.len()].eq_ignore_ascii_case(needle))
+}
+
 pub fn split_leading_think_block(raw: &str) -> Option<(String, String)> {
-    let (rest, close_tag) = strip_leading_think_open_tag_with_close(raw)?;
-    let lower = rest.to_ascii_lowercase();
-    let close_index = lower.find(close_tag)?;
-    let reasoning = rest[..close_index].trim().to_string();
-    let answer = rest[close_index + close_tag.len()..]
-        .trim_start_matches(['\r', '\n', ' ', '\t'])
-        .to_string();
-    (!reasoning.is_empty() || !answer.is_empty()).then_some((reasoning, answer))
+    let body = strip_leading_think_open_tag(raw)?;
+    let (close_start, close_tag) = find_think_close_tag(body)?;
+    let thinking = body[..close_start].trim_matches(&THINK_SEPARATORS[..]);
+    let answer = body[close_start + close_tag.len()..].trim_start_matches(&THINK_SEPARATORS[..]);
+    Some((thinking.to_string(), answer.to_string()))
 }
 
 pub fn strip_leading_think_open_tag(raw: &str) -> Option<&str> {
-    strip_leading_think_open_tag_with_close(raw).map(|(rest, _)| rest)
+    let trimmed = raw.trim_start();
+    INLINE_THINK_TAG_PAIRS
+        .iter()
+        .find_map(|(open_tag, _)| {
+            starts_with_ascii_case_insensitive(trimmed, open_tag)
+                .then(|| &trimmed[open_tag.len()..])
+        })
 }
 
-fn strip_leading_think_open_tag_with_close(raw: &str) -> Option<(&str, &'static str)> {
-    let trimmed = raw.trim_start_matches(['\r', '\n', ' ', '\t']);
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("<thinking>") {
-        return Some((&trimmed["<thinking>".len()..], "</thinking>"));
+/// Find the earliest closing think tag, tolerating mismatched open/close tag
+/// variants (e.g. `<think>` closed by `</thinking>`).
+fn find_think_close_tag(text: &str) -> Option<(usize, &'static str)> {
+    INLINE_THINK_TAG_PAIRS
+        .iter()
+        .filter_map(|(_, close_tag)| {
+            find_ascii_case_insensitive(text, close_tag).map(|index| (index, *close_tag))
+        })
+        .min_by_key(|(index, _)| *index)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InlineThinkMode {
+    #[default]
+    Detecting,
+    Reasoning,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkPrefixDecision {
+    NeedMore,
+    Reasoning,
+    Text,
+}
+
+/// Decide whether the buffered stream prefix will become an opening think tag.
+fn leading_think_prefix_decision(buffer: &str) -> ThinkPrefixDecision {
+    let trimmed = buffer.trim_start();
+    if trimmed.is_empty() {
+        return ThinkPrefixDecision::NeedMore;
     }
-    if lower.starts_with("<think>") {
-        return Some((&trimmed["<think>".len()..], "</think>"));
+    if INLINE_THINK_TAG_PAIRS
+        .iter()
+        .any(|(open_tag, _)| starts_with_ascii_case_insensitive(trimmed, open_tag))
+    {
+        return ThinkPrefixDecision::Reasoning;
     }
-    None
+    if INLINE_THINK_TAG_PAIRS
+        .iter()
+        .any(|(open_tag, _)| starts_with_ascii_case_insensitive(open_tag, trimmed))
+    {
+        return ThinkPrefixDecision::NeedMore;
+    }
+    ThinkPrefixDecision::Text
+}
+
+/// Longest buffered suffix that may still turn into a closing think tag, plus
+/// any directly preceding `\r`/`\n` separators held with it.
+fn reasoning_holdback_len(buffer: &str) -> usize {
+    let partial_close_tag = INLINE_THINK_TAG_PAIRS
+        .iter()
+        .filter_map(|(_, close_tag)| {
+            (1..close_tag.len())
+                .rev()
+                .find(|len| ends_with_ascii_case_insensitive(buffer, &close_tag[..*len]))
+        })
+        .max()
+        .unwrap_or(0);
+    let body = &buffer[..buffer.len() - partial_close_tag];
+    buffer.len() - body.trim_end_matches(&THINK_SEPARATORS[..]).len()
+}
+
+fn non_empty_think_text(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Incremental leading inline-think splitter for Chat-compatible upstreams
+/// that emit `<think>...</think>` inside ordinary text content.
+///
+/// Reasoning text is forwarded as soon as it arrives, holding back only a
+/// short tail that could still become a closing tag. Only `\r` / `\n`
+/// separators adjacent to tags are removed; all other whitespace, including
+/// code indentation, is preserved.
+#[derive(Debug, Default)]
+pub(crate) struct InlineThinkSplitter {
+    mode: InlineThinkMode,
+    buffer: String,
+    strip_separator: bool,
+}
+
+impl InlineThinkSplitter {
+    pub(crate) fn push(&mut self, delta: &str) -> (Option<String>, Option<String>) {
+        match self.mode {
+            InlineThinkMode::Text => (None, self.push_text(delta)),
+            InlineThinkMode::Detecting => {
+                self.buffer.push_str(delta);
+                match leading_think_prefix_decision(&self.buffer) {
+                    ThinkPrefixDecision::NeedMore => (None, None),
+                    ThinkPrefixDecision::Reasoning => {
+                        self.mode = InlineThinkMode::Reasoning;
+                        self.strip_separator = true;
+                        let rest = strip_leading_think_open_tag(&self.buffer)
+                            .unwrap_or_default()
+                            .to_string();
+                        self.buffer = rest;
+                        self.drain_reasoning()
+                    }
+                    ThinkPrefixDecision::Text => {
+                        self.mode = InlineThinkMode::Text;
+                        let text = std::mem::take(&mut self.buffer);
+                        (None, non_empty_think_text(&text))
+                    }
+                }
+            }
+            InlineThinkMode::Reasoning => {
+                self.buffer.push_str(delta);
+                self.drain_reasoning()
+            }
+        }
+    }
+
+    fn push_text(&mut self, delta: &str) -> Option<String> {
+        if !self.strip_separator {
+            return non_empty_think_text(delta);
+        }
+        let rest = delta.trim_start_matches(&THINK_SEPARATORS[..]);
+        if rest.is_empty() {
+            return None;
+        }
+        self.strip_separator = false;
+        Some(rest.to_string())
+    }
+
+    fn drain_reasoning(&mut self) -> (Option<String>, Option<String>) {
+        if self.strip_separator {
+            let separators =
+                self.buffer.len() - self.buffer.trim_start_matches(&THINK_SEPARATORS[..]).len();
+            self.buffer.drain(..separators);
+            if self.buffer.is_empty() {
+                return (None, None);
+            }
+            self.strip_separator = false;
+        }
+
+        if let Some((close_start, close_tag)) = find_think_close_tag(&self.buffer) {
+            let buffered = std::mem::take(&mut self.buffer);
+            self.mode = InlineThinkMode::Text;
+            self.strip_separator = true;
+            let thinking =
+                non_empty_think_text(buffered[..close_start].trim_end_matches(&THINK_SEPARATORS[..]));
+            let text = self.push_text(&buffered[close_start + close_tag.len()..]);
+            (thinking, text)
+        } else {
+            let holdback = reasoning_holdback_len(&self.buffer);
+            let split_at = self.buffer.len() - holdback;
+            let thinking: String = self.buffer.drain(..split_at).collect();
+            (non_empty_think_text(&thinking), None)
+        }
+    }
+
+    /// Flush any held-back prefix at a stream boundary (tool call, finish,
+    /// `[DONE]`, truncated EOF, or error). Idempotent.
+    pub(crate) fn flush(&mut self) -> (Option<String>, Option<String>) {
+        let buffered = std::mem::take(&mut self.buffer);
+        let was_reasoning = self.mode == InlineThinkMode::Reasoning;
+        self.mode = InlineThinkMode::Text;
+        self.strip_separator = false;
+        if was_reasoning {
+            (non_empty_think_text(&buffered), None)
+        } else {
+            (None, non_empty_think_text(&buffered))
+        }
+    }
+
+}
+
+/// One non-stream Chat Completions response may be wrapped by ClinePass-style
+/// gateways as `{"data": {"choices": [...]}, "success": true}`.
+pub(crate) fn is_chat_completion_envelope(body: &Value) -> bool {
+    !body.get("choices").is_some_and(Value::is_array)
+        && body
+            .get("data")
+            .and_then(|data| data.get("choices"))
+            .is_some_and(Value::is_array)
+}
+
+/// Unwrap the ClinePass envelope; top-level non-null fields win over `data`
+/// fields, except a non-array top-level `choices` placeholder. Returns any
+/// standard response unchanged.
+pub(crate) fn unwrap_chat_completion_envelope(body: Value) -> Value {
+    if !is_chat_completion_envelope(&body) {
+        return body;
+    }
+    let Value::Object(mut outer) = body else {
+        unreachable!("envelope check requires an object");
+    };
+    let Some(Value::Object(mut completion)) = outer.remove("data") else {
+        unreachable!("envelope check requires an object `data`");
+    };
+    for (key, value) in outer {
+        if key != "choices" && !value.is_null() {
+            completion.insert(key, value);
+        }
+    }
+    Value::Object(completion)
+}
+
+/// Return tool-call `extra_content` when it is a non-empty JSON object.
+pub(crate) fn tool_call_extra_content(value: &Value) -> Option<Value> {
+    value
+        .get("extra_content")
+        .filter(|extra| extra.as_object().is_some_and(|object| !object.is_empty()))
+        .cloned()
 }
 
 fn repair_common_json(raw: &str) -> Result<String, serde_json::Error> {
@@ -880,5 +1112,93 @@ mod tests {
         // Chat and Anthropic cannot express a type-only choice -> dropped
         assert_eq!(tool_choice_to_openai(Some(type_only.clone())), None);
         assert_eq!(tool_choice_to_anthropic(Some(type_only)), None);
+    }
+
+    #[test]
+    fn split_leading_think_block_tolerates_mismatched_closing_tags_and_preserves_indentation()
+    {
+        assert_eq!(
+            split_leading_think_block(
+                "<THINK>\r\n    let x = 1;\r\n</thinking>\r\n    answer\r\n"
+            ),
+            Some(("    let x = 1;".to_string(), "    answer\r\n".to_string()))
+        );
+        assert_eq!(
+            split_leading_think_block("<thinking>first</think>tail"),
+            Some(("first".to_string(), "tail".to_string()))
+        );
+        assert_eq!(
+            split_leading_think_block("  <think>\tindented\t</think>\tvisible  "),
+            Some(("\tindented\t".to_string(), "\tvisible  ".to_string()))
+        );
+        assert_eq!(split_leading_think_block("plain text"), None);
+    }
+
+    #[test]
+    fn inline_think_splitter_streams_safe_reasoning_and_holds_partial_close() {
+        let mut splitter = InlineThinkSplitter::default();
+        let (reasoning, text) = splitter.push("<Think>    indented line");
+        assert_eq!(reasoning.as_deref(), Some("    indented line"));
+        assert!(text.is_none());
+
+        let (reasoning, text) = splitter.push("</thi");
+        assert!(reasoning.is_none());
+        assert!(text.is_none());
+
+        let (reasoning, text) = splitter.push("nk>\r\n    final answer\r\n");
+        assert!(reasoning.is_none());
+        assert_eq!(text.as_deref(), Some("    final answer\r\n"));
+
+        assert_eq!(splitter.flush(), (None, None));
+        assert_eq!(splitter.flush(), (None, None));
+    }
+
+    #[test]
+    fn inline_think_splitter_flushes_held_prefix_at_boundary() {
+        let mut splitter = InlineThinkSplitter::default();
+        let (reasoning, text) = splitter.push("<think>hello</think");
+        assert_eq!(reasoning.as_deref(), Some("hello"));
+        assert!(text.is_none());
+        let (reasoning, text) = splitter.flush();
+        assert_eq!(reasoning.as_deref(), Some("</think"));
+        assert_eq!(text, None);
+        assert_eq!(splitter.flush(), (None, None));
+
+        let mut unclosed = InlineThinkSplitter::default();
+        assert_eq!(
+            unclosed.push("<think>unfinished reasoning"),
+            (Some("unfinished reasoning".to_string()), None)
+        );
+        assert_eq!(
+            unclosed.flush(),
+            (None, None),
+            "reasoning was already emitted; flush has nothing left"
+        );
+    }
+
+    #[test]
+    fn chat_completion_envelope_unwrap_prefers_non_null_outer_fields() {
+        let envelope = json!({
+            "success": true,
+            "id": "outer_id",
+            "choices": {"placeholder": true},
+            "note": null,
+            "usage": {"prompt_tokens": 9},
+            "data": {
+                "id": "inner_id",
+                "choices": [{"index": 0}],
+                "model": "model-a",
+                "usage": {"prompt_tokens": 1}
+            }
+        });
+        assert!(is_chat_completion_envelope(&envelope));
+        let unwrapped = unwrap_chat_completion_envelope(envelope);
+        assert_eq!(unwrapped["id"], "outer_id");
+        assert_eq!(unwrapped["choices"], json!([{"index": 0}]));
+        assert_eq!(unwrapped["model"], "model-a");
+        assert_eq!(unwrapped["usage"]["prompt_tokens"], 9);
+        assert!(unwrapped.get("note").is_none());
+
+        assert!(!is_chat_completion_envelope(&json!({"choices": []})));
     }
 }

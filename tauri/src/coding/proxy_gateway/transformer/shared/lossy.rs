@@ -241,17 +241,42 @@ fn check_anthropic_lossy_items(
         let Some(content) = message.get("content").and_then(Value::as_array) else {
             continue;
         };
-        for (part_index, part) in content.iter().enumerate() {
-            let Some(block_type) = part.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            if is_anthropic_content_block_lossy_for_non_anthropic(part, block_type) {
-                issues.push(LossyConversionIssue {
-                    path: format!("/messages/{message_index}/content/{part_index}"),
-                    message: format!(
-                        "Anthropic content block type '{block_type}' cannot be represented in {target:?}"
-                    ),
-                });
+        check_anthropic_content_blocks_lossy(
+            content,
+            target,
+            &format!("/messages/{message_index}/content"),
+            issues,
+        );
+    }
+}
+
+fn check_anthropic_content_blocks_lossy(
+    parts: &[Value],
+    target: AiProtocol,
+    path_prefix: &str,
+    issues: &mut Vec<LossyConversionIssue>,
+) {
+    for (index, part) in parts.iter().enumerate() {
+        let Some(block_type) = part.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let part_path = format!("{path_prefix}/{index}");
+        if is_anthropic_content_block_lossy_for_target(part, block_type, target) {
+            issues.push(LossyConversionIssue {
+                path: part_path.clone(),
+                message: format!(
+                    "Anthropic content block type '{block_type}' cannot be represented in {target:?}"
+                ),
+            });
+        }
+        if block_type == "tool_result" {
+            if let Some(Value::Array(nested_parts)) = part.get("content") {
+                check_anthropic_content_blocks_lossy(
+                    nested_parts,
+                    target,
+                    &format!("{part_path}/content"),
+                    issues,
+                );
             }
         }
     }
@@ -276,15 +301,25 @@ fn check_anthropic_lossy_tools(value: Option<&Value>, issues: &mut Vec<LossyConv
     }
 }
 
-fn is_anthropic_content_block_lossy_for_non_anthropic(part: &Value, block_type: &str) -> bool {
+fn is_anthropic_content_block_lossy_for_target(
+    part: &Value,
+    block_type: &str,
+    target: AiProtocol,
+) -> bool {
     if block_type == "document" {
-        let plain_text_document = part.pointer("/source/type").and_then(Value::as_str)
-            == Some("text")
+        let source_type = part.pointer("/source/type").and_then(Value::as_str);
+        let plain_text_document = source_type == Some("text")
             && part
                 .pointer("/source/data")
                 .and_then(Value::as_str)
                 .is_some();
-        return !plain_text_document;
+        if plain_text_document {
+            return false;
+        }
+        // Gemini native accepts base64 and URL documents as inlineData /
+        // fileData, so those blocks are not lossy for that target.
+        return !(target == AiProtocol::GeminiNative
+            && matches!(source_type, Some("base64" | "url")));
     }
     matches!(
         block_type,
@@ -751,6 +786,7 @@ mod tests {
                     "content": [{"type": "document", "source": source}]
                 }]
             });
+            let source_type = source["type"].as_str().unwrap();
             for target in [
                 AiProtocol::OpenAiChat,
                 AiProtocol::OpenAiResponses,
@@ -760,10 +796,146 @@ mod tests {
                     ConversionRoute::new(AiProtocol::AnthropicMessages, target),
                     &request,
                 );
-                assert_eq!(issues.len(), 1, "{source} -> {target:?}");
-                assert_eq!(issues[0].path, "/messages/0/content/0");
-                assert!(issues[0].message.contains("document"));
+                let is_lossless_for_target = target == AiProtocol::GeminiNative
+                    && matches!(source_type, "base64" | "url");
+                if is_lossless_for_target {
+                    assert!(issues.is_empty(), "{source} -> {target:?}: {issues:?}");
+                } else {
+                    assert_eq!(issues.len(), 1, "{source} -> {target:?}");
+                    assert_eq!(issues[0].path, "/messages/0/content/0");
+                    assert!(issues[0].message.contains("document"));
+                }
             }
+        }
+    }
+
+    #[test]
+    fn allows_anthropic_base64_and_url_documents_for_gemini_native_only() {
+        let request = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "ZGF0YQ=="
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/manual.pdf"
+                        }
+                    }
+                ]
+            }]
+        });
+        let gemini_issues = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+            &request,
+        );
+        assert!(gemini_issues.is_empty(), "{gemini_issues:?}");
+        for target in [AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses] {
+            let issues = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::AnthropicMessages, target),
+                &request,
+            );
+            assert_eq!(
+                issues
+                    .iter()
+                    .map(|issue| issue.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["/messages/0/content/0", "/messages/0/content/1"],
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_nested_tool_result_documents_for_non_gemini_targets() {
+        let request = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "read this"},
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "ZGF0YQ=="
+                            }
+                        },
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "url",
+                                "url": "https://example.com/manual.pdf"
+                            }
+                        }
+                    ]
+                }]
+            }]
+        });
+        let gemini_issues = check_lossy_conversion(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+            &request,
+        );
+        assert!(gemini_issues.is_empty(), "{gemini_issues:?}");
+        for target in [AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses] {
+            let issues = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::AnthropicMessages, target),
+                &request,
+            );
+            assert_eq!(
+                issues
+                    .iter()
+                    .map(|issue| issue.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "/messages/0/content/0/content/1",
+                    "/messages/0/content/0/content/2"
+                ],
+                "{target:?}"
+            );
+        }
+
+        let text_document_request = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [{
+                        "type": "document",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": "plain tool output"
+                        }
+                    }]
+                }]
+            }]
+        });
+        for target in [
+            AiProtocol::OpenAiChat,
+            AiProtocol::OpenAiResponses,
+            AiProtocol::GeminiNative,
+        ] {
+            let issues = check_lossy_conversion(
+                ConversionRoute::new(AiProtocol::AnthropicMessages, target),
+                &text_document_request,
+            );
+            assert!(issues.is_empty(), "{target:?}: {issues:?}");
         }
     }
 

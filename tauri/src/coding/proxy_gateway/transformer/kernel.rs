@@ -1,8 +1,13 @@
 use super::anthropic::{AnthropicInbound, AnthropicOutbound};
 use super::error::ProtocolConversionError;
-use super::gemini::{GeminiInbound, GeminiOutbound};
+use super::gemini::{
+    extract_gemini_tool_schema_hints, gemini_response_to_llm_with_hints, GeminiInbound,
+    GeminiOutbound, GeminiToolSchemaHint,
+};
 use super::llm::estimate_prompt_tokens;
-use super::openai::chat::{OpenAiChatInbound, OpenAiChatOutbound};
+use super::openai::chat::{
+    validate_chat_response_for_responses, OpenAiChatInbound, OpenAiChatOutbound,
+};
 use super::openai::codex_tools::{
     apply_codex_tool_context_to_chat_request, build_codex_tool_context_from_request,
     build_namespace_tool_context_from_request, request_requires_codex_tool_context,
@@ -21,7 +26,7 @@ use super::traits::{InboundTransformer, OutboundTransformer};
 use super::types::{AiProtocol, ConversionRoute};
 use futures_util::{stream, Stream, StreamExt};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 
 pub type ConversionByteStream =
@@ -35,11 +40,15 @@ pub struct ConversionContext {
     /// upstream protocol. Upstream usage stays authoritative in the final
     /// `message_delta`, and the usage collector does not record this value.
     pub estimated_prompt_tokens: Option<u64>,
+    /// Anthropic tool input-schema hints for rectifying Gemini tool calls on
+    /// the response path of an Anthropic -> Gemini conversion.
+    pub gemini_tool_schema_hints: HashMap<String, GeminiToolSchemaHint>,
 }
 
 impl ConversionContext {
     pub fn is_empty(&self) -> bool {
         self.estimated_prompt_tokens.is_none()
+            && self.gemini_tool_schema_hints.is_empty()
             && self
                 .codex_tool_context
                 .as_ref()
@@ -290,6 +299,10 @@ pub fn convert_request_value_with_context(
             },
         ));
     }
+    let gemini_tool_schema_hints = (route.source == AiProtocol::AnthropicMessages
+        && route.target == AiProtocol::GeminiNative)
+        .then(|| extract_gemini_tool_schema_hints(&value))
+        .unwrap_or_default();
     let request = inbound_transformer(route.source).request_to_llm(value)?;
     // An Anthropic client reads the prompt count from `message_start`, which is
     // written before an OpenAI-style upstream reports its trailing usage. The
@@ -303,6 +316,7 @@ pub fn convert_request_value_with_context(
         converted,
         ConversionContext {
             estimated_prompt_tokens,
+            gemini_tool_schema_hints,
             ..ConversionContext::default()
         },
     ))
@@ -323,7 +337,17 @@ pub fn convert_response_value_with_context(
     if route.identity() {
         return Ok(value);
     }
-    let response = outbound_transformer(route.source).response_to_llm(value)?;
+    let response = if route.source == AiProtocol::GeminiNative {
+        gemini_response_to_llm_with_hints(
+            value,
+            context.map(|context| &context.gemini_tool_schema_hints),
+        )
+    } else {
+        outbound_transformer(route.source).response_to_llm(value)?
+    };
+    if route.source == AiProtocol::OpenAiChat && route.target == AiProtocol::OpenAiResponses {
+        validate_chat_response_for_responses(&response)?;
+    }
     let mut converted = inbound_transformer(route.target).response_from_llm(response)?;
     if route.target == AiProtocol::OpenAiResponses {
         if let Some(codex_tool_context) = context.and_then(|context| {

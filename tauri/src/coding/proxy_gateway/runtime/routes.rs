@@ -677,6 +677,506 @@ mod tests {
     }
 
     #[test]
+    fn build_target_url_strips_full_endpoint_suffixes_from_base_path() {
+        for (case, base, forwarded, query, expected) in [
+            (
+                "v1_chat_completions_base_with_messages_path",
+                "https://opencode.ai/zen/go/v1/chat/completions",
+                "/v1/messages",
+                None,
+                "https://opencode.ai/zen/go/v1/messages",
+            ),
+            (
+                "chat_completions_base_with_messages_path",
+                "https://host.example/chat/completions",
+                "/v1/messages",
+                None,
+                "https://host.example/v1/messages",
+            ),
+            (
+                "case_insensitive_and_trailing_slash",
+                "https://host.example/API/V1/Chat/Completions/",
+                "/v1/chat/completions",
+                Some("trace=1"),
+                "https://host.example/API/v1/chat/completions?trace=1",
+            ),
+            (
+                "prefixed_chat_completions_base_keeps_prefix",
+                "https://host.example/api/v1/chat/completions",
+                "/v1/chat/completions",
+                None,
+                "https://host.example/api/v1/chat/completions",
+            ),
+            (
+                "v1_messages_base_self_heals",
+                "https://host.example/v1/messages",
+                "/v1/messages",
+                None,
+                "https://host.example/v1/messages",
+            ),
+            (
+                "claude_v1_messages_base_strips_full_endpoint_suffix",
+                "https://host.example/claude/v1/messages/",
+                "/v1/messages",
+                None,
+                "https://host.example/v1/messages",
+            ),
+            (
+                "api_prefixed_v1_messages_base_keeps_api_prefix",
+                "https://host.example/api/v1/messages",
+                "/v1/messages",
+                None,
+                "https://host.example/api/v1/messages",
+            ),
+            (
+                "v1_responses_base_self_heals",
+                "https://host.example/v1/responses",
+                "/v1/responses",
+                None,
+                "https://host.example/v1/responses",
+            ),
+            (
+                "responses_base_with_v1_responses_path",
+                "https://host.example/responses",
+                "/v1/responses",
+                None,
+                "https://host.example/v1/responses",
+            ),
+            (
+                "prefixed_v1_responses_base_keeps_prefix",
+                "https://host.example/api/v1/responses",
+                "/v1/responses",
+                None,
+                "https://host.example/api/v1/responses",
+            ),
+            (
+                "uppercase_responses_suffix",
+                "https://host.example/API/V1/Responses/",
+                "/v1/responses/compact",
+                None,
+                "https://host.example/API/v1/responses/compact",
+            ),
+            (
+                "plain_v1_version_dedup_is_unchanged",
+                "https://host.example/v1",
+                "/v1/messages",
+                Some("a=1"),
+                "https://host.example/v1/messages?a=1",
+            ),
+            (
+                "plain_v1beta_version_dedup_is_unchanged",
+                "https://host.example/v1beta",
+                "/v1beta/models/gemini:generateContent",
+                None,
+                "https://host.example/v1beta/models/gemini:generateContent",
+            ),
+            (
+                "plain_v1alpha_version_dedup_is_unchanged",
+                "https://host.example/v1alpha",
+                "/v1alpha/models/gemini:generateContent",
+                None,
+                "https://host.example/v1alpha/models/gemini:generateContent",
+            ),
+            (
+                "ordinary_prefix_join_is_unchanged",
+                "https://host.example/custom",
+                "/v1/messages",
+                None,
+                "https://host.example/custom/v1/messages",
+            ),
+        ] {
+            assert_eq!(
+                build_target_url(base, forwarded, query).unwrap().to_string(),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_gemini_model_id_cases() {
+        for (input, expected) in [
+            ("models/gemini-2.5-pro", "gemini-2.5-pro"),
+            ("gemini-2.5-pro", "gemini-2.5-pro"),
+            ("/models/gemini-2.5-flash", "gemini-2.5-flash"),
+            ("models/tunedModels/my-tuned", "tunedModels/my-tuned"),
+            ("//models/gemini-2.5-flash", "/models/gemini-2.5-flash"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_gemini_model_id(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn normalize_gemini_base_path_cases() {
+        for (raw_path, expected) in [
+            ("", ""),
+            ("/", ""),
+            ("/v1beta", ""),
+            ("/v1beta/", ""),
+            ("/v1", ""),
+            ("/v1/", ""),
+            ("/v1alpha", ""),
+            ("/v1beta/openai", ""),
+            ("/v1/openai", ""),
+            ("/openai", ""),
+            ("/v1beta/models", ""),
+            ("/v1/models", ""),
+            ("/models", ""),
+            ("/v1beta/openai/chat/completions", ""),
+            ("/v1/openai/chat/completions", ""),
+            ("/openai/chat/completions", ""),
+            ("/v1beta/openai/responses", ""),
+            ("/v1/openai/responses", ""),
+            ("/openai/responses", ""),
+            ("/v1beta/models/gemini-2.5-pro:generateContent", ""),
+            ("/v1/models/gemini-2.5-pro:streamGenerateContent", ""),
+            ("/models/gemini-2.5-pro:generateContent", ""),
+            ("/v1beta/models/", ""),
+            ("/google/v1beta", "/google"),
+            ("/google/v1", "/google"),
+            ("/google/v1beta/models", "/google"),
+            ("/google/v1/models", "/google"),
+            ("/google/models", "/google"),
+            ("/google/v1beta/openai", "/google"),
+            ("/google/v1/openai", "/google"),
+            ("/google/openai", "/google"),
+            ("/google/v1beta/openai/chat/completions", "/google"),
+            ("/google/v1/openai/chat/completions", "/google"),
+            ("/google/openai/chat/completions", "/google"),
+            ("/google/v1beta/openai/responses", "/google"),
+            ("/google/v1/openai/responses", "/google"),
+            ("/google/openai/responses", "/google"),
+            ("/google/v1beta/models/gemini-2.5-pro:generateContent", "/google"),
+            ("/google/v1/models/gemini-2.5-pro:streamGenerateContent", "/google"),
+            ("/google/models/gemini-2.5-pro:generateContent", "/google"),
+            ("/custom/path", "/custom/path"),
+            ("/custom/path/", "/custom/path"),
+        ] {
+            assert_eq!(normalize_gemini_base_path(raw_path), expected, "{raw_path}");
+        }
+    }
+
+    #[test]
+    fn should_normalize_gemini_full_url_cases() {
+        let parse = |url: &str| reqwest::Url::parse(url).unwrap();
+        for url in [
+            "https://generativelanguage.googleapis.com/",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            "https://relay.example/v1/models/gemini-2.5-pro:generateContent",
+            "https://relay.example/models/gemini-2.5-pro:streamGenerateContent",
+            "https://relay.example/v1beta/openai/chat/completions",
+            "https://relay.example/v1beta/openai/responses",
+            "https://relay.example/v1/openai/chat/completions",
+            "https://relay.example/v1/openai/responses",
+            "https://relay.example/openai/chat/completions",
+            "https://relay.example/openai/responses",
+            "https://generativelanguage.googleapis.com/v1",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/",
+            "https://generativelanguage.googleapis.com/models",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1/openai",
+            "https://generativelanguage.googleapis.com/v1/models",
+            "https://us-central1-aiplatform.googleapis.com/v1",
+            "https://us-central1-aiplatform.googleapis.com/v1beta",
+            "https://aiplatform.googleapis.com/v1",
+        ] {
+            assert!(should_normalize_gemini_full_url(&parse(url)), "{url}");
+        }
+        for url in [
+            "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai/v1/projects/project/locations/us-central1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent",
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/project/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent",
+            "https://relay.example/custom/generate-content",
+            "https://relay.example/custom/models/invoke",
+            "https://relay.example/v1/models/invoke",
+            "https://relay.example/v1beta/models/route",
+            "https://relay.example/custom/v1",
+            "https://relay.example/custom/v1beta",
+            "https://relay.example/custom/models",
+            "https://relay.example/custom/v1/models",
+            "https://relay.example/custom/v1beta/models",
+            "https://relay.example/custom/openai",
+            "https://relay.example/custom/v1/openai",
+            "https://aiplatform.example.com/v1",
+            "https://notgenerativelanguage.googleapis.com/v1beta",
+        ] {
+            assert!(!should_normalize_gemini_full_url(&parse(url)), "{url}");
+        }
+    }
+
+    #[test]
+    fn resolve_gemini_native_url_builds_and_normalizes_endpoints() {
+        let generate = "/v1beta/models/gemini-2.5-pro:generateContent";
+        for (case, base, api_version, model, streaming, is_full_url, extra_query, expected) in [
+            (
+                "non_full_url_strips_version_root",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "v1beta",
+                "gemini-2.5-pro",
+                false,
+                false,
+                None,
+                format!("https://generativelanguage.googleapis.com{generate}"),
+            ),
+            (
+                "openai_compat_base_with_custom_prefix",
+                "https://proxy.example.com/google/v1beta/openai/chat/completions",
+                "v1beta",
+                "models/gemini-2.5-flash",
+                true,
+                false,
+                None,
+                "https://proxy.example.com/google/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "structured_full_url_v1beta_models_method_is_rewritten",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                true,
+                None,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "structured_full_url_on_relay_is_rewritten",
+                "https://relay.example/v1/models/gemini-2.5-pro:generateContent",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                true,
+                None,
+                "https://relay.example/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "google_host_v1_suffix",
+                "https://generativelanguage.googleapis.com/v1",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                true,
+                None,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "google_host_models_suffix",
+                "https://generativelanguage.googleapis.com/models",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                true,
+                None,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "regional_aiplatform_v1_suffix",
+                "https://us-central1-aiplatform.googleapis.com/v1",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                true,
+                None,
+                "https://us-central1-aiplatform.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "non_full_url_strips_relay_v1beta_suffix",
+                "https://relay.example/custom/v1beta",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                false,
+                None,
+                "https://relay.example/custom/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "non_full_url_strips_relay_v1_suffix",
+                "https://relay.example/custom/v1",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                false,
+                None,
+                "https://relay.example/custom/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            ),
+            (
+                "api_version_and_model_are_normalized",
+                "https://generativelanguage.googleapis.com/v1/",
+                "/v1beta/",
+                "models/gemini-2.5-pro",
+                false,
+                false,
+                Some("key=k"),
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=k".to_string(),
+            ),
+            (
+                "empty_api_version_defaults_to_v1beta",
+                "https://generativelanguage.googleapis.com",
+                "",
+                "gemini-2.5-pro",
+                false,
+                false,
+                None,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent".to_string(),
+            ),
+            (
+                "base_query_and_extra_query_merge_with_alt_sse_once",
+                "https://generativelanguage.googleapis.com/v1beta?base=1",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                false,
+                Some("trace=1"),
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?base=1&trace=1&alt=sse".to_string(),
+            ),
+            (
+                "caller_supplied_alt_is_not_duplicated",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                false,
+                Some("alt=sse&trace=1"),
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&trace=1".to_string(),
+            ),
+            (
+                "base_url_supplied_alt_is_not_duplicated",
+                "https://generativelanguage.googleapis.com/v1beta?alt=sse",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                false,
+                Some("trace=1"),
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&trace=1".to_string(),
+            ),
+            (
+                "base_url_alt_value_is_respected",
+                "https://generativelanguage.googleapis.com/v1beta?alt=json",
+                "v1beta",
+                "gemini-2.5-flash",
+                true,
+                false,
+                None,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=json".to_string(),
+            ),
+            (
+                "fragment_is_stripped",
+                "https://generativelanguage.googleapis.com/v1beta#frag",
+                "v1beta",
+                "gemini-2.5-pro",
+                false,
+                false,
+                None,
+                format!("https://generativelanguage.googleapis.com{generate}"),
+            ),
+        ] {
+            assert_eq!(
+                resolve_gemini_native_url(
+                    base,
+                    api_version,
+                    model,
+                    streaming,
+                    is_full_url,
+                    extra_query,
+                ),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_gemini_native_url_preserves_opaque_and_vertex_full_urls() {
+        for (case, base, expected) in [
+            (
+                "opaque_custom_path",
+                "https://relay.example/custom/generate-content",
+                "https://relay.example/custom/generate-content?alt=sse",
+            ),
+            (
+                "cloudflare_vertex_ai_publisher_path",
+                "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai/v1/projects/project/locations/us-central1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent",
+                "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai/v1/projects/project/locations/us-central1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
+            ),
+            (
+                "opaque_models_segment",
+                "https://relay.example/custom/models/invoke",
+                "https://relay.example/custom/models/invoke?alt=sse",
+            ),
+            (
+                "opaque_v1_models_prefix",
+                "https://relay.example/v1/models/invoke",
+                "https://relay.example/v1/models/invoke?alt=sse",
+            ),
+            (
+                "opaque_v1beta_models_prefix",
+                "https://relay.example/v1beta/models/route",
+                "https://relay.example/v1beta/models/route?alt=sse",
+            ),
+            (
+                "opaque_v1_suffix",
+                "https://relay.example/custom/v1",
+                "https://relay.example/custom/v1?alt=sse",
+            ),
+            (
+                "opaque_models_suffix",
+                "https://relay.example/custom/models",
+                "https://relay.example/custom/models?alt=sse",
+            ),
+            (
+                "opaque_v1_models_suffix",
+                "https://relay.example/custom/v1/models",
+                "https://relay.example/custom/v1/models?alt=sse",
+            ),
+            (
+                "opaque_openai_suffix_non_google",
+                "https://relay.example/custom/openai",
+                "https://relay.example/custom/openai?alt=sse",
+            ),
+            (
+                "non_google_aiplatform_lookalike",
+                "https://aiplatform.example.com/v1",
+                "https://aiplatform.example.com/v1?alt=sse",
+            ),
+            (
+                "opaque_bare_v1beta_suffix",
+                "https://relay.example/custom/v1beta",
+                "https://relay.example/custom/v1beta?alt=sse",
+            ),
+            (
+                "opaque_v1beta_models_suffix_no_method",
+                "https://relay.example/custom/v1beta/models",
+                "https://relay.example/custom/v1beta/models?alt=sse",
+            ),
+            (
+                "opaque_base_query_merges_with_alt_sse",
+                "https://relay.example/custom/generate-content?key=abc",
+                "https://relay.example/custom/generate-content?key=abc&alt=sse",
+            ),
+            (
+                "opaque_base_query_alt_is_not_duplicated",
+                "https://relay.example/custom/generate-content?alt=sse",
+                "https://relay.example/custom/generate-content?alt=sse",
+            ),
+        ] {
+            assert_eq!(
+                resolve_gemini_native_url(
+                    base,
+                    "v1beta",
+                    "gemini-2.5-flash",
+                    true,
+                    true,
+                    None,
+                ),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn agent_routes_carry_the_agent_id_and_protocol_family() {
         let probe = match_agent_route("/agent/antigravity_app/v1").expect("agent probe");
         assert_eq!(probe.agent_id, "antigravity_app");
@@ -853,6 +1353,31 @@ fn strip_cli_prefix(path: &str, prefix: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
+/// Full endpoint suffixes a user may paste into a base URL even with the
+/// "full URL" switch off. Longest / most specific first. Matched ignoring
+/// ASCII case and a trailing slash on `base_path`.
+const BASE_URL_FULL_ENDPOINT_SUFFIXES: [&str; 6] = [
+    "/v1/chat/completions",
+    "/chat/completions",
+    "/claude/v1/messages",
+    "/v1/messages",
+    "/v1/responses",
+    "/responses",
+];
+
+fn strip_full_endpoint_suffix_from_base_path(base_path: &str) -> &str {
+    if base_path.is_empty() {
+        return base_path;
+    }
+    let lower = base_path.to_ascii_lowercase();
+    for suffix in BASE_URL_FULL_ENDPOINT_SUFFIXES {
+        if lower.ends_with(suffix) {
+            return &base_path[..base_path.len() - suffix.len()];
+        }
+    }
+    base_path
+}
+
 /// Whether the final path segment is an API version token such as `v1`, `v2`
 /// or `v4` (case-insensitive `v` followed by one or more ASCII digits).
 fn has_trailing_api_version_segment(base_path: &str) -> bool {
@@ -875,7 +1400,8 @@ pub(super) fn build_target_url(
 ) -> Result<reqwest::Url, String> {
     let mut url = reqwest::Url::parse(base_url)
         .map_err(|error| format!("Invalid upstream base URL '{}': {error}", base_url))?;
-    let base_path = url.path().trim_end_matches('/');
+    let base_path =
+        strip_full_endpoint_suffix_from_base_path(url.path().trim_end_matches('/'));
     let forwarded_path = if has_trailing_api_version_segment(base_path)
         && (forwarded_path == "/v1" || forwarded_path.starts_with("/v1/"))
     {
@@ -900,6 +1426,308 @@ pub(super) fn build_target_url(
     url.set_path(&combined_path);
     url.set_query(query);
     Ok(url)
+}
+
+
+/// Normalize a Gemini model identifier to its bare form, stripping an
+/// optional single leading `/` and then a single `models/` resource prefix.
+pub(in crate::coding::proxy_gateway::runtime) fn normalize_gemini_model_id(
+    model: &str,
+) -> &str {
+    let trimmed = model.strip_prefix('/').unwrap_or(model);
+    trimmed.strip_prefix("models/").unwrap_or(trimmed)
+}
+
+/// Normalize the path portion of a Gemini/OpenAI-compatible base URL down to
+/// the custom proxy prefix (if any) that should precede the canonical
+/// `/{version}/models/{model}:{action}` endpoint.
+pub(in crate::coding::proxy_gateway::runtime) fn normalize_gemini_base_path(
+    raw_path: &str,
+) -> String {
+    let path = raw_path.trim_end_matches('/');
+    if path.is_empty() || path == "/" {
+        return String::new();
+    }
+
+    for marker in [
+        "/v1beta/models/",
+        "/v1/models/",
+        "/v1alpha/models/",
+        "/models/",
+    ] {
+        if let Some(index) = path.find(marker) {
+            return normalize_gemini_path_prefix(&path[..index]);
+        }
+    }
+
+    for suffix in [
+        "/v1beta/openai/chat/completions",
+        "/v1/openai/chat/completions",
+        "/v1beta/openai/responses",
+        "/v1/openai/responses",
+        "/openai/chat/completions",
+        "/openai/responses",
+        "/v1beta/openai",
+        "/v1/openai",
+        "/openai",
+        "/v1beta/models",
+        "/v1/models",
+        "/v1alpha/models",
+        "/models",
+        "/v1beta",
+        "/v1alpha",
+        "/v1",
+    ] {
+        if path == suffix {
+            return String::new();
+        }
+        if let Some(prefix) = path.strip_suffix(suffix) {
+            return normalize_gemini_path_prefix(prefix);
+        }
+    }
+
+    path.to_string()
+}
+
+fn normalize_gemini_path_prefix(prefix: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() || prefix == "/" {
+        String::new()
+    } else {
+        prefix.to_string()
+    }
+}
+
+fn is_google_gemini_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    host_lower == "generativelanguage.googleapis.com"
+        || host_lower == "aiplatform.googleapis.com"
+        || host_lower.ends_with("-aiplatform.googleapis.com")
+}
+
+fn matches_structured_gemini_models_path(path: &str) -> bool {
+    let mut cursor = path;
+    while let Some(index) = cursor.find("/models/") {
+        let after = &cursor[index + "/models/".len()..];
+        if after.contains(":generateContent") || after.contains(":streamGenerateContent") {
+            return true;
+        }
+        cursor = after;
+    }
+    false
+}
+
+/// Vertex AI endpoint paths include project/location/publisher routing before
+/// `models/*:generateContent`; in full-URL mode that routing is user-provided
+/// and must not be collapsed into the public Gemini `/v1beta/models/*` shape.
+fn matches_vertex_ai_publisher_model_path(path: &str) -> bool {
+    let Some(projects_index) = path.find("/projects/") else {
+        return false;
+    };
+    let Some(publisher_models_index) = path.find("/publishers/google/models/") else {
+        return false;
+    };
+    if projects_index >= publisher_models_index
+        || !path[projects_index..publisher_models_index].contains("/locations/")
+    {
+        return false;
+    }
+    let after_model =
+        &path[publisher_models_index + "/publishers/google/models/".len()..];
+    after_model.contains(":generateContent") || after_model.contains(":streamGenerateContent")
+}
+
+/// Decide whether a full-URL Gemini base should be normalized back into the
+/// canonical `/version/models/<model>:action` endpoint shape. Opaque relay
+/// paths and Vertex publisher paths are preserved as-is.
+pub(in crate::coding::proxy_gateway::runtime) fn should_normalize_gemini_full_url(
+    url: &reqwest::Url,
+) -> bool {
+    let path = url.path();
+    if path.is_empty() || path == "/" {
+        return true;
+    }
+    let path = path.trim_end_matches('/');
+    let on_google_host = url.host_str().is_some_and(is_google_gemini_host);
+
+    if matches_vertex_ai_publisher_model_path(path) {
+        return false;
+    }
+
+    if matches_structured_gemini_models_path(path)
+        || path.ends_with("/v1beta/openai/chat/completions")
+        || path.ends_with("/v1beta/openai/responses")
+        || path.ends_with("/v1/openai/chat/completions")
+        || path.ends_with("/v1/openai/responses")
+        || path.ends_with("/openai/chat/completions")
+        || path.ends_with("/openai/responses")
+    {
+        return true;
+    }
+
+    if on_google_host
+        && (path.ends_with("/v1beta")
+            || path.ends_with("/v1beta/models")
+            || path.ends_with("/v1beta/openai")
+            || path.ends_with("/v1")
+            || path.ends_with("/v1/models")
+            || path.ends_with("/models")
+            || path.ends_with("/v1/openai")
+            || path.ends_with("/openai"))
+    {
+        return true;
+    }
+
+    false
+}
+
+fn split_url_query(input: &str) -> (&str, Option<&str>) {
+    input
+        .split_once('?')
+        .map_or((input, None), |(path, query)| (path, Some(query)))
+}
+
+fn merge_url_queries(base_query: Option<&str>, endpoint_query: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = [base_query, endpoint_query]
+        .into_iter()
+        .flatten()
+        .flat_map(|query| query.split('&'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("&"))
+}
+
+fn split_origin_and_path(base_url: &str) -> (&str, &str) {
+    let Some(scheme_sep) = base_url.find("://") else {
+        return (base_url, "");
+    };
+    let authority_start = scheme_sep + 3;
+    let Some(path_start_rel) = base_url[authority_start..].find('/') else {
+        return (base_url, "");
+    };
+    let path_start = authority_start + path_start_rel;
+    (&base_url[..path_start], &base_url[path_start..])
+}
+
+fn build_gemini_native_url(base_url: &str, endpoint: &str) -> String {
+    let base_url = base_url
+        .split_once('#')
+        .map_or(base_url, |(base, _)| base)
+        .trim_end_matches('/');
+    let (base_without_query, base_query) = split_url_query(base_url);
+    let (endpoint_without_query, endpoint_query) = split_url_query(endpoint);
+
+    let endpoint_path = format!("/{}", endpoint_without_query.trim_start_matches('/'));
+    let (origin, raw_path) = split_origin_and_path(base_without_query);
+    let prefix_path = normalize_gemini_base_path(raw_path);
+
+    let mut url = if prefix_path.is_empty() {
+        format!("{origin}{endpoint_path}")
+    } else {
+        format!("{origin}{prefix_path}{endpoint_path}")
+    };
+    if let Some(query) = merge_url_queries(base_query, endpoint_query) {
+        url.push('?');
+        url.push_str(&query);
+    }
+    url
+}
+
+fn preserve_gemini_full_url(base_url: &str, endpoint_query: Option<&str>) -> String {
+    let base_url = base_url
+        .split_once('#')
+        .map_or(base_url, |(base, _)| base)
+        .trim_end_matches('/');
+    let (base_without_query, base_query) = split_url_query(base_url);
+    let mut url = base_without_query.to_string();
+    if let Some(query) = merge_url_queries(base_query, endpoint_query) {
+        url.push('?');
+        url.push_str(&query);
+    }
+    url
+}
+
+/// Build the endpoint query for a Gemini Native request. Streaming requests
+/// default to `alt=sse` unless the caller or the base URL already supplied an
+/// `alt` parameter.
+fn gemini_endpoint_query(
+    streaming: bool,
+    base_query: Option<&str>,
+    extra_query: Option<&str>,
+) -> Option<String> {
+    let mut pairs: Vec<&str> = extra_query
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    if streaming {
+        let has_alt = pairs
+            .iter()
+            .copied()
+            .chain(base_query.into_iter().flat_map(|query| query.split('&')))
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+            .any(|pair| {
+                pair.split_once('=')
+                    .map_or(pair, |(key, _)| key)
+                    .eq_ignore_ascii_case("alt")
+            });
+        if !has_alt {
+            pairs.push("alt=sse");
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join("&"))
+}
+
+/// Resolve the upstream URL for a Gemini Native request.
+///
+/// `is_full_url` mirrors the provider's full-URL switch: opaque relay and
+/// Vertex publisher full URLs keep their configured path, while structured
+/// Gemini/OpenAI-compat endpoints (and every non-full-URL base) are rewritten
+/// to the canonical `/{api_version}/models/{model}:{action}` shape.
+pub(in crate::coding::proxy_gateway::runtime) fn resolve_gemini_native_url(
+    base_url: &str,
+    api_version: &str,
+    model: &str,
+    streaming: bool,
+    is_full_url: bool,
+    extra_query: Option<&str>,
+) -> String {
+    let api_version = api_version.trim().trim_matches('/');
+    let api_version = if api_version.is_empty() {
+        "v1beta"
+    } else {
+        api_version
+    };
+    let action = if streaming {
+        "streamGenerateContent"
+    } else {
+        "generateContent"
+    };
+    let model = normalize_gemini_model_id(model.trim());
+    let endpoint_path = format!("/{api_version}/models/{model}:{action}");
+    let base_without_fragment = base_url.split_once('#').map_or(base_url, |(base, _)| base);
+    let (_, base_query) = split_url_query(base_without_fragment);
+    let endpoint_query = gemini_endpoint_query(streaming, base_query, extra_query);
+
+    let should_normalize = !is_full_url
+        || reqwest::Url::parse(base_url)
+            .ok()
+            .is_some_and(|url| should_normalize_gemini_full_url(&url));
+    if should_normalize {
+        let endpoint = match endpoint_query.as_deref() {
+            Some(query) => format!("{endpoint_path}?{query}"),
+            None => endpoint_path,
+        };
+        build_gemini_native_url(base_url, &endpoint)
+    } else {
+        preserve_gemini_full_url(base_url, endpoint_query.as_deref())
+    }
 }
 
 fn strip_leading_gemini_api_version(path: &str) -> Option<&str> {

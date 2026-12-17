@@ -1,6 +1,6 @@
 use super::super::error::ProtocolConversionError;
 use super::super::llm::{
-    ApiFormat, Choice, Function, FunctionCall, ImageUrl, Message, MessageContent,
+    ApiFormat, Choice, DocumentUrl, Function, FunctionCall, ImageUrl, Message, MessageContent,
     MessageContentPart, Request, RequestType, Response, Tool, ToolCall, Usage,
     TOOL_TYPE_ANTHROPIC_NATIVE, TOOL_TYPE_ANTHROPIC_WEB_SEARCH, TOOL_TYPE_FUNCTION,
 };
@@ -296,6 +296,62 @@ fn anthropic_text_document_as_text(block: &Value) -> Option<String> {
     Some(format!("{open}{data}{separator}</document>"))
 }
 
+/// Convert an Anthropic `document` content block into an IR content part.
+///
+/// Plain-text documents keep their prompt-text rendering; base64 and URL
+/// documents become IR `document` parts so media-capable targets (Gemini
+/// `inlineData` / `fileData`) can carry them losslessly.
+fn anthropic_document_to_llm_part(part: &Value) -> Option<MessageContentPart> {
+    let cache_control = part.get("cache_control").cloned();
+    if let Some(text) = anthropic_text_document_as_text(part) {
+        return Some(MessageContentPart {
+            part_type: "text".to_string(),
+            text: Some(text),
+            cache_control,
+            ..Default::default()
+        });
+    }
+    let source = part.get("source")?;
+    let document = match source.get("type").and_then(Value::as_str)? {
+        "base64" => {
+            let data = source
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|data| !data.is_empty())?;
+            let media_type = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .filter(|media_type| !media_type.is_empty())
+                .unwrap_or("application/pdf");
+            DocumentUrl {
+                url: format!("data:{media_type};base64,{data}"),
+                mime_type: media_type.to_string(),
+            }
+        }
+        "url" => {
+            let url = source
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())?;
+            DocumentUrl {
+                url: url.to_string(),
+                mime_type: source
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            }
+        }
+        _ => return None,
+    };
+    Some(MessageContentPart {
+        part_type: "document".to_string(),
+        document: Some(document),
+        cache_control,
+        ..Default::default()
+    })
+}
+
 fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &mut Vec<Message>) {
     let role = message
         .get("role")
@@ -382,13 +438,8 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
                 }
             }
             Some("document") => {
-                if let Some(text) = anthropic_text_document_as_text(part) {
-                    llm_parts.push(MessageContentPart {
-                        part_type: "text".to_string(),
-                        text: Some(text),
-                        cache_control: part.get("cache_control").cloned(),
-                        ..Default::default()
-                    });
+                if let Some(llm_part) = anthropic_document_to_llm_part(part) {
+                    llm_parts.push(llm_part);
                 }
             }
             Some("tool_use") => {
@@ -530,12 +581,7 @@ fn anthropic_content_part_to_llm(part: &Value) -> Option<MessageContentPart> {
             cache_control: part.get("cache_control").cloned(),
             ..Default::default()
         }),
-        Some("document") => anthropic_text_document_as_text(part).map(|text| MessageContentPart {
-            part_type: "text".to_string(),
-            text: Some(text),
-            cache_control: part.get("cache_control").cloned(),
-            ..Default::default()
-        }),
+        Some("document") => anthropic_document_to_llm_part(part),
         Some("image") => {
             let source = part.get("source")?;
             let image_url = source
@@ -630,6 +676,9 @@ pub fn llm_response_to_anthropic(response: Response) -> Value {
             }
         }
         append_llm_content_as_anthropic(&message.content, &mut content);
+        if !message.refusal.is_empty() {
+            content.push(json!({ "type": "text", "text": message.refusal }));
+        }
         for tool_call in &message.tool_calls {
             content.push(json!({
                 "type": "tool_use",
@@ -640,16 +689,23 @@ pub fn llm_response_to_anthropic(response: Response) -> Value {
         }
     }
 
+    let has_tool_use = content
+        .iter()
+        .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"));
+    let stop_reason = choice
+        .and_then(|choice| choice.finish_reason.as_deref())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(openai_finish_to_anthropic_stop)
+        .unwrap_or_else(|| if has_tool_use { "tool_use" } else { "end_turn" });
+
     json!({
         "id": response.id,
         "type": "message",
         "role": "assistant",
         "content": content,
         "model": response.model,
-        "stop_reason": choice
-            .and_then(|choice| choice.finish_reason.as_deref())
-            .map(openai_finish_to_anthropic_stop)
-            .unwrap_or("end_turn"),
+        "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": usage_to_anthropic(response.usage.as_ref()),
     })

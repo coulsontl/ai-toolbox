@@ -4537,6 +4537,33 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             );
         }
     }
+    #[test]
+    fn browser_guard_treats_ipv4_mapped_loopback_as_loopback_and_keeps_wildcard_public_hosts() {
+        let mapped_loopback: SocketAddr = "[::ffff:127.0.0.1]:37123".parse().unwrap();
+        let mut dns_rebind = debug_request("POST", "/openai/v1/responses", b"{}");
+        dns_rebind
+            .headers
+            .push(("Host".into(), "attacker.com:37123".into()));
+        let rejected = check_local_browser_guard(&dns_rebind, Some(mapped_loopback), "127.0.0.1")
+            .expect("IPv4-mapped loopback listener must reject a public Host header");
+        assert_eq!(rejected.status_code, 403);
+
+        let mut allowed = debug_request("POST", "/openai/v1/responses", b"{}");
+        allowed
+            .headers
+            .push(("Host".into(), "127.0.0.1:37123".into()));
+        assert!(check_local_browser_guard(&allowed, Some(mapped_loopback), "127.0.0.1").is_none());
+
+        // Wildcard listeners must keep accepting public Host headers: split-port
+        // reverse proxies front the gateway with a public server name.
+        let wildcard: SocketAddr = "0.0.0.0:37123".parse().unwrap();
+        let mut public_host = debug_request("POST", "/openai/v1/responses", b"{}");
+        public_host
+            .headers
+            .push(("Host".into(), "public.example.com:37123".into()));
+        assert!(check_local_browser_guard(&public_host, Some(wildcard), "0.0.0.0").is_none());
+    }
+
     // ---- gateway plugin middleware / provider bridge -----------------------
 
     fn middleware_plugin_manager(
@@ -5312,7 +5339,8 @@ fn check_local_browser_guard(
     // loopback socket is restricted to local host names. Treating `0.0.0.0` as
     // loopback would reject public Host headers when the server runs in
     // split-port mode behind a reverse proxy.
-    let is_loopback_listener = listen_addr.is_none_or(|addr| addr.ip().is_loopback());
+    let is_loopback_listener =
+        listen_addr.is_none_or(|addr| addr.ip().to_canonical().is_loopback());
     for (name, host_header) in &request.headers {
         if name.eq_ignore_ascii_case("host")
             && !is_allowed_gateway_host(host_header, configured_host, is_loopback_listener)

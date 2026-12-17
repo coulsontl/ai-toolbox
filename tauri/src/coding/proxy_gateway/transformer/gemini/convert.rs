@@ -21,7 +21,160 @@ use super::super::shared::{
 };
 use super::{synthesize_gemini_tool_id, SYNTHETIC_GEMINI_TOOL_ID_PREFIX};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GeminiToolSchemaHint {
+    pub expected_keys: Vec<String>,
+    pub required_keys: Vec<String>,
+}
+
+pub(crate) fn extract_gemini_tool_schema_hints(
+    body: &Value,
+) -> HashMap<String, GeminiToolSchemaHint> {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str)?;
+            let input_schema = tool.get("input_schema").and_then(Value::as_object)?;
+            let properties = input_schema.get("properties").and_then(Value::as_object)?;
+            if properties.is_empty() {
+                return None;
+            }
+            let expected_keys = properties.keys().cloned().collect::<Vec<_>>();
+            let required_keys = input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(ToString::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Some((
+                name.to_string(),
+                GeminiToolSchemaHint {
+                    expected_keys,
+                    required_keys,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Repair Gemini tool arguments that were emitted against a slightly wrong
+/// view of the Anthropic tool schema (cc-switch `rectify_tool_call_args`).
+pub(crate) fn rectify_gemini_tool_call_args(
+    name: &str,
+    args: &mut Value,
+    hints: &HashMap<String, GeminiToolSchemaHint>,
+) -> bool {
+    let Some(hint) = hints.get(name) else {
+        return false;
+    };
+    let Some(args_object) = args.as_object_mut() else {
+        return false;
+    };
+    if args_object.is_empty() || hint.expected_keys.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+
+    if hint.expected_keys.iter().any(|key| key == "skill")
+        && !args_object.contains_key("skill")
+    {
+        if let Some(value) = args_object.remove("name") {
+            args_object.insert("skill".to_string(), value);
+            changed = true;
+        }
+    }
+
+    let expects_parameters_key = hint
+        .expected_keys
+        .iter()
+        .any(|key| key == "parameters");
+    if !expects_parameters_key {
+        let parameters_object = args_object
+            .get("parameters")
+            .and_then(Value::as_object)
+            .cloned();
+        if let Some(parameters_object) = parameters_object {
+            let extracted_parameters = hint
+                .expected_keys
+                .iter()
+                .filter_map(|expected_key| {
+                    if args_object.contains_key(expected_key) {
+                        return None;
+                    }
+                    let value = parameters_object.get(expected_key)?;
+                    let normalized_value = match value {
+                        Value::Array(values) if values.len() == 1 => values[0].clone(),
+                        _ => value.clone(),
+                    };
+                    Some((expected_key.clone(), normalized_value))
+                })
+                .collect::<Vec<_>>();
+            if !extracted_parameters.is_empty() {
+                for (expected_key, normalized_value) in extracted_parameters {
+                    args_object.insert(expected_key, normalized_value);
+                }
+                args_object.remove("parameters");
+                changed = true;
+            }
+        }
+    }
+
+    if hint
+        .required_keys
+        .iter()
+        .all(|key| args_object.contains_key(key.as_str()))
+    {
+        return changed;
+    }
+
+    let expected_key_set = hint
+        .expected_keys
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let unexpected_keys = args_object
+        .keys()
+        .filter(|key| !expected_key_set.contains(key.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    if unexpected_keys.len() != 1 {
+        return false;
+    }
+
+    let target_key = hint
+        .required_keys
+        .iter()
+        .find(|key| !args_object.contains_key(key.as_str()))
+        .cloned()
+        .or_else(|| {
+            if hint.expected_keys.len() == 1 && args_object.len() == 1 {
+                hint.expected_keys.first().cloned()
+            } else {
+                None
+            }
+        });
+    let Some(target_key) = target_key else {
+        return false;
+    };
+    if args_object.contains_key(&target_key) {
+        return false;
+    }
+
+    let source_key = &unexpected_keys[0];
+    let Some(value) = args_object.remove(source_key) else {
+        return false;
+    };
+    args_object.insert(target_key, value);
+    true
+}
 
 pub fn gemini_request_to_llm(mut body: Value) -> Request {
     let mut request = Request {
@@ -303,6 +456,13 @@ fn gemini_content_segment_to_llm(content: &Value, parts: Vec<Value>) -> Message 
 }
 
 fn gemini_content_to_llm(content: &Value) -> Message {
+    gemini_content_to_llm_with_hints(content, None)
+}
+
+fn gemini_content_to_llm_with_hints(
+    content: &Value,
+    tool_schema_hints: Option<&HashMap<String, GeminiToolSchemaHint>>,
+) -> Message {
     let role = match content.get("role").and_then(Value::as_str) {
         Some("model") => "assistant",
         _ => "user",
@@ -376,6 +536,18 @@ fn gemini_content_to_llm(content: &Value) -> Message {
                         reasoning_signature = Some(encoded);
                     }
                 }
+                let function_name = function_call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut arguments = function_call
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(hints) = tool_schema_hints {
+                    rectify_gemini_tool_call_args(&function_name, &mut arguments, hints);
+                }
                 tool_calls.push(ToolCall {
                     id: function_call
                         .get("id")
@@ -385,12 +557,8 @@ fn gemini_content_to_llm(content: &Value) -> Message {
                         .unwrap_or_else(synthesize_gemini_tool_id),
                     tool_type: TOOL_TYPE_FUNCTION.to_string(),
                     function: FunctionCall {
-                        name: function_call
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                        arguments: json_string(function_call.get("args").unwrap_or(&json!({}))),
+                        name: function_name,
+                        arguments: json_string(&arguments),
                     },
                     index,
                     transformer_metadata,
@@ -1013,31 +1181,41 @@ fn strip_gemini_json_schema_meta(value: &mut Value) {
     }
 }
 
+enum GeminiThinkingControl {
+    Budget { off: i64 },
+    Level { minimal: bool, medium: bool },
+}
+
 fn gemini_thinking_config(
     model: &str,
     reasoning_effort: &str,
     max_tokens: Option<i64>,
 ) -> Option<Value> {
-    if should_skip_gemini_thinking_config(model) {
-        return None;
-    }
+    let control = gemini_thinking_control(model)?;
     let budget_tokens = reasoning_effort_to_budget_tokens(reasoning_effort, max_tokens)?;
-    if is_gemini_3_or_newer_model(model) {
-        return Some(json!({
+    match control {
+        GeminiThinkingControl::Level { minimal, medium } => Some(json!({
             "includeThoughts": budget_tokens > 0,
-            "thinkingLevel": gemini_3_thinking_level(model, reasoning_effort, budget_tokens)
-        }));
+            "thinkingLevel": gemini_3_thinking_level(
+                reasoning_effort,
+                budget_tokens,
+                minimal,
+                medium,
+            )
+        })),
+        GeminiThinkingControl::Budget { off } => {
+            let mut effective_budget = budget_tokens.min(24576);
+            if off > 0 {
+                // Gemini 2.5 Pro cannot disable thinking and rejects
+                // thinkingBudget < 128 (cc-switch 93d0bf18).
+                effective_budget = effective_budget.max(off);
+            }
+            Some(json!({
+                "includeThoughts": budget_tokens > 0,
+                "thinkingBudget": effective_budget
+            }))
+        }
     }
-    let mut effective_budget = budget_tokens.min(24576);
-    if is_gemini_2_5_pro_model(model) {
-        // Gemini 2.5 Pro cannot disable thinking and rejects thinkingBudget < 128
-        // (cc-switch 93d0bf18).
-        effective_budget = effective_budget.max(128);
-    }
-    Some(json!({
-        "includeThoughts": budget_tokens > 0,
-        "thinkingBudget": effective_budget
-    }))
 }
 
 fn normalized_gemini_model_tail(model: &str) -> String {
@@ -1050,35 +1228,38 @@ fn normalized_gemini_model_tail(model: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn should_skip_gemini_thinking_config(model: &str) -> bool {
+fn parse_gemini_model_version_and_family(model: &str) -> Option<(u32, u32, String)> {
     let tail = normalized_gemini_model_tail(model);
-    if tail.is_empty() {
-        return false;
-    }
-    // Non-thinking Gemini 1.x / 2.0 (non-thinking) and media/embedding/live variants reject thinkingConfig.
-    if tail.contains("gemini-1.")
-        || (tail.contains("gemini-2.0") && !tail.contains("thinking"))
-    {
-        return true;
-    }
-    if [
-        "-image",
-        "image-",
-        "-audio",
-        "-live",
+    let (version, family) = tail.strip_prefix("gemini-")?.split_once('-')?;
+    let (major, minor) = match version.split_once('.') {
+        Some((major, minor)) => (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?),
+        None => (version.parse::<u32>().ok()?, 0),
+    };
+    Some((major, minor, family.to_string()))
+}
+
+fn gemini_thinking_control(model: &str) -> Option<GeminiThinkingControl> {
+    const NON_CHAT_SEGMENTS: [&str; 8] = [
+        "image",
+        "tts",
+        "live",
+        "audio",
+        "transcribe",
+        "translate",
         "embedding",
-        "-tts",
         "imagen",
-    ]
-    .iter()
-    .any(|marker| tail.contains(marker))
+    ];
+    let tail = normalized_gemini_model_tail(model);
+    if tail
+        .split('-')
+        .any(|segment| NON_CHAT_SEGMENTS.contains(&segment))
     {
-        return true;
+        return None;
     }
     // Relay aliases that already bake a thinking level into the model ID
     // (e.g. `gemini-3-pro-high`, `gemini-2.5-pro-low`) must not also receive
     // an overriding `thinkingConfig` (cc-switch 93d0bf18).
-    [
+    if [
         "-minimal",
         "-low",
         "-medium",
@@ -1092,31 +1273,39 @@ fn should_skip_gemini_thinking_config(model: &str) -> bool {
     ]
     .iter()
     .any(|suffix| tail.ends_with(suffix))
+    {
+        return None;
+    }
+    let (major, minor, family) = parse_gemini_model_version_and_family(&tail)?;
+    if major >= 3 {
+        let minimal = family.starts_with("flash-lite")
+            || (family.starts_with("flash") && matches!((major, minor), (3, 0) | (3, 6)));
+        let medium = !((major, minor) == (3, 0) && family.starts_with("pro"));
+        return Some(GeminiThinkingControl::Level { minimal, medium });
+    }
+    if (major, minor) == (2, 5) {
+        if family.starts_with("pro") {
+            return Some(GeminiThinkingControl::Budget { off: 128 });
+        }
+        if family.starts_with("flash") {
+            return Some(GeminiThinkingControl::Budget { off: 0 });
+        }
+    }
+    None
 }
 
 fn is_gemini_3_or_newer_model(model: &str) -> bool {
-    let tail = normalized_gemini_model_tail(model);
-    tail.contains("gemini-3") || tail.contains("gemini-4")
+    parse_gemini_model_version_and_family(model).is_some_and(|(major, _, _)| major >= 3)
 }
 
-fn is_gemini_2_5_pro_model(model: &str) -> bool {
-    let tail = normalized_gemini_model_tail(model);
-    tail.contains("gemini-2.5-pro")
-}
-
-fn gemini_3_thinking_level(model: &str, reasoning_effort: &str, budget_tokens: i64) -> &'static str {
-    let tail = normalized_gemini_model_tail(model);
-    let is_pro = tail.contains("-pro");
-    let accepts_minimal = tail.contains("flash");
+fn gemini_3_thinking_level(
+    reasoning_effort: &str,
+    budget_tokens: i64,
+    accepts_minimal: bool,
+    accepts_medium: bool,
+) -> &'static str {
     match reasoning_effort.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" | "disabled" => {
-            if accepts_minimal {
-                "minimal"
-            } else {
-                "low"
-            }
-        }
-        "minimal" => {
+        "none" | "off" | "disabled" | "minimal" | "min" => {
             if accepts_minimal {
                 "minimal"
             } else {
@@ -1125,10 +1314,10 @@ fn gemini_3_thinking_level(model: &str, reasoning_effort: &str, budget_tokens: i
         }
         "low" => "low",
         "medium" => {
-            if is_pro {
-                "high"
-            } else {
+            if accepts_medium {
                 "medium"
+            } else {
+                "high"
             }
         }
         "high" | "xhigh" | "extra_high" | "max" => "high",
@@ -1141,10 +1330,10 @@ fn gemini_3_thinking_level(model: &str, reasoning_effort: &str, budget_tokens: i
         }
         _ if budget_tokens <= 4096 => "low",
         _ if budget_tokens <= 10240 => {
-            if is_pro {
-                "high"
-            } else {
+            if accepts_medium {
                 "medium"
+            } else {
+                "high"
             }
         }
         _ => "high",
@@ -1354,24 +1543,8 @@ fn llm_message_to_gemini_content(message: Message) -> Value {
                     }
                     "document" => {
                         if let Some(document) = part.document {
-                            if let Some((mime, data)) = document
-                                .url
-                                .strip_prefix("data:")
-                                .and_then(|rest| rest.split_once(";base64,"))
-                            {
-                                parts.push(json!({
-                                    "inlineData": {
-                                        "mimeType": mime,
-                                        "data": data
-                                    }
-                                }));
-                            } else if !document.url.is_empty() {
-                                parts.push(json!({
-                                    "fileData": {
-                                        "mimeType": document.mime_type,
-                                        "fileUri": document.url
-                                    }
-                                }));
+                            if let Some(media_part) = gemini_document_media_part(&document) {
+                                parts.push(media_part);
                             }
                         }
                     }
@@ -1493,6 +1666,52 @@ fn append_gemini_tool_result_batch(
     contents.push(json!({"role": "user", "parts": parts}));
 }
 
+fn gemini_document_media_part(document: &DocumentUrl) -> Option<Value> {
+    if let Some((mime, data)) = document
+        .url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
+        return Some(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": data
+            }
+        }));
+    }
+    if !document.url.is_empty() {
+        return Some(json!({
+            "fileData": {
+                "mimeType": document.mime_type,
+                "fileUri": document.url
+            }
+        }));
+    }
+    None
+}
+
+fn strip_gemini_document_parts(content: MessageContent) -> (MessageContent, Vec<Value>) {
+    let MessageContent::Parts(parts) = content else {
+        return (content, Vec::new());
+    };
+    let mut kept = Vec::with_capacity(parts.len());
+    let mut documents = Vec::new();
+    for part in parts {
+        if part.part_type == "document" {
+            if let Some(media_part) = part
+                .document
+                .as_ref()
+                .and_then(gemini_document_media_part)
+            {
+                documents.push(media_part);
+            }
+            continue;
+        }
+        kept.push(part);
+    }
+    (MessageContent::Parts(kept), documents)
+}
+
 fn llm_tool_message_to_gemini_content(
     message: Message,
     tool_names_by_id: &HashMap<String, String>,
@@ -1504,15 +1723,17 @@ fn llm_tool_message_to_gemini_content(
         .clone()
         .or_else(|| tool_names_by_id.get(&tool_call_id).cloned())
         .unwrap_or_else(|| tool_call_id.clone());
+    let (content_without_documents, mut media_parts) =
+        strip_gemini_document_parts(message.content);
     let media_plan = plan_tool_result_images(
-        &message.content,
+        &content_without_documents,
         ToolImageScope::InlineImage,
         TOOL_RESULT_MEDIA_ATTACHED_MARKER,
     );
-    let (response, media_parts) = match media_plan {
+    let (response, image_parts) = match media_plan {
         Some(plan) => {
             let response = gemini_function_response_value_from_media(&plan);
-            let media_parts = plan
+            let image_parts = plan
                 .images
                 .into_iter()
                 .filter_map(|image| {
@@ -1526,10 +1747,20 @@ fn llm_tool_message_to_gemini_content(
                     })
                 })
                 .collect::<Vec<_>>();
-            (response, media_parts)
+            (response, image_parts)
         }
-        None => (gemini_function_response_value(message.content), Vec::new()),
+        None => {
+            let response_content = if content_without_documents.is_empty()
+                && !media_parts.is_empty()
+            {
+                MessageContent::Text(TOOL_RESULT_MEDIA_ATTACHED_MARKER.to_string())
+            } else {
+                content_without_documents
+            };
+            (gemini_function_response_value(response_content), Vec::new())
+        }
     };
+    media_parts.extend(image_parts);
     let mut function_response = json!({
         "name": tool_call_name,
         "response": response
@@ -1692,6 +1923,13 @@ fn apply_gemini_strict_tool_mode(tool_config: &mut Option<Value>) {
 }
 
 pub fn gemini_response_to_llm(body: Value) -> Response {
+    gemini_response_to_llm_with_hints(body, None)
+}
+
+pub(crate) fn gemini_response_to_llm_with_hints(
+    body: Value,
+    tool_schema_hints: Option<&HashMap<String, GeminiToolSchemaHint>>,
+) -> Response {
     if let Some(block_reason) = body
         .pointer("/promptFeedback/blockReason")
         .and_then(Value::as_str)
@@ -1734,8 +1972,10 @@ pub fn gemini_response_to_llm(body: Value) -> Response {
                 .iter()
                 .enumerate()
                 .map(|(index, candidate)| {
-                    let message =
-                        gemini_content_to_llm(candidate.get("content").unwrap_or(&json!({})));
+                    let message = gemini_content_to_llm_with_hints(
+                        candidate.get("content").unwrap_or(&json!({})),
+                        tool_schema_hints,
+                    );
                     let has_tool = !message.tool_calls.is_empty();
                     Choice {
                         index,
