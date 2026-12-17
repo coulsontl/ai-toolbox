@@ -731,6 +731,97 @@ mod tests {
         assert!(match_agent_route("/agent/my_agent/v1/unknown").is_none());
         assert!(match_gateway_route("/agent/my_agent/v1/models").is_none());
     }
+
+    #[test]
+    fn build_target_url_dedups_generic_api_version_segments() {
+        for (case, base, forwarded, query, expected) in [
+            (
+                "workbuddy_v2_base_with_v1_chat_path",
+                "https://copilot.tencent.com/v2",
+                "/v1/chat/completions",
+                None,
+                "https://copilot.tencent.com/v2/chat/completions",
+            ),
+            (
+                "volces_api_v3_base_with_v1_responses_path",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "/v1/responses",
+                None,
+                "https://ark.cn-beijing.volces.com/api/v3/responses",
+            ),
+            (
+                "zhipu_paas_v4_base_with_v1_chat_path",
+                "https://open.bigmodel.cn/api/coding/paas/v4",
+                "/v1/chat/completions",
+                None,
+                "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
+            ),
+            (
+                "uppercase_v2_base_still_dedups",
+                "https://host.example/V2",
+                "/v1/messages",
+                None,
+                "https://host.example/V2/messages",
+            ),
+            (
+                "root_host_without_version_keeps_v1",
+                "https://api.deepseek.com",
+                "/v1/chat/completions",
+                None,
+                "https://api.deepseek.com/v1/chat/completions",
+            ),
+            (
+                "pure_host_named_v2_keeps_v1",
+                "http://v2",
+                "/v1/chat/completions",
+                None,
+                "http://v2/v1/chat/completions",
+            ),
+            (
+                "anthropic_segment_is_not_a_version",
+                "https://open.bigmodel.cn/api/anthropic",
+                "/v1/messages",
+                None,
+                "https://open.bigmodel.cn/api/anthropic/v1/messages",
+            ),
+            (
+                "compatible_segment_is_not_a_version",
+                "https://ark.cn-beijing.volces.com/api/compatible",
+                "/v1/chat/completions",
+                None,
+                "https://ark.cn-beijing.volces.com/api/compatible/v1/chat/completions",
+            ),
+            (
+                "coding_segment_is_not_a_version",
+                "https://api.kimi.com/coding",
+                "/v1/chat/completions",
+                None,
+                "https://api.kimi.com/coding/v1/chat/completions",
+            ),
+            (
+                "v2ray_segment_is_not_a_version",
+                "https://host.example/v2ray",
+                "/v1/chat/completions",
+                None,
+                "https://host.example/v2ray/v1/chat/completions",
+            ),
+            (
+                "bare_v_segment_is_not_a_version",
+                "https://host.example/v",
+                "/v1/chat/completions",
+                None,
+                "https://host.example/v/v1/chat/completions",
+            ),
+        ] {
+            assert_eq!(
+                build_target_url(base, forwarded, query)
+                    .unwrap()
+                    .to_string(),
+                expected,
+                "{case}"
+            );
+        }
+    }
 }
 
 fn is_gemini_versioned_path(path: &str) -> bool {
@@ -762,6 +853,21 @@ fn strip_cli_prefix(path: &str, prefix: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
+/// Whether the final path segment is an API version token such as `v1`, `v2`
+/// or `v4` (case-insensitive `v` followed by one or more ASCII digits).
+fn has_trailing_api_version_segment(base_path: &str) -> bool {
+    let last_segment = base_path.rsplit('/').next().unwrap_or_default();
+    let mut chars = last_segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, 'v' | 'V') {
+        return false;
+    }
+    let digits = chars.as_str();
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 pub(super) fn build_target_url(
     base_url: &str,
     forwarded_path: &str,
@@ -770,7 +876,7 @@ pub(super) fn build_target_url(
     let mut url = reqwest::Url::parse(base_url)
         .map_err(|error| format!("Invalid upstream base URL '{}': {error}", base_url))?;
     let base_path = url.path().trim_end_matches('/');
-    let forwarded_path = if base_path.ends_with("/v1")
+    let forwarded_path = if has_trailing_api_version_segment(base_path)
         && (forwarded_path == "/v1" || forwarded_path.starts_with("/v1/"))
     {
         forwarded_path.strip_prefix("/v1").unwrap_or(forwarded_path)

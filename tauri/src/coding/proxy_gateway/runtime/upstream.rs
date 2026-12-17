@@ -20378,6 +20378,58 @@ fn copilot_forwarded_path<'a>(
     }
 }
 
+/// Drop the gateway's leading version segment from a plugin forwarded path.
+///
+/// Plugin base URLs are final roots, so `/v1/...` (and Gemini `/v1beta/...` or
+/// `/v1alpha/...`) must not be appended again on top of the plugin's own path.
+fn plugin_provider_forwarded_path<'a>(
+    forwarded_path: &'a str,
+    target_protocol: AiProtocol,
+) -> &'a str {
+    if forwarded_path == "/v1" || forwarded_path.starts_with("/v1/") {
+        return forwarded_path.strip_prefix("/v1").unwrap_or(forwarded_path);
+    }
+    if target_protocol == AiProtocol::GeminiNative {
+        for version in ["/v1beta", "/v1alpha", "/v1"] {
+            if forwarded_path == version {
+                return "";
+            }
+            if let Some(rest) = forwarded_path.strip_prefix(version) {
+                if rest.starts_with('/') {
+                    return rest;
+                }
+            }
+        }
+    }
+    forwarded_path
+}
+
+/// Join a plugin provider's base URL with a relative forwarded path while
+/// keeping any base path prefix and merging base/request query strings.
+fn build_plugin_target_url(
+    base_url: &str,
+    relative_path: &str,
+    query: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(base_url)
+        .map_err(|error| format!("Invalid upstream base URL '{}': {error}", base_url))?;
+    let base_query = url.query().map(str::to_string);
+    let base_path = url.path().trim_end_matches('/');
+    let mut combined_path = String::with_capacity(base_path.len() + relative_path.len() + 1);
+    combined_path.push_str(base_path);
+    combined_path.push_str(relative_path);
+    if combined_path.is_empty() {
+        combined_path.push('/');
+    }
+    if !combined_path.starts_with('/') {
+        combined_path.insert(0, '/');
+    }
+    url.set_path(&combined_path);
+    let merged_query = merge_pinned_query(base_query.as_deref(), query);
+    url.set_query(merged_query.as_deref());
+    Ok(url)
+}
+
 fn build_provider_target_url(
     provider: &UpstreamProvider,
     forwarded_path: &str,
@@ -20414,6 +20466,22 @@ fn build_provider_target_url(
         };
         let query = merge_pinned_query(pinned_query, request_query.as_deref());
         return build_target_url(&provider.base_url, path, query.as_deref());
+    }
+
+    // Plugin providers follow the OpenCode / AI SDK / Magpie base URL
+    // contract: `base_url` is already the final API root (for example
+    // `https://copilot.tencent.com/v2` or `https://copilot.tencent.com/v1`),
+    // so the forwarded path's leading version segment is dropped instead of
+    // appended on top of it.
+    if provider.plugin_provider.is_some() {
+        let query = if conversion_route.is_some() {
+            converted_route_query(route_query, conversion_route, target_streaming)
+        } else {
+            route_query.map(str::to_string)
+        };
+        let relative_path =
+            plugin_provider_forwarded_path(forwarded_path, provider.target_protocol);
+        return build_plugin_target_url(&provider.base_url, relative_path, query.as_deref());
     }
 
     if is_deepseek_legacy_completion_forward(provider, forwarded_path) {
@@ -27444,6 +27512,237 @@ data: {data}\r\n\r\n"
             build_provider_target_url(&provider, "/v1/chat/completions", None, None, false, "m")
                 .unwrap();
         assert_eq!(url.as_str(), "https://api.example.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn plugin_provider_target_url_handles_base_boundaries_and_queries() {
+        for (case, base_url, protocol, forwarded, query, expected) in [
+            (
+                "trailing_slash_base",
+                "https://copilot.tencent.com/v2/",
+                AiProtocol::OpenAiChat,
+                "/v1/chat/completions",
+                None,
+                "https://copilot.tencent.com/v2/chat/completions",
+            ),
+            (
+                "route_query_is_forwarded",
+                "https://copilot.tencent.com/v2",
+                AiProtocol::OpenAiChat,
+                "/v1/chat/completions",
+                Some("trace=1"),
+                "https://copilot.tencent.com/v2/chat/completions?trace=1",
+            ),
+            (
+                "base_query_is_kept_and_merged",
+                "https://copilot.tencent.com/v2?api-version=2024-10-01",
+                AiProtocol::OpenAiChat,
+                "/v1/chat/completions",
+                Some("trace=1"),
+                "https://copilot.tencent.com/v2/chat/completions?api-version=2024-10-01&trace=1",
+            ),
+            (
+                "v1_probe_path_keeps_versioned_base",
+                "https://copilot.tencent.com/v2",
+                AiProtocol::OpenAiChat,
+                "/v1",
+                None,
+                "https://copilot.tencent.com/v2",
+            ),
+            (
+                "empty_base_path_with_probe_v1",
+                "https://api.githubcopilot.com",
+                AiProtocol::OpenAiChat,
+                "/v1",
+                None,
+                "https://api.githubcopilot.com/",
+            ),
+        ] {
+            let provider = UpstreamProvider {
+                base_url: base_url.to_string(),
+                target_protocol: protocol,
+                plugin_provider: Some(PluginProviderRef {
+                    plugin_spec: "opencode-workbuddy-auth".to_string(),
+                    provider_id: "workbuddy".to_string(),
+                    account_key: None,
+                    account_strategy: PluginAccountStrategy::AutoRotate,
+                }),
+                ..provider_for_cli(GatewayCliKey::Codex)
+            };
+            let url = build_provider_target_url(&provider, forwarded, query, None, false, "model")
+                .unwrap();
+            assert_eq!(url.as_str(), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn plugin_provider_cross_protocol_targets_match_the_base_url_contract() {
+        for (
+            case,
+            cli_key,
+            route_path,
+            base_url,
+            target_protocol,
+            target_streaming,
+            expected,
+        ) in [
+            (
+                "claude_messages_to_workbuddy_chat",
+                GatewayCliKey::Claude,
+                "/v1/messages",
+                "https://copilot.tencent.com/v2",
+                AiProtocol::OpenAiChat,
+                false,
+                "https://copilot.tencent.com/v2/chat/completions",
+            ),
+            (
+                "openai_chat_to_workbuddy_anthropic",
+                GatewayCliKey::Kimi,
+                "/v1/chat/completions",
+                "https://copilot.tencent.com/v1",
+                AiProtocol::AnthropicMessages,
+                false,
+                "https://copilot.tencent.com/v1/messages",
+            ),
+            (
+                "openai_chat_to_gemini_plugin",
+                GatewayCliKey::Kimi,
+                "/v1/chat/completions",
+                "https://generativelanguage.googleapis.com/v1beta",
+                AiProtocol::GeminiNative,
+                true,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            ),
+        ] {
+            let route = gateway_route(cli_key, route_path);
+            let provider = UpstreamProvider {
+                base_url: base_url.to_string(),
+                target_protocol,
+                plugin_provider: Some(PluginProviderRef {
+                    plugin_spec: "test-plugin".to_string(),
+                    provider_id: "test-provider".to_string(),
+                    account_key: None,
+                    account_strategy: PluginAccountStrategy::AutoRotate,
+                }),
+                ..provider_for_cli(cli_key)
+            };
+            let source_protocol = source_protocol_from_route(&route).unwrap();
+            let conversion = conversion_route(source_protocol, &provider);
+            assert!(conversion.is_some(), "{case}: expected a conversion route");
+            let forwarded = upstream_forwarded_path(
+                &route,
+                &provider,
+                conversion,
+                "gemini-2.5-pro",
+                target_streaming,
+            );
+            let url = build_provider_target_url(
+                &provider,
+                forwarded.as_ref(),
+                route.query.as_deref(),
+                conversion,
+                target_streaming,
+                "gemini-2.5-pro",
+            )
+            .unwrap();
+            assert_eq!(url.as_str(), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn plugin_provider_target_url_follows_the_ai_sdk_base_url_contract() {
+        for (case, base_url, protocol, forwarded, expected) in [
+            (
+                "workbuddy_chat_v2_base",
+                "https://copilot.tencent.com/v2",
+                AiProtocol::OpenAiChat,
+                "/v1/chat/completions",
+                "https://copilot.tencent.com/v2/chat/completions",
+            ),
+            (
+                "workbuddy_anthropic_v1_base",
+                "https://copilot.tencent.com/v1",
+                AiProtocol::AnthropicMessages,
+                "/v1/messages",
+                "https://copilot.tencent.com/v1/messages",
+            ),
+            (
+                "workbuddy_anthropic_count_tokens",
+                "https://copilot.tencent.com/v1",
+                AiProtocol::AnthropicMessages,
+                "/v1/messages/count_tokens",
+                "https://copilot.tencent.com/v1/messages/count_tokens",
+            ),
+            (
+                "codex_backend_base_without_version",
+                "https://chatgpt.com/backend-api/codex",
+                AiProtocol::OpenAiResponses,
+                "/v1/responses",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "github_copilot_origin_base",
+                "https://api.githubcopilot.com",
+                AiProtocol::OpenAiChat,
+                "/v1/chat/completions",
+                "https://api.githubcopilot.com/chat/completions",
+            ),
+        ] {
+            let provider = UpstreamProvider {
+                base_url: base_url.to_string(),
+                target_protocol: protocol,
+                plugin_provider: Some(PluginProviderRef {
+                    plugin_spec: "opencode-workbuddy-auth".to_string(),
+                    provider_id: "workbuddy".to_string(),
+                    account_key: None,
+                    account_strategy: PluginAccountStrategy::AutoRotate,
+                }),
+                ..provider_for_cli(GatewayCliKey::Codex)
+            };
+            let url = build_provider_target_url(&provider, forwarded, None, None, false, "model")
+                .unwrap();
+            assert_eq!(url.as_str(), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn plugin_provider_gemini_target_url_strips_the_version_segment() {
+        let conversion_route =
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative);
+        for (case, base_url, expected) in [
+            (
+                "versioned_gemini_base_keeps_single_version",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            ),
+            (
+                "unversioned_proxy_base_gets_models_path",
+                "https://proxy.example.com/gemini",
+                "https://proxy.example.com/gemini/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            ),
+        ] {
+            let provider = UpstreamProvider {
+                base_url: base_url.to_string(),
+                target_protocol: AiProtocol::GeminiNative,
+                plugin_provider: Some(PluginProviderRef {
+                    plugin_spec: "gemini-plugin".to_string(),
+                    provider_id: "gemini".to_string(),
+                    account_key: None,
+                    account_strategy: PluginAccountStrategy::AutoRotate,
+                }),
+                ..provider_for_cli(GatewayCliKey::Gemini)
+            };
+            let url = build_provider_target_url(
+                &provider,
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                Some("alt=sse"),
+                Some(conversion_route),
+                true,
+                "gemini-2.5-pro",
+            )
+            .unwrap();
+            assert_eq!(url.as_str(), expected, "{case}");
+        }
     }
 
     #[test]
@@ -36707,6 +37006,36 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             sent["metadata"]["tier"],
             json!("gold"),
             "bodyOverrides must rewrite the final body"
+        );
+    }
+
+    #[test]
+    fn custom_channel_versioned_v2_base_dedups_the_gateway_v1_path() {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            &format!("{base_url}/v2"),
+            "model-a",
+            "",
+        );
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+
+        let response = crate::host::async_runtime::block_on(route_request(
+            &debug_request_with_path(
+                "POST",
+                &format!("/plugin/{channel_id}/v1/chat/completions"),
+                br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            &context,
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let request = captured.lock().unwrap().clone();
+        assert!(
+            request.starts_with("POST /v2/chat/completions"),
+            "the gateway /v1 path must not be duplicated under a /v2 base: {request}"
         );
     }
 

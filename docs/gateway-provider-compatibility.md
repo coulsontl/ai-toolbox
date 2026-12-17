@@ -1252,6 +1252,8 @@ inferred provider：
 - Anthropic Bedrock -> `/model/{model}/invoke` 或 `/invoke-with-response-stream`。
 - Anthropic Vertex -> `/publishers/anthropic/models/{model}:rawPredict` 或 `:streamRawPredict`。
 - Copilot -> 按本次 dynamic target 选择 `/chat/completions`、`/responses` 或 `/responses/compact`。
+- 通用 URL 拼接与版本段去重：`build_target_url`（以及同语义的 `coding/open_code/models_api.rs::join_connectivity_url`、`plugins/custom_channels.rs::join_probe_url`）保留 `v1beta` / `v1alpha` 分支；当 base URL 的 path 末段严格匹配 `v<1+位 ASCII 数字>`（大小写不敏感的 `v`/`V`，如 `/v2`、`/api/v3`、`/api/coding/paas/v4`；不匹配 `/v`、`/v2ray`、`/api/anthropic`、`/api/compatible`、`/coding`；无 path 的纯 host 不视为版本段）且转发路径为 `/v1` 或 `/v1/...` 时，剥离转发路径前导 `/v1` 再拼接。
+- 插件 provider（`plugin_provider.is_some()` 且未命中 `is_full_url` / `custom_path`）：遵循 OpenCode / AI SDK / Magpie 基址契约，插件声明的 `base_url` 已是最终 API 根（如 WorkBuddy `https://copilot.tencent.com/v2`、`https://copilot.tencent.com/v1`，或 `https://api.githubcopilot.com`）；转发前剥离前导 `/v1`（Gemini target 额外剥离 `/v1beta` / `/v1alpha` / `/v1`）后直接拼到 `base_url` 之后，不再追加额外版本段，query 沿用 `converted_route_query` / 原始 query，并保留合并 `base_url` 自带 query。回归：`build_target_url_dedups_generic_api_version_segments`、`plugin_provider_target_url_follows_the_ai_sdk_base_url_contract`、`plugin_provider_gemini_target_url_strips_the_version_segment`、`plugin_provider_target_url_handles_base_boundaries_and_queries`、`plugin_provider_cross_protocol_targets_match_the_base_url_contract`、`join_connectivity_url_dedups_generic_api_version_segments`、`join_probe_url_dedups_generic_api_version_segments`。
 
 ### 7.0 自定义渠道端点与 custom path
 

@@ -3352,12 +3352,34 @@ fn gemini_probe_base(base_url: &str) -> String {
     format!("{base}/v1beta")
 }
 
+/// Whether a base URL's path ends in an API version token such as `v1`, `v2`
+/// or `v4` (case-insensitive `v` followed by one or more ASCII digits).
+///
+/// Only the URL path is inspected: a bare host such as `http://v2` has no
+/// path and is not treated as a version segment.
+fn has_trailing_api_version_segment(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let base_path = url.path().trim_end_matches('/');
+    let last_segment = base_path.rsplit('/').next().unwrap_or_default();
+    let mut chars = last_segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, 'v' | 'V') {
+        return false;
+    }
+    let digits = chars.as_str();
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Join a configured endpoint path to its base URL, dropping a duplicated
 /// version segment exactly like the runtime URL builder does.
 fn join_probe_url(base_url: &str, path: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     let mut path = path.trim();
-    if base.ends_with("/v1") && (path == "/v1" || path.starts_with("/v1/")) {
+    if has_trailing_api_version_segment(base) && (path == "/v1" || path.starts_with("/v1/")) {
         path = path.strip_prefix("/v1").unwrap_or(path);
     } else if base.ends_with("/v1beta") || base.ends_with("/v1alpha") {
         for version in ["/v1beta", "/v1alpha", "/v1"] {
@@ -6901,6 +6923,44 @@ mod tests {
             assert!(!endpoint.supported, "{endpoint:?}");
             assert_eq!(endpoint.status_code, 0);
             assert_eq!(endpoint.reason, DETECT_REASON_UNREACHABLE);
+        }
+    }
+
+    #[test]
+    fn join_probe_url_dedups_generic_api_version_segments() {
+        for (base, path, expected) in [
+            (
+                "https://copilot.tencent.com/v2",
+                "/v1/chat/completions",
+                "https://copilot.tencent.com/v2/chat/completions",
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "/v1/responses",
+                "https://ark.cn-beijing.volces.com/api/v3/responses",
+            ),
+            (
+                "https://open.bigmodel.cn/api/coding/paas/v4",
+                "/v1/chat/completions",
+                "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
+            ),
+            (
+                "https://open.bigmodel.cn/api/anthropic",
+                "/v1/messages",
+                "https://open.bigmodel.cn/api/anthropic/v1/messages",
+            ),
+            (
+                "https://host.example/v2ray",
+                "/v1/chat/completions",
+                "https://host.example/v2ray/v1/chat/completions",
+            ),
+            (
+                "http://v2",
+                "/v1/chat/completions",
+                "http://v2/v1/chat/completions",
+            ),
+        ] {
+            assert_eq!(join_probe_url(base, path), expected, "{base}");
         }
     }
 }
