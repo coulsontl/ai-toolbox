@@ -1306,6 +1306,40 @@ mod tests {
     }
 
     #[test]
+    fn privacy_listing_kind_maps_to_extension_and_filters_with_extensions() {
+        let listings = vec![
+            MarketPluginListing {
+                package: "privacy-one".to_string(),
+                name: "Privacy One".to_string(),
+                kind: "privacy".to_string(),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "extension-one".to_string(),
+                name: "Extension One".to_string(),
+                kind: "extension".to_string(),
+                ..MarketPluginListing::default()
+            },
+        ];
+
+        assert_eq!(
+            PluginKind::from_listing_kind("privacy"),
+            PluginKind::Extension
+        );
+        let extensions = filter_market_listings(listings.clone(), None, Some("extension"));
+        assert_eq!(
+            extensions
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["privacy-one", "extension-one"]
+        );
+        let privacy = filter_market_listings(listings, None, Some("privacy"));
+        assert_eq!(privacy.len(), 1);
+        assert_eq!(privacy[0].package, "privacy-one");
+    }
+
+    #[test]
     fn filters_by_search_text_and_kind() {
         let listings = vec![
             MarketPluginListing {

@@ -46,6 +46,13 @@ const rpcWrite = process.stdout.write.bind(process.stdout)
 const gatewayHostToken = String(process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN ?? "").trim()
 delete process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN
 
+// Windows has no process.getuid()/geteuid(); POSIX-style ownership checks in
+// plugins compare statSync().uid (always 0 on Windows) against them.
+if (process.platform === "win32") {
+  if (typeof process.getuid !== "function") process.getuid = () => 0
+  if (typeof process.geteuid !== "function") process.geteuid = () => 0
+}
+
 // Everything the child writes goes through one ordered queue: a line goes out
 // only when the stream can take it, so a parent that stops reading bounds what
 // Bun buffers instead of it growing without bound. A caller may cancel its own
@@ -328,6 +335,7 @@ const hooks = [] // {spec, hooks}
 const gatewayHooks = [] // {spec, options, onRequest}
 const pluginTasks = new Map() // spec → Map(task id → run function)
 const loaded = [] // {spec, id, error}
+const gatewayDeclared = new Set() // specs whose host item declares magpie.hooks
 const loaders = new Map() // account → options the auth loader returned
 // infos are info's answers a request is given, by account: built once, not
 // for every fetch, which asked the plugin's models hook (its vendor, once
@@ -1679,6 +1687,7 @@ async function loadPlugins(list) {
   // stuck holds up none of the others; what they add is kept in the
   // list's order all the same, as a later plugin's hooks win
   const one = async (p, isPi) => {
+    if (p.gateway) gatewayDeclared.add(p.spec)
     let gateway
     if (p.gateway) {
       gateway = await import(pathToFileURL(p.gateway).href)
@@ -2305,7 +2314,16 @@ function mdev() {
         // providers without models.dev, and read it again next time
         const md = readJSON(modelsDevPath)
         if (md) {
-          modelsDev = md
+          const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
+          // The app cache wraps providers with updated_at / seeded; the
+          // isolated snapshot only carries providers. Unwrap only those
+          // shapes so a raw catalog with a provider called "providers" stays
+          // a catalog, and a corrupt value never becomes the catalog.
+          const keys = isObject(md) ? Object.keys(md) : []
+          const wrapped = isObject(md) && isObject(md.providers)
+            && keys.every((key) => key === "providers" || key === "updated_at" || key === "seeded")
+          const catalog = wrapped ? md.providers : md
+          modelsDev = isObject(catalog) ? catalog : {}
           modelsDevMtime = mtime
         } else if (modelsDev === undefined) modelsDev = {}
       }
@@ -3929,11 +3947,19 @@ async function fetchAs(id, record, key, params) {
 
 const handlers = {
   gatewayStates() {
-    return Object.fromEntries(gatewayHooks.map(({ spec, state }) => [spec, {
+    const states = Object.fromEntries(gatewayHooks.map(({ spec, state }) => [spec, {
       calls: state.calls, failures: state.failures,
       avgMillis: state.calls ? state.totalMillis / state.calls : 0,
       lastOutcome: state.lastOutcome, lastBytes: state.lastBytes,
     }]))
+    for (const entry of loaded) {
+      if (!entry.error || !gatewayDeclared.has(entry.spec) || states[entry.spec]) continue
+      states[entry.spec] = {
+        calls: 0, failures: 0, avgMillis: 0, totalMillis: 0,
+        lastOutcome: "load_error", lastBytes: 0, lastError: String(entry.error),
+      }
+    }
+    return states
   },
   async init(p) {
     authPath = p.authPath

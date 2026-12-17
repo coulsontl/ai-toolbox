@@ -3044,17 +3044,21 @@ async fn route_plugin_request(
                     "the plugin model list only accepts GET and HEAD",
                 );
             }
-            match gateway_bridge::resolve_plugin_provider_endpoint(
-                manager,
-                None,
-                &plugin_route.provider_id,
-                "",
-                AiProtocol::OpenAiChat,
-            )
-            .await
+            let rows = match gateway_bridge::list_plugin_provider_rows(manager, false).await {
+                Ok(rows) => rows,
+                Err(message) => {
+                    return plugin_failure_response(
+                        &route,
+                        502,
+                        "plugin_provider_unavailable",
+                        &message,
+                    );
+                }
+            };
+            match gateway_bridge::find_plugin_provider_row(&rows, None, &plugin_route.provider_id)
             {
-                Ok(endpoint) if gemini => plugin_gemini_models_response(&endpoint),
-                Ok(endpoint) => plugin_models_response(&endpoint),
+                Ok(row) if gemini => plugin_gemini_models_response_for(&row.models),
+                Ok(row) => plugin_models_response_for(&row.id, &row.models),
                 Err(message) => {
                     plugin_failure_response(&route, 502, "plugin_provider_unavailable", &message)
                 }
@@ -3801,11 +3805,11 @@ async fn route_magpie_compat_request(
     }
 }
 
-pub(super) fn plugin_models_response(
-    endpoint: &gateway_bridge::PluginProviderEndpoint,
+fn plugin_models_response_for(
+    provider_id: &str,
+    models: &[gateway_bridge::PluginModelInfo],
 ) -> DebugHttpResponse {
-    let data = endpoint
-        .models
+    let data = models
         .iter()
         .map(|model| {
             let name = if model.name.trim().is_empty() {
@@ -3817,7 +3821,7 @@ pub(super) fn plugin_models_response(
                 "id": model.id,
                 "object": "model",
                 "created": 0,
-                "owned_by": endpoint.provider_id,
+                "owned_by": provider_id,
                 "name": name,
             })
         })
@@ -3832,12 +3836,16 @@ pub(super) fn plugin_models_response(
     )
 }
 
-/// Gemini's native catalog shape (`GET /v1beta/models`).
-pub(super) fn plugin_gemini_models_response(
+pub(super) fn plugin_models_response(
     endpoint: &gateway_bridge::PluginProviderEndpoint,
 ) -> DebugHttpResponse {
-    let models = endpoint
-        .models
+    plugin_models_response_for(&endpoint.provider_id, &endpoint.models)
+}
+
+fn plugin_gemini_models_response_for(
+    models: &[gateway_bridge::PluginModelInfo],
+) -> DebugHttpResponse {
+    let models = models
         .iter()
         .map(|model| {
             let display_name = if model.name.trim().is_empty() {
@@ -3859,6 +3867,13 @@ pub(super) fn plugin_gemini_models_response(
         None,
         "plugin provider Gemini model list",
     )
+}
+
+/// Gemini's native catalog shape (`GET /v1beta/models`).
+pub(super) fn plugin_gemini_models_response(
+    endpoint: &gateway_bridge::PluginProviderEndpoint,
+) -> DebugHttpResponse {
+    plugin_gemini_models_response_for(&endpoint.models)
 }
 
 fn plugin_failure_response(
@@ -4708,12 +4723,13 @@ async fn forward_plugin_inference(
             &middleware_state,
         );
     };
-    let endpoint = match gateway_bridge::resolve_plugin_provider_endpoint(
+    let endpoint = match gateway_bridge::resolve_plugin_provider_endpoint_for_account(
         manager,
         None,
         &plugin_route.provider_id,
         &requested_model,
         AiProtocol::OpenAiChat,
+        plugin_route.account_key.as_deref(),
     )
     .await
     {
@@ -9126,12 +9142,18 @@ async fn send_upstream_request(
             } else {
                 requested_model
             };
-            let endpoint = gateway_bridge::resolve_plugin_provider_endpoint(
+            let initial_plugin_account = gateway_bridge::select_plugin_account_with_session(
+                manager,
+                &reference,
+                plugin_session_key.as_deref(),
+            );
+            let endpoint = gateway_bridge::resolve_plugin_provider_endpoint_for_account(
                 manager,
                 Some(&reference.plugin_spec),
                 &reference.provider_id,
                 plugin_lookup_model,
                 provider.target_protocol,
+                Some(initial_plugin_account.as_str()),
             )
             .await
             .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?;
@@ -9140,11 +9162,7 @@ async fn send_upstream_request(
             // The plugin endpoint is always a base URL; never keep the `##`
             // full-URL marker from the placeholder/local route.
             provider.is_full_url = false;
-            plugin_account = Some(gateway_bridge::select_plugin_account_with_session(
-                manager,
-                &reference,
-                plugin_session_key.as_deref(),
-            ));
+            plugin_account = Some(initial_plugin_account);
             plugin_endpoint = Some(endpoint);
         }
     } else {
@@ -20415,9 +20433,20 @@ fn build_plugin_target_url(
         .map_err(|error| format!("Invalid upstream base URL '{}': {error}", base_url))?;
     let base_query = url.query().map(str::to_string);
     let base_path = url.path().trim_end_matches('/');
-    let mut combined_path = String::with_capacity(base_path.len() + relative_path.len() + 1);
+    // A plugin model URL may already be the complete endpoint (for example
+    // `.../chat/completions?tag=...`); do not append the same suffix twice.
+    let relative_suffix = relative_path.to_ascii_lowercase();
+    let already_ends_with_relative = relative_path.len() > 1
+        && relative_path.starts_with('/')
+        && base_path.to_ascii_lowercase().ends_with(&relative_suffix);
+    let appended_path = if already_ends_with_relative {
+        ""
+    } else {
+        relative_path
+    };
+    let mut combined_path = String::with_capacity(base_path.len() + appended_path.len() + 1);
     combined_path.push_str(base_path);
-    combined_path.push_str(relative_path);
+    combined_path.push_str(appended_path);
     if combined_path.is_empty() {
         combined_path.push('/');
     }
@@ -27743,6 +27772,51 @@ data: {data}\r\n\r\n"
             .unwrap();
             assert_eq!(url.as_str(), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn plugin_target_url_does_not_duplicate_an_existing_endpoint_suffix() {
+        let bohr = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm/chat/completions?tag=shrimp-brain-v2";
+        let url = build_plugin_target_url(bohr, "/chat/completions", None).unwrap();
+        assert_eq!(url.as_str(), bohr);
+
+        // Request query parameters still merge with the pinned model URL query.
+        let url = build_plugin_target_url(bohr, "/chat/completions", Some("trace=1")).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm/chat/completions?tag=shrimp-brain-v2&trace=1"
+        );
+
+        // The full provider path strips its leading `/v1` before joining.
+        let provider = UpstreamProvider {
+            base_url: bohr.to_string(),
+            target_protocol: AiProtocol::OpenAiChat,
+            plugin_provider: Some(PluginProviderRef {
+                plugin_spec: "magpie-bohr".to_string(),
+                provider_id: "bohr".to_string(),
+                account_key: None,
+                account_strategy: PluginAccountStrategy::AutoRotate,
+            }),
+            ..provider_for_cli(GatewayCliKey::Codex)
+        };
+        let url =
+            build_provider_target_url(&provider, "/v1/chat/completions", None, None, false, "model")
+                .unwrap();
+        assert_eq!(url.as_str(), bohr);
+
+        for (suffix, base) in [
+            ("/responses", "https://api.example.com/v1/responses"),
+            ("/messages", "https://api.example.com/v1/messages"),
+            ("/responses", "https://api.example.com/v1/Chat/Responses"),
+        ] {
+            let url = build_plugin_target_url(base, suffix, Some("x=1")).unwrap();
+            assert_eq!(url.as_str(), format!("{base}?x=1"), "{suffix}");
+        }
+
+        // A base that only shares a prefix still receives the suffix.
+        let url =
+            build_plugin_target_url("https://api.example.com/v1", "/responses", None).unwrap();
+        assert_eq!(url.as_str(), "https://api.example.com/v1/responses");
     }
 
     #[test]
@@ -35340,6 +35414,48 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             plugin_upstream_model_id(&no_vendor_id, "public-alias", "public-alias"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_model_catalog_ignores_an_empty_provider_api_base() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![crate::plugins::gateway_bridge::PluginProviderRow {
+                id: "demo".to_string(),
+                spec: "@demo/provider-plugin".to_string(),
+                name: "Demo".to_string(),
+                api: String::new(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                models: vec![PluginModelInfo {
+                    id: "demo-model".to_string(),
+                    name: "Demo Model".to_string(),
+                    npm: "@ai-sdk/openai-compatible".to_string(),
+                    ..PluginModelInfo::default()
+                }],
+                ..crate::plugins::gateway_bridge::PluginProviderRow::default()
+            }]);
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db), None)
+            .with_plugin_manager(manager.clone());
+
+        let openai =
+            route_request(&request_with_method("GET", "/plugin/demo/v1/models"), &context).await;
+        assert_eq!(openai.status_code, 200);
+        let body: Value = serde_json::from_slice(&openai.body).unwrap();
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"][0]["id"], "demo-model");
+        assert_eq!(body["data"][0]["owned_by"], "demo");
+
+        let gemini =
+            route_request(&request_with_method("GET", "/plugin/demo/v1beta/models"), &context)
+                .await;
+        assert_eq!(gemini.status_code, 200);
+        let body: Value = serde_json::from_slice(&gemini.body).unwrap();
+        assert_eq!(body["models"][0]["name"], "models/demo-model");
+        assert_eq!(body["models"][0]["displayName"], "Demo Model");
+        assert!(!manager.host().is_running().await);
     }
 
     // ---- onAccount / onEvent / magpie.hooks coverage ---------------------

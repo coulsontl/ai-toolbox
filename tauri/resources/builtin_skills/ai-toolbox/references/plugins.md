@@ -722,7 +722,7 @@ Bridge 会自动设置：
 | `hasTabs` | `aiToolbox.tabs` 至少一条合法声明 | 是（自定义顶栏工作台 Tab） |
 | `hasGatewayWidgets` | `aiToolbox.gatewayWidgets` 至少一条合法声明 | 是（网关首页自定义画布组件） |
 | `hasTray` | `aiToolbox.tray.items` 至少一条合法声明 | 是（系统托盘快捷菜单） |
-| `hasPrivacyModels` | `magpie.privacyModels` 非空 | 合法 launcher 已消费；无法解析为 launcher 的声明列入 `unsupportedFeatures` |
+| `hasPrivacyModels` | `magpie.privacyModels` 解析为合法 `{command,args}` launcher | 合法 launcher 已消费；无法解析为 launcher 的非空声明列入 `unsupportedFeatures` |
 | `unsupportedFeatures` | 本版本不消费的能力名，固定顺序 `replaces` / `privacyModels` | 只读提示 |
 
 - 安装成功但存在 `unsupportedFeatures` 时，插件中心会显示明确 warning；这是提示而非静默失效。
@@ -831,7 +831,7 @@ export default async function plugin(input) {
 | `capabilities` | `discover` / `stat` / `read` 的非空子集，至少 1 个；`range_read` 不写进清单，只能由 worker 在 `initialize` 响应里声明 |
 | `supports` | 至少 1 项；`sourceKind` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`；`tools` 声明该来源可服务的工具键，省略或空数组表示不限制 |
 
-只有 `aiToolbox.readers`（或 `aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.tray`）、没有 provider / middleware / hooks / agent 入口的包会被识别为 `PluginKind::Extension`；安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。自定义顶栏 Tab、网关首页组件与系统托盘菜单的完整清单、Bridge API 见 §8。
+只有 `aiToolbox.readers`（或 `aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.tray` / 合法 `magpie.privacyModels` launcher）、没有 provider / middleware / hooks / agent 入口的包会被识别为 `PluginKind::Extension`；纯合法 `magpie.privacyModels` launcher 包同样归入 `PluginKind::Extension`（`is_page_only() == true`），安装本身不会启动或下载 Bun，运行时是否用 Bun 取决于每个 reader 声明的 `runtime`。声明非法 reader 且没有其它可用能力时，安装会失败并逐条点名；混合包里的非法 reader 项会被跳过，其余能力照常安装。自定义顶栏 Tab、网关首页组件与系统托盘菜单的完整清单、Bridge API 见 §8。
 
 ### 7.2 协议 v1
 
@@ -1446,7 +1446,7 @@ export function collectSessionUsage({ cursor, pageSize, sinceMs }) {
 
 分类规则：
 
-- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.gatewayWidgets`、`aiToolbox.readers`、非空 `aiToolbox.tray.items` 或合法 `aiToolbox.tasks`，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
+- 包声明了合法 `aiToolbox.tabs`、`aiToolbox.gatewayWidgets`、`aiToolbox.readers`、非空 `aiToolbox.tray.items`、合法 `aiToolbox.tasks` 或合法 `magpie.privacyModels` launcher，且没有 provider / middleware / hooks / agent 入口 → `PluginKind::Extension`。纯合法 `magpie.privacyModels` launcher 包同样归入 `PluginKind::Extension` 且安装不启动 Bun。即使同时声明了 `magpie.page` / `magpie.panels`，也优先归为 Extension（Tab UI 优先）。
 - 包仍有 provider / middleware / hooks / agent → 保留原 kind；`tabs` / `gatewayWidgets` / `readers` / `tray` / `tasks` 作为附加能力继续生效。
 - 纯 Extension 包不启动 Bun；只有 `runtime: "bun"` 的 reader 在作业启动时、或 `runner: "host"` 的任务到期/手动触发时才按需启动 Bun。非法 tab / gatewayWidgets / reader / tray / task 条目会被跳过并记录；如果包没有其它可用能力，安装失败并逐项点名错误。
 

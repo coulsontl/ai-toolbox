@@ -347,7 +347,7 @@ export const getPluginKindCategory = (kind: string | null | undefined): PluginKi
   if (normalized === 'agent') {
     return 'agent';
   }
-  if (normalized === 'extension') {
+  if (normalized === 'extension' || normalized === 'privacy') {
     return 'extension';
   }
   if (normalized === 'unknown') {

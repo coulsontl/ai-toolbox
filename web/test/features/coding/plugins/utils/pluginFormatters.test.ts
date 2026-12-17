@@ -182,6 +182,8 @@ test('getPluginKindCategory treats an empty market kind as provider', () => {
 test('getPluginKindCategory recognizes exactly the extension category', () => {
   assert.equal(getPluginKindCategory('extension'), 'extension');
   assert.equal(getPluginKindCategory(' Extension '), 'extension');
+  assert.equal(getPluginKindCategory('privacy'), 'extension');
+  assert.equal(getPluginKindCategory(' Privacy '), 'extension');
   assert.equal(getPluginKindCategory('unknown'), 'unknown');
 });
 

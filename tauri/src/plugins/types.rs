@@ -29,8 +29,9 @@ pub enum PluginKind {
     /// rquickjs agent sandbox and never starts Bun.
     Agent,
     /// A host extension: custom top-bar tabs (`aiToolbox.tabs`), read-only
-    /// source readers (`aiToolbox.readers`) and the file / SQLite / network /
-    /// webview capabilities those tabs may use.
+    /// source readers (`aiToolbox.readers`), privacy-model launchers
+    /// (`magpie.privacyModels`) and the file / SQLite / network / webview
+    /// capabilities those tabs may use.
     Extension,
     #[default]
     Unknown,
@@ -58,7 +59,7 @@ impl PluginKind {
             "both" => Self::Both,
             "page" => Self::Page,
             "agent" => Self::Agent,
-            "extension" => Self::Extension,
+            "extension" | "privacy" => Self::Extension,
             _ => Self::Unknown,
         }
     }
@@ -716,6 +717,10 @@ pub struct GatewayHookStateDto {
     pub avg_millis: f64,
     pub last_outcome: String,
     pub last_bytes: u64,
+    /// Load error reported by the Bun host, present when the plugin's hooks
+    /// module failed to load (`lastOutcome = "load_error"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// One page of an enabled plugin, ready for the frontend's page sidebar.
@@ -914,12 +919,14 @@ impl InstalledPluginRecord {
             .any(|task| task.runner == TaskRunner::Host)
     }
 
-    /// A package that is only UI: it has no provider entry, no middleware, no
-    /// asynchronous gateway hooks and no page declares a local service, so
-    /// nothing of it belongs in the Bun host.
+    /// A package that is only UI or a privacy-model launcher: it has no
+    /// provider entry, no middleware, no asynchronous gateway hooks and no
+    /// page declares a local service, so nothing of it belongs in the Bun
+    /// host.
     ///
-    /// Custom tabs and reader-only packages count as UI here: they must never
-    /// start Bun just because an option or an install reload ran.
+    /// Custom tabs, reader-only and privacy-model-only packages count as UI
+    /// here: they must never start Bun just because an option or an install
+    /// reload ran.
     pub fn is_page_only(&self) -> bool {
         let has_ui = !self.pages.is_empty()
             || !self.panels.is_empty()
@@ -927,6 +934,7 @@ impl InstalledPluginRecord {
             || !self.gateway_widgets.is_empty()
             || !self.readers.is_empty()
             || !self.tasks.is_empty()
+            || self.contributions.has_privacy_models
             || self
                 .tray
                 .as_ref()
@@ -1436,6 +1444,14 @@ mod tests {
             PluginKind::Extension
         );
         assert_eq!(
+            PluginKind::from_listing_kind("privacy"),
+            PluginKind::Extension
+        );
+        assert_eq!(
+            PluginKind::from_listing_kind("PRIVACY"),
+            PluginKind::Extension
+        );
+        assert_eq!(
             serde_json::from_value::<PluginKind>(json!("extension")).unwrap(),
             PluginKind::Extension
         );
@@ -1565,6 +1581,12 @@ mod tests {
 
         record.middleware_entry.clear();
         record.has_provider_entry = true;
+        assert!(!record.is_page_only());
+
+        record.has_provider_entry = false;
+        record.contributions.has_privacy_models = true;
+        assert!(record.is_page_only());
+        record.contributions.has_hooks = true;
         assert!(!record.is_page_only());
     }
 
@@ -1728,12 +1750,26 @@ mod tests {
             avg_millis: 12.5,
             last_outcome: "ready".to_string(),
             last_bytes: 64,
+            last_error: None,
         };
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["pluginSpec"], "demo");
         assert_eq!(value["avgMillis"], 12.5);
         assert_eq!(value["lastOutcome"], "ready");
         assert_eq!(value["lastBytes"], 64);
+        assert!(value.get("lastError").is_none());
+
+        let failed = GatewayHookStateDto {
+            last_outcome: "load_error".to_string(),
+            last_error: Some("ReferenceError: process.getuid is not a function".to_string()),
+            ..state
+        };
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["lastOutcome"], "load_error");
+        assert_eq!(
+            value["lastError"],
+            "ReferenceError: process.getuid is not a function"
+        );
     }
 
     #[test]

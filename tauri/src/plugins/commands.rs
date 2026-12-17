@@ -1225,6 +1225,12 @@ fn gateway_hook_states(
         let Some(state) = states.get(&record.spec) else {
             continue;
         };
+        let last_error = state
+            .get("lastError")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string);
         output.push(GatewayHookStateDto {
             plugin_id: record.id.clone(),
             plugin_spec: record.spec.clone(),
@@ -1241,6 +1247,7 @@ fn gateway_hook_states(
                 .unwrap_or("idle")
                 .to_string(),
             last_bytes: state.get("lastBytes").and_then(Value::as_u64).unwrap_or(0),
+            last_error,
         });
     }
     output
@@ -3355,9 +3362,61 @@ mod tests {
         assert_eq!(mapped[0].avg_millis, 2.5);
         assert_eq!(mapped[0].last_outcome, "ready");
         assert_eq!(mapped[0].last_bytes, 128);
+        assert_eq!(mapped[0].last_error, None);
+        let serialized = serde_json::to_value(&mapped[0]).unwrap();
+        assert!(serialized.get("lastError").is_none());
 
         assert!(gateway_hook_states(&json!({}), &[]).is_empty());
         assert!(gateway_hook_states(&Value::Null, &[]).is_empty());
+    }
+
+    #[test]
+    fn gateway_hook_states_expose_load_errors_from_the_host() {
+        use crate::plugins::types::PluginContributions;
+
+        let hooks = InstalledPluginRecord {
+            id: "hooks-load-error".to_string(),
+            spec: "@magpie-community/middleware-company-guard".to_string(),
+            package_name: "@magpie-community/middleware-company-guard".to_string(),
+            display_name: "Company Guard".to_string(),
+            enabled: true,
+            contributions: PluginContributions {
+                has_hooks: true,
+                ..PluginContributions::default()
+            },
+            ..InstalledPluginRecord::default()
+        };
+        let states = json!({
+            "@magpie-community/middleware-company-guard": {
+                "calls": 0,
+                "failures": 0,
+                "avgMillis": 0,
+                "totalMillis": 0,
+                "lastOutcome": "load_error",
+                "lastBytes": 0,
+                "lastError": "ReferenceError: process.getuid is not a function"
+            }
+        });
+
+        let mapped = gateway_hook_states(&states, std::slice::from_ref(&hooks));
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].plugin_id, "hooks-load-error");
+        assert_eq!(mapped[0].plugin_spec, hooks.spec);
+        assert_eq!(mapped[0].calls, 0);
+        assert_eq!(mapped[0].failures, 0);
+        assert_eq!(mapped[0].avg_millis, 0.0);
+        assert_eq!(mapped[0].last_outcome, "load_error");
+        assert_eq!(mapped[0].last_bytes, 0);
+        assert_eq!(
+            mapped[0].last_error.as_deref(),
+            Some("ReferenceError: process.getuid is not a function")
+        );
+        let serialized = serde_json::to_value(&mapped[0]).unwrap();
+        assert_eq!(serialized["lastOutcome"], "load_error");
+        assert_eq!(
+            serialized["lastError"],
+            "ReferenceError: process.getuid is not a function"
+        );
     }
 
     async fn http_status(url: &str) -> u16 {

@@ -1790,14 +1790,16 @@ impl Resolver for PluginPathResolver {
                 format!("cannot resolve '{}': {error}", joined.display()),
             )
         })?;
-        if !canonical.starts_with(&self.root) {
+        // npm-installed plugins already live under a `node_modules` directory,
+        // so only the part of the path inside the plugin root matters here.
+        let Ok(relative) = canonical.strip_prefix(&self.root) else {
             return Err(rquickjs::Error::new_resolving_message(
                 base,
                 name,
                 "import escapes the plugin directory",
             ));
-        }
-        if canonical
+        };
+        if relative
             .components()
             .any(|component| component.as_os_str().eq_ignore_ascii_case("node_modules"))
         {
@@ -1998,6 +2000,12 @@ fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String
             }
         }
         if !hooks.any() {
+            if exports_gateway_strategies(&namespace) {
+                return Err(
+                    "Middleware only exports gateway routing strategies (strategies), which are not supported in this runtime yet"
+                        .to_string(),
+                );
+            }
             return Err(
                 "Middleware exports none of onRequest, onProvider, onAccount, onEvent, onResponse and onUsage"
                     .to_string(),
@@ -2029,6 +2037,34 @@ fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String
 
 fn export_is_function(ctx: &Ctx<'_>, namespace: &Object<'_>, name: &str) -> Result<bool, String> {
     object_is_function(ctx, namespace, name)
+}
+
+/// Whether the module exports a gateway routing-strategy table, either as the
+/// named `strategies` export or as `default.strategies`.
+fn exports_gateway_strategies(namespace: &Object<'_>) -> bool {
+    if namespace
+        .get::<_, Value>("strategies")
+        .ok()
+        .is_some_and(|value| is_strategies_object(&value))
+    {
+        return true;
+    }
+    if let Ok(default) = namespace.get::<_, Value>("default") {
+        if let Some(object) = default.into_object() {
+            if object
+                .get::<_, Value>("strategies")
+                .ok()
+                .is_some_and(|value| is_strategies_object(&value))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_strategies_object(value: &Value<'_>) -> bool {
+    value.is_object() && !value.is_array() && !value.is_function()
 }
 
 fn object_is_function(ctx: &Ctx<'_>, object: &Object<'_>, name: &str) -> Result<bool, String> {
@@ -3536,6 +3572,160 @@ mod tests {
             error.contains("escapes") || error.contains("resolve") || error.contains("JavaScript"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn relative_imports_work_for_packages_installed_under_node_modules() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages").join("node_modules");
+        let package = packages.join("demo-mw");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            json!({
+                "name": "demo-mw",
+                "magpie": { "middleware": "index.middleware.js" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("helper.js"),
+            "export const tag = 'from-npm-helper'",
+        )
+        .unwrap();
+        let entry = package.join("index.middleware.js");
+        std::fs::write(
+            &entry,
+            "import { tag } from './helper.js'; export function onRequest(body) { body.tag = tag; return body }",
+        )
+        .unwrap();
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        install_record(&db, &entry, json!({}));
+        let paths = PluginPaths::new(root.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let runtime = MiddlewareRuntime::new(db, paths);
+        runtime.reload().await;
+        assert!(runtime.has_active_middlewares());
+
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        match outcome {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["tag"], "from-npm-helper");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn imports_from_node_modules_inside_the_plugin_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages").join("node_modules");
+        let entry = write_plugin(
+            &packages,
+            "demo-mw",
+            "import './node_modules/dep/index.js'; export function onRequest(body) { return body }",
+        );
+        let package = entry.parent().unwrap();
+        let dependency = package.join("node_modules").join("dep");
+        std::fs::create_dir_all(&dependency).unwrap();
+        std::fs::write(dependency.join("index.js"), "export const value = 1").unwrap();
+
+        let error = discover_module(&entry, package).unwrap_err();
+        assert!(
+            error.contains("importing from node_modules is not supported"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn imports_escaping_a_npm_package_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages").join("node_modules");
+        let entry = write_plugin(
+            &packages,
+            "demo-mw",
+            "import '../other-pkg/index.js'; export function onRequest(body) { return body }",
+        );
+        let other = packages.join("other-pkg");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("index.js"), "export const value = 1").unwrap();
+        let package = entry.parent().unwrap();
+
+        let error = discover_module(&entry, package).unwrap_err();
+        assert!(error.contains("escapes the plugin directory"), "{error}");
+    }
+
+    #[test]
+    fn strategies_only_gateway_modules_are_reported_clearly() {
+        let root = tempfile::tempdir().unwrap();
+
+        let named = write_plugin(
+            root.path(),
+            "strategies-named",
+            "export const strategies = { route() { return 'x' } }",
+        );
+        let error = discover_module(&named, named.parent().unwrap()).unwrap_err();
+        assert!(
+            error.contains("only exports gateway routing strategies (strategies)"),
+            "{error}"
+        );
+        assert!(!error.contains("exports none of onRequest"), "{error}");
+
+        let default_strategies = write_plugin(
+            root.path(),
+            "strategies-default",
+            "export default { strategies: { route() { return 'x' } } }",
+        );
+        let error = discover_module(&default_strategies, default_strategies.parent().unwrap())
+            .unwrap_err();
+        assert!(
+            error.contains("only exports gateway routing strategies (strategies)"),
+            "{error}"
+        );
+
+        let empty = write_plugin(root.path(), "no-exports", "export const nothing = 1");
+        let error = discover_module(&empty, empty.parent().unwrap()).unwrap_err();
+        assert!(
+            error.contains(
+                "Middleware exports none of onRequest, onProvider, onAccount, onEvent, onResponse and onUsage"
+            ),
+            "{error}"
+        );
+
+        let array_strategies = write_plugin(
+            root.path(),
+            "strategies-array",
+            "export const strategies = []",
+        );
+        let error =
+            discover_module(&array_strategies, array_strategies.parent().unwrap()).unwrap_err();
+        assert!(error.contains("exports none of onRequest"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn hooks_still_run_when_gateway_strategies_are_also_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "export const strategies = { route() { return 'x' } }; export function onRequest(body) { body.ran = true; return body }";
+        let entry = write_plugin(root.path(), "strategies-and-hook", source);
+        let (_db, runtime) = runtime_with(&root.path().join("data"), &entry, source);
+        runtime.reload().await;
+        assert!(runtime.has_active_middlewares());
+
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        match outcome {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["ran"], true);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]

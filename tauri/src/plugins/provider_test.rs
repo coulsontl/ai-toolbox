@@ -98,12 +98,20 @@ pub async fn test_plugin_provider_model(
         return Err(format!("Model '{model_id}' does not declare text output"));
     }
 
-    let endpoint = gateway_bridge::resolve_plugin_provider_endpoint(
+    let reference = PluginProviderRef {
+        plugin_spec: row.spec.clone(),
+        provider_id: row.id.clone(),
+        account_key: None,
+        account_strategy: PluginAccountStrategy::AutoRotate,
+    };
+    let account = gateway_bridge::select_plugin_account(manager, &reference);
+    let endpoint = gateway_bridge::resolve_plugin_provider_endpoint_for_account(
         manager,
         plugin_spec,
         &provider_id,
         &model_id,
         AiProtocol::OpenAiChat,
+        Some(account.as_str()),
     )
     .await?;
     // The vendor's own id travels upstream; the public id is only a label.
@@ -147,14 +155,6 @@ pub async fn test_plugin_provider_model(
     let request_headers = header_map_value(&headers);
     let request_body = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
     let timeout = Duration::from_secs(input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
-
-    let reference = PluginProviderRef {
-        plugin_spec: endpoint.plugin_spec.clone(),
-        provider_id: endpoint.provider_id.clone(),
-        account_key: None,
-        account_strategy: PluginAccountStrategy::AutoRotate,
-    };
-    let account = gateway_bridge::select_plugin_account(manager, &reference);
 
     let started = Instant::now();
     let outcome = tokio::time::timeout(timeout, async {

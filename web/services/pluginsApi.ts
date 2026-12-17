@@ -1333,6 +1333,7 @@ export interface GatewayHookStateDto {
   avgMillis: number;
   lastOutcome: string;
   lastBytes: number;
+  lastError?: string | null;
 }
 
 // ---- installed plugins -----------------------------------------------------

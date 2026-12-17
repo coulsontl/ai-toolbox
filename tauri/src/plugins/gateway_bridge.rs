@@ -135,6 +135,112 @@ pub struct PluginProviderEndpoint {
     pub models: Vec<PluginModelInfo>,
 }
 
+/// The options a provider plugin's auth loader returned for one signed-in
+/// account, as far as the gateway's URL resolution is concerned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginLoaderOptions {
+    pub base_url: String,
+    /// Whether the loader returns its own `fetch` that rewrites the target.
+    pub has_fetch: bool,
+}
+
+impl PluginLoaderOptions {
+    pub fn from_host_value(value: &Value) -> Self {
+        Self {
+            base_url: value
+                .get("baseURL")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            has_fetch: value
+                .get("fetch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Placeholder base used when a loader's own `fetch` rewrites the request
+/// target and neither the model nor the provider declares a static URL.
+pub const PLUGIN_LOADER_FETCH_PLACEHOLDER_BASE_URL: &str = "https://plugin.invalid";
+
+/// Resolve the final API base URL of one plugin provider request.
+///
+/// Mirrors Magpie's `pluginRequestBase`: the account loader's `baseURL` wins
+/// over the model's own `url`, then the provider's `api`. An Anthropic model
+/// whose own URL ends in `/v1` gets `/v1` appended to a bare loader base. A
+/// loader with its own `fetch` needs only a placeholder address because the
+/// plugin rewrites the target itself.
+/// Whether `url` is an absolute HTTP(S) URL the host can fetch directly.
+fn is_http_base_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// A static model/provider URL is taken as-is when it is HTTP(S), or when the
+/// plugin's own `fetch` handles a virtual scheme such as `agy://local`.
+fn resolve_static_base_url(
+    provider_id: &str,
+    url: &str,
+    loader: Option<&PluginLoaderOptions>,
+    signed_in: bool,
+) -> Result<String, String> {
+    if is_http_base_url(url) || loader.is_some_and(|options| options.has_fetch) {
+        return Ok(url.to_string());
+    }
+    if !signed_in {
+        return Err(format!(
+            "Plugin provider '{provider_id}' is not signed in and declares no static API base URL"
+        ));
+    }
+    Err(format!(
+        "Plugin provider '{provider_id}' declares non-HTTP base URL '{url}' without a plugin fetch handler"
+    ))
+}
+
+pub fn resolve_plugin_base_url(
+    provider_id: &str,
+    row_api: &str,
+    model_url: &str,
+    target_protocol: AiProtocol,
+    loader: Option<&PluginLoaderOptions>,
+    signed_in: bool,
+) -> Result<String, String> {
+    let model_url = model_url.trim().trim_end_matches('/');
+    let row_api = row_api.trim().trim_end_matches('/');
+    if let Some(loader_base) = loader
+        .map(|options| options.base_url.trim().trim_end_matches('/'))
+        .filter(|base_url| !base_url.is_empty())
+    {
+        let mut base_url = loader_base.to_string();
+        if target_protocol == AiProtocol::AnthropicMessages
+            && model_url.ends_with("/v1")
+            && !base_url.ends_with("/v1")
+        {
+            base_url.push_str("/v1");
+        }
+        return Ok(base_url);
+    }
+    if !model_url.is_empty() {
+        return resolve_static_base_url(provider_id, model_url, loader, signed_in);
+    }
+    if !row_api.is_empty() {
+        return resolve_static_base_url(provider_id, row_api, loader, signed_in);
+    }
+    if loader.is_some_and(|options| options.has_fetch) {
+        return Ok(PLUGIN_LOADER_FETCH_PLACEHOLDER_BASE_URL.to_string());
+    }
+    if !signed_in {
+        return Err(format!(
+            "Plugin provider '{provider_id}' is not signed in and declares no static API base URL"
+        ));
+    }
+    Err(format!(
+        "Plugin provider '{provider_id}' does not declare an API base URL"
+    ))
+}
+
 /// Ask the Bun host to capture the outbound HTTP request a provider plugin
 /// really sent. Both switches off means no capture at all.
 #[derive(Clone, Debug, Default)]
@@ -726,9 +832,202 @@ pub async fn resolve_plugin_provider_endpoint(
     requested_model: &str,
     fallback_protocol: AiProtocol,
 ) -> Result<PluginProviderEndpoint, String> {
+    resolve_plugin_provider_endpoint_for_account(
+        manager,
+        plugin_spec,
+        provider_id,
+        requested_model,
+        fallback_protocol,
+        None,
+    )
+    .await
+}
+
+/// Resolve one plugin provider endpoint for `account`, consulting the Bun
+/// host's `load` RPC for the account's `auth.loader()` options when needed.
+///
+/// The loader is asked only for a signed-in account, and only when the
+/// provider declares no static base URL, the host is already running, or the
+/// provider belongs to an installed, enabled plugin. Static unit-test rows
+/// seeded into the gateway cache have no installed record, so they never
+/// start Bun just to resolve a URL.
+pub async fn resolve_plugin_provider_endpoint_for_account(
+    manager: &PluginManagerState,
+    plugin_spec: Option<&str>,
+    provider_id: &str,
+    requested_model: &str,
+    fallback_protocol: AiProtocol,
+    account: Option<&str>,
+) -> Result<PluginProviderEndpoint, String> {
     let rows = list_plugin_provider_rows(manager, false).await?;
     let row = find_plugin_provider_row(&rows, plugin_spec, provider_id)?;
-    endpoint_from_row(row, requested_model, fallback_protocol)
+    let model = endpoint_model(row, requested_model);
+    let model_url = model.map(|model| model.url.as_str()).unwrap_or_default();
+    let static_base_url = static_base_url(row, model);
+    let (npm, target_protocol) = endpoint_npm_and_protocol(row, model, fallback_protocol);
+    let (loader_account, signed_in) = loader_account_for_provider(manager, &row.id, account);
+    let mut loader = None;
+    if let Some(loader_account) = loader_account {
+        let host = manager.host();
+        let should_load_options = static_base_url.is_empty()
+            || host.is_running().await
+            || has_enabled_installed_plugin(manager, &row.spec);
+        if should_load_options {
+            let proxy = manager.proxy_url().await.unwrap_or_default();
+            match host
+                .load_provider_options(json!({
+                    "provider": row.id,
+                    "account": loader_account,
+                    "proxy": proxy,
+                }))
+                .await
+            {
+                Ok(value) => loader = Some(PluginLoaderOptions::from_host_value(&value)),
+                Err(error) if static_base_url.is_empty() => {
+                    return Err(format!(
+                        "Failed to load plugin provider '{}' auth options: {error}",
+                        row.id
+                    ));
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Failed to load plugin provider '{}' auth options; using the static API base URL: {error}",
+                        row.id
+                    );
+                }
+            }
+        }
+    }
+    let base_url = resolve_plugin_base_url(
+        &row.id,
+        &row.api,
+        model_url,
+        target_protocol,
+        loader.as_ref(),
+        signed_in,
+    )?;
+    Ok(build_endpoint(row, model, base_url, npm, target_protocol))
+}
+
+/// Whether an installed, enabled plugin record provides `plugin_spec`.
+fn has_enabled_installed_plugin(manager: &PluginManagerState, plugin_spec: &str) -> bool {
+    let plugin_spec = plugin_spec.trim();
+    if plugin_spec.is_empty() {
+        return false;
+    }
+    store::list_installed_plugins(manager.db())
+        .map(|records| {
+            records
+                .iter()
+                .any(|record| record.spec == plugin_spec && record.enabled)
+        })
+        .unwrap_or(false)
+}
+
+/// Pick the enabled, signed-in account whose loader supplies the endpoint
+/// base URL. Only accounts selectable by the gateway count as signed in: a
+/// disabled account must never supply a base URL or trigger a loader RPC.
+fn loader_account_for_provider(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    requested_account: Option<&str>,
+) -> (Option<String>, bool) {
+    let enabled = enabled_accounts(manager, provider_id).unwrap_or_default();
+    if let Some(account) = requested_account
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+        .filter(|account| enabled.iter().any(|candidate| candidate == account))
+    {
+        return (Some(account.to_string()), true);
+    }
+    match enabled.first() {
+        Some(account) => (Some(account.clone()), true),
+        None => (None, false),
+    }
+}
+
+fn endpoint_model<'a>(
+    row: &'a PluginProviderRow,
+    requested_model: &str,
+) -> Option<&'a PluginModelInfo> {
+    // Exact public id first. `upstream_model_id` is the vendor's own id, so a
+    // second lookup by `api_id` must still find the model's own URL and npm
+    // instead of falling back to the channel defaults.
+    row.models
+        .iter()
+        .find(|model| model.id == requested_model)
+        .or_else(|| {
+            row.models
+                .iter()
+                .find(|model| !model.api_id.is_empty() && model.api_id == requested_model)
+        })
+}
+
+fn static_base_url(row: &PluginProviderRow, model: Option<&PluginModelInfo>) -> String {
+    // A model may be served on a different API base than its provider, and
+    // the host reports that as `model.url`.
+    model
+        .map(|model| model.url.trim())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| row.api.trim())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn endpoint_npm_and_protocol(
+    row: &PluginProviderRow,
+    model: Option<&PluginModelInfo>,
+    fallback_protocol: AiProtocol,
+) -> (String, AiProtocol) {
+    let npm = model
+        .map(|model| model.npm.clone())
+        .filter(|npm| !npm.trim().is_empty())
+        .unwrap_or_else(|| row.npm.clone());
+    let target_protocol = npm_to_ai_protocol(&npm).unwrap_or(fallback_protocol);
+    (npm, target_protocol)
+}
+
+fn build_endpoint(
+    row: &PluginProviderRow,
+    model: Option<&PluginModelInfo>,
+    base_url: String,
+    npm: String,
+    target_protocol: AiProtocol,
+) -> PluginProviderEndpoint {
+    // A model may be public under one id while the vendor serves it under
+    // another (`api.id`); the gateway must send the vendor's id upstream.
+    let upstream_model_id = model.and_then(|model| {
+        let api_id = model.api_id.trim();
+        (!api_id.is_empty() && api_id != model.id).then(|| api_id.to_string())
+    });
+    PluginProviderEndpoint {
+        provider_id: row.id.clone(),
+        plugin_spec: row.spec.clone(),
+        provider_name: row.name.clone(),
+        base_url,
+        npm,
+        target_protocol,
+        upstream_model_id,
+        models: row.models.clone(),
+    }
+}
+
+#[cfg(test)]
+fn endpoint_from_row(
+    row: &PluginProviderRow,
+    requested_model: &str,
+    fallback_protocol: AiProtocol,
+) -> Result<PluginProviderEndpoint, String> {
+    let model = endpoint_model(row, requested_model);
+    let base_url = static_base_url(row, model);
+    if base_url.is_empty() {
+        return Err(format!(
+            "Plugin provider '{}' does not declare an API base URL",
+            row.id
+        ));
+    }
+    let (npm, target_protocol) = endpoint_npm_and_protocol(row, model, fallback_protocol);
+    Ok(build_endpoint(row, model, base_url, npm, target_protocol))
 }
 
 /// Find one provider row. A non-empty plugin spec is authoritative: when that
@@ -754,60 +1053,6 @@ pub fn find_plugin_provider_row<'a>(
                 format!("Plugin provider '{provider_id}' is not offered by any installed plugin")
             }
         })
-}
-
-fn endpoint_from_row(
-    row: &PluginProviderRow,
-    requested_model: &str,
-    fallback_protocol: AiProtocol,
-) -> Result<PluginProviderEndpoint, String> {
-    // Exact public id first. `upstream_model_id` is the vendor's own id, so a
-    // second lookup by `api_id` must still find the model's own URL and npm
-    // instead of falling back to the channel defaults.
-    let model = row
-        .models
-        .iter()
-        .find(|model| model.id == requested_model)
-        .or_else(|| {
-            row.models
-                .iter()
-                .find(|model| !model.api_id.is_empty() && model.api_id == requested_model)
-        });
-    // A model may be served on a different API base than its provider, and
-    // the host reports that as `model.url`.
-    let base_url = model
-        .map(|model| model.url.trim())
-        .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| row.api.trim())
-        .trim_end_matches('/')
-        .to_string();
-    if base_url.is_empty() {
-        return Err(format!(
-            "Plugin provider '{}' does not declare an API base URL",
-            row.id
-        ));
-    }
-    let npm = model
-        .map(|model| model.npm.clone())
-        .filter(|npm| !npm.trim().is_empty())
-        .unwrap_or_else(|| row.npm.clone());
-    let target_protocol = npm_to_ai_protocol(&npm).unwrap_or(fallback_protocol);
-    // A model may be public under one id while the vendor serves it under
-    // another (`api.id`); the gateway must send the vendor's id upstream.
-    let upstream_model_id = model.and_then(|model| {
-        let api_id = model.api_id.trim();
-        (!api_id.is_empty() && api_id != model.id).then(|| api_id.to_string())
-    });
-    Ok(PluginProviderEndpoint {
-        provider_id: row.id.clone(),
-        plugin_spec: row.spec.clone(),
-        provider_name: row.name.clone(),
-        base_url,
-        npm,
-        target_protocol,
-        upstream_model_id,
-        models: row.models.clone(),
-    })
 }
 
 /// The models a coding CLI may be offered: chat-capable ones only, and for a
@@ -2383,5 +2628,482 @@ mod tests {
         assert_eq!(row.models[0].also, vec!["@ai-sdk/anthropic"]);
         assert_eq!(row.models[0].outputs, vec!["text"]);
         assert!(row.models[0].outputs_said);
+    }
+
+    #[test]
+    fn loader_base_url_wins_over_model_url_and_provider_api() {
+        let loader = PluginLoaderOptions {
+            base_url: "https://loader.example/v2/".to_string(),
+            has_fetch: false,
+        };
+        let base = resolve_plugin_base_url(
+            "demo",
+            "https://api.example/v1",
+            "https://model.example/v3",
+            AiProtocol::OpenAiChat,
+            Some(&loader),
+            true,
+        )
+        .unwrap();
+        assert_eq!(base, "https://loader.example/v2");
+
+        // An empty loader base falls through to the model's own URL.
+        let empty_loader = PluginLoaderOptions {
+            base_url: "  ".to_string(),
+            has_fetch: true,
+        };
+        assert_eq!(
+            resolve_plugin_base_url(
+                "demo",
+                "https://api.example/v1",
+                "https://model.example/v3/",
+                AiProtocol::OpenAiChat,
+                Some(&empty_loader),
+                true,
+            )
+            .unwrap(),
+            "https://model.example/v3"
+        );
+        // Then to the provider's API.
+        assert_eq!(
+            resolve_plugin_base_url(
+                "demo",
+                "https://api.example/v1/",
+                "",
+                AiProtocol::OpenAiChat,
+                Some(&empty_loader),
+                false,
+            )
+            .unwrap(),
+            "https://api.example/v1"
+        );
+        // With no static URL at all, a loader fetch receives a placeholder.
+        let fetch_only = PluginLoaderOptions {
+            base_url: String::new(),
+            has_fetch: true,
+        };
+        assert_eq!(
+            resolve_plugin_base_url(
+                "demo",
+                "",
+                "",
+                AiProtocol::OpenAiChat,
+                Some(&fetch_only),
+                true,
+            )
+            .unwrap(),
+            "https://plugin.invalid"
+        );
+    }
+
+    #[test]
+    fn anthropic_loader_base_gets_v1_when_the_model_url_does() {
+        let loader = PluginLoaderOptions {
+            base_url: "https://api.githubcopilot.com/".to_string(),
+            has_fetch: false,
+        };
+        assert_eq!(
+            resolve_plugin_base_url(
+                "github-copilot",
+                "",
+                "https://api.githubcopilot.com/v1/",
+                AiProtocol::AnthropicMessages,
+                Some(&loader),
+                true,
+            )
+            .unwrap(),
+            "https://api.githubcopilot.com/v1"
+        );
+        // An already versioned loader base is kept once.
+        let versioned = PluginLoaderOptions {
+            base_url: "https://api.githubcopilot.com/v1".to_string(),
+            has_fetch: false,
+        };
+        assert_eq!(
+            resolve_plugin_base_url(
+                "github-copilot",
+                "",
+                "https://api.githubcopilot.com/v1",
+                AiProtocol::AnthropicMessages,
+                Some(&versioned),
+                true,
+            )
+            .unwrap(),
+            "https://api.githubcopilot.com/v1"
+        );
+        // Other protocols and non-/v1 model URLs never gain the suffix.
+        assert_eq!(
+            resolve_plugin_base_url(
+                "demo",
+                "",
+                "https://vendor.example/v1",
+                AiProtocol::OpenAiChat,
+                Some(&loader),
+                true,
+            )
+            .unwrap(),
+            "https://api.githubcopilot.com"
+        );
+        assert_eq!(
+            resolve_plugin_base_url(
+                "demo",
+                "",
+                "https://vendor.example/v2",
+                AiProtocol::AnthropicMessages,
+                Some(&loader),
+                true,
+            )
+            .unwrap(),
+            "https://api.githubcopilot.com"
+        );
+    }
+
+    #[test]
+    fn empty_base_errors_distinguish_missing_sign_in() {
+        let error =
+            resolve_plugin_base_url("demo", "", "", AiProtocol::OpenAiChat, None, false)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            "Plugin provider 'demo' is not signed in and declares no static API base URL"
+        );
+
+        let loader = PluginLoaderOptions::default();
+        let error = resolve_plugin_base_url(
+            "demo",
+            "",
+            "",
+            AiProtocol::OpenAiChat,
+            Some(&loader),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Plugin provider 'demo' does not declare an API base URL"
+        );
+
+        let error =
+            resolve_plugin_base_url("demo", "", "", AiProtocol::OpenAiChat, None, true)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            "Plugin provider 'demo' does not declare an API base URL"
+        );
+    }
+
+    #[test]
+    fn non_http_model_url_requires_sign_in_or_custom_fetch() {
+        // Not signed in and no loaded options: report the missing sign-in
+        // instead of letting a virtual scheme fail later as a bad HTTP URL.
+        let error = resolve_plugin_base_url(
+            "agy",
+            "",
+            "agy://local",
+            AiProtocol::OpenAiChat,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Plugin provider 'agy' is not signed in and declares no static API base URL"
+        );
+
+        // A loaded plugin `fetch` handles the custom scheme itself.
+        let fetch_loader = PluginLoaderOptions {
+            base_url: String::new(),
+            has_fetch: true,
+        };
+        assert_eq!(
+            resolve_plugin_base_url(
+                "agy",
+                "",
+                "agy://local",
+                AiProtocol::OpenAiChat,
+                Some(&fetch_loader),
+                true,
+            )
+            .unwrap(),
+            "agy://local"
+        );
+
+        // Signed in without a plugin fetch cannot serve a non-HTTP scheme.
+        let no_fetch_loader = PluginLoaderOptions::default();
+        let error = resolve_plugin_base_url(
+            "agy",
+            "",
+            "agy://local",
+            AiProtocol::OpenAiChat,
+            Some(&no_fetch_loader),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Plugin provider 'agy' declares non-HTTP base URL 'agy://local' without a plugin fetch handler"
+        );
+
+        // A real loader base URL still wins over the model's custom scheme.
+        let http_loader = PluginLoaderOptions {
+            base_url: "https://real.example/v1".to_string(),
+            has_fetch: true,
+        };
+        assert_eq!(
+            resolve_plugin_base_url(
+                "agy",
+                "",
+                "agy://local",
+                AiProtocol::OpenAiChat,
+                Some(&http_loader),
+                true,
+            )
+            .unwrap(),
+            "https://real.example/v1"
+        );
+
+        // The provider `row_api` follows the same non-HTTP guard.
+        let error = resolve_plugin_base_url(
+            "agy",
+            "agy://local",
+            "",
+            AiProtocol::OpenAiChat,
+            Some(&no_fetch_loader),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Plugin provider 'agy' declares non-HTTP base URL 'agy://local' without a plugin fetch handler"
+        );
+    }
+
+    #[test]
+    fn loader_options_parse_the_host_load_reply() {
+        let options = PluginLoaderOptions::from_host_value(&json!({
+            "baseURL": "https://loader.example/v1",
+            "apiKey": "not-kept",
+            "headers": {"x-demo": "1"},
+            "fetch": true
+        }));
+        assert_eq!(options.base_url, "https://loader.example/v1");
+        assert!(options.has_fetch);
+
+        let empty = PluginLoaderOptions::from_host_value(&json!({"baseURL": "", "fetch": false}));
+        assert!(empty.base_url.is_empty());
+        assert!(!empty.has_fetch);
+    }
+
+    #[tokio::test]
+    async fn static_endpoint_resolution_does_not_start_bun_or_require_sign_in() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![PluginProviderRow {
+                id: "demo".to_string(),
+                spec: "demo-plugin".to_string(),
+                name: "Demo".to_string(),
+                api: "https://api.example".to_string(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                models: vec![PluginModelInfo {
+                    id: "model-a".to_string(),
+                    name: "Model A".to_string(),
+                    npm: "@ai-sdk/openai-compatible".to_string(),
+                    ..PluginModelInfo::default()
+                }],
+                ..PluginProviderRow::default()
+            }]);
+
+        let endpoint = resolve_plugin_provider_endpoint(
+            &manager,
+            None,
+            "demo",
+            "model-a",
+            AiProtocol::OpenAiChat,
+        )
+        .await
+        .expect("static endpoint");
+        assert_eq!(endpoint.base_url, "https://api.example");
+        assert_eq!(endpoint.target_protocol, AiProtocol::OpenAiChat);
+        assert!(!manager.host().is_running().await);
+    }
+
+    #[tokio::test]
+    async fn loader_only_provider_without_a_sign_in_reports_a_clear_error() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![PluginProviderRow {
+                id: "loader-only".to_string(),
+                spec: "loader-plugin".to_string(),
+                name: "Loader Only".to_string(),
+                api: String::new(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                models: vec![PluginModelInfo {
+                    id: "model-a".to_string(),
+                    name: "Model A".to_string(),
+                    ..PluginModelInfo::default()
+                }],
+                ..PluginProviderRow::default()
+            }]);
+
+        let error = resolve_plugin_provider_endpoint(
+            &manager,
+            None,
+            "loader-only",
+            "model-a",
+            AiProtocol::OpenAiChat,
+        )
+        .await
+        .expect_err("no account and no static base");
+        assert_eq!(
+            error,
+            "Plugin provider 'loader-only' is not signed in and declares no static API base URL"
+        );
+        assert!(!manager.host().is_running().await);
+    }
+
+    #[tokio::test]
+    async fn cold_start_static_provider_with_uninstalled_spec_stays_on_the_static_base() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            json!({
+                "demo": { "type": "api", "key": "secret-api-key" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![PluginProviderRow {
+                id: "demo".to_string(),
+                spec: "demo-plugin".to_string(),
+                name: "Demo".to_string(),
+                api: "https://api.example/".to_string(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                models: vec![PluginModelInfo {
+                    id: "model-a".to_string(),
+                    name: "Model A".to_string(),
+                    npm: "@ai-sdk/openai-compatible".to_string(),
+                    ..PluginModelInfo::default()
+                }],
+                ..PluginProviderRow::default()
+            }]);
+
+        // The account is signed in, but the provider only exists in the test
+        // cache: there is no installed, enabled plugin record, so resolving
+        // the endpoint must not wake the Bun host to ask `auth.loader()`.
+        let endpoint = resolve_plugin_provider_endpoint_for_account(
+            &manager,
+            None,
+            "demo",
+            "model-a",
+            AiProtocol::OpenAiChat,
+            Some("demo"),
+        )
+        .await
+        .expect("static endpoint");
+        assert_eq!(endpoint.base_url, "https://api.example");
+        assert!(!manager.host().is_running().await);
+    }
+
+    #[test]
+    fn only_enabled_installed_plugins_trigger_the_loader_rpc() {
+        use crate::plugins::types::InstalledPluginRecord;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        let record = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            spec: "demo-plugin".to_string(),
+            package_name: "demo-plugin".to_string(),
+            enabled: false,
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(manager.db(), &record).unwrap();
+        assert!(!has_enabled_installed_plugin(&manager, "demo-plugin"));
+        assert!(!has_enabled_installed_plugin(&manager, "  "));
+
+        store::upsert_installed_plugin(
+            manager.db(),
+            &InstalledPluginRecord {
+                enabled: true,
+                ..record
+            },
+        )
+        .unwrap();
+        assert!(has_enabled_installed_plugin(&manager, "demo-plugin"));
+        assert!(!has_enabled_installed_plugin(&manager, "other-plugin"));
+    }
+
+    #[tokio::test]
+    async fn disabled_accounts_never_supply_a_loader_base_url() {
+        use crate::plugins::types::PluginAccountMetaRecord;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, root.path().to_path_buf());
+        manager.paths().ensure_dirs().unwrap();
+        std::fs::write(
+            manager.paths().auth_path(),
+            json!({
+                "loader-only": { "type": "api", "key": "secret-api-key" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        store::upsert_account_meta(
+            manager.db(),
+            &PluginAccountMetaRecord {
+                id: "loader-only".to_string(),
+                plugin_id: "loader-plugin".to_string(),
+                provider_id: "loader-only".to_string(),
+                enabled: false,
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![PluginProviderRow {
+                id: "loader-only".to_string(),
+                spec: "loader-plugin".to_string(),
+                name: "Loader Only".to_string(),
+                api: String::new(),
+                npm: "@ai-sdk/openai-compatible".to_string(),
+                models: vec![PluginModelInfo {
+                    id: "model-a".to_string(),
+                    name: "Model A".to_string(),
+                    ..PluginModelInfo::default()
+                }],
+                ..PluginProviderRow::default()
+            }]);
+
+        let (account, signed_in) =
+            loader_account_for_provider(&manager, "loader-only", Some("loader-only"));
+        assert_eq!(account, None);
+        assert!(!signed_in);
+
+        let error = resolve_plugin_provider_endpoint_for_account(
+            &manager,
+            None,
+            "loader-only",
+            "model-a",
+            AiProtocol::OpenAiChat,
+            Some("loader-only"),
+        )
+        .await
+        .expect_err("disabled accounts are not signed in");
+        assert!(error.contains("not signed in"), "{error}");
+        assert!(!manager.host().is_running().await);
     }
 }

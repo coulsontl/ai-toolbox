@@ -297,9 +297,10 @@ pub struct PackageInspection {
 }
 
 impl PackageInspection {
-    /// A package that only contributes UI (pages/panels/tabs/readers): no
-    /// provider entry, no middleware, no asynchronous gateway hooks, and no
-    /// page declaring a local service, so installing it must not start Bun.
+    /// A package that only contributes UI (pages/panels/tabs/readers) or a
+    /// privacy-model launcher: no provider entry, no middleware, no
+    /// asynchronous gateway hooks, and no page declaring a local service, so
+    /// installing it must not start Bun.
     pub fn is_page_only(&self) -> bool {
         let has_ui = !self.pages.is_empty()
             || !self.panels.is_empty()
@@ -307,6 +308,7 @@ impl PackageInspection {
             || !self.gateway_widgets.is_empty()
             || !self.readers.is_empty()
             || !self.tasks.is_empty()
+            || self.contributions.has_privacy_models
             || self
                 .tray
                 .as_ref()
@@ -497,15 +499,17 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         // Agent-only packages never need Bun; a package that also serves a
         // provider or middleware keeps that kind and still exposes the agent.
         (false, false, false) if contributions.has_agent => PluginKind::Agent,
-        // Tabs, readers, tray menus and scheduled tasks are host extensions.
-        // A package that also declares a Magpie page or panel is still an
-        // Extension: the tab UI wins, and the page keeps working beside it.
+        // Tabs, readers, tray menus, scheduled tasks and privacy-model
+        // launchers are host extensions. A package that also declares a
+        // Magpie page or panel is still an Extension: the tab UI wins, and
+        // the page keeps working beside it.
         (false, false, false)
             if !tabs.is_empty()
                 || !gateway_widgets.is_empty()
                 || !readers.is_empty()
                 || has_tray
-                || !tasks.is_empty() =>
+                || !tasks.is_empty()
+                || contributions.has_privacy_models =>
         {
             PluginKind::Extension
         }
@@ -3642,6 +3646,84 @@ mod tests {
                 args: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn privacy_models_only_packages_are_extensions_and_never_need_bun() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("magpie-privacy-cn");
+        write_package(
+            &dir,
+            r#"{
+                "name": "magpie-privacy-cn",
+                "version": "1.0.0",
+                "magpie": {
+                    "privacyModels": { "command": "bin/detect", "args": ["--quiet"] }
+                }
+            }"#,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.is_page_only());
+        assert!(inspection.contributions.has_privacy_models);
+        assert_eq!(
+            inspection.contributions.privacy_models,
+            Some(PluginPrivacyModelsLauncher {
+                command: "bin/detect".to_string(),
+                args: vec!["--quiet".to_string()],
+            })
+        );
+        assert!(inspection.contributions.unsupported_features.is_empty());
+
+        let record = record_from_inspection(
+            "magpie-privacy-cn".to_string(),
+            "magpie-privacy-cn".to_string(),
+            "local",
+            None,
+            dir.to_string_lossy().to_string(),
+            inspection,
+        );
+        assert_eq!(record.kind, PluginKind::Extension);
+        assert!(record.is_page_only());
+    }
+
+    #[test]
+    fn invalid_privacy_models_only_packages_stay_unknown() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Per the existing contract an empty object is not a declaration.
+        let empty = root.path().join("privacy-empty");
+        write_package(
+            &empty,
+            r#"{"name":"privacy-empty","magpie":{"privacyModels":{}}}"#,
+        );
+        let inspection = inspect_installed_package(&empty).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Unknown);
+        assert!(inspection.contributions.unsupported_features.is_empty());
+
+        // Non-empty but unparseable declarations keep the named hint.
+        for (name, privacy_models) in [
+            ("privacy-array", r#"["x"]"#),
+            ("privacy-missing-command", r#"{"args":["--quiet"]}"#),
+        ] {
+            let dir = root.path().join(name);
+            write_package(
+                &dir,
+                &format!(
+                    r#"{{"name":"{name}","magpie":{{"privacyModels":{privacy_models}}}}}"#
+                ),
+            );
+            let inspection = inspect_installed_package(&dir).unwrap();
+            assert_eq!(inspection.kind, PluginKind::Unknown, "{name}");
+            assert_eq!(
+                inspection.contributions.unsupported_features,
+                vec!["privacyModels"],
+                "{name}"
+            );
+            let error = unknown_plugin_error(name, &inspection);
+            assert!(error.contains("privacyModels"), "{name}: {error}");
+        }
     }
 
     #[test]

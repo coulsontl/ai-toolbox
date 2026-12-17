@@ -66,6 +66,10 @@ const LOG_CAPACITY: usize = 500;
 /// restarts the process. The cap keeps one never-ending stream from wedging
 /// every later install/enable operation.
 const GRACEFUL_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Unique suffix source for the plugin host's models.dev snapshot files.
+static MODELS_DEV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// File name the host's `modelsDevPath` points at under the plugin cache dir.
+const MODELS_DEV_SNAPSHOT_FILE_NAME: &str = "models-dev.json";
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,6 +311,34 @@ impl HostInner {
     }
 }
 
+/// Atomically write the plugin host's models.dev snapshot into `path`.
+fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(MODELS_DEV_SNAPSHOT_FILE_NAME);
+    let unique = MODELS_DEV_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        "{file_name}.{}.{unique}.tmp",
+        std::process::id()
+    ));
+    let content = serde_json::to_string(payload)
+        .map_err(|error| format!("Failed to serialize models.dev snapshot: {error}"))?;
+    if let Err(error) = std::fs::write(&tmp_path, content) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write {}: {error}", tmp_path.display()));
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 /// The plugin provider host.
 pub struct BunHost {
     db: SqliteDbState,
@@ -507,6 +539,12 @@ impl BunHost {
         {
             log::debug!("gateway hook run could not be closed: {error}");
         }
+    }
+
+    /// Whether the plugin host process is currently alive. Checking this
+    /// never starts Bun.
+    pub async fn is_running(&self) -> bool {
+        self.is_process_running().await
     }
 
     /// Hook diagnostics from an already running host. Opening Settings must
@@ -780,10 +818,57 @@ impl BunHost {
             .map(|(items, _)| items)
     }
 
+    /// The `modelsDevPath` the host should read the models.dev catalog from.
+    ///
+    /// The app-data cache maintained by `free_models` wins while it exists so
+    /// catalog refreshes reach the host without a restart. Before that file is
+    /// written (first isolated start or tests), an atomic snapshot of the
+    /// effective catalog is seeded under the plugin cache directory.
+    fn resolve_models_dev_path(&self) -> String {
+        self.resolve_models_dev_path_with_cache(
+            crate::coding::open_code::free_models::get_models_cache_path(),
+        )
+    }
+
+    /// Resolve the `modelsDevPath` against an explicit app-data cache path.
+    ///
+    /// Tests pass `None` or a temporary file so they do not depend on the
+    /// process-wide `free_models` cache directory.
+    fn resolve_models_dev_path_with_cache(&self, cache_path: Option<PathBuf>) -> String {
+        if let Some(cache_path) = cache_path.filter(|path| path.is_file()) {
+            return cache_path.to_string_lossy().to_string();
+        }
+        let snapshot_path = self
+            .paths
+            .root()
+            .join("cache")
+            .join(MODELS_DEV_SNAPSHOT_FILE_NAME);
+        if snapshot_path.is_file() {
+            return snapshot_path.to_string_lossy().to_string();
+        }
+        let Some(catalog) =
+            crate::coding::open_code::free_models::load_effective_models_dev_catalog()
+        else {
+            log::warn!("No models.dev catalog is available; the plugin host will run without one");
+            return String::new();
+        };
+        let payload = json!({ "providers": catalog.providers });
+        match write_models_dev_snapshot(&snapshot_path, &payload) {
+            Ok(()) => snapshot_path.to_string_lossy().to_string(),
+            Err(error) => {
+                log::warn!(
+                    "Failed to write the plugin host models.dev snapshot to {}: {error}",
+                    snapshot_path.display()
+                );
+                String::new()
+            }
+        }
+    }
+
     fn init_params(&self, pi_path: &PathBuf, items: Vec<Value>, options: Value) -> Value {
         json!({
             "authPath": self.paths.auth_path().to_string_lossy(),
-            "modelsDevPath": "",
+            "modelsDevPath": self.resolve_models_dev_path(),
             "piPath": pi_path.to_string_lossy(),
             "directory": self.paths.packages_dir().to_string_lossy(),
             "config": {},
@@ -1221,6 +1306,12 @@ impl BunHost {
 
     pub async fn providers(&self, params: Value) -> Result<Value, String> {
         self.call("providers", params).await
+    }
+
+    /// Ask the host for one account's `auth.loader()` options (`baseURL`,
+    /// `apiKey`, `headers` and whether it supplies a custom `fetch`).
+    pub async fn load_provider_options(&self, params: Value) -> Result<Value, String> {
+        self.call("load", params).await
     }
 
     pub async fn login_prompt(&self, params: Value) -> Result<Value, String> {
@@ -2310,6 +2401,87 @@ mod tests {
         let states = host.gateway_states().await.unwrap();
         assert_eq!(states, json!({}));
         assert!(!host.status().await.running);
+    }
+
+    #[test]
+    fn resolve_models_dev_path_seeds_a_readable_catalog() {
+        let (_root, host) = test_host();
+        let path = host.resolve_models_dev_path_with_cache(None);
+        assert!(!path.is_empty(), "models.dev path should be seeded");
+        let snapshot = host
+            .paths
+            .root()
+            .join("cache")
+            .join(MODELS_DEV_SNAPSHOT_FILE_NAME);
+        assert_eq!(std::path::PathBuf::from(&path), snapshot);
+
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read snapshot"))
+                .expect("snapshot is valid JSON");
+        let providers = value.get("providers").unwrap_or(&value);
+        let copilot = providers
+            .get("github-copilot")
+            .expect("github-copilot provider");
+        assert!(copilot
+            .get("api")
+            .and_then(Value::as_str)
+            .is_some_and(|api| !api.is_empty()));
+        assert!(copilot
+            .get("npm")
+            .and_then(Value::as_str)
+            .is_some_and(|npm| !npm.is_empty()));
+        assert!(copilot
+            .get("models")
+            .and_then(Value::as_object)
+            .is_some_and(|models| !models.is_empty()));
+
+        let params = host.init_params(&PathBuf::from("pi.js"), Vec::new(), json!({}));
+        let effective_path = params["modelsDevPath"]
+            .as_str()
+            .expect("init params carry a models.dev path");
+        assert!(
+            std::path::Path::new(effective_path).is_file(),
+            "modelsDevPath must point at an existing file"
+        );
+    }
+
+    #[test]
+    fn resolve_models_dev_path_reuses_an_existing_snapshot() {
+        let (_root, host) = test_host();
+        let snapshot = host
+            .paths
+            .root()
+            .join("cache")
+            .join(MODELS_DEV_SNAPSHOT_FILE_NAME);
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        let sentinel = r#"{"providers":{"demo":{"api":"https://demo.example","npm":"@ai-sdk/openai-compatible","models":{"m":{}}}}}"#;
+        std::fs::write(&snapshot, sentinel).unwrap();
+
+        let path = host.resolve_models_dev_path_with_cache(None);
+        assert_eq!(std::path::PathBuf::from(&path), snapshot);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn resolve_models_dev_path_prefers_an_existing_app_data_cache() {
+        let (root, host) = test_host();
+        let cache_path = root.path().join("app-data").join("models.json");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&cache_path, r#"{"providers":{}}"#).unwrap();
+
+        let path = host.resolve_models_dev_path_with_cache(Some(cache_path.clone()));
+        assert_eq!(std::path::PathBuf::from(path), cache_path);
+
+        // A configured cache path whose file is not written yet still falls
+        // back to the seeded snapshot.
+        let missing = root.path().join("app-data").join("missing.json");
+        let snapshot = host
+            .paths
+            .root()
+            .join("cache")
+            .join(MODELS_DEV_SNAPSHOT_FILE_NAME);
+        let path = host.resolve_models_dev_path_with_cache(Some(missing));
+        assert_eq!(std::path::PathBuf::from(path), snapshot);
     }
 
     #[test]

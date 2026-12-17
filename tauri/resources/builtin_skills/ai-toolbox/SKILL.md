@@ -152,7 +152,7 @@ aitoolbox catalog status                 # 当前 models.dev 目录来源/时间
 aitoolbox catalog sync                   # 同步最新 models.dev 目录并热刷新预设索引（L1）
 ```
 
-安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；这是明确提示，不是静默失效。扩展插件的网关首页组件 `aiToolbox.gatewayWidgets[]` 已接入（记录在 `contributions.hasGatewayWidgets`），供网关首页自定义画布展示。开发细节见 `references/plugins.md`。
+安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；只声明合法 `magpie.privacyModels` launcher（无 provider / middleware / hooks / agent 入口）的包归类为扩展插件（`PluginKind::Extension`），安装不启动 Bun。这是明确提示，不是静默失效。扩展插件的网关首页组件 `aiToolbox.gatewayWidgets[]` 已接入（记录在 `contributions.hasGatewayWidgets`），供网关首页自定义画布展示。开发细节见 `references/plugins.md`。
 
 ## 3. 常用操作
 
