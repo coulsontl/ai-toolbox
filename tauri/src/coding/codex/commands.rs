@@ -932,12 +932,13 @@ pub(crate) fn get_codex_provider_from_sqlite(
     })
 }
 
-/// Launch Codex CLI with a temporary provider profile.
+/// Launch Codex CLI for one provider via in-memory `-c` overrides.
 ///
-/// Side-channel launch, not an apply: writes a throwaway
-/// `$CODEX_HOME/aitb-launch-*.config.toml`, runs `codex --profile ...`, and
-/// deletes the file when the CLI exits. The live `config.toml` / `auth.json`
-/// and `is_applied` are never touched.
+/// Side-channel launch, not an apply: reads the live `config.toml` only to
+/// neutralize leftover keys, then runs `codex -c ...` with the provider's
+/// settings pinned in process memory and (when a managed key exists) the API
+/// key passed via `AI_TOOLBOX_CODEX_API_KEY`. The live `config.toml`,
+/// `auth.json` and `is_applied` are never touched.
 #[ai_toolbox_rpc_macros::command]
 pub async fn launch_codex_provider_cli(
     state: crate::host::State<'_, SqliteDbState>,
@@ -986,6 +987,7 @@ pub async fn launch_codex_provider_cli(
         resolved_cwd.as_deref(),
         terminal.as_deref(),
     )
+    .await
 }
 
 fn put_codex_provider_to_sqlite(
@@ -2105,7 +2107,7 @@ fn remove_codex_experimental_bearer_token(config_toml: &str) -> Result<String, S
 /// `Auto` is the absence of the stored key, so pre-existing providers are
 /// unaffected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequiresOpenaiAuthMode {
+pub(super) enum RequiresOpenaiAuthMode {
     Auto,
     Keep,
     Strip,
@@ -2139,7 +2141,7 @@ fn normalize_codex_requires_openai_auth_mode(value: Option<&Value>) -> RequiresO
     }
 }
 
-fn resolve_codex_requires_openai_auth_mode(
+pub(super) fn resolve_codex_requires_openai_auth_mode(
     settings_object: &serde_json::Map<String, serde_json::Value>,
 ) -> RequiresOpenaiAuthMode {
     normalize_codex_requires_openai_auth_mode(

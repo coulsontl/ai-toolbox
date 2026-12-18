@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
+use std::io::Write;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::process::Stdio;
@@ -37,6 +39,16 @@ pub struct CliLaunchSpec {
     /// Provider id sanitized for use in temp file names.
     pub safe_id: String,
     pub preferred_terminal: Option<String>,
+    /// Extra variables set only inside the Windows `.bat` (e.g. Codex `-c`
+    /// override values referenced from `windows_args`). They are declared
+    /// inside the `setlocal` block so they never leak into the surrounding
+    /// `cmd /K` session.
+    pub batch_vars: Vec<(String, String)>,
+    /// Pre-rendered argument tokens for the Windows `.bat` command line. When
+    /// set, the `.bat` uses these tokens verbatim instead of `args` so it can
+    /// reference `%VAR%` placeholders populated from `batch_vars`. Other
+    /// launchers (Git Bash / WSL / macOS / Linux) always use `args`.
+    pub windows_args: Option<Vec<String>>,
 }
 
 /// Validate and normalize a user-selected working directory for CLI launch.
@@ -239,9 +251,21 @@ fn unix_cd_line(cwd: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "windows")]
 fn random_temp_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Short per-launch suffix (12 hex chars) so two launches of the same
+/// provider in the same process never overwrite or delete each other's temp
+/// scripts.
+fn launch_temp_suffix() -> String {
+    random_temp_suffix()[..12].to_string()
+}
+
+/// Build a unique temp launcher script file name:
+/// `{prefix}_{safe_id}_{pid}_{suffix}.{extension}`.
+fn unique_launch_script_name(prefix: &str, safe_id: &str, pid: u32, extension: &str) -> String {
+    format!("{prefix}_{safe_id}_{pid}_{}.{extension}", launch_temp_suffix())
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +274,7 @@ fn random_temp_suffix() -> String {
 
 /// Escape text that is inserted into a batch file **outside** double quotes.
 /// Carets are needed for the command separators and redirection operators.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn escape_windows_batch_value(value: &str) -> String {
     value
         .replace('^', "^^")
@@ -373,9 +397,18 @@ fn batch_set_lines(env: &[(String, String)]) -> String {
         .join("\r\n")
 }
 
-#[cfg(target_os = "windows")]
-fn batch_command_line(program: &str, args: &[String]) -> String {
-    let line = unix_command_line(program, args, quote_for_batch);
+#[cfg(any(target_os = "windows", test))]
+fn batch_command_line(program: &str, spec: &CliLaunchSpec) -> String {
+    let line = if let Some(windows_args) = &spec.windows_args {
+        // `windows_args` are pre-rendered batch tokens (e.g. `-c`,
+        // `"%AI_TOOLBOX_CODEX_C0%"`) that must be written verbatim so cmd
+        // expands the referenced variables.
+        let mut parts = vec![quote_for_batch(program)];
+        parts.extend(windows_args.iter().cloned());
+        parts.join(" ")
+    } else {
+        unix_command_line(program, &spec.args, quote_for_batch)
+    };
     if is_windows_batch_script_path(program) {
         format!("call {line}")
     } else {
@@ -383,16 +416,35 @@ fn batch_command_line(program: &str, args: &[String]) -> String {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn launch_local_windows(spec: &CliLaunchSpec) -> Result<(), String> {
-    let temp_dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let bat_file = temp_dir.join(format!("ai_toolbox_cli_{}_{pid}.bat", spec.safe_id));
+/// Build the Windows `.bat` content for a local launch.
+///
+/// `setlocal DisableDelayedExpansion` wraps the `set` lines and the CLI
+/// invocation so secrets/override variables (e.g. `AI_TOOLBOX_CODEX_API_KEY`
+/// and `AI_TOOLBOX_CODEX_C*`) never leak into the surrounding `cmd /K`
+/// session and values containing `!` survive on machines with delayed
+/// expansion enabled. `endlocal` runs in the cleanup block so both the normal
+/// path and a failed `pushd` restore the caller's environment.
+#[cfg(any(target_os = "windows", test))]
+fn build_local_windows_batch_content(spec: &CliLaunchSpec) -> Result<String, String> {
+    if let Some((key, _)) = spec
+        .env
+        .iter()
+        .find(|(_, value)| value.contains(['"', '\r', '\n']))
+    {
+        return Err(format!(
+            "环境变量 {key} 的值包含 Windows 批处理无法安全传递的字符（\" 或换行），已拒绝启动；请先「应用」该供应商或更换 API Key 后再启动 CLI"
+        ));
+    }
 
-    let setup_lines = if spec.env.is_empty() {
-        String::new()
+    let mut variables = spec.env.clone();
+    variables.extend(spec.batch_vars.iter().cloned());
+    let setup_lines = if variables.is_empty() {
+        "setlocal DisableDelayedExpansion\r\n".to_string()
     } else {
-        format!("{}\r\n", batch_set_lines(&spec.env))
+        format!(
+            "setlocal DisableDelayedExpansion\r\n{}\r\n",
+            batch_set_lines(&variables)
+        )
     };
     let delete_lines = spec
         .cleanup_paths
@@ -404,18 +456,33 @@ fn launch_local_windows(spec: &CliLaunchSpec) -> Result<(), String> {
             )
         })
         .collect::<String>();
-    let command_line = batch_command_line(&spec.program, &spec.args);
+    let command_line = batch_command_line(&spec.program, spec);
     let launch_lines = format!(
         "echo {banner}\r\n{command_line}\r\n",
         banner = escape_windows_batch_value(&spec.banner),
     );
+    let cleanup_lines = format!("endlocal\r\n{delete_lines}");
 
-    let content = build_windows_batch_script(
+    Ok(build_windows_batch_script(
         &setup_lines,
         spec.cwd.as_deref(),
         &launch_lines,
-        &delete_lines,
-    );
+        &cleanup_lines,
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn launch_local_windows(spec: &CliLaunchSpec) -> Result<(), String> {
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let bat_file = temp_dir.join(unique_launch_script_name(
+        "ai_toolbox_cli",
+        &spec.safe_id,
+        pid,
+        "bat",
+    ));
+
+    let content = build_local_windows_batch_content(spec)?;
 
     fs::write(&bat_file, content).map_err(|e| format!("Failed to write batch launcher: {e}"))?;
 
@@ -433,7 +500,7 @@ fn launch_local_windows(spec: &CliLaunchSpec) -> Result<(), String> {
     fall_back_to_cmd_on_failure(result, spec.preferred_terminal.as_deref(), &bat_file)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn windows_terminal_start_args(
     preferred_terminal: Option<&str>,
     bat_path: &str,
@@ -445,7 +512,9 @@ fn windows_terminal_start_args(
                 "powershell".to_string(),
                 "-NoExit".to_string(),
                 "-Command".to_string(),
-                format!("& '{bat}'"),
+                // Single-quoted PowerShell strings escape `'` by doubling it;
+                // user profile paths may contain an apostrophe (e.g. O'Neil).
+                format!("& '{}'", bat_path.replace('\'', "''")),
             ],
             "PowerShell",
         ),
@@ -637,7 +706,12 @@ fn launch_git_bash_terminal(
         })
         .unwrap_or_default();
 
-    let script_file = temp_dir.join(format!("ai_toolbox_cli_{}_{pid}.sh", spec.safe_id));
+    let script_file = temp_dir.join(unique_launch_script_name(
+        "ai_toolbox_cli",
+        &spec.safe_id,
+        pid,
+        "sh",
+    ));
     let cleanup_paths = unix_cleanup_paths(spec, &script_file);
     let script = build_unix_session_script(
         &command_line,
@@ -659,11 +733,58 @@ fn launch_git_bash_terminal(
     )
 }
 
+/// Write a launch script inside a WSL distro with mode `0700`.
+///
+/// The inner script may `export` `AI_TOOLBOX_CODEX_API_KEY`, and `/tmp` is
+/// world-listable; writing through `wsl sh -c` with `umask 077` and an
+/// explicit `chmod 700` keeps other distro users from reading it.
+#[cfg(target_os = "windows")]
+fn write_wsl_launch_script(distro: &str, linux_path: &str, content: &str) -> Result<(), String> {
+    let mut child = Command::new("wsl")
+        .args([
+            "-d",
+            distro,
+            "--exec",
+            "sh",
+            "-c",
+            "umask 077 && cat > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+            linux_path,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("Failed to create WSL launch script: {error}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open WSL launch script stdin".to_string())?;
+    if let Err(error) = stdin.write_all(content.as_bytes()) {
+        let _ = child.kill();
+        return Err(format!("Failed to write WSL launch script: {error}"));
+    }
+    drop(stdin);
+
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("Failed to finish WSL launch script write: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Failed to write WSL launch script: {stderr}"));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn launch_wsl_windows(distro: &str, spec: &CliLaunchSpec) -> Result<(), String> {
     let pid = std::process::id();
-    let suffix = random_temp_suffix();
-    let linux_script = format!("/tmp/ai_toolbox_cli_{}_{pid}_{suffix}.sh", spec.safe_id);
+    let linux_script = format!(
+        "/tmp/{}",
+        unique_launch_script_name("ai_toolbox_cli", &spec.safe_id, pid, "sh")
+    );
 
     let command_line = unix_command_line(&spec.program, &spec.args, shell_single_quote);
     let env_lines = unix_export_lines(&spec.env);
@@ -682,14 +803,15 @@ fn launch_wsl_windows(distro: &str, spec: &CliLaunchSpec) -> Result<(), String> 
         &cleanup_paths,
     );
 
-    let unc_script = PathBuf::from(format!(
-        r"\\wsl.localhost\{}\tmp\ai_toolbox_cli_{}_{pid}_{suffix}.sh",
-        distro, spec.safe_id
-    ));
-    fs::write(&unc_script, &script).map_err(|e| format!("Failed to write WSL launch script: {e}"))?;
+    write_wsl_launch_script(distro, &linux_script, &script)?;
 
     let temp_dir = std::env::temp_dir();
-    let bat_file = temp_dir.join(format!("ai_toolbox_cli_wsl_{}_{pid}.bat", spec.safe_id));
+    let bat_file = temp_dir.join(unique_launch_script_name(
+        "ai_toolbox_cli_wsl",
+        &spec.safe_id,
+        pid,
+        "bat",
+    ));
     let content = format!(
         "{preamble}\
 wsl -d {distro} --exec bash {script}\r\n\
@@ -725,10 +847,11 @@ del \"%~f0\" >nul 2>&1\r\n",
 
 #[cfg(target_os = "macos")]
 fn launch_local_macos(spec: &CliLaunchSpec) -> Result<(), String> {
-    let script_file = std::env::temp_dir().join(format!(
-        "ai_toolbox_cli_{}_{}.sh",
-        spec.safe_id,
-        std::process::id()
+    let script_file = std::env::temp_dir().join(unique_launch_script_name(
+        "ai_toolbox_cli",
+        &spec.safe_id,
+        std::process::id(),
+        "sh",
     ));
     let command_line = unix_command_line(&spec.program, &spec.args, shell_single_quote);
     let cleanup_paths = unix_cleanup_paths(spec, &script_file);
@@ -743,7 +866,8 @@ fn launch_local_macos(spec: &CliLaunchSpec) -> Result<(), String> {
     fs::write(&script_file, &script).map_err(|e| format!("Failed to write launch script: {e}"))?;
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script_file, fs::Permissions::from_mode(0o755))
+        // The script may export AI_TOOLBOX_CODEX_API_KEY; keep it owner-only.
+        fs::set_permissions(&script_file, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("Failed to set script permissions: {e}"))?;
     }
 
@@ -784,10 +908,11 @@ fn applescript_string_literal(value: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn launch_local_linux(spec: &CliLaunchSpec) -> Result<(), String> {
-    let script_file = std::env::temp_dir().join(format!(
-        "ai_toolbox_cli_{}_{}.sh",
-        spec.safe_id,
-        std::process::id()
+    let script_file = std::env::temp_dir().join(unique_launch_script_name(
+        "ai_toolbox_cli",
+        &spec.safe_id,
+        std::process::id(),
+        "sh",
     ));
     let command_line = unix_command_line(&spec.program, &spec.args, shell_single_quote);
     let cleanup_paths = unix_cleanup_paths(spec, &script_file);
@@ -802,7 +927,8 @@ fn launch_local_linux(spec: &CliLaunchSpec) -> Result<(), String> {
     fs::write(&script_file, &script).map_err(|e| format!("Failed to write launch script: {e}"))?;
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script_file, fs::Permissions::from_mode(0o755))
+        // The script may export AI_TOOLBOX_CODEX_API_KEY; keep it owner-only.
+        fs::set_permissions(&script_file, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("Failed to set script permissions: {e}"))?;
     }
 
@@ -837,11 +963,13 @@ fn launch_local_linux(spec: &CliLaunchSpec) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        batch_set_lines, build_windows_batch_script, escape_windows_batch_quoted_value,
-        is_windows_batch_script_path, quote_for_batch, resolve_bash_program, shell_single_quote,
-        windows_batch_preamble, windows_path_to_msys_path,
+        batch_set_lines, build_local_windows_batch_content, build_windows_batch_script,
+        escape_windows_batch_quoted_value, is_windows_batch_script_path, quote_for_batch,
+        resolve_bash_program, shell_single_quote, unique_launch_script_name,
+        windows_batch_preamble, windows_path_to_msys_path, windows_terminal_start_args,
+        CliLaunchSpec,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn detects_windows_batch_cli_shims() {
@@ -953,5 +1081,143 @@ mod tests {
         assert!(failed_label < cleanup_label);
         assert!(cleanup_label < script.find("del \"C:\\Temp\\a.json\"").unwrap());
         assert!(script.ends_with("del \"%~f0\" >nul 2>&1\r\n"));
+    }
+
+    #[test]
+    fn launch_script_names_include_a_unique_random_suffix() {
+        let first = unique_launch_script_name("ai_toolbox_cli", "provider-a", 4242, "bat");
+        let second = unique_launch_script_name("ai_toolbox_cli", "provider-a", 4242, "bat");
+        assert_ne!(first, second);
+        assert!(first.starts_with("ai_toolbox_cli_provider-a_4242_"));
+        assert!(first.ends_with(".bat"));
+        // 12 hex chars before the extension.
+        let suffix = first
+            .strip_prefix("ai_toolbox_cli_provider-a_4242_")
+            .and_then(|rest| rest.strip_suffix(".bat"))
+            .unwrap();
+        assert_eq!(suffix.len(), 12);
+        assert!(suffix.chars().all(|ch| ch.is_ascii_hexdigit()));
+
+        let wsl = unique_launch_script_name("ai_toolbox_cli_wsl", "provider-a", 4242, "bat");
+        assert!(wsl.starts_with("ai_toolbox_cli_wsl_provider-a_4242_"));
+        assert!(wsl.ends_with(".bat"));
+        assert_ne!(wsl, first);
+    }
+
+    #[test]
+    fn local_windows_batch_wraps_env_in_setlocal_and_injects_batch_vars() {
+        let overrides = [
+            "model_provider='custom'".to_string(),
+            "model_providers.custom={base_url='https://relay.example/v1'}&more".to_string(),
+        ];
+        let spec = CliLaunchSpec {
+            program: r"C:\Program Files\Codex\codex.cmd".to_string(),
+            args: vec!["-c".to_string(), overrides[0].clone()],
+            env: vec![
+                ("CODEX_HOME".to_string(), r"C:\Users\me\.codex".to_string()),
+                (
+                    "AI_TOOLBOX_CODEX_API_KEY".to_string(),
+                    "sk-test".to_string(),
+                ),
+            ],
+            cwd: None,
+            cleanup_paths: vec![PathBuf::from(r"C:\Temp\aitb-codex-catalog-a.json")],
+            banner: "Using temporary Codex overrides".to_string(),
+            safe_id: "provider-a".to_string(),
+            preferred_terminal: None,
+            batch_vars: vec![
+                ("AI_TOOLBOX_CODEX_C0".to_string(), overrides[0].clone()),
+                ("AI_TOOLBOX_CODEX_C1".to_string(), overrides[1].clone()),
+            ],
+            windows_args: Some(vec![
+                "-c".to_string(),
+                "\"%AI_TOOLBOX_CODEX_C0%\"".to_string(),
+                "-c".to_string(),
+                "\"%AI_TOOLBOX_CODEX_C1%\"".to_string(),
+                "--dangerously-bypass-approvals-and-sandbox".to_string(),
+            ]),
+        };
+
+        let content = build_local_windows_batch_content(&spec).unwrap();
+
+        assert!(content.starts_with(
+            "@chcp 65001>nul\r\n@echo off\r\nsetlocal DisableDelayedExpansion\r\n"
+        ));
+        assert!(content.contains("set \"CODEX_HOME=C:\\Users\\me\\.codex\"\r\n"));
+        assert!(content.contains("set \"AI_TOOLBOX_CODEX_API_KEY=sk-test\"\r\n"));
+        assert!(content.contains("set \"AI_TOOLBOX_CODEX_C0=model_provider='custom'\"\r\n"));
+        assert!(content.contains(
+            "call \"C:\\Program Files\\Codex\\codex.cmd\" -c \"%AI_TOOLBOX_CODEX_C0%\" -c \"%AI_TOOLBOX_CODEX_C1%\" --dangerously-bypass-approvals-and-sandbox\r\n"
+        ));
+
+        let setlocal = content.find("setlocal DisableDelayedExpansion").unwrap();
+        let command = content.find("call ").unwrap();
+        let endlocal = content.find("endlocal").unwrap();
+        let del_catalog = content
+            .find("del \"C:\\Temp\\aitb-codex-catalog-a.json\" >nul 2>&1")
+            .unwrap();
+        assert!(setlocal < command);
+        assert!(command < endlocal);
+        assert!(endlocal < del_catalog);
+        assert!(content.ends_with("del \"%~f0\" >nul 2>&1\r\n"));
+    }
+
+    #[test]
+    fn local_windows_batch_ends_setlocal_on_pushd_failure_too() {
+        let spec = CliLaunchSpec {
+            program: "codex".to_string(),
+            args: vec!["-c".to_string(), "model='gpt-5'".to_string()],
+            env: vec![("CODEX_HOME".to_string(), r"D:\x".to_string())],
+            cwd: Some(PathBuf::from(r"D:\项目 (2)")),
+            cleanup_paths: vec![],
+            banner: "banner".to_string(),
+            safe_id: "p1".to_string(),
+            preferred_terminal: None,
+            batch_vars: vec![],
+            windows_args: None,
+        };
+
+        let content = build_local_windows_batch_content(&spec).unwrap();
+        let command = content.find("codex -c model='gpt-5'").unwrap();
+        let failed_label = content.find("\r\n:ai_toolbox_launch_failed\r\n").unwrap();
+        let cleanup_label = content.find("\r\n:ai_toolbox_cleanup\r\n").unwrap();
+        let endlocal = content.find("endlocal\r\n").unwrap();
+        assert!(command < failed_label);
+        assert!(failed_label < cleanup_label);
+        assert!(cleanup_label < endlocal);
+    }
+
+    #[test]
+    fn local_windows_batch_rejects_env_values_that_break_set_quotes() {
+        for bad_value in ["sk-\"oops\"", "sk-\nnewline", "sk-\rreturn"] {
+            let spec = CliLaunchSpec {
+                program: "codex".to_string(),
+                args: vec![],
+                env: vec![("AI_TOOLBOX_CODEX_API_KEY".to_string(), bad_value.to_string())],
+                cwd: None,
+                cleanup_paths: vec![],
+                banner: "banner".to_string(),
+                safe_id: "p1".to_string(),
+                preferred_terminal: None,
+                batch_vars: vec![],
+                windows_args: None,
+            };
+            let error = build_local_windows_batch_content(&spec).unwrap_err();
+            assert!(error.contains("AI_TOOLBOX_CODEX_API_KEY"), "error={error}");
+            assert!(error.contains("拒绝启动"), "error={error}");
+        }
+    }
+
+    #[test]
+    fn powershell_batch_path_escapes_single_quotes() {
+        let (args, name) = windows_terminal_start_args(
+            Some("powershell"),
+            r"C:\Users\O'Neil\AppData\Local\Temp\ai_toolbox_cli_p1_1_abcd.bat",
+        );
+        assert_eq!(name, "PowerShell");
+        assert_eq!(
+            args.last().unwrap(),
+            r"& 'C:\Users\O''Neil\AppData\Local\Temp\ai_toolbox_cli_p1_1_abcd.bat'"
+        );
     }
 }

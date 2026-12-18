@@ -1,44 +1,134 @@
-//! Launch Codex CLI with a temporary provider profile.
+//! Launch Codex CLI for one provider with in-memory `-c` overrides.
 //!
-//! Codex's `--profile <name>` layers `$CODEX_HOME/<name>.config.toml` on top of
-//! the user's base `config.toml`. We write a throwaway profile containing only
-//! this provider's settings, point `CODEX_HOME` at the current runtime root and
-//! delete the file when the CLI exits. The base `config.toml`, `auth.json` and
-//! `is_applied` are never touched.
+//! Codex's `--profile <name>` reads a `.config.toml` file from disk; since
+//! Codex v0.179.0 `/clear` re-reads that file and silently falls back to the
+//! base config when the temp file is missing. Instead we pass the provider's
+//! settings as `-c key=value` overrides (Codex's in-memory `SessionFlags`
+//! layer, highest precedence and never re-read from disk), keep the API key
+//! off the command line via `env_key = "AI_TOOLBOX_CODEX_API_KEY"` plus a
+//! process-scoped environment variable, and point `model_catalog_json` at a
+//! unique absolute temp file when a launch catalog is needed.
+//!
+//! The live `config.toml` is read only to neutralize keys left behind by the
+//! currently applied provider (because `-c` merges per key and cannot delete
+//! top-level keys). A launch never modifies `config.toml`, `auth.json` or
+//! `is_applied`.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "windows")]
-use std::process::Command;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value as TomlValue};
 
-use crate::coding::cli_launch_terminal::{
-    launch_local, launch_wsl, CliLaunchSpec,
+use super::commands::{
+    build_codex_launch_catalog, codex_feature_overrides_for_tool_profile,
+    resolve_codex_requires_openai_auth_mode, CodexCatalogToolProfile, RequiresOpenaiAuthMode,
 };
+use crate::coding::cli_launch_terminal::{launch_local, CliLaunchSpec};
+#[cfg(target_os = "windows")]
+use crate::coding::cli_launch_terminal::launch_wsl;
 use crate::coding::cli_resolver::resolve_local_codex_program;
 use crate::coding::runtime_location::{RuntimeLocationInfo, RuntimeLocationMode};
-
-use super::commands::CodexCatalogToolProfile;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A provider-scoped profile ready to be written next to `config.toml`.
+/// Environment variable name used as the provider table's `env_key` so the
+/// managed API key never appears on the command line or on disk.
+pub(crate) const AI_TOOLBOX_CODEX_API_KEY: &str = "AI_TOOLBOX_CODEX_API_KEY";
+
+/// Maximum number of `-c` overrides that can be carried through Windows batch
+/// variables (`AI_TOOLBOX_CODEX_C0`..).
+pub(crate) const CODEX_OVERRIDE_BATCH_VAR_LIMIT: usize = 24;
+
+/// Fallback reasoning effort when the live config has one and the launched
+/// provider has no catalog entry for its model. `-c` cannot express "unset";
+/// `medium` is broadly accepted and safer than carrying over the previous
+/// provider's `xhigh`.
+const CODEX_DEFAULT_EFFORT: &str = "medium";
+/// Fallback verbosity, same reasoning as [`CODEX_DEFAULT_EFFORT`].
+const CODEX_DEFAULT_VERBOSITY: &str = "medium";
+
+/// Top-level keys Codex 0.177+ rejects in `-c` (`unknown configuration
+/// field`). They may stay in `config.toml` where they are ignored, but must
+/// never be passed on the command line.
+const CLI_REJECTED_TOP: &[&str] = &["model_supports_reasoning_summaries"];
+
+/// Top-level keys owned by the applied provider ("floor" keys). If the live
+/// config has one and the launched provider does not set it, we either ignore
+/// it (routing is overridden or Codex ignores it), neutralize it, or refuse
+/// to launch.
+const CODEX_FLOOR_TOP: &[&str] = &[
+    "model_provider",
+    "openai_base_url",
+    "model",
+    "review_model",
+    "model_reasoning_effort",
+    "plan_mode_reasoning_effort",
+    "disable_response_storage",
+    "model_catalog_json",
+    "experimental_bearer_token",
+    "base_url",
+    "wire_api",
+];
+
+/// Nested keys inside user-owned tables that still name the applied
+/// provider's models/effort.
+const CODEX_FLOOR_NESTED: &[&[&str]] = &[
+    &["agents", "default_subagent_model"],
+    &["agents", "default_subagent_reasoning_effort"],
+    &["memories", "extract_model"],
+    &["memories", "consolidation_model"],
+];
+
+/// Top-level provider-exclusive keys that can leak across providers.
+const CODEX_EXCLUSIVE_TOP: &[&str] = &[
+    "web_search",
+    "model_context_window",
+    "model_auto_compact_token_limit",
+    "model_supports_reasoning_summaries",
+    "model_verbosity",
+];
+
+/// Client retry/timeout keys in a live provider table that are harmless even
+/// when the provider table override does not include them.
+const PROXY_KEPT_CLIENT_KEYS: &[&str] = &[
+    "request_max_retries",
+    "stream_max_retries",
+    "stream_idle_timeout_ms",
+    "websocket_connect_timeout_ms",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodexLaunchProfile {
-    pub profile_name: String,
-    pub toml: String,
-    /// Launch-scoped model catalog, written next to the profile and named by
-    /// the profile's `model_catalog_json` pointer. Without it Codex inherits
-    /// the applied provider's catalog, so `/model` lists the wrong models.
-    pub catalog_json: Option<String>,
+struct CodexLaunchPlan {
+    /// `-c key=value` override values.
+    overrides: Vec<String>,
+    /// Process-scoped environment variables (API key).
+    env: Vec<(String, String)>,
+    /// Launch-scoped catalog JSON, written to a unique temp file and pointed
+    /// at by `model_catalog_json` in `overrides`.
+    catalog_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexLaunchInvocation {
+    args: Vec<String>,
+    windows_args: Option<Vec<String>>,
+    batch_vars: Vec<(String, String)>,
+}
+
+#[derive(Debug, Default)]
+struct ProviderOverrides {
+    top: Vec<String>,
+    nested: Vec<String>,
+    top_keys: Vec<String>,
+    nested_paths: Vec<Vec<String>>,
 }
 
 fn sanitize_provider_id_for_filename(value: &str) -> String {
@@ -63,19 +153,329 @@ fn managed_api_key(settings_config: &Value) -> Option<&str> {
         .filter(|key| !key.is_empty())
 }
 
-/// Build the temp profile TOML for a provider.
+fn extract_top_level_string(document: &DocumentMut, key: &str) -> Option<String> {
+    document
+        .get(key)
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn take_table(document: &mut DocumentMut, key: &str) -> Option<Table> {
+    match document.as_table_mut().remove(key)? {
+        Item::Table(table) => Some(table),
+        Item::Value(TomlValue::InlineTable(inline)) => Some(inline.into_table()),
+        _ => None,
+    }
+}
+
+fn item_to_table(item: Item) -> Option<Table> {
+    match item {
+        Item::Table(table) => Some(table),
+        Item::Value(TomlValue::InlineTable(inline)) => Some(inline.into_table()),
+        _ => None,
+    }
+}
+
+fn live_provider_table<'a>(document: &'a DocumentMut, id: &str) -> Option<&'a dyn TableLike> {
+    document
+        .get("model_providers")?
+        .as_table_like()?
+        .get(id)?
+        .as_table_like()
+}
+
+/// Apply the `NativeSafe` feature overrides to the provider config document
+/// before its top-level keys are rendered as `-c` overrides.
+fn apply_provider_feature_overrides(
+    document: &mut DocumentMut,
+    overrides: &[(&'static str, bool)],
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    let Some(features) = document
+        .as_table_mut()
+        .entry("features")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+    else {
+        log::warn!(
+            "[Codex] launch provider [features] is not a table; managed feature overrides skipped"
+        );
+        return;
+    };
+    for (key, enabled) in overrides {
+        features.insert(*key, toml_edit::value(*enabled));
+    }
+}
+
+fn collect_provider_overrides(provider_doc: &DocumentMut) -> ProviderOverrides {
+    let mut collected = ProviderOverrides::default();
+    for (key, item) in provider_doc.as_table().iter() {
+        if matches!(
+            key,
+            "model_provider"
+                | "model_providers"
+                | "model_catalog_json"
+                | "model_supports_reasoning_summaries"
+        ) {
+            continue;
+        }
+        match key {
+            "features" => {
+                let Some(features) = item.as_table_like() else {
+                    log::warn!("[Codex] launch provider [features] is not a table; skipped");
+                    continue;
+                };
+                for (feature_key, feature_item) in features.iter() {
+                    if let Some(rendered) = render_item(feature_item) {
+                        collected.top.push(format!(
+                            "features.{}={rendered}",
+                            toml_key(feature_key)
+                        ));
+                    }
+                }
+            }
+            "agents" | "memories" => {
+                let Some(table) = item.as_table_like() else {
+                    continue;
+                };
+                for (nested_key, nested_item) in table.iter() {
+                    if let Some(rendered) = render_item(nested_item) {
+                        collected.nested.push(format!(
+                            "{}.{}={rendered}",
+                            key,
+                            toml_key(nested_key)
+                        ));
+                        collected
+                            .nested_paths
+                            .push(vec![key.to_string(), nested_key.to_string()]);
+                    }
+                }
+            }
+            _ => {
+                if let Some(rendered) = render_item(item) {
+                    collected
+                        .top
+                        .push(format!("{}={rendered}", toml_key(key)));
+                    collected.top_keys.push(key.to_string());
+                }
+            }
+        }
+    }
+    collected
+}
+
+fn render_item(item: &Item) -> Option<String> {
+    match item {
+        Item::Value(value) => Some(render_value(value)),
+        Item::Table(table) => Some(render_table(table)),
+        _ => None,
+    }
+}
+
+/// TOML string: prefer a single-quoted literal (Windows `.bat` cannot pass
+/// double quotes), fall back to a basic double-quoted string when the text
+/// contains `'` or a control character.
+fn toml_string(text: &str) -> String {
+    let literal_ok = !text.contains('\'') && !text.chars().any(|c| c.is_control() && c != '\t');
+    if literal_ok {
+        format!("'{text}'")
+    } else {
+        let mut value = TomlValue::from(text);
+        value.decor_mut().clear();
+        value.to_string()
+    }
+}
+
+fn toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if bare {
+        key.to_string()
+    } else {
+        toml_string(key)
+    }
+}
+
+fn render_value(value: &TomlValue) -> String {
+    match value {
+        TomlValue::String(text) => toml_string(text.value()),
+        TomlValue::Array(array) => {
+            let items: Vec<String> = array.iter().map(render_value).collect();
+            format!("[{}]", items.join(","))
+        }
+        TomlValue::InlineTable(table) => render_table(table),
+        other => {
+            let mut other = other.clone();
+            other.decor_mut().clear();
+            other.to_string()
+        }
+    }
+}
+
+fn render_table(table: &dyn TableLike) -> String {
+    let entries: Vec<String> = table
+        .iter()
+        .filter_map(|(key, item)| {
+            let value = match item {
+                Item::Value(value) => render_value(value),
+                Item::Table(table) => render_table(table),
+                _ => return None,
+            };
+            Some(format!("{}={value}", toml_key(key)))
+        })
+        .collect();
+    format!("{{{}}}", entries.join(","))
+}
+
+fn catalog_entry<'a>(catalog: &'a Value, model: &str) -> Option<&'a Value> {
+    catalog
+        .get("models")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(model))
+}
+
+fn value_at<'a>(root: &'a Table, segments: &[&str]) -> Option<&'a TomlValue> {
+    let (last, parents) = segments.split_last()?;
+    let mut current: &dyn TableLike = root;
+    for segment in parents {
+        current = current.get(segment)?.as_table_like()?;
+    }
+    current.get(last)?.as_value()
+}
+
+/// Keys in the live provider table that our `-c` provider table override
+/// cannot cover. `root` is true for the provider table itself.
+fn uncovered_keys(
+    base: &dyn TableLike,
+    ours: &dyn TableLike,
+    prefix: &str,
+    root: bool,
+    out: &mut Vec<String>,
+) {
+    for (key, item) in base.iter() {
+        let path = format!("{prefix}.{key}");
+        match ours.get(key) {
+            Some(mine) => {
+                if let (Some(base_table), Some(mine_table)) =
+                    (item.as_table_like(), mine.as_table_like())
+                {
+                    uncovered_keys(base_table, mine_table, &path, false, out);
+                }
+            }
+            None => {
+                let neutralized = root
+                    && ((key == "experimental_bearer_token" && ours.contains_key("env_key"))
+                        || PROXY_KEPT_CLIENT_KEYS.contains(&key));
+                if !neutralized {
+                    out.push(path);
+                }
+            }
+        }
+    }
+}
+
+/// How a live key left behind by the applied provider is handled.
+enum Leftover {
+    /// Harmless for this launch (routing is overridden or Codex ignores it).
+    Ignore,
+    /// Write this value so the effective state matches "unset".
+    Set(String),
+    /// No equivalent override is possible.
+    Uncovered,
+}
+
+struct Neutral<'a> {
+    model: Option<&'a str>,
+    /// Catalog entry for `model` in the generated launch catalog, if any.
+    entry: Option<&'a Value>,
+    /// Whether a launch catalog was generated (so `model_catalog_json` will
+    /// be overridden by us).
+    catalog: bool,
+}
+
+impl Neutral<'_> {
+    fn entry_str(&self, field: &str) -> Option<&str> {
+        self.entry?.get(field)?.as_str()
+    }
+
+    fn model(&self) -> Leftover {
+        self.model.map_or(Leftover::Uncovered, |model| {
+            Leftover::Set(toml_string(model))
+        })
+    }
+
+    fn effort(&self) -> Leftover {
+        let effort = self
+            .entry_str("default_reasoning_level")
+            .unwrap_or(CODEX_DEFAULT_EFFORT);
+        Leftover::Set(toml_string(effort))
+    }
+
+    fn top(&self, key: &str) -> Leftover {
+        match key {
+            // Routing is overridden; `experimental_bearer_token` / `base_url` /
+            // `wire_api` are legacy top-level forms Codex ignores;
+            // `disable_response_storage` was removed upstream; `web_search` is
+            // just a tool toggle.
+            "model_provider"
+            | "openai_base_url"
+            | "experimental_bearer_token"
+            | "base_url"
+            | "wire_api"
+            | "disable_response_storage"
+            | "web_search" => Leftover::Ignore,
+            "model_catalog_json" if self.catalog => Leftover::Ignore,
+            "model_catalog_json" => Leftover::Uncovered,
+            "model" => Leftover::Uncovered,
+            "review_model" => self.model(),
+            "model_reasoning_effort" | "plan_mode_reasoning_effort" => self.effort(),
+            key if CLI_REJECTED_TOP.contains(&key) => Leftover::Ignore,
+            "model_verbosity" => Leftover::Set(toml_string(
+                self.entry_str("default_verbosity")
+                    .unwrap_or(CODEX_DEFAULT_VERBOSITY),
+            )),
+            "model_context_window" => self
+                .entry
+                .and_then(|entry| entry.get("context_window"))
+                .and_then(Value::as_u64)
+                .map_or(Leftover::Uncovered, |window| {
+                    Leftover::Set(window.to_string())
+                }),
+            _ => Leftover::Uncovered,
+        }
+    }
+
+    fn nested(&self, segments: &[&str]) -> Leftover {
+        match segments.last().copied() {
+            Some("default_subagent_reasoning_effort") => self.effort(),
+            // Subagent/memory models default to the main model when unset.
+            Some(_) => self.model(),
+            None => Leftover::Uncovered,
+        }
+    }
+}
+
+/// Build the launch plan (overrides, env, optional catalog) for one provider.
 ///
-/// Custom providers get a fresh provider id (`aitb-launch-*`) so the profile
-/// cannot inherit fields such as `env_key` / `requires_openai_auth` from the
-/// base config's same-named table. Official providers point at Codex's built-in
-/// `openai` provider and keep using the global `auth.json` login.
-pub(crate) fn build_launch_profile(
-    provider_id: &str,
+/// `live_config_toml` is the current runtime root's `config.toml` (empty when
+/// missing); it is only read to detect and neutralize leftover keys.
+/// `catalog_file_path` must be an absolute path because `-c` relative paths
+/// resolve against the process cwd, not `CODEX_HOME`.
+fn build_launch_plan(
     provider_name: &str,
     category: &str,
     settings_config: &str,
     catalog_tool_profile: CodexCatalogToolProfile,
-) -> Result<CodexLaunchProfile, String> {
+    live_config_toml: &str,
+    catalog_file_path: &str,
+) -> Result<CodexLaunchPlan, String> {
     let parsed: Value = serde_json::from_str(settings_config)
         .map_err(|error| format!("Failed to parse provider settings: {error}"))?;
     let config_toml = parsed
@@ -84,161 +484,293 @@ pub(crate) fn build_launch_profile(
         .unwrap_or("")
         .trim();
 
-    // A per-launch suffix keeps two concurrent launches of the same provider
-    // from overwriting each other's profile (and deleting the other's file on
-    // exit).
-    let random_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let profile_name = format!(
-        "aitb-launch-{}-{}",
-        sanitize_provider_id_for_filename(provider_id),
-        &random_suffix[..8]
-    );
-
-    let mut root: toml::Value = if config_toml.is_empty() {
-        toml::Value::Table(Default::default())
+    let live = if live_config_toml.trim().is_empty() {
+        DocumentMut::new()
     } else {
-        toml::from_str(config_toml)
+        live_config_toml
+            .parse::<DocumentMut>()
+            .map_err(|error| format!("Codex 的 config.toml 无法解析：{error}"))?
+    };
+    if live.get("profile").and_then(Item::as_str).is_some() {
+        return Err(
+            "Codex 的 config.toml 选择了 profile，其设置会盖过启动参数。请先切换渠道后再启动 CLI"
+                .to_string(),
+        );
+    }
+
+    let is_official = category == "official";
+    let live_is_official = matches!(
+        extract_top_level_string(&live, "model_provider").as_deref(),
+        None | Some("openai")
+    ) && live.get("model_catalog_json").is_none()
+        && live.get("openai_base_url").is_none();
+    if is_official
+        && !live_is_official
+        && (live.get("model_catalog_json").is_some() || live.get("openai_base_url").is_some())
+    {
+        return Err(
+            "当前生效配置包含第三方模型目录或地址覆盖，请先应用官方账号后再启动 CLI".to_string(),
+        );
+    }
+
+    let mut provider_doc = if config_toml.is_empty() {
+        DocumentMut::new()
+    } else {
+        config_toml
+            .parse::<DocumentMut>()
             .map_err(|error| format!("Failed to parse provider config: {error}"))?
     };
-    let table = root
-        .as_table_mut()
-        .ok_or_else(|| "Provider config is not a TOML table".to_string())?;
+    apply_provider_feature_overrides(
+        &mut provider_doc,
+        codex_feature_overrides_for_tool_profile(catalog_tool_profile),
+    );
 
-    if category == "official" {
-        table.insert(
-            "model_provider".to_string(),
-            toml::Value::String("openai".to_string()),
-        );
-        // The built-in provider is used; any provider tables in this config are
-        // irrelevant and must not shadow the base config's tables.
-        table.remove("model_providers");
-        return Ok(CodexLaunchProfile {
-            profile_name,
-            toml: toml::to_string(&root)
-                .map_err(|error| format!("Failed to serialize launch profile: {error}"))?,
-            catalog_json: None,
-        });
-    }
+    let model = extract_top_level_string(&provider_doc, "model");
+    let mut plan = CodexLaunchPlan {
+        overrides: Vec::new(),
+        env: Vec::new(),
+        catalog_json: None,
+    };
+    let mut uncovered: Vec<String> = Vec::new();
 
-    // Safe-profile providers talk to strict native Responses upstreams
-    // (Doubao/Ark). Codex goal mode would otherwise inject a call_id-less
-    // `function_call_output` and fail the whole request with
-    // `tool_call_id is not found` (openai/codex#62665); the base config may
-    // have the feature enabled, so the launch overlay must override it.
-    let feature_overrides =
-        super::commands::codex_feature_overrides_for_tool_profile(catalog_tool_profile);
-    if !feature_overrides.is_empty() {
-        match table
-            .entry("features".to_string())
-            .or_insert_with(|| toml::Value::Table(Default::default()))
-            .as_table_mut()
-        {
-            Some(features) => {
-                for (key, enabled) in feature_overrides {
-                    features.insert((*key).to_string(), toml::Value::Boolean(*enabled));
-                }
-            }
-            None => log::warn!(
-                "[Codex] launch profile [features] is not a table; managed feature overrides skipped"
-            ),
-        }
-    }
-
-    let old_provider_id = table
-        .get("model_provider")
-        .and_then(toml::Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            table
-                .get("model_providers")
-                .and_then(toml::Value::as_table)
-                .and_then(|providers| providers.keys().next().cloned())
-        })
-        .ok_or_else(|| {
+    if is_official {
+        plan.overrides
+            .push(format!("model_provider={}", toml_string("openai")));
+    } else {
+        let providers = take_table(&mut provider_doc, "model_providers").ok_or_else(|| {
             "This provider has no model provider configuration to launch with".to_string()
         })?;
-
-    let mut providers = table
-        .remove("model_providers")
-        .and_then(|value| match value {
-            toml::Value::Table(providers) => Some(providers),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            "This provider has no model provider configuration to launch with".to_string()
+        let selector = extract_top_level_string(&provider_doc, "model_provider");
+        let provider_id = selector
+            .or_else(|| providers.iter().next().map(|(key, _)| key.to_string()))
+            .ok_or_else(|| {
+                "This provider has no model provider configuration to launch with".to_string()
+            })?;
+        let provider_item = providers.get(&provider_id).cloned().ok_or_else(|| {
+            format!("Provider table '{provider_id}' is missing from this provider's config")
         })?;
+        let mut provider_table = item_to_table(provider_item)
+            .ok_or_else(|| format!("Provider table '{provider_id}' is not a table"))?;
 
-    let mut provider_table = providers.remove(&old_provider_id).ok_or_else(|| {
-        format!("Provider table '{old_provider_id}' is missing from this provider's config")
-    })?;
-
-    if let toml::Value::Table(provider_fields) = &mut provider_table {
         // Codex decides `ModelProviderInfo::is_openai()` by exact name match.
-        // Leaving the template's `name = "OpenAI"` makes a third-party provider
-        // take the official OpenAI path (internal metadata passthrough and
-        // other fields the upstream may reject). Use the provider's display
-        // name, falling back when it would still collide with the built-in one.
+        // Leaving the template's `name = "OpenAI"` would make a third-party
+        // provider take the official OpenAI path. Use the display name and
+        // fall back when it would still collide with the built-in one.
         let trimmed_name = provider_name.trim();
-        let provider_display_name = if trimmed_name.is_empty()
-            || trimmed_name.eq_ignore_ascii_case("OpenAI")
+        let display_name = if trimmed_name.is_empty() || trimmed_name.eq_ignore_ascii_case("OpenAI")
         {
             "AI Toolbox"
         } else {
             trimmed_name
         };
-        provider_fields.insert(
-            "name".to_string(),
-            toml::Value::String(provider_display_name.to_string()),
-        );
+        provider_table.insert("name", toml_edit::value(display_name));
 
-        // AI Toolbox supplies the credential (bearer token) below. Codex
-        // resolves `env_key` before the bearer token and fails hard when the
-        // variable is missing, so the launch profile must not carry it.
+        // A managed API key travels through the process environment and is
+        // referenced by the provider table's `env_key`. `env_key` outranks a
+        // leftover `experimental_bearer_token` in the live table, so the old
+        // bearer token cannot leak into this launch.
         if let Some(api_key) = managed_api_key(&parsed) {
-            provider_fields.insert(
-                "experimental_bearer_token".to_string(),
-                toml::Value::String(api_key.to_string()),
+            let _ = provider_table.remove("experimental_bearer_token");
+            provider_table.insert(
+                "env_key",
+                toml_edit::value(AI_TOOLBOX_CODEX_API_KEY),
             );
-            provider_fields.remove("env_key");
+            plan.env
+                .push((AI_TOOLBOX_CODEX_API_KEY.to_string(), api_key.to_string()));
+        }
+
+        // Side-channel launch never rewrites `auth.json`, so `Auto`/`Strip`
+        // both mean "do not read the global auth.json"; only an explicit
+        // `keep` asks Codex to treat the provider as first-party-auth-backed.
+        let requires_openai_auth_mode = parsed
+            .as_object()
+            .map(resolve_codex_requires_openai_auth_mode)
+            .unwrap_or(RequiresOpenaiAuthMode::Auto);
+        provider_table.insert(
+            "requires_openai_auth",
+            toml_edit::value(requires_openai_auth_mode == RequiresOpenaiAuthMode::Keep),
+        );
+        // Fill defaults explicitly so a live same-named table cannot leak its
+        // `wire_api` / websocket settings into this launch.
+        if !provider_table.contains_key("wire_api") {
+            provider_table.insert("wire_api", toml_edit::value("responses"));
+        }
+        if !provider_table.contains_key("supports_websockets") {
+            provider_table.insert("supports_websockets", toml_edit::value(false));
+        }
+
+        if let Some(base) = live_provider_table(&live, &provider_id) {
+            uncovered_keys(
+                base,
+                &provider_table,
+                &format!("model_providers.{provider_id}"),
+                true,
+                &mut uncovered,
+            );
+        }
+
+        plan.overrides
+            .push(format!("model_provider={}", toml_string(&provider_id)));
+        plan.overrides.push(format!(
+            "model_providers.{}={}",
+            toml_key(&provider_id),
+            render_table(&provider_table)
+        ));
+    }
+
+    let provider_overrides = collect_provider_overrides(&provider_doc);
+    for entry in &provider_overrides.top {
+        plan.overrides.push(entry.clone());
+    }
+
+    if is_official && live_is_official {
+        // The live config already belongs to the official channel, so its
+        // keys (`model`, `model_context_window`, `review_model`, `[agents].*`,
+        // …) are this session's own settings, not leftovers from another
+        // provider. Pin the live model when the official provider card itself
+        // sets none, so a later switch of the global applied provider to a
+        // third-party channel cannot leak into this window on `/clear`.
+        if !provider_overrides
+            .top_keys
+            .iter()
+            .any(|key| key == "model")
+        {
+            if let Some(live_model) = extract_top_level_string(&live, "model") {
+                plan.overrides
+                    .push(format!("model={}", toml_string(&live_model)));
+            }
+        }
+        for entry in &provider_overrides.nested {
+            plan.overrides.push(entry.clone());
+        }
+        return Ok(plan);
+    }
+
+    // Generate a launch-scoped catalog so `/model` lists this provider's
+    // models instead of the applied provider's catalog. Official providers
+    // keep the built-in catalog.
+    let catalog_value: Option<Value> = if is_official {
+        None
+    } else {
+        build_codex_launch_catalog(&parsed, config_toml, catalog_tool_profile)
+    };
+    let catalog_generated = catalog_value.is_some();
+    let entry = catalog_value
+        .as_ref()
+        .and_then(|catalog| model.as_deref().and_then(|model| catalog_entry(catalog, model)));
+    let neutral = Neutral {
+        model: model.as_deref(),
+        entry,
+        catalog: catalog_generated,
+    };
+
+    for key in CODEX_FLOOR_TOP.iter().chain(CODEX_EXCLUSIVE_TOP.iter()) {
+        if live.get(key).is_none()
+            || provider_overrides
+                .top_keys
+                .iter()
+                .any(|set_key| set_key == key)
+        {
+            continue;
+        }
+        match neutral.top(key) {
+            Leftover::Ignore => {}
+            Leftover::Set(value) => plan.overrides.push(format!("{key}={value}")),
+            Leftover::Uncovered => uncovered.push((*key).to_string()),
         }
     }
 
-    let mut launch_providers = toml::map::Map::new();
-    launch_providers.insert(profile_name.clone(), provider_table);
-    table.insert(
-        "model_providers".to_string(),
-        toml::Value::Table(launch_providers),
-    );
-    table.insert(
-        "model_provider".to_string(),
-        toml::Value::String(profile_name.clone()),
-    );
+    for entry in &provider_overrides.nested {
+        plan.overrides.push(entry.clone());
+    }
+    for segments in CODEX_FLOOR_NESTED {
+        let targeted = provider_overrides
+            .nested_paths
+            .iter()
+            .any(|path| path.iter().map(String::as_str).eq(segments.iter().copied()));
+        if targeted || value_at(live.as_table(), segments).is_none() {
+            continue;
+        }
+        let path = segments.join(".");
+        match neutral.nested(segments) {
+            Leftover::Ignore => {}
+            Leftover::Set(value) => plan.overrides.push(format!("{path}={value}")),
+            Leftover::Uncovered => uncovered.push(path),
+        }
+    }
 
-    // Publish the launched provider's own models to Codex. The profile is an
-    // overlay on the base config, so without this pointer `/model` would show
-    // the applied provider's catalog instead of the models this provider
-    // serves. The catalog file is cleaned up with the profile.
-    let catalog_json =
-        super::commands::build_codex_launch_catalog(&parsed, config_toml, catalog_tool_profile)
-        .map(|catalog| {
-            table.insert(
-                "model_catalog_json".to_string(),
-                toml::Value::String(format!("{profile_name}.catalog.json")),
-            );
-            serde_json::to_string_pretty(&catalog)
-                .map_err(|error| format!("Failed to serialize launch model catalog: {error}"))
-        })
-        .transpose()?;
+    if let Some(catalog) = catalog_value {
+        let catalog_json = serde_json::to_string_pretty(&catalog)
+            .map_err(|error| format!("Failed to serialize launch model catalog: {error}"))?;
+        plan.overrides.push(format!(
+            "model_catalog_json={}",
+            toml_string(catalog_file_path)
+        ));
+        plan.catalog_json = Some(catalog_json);
+    }
 
-    Ok(CodexLaunchProfile {
-        profile_name,
-        toml: toml::to_string(&root)
-            .map_err(|error| format!("Failed to serialize launch profile: {error}"))?,
-        catalog_json,
+    if !uncovered.is_empty() {
+        let keys = uncovered.join(", ");
+        return Err(format!(
+            "Codex 的 config.toml 里残留了当前已应用渠道的配置项：{keys}，命令行参数无法覆盖，可能把它的设置带给「{provider_name}」。请先「应用」该供应商后再启动 CLI"
+        ));
+    }
+
+    Ok(plan)
+}
+
+/// Convert plan overrides into CLI args and (Windows `.bat` only) batch
+/// variables. The batch path rejects characters cmd cannot pass safely
+/// through `call` plus `%VAR%` expansion.
+fn build_launch_invocation(
+    overrides: &[String],
+    full_access: bool,
+    windows_batch: bool,
+) -> Result<CodexLaunchInvocation, String> {
+    if windows_batch {
+        if overrides.len() > CODEX_OVERRIDE_BATCH_VAR_LIMIT {
+            return Err(format!(
+                "该供应商需要覆盖的 Codex 配置项过多（{} 项，上限 {} 项），Windows 终端无法传递；请先「应用」该供应商后再启动 CLI",
+                overrides.len(),
+                CODEX_OVERRIDE_BATCH_VAR_LIMIT
+            ));
+        }
+        if let Some(offending) = overrides.iter().find(|value| value.contains(['"', '%', '^'])) {
+            let offending_key = offending.split('=').next().unwrap_or("override");
+            return Err(format!(
+                "该供应商的 Codex 配置里有 Windows 终端无法安全传递的字符（\" % ^），请先「应用」该供应商后再启动 CLI（配置项：{offending_key}）"
+            ));
+        }
+    }
+
+    let mut args = Vec::new();
+    let mut windows_args = windows_batch.then(Vec::new);
+    let mut batch_vars = Vec::new();
+    for (index, value) in overrides.iter().enumerate() {
+        args.push("-c".to_string());
+        args.push(value.clone());
+        if let Some(rendered) = windows_args.as_mut() {
+            let variable = format!("AI_TOOLBOX_CODEX_C{index}");
+            rendered.push("-c".to_string());
+            rendered.push(format!("\"%{variable}%\""));
+            batch_vars.push((variable, value.clone()));
+        }
+    }
+    if full_access {
+        args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        if let Some(rendered) = windows_args.as_mut() {
+            rendered.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        }
+    }
+
+    Ok(CodexLaunchInvocation {
+        args,
+        windows_args,
+        batch_vars,
     })
 }
 
-fn write_local_profile_file(path: &Path, content: &str) -> Result<(), String> {
+fn write_local_temp_file(path: &Path, content: &str) -> Result<(), String> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -248,19 +780,19 @@ fn write_local_profile_file(path: &Path, content: &str) -> Result<(), String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|error| format!("Failed to create launch profile: {error}"))?;
+        .map_err(|error| format!("Failed to create temporary Codex file: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("Failed to set launch profile permissions: {error}"))?;
+            .map_err(|error| format!("Failed to set temporary Codex file permissions: {error}"))?;
     }
     file.write_all(content.as_bytes())
-        .map_err(|error| format!("Failed to write launch profile: {error}"))
+        .map_err(|error| format!("Failed to write temporary Codex file: {error}"))
 }
 
 #[cfg(target_os = "windows")]
-fn write_wsl_profile_file(distro: &str, linux_path: &str, content: &str) -> Result<(), String> {
+fn write_wsl_temp_file(distro: &str, linux_path: &str, content: &str) -> Result<(), String> {
     let mut child = Command::new("wsl")
         .args([
             "-d",
@@ -277,24 +809,24 @@ fn write_wsl_profile_file(distro: &str, linux_path: &str, content: &str) -> Resu
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|error| format!("Failed to create WSL launch profile: {error}"))?;
+        .map_err(|error| format!("Failed to create WSL temp file: {error}"))?;
 
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "Failed to open WSL launch profile stdin".to_string())?;
+        .ok_or_else(|| "Failed to open WSL temp file stdin".to_string())?;
     if let Err(error) = stdin.write_all(content.as_bytes()) {
         let _ = child.kill();
-        return Err(format!("Failed to write WSL launch profile: {error}"));
+        return Err(format!("Failed to write WSL temp file: {error}"));
     }
     drop(stdin);
 
     let output = child
         .wait_with_output()
-        .map_err(|error| format!("Failed to finish WSL launch profile write: {error}"))?;
+        .map_err(|error| format!("Failed to finish WSL temp file write: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Failed to write WSL launch profile: {stderr}"));
+        return Err(format!("Failed to write WSL temp file: {stderr}"));
     }
     Ok(())
 }
@@ -309,6 +841,7 @@ fn remove_wsl_file(distro: &str, linux_path: &str) {
 
 /// Convert the user-selected folder into a Linux path for the WSL shell.
 /// The folder picker returns a Windows path, but `cd` runs inside the distro.
+#[cfg(target_os = "windows")]
 fn wsl_launch_cwd(cwd: Option<&Path>) -> Option<PathBuf> {
     cwd.map(|path| {
         let windows_path = path.to_string_lossy();
@@ -322,16 +855,8 @@ fn wsl_launch_cwd(cwd: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
-fn build_args(profile_name: &str, full_access: bool) -> Vec<String> {
-    let mut args = vec!["--profile".to_string(), profile_name.to_string()];
-    if full_access {
-        args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-    }
-    args
-}
-
 /// Launch a Codex session for one provider without touching the live config.
-pub(crate) fn launch_codex_provider_cli_session(
+pub(crate) async fn launch_codex_provider_cli_session(
     runtime_location: &RuntimeLocationInfo,
     provider_id: &str,
     provider_name: &str,
@@ -342,58 +867,73 @@ pub(crate) fn launch_codex_provider_cli_session(
     cwd: Option<&Path>,
     preferred_terminal: Option<&str>,
 ) -> Result<(), String> {
-    let profile = build_launch_profile(
-        provider_id,
+    let config_path = runtime_location.host_path.join("config.toml");
+    let live_config_toml =
+        crate::coding::file_io::read_text_file_with_timeout(config_path, "Codex config.toml")
+            .await?;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let short_suffix = &suffix[..12];
+    let catalog_file_path = match runtime_location.mode {
+        RuntimeLocationMode::LocalWindows => std::env::temp_dir()
+            .join(format!("aitb-codex-catalog-{short_suffix}.json"))
+            .to_string_lossy()
+            .to_string(),
+        RuntimeLocationMode::WslDirect => format!("/tmp/aitb-codex-catalog-{short_suffix}.json"),
+    };
+
+    let plan = build_launch_plan(
         provider_name,
         category,
         settings_config,
         catalog_tool_profile,
+        &live_config_toml,
+        &catalog_file_path,
     )?;
-    let args = build_args(&profile.profile_name, full_access);
-    let banner = format!(
-        "Using temporary Codex profile '{}' (does not change applied config)",
-        profile.profile_name
-    );
+
+    let banner =
+        "Using temporary Codex launch overrides (does not change applied config)".to_string();
+    let safe_id = sanitize_provider_id_for_filename(provider_id);
 
     match runtime_location.mode {
         RuntimeLocationMode::LocalWindows => {
             let root = &runtime_location.host_path;
-            let profile_path = root.join(format!("{}.config.toml", profile.profile_name));
-            write_local_profile_file(&profile_path, &profile.toml)?;
+            // Git Bash receives normal POSIX args; other Windows terminals run
+            // the `.bat` and need batch variables for safe `-c` passing.
+            let windows_batch = cfg!(target_os = "windows")
+                && preferred_terminal.map(str::trim) != Some("gitbash");
+            let invocation =
+                build_launch_invocation(&plan.overrides, full_access, windows_batch)?;
 
-            let catalog_path = match profile.catalog_json.as_deref() {
-                Some(catalog_json) => {
-                    let path = root.join(format!("{}.catalog.json", profile.profile_name));
-                    if let Err(error) = write_local_profile_file(&path, catalog_json) {
-                        let _ = fs::remove_file(&profile_path);
-                        return Err(error);
-                    }
-                    Some(path)
-                }
-                None => None,
-            };
-
-            let mut cleanup_paths = vec![profile_path.clone()];
-            if let Some(path) = &catalog_path {
-                cleanup_paths.push(path.clone());
+            let mut cleanup_paths = Vec::new();
+            if let Some(catalog_json) = plan.catalog_json.as_deref() {
+                let catalog_path = PathBuf::from(&catalog_file_path);
+                write_local_temp_file(&catalog_path, catalog_json)?;
+                cleanup_paths.push(catalog_path);
             }
 
             let program = resolve_local_codex_program().path.to_string_lossy().to_string();
+            let mut env = plan.env;
+            env.push((
+                "CODEX_HOME".to_string(),
+                root.to_string_lossy().to_string(),
+            ));
             let spec = CliLaunchSpec {
                 program,
-                args,
-                env: vec![("CODEX_HOME".to_string(), root.to_string_lossy().to_string())],
+                args: invocation.args,
+                env,
                 cwd: cwd.map(Path::to_path_buf),
-                cleanup_paths,
+                cleanup_paths: cleanup_paths.clone(),
                 banner,
-                safe_id: sanitize_provider_id_for_filename(provider_id),
+                safe_id,
                 preferred_terminal: preferred_terminal.map(str::to_string),
+                batch_vars: invocation.batch_vars,
+                windows_args: invocation.windows_args,
             };
             let result = launch_local(&spec);
             if result.is_err() {
-                // The launcher never ran, so nothing will delete the files.
-                let _ = fs::remove_file(&profile_path);
-                if let Some(path) = &catalog_path {
+                // The launcher never ran, so nothing will delete the file.
+                for path in &cleanup_paths {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -407,73 +947,74 @@ pub(crate) fn launch_codex_provider_cli_session(
                 .wsl
                 .as_ref()
                 .ok_or_else(|| "Missing WSL runtime metadata for Codex CLI launch".to_string())?;
-            let profile_path = format!(
-                "{}/{}.config.toml",
-                wsl.linux_path.trim_end_matches('/'),
-                profile.profile_name
-            );
 
             #[cfg(target_os = "windows")]
-            write_wsl_profile_file(&wsl.distro, &profile_path, &profile.toml)?;
+            {
+                let invocation = build_launch_invocation(&plan.overrides, full_access, false)?;
+                let mut cleanup_paths = Vec::new();
+                if let Some(catalog_json) = plan.catalog_json.as_deref() {
+                    write_wsl_temp_file(&wsl.distro, &catalog_file_path, catalog_json)?;
+                    cleanup_paths.push(PathBuf::from(&catalog_file_path));
+                }
+                let mut env = plan.env;
+                env.push(("CODEX_HOME".to_string(), wsl.linux_path.clone()));
+                let spec = CliLaunchSpec {
+                    program: "codex".to_string(),
+                    args: invocation.args,
+                    env,
+                    cwd: wsl_launch_cwd(cwd),
+                    cleanup_paths,
+                    banner,
+                    safe_id,
+                    preferred_terminal: preferred_terminal.map(str::to_string),
+                    batch_vars: invocation.batch_vars,
+                    windows_args: invocation.windows_args,
+                };
+                let result = launch_wsl(&wsl.distro, &spec);
+                if result.is_err() && plan.catalog_json.is_some() {
+                    remove_wsl_file(&wsl.distro, &catalog_file_path);
+                }
+                result
+            }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = &profile_path;
-                return Err("WSL Direct Codex CLI launch is only supported on Windows".to_string());
+                let _ = (wsl, plan, full_access, cwd, preferred_terminal, banner, safe_id);
+                Err("WSL Direct Codex CLI launch is only supported on Windows".to_string())
             }
-
-            #[cfg(target_os = "windows")]
-            let catalog_path = match profile.catalog_json.as_deref() {
-                Some(catalog_json) => {
-                    let path = format!(
-                        "{}/{}.catalog.json",
-                        wsl.linux_path.trim_end_matches('/'),
-                        profile.profile_name
-                    );
-                    if let Err(error) = write_wsl_profile_file(&wsl.distro, &path, catalog_json) {
-                        remove_wsl_file(&wsl.distro, &profile_path);
-                        return Err(error);
-                    }
-                    Some(path)
-                }
-                None => None,
-            };
-            #[cfg(not(target_os = "windows"))]
-            let catalog_path: Option<String> = None;
-
-            let mut cleanup_paths = vec![PathBuf::from(&profile_path)];
-            if let Some(path) = &catalog_path {
-                cleanup_paths.push(PathBuf::from(path));
-            }
-
-            let spec = CliLaunchSpec {
-                program: "codex".to_string(),
-                args,
-                env: vec![("CODEX_HOME".to_string(), wsl.linux_path.clone())],
-                cwd: wsl_launch_cwd(cwd),
-                cleanup_paths,
-                banner,
-                safe_id: sanitize_provider_id_for_filename(provider_id),
-                preferred_terminal: preferred_terminal.map(str::to_string),
-            };
-            let result = launch_wsl(&wsl.distro, &spec);
-            if result.is_err() {
-                // The inner script never ran, so it will not clean up either.
-                #[cfg(target_os = "windows")]
-                {
-                    remove_wsl_file(&wsl.distro, &profile_path);
-                    if let Some(path) = &catalog_path {
-                        remove_wsl_file(&wsl.distro, path);
-                    }
-                }
-            }
-            result
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_launch_profile, sanitize_provider_id_for_filename, CodexCatalogToolProfile};
+    use super::{
+        build_launch_invocation, build_launch_plan, sanitize_provider_id_for_filename,
+        CodexCatalogToolProfile, CodexLaunchPlan, AI_TOOLBOX_CODEX_API_KEY,
+        CODEX_OVERRIDE_BATCH_VAR_LIMIT,
+    };
+
+    const TEST_CATALOG_PATH: &str = "/tmp/aitb-codex-catalog-test.json";
+
+    const RELAY_CONFIG: &str = r#"
+model = "gpt-5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Relay"
+base_url = "https://relay.example/v1"
+wire_api = "responses"
+env_key = "OPENAI_API_KEY"
+"#;
+
+    const KIMI_CONFIG: &str = r#"
+model = "kimi-k2"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Kimi"
+base_url = "https://api.moonshot.cn/v1"
+wire_api = "responses"
+"#;
 
     fn settings(config: &str, api_key: Option<&str>) -> String {
         let auth = match api_key {
@@ -495,42 +1036,133 @@ mod tests {
         .to_string()
     }
 
-    #[test]
-    fn custom_provider_gets_fresh_id_and_bearer_token() {
-        let config = r#"
-model = "gpt-5"
-model_provider = "custom"
+    fn settings_with_requires_mode(config: &str, mode: &str) -> String {
+        serde_json::json!({
+            "config": config,
+            "auth": {},
+            "requiresOpenaiAuthMode": mode
+        })
+        .to_string()
+    }
 
-[model_providers.custom]
-name = "Relay"
-base_url = "https://relay.example/v1"
-wire_api = "responses"
-env_key = "OPENAI_API_KEY"
-"#;
-        let profile = build_launch_profile(
-            "p1",
+    fn build_plan(
+        name: &str,
+        category: &str,
+        settings_config: &str,
+        profile: CodexCatalogToolProfile,
+        live: &str,
+    ) -> Result<CodexLaunchPlan, String> {
+        build_launch_plan(
+            name,
+            category,
+            settings_config,
+            profile,
+            live,
+            TEST_CATALOG_PATH,
+        )
+    }
+
+    fn provider_table_override<'a>(plan: &'a CodexLaunchPlan, id: &str) -> &'a str {
+        let prefix = format!("model_providers.{id}=");
+        plan.overrides
+            .iter()
+            .find_map(|item| item.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing provider table override for {id}"))
+    }
+
+    #[test]
+    fn third_party_provider_uses_provider_id_and_env_key() {
+        let plan = build_plan(
             "Relay",
             "custom",
-            &settings(config, Some("sk-test")),
+            &settings(RELAY_CONFIG, Some("sk-test")),
             CodexCatalogToolProfile::Full,
+            "",
         )
         .unwrap();
-        assert!(profile.profile_name.starts_with("aitb-launch-p1-"));
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        let table = parsed.as_table().unwrap();
+        assert!(plan.overrides.contains(&"model_provider='custom'".to_string()));
+        let table = provider_table_override(&plan, "custom");
+        assert!(table.contains("name='Relay'"));
+        assert!(table.contains("base_url='https://relay.example/v1'"));
+        assert!(table.contains("wire_api='responses'"));
+        assert!(table.contains("env_key='AI_TOOLBOX_CODEX_API_KEY'"));
+        assert!(table.contains("requires_openai_auth=false"));
+        assert!(table.contains("supports_websockets=false"));
+        assert!(!table.contains("experimental_bearer_token"));
         assert_eq!(
-            table.get("model_provider").and_then(toml::Value::as_str),
-            Some(profile.profile_name.as_str())
+            plan.env,
+            vec![(AI_TOOLBOX_CODEX_API_KEY.to_string(), "sk-test".to_string())]
         );
-        assert_eq!(table.get("model").and_then(toml::Value::as_str), Some("gpt-5"));
-        let providers = table["model_providers"].as_table().unwrap();
-        assert_eq!(providers.len(), 1);
-        let provider = providers[&profile.profile_name].as_table().unwrap();
-        assert_eq!(
-            provider.get("experimental_bearer_token").and_then(toml::Value::as_str),
-            Some("sk-test")
-        );
-        assert!(provider.get("env_key").is_none());
+        assert!(plan.overrides.iter().all(|item| !item.contains("sk-test")));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.contains("aitb-launch")));
+        assert!(plan.overrides.contains(&"model='gpt-5'".to_string()));
+        assert!(plan.overrides.iter().all(|item| !item.contains('"')));
+    }
+
+    #[test]
+    fn requires_openai_auth_mode_keep_is_written_explicitly() {
+        let keep = build_plan(
+            "Kimi",
+            "custom",
+            &settings_with_requires_mode(KIMI_CONFIG, "keep"),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&keep, "custom").contains("requires_openai_auth=true"));
+
+        let strip = build_plan(
+            "Kimi",
+            "custom",
+            &settings_with_requires_mode(KIMI_CONFIG, "strip"),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&strip, "custom").contains("requires_openai_auth=false"));
+
+        let auto = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&auto, "custom").contains("requires_openai_auth=false"));
+    }
+
+    #[test]
+    fn custom_provider_id_from_provider_config_is_preserved() {
+        let config = r#"
+model = "kimi-k2"
+model_provider = "kimi"
+
+[model_providers.kimi]
+name = "Kimi"
+base_url = "https://api.moonshot.cn/v1"
+wire_api = "responses"
+"#;
+        let plan = build_plan(
+            "Kimi",
+            "custom",
+            &settings(config, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan.overrides.contains(&"model_provider='kimi'".to_string()));
+        assert!(plan
+            .overrides
+            .iter()
+            .any(|item| item.starts_with("model_providers.kimi=")));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.contains("aitb-launch")));
     }
 
     #[test]
@@ -544,224 +1176,30 @@ name = "DouBao"
 base_url = "https://ark.cn-beijing.volces.com/api/v3"
 wire_api = "responses"
 "#;
-        let profile = build_launch_profile(
-            "p1",
+        let safe = build_plan(
             "DouBao",
             "custom",
             &settings(config, None),
             CodexCatalogToolProfile::NativeSafe,
+            "",
         )
         .unwrap();
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        assert_eq!(
-            parsed["features"]["untrusted_as_tool_output"].as_bool(),
-            Some(false)
-        );
+        assert!(safe
+            .overrides
+            .contains(&"features.untrusted_as_tool_output=false".to_string()));
 
-        let full_profile = build_launch_profile(
-            "p1",
+        let full = build_plan(
             "DouBao",
             "custom",
             &settings(config, None),
             CodexCatalogToolProfile::Full,
+            "",
         )
         .unwrap();
-        let full_parsed: toml::Value = toml::from_str(&full_profile.toml).unwrap();
-        assert!(full_parsed
-            .as_table()
-            .unwrap()
-            .get("features")
-            .and_then(toml::Value::as_table)
-            .and_then(|features| features.get("untrusted_as_tool_output"))
-            .is_none());
-    }
-
-    #[test]
-    fn custom_provider_launch_carries_its_own_model_catalog() {
-        let config = r#"
-model = "deepseek-v4.1-flash"
-model_provider = "custom"
-
-[model_providers.custom]
-name = "Relay"
-base_url = "https://relay.example/v1"
-wire_api = "responses"
-"#;
-        let settings = settings_with_catalog(
-            config,
-            serde_json::json!([
-                { "model": "deepseek-v4.1-flash", "displayName": "DeepSeek V4.1 Flash" },
-                { "model": "glm-5.3", "displayName": "GLM-5.3" }
-            ]),
-        );
-        let profile = build_launch_profile(
-            "p1",
-            "Relay",
-            "custom",
-            &settings,
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap();
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        let pointer = parsed
-            .as_table()
-            .unwrap()
-            .get("model_catalog_json")
-            .and_then(toml::Value::as_str);
-        let expected_pointer = format!("{}.catalog.json", profile.profile_name);
-        assert_eq!(pointer, Some(expected_pointer.as_str()));
-
-        let catalog: serde_json::Value =
-            serde_json::from_str(profile.catalog_json.as_deref().unwrap()).unwrap();
-        let slugs: Vec<&str> = catalog["models"]
-            .as_array()
-            .unwrap()
+        assert!(!full
+            .overrides
             .iter()
-            .filter_map(|model| model["slug"].as_str())
-            .collect();
-        assert_eq!(slugs, vec!["deepseek-v4.1-flash", "glm-5.3"]);
-    }
-
-    #[test]
-    fn custom_provider_launch_seeds_session_model_without_mapping() {
-        let config = r#"
-model = "gpt-5"
-model_provider = "custom"
-
-[model_providers.custom]
-name = "Relay"
-base_url = "https://relay.example/v1"
-wire_api = "responses"
-"#;
-        let profile = build_launch_profile(
-            "p1",
-            "Relay",
-            "custom",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap();
-        let catalog: serde_json::Value =
-            serde_json::from_str(profile.catalog_json.as_deref().unwrap()).unwrap();
-        let slugs: Vec<&str> = catalog["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|model| model["slug"].as_str())
-            .collect();
-        assert_eq!(slugs, vec!["gpt-5"]);
-    }
-
-    #[test]
-    fn official_provider_does_not_write_a_launch_catalog() {
-        let config = "model = \"gpt-5.5\"\n";
-        let profile = build_launch_profile(
-            "official",
-            "OpenAI",
-            "official",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap();
-        assert!(profile.catalog_json.is_none());
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        assert!(parsed
-            .as_table()
-            .unwrap()
-            .get("model_catalog_json")
-            .is_none());
-    }
-
-    #[test]
-    fn official_provider_targets_builtin_openai_provider() {
-        let config = "model = \"gpt-5.5\"\n";
-        let profile = build_launch_profile(
-            "official",
-            "OpenAI",
-            "official",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap();
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        let table = parsed.as_table().unwrap();
-        assert_eq!(
-            table.get("model_provider").and_then(toml::Value::as_str),
-            Some("openai")
-        );
-        assert!(table.get("model_providers").is_none());
-    }
-
-    #[test]
-    fn custom_provider_without_table_is_rejected() {
-        let config = "model = \"gpt-5\"\n";
-        let error = build_launch_profile(
-            "p1",
-            "Relay",
-            "custom",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap_err();
-        assert!(error.contains("no model provider configuration"));
-    }
-
-    #[test]
-    fn custom_provider_uses_display_name_instead_of_openai_placeholder() {
-        let config = r#"
-model = "gpt-5"
-model_provider = "custom"
-
-[model_providers.custom]
-name = "OpenAI"
-base_url = "https://ark.cn-beijing.volces.com/api/v3"
-wire_api = "responses"
-"#;
-        let profile = build_launch_profile(
-            "p1",
-            "Volcengine Ark",
-            "custom",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap();
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        let provider = parsed["model_providers"][&profile.profile_name]
-            .as_table()
-            .unwrap();
-        assert_eq!(
-            provider.get("name").and_then(toml::Value::as_str),
-            Some("Volcengine Ark")
-        );
-    }
-
-    #[test]
-    fn openai_display_name_falls_back_to_ai_toolbox() {
-        let config = r#"
-model = "gpt-5"
-model_provider = "custom"
-
-[model_providers.custom]
-name = "OpenAI"
-base_url = "https://relay.example/v1"
-wire_api = "responses"
-"#;
-        let profile = build_launch_profile(
-            "p1",
-            "openai",
-            "custom",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-        )
-        .unwrap();
-        let parsed: toml::Value = toml::from_str(&profile.toml).unwrap();
-        let provider = parsed["model_providers"][&profile.profile_name]
-            .as_table()
-            .unwrap();
-        assert_eq!(
-            provider.get("name").and_then(toml::Value::as_str),
-            Some("AI Toolbox")
-        );
+            .any(|item| item.starts_with("features.untrusted_as_tool_output")));
     }
 
     #[test]
@@ -781,16 +1219,16 @@ wire_api = "responses"
                 { "model": "doubao-seed-2-1-pro", "displayName": "Doubao Seed 2.1 Pro" }
             ]),
         );
-        let profile = build_launch_profile(
-            "p1",
+        let plan = build_plan(
             "Doubao",
             "custom",
             &settings,
             CodexCatalogToolProfile::NativeSafe,
+            "",
         )
         .unwrap();
         let catalog: serde_json::Value =
-            serde_json::from_str(profile.catalog_json.as_deref().unwrap()).unwrap();
+            serde_json::from_str(plan.catalog_json.as_deref().unwrap()).unwrap();
         let model = &catalog["models"][0];
         assert!(model.get("apply_patch_tool_type").is_none());
         assert!(model.get("web_search_tool_type").is_none());
@@ -814,6 +1252,685 @@ wire_api = "responses"
             model["default_reasoning_summary"],
             serde_json::json!("none")
         );
+        assert!(plan.overrides.contains(&format!(
+            "model_catalog_json='{TEST_CATALOG_PATH}'"
+        )));
+    }
+
+    #[test]
+    fn custom_provider_launch_carries_its_own_model_catalog() {
+        let config = r#"
+model = "deepseek-v4.1-flash"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Relay"
+base_url = "https://relay.example/v1"
+wire_api = "responses"
+"#;
+        let settings = settings_with_catalog(
+            config,
+            serde_json::json!([
+                { "model": "deepseek-v4.1-flash", "displayName": "DeepSeek V4.1 Flash" },
+                { "model": "glm-5.3", "displayName": "GLM-5.3" }
+            ]),
+        );
+        let plan = build_plan(
+            "Relay",
+            "custom",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan.overrides.contains(&format!(
+            "model_catalog_json='{TEST_CATALOG_PATH}'"
+        )));
+
+        let catalog: serde_json::Value =
+            serde_json::from_str(plan.catalog_json.as_deref().unwrap()).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|model| model["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["deepseek-v4.1-flash", "glm-5.3"]);
+    }
+
+    #[test]
+    fn custom_provider_launch_seeds_session_model_without_mapping() {
+        let config = r#"
+model = "gpt-5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Relay"
+base_url = "https://relay.example/v1"
+wire_api = "responses"
+"#;
+        let plan = build_plan(
+            "Relay",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_str(plan.catalog_json.as_deref().unwrap()).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|model| model["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["gpt-5"]);
+    }
+
+    #[test]
+    fn official_provider_does_not_write_a_launch_catalog() {
+        let config = "model = \"gpt-5.5\"\n";
+        let plan = build_plan(
+            "OpenAI",
+            "official",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan.catalog_json.is_none());
+        assert!(plan.env.is_empty());
+        assert!(!plan
+            .overrides
+            .iter()
+            .any(|item| item.starts_with("model_catalog_json")));
+    }
+
+    #[test]
+    fn official_provider_targets_builtin_openai_provider() {
+        let config = "model = \"gpt-5.5\"\n";
+        let plan = build_plan(
+            "OpenAI",
+            "official",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan.overrides.contains(&"model_provider='openai'".to_string()));
+        assert!(plan.overrides.contains(&"model='gpt-5.5'".to_string()));
+        assert!(!plan
+            .overrides
+            .iter()
+            .any(|item| item.starts_with("model_providers")));
+    }
+
+    #[test]
+    fn official_provider_neutralizes_live_effort_leftovers() {
+        let config = "model = \"gpt-5.5\"\n";
+        let plan = build_plan(
+            "OpenAI",
+            "official",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "model_provider = \"custom\"\nmodel_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        assert!(plan
+            .overrides
+            .contains(&"model_reasoning_effort='medium'".to_string()));
+    }
+
+    #[test]
+    fn official_provider_reuses_live_official_config_and_pins_live_model() {
+        for live in [
+            "model = \"gpt-5.4\"\nmodel_context_window = 1000000\n",
+            "model_provider = \"openai\"\nmodel = \"gpt-5.4\"\nmodel_context_window = 1000000\n",
+        ] {
+            let plan = build_plan(
+                "OpenAI",
+                "official",
+                &settings("", None),
+                CodexCatalogToolProfile::Full,
+                live,
+            )
+            .unwrap_or_else(|error| panic!("live={live:?} error={error}"));
+            assert!(plan.overrides.contains(&"model_provider='openai'".to_string()));
+            assert!(plan.overrides.contains(&"model='gpt-5.4'".to_string()));
+            // Live official keys are kept, not neutralized or reported uncovered.
+            assert!(!plan
+                .overrides
+                .iter()
+                .any(|item| item.starts_with("model_context_window")));
+            assert!(plan.catalog_json.is_none());
+        }
+    }
+
+    #[test]
+    fn official_provider_rejects_third_party_live_model_leftover() {
+        let live = "model_provider = \"custom\"\nmodel = \"deepseek-v4\"\n";
+        let error = build_plan(
+            "OpenAI",
+            "official",
+            &settings("", None),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap_err();
+        assert!(error.contains("残留"), "error={error}");
+        assert!(error.contains("配置项：model，"), "error={error}");
+    }
+
+    #[test]
+    fn official_provider_rejects_live_third_party_catalog_or_base_url_override() {
+        let config = "model = \"gpt-5.5\"\n";
+        let settings = settings(config, None);
+        for live in [
+            "model_catalog_json = \"custom.json\"\n",
+            "openai_base_url = \"https://relay.example/v1\"\n",
+        ] {
+            let error = build_plan(
+                "OpenAI",
+                "official",
+                &settings,
+                CodexCatalogToolProfile::Full,
+                live,
+            )
+            .unwrap_err();
+            assert!(error.contains("第三方模型目录或地址覆盖"), "error={error}");
+            assert!(error.contains("请先应用官方账号"), "error={error}");
+        }
+    }
+
+    #[test]
+    fn live_profile_selector_refuses_launch() {
+        for (settings_config, category) in [
+            (settings(RELAY_CONFIG, Some("sk-test")), "custom"),
+            (settings("model = \"gpt-5.5\"\n", None), "official"),
+        ] {
+            let error = build_plan(
+                "Relay",
+                category,
+                &settings_config,
+                CodexCatalogToolProfile::Full,
+                "profile = \"work\"\n",
+            )
+            .unwrap_err();
+            assert!(error.contains("profile"), "error={error}");
+            assert!(error.contains("切换渠道"), "error={error}");
+        }
+    }
+
+    #[test]
+    fn custom_provider_without_table_is_rejected() {
+        let config = "model = \"gpt-5\"\n";
+        let error = build_plan(
+            "Relay",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap_err();
+        assert!(error.contains("no model provider configuration"));
+    }
+
+    #[test]
+    fn custom_provider_uses_display_name_instead_of_openai_placeholder() {
+        let config = r#"
+model = "gpt-5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "OpenAI"
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+wire_api = "responses"
+"#;
+        let plan = build_plan(
+            "Volcengine Ark",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&plan, "custom").contains("name='Volcengine Ark'"));
+    }
+
+    #[test]
+    fn openai_display_name_falls_back_to_ai_toolbox() {
+        let config = r#"
+model = "gpt-5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "OpenAI"
+base_url = "https://relay.example/v1"
+wire_api = "responses"
+"#;
+        let plan = build_plan(
+            "openai",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&plan, "custom").contains("name='AI Toolbox'"));
+    }
+
+    #[test]
+    fn reasoning_summaries_flag_is_never_passed_on_the_command_line() {
+        let card = KIMI_CONFIG.replace(
+            "model_provider = \"custom\"\n",
+            "model_provider = \"custom\"\nmodel_supports_reasoning_summaries = true\n",
+        );
+        let lives = [
+            "",
+            "model_supports_reasoning_summaries = true\n",
+            "model_supports_reasoning_summaries = false\n",
+        ];
+        for config in [KIMI_CONFIG, card.as_str()] {
+            for live in lives {
+                let plan = build_plan(
+                    "Kimi",
+                    "custom",
+                    &settings(config, Some("sk-kimi")),
+                    CodexCatalogToolProfile::Full,
+                    live,
+                )
+                .unwrap();
+                assert!(
+                    plan.overrides
+                        .iter()
+                        .all(|item| !item.starts_with("model_supports_reasoning_summaries")),
+                    "config={config:?} live={live:?} overrides={:?}",
+                    plan.overrides
+                );
+                assert!(plan.overrides.contains(&"model='kimi-k2'".to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn leftover_headers_in_the_live_table_refuse_to_open() {
+        let live = r#"model_provider = "custom"
+
+[model_providers.custom]
+name = "Other"
+base_url = "https://other.example/v1"
+http_headers = { "X-Api-Key" = "other-secret" }
+"#;
+        let error = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap_err();
+        assert!(error.contains("model_providers.custom.http_headers"), "error={error}");
+        assert!(error.contains("应用"), "error={error}");
+    }
+
+    #[test]
+    fn keyless_card_cannot_mask_a_leftover_bearer_but_managed_key_can() {
+        let live = r#"[model_providers.custom]
+name = "Paid"
+base_url = "https://paid.example/v1"
+experimental_bearer_token = "sk-paid"
+request_max_retries = 5
+stream_max_retries = 3
+stream_idle_timeout_ms = 30000
+websocket_connect_timeout_ms = 10000
+"#;
+        let error = build_plan(
+            "Local",
+            "custom",
+            &settings(KIMI_CONFIG, None),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("model_providers.custom.experimental_bearer_token"),
+            "error={error}"
+        );
+
+        let managed = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-new")),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap();
+        let table = provider_table_override(&managed, "custom");
+        assert!(table.contains("env_key='AI_TOOLBOX_CODEX_API_KEY'"));
+        assert!(!table.contains("experimental_bearer_token"));
+        assert!(managed
+            .env
+            .iter()
+            .any(|(key, value)| key == AI_TOOLBOX_CODEX_API_KEY && value == "sk-new"));
+        assert!(managed
+            .overrides
+            .iter()
+            .all(|item| !item.contains("sk-new") && !item.contains("sk-paid")));
+    }
+
+    #[test]
+    fn live_top_level_and_nested_leftovers_are_neutralized() {
+        let live = r#"model = "other"
+review_model = "other-review"
+model_reasoning_effort = "xhigh"
+plan_mode_reasoning_effort = "xhigh"
+model_verbosity = "high"
+model_context_window = 1000000
+
+[agents]
+default_subagent_model = "other-mini"
+default_subagent_reasoning_effort = "xhigh"
+
+[memories]
+extract_model = "other-mem"
+consolidation_model = "other-cons"
+"#;
+        let plan = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_str(plan.catalog_json.as_deref().unwrap()).unwrap();
+        let entry = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == "kimi-k2")
+            .unwrap();
+        let effort = entry["default_reasoning_level"].as_str().unwrap();
+        let verbosity = entry["default_verbosity"].as_str().unwrap();
+        let context_window = entry["context_window"].as_u64().unwrap();
+
+        assert!(plan
+            .overrides
+            .contains(&format!("model_reasoning_effort='{effort}'")));
+        assert!(plan
+            .overrides
+            .contains(&format!("plan_mode_reasoning_effort='{effort}'")));
+        assert!(plan
+            .overrides
+            .contains(&format!("agents.default_subagent_reasoning_effort='{effort}'")));
+        assert!(plan
+            .overrides
+            .contains(&format!("model_verbosity='{verbosity}'")));
+        assert!(plan
+            .overrides
+            .contains(&format!("model_context_window={context_window}")));
+        assert!(plan
+            .overrides
+            .contains(&"review_model='kimi-k2'".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"agents.default_subagent_model='kimi-k2'".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"memories.extract_model='kimi-k2'".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"memories.consolidation_model='kimi-k2'".to_string()));
+    }
+
+    #[test]
+    fn native_safe_verbosity_leftover_falls_back_to_medium() {
+        let config = r#"
+model = "doubao-seed-2-1-pro"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "DouBao"
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+wire_api = "responses"
+"#;
+        let plan = build_plan(
+            "DouBao",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::NativeSafe,
+            "model_verbosity = \"high\"\n",
+        )
+        .unwrap();
+        assert!(plan
+            .overrides
+            .contains(&"model_verbosity='medium'".to_string()));
+    }
+
+    #[test]
+    fn leftovers_without_equivalent_override_refuse_launch() {
+        let config = r#"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Kimi"
+base_url = "https://api.moonshot.cn/v1"
+wire_api = "responses"
+"#;
+        let error = build_plan(
+            "Kimi",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "model_context_window = 1000000\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("model_context_window"), "error={error}");
+
+        let live = "model_auto_compact_token_limit = 500000\n";
+        let error = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap_err();
+        assert!(error.contains("model_auto_compact_token_limit"), "error={error}");
+    }
+
+    #[test]
+    fn leftover_catalog_pointer_is_replaced_by_the_cards_own_model() {
+        let live = "model_catalog_json = \"/old/catalog.json\"\n";
+        let plan = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_str(plan.catalog_json.as_deref().unwrap()).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["kimi-k2"]);
+        assert!(plan.overrides.contains(&format!(
+            "model_catalog_json='{TEST_CATALOG_PATH}'"
+        )));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.contains("/old/catalog.json")));
+    }
+
+    #[test]
+    fn invalid_live_config_is_rejected() {
+        let error = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            "not = [valid",
+        )
+        .unwrap_err();
+        assert!(error.contains("config.toml"), "error={error}");
+    }
+
+    #[test]
+    fn windows_batch_rejects_unsafe_override_characters() {
+        for offending in [
+            "model_providers.custom={name=\"a\"}",
+            "model='100%'",
+            "model='a^b'",
+            "model_providers.custom={http_headers={Authorization=\"Bearer secret-token\"}}",
+        ] {
+            let overrides = vec![offending.to_string()];
+            let error = build_launch_invocation(&overrides, false, true).unwrap_err();
+            assert!(error.contains("Windows 终端"), "error={error}");
+            // Only the config key is echoed, never the value (which may hold a token).
+            assert!(!error.contains("secret-token"), "error={error}");
+            // POSIX / Git Bash mode can pass these safely.
+            assert!(build_launch_invocation(&overrides, false, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn windows_batch_limits_override_count() {
+        let too_many: Vec<String> = (0..=CODEX_OVERRIDE_BATCH_VAR_LIMIT)
+            .map(|index| format!("k{index}=1"))
+            .collect();
+        assert!(build_launch_invocation(&too_many, false, true).is_err());
+
+        let at_limit: Vec<String> = (0..CODEX_OVERRIDE_BATCH_VAR_LIMIT)
+            .map(|index| format!("k{index}=1"))
+            .collect();
+        assert!(build_launch_invocation(&at_limit, false, true).is_ok());
+    }
+
+    #[test]
+    fn windows_batch_uses_placeholder_variables_for_overrides() {
+        let overrides = vec![
+            "model_provider='custom'".to_string(),
+            "model_providers.custom={base_url='https://relay.example/v1?a=1&b=2'}".to_string(),
+        ];
+        let invocation = build_launch_invocation(&overrides, true, true).unwrap();
+        assert_eq!(
+            invocation.batch_vars,
+            vec![
+                ("AI_TOOLBOX_CODEX_C0".to_string(), overrides[0].clone()),
+                ("AI_TOOLBOX_CODEX_C1".to_string(), overrides[1].clone()),
+            ]
+        );
+        assert_eq!(
+            invocation.windows_args,
+            Some(vec![
+                "-c".to_string(),
+                "\"%AI_TOOLBOX_CODEX_C0%\"".to_string(),
+                "-c".to_string(),
+                "\"%AI_TOOLBOX_CODEX_C1%\"".to_string(),
+                "--dangerously-bypass-approvals-and-sandbox".to_string(),
+            ])
+        );
+        assert_eq!(
+            invocation.args,
+            vec![
+                "-c".to_string(),
+                overrides[0].clone(),
+                "-c".to_string(),
+                overrides[1].clone(),
+                "--dangerously-bypass-approvals-and-sandbox".to_string(),
+            ]
+        );
+
+        let posix = build_launch_invocation(&overrides, false, false).unwrap();
+        assert!(posix.windows_args.is_none());
+        assert!(posix.batch_vars.is_empty());
+        assert_eq!(
+            posix.args,
+            vec![
+                "-c".to_string(),
+                overrides[0].clone(),
+                "-c".to_string(),
+                overrides[1].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn provider_top_level_arrays_tables_and_nested_keys_are_forwarded() {
+        let config = r#"
+model = "kimi-k2"
+model_provider = "custom"
+approval_policy = "on-request"
+notify = ["/bin/notify", "done"]
+sandbox_workspace_write = { network_access = true }
+
+[features]
+shell_snapshot = true
+
+[agents]
+default_subagent_model = "kimi-k2"
+max_depth = 3
+
+[memories]
+extract_model = "kimi-k2"
+
+[model_providers.custom]
+name = "Kimi"
+base_url = "https://api.moonshot.cn/v1"
+wire_api = "responses"
+"#;
+        let live = r#"model_reasoning_effort = "xhigh"
+
+[agents]
+default_subagent_model = "other-mini"
+"#;
+        let plan = build_plan(
+            "Kimi",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap();
+        assert!(plan
+            .overrides
+            .contains(&"approval_policy='on-request'".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"notify=['/bin/notify','done']".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"sandbox_workspace_write={network_access=true}".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"features.shell_snapshot=true".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"agents.default_subagent_model='kimi-k2'".to_string()));
+        assert!(plan.overrides.contains(&"agents.max_depth=3".to_string()));
+        assert!(plan
+            .overrides
+            .contains(&"memories.extract_model='kimi-k2'".to_string()));
+        // Provider-declared nested keys are not duplicated by neutralization.
+        assert_eq!(
+            plan.overrides
+                .iter()
+                .filter(|item| item.starts_with("agents.default_subagent_model="))
+                .count(),
+            1
+        );
+        // Live effort still neutralized.
+        assert!(plan
+            .overrides
+            .contains(&"model_reasoning_effort='medium'".to_string()));
     }
 
     #[test]
