@@ -4346,7 +4346,9 @@ async fn send_resolved_endpoint_request(
                 let is_2xx_protocol_error = protocol_error_kind.is_some();
                 if let Some(failure_kind) = protocol_error_kind
                     .or_else(|| classify_empty_success_response(&response))
-                    .or_else(|| classify_status_failure(response.status_code))
+                    .or_else(|| {
+                        classify_status_failure_with_response(response.status_code, &response)
+                    })
                 {
                     let original_status_code = response.status_code;
                     let is_rate_limit = failure_kind == GatewayFailureKind::RateLimit
@@ -5352,6 +5354,26 @@ async fn forward_model_router_targets(
             );
         }
     }
+    // Cooling targets stay last in the pure ordering above (used by catalogs and
+    // connectivity tests), but real requests must not probe them and escalate
+    // their backoff. Skip active cooldowns here and remember what was skipped so
+    // an all-cooling route can answer 503 `cooling_down` without any upstream
+    // attempt.
+    let mut skipped_by_health: Vec<String> = Vec::new();
+    let mut targets = targets;
+    if !is_connectivity_test {
+        targets.retain(|selected| {
+            let available =
+                is_model_available(context, &model_router_health_key(route, &selected.target));
+            if !available {
+                let provider_id = selected.target.provider_id.clone();
+                if !skipped_by_health.contains(&provider_id) {
+                    skipped_by_health.push(provider_id);
+                }
+            }
+            available
+        });
+    }
 
     // Inherit the owning provider's billing metadata; fall back to the per-CLI
     // app-config defaults when the route is a direct `/plugin/model-router` hit.
@@ -5382,6 +5404,7 @@ async fn forward_model_router_targets(
     let wants_count_tokens = raw_request_path.ends_with("/count_tokens");
 
     let target_count = targets.len();
+    let attempts_before_targets = retry_state.provider_attempts.len();
     let mut unsupported_count_tokens: Option<(String, AiProtocol)> = None;
     let mut last_failure_response: Option<DebugHttpResponse> = None;
     'targets: for (target_index, selected) in targets.into_iter().enumerate() {
@@ -5738,7 +5761,9 @@ async fn forward_model_router_targets(
                     let is_2xx_protocol_error = protocol_error_kind.is_some();
                     if let Some(failure_kind) = protocol_error_kind
                         .or_else(|| classify_empty_success_response(&response))
-                        .or_else(|| classify_status_failure(response.status_code))
+                        .or_else(|| {
+                            classify_status_failure_with_response(response.status_code, &response)
+                        })
                     {
                         let original_status_code = response.status_code;
                         // 429 facts must be read before `response` moves into the
@@ -6051,6 +6076,31 @@ async fn forward_model_router_targets(
                 }
             }
         }
+    }
+
+    if last_failure_response.is_none()
+        && unsupported_count_tokens.is_none()
+        && retry_state.provider_attempts.len() == attempts_before_targets
+        && !skipped_by_health.is_empty()
+    {
+        let mut response = json_response(
+            503,
+            "Service Unavailable",
+            json!({
+                "error": "model_temporarily_unavailable",
+                "message": "All model route channels for this model are cooling down; no upstream request was attempted.",
+                "skipped_providers": skipped_by_health,
+            }),
+            route.route_name,
+            None,
+            "all model route channels for this model are cooling down",
+        );
+        response.cli_key = Some(route.cli_key);
+        response.requested_model = Some(requested_model.clone());
+        response.error_category = Some("cooling_down".to_string());
+        apply_billing_meta(&mut response);
+        let response = attach_prior_retry_state(response, retry_state);
+        return ModelRouterOutcome::ContinueFailover(response);
     }
 
     if let Some(mut response) = last_failure_response {
@@ -8550,7 +8600,9 @@ async fn forward_to_upstream(
                     let is_2xx_protocol_error = protocol_error_kind.is_some();
                     if let Some(failure_kind) = protocol_error_kind
                         .or_else(|| classify_empty_success_response(&response))
-                        .or_else(|| classify_status_failure(response.status_code))
+                        .or_else(|| {
+                            classify_status_failure_with_response(response.status_code, &response)
+                        })
                     {
                         let original_status_code = response.status_code;
                         // 429 facts must be read before `response` moves into the
@@ -10858,7 +10910,8 @@ pub(super) async fn run_websocket_aux_http(
     }
     if !(200..400).contains(&response.status_code) {
         let status_code = response.status_code;
-        let kind = classify_status_failure(status_code).unwrap_or(GatewayFailureKind::Upstream5xx);
+        let kind = classify_status_failure_with_response(status_code, &response)
+            .unwrap_or(GatewayFailureKind::Upstream5xx);
         let message = upstream_error_message(&response.body)
             .unwrap_or_else(|| format!("Auxiliary upstream returned HTTP {status_code}"));
         return websocket_aux_failure_from_response(
@@ -16011,10 +16064,13 @@ pub(super) fn can_retry_current_provider(
     retry_count: u32,
     max_retry_count: u32,
 ) -> bool {
-    // HTTP 401/402/403 (GatewayFailureKind::Auth) is a credential/quota rejection
-    // that cannot recover by retrying the exact same provider; fail over immediately
-    // (cc-switch 984394c0).
-    failure_kind != GatewayFailureKind::Auth
+    // HTTP 401/403 (Auth) and model-scoped 402 (ModelQuota) are credential or
+    // quota rejections that cannot recover by retrying the exact same provider;
+    // fail over immediately (cc-switch 984394c0).
+    !matches!(
+        failure_kind,
+        GatewayFailureKind::Auth | GatewayFailureKind::ModelQuota
+    )
         && should_retry_failure(failure_kind)
         && provider_retry_count < per_provider_retry_count
         && retry_count < max_retry_count
@@ -23886,15 +23942,236 @@ pub(super) fn classify_status_failure(status_code: u16) -> Option<GatewayFailure
     match status_code {
         200..=399 => None,
         400 => Some(GatewayFailureKind::UpstreamBadRequest),
-        // 402 Payment Required is a provider-side billing/quota failure, not a client
-        // request schema error. Treat it like auth so failover can switch providers.
-        401 | 402 | 403 => Some(GatewayFailureKind::Auth),
+        // 401/403 are credential rejections. A bare 402 without a response body
+        // is scoped to the model as the safe default: a model-level quota only
+        // cools that target model, while an explicit account/channel signal is
+        // upgraded to provider-wide Auth by the response-aware helper below.
+        401 | 403 => Some(GatewayFailureKind::Auth),
+        402 => Some(GatewayFailureKind::ModelQuota),
         404 => Some(GatewayFailureKind::ModelNotFound),
         408 => Some(GatewayFailureKind::Timeout),
         429 => Some(GatewayFailureKind::RateLimit),
         500..=599 => Some(GatewayFailureKind::Upstream5xx),
         _ => Some(GatewayFailureKind::RequestSchema),
     }
+}
+
+/// Maximum prefix of an upstream 402 body scanned for quota hints. Error
+/// envelopes are small; the cap bounds work if a provider returns a large page.
+const PAYMENT_REQUIRED_BODY_SCAN_LIMIT: usize = 16 * 1024;
+
+#[derive(Default)]
+struct PaymentRequiredSignals {
+    model: bool,
+    provider: bool,
+}
+
+impl PaymentRequiredSignals {
+    fn observe_structured(&mut self, raw: &str) {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        if is_model_quota_code(&normalized) {
+            self.model = true;
+        }
+        if is_provider_quota_code(&normalized) {
+            self.provider = true;
+        }
+    }
+
+    fn observe_message(&mut self, raw: &str) {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        if is_model_quota_message(&normalized) {
+            self.model = true;
+        }
+        if is_provider_quota_message(&normalized) {
+            self.provider = true;
+        }
+    }
+
+    fn observe_json(&mut self, value: &Value) {
+        for pointer in [
+            "/error/code",
+            "/error/type",
+            "/code",
+            "/type",
+            "/response/error/code",
+            "/response/error/type",
+        ] {
+            if let Some(text) = value.pointer(pointer).and_then(Value::as_str) {
+                self.observe_structured(text);
+            }
+        }
+        for pointer in [
+            "/error/message",
+            "/message",
+            "/detail",
+            "/response/error/message",
+        ] {
+            if let Some(text) = value.pointer(pointer).and_then(Value::as_str) {
+                self.observe_message(text);
+            }
+        }
+        // Some providers return `{"error": "Insufficient credits"}` or a bare
+        // JSON string instead of an object with `message`.
+        if let Some(text) = value.pointer("/error").and_then(Value::as_str) {
+            self.observe_message(text);
+        }
+        if let Some(text) = value.as_str() {
+            self.observe_message(text);
+        }
+    }
+
+    fn observe_body(&mut self, body: &[u8]) {
+        if body.is_empty() {
+            return;
+        }
+        let prefix = &body[..body.len().min(PAYMENT_REQUIRED_BODY_SCAN_LIMIT)];
+        match serde_json::from_slice::<Value>(prefix) {
+            Ok(value) => self.observe_json(&value),
+            Err(_) => self.observe_message(&String::from_utf8_lossy(prefix)),
+        }
+    }
+
+    fn into_failure_kind(self) -> GatewayFailureKind {
+        // Model-level signals take priority; an explicit account/channel signal
+        // without any model signal widens the cooldown to the provider. Anything
+        // ambiguous stays on the safe model-scoped default.
+        if self.model {
+            GatewayFailureKind::ModelQuota
+        } else if self.provider {
+            GatewayFailureKind::Auth
+        } else {
+            GatewayFailureKind::ModelQuota
+        }
+    }
+}
+
+fn is_model_quota_code(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "model_quota_exceeded"
+            | "model_limit_exceeded"
+            | "model_balance_insufficient"
+            | "insufficient_model_quota"
+            | "model_credit_exhausted"
+    ) || (normalized.contains("model")
+        && ["quota", "balance", "credit", "limit"]
+            .iter()
+            .any(|keyword| normalized.contains(keyword)))
+}
+
+fn is_provider_quota_code(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "insufficient_user_quota"
+            | "account_deactivated"
+            | "account_suspended"
+            | "billing_hard_limit_reached"
+            | "organization_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "credit_balance_exhausted"
+            | "insufficient_account_balance"
+            | "token_quota_exhausted"
+    ) || normalized.contains("account")
+        || normalized.contains("organization")
+        || normalized.contains("billing_hard_limit")
+        || normalized.contains("user_quota")
+        || normalized.contains("token_quota")
+        || normalized.contains("api_key")
+        || normalized.contains("apikey")
+        || normalized.contains("credit_balance")
+        || normalized.contains("spend_limit")
+        || normalized.contains("insufficient_credits")
+}
+
+fn is_model_quota_message(normalized: &str) -> bool {
+    (normalized.contains("模型")
+        && ["额度", "余额", "配额", "超额", "用尽", "不足", "限额"]
+            .iter()
+            .any(|keyword| normalized.contains(keyword)))
+        || (normalized.contains("model")
+            && [
+                "quota",
+                "balance",
+                "credit",
+                "limit",
+                "allowance",
+                "exceeded",
+                "insufficient",
+                "exhausted",
+            ]
+            .iter()
+            .any(|keyword| normalized.contains(keyword)))
+}
+
+fn is_provider_quota_message(normalized: &str) -> bool {
+    [
+        "账户余额",
+        "账号余额",
+        "用户余额",
+        "用户额度",
+        "令牌额度",
+        "密钥额度",
+        "账户欠费",
+        "账号欠费",
+        "account balance",
+        "account credit",
+        "user quota",
+        "token quota",
+        "api key quota",
+        "organization spend limit",
+        "billing hard limit",
+        "account has insufficient",
+        "insufficient credits",
+        "insufficient account",
+    ]
+    .iter()
+    .any(|keyword| normalized.contains(keyword))
+}
+
+fn classify_payment_required_response(response: &DebugHttpResponse) -> GatewayFailureKind {
+    let mut signals = PaymentRequiredSignals::default();
+    signals.observe_body(&response.body);
+    if let Some(upstream_body) = response.upstream_response_body.as_deref() {
+        signals.observe_body(upstream_body);
+    }
+    signals.into_failure_kind()
+}
+
+fn classify_payment_required_value(value: &Value) -> GatewayFailureKind {
+    let mut signals = PaymentRequiredSignals::default();
+    signals.observe_json(value);
+    signals.into_failure_kind()
+}
+
+/// Response-body-aware status failure classification: 402 is scoped from the
+/// error body (defaulting to model-level), every other status keeps the plain
+/// code mapping.
+pub(super) fn classify_status_failure_with_response(
+    status_code: u16,
+    response: &DebugHttpResponse,
+) -> Option<GatewayFailureKind> {
+    if status_code == 402 {
+        return Some(classify_payment_required_response(response));
+    }
+    classify_status_failure(status_code)
+}
+
+/// Value-based counterpart used by Codex WebSocket turn errors, where the error
+/// arrives as a JSON event rather than an HTTP response body.
+pub(super) fn classify_status_failure_for_value(
+    status_code: u16,
+    value: &Value,
+) -> Option<GatewayFailureKind> {
+    if status_code == 402 {
+        return Some(classify_payment_required_value(value));
+    }
+    classify_status_failure(status_code)
 }
 
 fn should_retry_failure(kind: GatewayFailureKind) -> bool {
@@ -34943,14 +35220,125 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert_eq!(weight.category, "upstream_bad_request");
     }
 
+    fn payment_required_response(body: &[u8]) -> DebugHttpResponse {
+        let mut response = empty_response(402, "Payment Required", "openai-compatible", "");
+        response.body = body.to_vec();
+        response
+    }
+
     #[test]
-    fn payment_required_is_retryable_provider_auth_failure() {
-        assert_eq!(classify_status_failure(402), Some(GatewayFailureKind::Auth));
-        assert!(should_retry_failure(GatewayFailureKind::Auth));
-        let weight = model_health::classify_failure(GatewayFailureKind::Auth);
-        assert_eq!(weight.scope, model_health::FailureScope::Provider);
+    fn payment_required_defaults_to_model_quota_without_body() {
+        assert_eq!(
+            classify_status_failure(402),
+            Some(GatewayFailureKind::ModelQuota)
+        );
+        assert!(should_retry_failure(GatewayFailureKind::ModelQuota));
+        let weight = model_health::classify_failure(GatewayFailureKind::ModelQuota);
+        assert_eq!(weight.scope, model_health::FailureScope::Model);
         assert_eq!(weight.score, 5);
-        assert_eq!(weight.category, "auth");
+        assert_eq!(weight.category, "model_quota");
+
+        for body in [
+            b"".as_slice(),
+            br#"{"error":{"message":"payment required"}}"#.as_slice(),
+            br#"{"error":{"type":"billing_error","message":"payment required"}}"#.as_slice(),
+            br#"{"error":{"code":"insufficient_quota","message":"quota exceeded"}}"#.as_slice(),
+            "额度不足".as_bytes(),
+        ] {
+            let response = payment_required_response(body);
+            assert_eq!(
+                classify_status_failure_with_response(402, &response),
+                Some(GatewayFailureKind::ModelQuota),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn payment_required_model_quota_signals_stay_model_scoped() {
+        for body in [
+            r#"{"error":{"message":"模型额度超额或余额不足"}}"#.as_bytes(),
+            r#"{"error":{"message":"quota exceeded for model"}}"#.as_bytes(),
+            r#"{"error":{"message":"insufficient balance for model"}}"#.as_bytes(),
+            r#"{"error":{"code":"model_quota_exceeded"}}"#.as_bytes(),
+            r#"{"error":{"type":"model_limit_exceeded"}}"#.as_bytes(),
+            "模型配额已用尽".as_bytes(),
+        ] {
+            let response = payment_required_response(body);
+            assert_eq!(
+                classify_status_failure_with_response(402, &response),
+                Some(GatewayFailureKind::ModelQuota),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn payment_required_account_signals_widen_to_provider_auth() {
+        for body in [
+            r#"{"error":{"message":"Insufficient credits"}}"#.as_bytes(),
+            r#"{"error":{"code":"insufficient_user_quota"}}"#.as_bytes(),
+            r#"{"error":{"type":"billing_hard_limit_reached"}}"#.as_bytes(),
+            r#"{"error":{"message":"账户余额不足"}}"#.as_bytes(),
+            r#"{"error":{"message":"Your account has insufficient balance"}}"#.as_bytes(),
+            "账号欠费".as_bytes(),
+        ] {
+            let response = payment_required_response(body);
+            assert_eq!(
+                classify_status_failure_with_response(402, &response),
+                Some(GatewayFailureKind::Auth),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn payment_required_scope_reads_pre_conversion_upstream_body() {
+        let mut response = payment_required_response(
+            br#"{"type":"error","error":{"type":"api_error","message":"payment required"}}"#,
+        );
+        response.upstream_response_body =
+            Some(br#"{"error":{"code":"insufficient_user_quota","message":"quota"}}"#.to_vec());
+        assert_eq!(
+            classify_status_failure_with_response(402, &response),
+            Some(GatewayFailureKind::Auth)
+        );
+
+        response.upstream_response_body =
+            Some(br#"{"error":{"code":"model_balance_insufficient"}}"#.to_vec());
+        assert_eq!(
+            classify_status_failure_with_response(402, &response),
+            Some(GatewayFailureKind::ModelQuota)
+        );
+    }
+
+    #[test]
+    fn payment_required_value_classification_matches_ws_error_events() {
+        assert_eq!(
+            classify_status_failure_for_value(
+                402,
+                &json!({"type":"error","status":402,"error":{"message":"quota exceeded for model"}})
+            ),
+            Some(GatewayFailureKind::ModelQuota)
+        );
+        assert_eq!(
+            classify_status_failure_for_value(
+                402,
+                &json!({"type":"error","status":402,"error":{"message":"Insufficient credits"}})
+            ),
+            Some(GatewayFailureKind::Auth)
+        );
+        assert_eq!(
+            classify_status_failure_for_value(402, &json!({"status":402})),
+            Some(GatewayFailureKind::ModelQuota)
+        );
+        assert_eq!(
+            classify_status_failure_for_value(429, &json!({"status":429})),
+            Some(GatewayFailureKind::RateLimit)
+        );
     }
 
     #[test]
@@ -35399,6 +35787,11 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         assert!(should_retry_status_or_kind(
             Some(429),
             GatewayFailureKind::RateLimit,
+            &defaults
+        ));
+        assert!(should_retry_status_or_kind(
+            Some(402),
+            GatewayFailureKind::ModelQuota,
             &defaults
         ));
         assert!(!should_retry_status_or_kind(
@@ -36149,6 +36542,13 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
     fn auth_failures_401_402_403_skip_same_provider_retry() {
         assert!(!can_retry_current_provider(
             GatewayFailureKind::Auth,
+            0,
+            2,
+            0,
+            5
+        ));
+        assert!(!can_retry_current_provider(
+            GatewayFailureKind::ModelQuota,
             0,
             2,
             0,

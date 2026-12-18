@@ -15,6 +15,9 @@ pub enum GatewayFailureKind {
     Upstream5xx,
     UpstreamBadRequest,
     ModelNotFound,
+    /// 402 scoped to one model (including the safe default when the upstream
+    /// body does not clearly name an account-level quota).
+    ModelQuota,
     Auth,
     RequestSchema,
     ClientCancelled,
@@ -75,6 +78,11 @@ pub fn classify_failure(kind: GatewayFailureKind) -> FailureWeight {
             scope: FailureScope::Model,
             score: 5,
             category: "model_not_found",
+        },
+        GatewayFailureKind::ModelQuota => FailureWeight {
+            scope: FailureScope::Model,
+            score: 5,
+            category: "model_quota",
         },
         GatewayFailureKind::Auth => FailureWeight {
             scope: FailureScope::Provider,
@@ -322,28 +330,14 @@ impl ModelHealthRegistry {
         match weight.scope {
             FailureScope::None => false,
             FailureScope::Model => {
-                let threshold = self.settings.model_failure_score_threshold;
                 let entry = self.model_entries.entry(key.clone()).or_default();
-                add_failure(entry, weight, &self.settings, now);
-                if entry.failure_score >= threshold || entry.state == ModelHealthStateKind::Probing
-                {
-                    open_entry(entry, &self.settings, now);
-                } else if entry.failure_score > 0 {
-                    entry.state = ModelHealthStateKind::Degraded;
-                }
+                record_entry_failure(entry, weight, &self.settings, now);
                 true
             }
             FailureScope::Provider => {
                 let provider_key = ProviderHealthKey::from(key);
-                let threshold = self.settings.model_failure_score_threshold;
                 let entry = self.provider_entries.entry(provider_key).or_default();
-                add_failure(entry, weight, &self.settings, now);
-                if entry.failure_score >= threshold || entry.state == ModelHealthStateKind::Probing
-                {
-                    open_entry(entry, &self.settings, now);
-                } else if entry.failure_score > 0 {
-                    entry.state = ModelHealthStateKind::Degraded;
-                }
+                record_entry_failure(entry, weight, &self.settings, now);
                 true
             }
         }
@@ -406,6 +400,33 @@ fn record_entry_success(entry: &mut ModelHealthEntry, half_open_success_required
     }
 
     *entry = ModelHealthEntry::default();
+}
+
+fn record_entry_failure(
+    entry: &mut ModelHealthEntry,
+    weight: FailureWeight,
+    settings: &ProxyGatewaySettings,
+    now: DateTime<Utc>,
+) {
+    // Failures observed while the entry is still inside an active cooldown must
+    // not re-open it: otherwise every retry during the window doubles the backoff
+    // and pushes `next_retry_at` further out. Only refresh the observation fields.
+    if is_cooling(entry, now) {
+        entry.last_failure_at = Some(now);
+        entry.last_error_category = Some(weight.category.to_string());
+        return;
+    }
+    add_failure(entry, weight, settings, now);
+    if entry.failure_score >= settings.model_failure_score_threshold
+        || entry.state == ModelHealthStateKind::Probing
+        // An expired cooldown that has not been refreshed to Probing yet still
+        // reopens on failure (equivalent to a failed probe).
+        || entry.state == ModelHealthStateKind::CoolingDown
+    {
+        open_entry(entry, settings, now);
+    } else if entry.failure_score > 0 {
+        entry.state = ModelHealthStateKind::Degraded;
+    }
 }
 
 fn add_failure(
@@ -505,6 +526,109 @@ mod tests {
 
         assert!(!registry.is_model_available(&haiku, now));
         assert!(registry.is_model_available(&opus, now));
+    }
+
+    #[test]
+    fn model_quota_failure_only_cools_target_model_on_provider() {
+        let failure = classify_failure(GatewayFailureKind::ModelQuota);
+        assert_eq!(failure.scope, FailureScope::Model);
+        assert_eq!(failure.score, 5);
+        assert_eq!(failure.category, "model_quota");
+
+        let now = Utc::now();
+        let mut registry = ModelHealthRegistry::new(test_settings());
+        let model_a = key("model-a");
+        let model_b = key("model-b");
+
+        registry.record_failure(&model_a, GatewayFailureKind::ModelQuota, now);
+
+        assert!(!registry.is_model_available(&model_a, now));
+        assert!(registry.is_model_available(&model_b, now));
+        assert!(registry
+            .provider_entry(&ProviderHealthKey::from(&model_a))
+            .is_none());
+        let entry = registry.model_entry(&model_a).unwrap();
+        assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+        assert_eq!(entry.last_error_category.as_deref(), Some("model_quota"));
+    }
+
+    #[test]
+    fn repeated_failures_during_active_cooldown_do_not_escalate_backoff() {
+        let now = Utc::now();
+        let mut registry = ModelHealthRegistry::new(test_settings());
+        let haiku = key("haiku");
+        let provider_key = ProviderHealthKey::from(&haiku);
+
+        registry.record_failure(&haiku, GatewayFailureKind::ModelQuota, now);
+        let initial_retry_at = Some(now + Duration::seconds(60));
+        let entry = registry.model_entry(&haiku).unwrap();
+        assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+        assert_eq!(entry.consecutive_open_count, 1);
+        assert_eq!(entry.next_retry_at, initial_retry_at);
+
+        for offset in 1..=12 {
+            let later = now + Duration::seconds(offset);
+            registry.record_failure(&haiku, GatewayFailureKind::ModelQuota, later);
+            let entry = registry.model_entry(&haiku).unwrap();
+            assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+            assert_eq!(entry.consecutive_open_count, 1);
+            assert_eq!(entry.next_retry_at, initial_retry_at);
+            assert_eq!(entry.last_failure_at, Some(later));
+            assert_eq!(entry.last_error_category.as_deref(), Some("model_quota"));
+        }
+
+        // Provider-scoped Auth failures follow the same invariant.
+        registry.record_failure(&haiku, GatewayFailureKind::Auth, now);
+        let entry = registry.provider_entry(&provider_key).unwrap();
+        assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+        assert_eq!(entry.consecutive_open_count, 1);
+        assert_eq!(entry.next_retry_at, initial_retry_at);
+        for offset in 1..=12 {
+            let later = now + Duration::seconds(offset);
+            registry.record_failure(&haiku, GatewayFailureKind::Auth, later);
+            let entry = registry.provider_entry(&provider_key).unwrap();
+            assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+            assert_eq!(entry.consecutive_open_count, 1);
+            assert_eq!(entry.next_retry_at, initial_retry_at);
+            assert_eq!(entry.last_failure_at, Some(later));
+            assert_eq!(entry.last_error_category.as_deref(), Some("auth"));
+        }
+
+        // Once the cooldown expires into Probing, a failure reopens with
+        // doubled backoff.
+        registry.refresh_due_cooldowns(now + Duration::seconds(61));
+        assert_eq!(
+            registry.model_entry(&haiku).unwrap().state,
+            ModelHealthStateKind::Probing
+        );
+        registry.record_failure(
+            &haiku,
+            GatewayFailureKind::ModelQuota,
+            now + Duration::seconds(62),
+        );
+        let entry = registry.model_entry(&haiku).unwrap();
+        assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+        assert_eq!(entry.consecutive_open_count, 2);
+        assert_eq!(entry.next_retry_at, Some(now + Duration::seconds(62 + 120)));
+    }
+
+    #[test]
+    fn expired_cooldown_failure_reopens_without_prior_refresh() {
+        let now = Utc::now();
+        let mut registry = ModelHealthRegistry::new(test_settings());
+        let haiku = key("haiku");
+
+        registry.record_failure(&haiku, GatewayFailureKind::ModelQuota, now);
+        let expired_failure_at = now + Duration::seconds(61);
+        registry.record_failure(&haiku, GatewayFailureKind::ModelQuota, expired_failure_at);
+
+        let entry = registry.model_entry(&haiku).unwrap();
+        assert_eq!(entry.state, ModelHealthStateKind::CoolingDown);
+        assert_eq!(entry.consecutive_open_count, 2);
+        assert_eq!(
+            entry.next_retry_at,
+            Some(expired_failure_at + Duration::seconds(120))
+        );
     }
 
     #[test]

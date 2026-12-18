@@ -1275,7 +1275,7 @@ impl PendingTurn {
         self.failure_kind = self
             .metadata
             .error_status
-            .and_then(upstream::classify_status_failure)
+            .and_then(|status| upstream::classify_status_failure_for_value(status, value))
             .or_else(|| {
                 match value
                     .pointer("/error/type")

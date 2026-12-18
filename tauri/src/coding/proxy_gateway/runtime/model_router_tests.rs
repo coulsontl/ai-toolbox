@@ -18,7 +18,8 @@ use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::model_health::GatewayFailureKind;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
-    AppProxyConfig, GatewayCliKey, ProxyGatewaySettings,
+    AppProxyConfig, GatewayCliKey, GatewayModelHealthScope, ModelHealthStateKind,
+    ProxyGatewaySettings,
 };
 use crate::db::helpers::{db_create, db_put};
 use crate::db::schema::{Cli, DbTable};
@@ -134,6 +135,45 @@ fn chat_request(session: Option<&str>) -> DebugHttpRequest {
 
 fn send_chat(context: &GatewayRuntimeContext, session: Option<&str>) -> DebugHttpResponse {
     crate::host::async_runtime::block_on(route_request(&chat_request(session), context))
+}
+
+fn chat_request_for_model(model: &str) -> DebugHttpRequest {
+    let body = chat_body(json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    debug_request("POST", "/plugin/model-router/v1/chat/completions", &body)
+}
+
+fn send_chat_for_model(context: &GatewayRuntimeContext, model: &str) -> DebugHttpResponse {
+    crate::host::async_runtime::block_on(route_request(&chat_request_for_model(model), context))
+}
+
+fn payment_required_response(body: Value) -> DebugHttpResponse {
+    json_response(
+        402,
+        "Payment Required",
+        body,
+        "test",
+        None,
+        "simulated upstream 402",
+    )
+}
+
+fn target_for_model(
+    id: &str,
+    provider_id: &str,
+    target_model: &str,
+    priority: i32,
+) -> ModelRouteTargetInput {
+    ModelRouteTargetInput {
+        id: Some(id.to_string()),
+        provider_id: provider_id.to_string(),
+        target_model: target_model.to_string(),
+        weight: Some(100),
+        priority: Some(priority),
+        ..ModelRouteTargetInput::default()
+    }
 }
 
 fn create_test_plugin_key(
@@ -3580,6 +3620,355 @@ fn model_router_cooling_primary_is_skipped_for_a_healthy_lower_priority_channel(
             "channel-b".to_string(),
             "channel-b".to_string(),
         ]
+    );
+}
+
+#[test]
+fn model_router_model_scoped_402_does_not_affect_other_models_on_same_channel() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![
+            provider_row_with_models("channel-a", &["vendor-model-a", "vendor-model-b"]),
+            provider_row_with_models("channel-c", &["vendor-model-a"]),
+        ],
+        |_| {},
+    );
+    install_route(
+        &db,
+        "model-a",
+        "failover",
+        vec![
+            target_for_model("target-a-primary", "channel-a", "vendor-model-a", 0),
+            target_for_model("target-a-backup", "channel-c", "vendor-model-a", 1),
+        ],
+    );
+    install_route(
+        &db,
+        "model-b",
+        "failover",
+        vec![target_for_model(
+            "target-b-primary",
+            "channel-a",
+            "vendor-model-b",
+            0,
+        )],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock()
+                .unwrap()
+                .push(format!("{provider_id}:{upstream_model_id}"));
+            Box::pin(async move {
+                if provider_id == "channel-a" && upstream_model_id == "vendor-model-a" {
+                    Ok(payment_required_response(json!({
+                        "error": {"message": "模型额度超额或余额不足"}
+                    })))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let model_a_first = send_chat_for_model(&context, "model-a");
+    assert_eq!(
+        model_a_first.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&model_a_first.body)
+    );
+    assert_eq!(model_a_first.provider_id.as_deref(), Some("channel-c"));
+    assert_eq!(model_a_first.attempt_count, 2);
+    assert!(model_a_first.failover);
+
+    // Model B on the same channel must still hit the high-priority channel.
+    let model_b = send_chat_for_model(&context, "model-b");
+    assert_eq!(
+        model_b.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&model_b.body)
+    );
+    assert_eq!(model_b.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(model_b.attempt_count, 1);
+    assert_eq!(
+        model_b.provider_attempts[0].provider_id.as_deref(),
+        Some("channel-a")
+    );
+
+    // Model A stays on the lower-priority channel while its cooldown is active.
+    let model_a_second = send_chat_for_model(&context, "model-a");
+    assert_eq!(
+        model_a_second.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&model_a_second.body)
+    );
+    assert_eq!(model_a_second.provider_id.as_deref(), Some("channel-c"));
+    assert_eq!(model_a_second.attempt_count, 1);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![
+            "channel-a:vendor-model-a".to_string(),
+            "channel-c:vendor-model-a".to_string(),
+            "channel-a:vendor-model-b".to_string(),
+            "channel-c:vendor-model-a".to_string(),
+        ]
+    );
+
+    let registry = context
+        .health_registry
+        .as_ref()
+        .expect("paths install health registry")
+        .lock()
+        .unwrap();
+    let items = registry.health_items();
+    let model_a_health = items
+        .iter()
+        .find(|item| {
+            item.scope == GatewayModelHealthScope::Model
+                && item.provider_id == "channel-a"
+                && item.upstream_model_id.as_deref() == Some("vendor-model-a")
+        })
+        .expect("model-a health entry");
+    assert_eq!(model_a_health.state, ModelHealthStateKind::CoolingDown);
+    assert_eq!(
+        model_a_health.last_error_category.as_deref(),
+        Some("model_quota")
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| item.upstream_model_id.as_deref() == Some("vendor-model-b")),
+        "model-b must not be cooled by model-a's 402: {items:?}"
+    );
+}
+
+#[test]
+fn model_router_account_scoped_402_cools_entire_channel() {
+    let (_dir, db, context) = setup_with_paths(
+        vec![
+            provider_row_with_models("channel-a", &["vendor-model-a", "vendor-model-b"]),
+            provider_row_with_models("channel-c", &["vendor-model-a"]),
+            provider_row_with_models("channel-d", &["vendor-model-b"]),
+        ],
+        |_| {},
+    );
+    install_route(
+        &db,
+        "model-a",
+        "failover",
+        vec![
+            target_for_model("target-a-primary", "channel-a", "vendor-model-a", 0),
+            target_for_model("target-a-backup", "channel-c", "vendor-model-a", 1),
+        ],
+    );
+    install_route(
+        &db,
+        "model-b",
+        "failover",
+        vec![
+            target_for_model("target-b-primary", "channel-a", "vendor-model-b", 0),
+            target_for_model("target-b-backup", "channel-d", "vendor-model-b", 1),
+        ],
+    );
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = attempts.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            log.lock()
+                .unwrap()
+                .push(format!("{provider_id}:{upstream_model_id}"));
+            Box::pin(async move {
+                if provider_id == "channel-a" {
+                    Ok(payment_required_response(json!({
+                        "error": {"message": "Insufficient credits"}
+                    })))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let model_a = send_chat_for_model(&context, "model-a");
+    assert_eq!(
+        model_a.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&model_a.body)
+    );
+    assert_eq!(model_a.provider_id.as_deref(), Some("channel-c"));
+    assert_eq!(model_a.attempt_count, 2);
+
+    let model_b = send_chat_for_model(&context, "model-b");
+    assert_eq!(
+        model_b.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&model_b.body)
+    );
+    assert_eq!(model_b.provider_id.as_deref(), Some("channel-d"));
+    assert_eq!(model_b.attempt_count, 1);
+    assert_eq!(model_b.provider_attempts.len(), 1);
+    assert_eq!(
+        model_b.provider_attempts[0].provider_id.as_deref(),
+        Some("channel-d")
+    );
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![
+            "channel-a:vendor-model-a".to_string(),
+            "channel-c:vendor-model-a".to_string(),
+            "channel-d:vendor-model-b".to_string(),
+        ]
+    );
+
+    let registry = context
+        .health_registry
+        .as_ref()
+        .expect("paths install health registry")
+        .lock()
+        .unwrap();
+    let items = registry.health_items();
+    let provider_health = items
+        .iter()
+        .find(|item| {
+            item.scope == GatewayModelHealthScope::Provider && item.provider_id == "channel-a"
+        })
+        .expect("provider health entry");
+    assert_eq!(provider_health.state, ModelHealthStateKind::CoolingDown);
+    assert_eq!(provider_health.last_error_category.as_deref(), Some("auth"));
+}
+
+#[test]
+fn model_router_single_cooling_target_short_circuits_without_escalating_backoff() {
+    let (_dir, db, context) = setup_with_paths(vec![provider_row("channel-a")], |settings| {
+        settings.model_failure_score_threshold = 5;
+        settings.model_base_cooldown_seconds = 60;
+        settings.model_max_cooldown_seconds = 600;
+        settings.half_open_success_required = 1;
+    });
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target_with_id("target-a", "channel-a", 100, 0)],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    Ok(payment_required_response(json!({
+                        "error": {"message": "模型额度超额或余额不足"}
+                    })))
+                } else {
+                    Ok(ok_response(&provider_id, &upstream_model_id))
+                }
+            })
+        },
+    );
+
+    let first = send_chat(&context, None);
+    assert_eq!(
+        first.status_code,
+        402,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.error_category.as_deref(), Some("model_quota"));
+    assert_eq!(first.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let initial_retry_at = {
+        let registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install health registry")
+            .lock()
+            .unwrap();
+        let items = registry.health_items();
+        assert_eq!(items.len(), 1, "{items:?}");
+        let item = &items[0];
+        assert_eq!(item.scope, GatewayModelHealthScope::Model);
+        assert_eq!(item.provider_id, "channel-a");
+        assert_eq!(item.state, ModelHealthStateKind::CoolingDown);
+        assert_eq!(item.consecutive_open_count, 1);
+        assert_eq!(item.last_error_category.as_deref(), Some("model_quota"));
+        item.next_retry_at.expect("cooldown deadline")
+    };
+
+    for _ in 0..3 {
+        let response = send_chat(&context, None);
+        assert_eq!(
+            response.status_code,
+            503,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(response.error_category.as_deref(), Some("cooling_down"));
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "model_temporarily_unavailable");
+        assert_eq!(
+            body["message"],
+            "All model route channels for this model are cooling down; no upstream request was attempted."
+        );
+        assert_eq!(body["skipped_providers"], json!(["channel-a"]));
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a cooling route must not touch the upstream again"
+    );
+
+    {
+        let mut registry = context
+            .health_registry
+            .as_ref()
+            .expect("paths install health registry")
+            .lock()
+            .unwrap();
+        let items = registry.health_items();
+        let item = items
+            .iter()
+            .find(|item| item.upstream_model_id.as_deref() == Some("vendor-model"))
+            .expect("cooling item");
+        assert_eq!(item.consecutive_open_count, 1);
+        assert_eq!(item.next_retry_at, Some(initial_retry_at));
+
+        // Expire the cooldown into Probing: the target becomes eligible again.
+        registry.refresh_due_cooldowns(chrono::Utc::now() + chrono::Duration::seconds(3600));
+        let items = registry.health_items();
+        let item = items
+            .iter()
+            .find(|item| item.upstream_model_id.as_deref() == Some("vendor-model"))
+            .expect("probing item");
+        assert_eq!(item.state, ModelHealthStateKind::Probing);
+    }
+
+    let recovered = send_chat(&context, None);
+    assert_eq!(
+        recovered.status_code,
+        200,
+        "{}",
+        String::from_utf8_lossy(&recovered.body)
+    );
+    assert_eq!(recovered.provider_id.as_deref(), Some("channel-a"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let registry = context
+        .health_registry
+        .as_ref()
+        .expect("paths install health registry")
+        .lock()
+        .unwrap();
+    assert!(
+        registry.health_items().is_empty(),
+        "a successful probe resets model health"
     );
 }
 
