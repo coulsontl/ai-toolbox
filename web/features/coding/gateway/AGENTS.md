@@ -70,6 +70,8 @@ sequenceDiagram
 - `[agents]` 默认值只在**已启用**时应用：输入框失焦 / effort 下拉变更都只在 `engaged` 时重新接管；未启用时编辑它不会落任何后端文件（草稿只管站点选择、分隔符、别名和模板）。种子 effect 重跑时（候选集 / 草稿 revision / provider 列表变化）会从 `manifest.aggregate.subagent` 重新回填，未启用则清空——这是刻意的，避免把不再被接管的键显示成「接管中」。
 - `transport=websocket` 的普通请求按 `stream_outcome` 显示业务终态，不展示内部 HTTP 占位 `0`，也不把握手 `101` 展示为模型成功。`websocket_handshake` 的 `426` 是 HTTP 回退提示，使用中性文本；真实握手错误仍展示状态。WS 徽标与预热标记已经挪到请求摘要行与供应商副文本，见下方徽标条目，主题状态色只作辅助。
 - WS/HTTP 标记反映每条请求的实际传输，不由当前设置或 provider 推断；不同 Codex 会话可以对同一 provider 使用不同传输。默认关闭的 Codex WebSocket 开关在设置页“转发与容错 / 传输方式”，不隐藏或改写历史 WS 明细；排查混合记录要核对详情中的 path、会话标识和终态，不能直接当成重复记账或同会话回退。
+- 请求列表的状态列在失败记录（`!success`）且 `error_message` 非空时，用单元格 `title` 悬停提示拼接「状态文本 · 错误信息」，不增加可见行、不改变列宽。请求详情「请求记录」Tab 在 `error_category` 下方于 `detail.error_message` 非空时追加「错误详情」行（单行辅助样式，沿用 `.detailNote`），成功记录或旧记录为空时省略该行。
+- WS 请求详情在 `detail.websocket` 存在时按需展示断开诊断字段（后端 `GatewayWebSocketMetadata` 可选字段）：`close_initiator` 经 `gatewayWebSocketCloseInitiatorKey` 映射到 `upstream` / `client` / `gateway` 的本地化文案，未知值原样显示；`close_code` / `close_reason` 经 `formatGatewayWebSocketCloseFrame` 拼成 `code · reason`（仅一项时只显示该项，均无则省略）；`last_event_type` 与 `close_initiator` 任一存在时显示「最后事件」，无事件类型显示「未收到事件」；`last_event_elapsed_ms` 非空时用 `formatDuration` 显示「断前等待」。历史记录缺任一字段时整行省略，绝不渲染 `undefined`/`NaN`；`gatewayWebSocketStatusKey` 必须保持静态字面量分支，确保 `i18n:check` 覆盖 `incomplete` / `canceled` 等终态键。
 - WS 握手不展示 Token/费用；预热只在后端有真实 Token 时展示用量。连接/response/previous/stream ID、握手状态/尝试和事件错误从 JSONL detail 读取，长 ID 要能悬停查看，回退原因允许换行；summary-only 不伪造这些详情。Headers tab 标明所显示的是客户端握手请求和网关握手响应。
 - 不要把 `gateway` 加入 WSL/SSH 的 runtime 同步模块集合；它在 `visibleTabs` 里只是顶栏入口 key。
 - 不要把隐藏 `gateway` 入口理解成停止服务。停止服务必须继续走网关设置里的停止按钮和后端 stop preflight。

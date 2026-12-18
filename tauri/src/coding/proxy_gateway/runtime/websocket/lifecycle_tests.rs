@@ -915,3 +915,277 @@ async fn an_unrelated_400_error_is_forwarded_unchanged() {
         Some("upstream_bad_request")
     );
 }
+
+#[tokio::test]
+async fn upstream_close_frame_before_events_records_close_diagnostics() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        false,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "idle timeout".into(),
+            })))
+            .await
+            .unwrap();
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    assert!(matches!(
+        timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    assert_eq!(
+        detail.summary.stream_outcome,
+        Some(GatewayStreamOutcome::Incomplete)
+    );
+    assert_eq!(
+        detail.summary.error_category.as_deref(),
+        Some("stream_incomplete")
+    );
+    let error_message = detail.summary.error_message.as_deref().unwrap_or_default();
+    assert!(error_message.contains("code=1001"), "{error_message}");
+    assert!(error_message.contains("idle timeout"), "{error_message}");
+    let websocket = detail.websocket.unwrap();
+    assert_eq!(websocket.close_initiator.as_deref(), Some("upstream"));
+    assert_eq!(websocket.close_code, Some(1001));
+    assert_eq!(websocket.close_reason.as_deref(), Some("idle timeout"));
+    assert_eq!(websocket.last_event_type, None);
+    assert!(websocket.last_event_elapsed_ms.is_some());
+}
+
+#[tokio::test]
+async fn upstream_close_after_created_records_last_event_type() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        false,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","response":{"id":"closing"}}),
+        )
+        .await;
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Error,
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    assert_eq!(
+        receive_json(&mut client).await["type"],
+        "response.created"
+    );
+    assert!(matches!(
+        timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    let websocket = detail.websocket.unwrap();
+    assert_eq!(websocket.last_event_type.as_deref(), Some("response.created"));
+    assert_eq!(websocket.close_initiator.as_deref(), Some("upstream"));
+    assert_eq!(websocket.close_code, Some(1011));
+    assert_eq!(websocket.close_reason, None);
+    assert!(websocket.last_event_elapsed_ms.is_some());
+}
+
+#[tokio::test]
+async fn client_close_frame_records_diagnostics() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        false,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        let message = timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap();
+        assert!(matches!(message, Some(Ok(Message::Close(_)))));
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    client
+        .close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "user cancelled".into(),
+        }))
+        .await
+        .unwrap();
+    let _ = timeout(Duration::from_secs(5), client.next()).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    assert_eq!(
+        detail.summary.stream_outcome,
+        Some(GatewayStreamOutcome::Canceled)
+    );
+    let websocket = detail.websocket.unwrap();
+    assert_eq!(websocket.close_initiator.as_deref(), Some("client"));
+    assert_eq!(websocket.close_code, Some(1000));
+    assert_eq!(websocket.close_reason.as_deref(), Some("user cancelled"));
+    assert_eq!(websocket.last_event_type, None);
+    assert!(websocket.last_event_elapsed_ms.is_some());
+}
+
+#[tokio::test]
+async fn first_event_timeout_records_gateway_close_diagnostics() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        true,
+    );
+    context
+        .settings
+        .write()
+        .unwrap()
+        .streaming_first_byte_timeout_secs = 1;
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        let _ = timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap();
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model"}),
+    )
+    .await;
+    assert!(matches!(
+        timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    assert_eq!(
+        detail.summary.stream_outcome,
+        Some(GatewayStreamOutcome::Failed)
+    );
+    assert_eq!(
+        detail.summary.error_category.as_deref(),
+        Some("stream_first_byte_timeout")
+    );
+    let error_message = detail.summary.error_message.as_deref().unwrap_or_default();
+    assert!(
+        error_message.contains("waiting for first event after 1s"),
+        "{error_message}"
+    );
+    let websocket = detail.websocket.unwrap();
+    assert_eq!(websocket.close_initiator.as_deref(), Some("gateway"));
+    assert_eq!(websocket.last_event_type, None);
+    assert!(websocket.last_event_elapsed_ms.is_some());
+}
+
+#[tokio::test]
+async fn completed_turn_omits_close_diagnostics() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_directory, context, _) = test_context(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "openai_responses",
+        false,
+    );
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        receive_json(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.created","response":{"id":"done"}}),
+        )
+        .await;
+        send_json(
+            &mut socket,
+            json!({"type":"response.completed","response":{"id":"done","usage":{"input_tokens":1,"output_tokens":1}}}),
+        )
+        .await;
+        let _ = socket.next().await;
+    });
+    let (mut client, gateway) = gateway_connection(context.clone()).await;
+    send_json(
+        &mut client,
+        json!({"type":"response.create","model":"test-model","input":"hello"}),
+    )
+    .await;
+    assert_eq!(
+        receive_json(&mut client).await["type"],
+        "response.created"
+    );
+    assert_eq!(
+        receive_json(&mut client).await["type"],
+        "response.completed"
+    );
+    let _ = client.close(None).await;
+    gateway.await.unwrap();
+    upstream.await.unwrap();
+
+    let detail = recorded_details(&context).pop().unwrap();
+    assert_eq!(
+        detail.summary.stream_outcome,
+        Some(GatewayStreamOutcome::Completed)
+    );
+    let websocket = detail.websocket.unwrap();
+    assert_eq!(websocket.close_initiator, None);
+    assert_eq!(websocket.close_code, None);
+    assert_eq!(websocket.close_reason, None);
+    assert_eq!(websocket.last_event_type, None);
+    assert_eq!(websocket.last_event_elapsed_ms, None);
+}

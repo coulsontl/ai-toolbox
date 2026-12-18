@@ -633,11 +633,48 @@ export const gatewayWebSocketStatusKey = (record: {
   if (record.request_kind === 'websocket_handshake') {
     return record.status_code === 426 ? 'gateway.page.requests.websocket.fallback' : null;
   }
-  const outcome = record.stream_outcome;
-  if (outcome && ['completed', 'failed', 'incomplete', 'canceled'].includes(outcome)) {
-    return `gateway.page.requests.websocket.${outcome}`;
+  switch (record.stream_outcome) {
+    case 'completed':
+      return 'gateway.page.requests.websocket.completed';
+    case 'failed':
+      return 'gateway.page.requests.websocket.failed';
+    case 'incomplete':
+      return 'gateway.page.requests.websocket.incomplete';
+    case 'canceled':
+      return 'gateway.page.requests.websocket.canceled';
+    default:
+      return record.success ? 'gateway.page.requests.websocket.completed' : 'gateway.page.requests.websocket.failed';
   }
-  return record.success ? 'gateway.page.requests.websocket.completed' : 'gateway.page.requests.websocket.failed';
+};
+
+export const gatewayWebSocketCloseInitiatorKey = (initiator?: string | null): string | null => {
+  switch (initiator) {
+    case 'upstream':
+      return 'gateway.page.requests.websocket.closeInitiatorUpstream';
+    case 'client':
+      return 'gateway.page.requests.websocket.closeInitiatorClient';
+    case 'gateway':
+      return 'gateway.page.requests.websocket.closeInitiatorGateway';
+    default:
+      return null;
+  }
+};
+
+export const formatGatewayWebSocketCloseFrame = (
+  code?: number | null,
+  reason?: string | null,
+): string | null => {
+  const trimmedReason = reason?.trim();
+  if (code != null && trimmedReason) {
+    return `${code} · ${trimmedReason}`;
+  }
+  if (code != null) {
+    return String(code);
+  }
+  if (trimmedReason) {
+    return trimmedReason;
+  }
+  return null;
 };
 
 export const deriveGatewayRequestDisplay = (

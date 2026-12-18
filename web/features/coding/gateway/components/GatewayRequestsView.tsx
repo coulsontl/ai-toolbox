@@ -53,7 +53,9 @@ import {
   formatCacheHitRate,
   formatGatewayError,
   formatGatewayUsageToolLabel,
+  formatGatewayWebSocketCloseFrame,
   gatewayTransportBadgeKey,
+  gatewayWebSocketCloseInitiatorKey,
   gatewayWebSocketStatusKey,
   formatInteger,
   formatModelQualifiers,
@@ -866,6 +868,13 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       const attemptCounts = normalizeAttemptCounts(detail);
       const providerAttempts = detail.provider_attempts ?? [];
       const websocketStatusKey = gatewayWebSocketStatusKey(detail);
+      const closeInitiatorKey = gatewayWebSocketCloseInitiatorKey(detail.websocket?.close_initiator);
+      const closeFrameText = formatGatewayWebSocketCloseFrame(
+        detail.websocket?.close_code,
+        detail.websocket?.close_reason,
+      );
+      const showLastEvent = Boolean(detail.websocket?.last_event_type)
+        || Boolean(detail.websocket?.close_initiator);
       // Only the native/simulated split is user-visible; the item itself looks
       // the same on the wire either way.
       const compactionModeLabel = compactionModeKey(detail.compaction_mode);
@@ -1030,6 +1039,24 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                     <span>{t('gateway.page.requests.websocket.fallback')}</span>
                     <strong className={styles.detailNote}>{detail.websocket.fallback_reason}</strong>
                   </>}
+                  {detail.websocket.close_initiator && <>
+                    <span>{t('gateway.page.requests.websocket.closeInitiator')}</span>
+                    <strong>{closeInitiatorKey ? t(closeInitiatorKey) : detail.websocket.close_initiator}</strong>
+                  </>}
+                  {closeFrameText && <>
+                    <span>{t('gateway.page.requests.websocket.closeFrame')}</span>
+                    <strong className={styles.detailNote}>{closeFrameText}</strong>
+                  </>}
+                  {showLastEvent && <>
+                    <span>{t('gateway.page.requests.websocket.lastEvent')}</span>
+                    {detail.websocket.last_event_type
+                      ? <code title={detail.websocket.last_event_type}>{detail.websocket.last_event_type}</code>
+                      : <strong className={styles.detailNote}>{t('gateway.page.requests.websocket.noEventReceived')}</strong>}
+                  </>}
+                  {detail.websocket.last_event_elapsed_ms != null && <>
+                    <span>{t('gateway.page.requests.websocket.idleBeforeClose')}</span>
+                    <strong>{formatDuration(detail.websocket.last_event_elapsed_ms)}</strong>
+                  </>}
                 </>
               )}
             </>
@@ -1128,6 +1155,12 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           <code>{detail.upstream_url ?? '-'}</code>
           <span>{t('gateway.page.requests.fields.error')}</span>
           <strong>{detail.error_category ?? '-'}</strong>
+          {detail.error_message?.trim() && (
+            <>
+              <span>{t('gateway.page.requests.fields.errorDetail')}</span>
+              <strong className={styles.detailNote}>{detail.error_message.trim()}</strong>
+            </>
+          )}
           {detail.privacy
             && (detail.privacy.matched_values > 0
               || detail.privacy.restored_values > 0
@@ -1611,8 +1644,11 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         }
         const statusKey = gatewayWebSocketStatusKey(record);
         const statusText = statusKey ? t(statusKey) : String(record.status_code);
+        const statusTitle = !record.success && record.error_message?.trim()
+          ? `${statusText} · ${record.error_message.trim()}`
+          : statusText;
         return (
-          <span title={statusText} className={record.request_kind === 'websocket_handshake' && record.status_code === 426
+          <span title={statusTitle} className={record.request_kind === 'websocket_handshake' && record.status_code === 426
             ? undefined : record.success ? styles.statusCodeSuccess : styles.statusCodeError}>
             {statusText}
           </span>

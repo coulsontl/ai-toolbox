@@ -850,6 +850,54 @@ async fn write_handshake_failure(
     result
 }
 
+/// Close/disconnect attribution attached to every turn still pending when the
+/// relay loop exits. Normal terminal events never write these fields.
+#[derive(Debug, Default)]
+struct WebSocketCloseDiagnostics {
+    initiator: Option<&'static str>,
+    code: Option<u16>,
+    reason: Option<String>,
+}
+
+impl WebSocketCloseDiagnostics {
+    fn new(initiator: &'static str) -> Self {
+        Self {
+            initiator: Some(initiator),
+            code: None,
+            reason: None,
+        }
+    }
+
+    fn from_close_frame(initiator: &'static str, frame: Option<&CloseFrame>) -> Self {
+        let (code, reason) = extract_close_frame(frame);
+        Self {
+            initiator: Some(initiator),
+            code,
+            reason,
+        }
+    }
+}
+
+const MAX_DIAGNOSTIC_CHARS: usize = 240;
+
+fn truncate_diagnostic(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars().take(max_chars).collect()
+}
+
+fn extract_close_frame(frame: Option<&CloseFrame>) -> (Option<u16>, Option<String>) {
+    let Some(frame) = frame else {
+        return (None, None);
+    };
+    let reason = frame.reason.trim();
+    (
+        Some(u16::from(frame.code)),
+        (!reason.is_empty()).then(|| truncate_diagnostic(reason, MAX_DIAGNOSTIC_CHARS)),
+    )
+}
+
 struct PendingTurn {
     request: DebugHttpRequest,
     response: DebugHttpResponse,
@@ -859,6 +907,7 @@ struct PendingTurn {
     started: Instant,
     last_event: Instant,
     received_event: bool,
+    last_event_type: Option<String>,
     failure_kind: Option<GatewayFailureKind>,
     restore_map: HashMap<String, super::compat::xai_responses::NamespacedName>,
     privacy_restorer: Option<crate::coding::proxy_gateway::privacy::stream::EventRestorer>,
@@ -1182,6 +1231,7 @@ impl PendingTurn {
                     self.response.error_category = None;
                     self.response.note.clear();
                     self.metadata.error_status = None;
+                    self.last_event_type = None;
                     self.privacy_restorer = privacy
                         .clone()
                         .map(crate::coding::proxy_gateway::privacy::stream::EventRestorer::new);
@@ -1229,9 +1279,21 @@ impl PendingTurn {
         }
     }
 
-    fn record_upstream_event(&mut self, bytes: &[u8], settings: &ProxyGatewaySettings) {
+    fn record_upstream_event(
+        &mut self,
+        bytes: &[u8],
+        value: Option<&Value>,
+        settings: &ProxyGatewaySettings,
+    ) {
         self.received_event = true;
         self.last_event = Instant::now();
+        if let Some(event_type) = value
+            .and_then(|value| value.get("type"))
+            .and_then(Value::as_str)
+            .filter(|event_type| !event_type.is_empty())
+        {
+            self.last_event_type = Some(event_type.to_string());
+        }
         self.response.upstream_response_body_bytes = self
             .response
             .upstream_response_body_bytes
@@ -1308,6 +1370,15 @@ impl PendingTurn {
                 .opaque_rectifier
                 .as_ref()
                 .map_or(0, OpaqueRectifierTurn::memory_bytes)
+    }
+
+    fn apply_close_diagnostics(&mut self, diagnostics: &WebSocketCloseDiagnostics) {
+        self.metadata.close_initiator = diagnostics.initiator.map(str::to_string);
+        self.metadata.close_code = diagnostics.code;
+        self.metadata.close_reason = diagnostics.reason.clone();
+        self.metadata.last_event_type = self.last_event_type.clone();
+        self.metadata.last_event_elapsed_ms =
+            Some(upstream::duration_millis(self.last_event.elapsed()));
     }
 
     fn finish(
@@ -1599,6 +1670,7 @@ async fn reject_websocket_turn<S: AsyncRead + AsyncWrite + Unpin>(
         );
         Ok(())
     } else {
+        turn.apply_close_diagnostics(&WebSocketCloseDiagnostics::new("client"));
         turn.finish(
             context,
             GatewayStreamOutcome::Canceled,
@@ -1794,6 +1866,7 @@ impl PendingTurns {
         outcome: GatewayStreamOutcome,
         category: &str,
         message: &str,
+        diagnostics: &WebSocketCloseDiagnostics,
     ) {
         for (_, turns) in self.lanes.drain() {
             for mut turn in turns {
@@ -1803,6 +1876,7 @@ impl PendingTurns {
                     // exit reason must not mark the auxiliary model unhealthy.
                     turn.failure_kind = Some(GatewayFailureKind::ClientCancelled);
                 }
+                turn.apply_close_diagnostics(diagnostics);
                 turn.finish(context, outcome, Some(category), message, false);
             }
         }
@@ -1879,6 +1953,7 @@ fn compaction_retry_body(
             if !compaction.begin_summarizing_retry() {
                 return None;
             }
+            turn.last_event_type = None;
             // The retry is a different request: its markers replace the native
             // attempt's (which only offered the trigger and was refused). This
             // only runs once the retry is actually going ahead — replacing them
@@ -2025,25 +2100,32 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
     let mut last_upstream_frame = connected_at;
     let mut last_downstream_frame = connected_at;
     let mut exit_note_override: Option<String> = None;
-    let (outcome, category, note) = loop {
+    let (outcome, category, note, close_diagnostics) = loop {
         // Keep in-flight generations and their usage intact. Once the connection
         // is idle, close it so the next handshake observes the HTTP fallback gate.
         if pending.lanes.is_empty() && !context.settings_snapshot().codex_websocket_enabled {
             break (
                 GatewayStreamOutcome::Canceled,
                 "websocket_disabled",
-                WEBSOCKET_DISABLED_REASON,
+                WEBSOCKET_DISABLED_REASON.to_string(),
+                WebSocketCloseDiagnostics::new("gateway"),
             );
         }
         if *shutdown.borrow() {
             break (
                 GatewayStreamOutcome::Canceled,
                 "gateway_stopped",
-                "Gateway stopped or restarted",
+                "Gateway stopped or restarted".to_string(),
+                WebSocketCloseDiagnostics::new("gateway"),
             );
         }
         tokio::select! {
-            _ = shutdown.changed() => break (GatewayStreamOutcome::Canceled, "gateway_stopped", "Gateway stopped or restarted"),
+            _ = shutdown.changed() => break (
+                GatewayStreamOutcome::Canceled,
+                "gateway_stopped",
+                "Gateway stopped or restarted".to_string(),
+                WebSocketCloseDiagnostics::new("gateway"),
+            ),
             _ = deadline_check.tick() => {
                 let settings = context.settings_snapshot();
                 let app = settings.effective_app_config(GatewayCliKey::Codex);
@@ -2052,37 +2134,53 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     .values()
                     .filter_map(|queue| queue.front())
                     .filter(|turn| !turn.aux_http_in_flight)
-                    .find(|turn| {
+                    .find_map(|turn| {
                         let seconds = if turn.received_event {
                             app.streaming_idle_timeout_secs
                         } else {
                             app.streaming_first_byte_timeout_secs
-                        };
-                        turn.last_event.elapsed() >= Duration::from_secs(seconds.max(1))
+                        }
+                        .max(1);
+                        (turn.last_event.elapsed() >= Duration::from_secs(seconds))
+                            .then_some((turn.received_event, seconds))
                     });
-                if let Some(turn) = timed_out {
+                if let Some((received_event, seconds)) = timed_out {
+                    let (category, note) = if received_event {
+                        (
+                            "stream_idle_timeout",
+                            format!(
+                                "Responses WebSocket request timed out waiting for next event after {seconds}s"
+                            ),
+                        )
+                    } else {
+                        (
+                            "stream_first_byte_timeout",
+                            format!(
+                                "Responses WebSocket request timed out waiting for first event after {seconds}s"
+                            ),
+                        )
+                    };
                     break (
                         GatewayStreamOutcome::Failed,
-                        if turn.received_event {
-                            "stream_idle_timeout"
-                        } else {
-                            "stream_first_byte_timeout"
-                        },
-                        "Responses WebSocket request timed out",
+                        category,
+                        note,
+                        WebSocketCloseDiagnostics::new("gateway"),
                     );
                 }
                 if last_upstream_frame.elapsed() >= Duration::from_secs(90) {
                     break (
                         GatewayStreamOutcome::Failed,
                         "websocket_peer_timeout",
-                        "Upstream WebSocket stopped responding",
+                        "Upstream WebSocket stopped responding (no frame for 90s)".to_string(),
+                        WebSocketCloseDiagnostics::new("gateway"),
                     );
                 }
                 if last_downstream_frame.elapsed() >= Duration::from_secs(90) {
                     break (
                         GatewayStreamOutcome::Canceled,
                         "client_disconnected",
-                        "Client WebSocket stopped responding",
+                        "Client WebSocket stopped responding".to_string(),
+                        WebSocketCloseDiagnostics::new("client"),
                     );
                 }
                 if last_data.elapsed() >= CONNECTION_IDLE_TIMEOUT
@@ -2091,7 +2189,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     break (
                         GatewayStreamOutcome::Canceled,
                         "websocket_connection_expired",
-                        "WebSocket connection expired; reconnect to continue",
+                        "WebSocket connection expired; reconnect to continue".to_string(),
+                        WebSocketCloseDiagnostics::new("gateway"),
                     );
                 }
             }
@@ -2103,7 +2202,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     break (
                         GatewayStreamOutcome::Canceled,
                         "client_disconnected",
-                        "Client disconnected",
+                        "Client disconnected".to_string(),
+                        WebSocketCloseDiagnostics::new("client"),
                     );
                 }
                 if send_message(&mut upstream_socket, Message::Ping(Vec::new().into()))
@@ -2113,7 +2213,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     break (
                         GatewayStreamOutcome::Failed,
                         "upstream_disconnected",
-                        "Upstream disconnected",
+                        "Upstream disconnected".to_string(),
+                        WebSocketCloseDiagnostics::new("upstream"),
                     );
                 }
             }
@@ -2238,6 +2339,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     turn.record_delivered_event(frame.as_bytes(), &settings);
                 }
                 if sent.is_err() {
+                    turn.apply_close_diagnostics(&WebSocketCloseDiagnostics::new("client"));
                     turn.finish(
                         context,
                         GatewayStreamOutcome::Canceled,
@@ -2248,7 +2350,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                     break (
                         GatewayStreamOutcome::Canceled,
                         "client_disconnected",
-                        "Could not deliver WebSocket response to client",
+                        "Could not deliver WebSocket response to client".to_string(),
+                        WebSocketCloseDiagnostics::new("client"),
                     );
                 }
                 if final_outcome.is_success() {
@@ -2266,7 +2369,12 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
             message = downstream.next() => {
                 // The setting may change while an idle connection awaits a frame.
                 if pending.lanes.is_empty() && !context.settings_snapshot().codex_websocket_enabled {
-                    break (GatewayStreamOutcome::Canceled, "websocket_disabled", WEBSOCKET_DISABLED_REASON);
+                    break (
+                        GatewayStreamOutcome::Canceled,
+                        "websocket_disabled",
+                        WEBSOCKET_DISABLED_REASON.to_string(),
+                        WebSocketCloseDiagnostics::new("gateway"),
+                    );
                 }
                 last_downstream_frame = Instant::now();
                 match message {
@@ -2312,7 +2420,12 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             }) {
                                 let payload = json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"privacy_unsupported_event","message":"Privacy protection supports response.create and response.cancel events"}});
                                 if send_message(&mut downstream, Message::Text(payload.to_string().into())).await.is_err() {
-                                    break (GatewayStreamOutcome::Canceled, "client_disconnected", "Client disconnected");
+                                    break (
+                                        GatewayStreamOutcome::Canceled,
+                                        "client_disconnected",
+                                        "Client disconnected".to_string(),
+                                        WebSocketCloseDiagnostics::new("client"),
+                                    );
                                 }
                                 continue;
                             }
@@ -2324,7 +2437,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 break (
                                     GatewayStreamOutcome::Failed,
                                     "upstream_disconnected",
-                                    "Could not send WebSocket control event",
+                                    "Could not send WebSocket control event".to_string(),
+                                    WebSocketCloseDiagnostics::new("upstream"),
                                 );
                             }
                             continue;
@@ -2508,6 +2622,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 started,
                                 last_event: started,
                                 received_event: false,
+                                last_event_type: None,
                                 failure_kind: None,
                                 restore_map: HashMap::new(),
                                 privacy_restorer: None,
@@ -2535,7 +2650,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Canceled,
                                         "client_disconnected",
-                                        "Client disconnected",
+                                        "Client disconnected".to_string(),
+                                        WebSocketCloseDiagnostics::new("client"),
                                     );
                                 }
                                 continue;
@@ -2568,7 +2684,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                         break (
                                             GatewayStreamOutcome::Canceled,
                                             "client_disconnected",
-                                            "Client disconnected",
+                                            "Client disconnected".to_string(),
+                                            WebSocketCloseDiagnostics::new("client"),
                                         );
                                     }
                                     continue;
@@ -2592,7 +2709,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Canceled,
                                         "client_disconnected",
-                                        "Client disconnected",
+                                        "Client disconnected".to_string(),
+                                        WebSocketCloseDiagnostics::new("client"),
                                     );
                                 }
                                 continue;
@@ -2683,6 +2801,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             started,
                             last_event: started,
                             received_event: false,
+                            last_event_type: None,
                             failure_kind: None,
                             restore_map: HashMap::new(),
                             privacy_restorer,
@@ -2734,6 +2853,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 .await
                                 .is_err()
                                 {
+                                    let close_diagnostics =
+                                        WebSocketCloseDiagnostics::new("upstream");
+                                    turn.apply_close_diagnostics(&close_diagnostics);
                                     turn.finish(
                                         context,
                                         GatewayStreamOutcome::Failed,
@@ -2744,7 +2866,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Failed,
                                         "upstream_disconnected",
-                                        "Upstream disconnected",
+                                        "Upstream disconnected".to_string(),
+                                        close_diagnostics,
                                     );
                                 }
                                 pending.push(lane, turn);
@@ -2757,7 +2880,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Canceled,
                                         "client_disconnected",
-                                        "Client disconnected",
+                                        "Client disconnected".to_string(),
+                                        WebSocketCloseDiagnostics::new("client"),
                                     );
                                 }
                             }
@@ -2768,28 +2892,51 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             break (
                                 GatewayStreamOutcome::Canceled,
                                 "client_disconnected",
-                                "Client disconnected",
+                                "Client disconnected".to_string(),
+                                WebSocketCloseDiagnostics::new("client"),
                             );
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(frame))) => {
+                        let close_diagnostics =
+                            WebSocketCloseDiagnostics::from_close_frame("client", frame.as_ref());
                         let _ = send_message(&mut upstream_socket, Message::Close(frame)).await;
+                        let note = match (
+                            close_diagnostics.code,
+                            close_diagnostics.reason.as_deref(),
+                        ) {
+                            (Some(code), Some(reason)) => format!(
+                                "Client closed the WebSocket (code={code}, reason=\"{reason}\")"
+                            ),
+                            (Some(code), None) => {
+                                format!("Client closed the WebSocket (code={code})")
+                            }
+                            (None, _) => "Client closed the WebSocket".to_string(),
+                        };
                         break (
                             GatewayStreamOutcome::Canceled,
                             "client_disconnected",
-                            "Client closed the WebSocket",
+                            note,
+                            close_diagnostics,
                         );
                     }
                     Some(Ok(other)) => {
                         if privacy_enforced {
-                            break (GatewayStreamOutcome::Canceled, "privacy_unsupported_event", "Binary data is unsupported while privacy protection is enabled");
+                            break (
+                                GatewayStreamOutcome::Canceled,
+                                "privacy_unsupported_event",
+                                "Binary data is unsupported while privacy protection is enabled"
+                                    .to_string(),
+                                WebSocketCloseDiagnostics::new("gateway"),
+                            );
                         }
                         if send_message(&mut upstream_socket, other).await.is_err() {
                             break (
                                 GatewayStreamOutcome::Failed,
                                 "upstream_disconnected",
-                                "Upstream disconnected",
+                                "Upstream disconnected".to_string(),
+                                WebSocketCloseDiagnostics::new("upstream"),
                             );
                         }
                     }
@@ -2869,6 +3016,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     upstream_handshake_status: Some(101),
                                     handshake_attempts: handshake_attempts.clone(),
                                     error_status: Some(413),
+                                    close_initiator: Some("gateway".to_string()),
                                     ..Default::default()
                                 }),
                             );
@@ -2877,7 +3025,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         break (
                             GatewayStreamOutcome::Failed,
                             "request_body_too_large",
-                            "Gateway WebSocket message exceeds the maximum allowed size",
+                            "Gateway WebSocket message exceeds the maximum allowed size"
+                                .to_string(),
+                            WebSocketCloseDiagnostics::new("gateway"),
                         );
                     }
                     Some(Err(error)) => {
@@ -2889,14 +3039,16 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         break (
                             GatewayStreamOutcome::Canceled,
                             "client_disconnected",
-                            "Client disconnected before the response finished",
+                            "Client disconnected before the response finished".to_string(),
+                            WebSocketCloseDiagnostics::new("client"),
                         )
                     }
                     None => {
                         break (
                             GatewayStreamOutcome::Canceled,
                             "client_disconnected",
-                            "Client disconnected before the response finished",
+                            "Client disconnected before the response finished".to_string(),
+                            WebSocketCloseDiagnostics::new("client"),
                         )
                     }
                 }
@@ -2976,7 +3128,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             .and_then(|lane| pending.lanes.get_mut(lane))
                             .and_then(|queue| queue.front_mut())
                         {
-                            turn.record_upstream_event(text.as_bytes(), &settings);
+                            turn.record_upstream_event(text.as_bytes(), value.as_ref(), &settings);
                             // Native-tool markers are read from the upstream's own
                             // frames, before any namespace restore or privacy
                             // rewrite, so the detail says what the upstream ran.
@@ -3096,7 +3248,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Failed,
                                         "upstream_disconnected",
-                                        "Could not send the opaque-state retry",
+                                        "Could not send the opaque-state retry".to_string(),
+                                        WebSocketCloseDiagnostics::new("upstream"),
                                     );
                                 }
                                 continue;
@@ -3111,7 +3264,10 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 .is_err()
                                 {
                                     if let Some(lane) = &lane {
-                                        if let Some(turn) = pending.pop(lane) {
+                                        if let Some(mut turn) = pending.pop(lane) {
+                                            turn.apply_close_diagnostics(
+                                                &WebSocketCloseDiagnostics::new("client"),
+                                            );
                                             turn.finish(
                                                 context,
                                                 GatewayStreamOutcome::Canceled,
@@ -3124,7 +3280,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Canceled,
                                         "client_disconnected",
-                                        "Could not deliver WebSocket response to client",
+                                        "Could not deliver WebSocket response to client"
+                                            .to_string(),
+                                        WebSocketCloseDiagnostics::new("client"),
                                     );
                                 }
                                 last_downstream_frame = Instant::now();
@@ -3149,7 +3307,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         }
                         if connection_error {
                             for turn in pending.lanes.values_mut().flatten() {
-                                turn.record_upstream_event(text.as_bytes(), &settings);
+                                turn.record_upstream_event(text.as_bytes(), value.as_ref(), &settings);
                                 if let Some(value) = &value {
                                     turn.record_upstream_error(value);
                                 }
@@ -3277,7 +3435,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     break (
                                         GatewayStreamOutcome::Failed,
                                         "upstream_disconnected",
-                                        "Could not send the compaction retry",
+                                        "Could not send the compaction retry".to_string(),
+                                        WebSocketCloseDiagnostics::new("upstream"),
                                     );
                                 }
                             }
@@ -3346,7 +3505,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             break (
                                 GatewayStreamOutcome::Canceled,
                                 "client_disconnected",
-                                "Could not deliver WebSocket response to client",
+                                "Could not deliver WebSocket response to client".to_string(),
+                                WebSocketCloseDiagnostics::new("client"),
                             );
                         }
                         if model_locked {
@@ -3356,18 +3516,31 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             break (
                                 GatewayStreamOutcome::Failed,
                                 "websocket_model_locked",
-                                "Upstream WebSocket is locked to another model; reconnecting",
+                                "Upstream WebSocket is locked to another model; reconnecting"
+                                    .to_string(),
+                                WebSocketCloseDiagnostics::new("gateway"),
                             );
                         }
                         if privacy_unscoped {
-                            break (GatewayStreamOutcome::Failed, "privacy_unscoped_event", "Could not associate an upstream event with its privacy mapping");
+                            break (
+                                GatewayStreamOutcome::Failed,
+                                "privacy_unscoped_event",
+                                "Could not associate an upstream event with its privacy mapping"
+                                    .to_string(),
+                                WebSocketCloseDiagnostics::new("gateway"),
+                            );
                         }
                         if connection_error {
                             // An unscoped error while named lanes are pending is a connection error.
                             for turn in pending.lanes.values_mut().flatten() {
                                 turn.record_delivered_event(&outgoing, &settings);
                             }
-                            break (GatewayStreamOutcome::Failed, "upstream_error", "");
+                            break (
+                                GatewayStreamOutcome::Failed,
+                                "upstream_error",
+                                String::new(),
+                                WebSocketCloseDiagnostics::new("upstream"),
+                            );
                         }
                     }
                     Some(Ok(Message::Ping(_))) => {
@@ -3375,17 +3548,33 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             break (
                                 GatewayStreamOutcome::Failed,
                                 "upstream_disconnected",
-                                "Upstream disconnected",
+                                "Upstream disconnected".to_string(),
+                                WebSocketCloseDiagnostics::new("upstream"),
                             );
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(frame))) => {
+                        let close_diagnostics =
+                            WebSocketCloseDiagnostics::from_close_frame("upstream", frame.as_ref());
                         let _ = send_message(&mut downstream, Message::Close(frame)).await;
+                        let note = match (
+                            close_diagnostics.code,
+                            close_diagnostics.reason.as_deref(),
+                        ) {
+                            (Some(code), Some(reason)) => format!(
+                                "Upstream closed WebSocket (code={code}, reason=\"{reason}\") before the response terminal event"
+                            ),
+                            (Some(code), None) => format!(
+                                "Upstream closed WebSocket (code={code}) before the response terminal event"
+                            ),
+                            (None, _) => "Upstream closed WebSocket (no close frame) before the response terminal event".to_string(),
+                        };
                         break (
                             GatewayStreamOutcome::Incomplete,
                             "stream_incomplete",
-                            "Upstream closed before the response terminal event",
+                            note,
+                            close_diagnostics,
                         );
                     }
                     Some(Ok(other)) => {
@@ -3393,13 +3582,19 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                             for turn in pending.lanes.values_mut().flatten() {
                                 if let Some(privacy) = &turn.response.privacy { privacy.fail(); }
                             }
-                            break (GatewayStreamOutcome::Failed, "privacy_unsupported_event", "Cannot restore binary upstream data");
+                            break (
+                                GatewayStreamOutcome::Failed,
+                                "privacy_unsupported_event",
+                                "Cannot restore binary upstream data".to_string(),
+                                WebSocketCloseDiagnostics::new("gateway"),
+                            );
                         }
                         if send_message(&mut downstream, other).await.is_err() {
                             break (
                                 GatewayStreamOutcome::Canceled,
                                 "client_disconnected",
-                                "Client disconnected",
+                                "Client disconnected".to_string(),
+                                WebSocketCloseDiagnostics::new("client"),
                             );
                         }
                     }
@@ -3420,7 +3615,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         break (
                             GatewayStreamOutcome::Failed,
                             "upstream_message_too_large",
-                            "Upstream WebSocket message exceeds the maximum allowed size",
+                            "Upstream WebSocket message exceeds the maximum allowed size"
+                                .to_string(),
+                            WebSocketCloseDiagnostics::new("gateway"),
                         );
                     }
                     Some(Err(error)) => {
@@ -3432,22 +3629,28 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                         break (
                             GatewayStreamOutcome::Incomplete,
                             "stream_incomplete",
-                            "Upstream disconnected before the response terminal event",
+                            format!(
+                                "Upstream disconnected before the response terminal event: {}",
+                                truncate_diagnostic(&error.to_string(), MAX_DIAGNOSTIC_CHARS)
+                            ),
+                            WebSocketCloseDiagnostics::new("upstream"),
                         )
                     }
                     None => {
                         break (
                             GatewayStreamOutcome::Incomplete,
                             "stream_incomplete",
-                            "Upstream disconnected before the response terminal event",
+                            "Upstream disconnected before the response terminal event (EOF without close frame)"
+                                .to_string(),
+                            WebSocketCloseDiagnostics::new("upstream"),
                         )
                     }
                 }
             }
         }
     };
-    let final_note = exit_note_override.as_deref().unwrap_or(note);
-    pending.finish_all(context, outcome, category, final_note);
+    let final_note = exit_note_override.as_deref().unwrap_or(note.as_str());
+    pending.finish_all(context, outcome, category, final_note, &close_diagnostics);
     tokio::join!(
         close_socket(&mut downstream),
         close_socket(&mut upstream_socket)

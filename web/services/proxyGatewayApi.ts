@@ -654,6 +654,11 @@ export interface GatewayRequestLogDetail extends GatewayRequestLogSummary {
     error_status: number | null;
     fallback_reason: string | null;
     handshake_attempts?: GatewayProviderAttempt[];
+    close_code?: number | null;
+    close_reason?: string | null;
+    close_initiator?: string | null;
+    last_event_type?: string | null;
+    last_event_elapsed_ms?: number | null;
   } | null;
   request_headers: Record<string, string> | null;
   request_body: string | null;

@@ -2099,6 +2099,19 @@ pub struct GatewayWebSocketMetadata {
     pub fallback_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handshake_attempts: Vec<GatewayProviderAttempt>,
+    /// Close/disconnect diagnostics for turns that ended without a business
+    /// terminal event. Omitted from JSONL for normal completions and optional
+    /// so records written before these fields existed still deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_initiator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

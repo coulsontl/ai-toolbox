@@ -22,7 +22,9 @@ import {
   gatewayProjectName,
   compactionModeKey,
   gatewayRequestDisplayKind,
+  gatewayWebSocketCloseInitiatorKey,
   gatewayWebSocketStatusKey,
+  formatGatewayWebSocketCloseFrame,
   getGatewayRequestsPerMinute,
   isGatewayRequestUsageApplicable,
   normalizeAttemptCounts,
@@ -124,13 +126,53 @@ test('CLI filter options put all, deduped built-ins, then dynamic plugin tools',
 });
 
 test('WebSocket request status uses the delivered terminal and keeps handshake fallback distinct', () => {
-  for (const outcome of ['completed', 'failed', 'incomplete', 'canceled']) {
-    assert.equal(gatewayWebSocketStatusKey({ transport: 'websocket', stream_outcome: outcome, status_code: 0, success: outcome === 'completed' }), `gateway.page.requests.websocket.${outcome}`);
+  const cases: Array<[string, string]> = [
+    ['completed', 'gateway.page.requests.websocket.completed'],
+    ['failed', 'gateway.page.requests.websocket.failed'],
+    ['incomplete', 'gateway.page.requests.websocket.incomplete'],
+    ['canceled', 'gateway.page.requests.websocket.canceled'],
+  ];
+  for (const [outcome, key] of cases) {
+    assert.equal(
+      gatewayWebSocketStatusKey({ transport: 'websocket', stream_outcome: outcome, status_code: 0, success: outcome === 'completed' }),
+      key,
+      outcome,
+    );
   }
   assert.equal(gatewayWebSocketStatusKey({ transport: 'websocket', request_kind: 'websocket_handshake', status_code: 426, success: false }), 'gateway.page.requests.websocket.fallback');
   assert.equal(gatewayWebSocketStatusKey({ transport: 'websocket', request_kind: 'websocket_handshake', status_code: 401, success: false }), null);
   assert.equal(gatewayWebSocketStatusKey({ status_code: 200, success: true }), null);
   assert.equal(gatewayWebSocketStatusKey({ transport: 'websocket', status_code: null, success: false }), 'gateway.page.requests.websocket.failed');
+  // Unknown outcomes still fall back to the boolean success flag.
+  assert.equal(gatewayWebSocketStatusKey({ transport: 'websocket', stream_outcome: 'mystery', status_code: 0, success: true }), 'gateway.page.requests.websocket.completed');
+  assert.equal(gatewayWebSocketStatusKey({ transport: 'websocket', stream_outcome: 'mystery', status_code: 0, success: false }), 'gateway.page.requests.websocket.failed');
+});
+
+test('WebSocket close initiator maps canonical values to static i18n keys', () => {
+  assert.equal(gatewayWebSocketCloseInitiatorKey('upstream'), 'gateway.page.requests.websocket.closeInitiatorUpstream');
+  assert.equal(gatewayWebSocketCloseInitiatorKey('client'), 'gateway.page.requests.websocket.closeInitiatorClient');
+  assert.equal(gatewayWebSocketCloseInitiatorKey('gateway'), 'gateway.page.requests.websocket.closeInitiatorGateway');
+  for (const initiator of [null, undefined, '', '  ', 'proxy', 'UPSTREAM']) {
+    assert.equal(gatewayWebSocketCloseInitiatorKey(initiator), null);
+  }
+});
+
+test('WebSocket close frame joins code and trimmed reason and omits missing parts', () => {
+  assert.equal(formatGatewayWebSocketCloseFrame(1000, 'normal'), '1000 · normal');
+  assert.equal(formatGatewayWebSocketCloseFrame(1000, '  normal  '), '1000 · normal');
+  assert.equal(formatGatewayWebSocketCloseFrame(1006, null), '1006');
+  assert.equal(formatGatewayWebSocketCloseFrame(1006, '   '), '1006');
+  assert.equal(formatGatewayWebSocketCloseFrame(0, null), '0');
+  assert.equal(formatGatewayWebSocketCloseFrame(null, ' goaway '), 'goaway');
+  assert.equal(formatGatewayWebSocketCloseFrame(undefined, 'timeout'), 'timeout');
+  for (const [code, reason] of [
+    [null, null],
+    [undefined, undefined],
+    [null, '   '],
+    [undefined, ''],
+  ] as Array<[number | null | undefined, string | null | undefined]>) {
+    assert.equal(formatGatewayWebSocketCloseFrame(code, reason), null);
+  }
 });
 
 test('WebSocket handshake and warmup do not pretend to be ordinary model usage', () => {
