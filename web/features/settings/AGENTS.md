@@ -85,6 +85,7 @@ sequenceDiagram
 - Gateway 设置页的 `ProxyGatewaySettings` 运行态开关必须和后端字段同步暴露；例如 `lossy_rejection_enabled` 是用户控制“有损转换是否直接 400”的开关，默认关闭，UI 放在“转发与容错 / 请求整流”里 `Thinking budget 修正` 下方。
 - Codex WebSocket 总开关位于“转发与容错 / 传输方式”，默认关闭，沿用普通网关 settings 的自动保存；保存期间禁用操作，后端保存响应作为持久化状态。说明需保留“关闭后新连接走 HTTP/SSE、已有连接空闲后关闭；开启后新建 Codex 会话或重启客户端重试”的边界，不能把开关开启描述成所有请求强制 WS，也不能通过切换开关改写 CLI 接管配置。
 - Gateway 的 Claude Thinking 整流和 OpenAI Responses `encrypted_content` 恢复是两个独立运行态开关：前者只控制 `thinking_rectifier_enabled`，后者只控制 `responses_encrypted_content_rectifier_enabled`。新增恢复策略时不能借用名称或说明仅覆盖其他协议的既有开关。
+- 网关设置「聚合模式」卡片顶部有一条常驻自绘提醒（`role="note"`，无标题、不可关闭、不记忆状态、无论聚合是否启用都显示），引导多渠道用户使用插件的「渠道与账号」/「模型路由」（文案键 `gateway.aggregate.recommend.*`）。提醒放在 `GatewaySettingsPanel` 的 aggregate 分支而不是 `GatewayAggregateSettings`（后者被 Codex 页聚合设置抽屉复用）；两个跳转按钮仅在 `visibleTabs` 包含 `plugins` 时渲染，避免被 `/plugins/*` 路由守卫驱逐。
 - 本地/WebDAV restore 成功后，前端内存 store、路由可见性和模块缓存都可能与新数据库不一致；成功弹窗必须强制用户重启/刷新应用，不能提供可关闭后继续使用旧内存态的路径。
 - 插件恢复冲突会话是一次性的：`complete_pending_restore` 无论成功或失败都会消费并删除后端暂存。前端失败分支也必须关闭 `PluginRestoreConflictModal`、展示后端错误并让用户重新发起恢复，不能用已失效的 `sessionToken` 反复重试；用户取消走 `cancel_pending_restore`，非致命失败只 `console.warn`。
 

@@ -817,7 +817,12 @@
       "subagentExposedStale": "以下已选模型已失效（当前选中的站点没有声明它们），请先手动取消勾选，再保存或启用：{{models}}",
       "subagentExposedBadgePromoted": "子代理可见",
       "subagentExposedBadgeAddressable": "仅可寻址",
-      "subagentExposedCount": "已选 {{count}} / {{limit}} 个"
+      "subagentExposedCount": "已选 {{count}} / {{limit}} 个",
+      "recommend": {
+        "body": "聚合模式用于把多个 Codex 站点合并为一份带站点前缀的模型列表。如需统一管理多个渠道，建议使用插件中心的多渠道能力：在「渠道与账号」维护插件渠道、自定义渠道及其账号，在「模型路由」配置模型目录、负载均衡、粘性会话与故障转移，再添加到 CLI 使用。",
+        "openAccounts": "前往渠道与账号",
+        "openRoutes": "前往模型路由"
+      }
     },
     "privacy": {
       "title": "数据脱敏",

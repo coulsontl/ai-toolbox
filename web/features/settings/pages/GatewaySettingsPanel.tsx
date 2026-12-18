@@ -7,12 +7,14 @@ import {
   CircleHelp,
   FileText,
   Gauge,
+  Info,
   Loader2,
   Network,
   Route,
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   checkProxyGatewayPortAvailable,
@@ -35,6 +37,7 @@ import {
   parseSessionSyncIntervalSecs,
 } from '@/features/coding/gateway/utils/gatewayLiveRequests';
 import SettingsSplitLayout from '@/components/layout/SettingsSplitLayout';
+import { useSettingsStore } from '@/stores/settingsStore';
 import styles from './GatewaySettingsPanel.module.less';
 
 type BusyAction = 'load' | 'autosave';
@@ -254,6 +257,8 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
   onDraftSettingsChange,
 }) => {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { visibleTabs } = useSettingsStore();
   const isWindows = React.useMemo(() => platform() === 'windows', []);
   const [savedSettings, setSavedSettings] = React.useState<ProxyGatewaySettings | null>(null);
   const [draftSettings, setDraftSettings] = React.useState<ProxyGatewaySettings | null>(null);
@@ -1135,6 +1140,30 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
           */}
           {activeSection === 'aggregate' ? (
           <Section icon={<Route size={15} aria-hidden="true" />} title={t('gateway.aggregate.title')}>
+            <div className={styles.aggregateRecommend} role="note">
+              <Info className={styles.aggregateRecommendIcon} size={14} aria-hidden="true" />
+              <p className={styles.aggregateRecommendText}>
+                {t('gateway.aggregate.recommend.body')}
+              </p>
+              {visibleTabs.includes('plugins') ? (
+                <div className={styles.aggregateRecommendActions}>
+                  <button
+                    type="button"
+                    className={styles.aggregateRecommendAction}
+                    onClick={() => navigate('/plugins/accounts')}
+                  >
+                    {t('gateway.aggregate.recommend.openAccounts')}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.aggregateRecommendAction}
+                    onClick={() => navigate('/plugins/routes')}
+                  >
+                    {t('gateway.aggregate.recommend.openRoutes')}
+                  </button>
+                </div>
+              ) : null}
+            </div>
             <GatewayAggregateSettings
               running={status?.running ?? false}
               onTakeoverChange={refreshCliStatuses}

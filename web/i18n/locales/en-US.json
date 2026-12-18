@@ -817,7 +817,12 @@
       "subagentExposedStale": "These selected models are stale (no selected site declares them). Uncheck them before saving or enabling: {{models}}",
       "subagentExposedBadgePromoted": "Visible to subagent",
       "subagentExposedBadgeAddressable": "Addressable only",
-      "subagentExposedCount": "{{count}} / {{limit}} selected"
+      "subagentExposedCount": "{{count}} / {{limit}} selected",
+      "recommend": {
+        "body": "Aggregate mode merges multiple Codex sites into one model list with site-prefixed names. To manage multiple channels in one place, use the Plugins multi-channel features: maintain plugin and custom channels with their accounts in Channels & Accounts, configure the model catalog, load balancing, sticky sessions and failover in Model Routing, then add Model Routing to your CLI.",
+        "openAccounts": "Open Channels & Accounts",
+        "openRoutes": "Open Model Routing"
+      }
     },
     "privacy": {
       "title": "Data redaction",
