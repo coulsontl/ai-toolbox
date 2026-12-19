@@ -101,6 +101,7 @@ test('default presets hide blank and expose the 18 built-in API templates', () =
   assert.equal(result.filteredPresets.some((preset) => preset.id === 'blank'), false);
   assert.equal(result.filteredPresets.some((preset) => preset.id === 'xai'), true);
   assert.equal(result.filteredPresets.some((preset) => preset.id === 'newapi'), true);
+  assert.equal(result.filteredPresets[0]?.id, 'newapi');
   assert.equal(
     result.filteredPresets.find((preset) => preset.id === 'minimax')?.baseUrl,
     'https://api.minimaxi.com/v1',

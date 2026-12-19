@@ -8091,8 +8091,6 @@
           "template": "API templates",
           "existing": "Custom channels"
         },
-        "onlyThisCategory": "Show only this",
-        "viewAll": "View all",
         "pluginSingleSignedIn": "Single account only (signed in)",
         "pluginUnsigned": "Not signed in · Click to add account",
         "pluginAccountCount": "{{count}} account(s) · Click to add",

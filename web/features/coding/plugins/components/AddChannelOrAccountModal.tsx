@@ -27,8 +27,6 @@ interface AddChannelOrAccountModalProps {
   onBrowseMarket: () => void;
 }
 
-type PickerSectionCategory = Exclude<AddChannelPickerCategory, 'all'>;
-
 const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
   open,
   providers,
@@ -111,33 +109,12 @@ const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
     },
   ];
 
-  const renderSectionHeader = (
-    title: string,
-    count: number,
-    sectionCategory: PickerSectionCategory,
-  ) => (
+  const renderSectionHeader = (title: string, count: number) => (
     <div className={styles.sectionHeader}>
       <h3 className={styles.sectionTitle}>
         <span>{title}</span>
         <span className={styles.sectionCount}>{count}</span>
       </h3>
-      {category === 'all' ? (
-        <button
-          type="button"
-          className={styles.linkButton}
-          onClick={() => setCategory(sectionCategory)}
-        >
-          {t('plugins.accounts.picker.onlyThisCategory')}
-        </button>
-      ) : (
-        <button
-          type="button"
-          className={styles.linkButton}
-          onClick={() => setCategory('all')}
-        >
-          {t('plugins.accounts.picker.viewAll')}
-        </button>
-      )}
     </div>
   );
 
@@ -197,7 +174,6 @@ const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
               {renderSectionHeader(
                 t('plugins.accounts.picker.category.plugin'),
                 filtered.counts.plugin,
-                'plugin',
               )}
               {filtered.filteredProviders.length > 0 ? (
                 <div className={styles.grid}>
@@ -258,50 +234,11 @@ const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
             </section>
           ) : null}
 
-          {showTemplatesSection ? (
-            <section className={styles.section}>
-              {renderSectionHeader(
-                t('plugins.accounts.picker.category.template'),
-                filtered.counts.template,
-                'template',
-              )}
-              <div className={styles.grid}>
-                {filtered.filteredPresets.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={styles.card}
-                    onClick={() => onSelectTemplate(preset.id)}
-                  >
-                    <PluginIcon name={preset.label} size={28} />
-                    <span className={styles.cardBody}>
-                      <span className={styles.cardTitle} title={preset.label}>
-                        {preset.label}
-                      </span>
-                      <span
-                        className={styles.cardSubtitle}
-                        title={t('plugins.accounts.picker.useTemplate')}
-                      >
-                        {t('plugins.accounts.picker.useTemplate')}
-                      </span>
-                    </span>
-                    <ChevronRight
-                      size={14}
-                      className={styles.cardChevron}
-                      aria-hidden="true"
-                    />
-                  </button>
-                ))}
-              </div>
-            </section>
-          ) : null}
-
           {showExistingSection ? (
             <section className={styles.section}>
               {renderSectionHeader(
                 t('plugins.accounts.picker.category.existing'),
                 filtered.counts.existing,
-                'existing',
               )}
               <div className={styles.grid}>
                 {showCreateCustomCard ? (
@@ -358,6 +295,43 @@ const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
                     </button>
                   );
                 })}
+              </div>
+            </section>
+          ) : null}
+
+          {showTemplatesSection ? (
+            <section className={styles.section}>
+              {renderSectionHeader(
+                t('plugins.accounts.picker.category.template'),
+                filtered.counts.template,
+              )}
+              <div className={styles.grid}>
+                {filtered.filteredPresets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={styles.card}
+                    onClick={() => onSelectTemplate(preset.id)}
+                  >
+                    <PluginIcon name={preset.label} size={28} />
+                    <span className={styles.cardBody}>
+                      <span className={styles.cardTitle} title={preset.label}>
+                        {preset.label}
+                      </span>
+                      <span
+                        className={styles.cardSubtitle}
+                        title={t('plugins.accounts.picker.useTemplate')}
+                      >
+                        {t('plugins.accounts.picker.useTemplate')}
+                      </span>
+                    </span>
+                    <ChevronRight
+                      size={14}
+                      className={styles.cardChevron}
+                      aria-hidden="true"
+                    />
+                  </button>
+                ))}
               </div>
             </section>
           ) : null}

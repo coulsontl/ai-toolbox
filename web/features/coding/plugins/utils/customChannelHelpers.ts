@@ -418,6 +418,12 @@ export const CUSTOM_CHANNEL_PRESETS: readonly CustomChannelPreset[] = [
     baseUrl: '',
   },
   {
+    id: 'newapi',
+    label: 'NewAPI',
+    protocol: 'openai-chat',
+    baseUrl: 'http://localhost:3000/v1',
+  },
+  {
     id: 'openai',
     label: 'OpenAI',
     protocol: 'openai-responses',
@@ -518,12 +524,6 @@ export const CUSTOM_CHANNEL_PRESETS: readonly CustomChannelPreset[] = [
     label: 'LM Studio',
     protocol: 'openai-chat',
     baseUrl: 'http://localhost:1234/v1',
-  },
-  {
-    id: 'newapi',
-    label: 'NewAPI',
-    protocol: 'openai-chat',
-    baseUrl: 'http://localhost:3000/v1',
   },
 ];
 

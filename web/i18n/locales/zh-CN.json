@@ -8088,8 +8088,6 @@
           "template": "API 模板",
           "existing": "已建自定义渠道"
         },
-        "onlyThisCategory": "只看这一类",
-        "viewAll": "查看全部",
         "pluginSingleSignedIn": "仅支持单账号（已登录）",
         "pluginUnsigned": "未登录 · 点击添加账号",
         "pluginAccountCount": "已有 {{count}} 个账号 · 点击添加",
