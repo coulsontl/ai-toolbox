@@ -335,7 +335,8 @@ export const pluginModelSupportsChat = (
 /** Empty market `kind` means Provider, mirroring the Rust mapping. */
 export const getPluginKindCategory = (kind: string | null | undefined): PluginKind => {
   const normalized = (kind ?? '').trim().toLowerCase();
-  if (normalized === 'middleware') {
+  // Pure `magpie.hooks` packages are classified as middleware by the backend.
+  if (normalized === 'middleware' || normalized === 'hooks') {
     return 'middleware';
   }
   if (normalized === 'both') {

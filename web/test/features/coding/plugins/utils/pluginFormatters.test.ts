@@ -179,6 +179,12 @@ test('getPluginKindCategory treats an empty market kind as provider', () => {
   assert.equal(getPluginKindCategory('page'), 'page');
 });
 
+test('getPluginKindCategory maps hooks to middleware like the backend', () => {
+  assert.equal(getPluginKindCategory('hooks'), 'middleware');
+  assert.equal(getPluginKindCategory(' HOOKS '), 'middleware');
+  assert.equal(getPluginKindCategory('middleware'), 'middleware');
+});
+
 test('getPluginKindCategory recognizes exactly the extension category', () => {
   assert.equal(getPluginKindCategory('extension'), 'extension');
   assert.equal(getPluginKindCategory(' Extension '), 'extension');

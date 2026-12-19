@@ -56,6 +56,9 @@ impl PluginKind {
         match kind.trim().to_ascii_lowercase().as_str() {
             "" | "provider" => Self::Provider,
             "middleware" => Self::Middleware,
+            // Pure `magpie.hooks` packages are classified as `Middleware` by
+            // the installer; keep listing filters in step with it.
+            "hooks" => Self::Middleware,
             "both" => Self::Both,
             "page" => Self::Page,
             "agent" => Self::Agent,
@@ -1040,6 +1043,20 @@ pub struct MarketPluginListing {
     /// commands instead of npm.
     #[serde(default)]
     pub builtin_agent_id: Option<String>,
+    /// The install spec a catalog entry was validated against
+    /// (`github:owner/repo` or the npm package name).
+    #[serde(default)]
+    pub install_spec: Option<String>,
+    #[serde(default)]
+    pub stars: Option<u64>,
+    #[serde(default)]
+    pub pushed_at: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Discovered from an unreviewed GitHub community catalog rather than the
+    /// curated market. Such listings are not enriched through npm/dist.
+    #[serde(default)]
+    pub unverified: bool,
 }
 
 /// Default per-file limit for reader workers, in MiB.
@@ -1434,6 +1451,14 @@ mod tests {
         assert_eq!(PluginKind::from_listing_kind(""), PluginKind::Provider);
         assert_eq!(
             PluginKind::from_listing_kind("MIDDLEWARE"),
+            PluginKind::Middleware
+        );
+        assert_eq!(
+            PluginKind::from_listing_kind("hooks"),
+            PluginKind::Middleware
+        );
+        assert_eq!(
+            PluginKind::from_listing_kind(" HOOKS "),
             PluginKind::Middleware
         );
         assert_eq!(PluginKind::from_listing_kind("page"), PluginKind::Page);
@@ -2055,5 +2080,34 @@ mod tests {
         assert_eq!(value["providerTags"]["demo"], json!(["vip"]));
         let roundtrip: PluginSettings = serde_json::from_value(value).unwrap();
         assert_eq!(roundtrip.provider_tags.get("demo"), Some(&vec!["vip".to_string()]));
+    }
+
+    #[test]
+    fn market_listing_catalog_fields_default_and_use_camel_case() {
+        let legacy: MarketPluginListing =
+            serde_json::from_value(json!({ "package": "plain", "name": "Plain" })).unwrap();
+        assert!(legacy.install_spec.is_none());
+        assert!(legacy.stars.is_none());
+        assert!(legacy.pushed_at.is_none());
+        assert!(legacy.owner.is_none());
+        assert!(!legacy.unverified);
+
+        let listing = MarketPluginListing {
+            package: "github-plugin".to_string(),
+            name: "GitHub Plugin".to_string(),
+            install_spec: Some("github:acme/github-plugin".to_string()),
+            stars: Some(42),
+            pushed_at: Some("2026-12-01T00:00:00Z".to_string()),
+            owner: Some("acme".to_string()),
+            unverified: true,
+            ..MarketPluginListing::default()
+        };
+        let value = serde_json::to_value(&listing).unwrap();
+        assert_eq!(value["installSpec"], "github:acme/github-plugin");
+        assert_eq!(value["stars"], 42);
+        assert_eq!(value["pushedAt"], "2026-12-01T00:00:00Z");
+        assert_eq!(value["owner"], "acme");
+        assert_eq!(value["unverified"], true);
+        assert!(value.get("install_spec").is_none());
     }
 }

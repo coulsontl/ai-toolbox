@@ -74,6 +74,7 @@ import {
   resolveInstalledPluginListing,
   resolveInstalledPluginName,
 } from '../utils/installedPluginMarket';
+import { GITHUB_DISCOVER_MARKET_ID } from '../utils/marketHelpers';
 import ChannelFacetedFilter, {
   type FacetedFilterOption,
 } from './ChannelFacetedFilter';
@@ -195,10 +196,15 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
 
   // Built-in agents are listed with `package = "builtin:<id>"` while the
   // installed record carries the bare `<id>` as its package name, so index
-  // both keys. Every other lookup still goes through the package name.
+  // both keys. GitHub-discovered listings carry a `github:` install spec that
+  // matches the installed record's `spec`, so index that key too.
   const marketListingByKey = React.useMemo(() => {
     const byKey = new Map<string, MarketPluginListing>();
     for (const listing of marketListings) {
+      const installSpec = listing.installSpec?.trim();
+      if (installSpec) {
+        byKey.set(installSpec, listing);
+      }
       if (listing.package) {
         byKey.set(listing.package, listing);
       }
@@ -210,8 +216,18 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   }, [marketListings]);
 
   const marketListingFor = React.useCallback(
-    (plugin: InstalledPluginRecord) =>
-      plugin.packageName ? marketListingByKey.get(plugin.packageName) : undefined,
+    (plugin: InstalledPluginRecord) => {
+      const spec = plugin.spec?.trim();
+      if (spec) {
+        const bySpec = marketListingByKey.get(spec);
+        if (bySpec) {
+          return bySpec;
+        }
+      }
+      return plugin.packageName
+        ? marketListingByKey.get(plugin.packageName)
+        : undefined;
+    },
     [marketListingByKey],
   );
 
@@ -649,7 +665,12 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       return t('plugins.market.detail.builtinSource');
     }
     const marketName = listing.marketIds
-      .map((marketId) => markets.find((market) => market.id === marketId)?.name)
+      .map((marketId) => {
+        if (marketId === GITHUB_DISCOVER_MARKET_ID) {
+          return t('plugins.market.githubDiscoverSource');
+        }
+        return markets.find((market) => market.id === marketId)?.name;
+      })
       .find(Boolean);
     if (marketName) {
       return marketName;

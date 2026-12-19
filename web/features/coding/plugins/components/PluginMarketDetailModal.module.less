@@ -145,9 +145,14 @@
   flex-direction: column;
   gap: 2px;
   padding: 8px 12px;
+  border-left: 1px solid var(--pl-divider);
 
-  & + & {
-    border-left: 1px solid var(--pl-divider);
+  &:nth-child(4n + 1) {
+    border-left: none;
+  }
+
+  &:nth-child(n + 5) {
+    border-top: 1px solid var(--pl-divider);
   }
 }
 
@@ -346,12 +351,18 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .attribute:nth-child(3) {
-    border-left: none;
-  }
+  .attribute {
+    &:nth-child(4n + 1) {
+      border-left: 1px solid var(--pl-divider);
+    }
 
-  .attribute:nth-child(n + 3) {
-    border-top: 1px solid var(--pl-divider);
+    &:nth-child(2n + 1) {
+      border-left: none;
+    }
+
+    &:nth-child(n + 3) {
+      border-top: 1px solid var(--pl-divider);
+    }
   }
 
   .header {

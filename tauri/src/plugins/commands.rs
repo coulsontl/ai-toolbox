@@ -1388,8 +1388,11 @@ pub async fn plugins_update_market(
         if url != record.url {
             let client = manager.http_client().await?;
             let mirror = dist::configured_github_mirror(db);
-            let listings =
-                market::fetch_registry_with_mirror(&client, &url, mirror.as_deref()).await?;
+            let listings = if record.id == market::GITHUB_DISCOVER_MARKET_ID {
+                market::fetch_tagged_catalog_with_mirror(&client, &url, mirror.as_deref()).await?
+            } else {
+                market::fetch_registry_with_mirror(&client, &url, mirror.as_deref()).await?
+            };
             market::write_market_cache(manager.paths(), &record.id, &listings)?;
             record.url = url;
             record.plugin_count = listings.len();
@@ -1614,6 +1617,11 @@ pub async fn plugins_market_listings(
 
     // Built-in agents are not market packages, so they go first and skip npm
     // enrichment; the filter above already applied the page's search/kind.
+    // An explicit single-market filter (for example the GitHub community
+    // discovery catalog) must not show them.
+    if market_id.is_some() {
+        return Ok(listings);
+    }
     let mut builtin = builtin_agent_market_listings(&manager, search.as_deref(), kind.as_deref());
     builtin.append(&mut listings);
     Ok(builtin)

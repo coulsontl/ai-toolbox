@@ -272,6 +272,22 @@
   text-overflow: ellipsis;
 }
 
+.unverifiedTag {
+  display: inline-flex;
+  flex: 0 0 auto;
+  height: 18px;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--pl-warning-border);
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .cardAction {
   display: inline-flex;
   flex: 0 0 auto;
@@ -357,13 +373,47 @@
   white-space: nowrap;
 }
 
+.footerMeta {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--pl-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
 .version {
   flex: 0 0 auto;
-  margin-left: auto;
   color: var(--pl-text-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.loadMoreBar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.showingCount {
+  color: var(--pl-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .empty {

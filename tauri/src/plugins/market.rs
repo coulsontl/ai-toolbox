@@ -28,9 +28,29 @@ pub const BUILTIN_MARKET_NAME: &str = "Magpie Community";
 pub const BUILTIN_MARKET_URL: &str =
     "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json";
 
+/// The second built-in market: Magpie's official community repository publishes
+/// a scheduled `dist/tagged.json` catalog of GitHub-discovered plugins.
+pub const GITHUB_DISCOVER_MARKET_ID: &str = "magpie-github-discover";
+pub const GITHUB_DISCOVER_MARKET_NAME: &str = "GitHub Community";
+pub const GITHUB_DISCOVER_MARKET_URL: &str =
+    "https://raw.githubusercontent.com/magpie-community/plugins/dist/tagged.json";
+pub const GITHUB_DISCOVER_FALLBACK_URL: &str = "https://usemagpie.ai/api/plugins/tagged";
+
 /// Hard cap for one registry response. A market is a list of package names and
 /// short summaries; anything larger is a misconfigured URL or a hostile server.
 pub const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
+
+/// The tagged catalog is much larger than the curated registry (hundreds of
+/// community entries, each optionally carrying a small inline icon).
+pub const MAX_TAGGED_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+/// Largest inline `data:image/...` icon kept from the tagged catalog.
+pub const MAX_INLINE_ICON_BYTES: usize = 16 * 1024;
+/// Largest `https://` icon URL kept from the tagged catalog.
+const MAX_CATALOG_ICON_URL_BYTES: usize = 2048;
+
+pub fn is_builtin_market_id(id: &str) -> bool {
+    id == BUILTIN_MARKET_ID || id == GITHUB_DISCOVER_MARKET_ID
+}
 
 const REGISTRY_FETCH_TIMEOUT_SECS: u64 = 20;
 const NPM_REQUEST_TIMEOUT_SECS: u64 = 6;
@@ -61,11 +81,77 @@ pub struct MarketListing {
     pub kind: String,
     #[serde(default)]
     pub summary: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stars: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unverified: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize, Deserialize)]
 struct RegistryFile {
     plugins: Vec<MarketListing>,
+}
+
+/// The published community discovery catalog (`dist/tagged.json`).
+#[derive(Debug, Deserialize)]
+struct TaggedCatalogFile {
+    version: u32,
+    #[serde(default, rename = "generated")]
+    _generated: String,
+    #[serde(default)]
+    plugins: Vec<TaggedCatalogEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TaggedCatalogEntry {
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    stars: u64,
+    #[serde(default)]
+    license: String,
+    #[serde(default, rename = "pkgLicense")]
+    pkg_license: String,
+    #[serde(default)]
+    pushed: String,
+    #[serde(default)]
+    package: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    summary: BTreeMap<String, String>,
 }
 
 fn package_name_regex() -> &'static Regex {
@@ -123,11 +209,18 @@ fn is_valid_github_part(value: &str) -> bool {
 /// skipped (one typo must not take the whole market down); a missing `plugins`
 /// array or a body with no valid entry is rejected.
 pub fn parse_registry(bytes: &[u8]) -> Result<Vec<MarketListing>, String> {
-    if bytes.len() > MAX_REGISTRY_BYTES {
+    parse_registry_with_limit(bytes, MAX_REGISTRY_BYTES)
+}
+
+/// Same as [`parse_registry`] with an explicit size cap. Local market caches
+/// use the larger tagged-catalog limit while external standard registries keep
+/// [`MAX_REGISTRY_BYTES`].
+fn parse_registry_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<MarketListing>, String> {
+    if bytes.len() > max_bytes {
         return Err(format!(
             "Market registry is {} bytes; the limit is {}",
             bytes.len(),
-            MAX_REGISTRY_BYTES
+            max_bytes
         ));
     }
 
@@ -150,6 +243,134 @@ pub fn parse_registry(bytes: &[u8]) -> Result<Vec<MarketListing>, String> {
     if listings.is_empty() {
         return Err("The market registry has no valid plugins".to_string());
     }
+    Ok(listings)
+}
+
+fn trimmed_non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_catalog_icon(raw: &str) -> String {
+    let icon = raw.trim();
+    if icon.is_empty() {
+        return String::new();
+    }
+    if icon.starts_with("https://") && icon.len() <= MAX_CATALOG_ICON_URL_BYTES {
+        return icon.to_string();
+    }
+    if icon.starts_with("data:image/") && icon.len() <= MAX_INLINE_ICON_BYTES {
+        return icon.to_string();
+    }
+    String::new()
+}
+
+/// Parse the community discovery catalog (`dist/tagged.json`).
+///
+/// Entries failing validation (invalid repository/package, a `spec` that does
+/// not match the repository or package, or an unknown `kind`) are skipped
+/// individually. Inline data icons larger than [`MAX_INLINE_ICON_BYTES`] and
+/// non-https / non-data schemes are dropped. Listings are sorted by `stars`
+/// descending, then package name ascending.
+pub fn parse_tagged_catalog(bytes: &[u8]) -> Result<Vec<MarketListing>, String> {
+    if bytes.len() > MAX_TAGGED_CATALOG_BYTES {
+        return Err(format!(
+            "Tagged catalog is {} bytes; the limit is {}",
+            bytes.len(),
+            MAX_TAGGED_CATALOG_BYTES
+        ));
+    }
+
+    let catalog: TaggedCatalogFile = serde_json::from_slice(bytes)
+        .map_err(|error| format!("Invalid tagged catalog JSON: {error}"))?;
+    if catalog.version != 1 {
+        return Err(format!(
+            "Unsupported tagged catalog version {}; expected version 1",
+            catalog.version
+        ));
+    }
+
+    let mut listings = Vec::new();
+    for entry in &catalog.plugins {
+        let package = entry.package.trim();
+        if !is_valid_package_name(package) {
+            continue;
+        }
+        let repo = entry.repo.trim();
+        let Some((owner, repo_name)) = repo.split_once('/') else {
+            continue;
+        };
+        if repo_name.contains('/')
+            || !is_valid_github_part(owner)
+            || !is_valid_github_part(repo_name)
+        {
+            continue;
+        }
+        let spec = entry.spec.trim();
+        if spec != format!("github:{repo}") && spec != package {
+            continue;
+        }
+        let normalized_kind = entry.kind.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized_kind.as_str(),
+            "" | "provider" | "middleware" | "hooks" | "page" | "agent"
+        ) {
+            continue;
+        }
+
+        let name = match trimmed_non_empty(&entry.name) {
+            Some(name) => name,
+            None => package.to_string(),
+        };
+        let url = entry.url.trim();
+        let repository = if url.starts_with("https://github.com/") {
+            url.to_string()
+        } else {
+            format!("https://github.com/{repo}")
+        };
+        let summary: BTreeMap<String, String> = entry
+            .summary
+            .iter()
+            .filter_map(|(key, value)| {
+                let key = key.trim();
+                let value = value.trim();
+                (!key.is_empty() && !value.is_empty())
+                    .then(|| (key.to_string(), value.to_string()))
+            })
+            .collect();
+
+        listings.push(MarketListing {
+            package: package.to_string(),
+            name,
+            icon: sanitize_catalog_icon(&entry.icon),
+            providers: Vec::new(),
+            community: false,
+            replaces: String::new(),
+            kind: entry.kind.trim().to_string(),
+            summary,
+            install_spec: Some(spec.to_string()),
+            description: trimmed_non_empty(&entry.description),
+            version: trimmed_non_empty(&entry.version),
+            repository: Some(repository),
+            license: trimmed_non_empty(&entry.license)
+                .or_else(|| trimmed_non_empty(&entry.pkg_license)),
+            owner: trimmed_non_empty(&entry.owner),
+            stars: Some(entry.stars),
+            pushed_at: trimmed_non_empty(&entry.pushed),
+            unverified: true,
+        });
+    }
+
+    if listings.is_empty() {
+        return Err("The tagged catalog has no valid plugins".to_string());
+    }
+    listings.sort_by(|left, right| {
+        right
+            .stars
+            .unwrap_or(0)
+            .cmp(&left.stars.unwrap_or(0))
+            .then_with(|| left.package.cmp(&right.package))
+    });
     Ok(listings)
 }
 
@@ -192,6 +413,50 @@ pub async fn fetch_registry_with_mirror(
     .await
 }
 
+/// Download and parse the community discovery catalog, falling back to the
+/// configured GitHub mirror and, for the default catalog URL, to the public
+/// `usemagpie.ai` endpoint.
+pub async fn fetch_tagged_catalog_with_mirror(
+    client: &Client,
+    url: &str,
+    mirror: Option<&str>,
+) -> Result<Vec<MarketListing>, String> {
+    let mirror = github_registry_mirror(url, mirror);
+    match fetch_catalog_from(
+        client,
+        url,
+        mirror.as_deref(),
+        &dist::default_retry_delays(),
+        MAX_TAGGED_CATALOG_BYTES,
+        "Tagged catalog",
+        parse_tagged_catalog,
+    )
+    .await
+    {
+        Ok(listings) => Ok(listings),
+        Err(error) if url == GITHUB_DISCOVER_MARKET_URL => {
+            log::info!(
+                "Falling back to the public tagged catalog endpoint {}",
+                dist::redact_url_userinfo(GITHUB_DISCOVER_FALLBACK_URL)
+            );
+            fetch_catalog_from(
+                client,
+                GITHUB_DISCOVER_FALLBACK_URL,
+                None,
+                &dist::default_retry_delays(),
+                MAX_TAGGED_CATALOG_BYTES,
+                "Tagged catalog",
+                parse_tagged_catalog,
+            )
+            .await
+            .map_err(|fallback_error| {
+                format!("{error}. The public tagged catalog fallback also failed: {fallback_error}")
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn github_registry_mirror(url: &str, mirror: Option<&str>) -> Option<String> {
     if is_github_registry_url(url) {
         dist::normalize_github_mirror(mirror)
@@ -222,13 +487,37 @@ fn classify_reqwest_error(error: reqwest::Error) -> RegistryAttemptError {
     }
 }
 
+type CatalogParser = fn(&[u8]) -> Result<Vec<MarketListing>, String>;
+
 async fn fetch_registry_from(
     client: &Client,
     url: &str,
     mirror: Option<&str>,
     retry_delays: &[Duration],
 ) -> Result<Vec<MarketListing>, String> {
-    match fetch_registry_with_retries(client, url, retry_delays).await {
+    fetch_catalog_from(
+        client,
+        url,
+        mirror,
+        retry_delays,
+        MAX_REGISTRY_BYTES,
+        "Market registry",
+        parse_registry,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_catalog_from(
+    client: &Client,
+    url: &str,
+    mirror: Option<&str>,
+    retry_delays: &[Duration],
+    max_bytes: usize,
+    label: &str,
+    parse: CatalogParser,
+) -> Result<Vec<MarketListing>, String> {
+    match fetch_catalog_with_retries(client, url, retry_delays, max_bytes, label, parse).await {
         Ok(listings) => Ok(listings),
         Err(direct_error) => {
             let Some(mirror) = mirror.map(str::trim).filter(|mirror| !mirror.is_empty()) else {
@@ -236,12 +525,21 @@ async fn fetch_registry_from(
             };
             let mirror_url = apply_update_github_mirror(url, mirror);
             log::info!(
-                "Falling back to the configured GitHub mirror for market registry {}: {}",
+                "Falling back to the configured GitHub mirror for {label} {}: {}",
                 dist::redact_url_userinfo(url),
                 dist::redact_url_userinfo(&mirror_url)
             );
             let mirror_retry_delays = &retry_delays[..retry_delays.len().min(1)];
-            match fetch_registry_with_retries(client, &mirror_url, mirror_retry_delays).await {
+            match fetch_catalog_with_retries(
+                client,
+                &mirror_url,
+                mirror_retry_delays,
+                max_bytes,
+                label,
+                parse,
+            )
+            .await
+            {
                 Ok(listings) => Ok(listings),
                 Err(mirror_error) => Err(format!(
                     "{direct_error}. The configured GitHub mirror also failed: {mirror_error}"
@@ -251,15 +549,18 @@ async fn fetch_registry_from(
     }
 }
 
-async fn fetch_registry_with_retries(
+async fn fetch_catalog_with_retries(
     client: &Client,
     url: &str,
     retry_delays: &[Duration],
+    max_bytes: usize,
+    label: &str,
+    parse: CatalogParser,
 ) -> Result<Vec<MarketListing>, String> {
     let attempts = retry_delays.len() + 1;
     let mut last_error = String::new();
     for attempt in 0..attempts {
-        match fetch_registry_once(client, url).await {
+        match fetch_catalog_once(client, url, max_bytes, label, parse).await {
             Ok(listings) => return Ok(listings),
             Err(RegistryAttemptError::Fatal(error)) => return Err(error),
             Err(RegistryAttemptError::Retryable(error)) => {
@@ -273,9 +574,12 @@ async fn fetch_registry_with_retries(
     Err(last_error)
 }
 
-async fn fetch_registry_once(
+async fn fetch_catalog_once(
     client: &Client,
     url: &str,
+    max_bytes: usize,
+    label: &str,
+    parse: CatalogParser,
 ) -> Result<Vec<MarketListing>, RegistryAttemptError> {
     let safe_url = dist::redact_url_userinfo(url);
     let response = client
@@ -289,7 +593,7 @@ async fn fetch_registry_once(
 
     let status = response.status();
     if !status.is_success() {
-        let message = format!("Market registry {safe_url} returned HTTP {status}");
+        let message = format!("{label} {safe_url} returned HTTP {status}");
         return Err(if dist::is_retryable_http_status(status) {
             RegistryAttemptError::Retryable(message)
         } else {
@@ -297,9 +601,9 @@ async fn fetch_registry_once(
         });
     }
     if let Some(length) = response.content_length() {
-        if length > MAX_REGISTRY_BYTES as u64 {
+        if length > max_bytes as u64 {
             return Err(RegistryAttemptError::Fatal(format!(
-                "Market registry {safe_url} is {length} bytes; the limit is {MAX_REGISTRY_BYTES}"
+                "{label} {safe_url} is {length} bytes; the limit is {max_bytes}"
             )));
         }
     }
@@ -309,9 +613,9 @@ async fn fetch_registry_once(
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if body.len() + chunk.len() > MAX_REGISTRY_BYTES {
+                if body.len() + chunk.len() > max_bytes {
                     return Err(RegistryAttemptError::Fatal(format!(
-                        "Market registry {safe_url} exceeded the {MAX_REGISTRY_BYTES}-byte limit"
+                        "{label} {safe_url} exceeded the {max_bytes}-byte limit"
                     )));
                 }
                 body.extend_from_slice(&chunk);
@@ -320,7 +624,7 @@ async fn fetch_registry_once(
             Err(error) => return Err(classify_reqwest_error(error)),
         }
     }
-    parse_registry(&body).map_err(RegistryAttemptError::Fatal)
+    parse(&body).map_err(RegistryAttemptError::Fatal)
 }
 
 pub fn write_market_cache(
@@ -346,7 +650,8 @@ pub fn write_market_cache(
 
 pub fn read_market_cache(paths: &PluginPaths, market_id: &str) -> Option<Vec<MarketListing>> {
     let bytes = std::fs::read(paths.market_cache_path(market_id)).ok()?;
-    parse_registry(&bytes).ok()
+    // Local caches may hold the much larger tagged discovery catalog.
+    parse_registry_with_limit(&bytes, MAX_TAGGED_CATALOG_BYTES).ok()
 }
 
 /// Every package this machine's market caches can describe, keyed by package
@@ -369,7 +674,9 @@ pub fn local_market_metadata(paths: &PluginPaths) -> HashMap<String, MarketListi
 
     let mut batches: Vec<Vec<MarketListing>> = cache_paths
         .iter()
-        .filter_map(|path| parse_registry(&std::fs::read(path).ok()?).ok())
+        .filter_map(|path| {
+            parse_registry_with_limit(&std::fs::read(path).ok()?, MAX_TAGGED_CATALOG_BYTES).ok()
+        })
         .collect();
     batches.push(fallback_market_listings());
 
@@ -453,7 +760,12 @@ pub async fn refresh_market_source_with_mirror(
     source: &MarketSourceRecord,
     mirror: Option<&str>,
 ) -> MarketFetchOutcome {
-    match fetch_registry_with_mirror(client, &source.url, mirror).await {
+    let fetched = if source.id == GITHUB_DISCOVER_MARKET_ID {
+        fetch_tagged_catalog_with_mirror(client, &source.url, mirror).await
+    } else {
+        fetch_registry_with_mirror(client, &source.url, mirror).await
+    };
+    match fetched {
         Ok(listings) => {
             if let Err(error) = write_market_cache(paths, &source.id, &listings) {
                 log::warn!("Failed to cache market {}: {error}", source.id);
@@ -478,6 +790,15 @@ fn listing_to_market_plugin(listing: &MarketListing) -> MarketPluginListing {
         replaces: (!listing.replaces.trim().is_empty()).then(|| listing.replaces.clone()),
         kind: listing.kind.clone(),
         summary: listing.summary.clone(),
+        install_spec: listing.install_spec.clone(),
+        description: listing.description.clone().unwrap_or_default(),
+        latest_version: listing.version.clone(),
+        repository: listing.repository.clone(),
+        license: listing.license.clone(),
+        owner: listing.owner.clone(),
+        stars: listing.stars,
+        pushed_at: listing.pushed_at.clone(),
+        unverified: listing.unverified,
         ..MarketPluginListing::default()
     }
 }
@@ -507,7 +828,13 @@ pub fn merge_market_listings(
 
             let mut entry = listing_to_market_plugin(listing);
             entry.market_ids = vec![market_id.clone()];
-            if let Some(installed) = installed.get(&listing.package) {
+            let installed_match = installed.get(&listing.package).or_else(|| {
+                listing
+                    .install_spec
+                    .as_deref()
+                    .and_then(|spec| installed.values().find(|record| record.spec == spec))
+            });
+            if let Some(installed) = installed_match {
                 entry.installed = true;
                 entry.installed_version = Some(installed.version.clone());
             }
@@ -546,6 +873,18 @@ pub fn filter_market_listings(
                     "{} {} {} {}",
                     listing.package, listing.name, listing.description, listing.kind
                 );
+                if let Some(owner) = &listing.owner {
+                    haystack.push(' ');
+                    haystack.push_str(owner);
+                }
+                if let Some(spec) = &listing.install_spec {
+                    haystack.push(' ');
+                    haystack.push_str(spec);
+                }
+                if let Some(repository) = &listing.repository {
+                    haystack.push(' ');
+                    haystack.push_str(repository);
+                }
                 for value in listing.summary.values() {
                     haystack.push(' ');
                     haystack.push_str(value);
@@ -703,6 +1042,11 @@ pub async fn enrich_listings_with_npm_info(
     let mut stale: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for listing in listings.iter_mut() {
+        // Unreviewed GitHub community listings carry their own catalog
+        // metadata; never fan out npm requests for them.
+        if listing.unverified {
+            continue;
+        }
         let cached_is_fresh = cache
             .packages
             .get(&listing.package)
@@ -766,6 +1110,9 @@ pub async fn enrich_listings_with_npm_info(
     }
 
     for listing in listings.iter_mut() {
+        if listing.unverified {
+            continue;
+        }
         apply_cached_npm_info(listing, &cache);
     }
 }
@@ -797,6 +1144,9 @@ pub async fn enrich_listings_with_dist_info_with_mirror(
     // Packages outside the official community scope cannot come from dist;
     // mark them unavailable without downloading the index.
     for listing in listings.iter_mut() {
+        if listing.unverified {
+            continue;
+        }
         if listing.npm_published == Some(false)
             && !listing.installed
             && !dist::is_dist_package(&listing.package)
@@ -806,7 +1156,8 @@ pub async fn enrich_listings_with_dist_info_with_mirror(
     }
 
     let has_candidates = listings.iter().any(|listing| {
-        listing.npm_published == Some(false)
+        !listing.unverified
+            && listing.npm_published == Some(false)
             && !listing.installed
             && dist::is_dist_package(&listing.package)
     });
@@ -830,7 +1181,8 @@ pub async fn enrich_listings_with_dist_info_with_mirror(
 /// `dist_published` stays `None` and the listing remains visible.
 fn apply_dist_index(listings: &mut [MarketPluginListing], index: &dist::DistIndex, stale: bool) {
     for listing in listings.iter_mut() {
-        if listing.npm_published != Some(false)
+        if listing.unverified
+            || listing.npm_published != Some(false)
             || listing.installed
             || !dist::is_dist_package(&listing.package)
         {
@@ -1729,5 +2081,341 @@ mod tests {
         assert_eq!(mirror.hits(), 1);
         direct.abort();
         mirror.abort();
+    }
+
+    #[test]
+    fn parses_tagged_catalog_entries_and_skips_invalid_ones() {
+        let catalog = json!({
+            "version": 1,
+            "generated": "2026-12-19T00:00:00Z",
+            "plugins": [
+                {
+                    "spec": "github:acme/alpha",
+                    "repo": "acme/alpha",
+                    "url": "https://github.com/acme/alpha",
+                    "owner": "acme",
+                    "description": "  Alpha description  ",
+                    "stars": 10,
+                    "license": "MIT",
+                    "pkgLicense": "Apache-2.0",
+                    "pushed": "2026-12-01T00:00:00Z",
+                    "package": "alpha-plugin",
+                    "version": "1.2.3",
+                    "kind": "provider",
+                    "icon": "",
+                    "name": "Alpha",
+                    "summary": { "en": " Alpha summary ", "": "empty key", "zh": "   " }
+                },
+                {
+                    "spec": "beta-plugin",
+                    "repo": "acme/beta",
+                    "url": "https://example.com/beta",
+                    "owner": " acme ",
+                    "description": "   ",
+                    "stars": 50,
+                    "license": "",
+                    "pkgLicense": " BSD-3-Clause ",
+                    "pushed": "",
+                    "package": "beta-plugin",
+                    "version": "",
+                    "kind": "",
+                    "icon": "data:image/png;base64,AAAA",
+                    "name": "   ",
+                    "summary": {}
+                },
+                {
+                    "spec": "github:acme/gamma",
+                    "repo": "acme/gamma",
+                    "url": "",
+                    "owner": "acme",
+                    "stars": 10,
+                    "license": "Apache-2.0",
+                    "pkgLicense": "MIT",
+                    "package": "gamma-plugin",
+                    "version": "0.1.0",
+                    "kind": "hooks",
+                    "icon": "https://example.com/gamma.png",
+                    "name": "Gamma"
+                },
+                {
+                    "spec": "github:acme/big-icon",
+                    "repo": "acme/big-icon",
+                    "url": "https://github.com/acme/big-icon",
+                    "owner": "acme",
+                    "stars": 5,
+                    "package": "big-icon",
+                    "kind": "page",
+                    "icon": format!("data:image/png;base64,{}", "A".repeat(MAX_INLINE_ICON_BYTES)),
+                    "name": "Big Icon"
+                },
+                {
+                    "spec": "github:acme/long-url",
+                    "repo": "acme/long-url",
+                    "url": "https://github.com/acme/long-url",
+                    "stars": 4,
+                    "package": "long-url",
+                    "kind": "agent",
+                    "icon": format!("https://example.com/{}", "a".repeat(2050)),
+                    "name": "Long URL"
+                },
+                {
+                    "spec": "github:other/evil",
+                    "repo": "acme/evil",
+                    "stars": 999,
+                    "package": "evil-plugin",
+                    "kind": "provider",
+                    "name": "Evil Spec"
+                },
+                {
+                    "spec": "github:acme/weird",
+                    "repo": "acme/weird",
+                    "stars": 999,
+                    "package": "weird-kind",
+                    "kind": "extension",
+                    "name": "Weird Kind"
+                },
+                {
+                    "spec": "github:acme/notvalid",
+                    "repo": "acme/notvalid",
+                    "stars": 999,
+                    "package": "Not Valid",
+                    "kind": "provider",
+                    "name": "Invalid Package"
+                },
+                {
+                    "spec": "github:acme/noslash",
+                    "repo": "noslash",
+                    "stars": 999,
+                    "package": "no-slash",
+                    "kind": "provider",
+                    "name": "Invalid Repo"
+                }
+            ]
+        });
+
+        let listings =
+            parse_tagged_catalog(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert_eq!(
+            listings
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "beta-plugin",
+                "alpha-plugin",
+                "gamma-plugin",
+                "big-icon",
+                "long-url"
+            ],
+            "sorted by stars descending, then package ascending"
+        );
+
+        let alpha = &listings[1];
+        assert_eq!(alpha.name, "Alpha");
+        assert_eq!(alpha.icon, "");
+        assert!(!alpha.community);
+        assert!(alpha.unverified);
+        assert_eq!(alpha.install_spec.as_deref(), Some("github:acme/alpha"));
+        assert_eq!(alpha.description.as_deref(), Some("Alpha description"));
+        assert_eq!(alpha.version.as_deref(), Some("1.2.3"));
+        assert_eq!(alpha.repository.as_deref(), Some("https://github.com/acme/alpha"));
+        assert_eq!(alpha.license.as_deref(), Some("MIT"));
+        assert_eq!(alpha.owner.as_deref(), Some("acme"));
+        assert_eq!(alpha.stars, Some(10));
+        assert_eq!(alpha.pushed_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(alpha.kind, "provider");
+        assert_eq!(
+            alpha.summary,
+            BTreeMap::from([("en".to_string(), "Alpha summary".to_string())])
+        );
+
+        let beta = &listings[0];
+        assert_eq!(beta.name, "beta-plugin", "missing name falls back to package");
+        assert_eq!(beta.icon, "data:image/png;base64,AAAA");
+        assert_eq!(beta.install_spec.as_deref(), Some("beta-plugin"));
+        assert!(beta.description.is_none());
+        assert!(beta.version.is_none());
+        assert_eq!(beta.repository.as_deref(), Some("https://github.com/acme/beta"));
+        assert_eq!(
+            beta.license.as_deref(),
+            Some("BSD-3-Clause"),
+            "pkgLicense is the fallback license"
+        );
+        assert_eq!(beta.owner.as_deref(), Some("acme"));
+        assert_eq!(beta.stars, Some(50));
+        assert!(beta.pushed_at.is_none());
+        assert_eq!(beta.kind, "");
+        assert!(beta.summary.is_empty());
+
+        let gamma = &listings[2];
+        assert_eq!(gamma.icon, "https://example.com/gamma.png");
+        assert_eq!(gamma.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(gamma.repository.as_deref(), Some("https://github.com/acme/gamma"));
+        assert_eq!(gamma.kind, "hooks");
+        assert!(gamma.unverified);
+
+        let big_icon = &listings[3];
+        assert_eq!(big_icon.icon, "", ">16 KiB inline icons are dropped");
+        let long_url = &listings[4];
+        assert_eq!(long_url.icon, "", "https URLs over 2048 bytes are dropped");
+        assert_eq!(long_url.kind, "agent");
+    }
+
+    #[test]
+    fn tagged_catalog_rejects_unsupported_version_and_empty_catalogs() {
+        let valid_entry = json!({
+            "spec": "github:acme/valid",
+            "repo": "acme/valid",
+            "package": "valid-plugin",
+            "kind": "provider"
+        });
+
+        let unsupported = json!({ "version": 2, "plugins": [valid_entry.clone()] });
+        let error = parse_tagged_catalog(&serde_json::to_vec(&unsupported).unwrap()).unwrap_err();
+        assert!(error.contains("version"), "{error}");
+
+        let error = parse_tagged_catalog(br#"{"version":1,"generated":"","plugins":[]}"#)
+            .unwrap_err();
+        assert!(error.contains("no valid plugins"), "{error}");
+
+        let all_invalid = json!({
+            "version": 1,
+            "plugins": [{
+                "spec": "github:acme/x",
+                "repo": "acme/x",
+                "package": "x",
+                "kind": "unknown"
+            }]
+        });
+        assert!(parse_tagged_catalog(&serde_json::to_vec(&all_invalid).unwrap()).is_err());
+
+        let oversized = vec![b' '; MAX_TAGGED_CATALOG_BYTES + 1];
+        let error = parse_tagged_catalog(&oversized).unwrap_err();
+        assert!(error.contains("limit"), "{error}");
+    }
+
+    #[test]
+    fn merge_prefers_official_over_discover_and_matches_installed_by_spec() {
+        let official = vec![MarketListing {
+            package: "shared-plugin".to_string(),
+            name: "Official Shared".to_string(),
+            community: true,
+            unverified: false,
+            ..MarketListing::default()
+        }];
+        let discover = vec![
+            MarketListing {
+                package: "shared-plugin".to_string(),
+                name: "Discovered Shared".to_string(),
+                community: false,
+                unverified: true,
+                install_spec: Some("github:acme/shared-plugin".to_string()),
+                owner: Some("acme".to_string()),
+                repository: Some("https://github.com/acme/shared-plugin".to_string()),
+                stars: Some(99),
+                ..MarketListing::default()
+            },
+            MarketListing {
+                package: "discover-only".to_string(),
+                name: "Discover Only".to_string(),
+                community: false,
+                unverified: true,
+                install_spec: Some("github:acme/only".to_string()),
+                owner: Some("acme".to_string()),
+                stars: Some(7),
+                ..MarketListing::default()
+            },
+        ];
+
+        let mut installed_map = HashMap::new();
+        installed_map.insert("shared-plugin".to_string(), installed("shared-plugin", "2.0.0"));
+        // Installed from GitHub under a different package name; only `spec`
+        // links it back to the catalog entry.
+        installed_map.insert(
+            "different-name".to_string(),
+            InstalledPluginRecord {
+                package_name: "different-name".to_string(),
+                spec: "github:acme/only".to_string(),
+                version: "0.9.0".to_string(),
+                ..InstalledPluginRecord::default()
+            },
+        );
+
+        let merged = merge_market_listings(
+            &[
+                (BUILTIN_MARKET_ID.to_string(), official),
+                (GITHUB_DISCOVER_MARKET_ID.to_string(), discover),
+            ],
+            &installed_map,
+        );
+
+        assert_eq!(merged.len(), 2);
+        let shared = &merged[0];
+        assert_eq!(shared.name, "Official Shared", "first sighting wins");
+        assert!(shared.community);
+        assert!(!shared.unverified, "official metadata wins on duplicates");
+        assert_eq!(
+            shared.market_ids,
+            vec![BUILTIN_MARKET_ID, GITHUB_DISCOVER_MARKET_ID]
+        );
+        assert!(shared.installed);
+        assert_eq!(shared.installed_version.as_deref(), Some("2.0.0"));
+
+        let discovered = &merged[1];
+        assert_eq!(discovered.package, "discover-only");
+        assert!(discovered.unverified);
+        assert_eq!(discovered.install_spec.as_deref(), Some("github:acme/only"));
+        assert_eq!(discovered.owner.as_deref(), Some("acme"));
+        assert_eq!(discovered.stars, Some(7));
+        assert!(discovered.installed, "matched through install_spec");
+        assert_eq!(discovered.installed_version.as_deref(), Some("0.9.0"));
+    }
+
+    #[test]
+    fn filters_search_owner_install_spec_and_repository_and_hooks_as_middleware() {
+        let listings = vec![
+            MarketPluginListing {
+                package: "alpha".to_string(),
+                name: "Alpha".to_string(),
+                kind: "provider".to_string(),
+                owner: Some("owner-token".to_string()),
+                install_spec: Some("github:spec-token/repo-name".to_string()),
+                repository: Some("https://github.com/repo-org/alpha".to_string()),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "hook-plugin".to_string(),
+                name: "Hook Plugin".to_string(),
+                kind: "hooks".to_string(),
+                owner: Some("hook-author".to_string()),
+                ..MarketPluginListing::default()
+            },
+            MarketPluginListing {
+                package: "middleware-plugin".to_string(),
+                name: "Middleware Plugin".to_string(),
+                kind: "middleware".to_string(),
+                ..MarketPluginListing::default()
+            },
+        ];
+
+        for needle in ["owner-token", "spec-token", "repo-org"] {
+            let hits = filter_market_listings(listings.clone(), Some(needle), None);
+            assert_eq!(hits.len(), 1, "search by {needle}");
+            assert_eq!(hits[0].package, "alpha");
+        }
+
+        let middleware = filter_market_listings(listings.clone(), None, Some("middleware"));
+        assert_eq!(
+            middleware
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hook-plugin", "middleware-plugin"],
+            "hooks listings match the middleware filter"
+        );
+
+        let hooks_search = filter_market_listings(listings, Some("hook-author"), None);
+        assert_eq!(hooks_search.len(), 1);
+        assert_eq!(hooks_search[0].package, "hook-plugin");
     }
 }

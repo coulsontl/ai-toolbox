@@ -15,6 +15,7 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  Star,
   Store,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -35,6 +36,13 @@ import {
   getPluginSummary,
   isChinaMirrorRegistry,
 } from '../utils/pluginFormatters';
+import {
+  formatCompactCount,
+  getMarketInstallSpec,
+  getMarketListingKey,
+  GITHUB_DISCOVER_MARKET_ID,
+  MARKET_PAGE_SIZE,
+} from '../utils/marketHelpers';
 import PluginIcon from './PluginIcon';
 import PluginMarketDetailModal from './PluginMarketDetailModal';
 import MarketRegistryModal from './MarketRegistryModal';
@@ -74,6 +82,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   const [installingPackage, setInstallingPackage] = React.useState<string | null>(null);
   const [registryOpen, setRegistryOpen] = React.useState(false);
   const [detailPackage, setDetailPackage] = React.useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = React.useState(MARKET_PAGE_SIZE);
   // Bumped when the empty state resets every filter; state updates are batched,
   // so requesting from the click handler would still read the old filters.
   const [reloadToken, setReloadToken] = React.useState(0);
@@ -138,6 +147,12 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     void loadListings();
   }, [loadListings, refreshKey, reloadToken]);
 
+  // Every new result set (filter change, search, refresh) starts at the first
+  // batch so a large market never renders hundreds of cards at once.
+  React.useEffect(() => {
+    setVisibleCount(MARKET_PAGE_SIZE);
+  }, [appliedSearch, includeNpmSearch, kindFilter, listings, marketFilter]);
+
   const handleMarketChanged = async () => {
     await Promise.all([loadMarkets(), loadListings()]);
   };
@@ -158,16 +173,18 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   };
 
   const handleInstall = async (listing: MarketPluginListing) => {
-    setInstallingPackage(listing.package);
+    setInstallingPackage(getMarketListingKey(listing));
     setError(null);
     try {
       if (listing.builtinAgentId) {
         await installPluginAgent(listing.builtinAgentId);
       } else {
-        await installPlugin(listing.package, listing.marketIds[0] ?? null);
+        await installPlugin(getMarketInstallSpec(listing), listing.marketIds[0] ?? null);
       }
       message.success(
-        t('plugins.market.installSuccess', { name: listing.name || listing.package }),
+        t('plugins.market.installSuccess', {
+          name: listing.name || getMarketInstallSpec(listing),
+        }),
       );
       await onDataChanged();
       await loadListings();
@@ -180,12 +197,23 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     }
   };
 
+  const marketDisplayName = (market: MarketSourceRecord) =>
+    market.id === GITHUB_DISCOVER_MARKET_ID
+      ? t('plugins.market.githubDiscoverSource')
+      : market.name;
+
   const marketNameFor = (listing: MarketPluginListing) => {
     if (listing.builtinAgentId) {
       return t('plugins.market.detail.builtinSource');
     }
     const name = listing.marketIds
-      .map((marketId) => markets.find((market) => market.id === marketId)?.name)
+      .map((marketId) => {
+        if (marketId === GITHUB_DISCOVER_MARKET_ID) {
+          return t('plugins.market.githubDiscoverSource');
+        }
+        const market = markets.find((item) => item.id === marketId);
+        return market ? marketDisplayName(market) : undefined;
+      })
       .find(Boolean);
     return name ?? (listing.community ? t('plugins.market.communitySource') : '');
   };
@@ -242,7 +270,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   };
 
   const renderInstallControl = (listing: MarketPluginListing) => {
-    const installing = installingPackage === listing.package;
+    const installing = installingPackage === getMarketListingKey(listing);
     if (listing.installed) {
       return (
         <span className={styles.installedLabel}>
@@ -330,8 +358,10 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   };
 
   const detailListing = detailPackage
-    ? listings.find((listing) => listing.package === detailPackage) ?? null
+    ? listings.find((listing) => getMarketListingKey(listing) === detailPackage) ?? null
     : null;
+  const visibleListings = listings.slice(0, visibleCount);
+  const hasMoreListings = visibleCount < listings.length;
 
   return (
     <div className={styles.view}>
@@ -359,8 +389,8 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
             ...markets.map((market) => ({
               value: market.id,
               label: market.enabled
-                ? market.name
-                : `${market.name}${t('plugins.market.marketDisabledSuffix')}`,
+                ? marketDisplayName(market)
+                : `${marketDisplayName(market)}${t('plugins.market.marketDisabledSuffix')}`,
               disabled: !market.enabled,
             })),
           ]}
@@ -455,83 +485,142 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
           </div>
         </div>
       ) : (
-        <div className={styles.grid}>
-          {listings.map((listing) => {
-            const summary = getPluginSummary(listing.summary, i18n.language)
-              || listing.description;
-            const marketName = marketNameFor(listing);
-            const kind = kindBadge(listing.kind);
-            return (
-              <article
-                key={listing.package}
-                className={styles.card}
-                role="button"
-                tabIndex={0}
-                aria-label={listing.name || listing.package}
-                onClick={() => setDetailPackage(listing.package)}
-                onKeyDown={(event) => {
-                  if (event.target !== event.currentTarget) {
-                    return;
-                  }
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    setDetailPackage(listing.package);
-                  }
-                }}
-              >
-                <header className={styles.cardTop}>
-                  <span className={styles.cardIcon}>
-                    <PluginIcon
-                      icon={listing.icon}
-                      name={listing.name || listing.package}
-                    />
-                  </span>
-                  <div className={styles.cardHeading}>
-                    <span className={styles.name} title={listing.name || listing.package}>
-                      {listing.name || listing.package}
+        <>
+          <div className={styles.grid}>
+            {visibleListings.map((listing) => {
+              const listingKey = getMarketListingKey(listing);
+              const summary = getPluginSummary(listing.summary, i18n.language)
+                || listing.description;
+              const marketName = marketNameFor(listing);
+              const kind = kindBadge(listing.kind);
+              return (
+                <article
+                  key={listingKey}
+                  className={styles.card}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={listing.name || listingKey}
+                  onClick={() => setDetailPackage(listingKey)}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) {
+                      return;
+                    }
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      setDetailPackage(listingKey);
+                    }
+                  }}
+                >
+                  <header className={styles.cardTop}>
+                    <span className={styles.cardIcon}>
+                      <PluginIcon
+                        icon={listing.icon}
+                        name={listing.name || listingKey}
+                      />
                     </span>
-                    <span className={styles.sourceRow}>
-                      {listing.community ? (
-                        <>
-                          <ShieldCheck
-                            size={12}
-                            className={styles.communityIcon}
-                            aria-hidden="true"
-                          />
-                          <span className={styles.communityText}>
-                            {t('plugins.market.communitySource')}
+                    <div className={styles.cardHeading}>
+                      <span className={styles.name} title={listing.name || listingKey}>
+                        {listing.name || listingKey}
+                      </span>
+                      <span className={styles.sourceRow}>
+                        {listing.community ? (
+                          <>
+                            <ShieldCheck
+                              size={12}
+                              className={styles.communityIcon}
+                              aria-hidden="true"
+                            />
+                            <span className={styles.communityText}>
+                              {t('plugins.market.communitySource')}
+                            </span>
+                          </>
+                        ) : listing.unverified ? (
+                          <>
+                            <span className={styles.sourceText}>
+                              {listing.owner || t('plugins.market.githubDiscoverSource')}
+                            </span>
+                            <Tooltip title={t('plugins.market.unverifiedTooltip')}>
+                              <span className={styles.unverifiedTag}>
+                                {t('plugins.market.unverifiedTag')}
+                              </span>
+                            </Tooltip>
+                          </>
+                        ) : (
+                          <span className={styles.sourceText}>{marketName}</span>
+                        )}
+                      </span>
+                    </div>
+                    <div
+                      className={styles.cardAction}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      {renderInstallControl(listing)}
+                    </div>
+                  </header>
+
+                  <p className={styles.summary}>
+                    {summary || listingKey}
+                  </p>
+
+                  <footer className={styles.cardFooter}>
+                    <span className={styles.kindLine}>
+                      {kindIcon(kind.category)}
+                      <span>{kind.text}</span>
+                    </span>
+                    <span className={styles.footerMeta}>
+                      {typeof listing.stars === 'number' ? (
+                        <Tooltip
+                          title={t('plugins.market.starsCount', {
+                            // This key is plain interpolation; i18next types reserve
+                            // `count` for plural numbers.
+                            count: listing.stars.toLocaleString() as unknown as number,
+                          })}
+                        >
+                          <span className={styles.metric}>
+                            <Star size={12} aria-hidden="true" />
+                            <span>{formatCompactCount(listing.stars)}</span>
                           </span>
-                        </>
-                      ) : (
-                        <span className={styles.sourceText}>{marketName}</span>
-                      )}
+                        </Tooltip>
+                      ) : typeof listing.weeklyDownloads === 'number'
+                        && listing.weeklyDownloads > 0 ? (
+                        <Tooltip
+                          title={t('plugins.market.weeklyDownloads', {
+                            value: listing.weeklyDownloads.toLocaleString(),
+                          })}
+                        >
+                          <span className={styles.metric}>
+                            <Download size={12} aria-hidden="true" />
+                            <span>{formatCompactCount(listing.weeklyDownloads)}</span>
+                          </span>
+                        </Tooltip>
+                      ) : null}
+                      {listing.latestVersion ? (
+                        <span className={styles.version}>v{listing.latestVersion}</span>
+                      ) : null}
                     </span>
-                  </div>
-                  <div
-                    className={styles.cardAction}
-                    onClick={(event) => event.stopPropagation()}
-                  >
-                    {renderInstallControl(listing)}
-                  </div>
-                </header>
-
-                <p className={styles.summary}>
-                  {summary || listing.package}
-                </p>
-
-                <footer className={styles.cardFooter}>
-                  <span className={styles.kindLine}>
-                    {kindIcon(kind.category)}
-                    <span>{kind.text}</span>
-                  </span>
-                  {listing.latestVersion ? (
-                    <span className={styles.version}>v{listing.latestVersion}</span>
-                  ) : null}
-                </footer>
-              </article>
-            );
-          })}
-        </div>
+                  </footer>
+                </article>
+              );
+            })}
+          </div>
+          {hasMoreListings ? (
+            <div className={styles.loadMoreBar}>
+              <span className={styles.showingCount}>
+                {t('plugins.market.showingCount', {
+                  shown: Math.min(visibleCount, listings.length),
+                  total: listings.length,
+                })}
+              </span>
+              <button
+                type="button"
+                className={styles.actionButton}
+                onClick={() => setVisibleCount((count) => count + MARKET_PAGE_SIZE)}
+              >
+                {t('plugins.market.loadMore')}
+              </button>
+            </div>
+          ) : null}
+        </>
       )}
 
       <MarketRegistryModal
@@ -544,7 +633,11 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
         open={Boolean(detailListing)}
         listing={detailListing}
         marketName={detailListing ? marketNameFor(detailListing) : ''}
-        installing={installingPackage === detailListing?.package}
+        installing={
+          detailListing
+            ? installingPackage === getMarketListingKey(detailListing)
+            : false
+        }
         onInstall={() => {
           if (detailListing) {
             void handleInstall(detailListing);

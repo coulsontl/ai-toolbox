@@ -13,6 +13,7 @@ import {
   formatPluginError,
   formatRelativeTime,
 } from '../utils/pluginFormatters';
+import { GITHUB_DISCOVER_MARKET_ID } from '../utils/marketHelpers';
 import styles from './PluginModals.module.less';
 
 interface MarketRegistryModalProps {
@@ -44,6 +45,11 @@ const MarketRegistryModal: React.FC<MarketRegistryModalProps> = ({
     setBusyId(null);
     setError(null);
   }, [open]);
+
+  const marketDisplayName = (market: MarketSourceRecord) =>
+    market.id === GITHUB_DISCOVER_MARKET_ID
+      ? t('plugins.market.githubDiscoverSource')
+      : market.name;
 
   const resetForm = () => {
     setName('');
@@ -128,7 +134,9 @@ const MarketRegistryModal: React.FC<MarketRegistryModalProps> = ({
   const handleRemove = (market: MarketSourceRecord) => {
     modal.confirm({
       title: t('plugins.marketRegistry.removeTitle'),
-      content: t('plugins.marketRegistry.removeContent', { name: market.name }),
+      content: t('plugins.marketRegistry.removeContent', {
+        name: marketDisplayName(market),
+      }),
       okText: t('common.delete'),
       cancelText: t('common.cancel'),
       okButtonProps: { danger: true },
@@ -253,7 +261,7 @@ const MarketRegistryModal: React.FC<MarketRegistryModalProps> = ({
                   />
                   <div className={styles.marketInfo}>
                     <div className={styles.marketNameRow}>
-                      <span className={styles.marketName}>{market.name}</span>
+                      <span className={styles.marketName}>{marketDisplayName(market)}</span>
                       {market.builtin ? (
                         <span className={styles.builtinTag}>
                           {t('plugins.marketRegistry.builtinTag')}

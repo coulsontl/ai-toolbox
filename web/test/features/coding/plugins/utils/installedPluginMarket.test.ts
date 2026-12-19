@@ -129,6 +129,7 @@ test('resolveInstalledPluginListing builds an npm listing when the market has no
   assert.equal(resolved.latestVersion, '1.2.3');
   assert.equal(resolved.description, 'Installed locally');
   assert.equal(resolved.builtinAgentId, null);
+  assert.equal(resolved.installSpec, null);
   assert.equal(resolved.repository, null);
   assert.equal(resolved.homepage, null);
   assert.equal(resolved.license, null);
@@ -144,7 +145,26 @@ test('resolveInstalledPluginListing keeps the package for GitHub installs and ma
   );
 
   assert.equal(resolved.package, '@magpie-community/opencode-qoder-auth');
+  assert.equal(resolved.installSpec, 'npm:@magpie-community/opencode-qoder-auth');
+  assert.equal(resolved.repository, null);
   assert.deepEqual(resolved.marketIds, ['magpie-community']);
+  assert.equal(resolved.builtinAgentId, null);
+});
+
+test('resolveInstalledPluginListing maps a GitHub install spec to its repository', () => {
+  const resolved = resolveInstalledPluginListing(
+    installedPlugin({
+      sourceType: 'github',
+      spec: 'github:owner/repo',
+      packageName: 'magpie-plugin-repo',
+    }),
+    null,
+    options,
+  );
+
+  assert.equal(resolved.package, 'magpie-plugin-repo');
+  assert.equal(resolved.installSpec, 'github:owner/repo');
+  assert.equal(resolved.repository, 'https://github.com/owner/repo');
   assert.equal(resolved.builtinAgentId, null);
 });
 

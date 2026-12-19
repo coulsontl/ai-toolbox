@@ -18,7 +18,10 @@ use crate::db::helpers::{db_delete, db_get, db_list, db_patch_fields, db_put};
 use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind};
 use crate::db::SqliteDbState;
 
-use super::market::{BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL};
+use super::market::{
+    is_builtin_market_id, BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL,
+    GITHUB_DISCOVER_MARKET_ID, GITHUB_DISCOVER_MARKET_NAME, GITHUB_DISCOVER_MARKET_URL,
+};
 use super::paths::PluginPaths;
 use super::types::{
     normalize_channel_tags, normalize_channel_tags_lenient, normalize_reader_idle_timeout_secs,
@@ -227,6 +230,19 @@ fn default_builtin_market_source() -> MarketSourceRecord {
     }
 }
 
+fn default_github_discover_market_source() -> MarketSourceRecord {
+    MarketSourceRecord {
+        id: GITHUB_DISCOVER_MARKET_ID.to_string(),
+        name: GITHUB_DISCOVER_MARKET_NAME.to_string(),
+        url: GITHUB_DISCOVER_MARKET_URL.to_string(),
+        enabled: true,
+        builtin: true,
+        plugin_count: 0,
+        last_synced_at: None,
+        last_error: None,
+    }
+}
+
 /// Make sure the seeded row exists. v38 seeds it, but a database restored from
 /// a partial backup may still lack it; the built-in fallback must always have
 /// an owner the UI can show and disable.
@@ -237,8 +253,29 @@ pub fn ensure_builtin_market_source(db: &SqliteDbState) -> Result<MarketSourceRe
     upsert_market_source(db, &default_builtin_market_source())
 }
 
-pub fn list_market_sources(db: &SqliteDbState) -> Result<Vec<MarketSourceRecord>, String> {
+/// Make sure both built-in market sources exist: the seeded curated registry
+/// and the GitHub community discovery catalog (which has no schema migration
+/// and is materialized on first use in the same idempotent way).
+pub fn ensure_builtin_market_sources(db: &SqliteDbState) -> Result<(), String> {
     ensure_builtin_market_source(db)?;
+    if get_market_source(db, GITHUB_DISCOVER_MARKET_ID)?.is_none() {
+        upsert_market_source(db, &default_github_discover_market_source())?;
+    }
+    Ok(())
+}
+
+fn builtin_market_rank(id: &str) -> u8 {
+    if id == BUILTIN_MARKET_ID {
+        0
+    } else if id == GITHUB_DISCOVER_MARKET_ID {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn list_market_sources(db: &SqliteDbState) -> Result<Vec<MarketSourceRecord>, String> {
+    ensure_builtin_market_sources(db)?;
     let order = OrderSpec::single(OrderField::created_at(OrderDirection::Asc));
     let values =
         db.with_conn(|conn| db_list(conn, table(PluginEntityKind::MarketSource), Some(&order)))?;
@@ -246,11 +283,11 @@ pub fn list_market_sources(db: &SqliteDbState) -> Result<Vec<MarketSourceRecord>
         .into_iter()
         .map(|value| parse_value(value, "market source"))
         .collect::<Result<_, _>>()?;
-    // The built-in source is always first; the rest keep insertion order.
+    // Fixed built-in order: `magpie-community`, then `magpie-github-discover`,
+    // then custom sources sorted by display name.
     records.sort_by(|left, right| {
-        right
-            .builtin
-            .cmp(&left.builtin)
+        builtin_market_rank(&left.id)
+            .cmp(&builtin_market_rank(&right.id))
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(records)
@@ -280,7 +317,7 @@ pub fn upsert_market_source(
         return Err("Market source URL cannot be empty".to_string());
     }
     let mut source = source.clone();
-    if source.id == BUILTIN_MARKET_ID {
+    if is_builtin_market_id(&source.id) {
         source.builtin = true;
     }
     insert_record(db, PluginEntityKind::MarketSource, &source.id, &source)?;
@@ -294,11 +331,10 @@ pub fn delete_market_source(db: &SqliteDbState, id: &str) -> Result<bool, String
     let Some(source) = get_market_source(db, id)? else {
         return Ok(false);
     };
-    if source.builtin || id == BUILTIN_MARKET_ID {
-        return Err(
-            "The built-in Magpie Community market cannot be deleted; disable it instead"
-                .to_string(),
-        );
+    if source.builtin || is_builtin_market_id(id) {
+        return Err(format!(
+            "The built-in market source '{id}' cannot be deleted; disable it instead"
+        ));
     }
     db.with_conn(|conn| db_delete(conn, table(PluginEntityKind::MarketSource), id))
 }
@@ -891,23 +927,87 @@ mod tests {
     }
 
     #[test]
-    fn builtin_market_source_can_be_disabled_but_not_deleted() {
+    fn builtin_market_sources_are_ordered_and_cannot_be_deleted() {
         let db = test_db();
         let sources = list_market_sources(&db).unwrap();
-        assert_eq!(sources.len(), 1);
+        assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].id, BUILTIN_MARKET_ID);
         assert!(sources[0].builtin);
         assert!(sources[0].enabled);
+        assert_eq!(sources[1].id, GITHUB_DISCOVER_MARKET_ID);
+        assert!(sources[1].builtin);
+        assert!(sources[1].enabled);
+        assert_eq!(sources[1].name, GITHUB_DISCOVER_MARKET_NAME);
+        assert_eq!(sources[1].url, GITHUB_DISCOVER_MARKET_URL);
 
-        let mut disabled = sources[0].clone();
-        disabled.enabled = false;
-        upsert_market_source(&db, &disabled).unwrap();
+        // Custom sources follow the two built-ins, sorted by display name.
+        upsert_market_source(
+            &db,
+            &MarketSourceRecord {
+                id: "custom-zeta".to_string(),
+                name: "Zeta".to_string(),
+                url: "https://example.com/zeta.json".to_string(),
+                enabled: true,
+                ..MarketSourceRecord::default()
+            },
+        )
+        .unwrap();
+        upsert_market_source(
+            &db,
+            &MarketSourceRecord {
+                id: "custom-alpha".to_string(),
+                name: "Alpha".to_string(),
+                url: "https://example.com/alpha.json".to_string(),
+                enabled: true,
+                ..MarketSourceRecord::default()
+            },
+        )
+        .unwrap();
+        let sources = list_market_sources(&db).unwrap();
+        assert_eq!(
+            sources
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                BUILTIN_MARKET_ID,
+                GITHUB_DISCOVER_MARKET_ID,
+                "custom-alpha",
+                "custom-zeta"
+            ]
+        );
+
+        // Both built-in sources can be disabled but never deleted.
+        let mut disabled_discover = sources[1].clone();
+        disabled_discover.enabled = false;
+        let saved = upsert_market_source(&db, &disabled_discover).unwrap();
+        assert!(!saved.enabled);
+        assert!(saved.builtin);
+        let sources = list_market_sources(&db).unwrap();
+        assert!(!sources[1].enabled);
+
+        let mut disabled_builtin = sources[0].clone();
+        disabled_builtin.enabled = false;
+        upsert_market_source(&db, &disabled_builtin).unwrap();
         let sources = list_market_sources(&db).unwrap();
         assert!(!sources[0].enabled);
+        assert_eq!(sources[0].id, BUILTIN_MARKET_ID);
+        assert_eq!(sources[1].id, GITHUB_DISCOVER_MARKET_ID);
 
         let error = delete_market_source(&db, BUILTIN_MARKET_ID).unwrap_err();
         assert!(error.contains("cannot be deleted"), "{error}");
+        let error = delete_market_source(&db, GITHUB_DISCOVER_MARKET_ID).unwrap_err();
+        assert!(error.contains("cannot be deleted"), "{error}");
         assert!(get_market_source(&db, BUILTIN_MARKET_ID).unwrap().is_some());
+        assert!(get_market_source(&db, GITHUB_DISCOVER_MARKET_ID)
+            .unwrap()
+            .is_some());
+
+        // A caller cannot strip the builtin flag from a built-in id.
+        let mut spoofed = sources[0].clone();
+        spoofed.builtin = false;
+        let saved = upsert_market_source(&db, &spoofed).unwrap();
+        assert!(saved.builtin);
     }
 
     #[test]

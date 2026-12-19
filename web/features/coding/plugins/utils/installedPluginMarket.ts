@@ -48,6 +48,15 @@ export const resolveInstalledPluginName = (
 const hasRegistryPackage = (sourceType: string): boolean =>
   sourceType === 'npm' || sourceType === 'github';
 
+const githubRepositoryFromSpec = (spec: string): string | null => {
+  const value = trimmed(spec);
+  if (!value.startsWith('github:')) {
+    return null;
+  }
+  const repoPath = value.slice('github:'.length).trim();
+  return repoPath ? `https://github.com/${repoPath}` : null;
+};
+
 /**
  * Project an installed record onto the market detail card's input shape.
  *
@@ -55,7 +64,9 @@ const hasRegistryPackage = (sourceType: string): boolean =>
  * so a stale market cache never renders an install button for something that
  * is already installed. Without a listing the record itself supplies the card
  * data; only registry-backed sources keep their package name, keeping npm
- * links and install commands away from local and built-in plugins.
+ * links and install commands away from local and built-in plugins. GitHub
+ * installs keep their `github:` spec and repository URL so the detail card
+ * offers the right external link and install command.
  */
 export const resolveInstalledPluginListing = (
   plugin: InstalledPluginRecord,
@@ -70,8 +81,10 @@ export const resolveInstalledPluginListing = (
     };
   }
 
+  const githubSource = plugin.sourceType === 'github';
   return {
     package: hasRegistryPackage(plugin.sourceType) ? plugin.packageName : '',
+    installSpec: githubSource ? plugin.spec || null : null,
     name: resolveInstalledPluginName(plugin, null),
     icon: plugin.icon,
     providers: plugin.providers,
@@ -83,7 +96,7 @@ export const resolveInstalledPluginListing = (
     installedVersion: plugin.version || null,
     latestVersion: plugin.version || null,
     description: options.description,
-    repository: null,
+    repository: githubSource ? githubRepositoryFromSpec(plugin.spec) : null,
     homepage: null,
     license: null,
     npmPublished: null,

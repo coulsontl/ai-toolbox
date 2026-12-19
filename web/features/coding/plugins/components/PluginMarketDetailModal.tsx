@@ -5,9 +5,14 @@ import { useTranslation } from 'react-i18next';
 import { openExternalUrl } from '@/services';
 import type { MarketPluginListing } from '@/services';
 import {
+  formatRelativeTime,
   getPluginKindCategory,
   getPluginSummary,
 } from '../utils/pluginFormatters';
+import {
+  resolveMarketExternalLink,
+  resolveMarketInstallCommand,
+} from '../utils/marketHelpers';
 import PluginIcon from './PluginIcon';
 import styles from './PluginMarketDetailModal.module.less';
 
@@ -34,7 +39,6 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
     return null;
   }
 
-  const builtin = Boolean(listing.builtinAgentId);
   const category = getPluginKindCategory(listing.kind);
   const kindLabel = category === 'middleware'
     ? t('plugins.kind.middleware')
@@ -55,9 +59,15 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
     || listing.description
     || listing.package;
   const description = listing.description || summary;
+  const showDescription = Boolean(description && description.trim() !== summary.trim());
   const installedLabel = listing.installedVersion
     ? t('plugins.market.installedVersion', { version: listing.installedVersion })
     : t('plugins.market.installed');
+  const externalLink = resolveMarketExternalLink(listing);
+  const installCommand = resolveMarketInstallCommand(listing);
+  const updatedLabel = listing.pushedAt
+    ? formatRelativeTime(listing.pushedAt, i18n.language)
+    : '';
 
   return (
     <Modal
@@ -153,51 +163,93 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
                   : '—'}
             </span>
           </div>
+          {typeof listing.stars === 'number' ? (
+            <div className={styles.attribute}>
+              <span className={styles.attributeLabel}>
+                {t('plugins.market.detail.stars')}
+              </span>
+              <span className={styles.attributeValue}>
+                {listing.stars.toLocaleString()}
+              </span>
+            </div>
+          ) : null}
+          {typeof listing.weeklyDownloads === 'number' && listing.weeklyDownloads > 0 ? (
+            <div className={styles.attribute}>
+              <span className={styles.attributeLabel}>
+                {t('plugins.market.detail.weeklyDownloads')}
+              </span>
+              <span className={styles.attributeValue}>
+                {listing.weeklyDownloads.toLocaleString()}
+              </span>
+            </div>
+          ) : null}
+          {updatedLabel ? (
+            <div className={styles.attribute}>
+              <span className={styles.attributeLabel}>
+                {t('plugins.market.detail.updated')}
+              </span>
+              <span className={styles.attributeValue} title={listing.pushedAt ?? undefined}>
+                {updatedLabel}
+              </span>
+            </div>
+          ) : null}
         </div>
 
-        {listing.package && !builtin ? (
+        {externalLink ? (
           <button
             type="button"
             className={styles.npmLink}
-            onClick={() => void openExternalUrl(`https://www.npmjs.com/package/${listing.package}`)}
+            onClick={() => void openExternalUrl(externalLink.url)}
           >
             <ExternalLink size={13} aria-hidden="true" />
-            <span>{t('plugins.market.detail.npmLink')}</span>
+            <span>
+              {externalLink.kind === 'github'
+                ? t('plugins.market.detail.githubLink')
+                : t('plugins.market.detail.npmLink')}
+            </span>
           </button>
         ) : null}
 
-        <section className={styles.section}>
-          <h4 className={styles.sectionTitle}>
-            {t('plugins.market.detail.descriptionTitle')}
-          </h4>
-          <p className={styles.description}>{description}</p>
-          {listing.providers.length > 0 ? (
-            <div className={styles.providers}>
-              <span className={styles.providersLabel}>
-                {t('plugins.market.detail.providersTitle')}
-              </span>
-              <div className={styles.providerList}>
-                {listing.providers.map((provider) => (
-                  <span key={provider} className={styles.providerTag}>
-                    {provider}
-                  </span>
-                ))}
+        {showDescription || listing.providers.length > 0 || installCommand ? (
+          <section className={styles.section}>
+            {showDescription ? (
+              <>
+                <h4 className={styles.sectionTitle}>
+                  {t('plugins.market.detail.descriptionTitle')}
+                </h4>
+                <p className={styles.description}>{description}</p>
+              </>
+            ) : null}
+            {listing.providers.length > 0 ? (
+              <div className={styles.providers}>
+                <span className={styles.providersLabel}>
+                  {t('plugins.market.detail.providersTitle')}
+                </span>
+                <div className={styles.providerList}>
+                  {listing.providers.map((provider) => (
+                    <span key={provider} className={styles.providerTag}>
+                      {provider}
+                    </span>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : null}
-          {builtin || !listing.package ? null : (
-            <div className={styles.installCommand}>
-              <span className={styles.installCommandLabel}>
-                {t('plugins.market.detail.installCommand')}
-              </span>
-              <code className={styles.installCommandCode}>npm install {listing.package}</code>
-            </div>
-          )}
-        </section>
+            ) : null}
+            {installCommand ? (
+              <div className={styles.installCommand}>
+                <span className={styles.installCommandLabel}>
+                  {t('plugins.market.detail.installCommand')}
+                </span>
+                <code className={styles.installCommandCode}>{installCommand}</code>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
 
         <footer className={styles.footer}>
           <span className={styles.safety}>
-            {t('plugins.market.detail.safety')}
+            {listing.unverified
+              ? t('plugins.market.detail.unverifiedSafety')
+              : t('plugins.market.detail.safety')}
           </span>
           <button type="button" className={styles.closeButton} onClick={onClose}>
             {t('plugins.market.detail.close')}

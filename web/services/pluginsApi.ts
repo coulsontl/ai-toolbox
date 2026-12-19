@@ -448,6 +448,8 @@ export interface MarketSourceRecord {
 
 export interface MarketPluginListing {
   package: string;
+  /** Install spec passed to `installPlugin`; e.g. `github:owner/repo`. Falls back to `package`. */
+  installSpec?: string | null;
   name: string;
   icon: string;
   providers: string[];
@@ -460,6 +462,14 @@ export interface MarketPluginListing {
   installedVersion?: string | null;
   latestVersion?: string | null;
   weeklyDownloads?: number | null;
+  /** GitHub stars for community-discovered repositories. */
+  stars?: number | null;
+  /** ISO timestamp of the repository's most recent push. */
+  pushedAt?: string | null;
+  /** Repository owner login for community-discovered listings. */
+  owner?: string | null;
+  /** True when the listing was auto-discovered from GitHub and not reviewed. */
+  unverified?: boolean;
   description: string;
   repository?: string | null;
   homepage?: string | null;
