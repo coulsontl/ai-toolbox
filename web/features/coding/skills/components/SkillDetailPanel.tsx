@@ -23,7 +23,7 @@ import * as api from '../services/skillsApi';
 import type { ManagedSkill, SkillDocument, ToolOption } from '../types';
 import { isBuiltinSkill } from '../utils/builtinSkill';
 import { hashTagColorIndex, normalizeTagList } from '../utils/skillTags';
-import { parseFrontmatterLine, splitSkillFrontmatter } from '../utils/skillFrontmatter';
+import { parseFrontmatterLines, splitSkillFrontmatter } from '../utils/skillFrontmatter';
 import { toGitWebUrl } from '../utils/gitUrl';
 import { getSkillManifestPath } from '../utils/skillPath';
 import { GitHubSourceIcon, ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
@@ -242,9 +242,11 @@ export const SkillDetailPanel: React.FC<SkillDetailPanelProps> = ({
     [activeDocument?.content],
   );
   const frontmatterLines = React.useMemo(
-    () => (activeDocParts.frontmatter ? activeDocParts.frontmatter.split('\n') : []),
+    () => (activeDocParts.frontmatter ? parseFrontmatterLines(activeDocParts.frontmatter) : []),
     [activeDocParts.frontmatter],
   );
+  const hasFrontmatter = frontmatterLines.length > 0;
+  const hasBody = activeDocParts.body.trim().length > 0;
   const sourceLabel = React.useMemo(() => {
     if (builtin) {
       return t('skills.builtin.versionLabel', { version: skill.source_revision || '' });
@@ -479,29 +481,28 @@ export const SkillDetailPanel: React.FC<SkillDetailPanelProps> = ({
               <div className={styles.docBody}>
                 {activeDocument ? (
                   <>
-                    {frontmatterLines.length > 0 && (
+                    {hasFrontmatter && (
                       <div className={styles.docFrontmatter}>
-                        {frontmatterLines.map((line, index) => {
-                          const parsed = parseFrontmatterLine(line);
-                          return (
-                            <span key={index} className={styles.docFrontmatterLine}>
-                              {parsed ? (
-                                <>
-                                  <span className={styles.docFrontmatterKey}>
-                                    {parsed.indent}
-                                    {parsed.key}
-                                  </span>
-                                  <span className={styles.docFrontmatterValue}>{parsed.value}</span>
-                                </>
-                              ) : (
-                                line || '\u00a0'
-                              )}
-                            </span>
-                          );
-                        })}
+                        {frontmatterLines.map(({ line, parts }, index) => (
+                          <span key={index} className={styles.docFrontmatterLine}>
+                            {parts ? (
+                              <>
+                                <span className={styles.docFrontmatterKey}>
+                                  {parts.indent}
+                                  {parts.key}
+                                </span>
+                                <span className={styles.docFrontmatterValue}>{parts.value}</span>
+                              </>
+                            ) : (
+                              line || '\u00a0'
+                            )}
+                          </span>
+                        ))}
                       </div>
                     )}
-                    <MarkdownPreview content={activeDocParts.body || '—'} />
+                    {(!hasFrontmatter || hasBody) && (
+                      <MarkdownPreview content={activeDocParts.body || '—'} />
+                    )}
                     {activeDocument.truncated && (
                       <p className={styles.truncatedHint}>{t('skills.detail.truncated')}</p>
                     )}

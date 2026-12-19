@@ -41,7 +41,7 @@ sequenceDiagram
 
 ## 易错点与历史坑（Gotchas）
 
-- 详情面板的文档预览不能把 SKILL.md 原文整段丢给 `MarkdownPreview`：YAML frontmatter 不是 Markdown，渲染器会把 `name:`/`description:`/`metadata:` 折成一大段正文（截图里就是一团粗体长段落）。先用 `utils/skillFrontmatter.ts` 的 `splitSkillFrontmatter` 拆出 frontmatter，再逐行用 `parseFrontmatterLine` 把 `key:` 与 value 拆开渲染：整块等宽 + `white-space: pre-wrap` 保留一行一个 key 的缩进层级，key 用 `--color-text-secondary` + 600，value 用 `--color-text-primary`（第一版整块同色同字重，用户反馈“key 和 value 没有区分度”）。只把 body 交给 `MarkdownPreview`。
+- 详情面板的文档预览不能把 SKILL.md 原文整段丢给 `MarkdownPreview`：YAML frontmatter 不是 Markdown，渲染器会把 `name:`/`description:`/`metadata:` 折成一大段正文（截图里就是一团粗体长段落）。先用 `utils/skillFrontmatter.ts` 的 `splitSkillFrontmatter` 拆出 frontmatter，再逐行用 `parseFrontmatterLines` 把 `key:` 与 value 拆开渲染：整块等宽 + `white-space: pre-wrap` 保留一行一个 key 的缩进层级，key 用 `--color-text-secondary` + 600，value 用 `--color-text-primary`（第一版整块同色同字重，用户反馈“key 和 value 没有区分度”）。只把 body 交给 `MarkdownPreview`。拆分与渲染的约束：frontmatter 定界符只匹配第 0 列（允许 BOM 与行尾空白，缩进的 `---`/`...` 不闭合 block scalar，缩进起始行也不开启 frontmatter），非空块必须至少含一行 YAML `key:` 映射（`parseFrontmatterLine` 只认 `key:` 后紧跟空白或行尾，避免把 `---` 水平线开头的普通 Markdown、列表项、URL、`Use when:` 这类正文误判成 key）；block scalar（`|`/`>`）内缩进更深的续行按纯文本展示（`parts=null`）；仅 frontmatter 无正文时不再渲染 `MarkdownPreview` 占位 `—`。
 - 详情面板只应在浏览模式（非 selectionMode、非拖拽手柄）由卡片正文点击打开；选择模式下卡片点击应留给选择，不要既开详情又选卡。拖拽手柄通过 `data-skill-card-no-detail` 排除，避免拖拽时误开详情。
 - 不要把工具当前 skills 目录当成源目录。页面展示和操作都应默认以中央仓库为中心。
 - 不要把自定义分组和来源分组混为同一个业务概念；来源分组来自 `source_type/source_ref`，手动分组来自 `skill_entity(kind=group)` + `group_id`，`user_group` 只用于兼容展示。
