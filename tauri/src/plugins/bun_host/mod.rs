@@ -12,6 +12,7 @@
 
 pub mod assets;
 pub mod auth;
+pub mod proc_tree;
 pub mod protocol;
 pub mod stream;
 
@@ -66,6 +67,9 @@ const LOG_CAPACITY: usize = 500;
 /// restarts the process. The cap keeps one never-ending stream from wedging
 /// every later install/enable operation.
 const GRACEFUL_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stopped host may take to exit (and release its file handles)
+/// before termination is reported as failed.
+const HOST_PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Unique suffix source for the plugin host's models.dev snapshot files.
 static MODELS_DEV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// File name the host's `modelsDevPath` points at under the plugin cache dir.
@@ -230,6 +234,9 @@ impl Pending {
 
 struct HostProcess {
     child: Child,
+    /// Owns the whole process tree (Job Object / process group) so daemons a
+    /// plugin spawned are reclaimed together with the host.
+    tree: proc_tree::ProcessTree,
     pid: u32,
     stdin_tx: mpsc::UnboundedSender<String>,
     generation: u64,
@@ -242,8 +249,8 @@ struct HostProcess {
     stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl Drop for HostProcess {
-    fn drop(&mut self) {
+impl HostProcess {
+    fn abort_reader_tasks(&mut self) {
         for task in [
             self.stdin_task.take(),
             self.stdout_task.take(),
@@ -254,7 +261,43 @@ impl Drop for HostProcess {
         {
             task.abort();
         }
-        // `kill_on_drop` on the child takes care of the process itself.
+    }
+
+    /// Terminate the host and every process it spawned, then wait (bounded)
+    /// for the direct child to exit so its file handles are released before
+    /// callers delete or replace plugin files.
+    async fn terminate(mut self, max_wait: Duration) -> bool {
+        self.abort_reader_tasks();
+        // Kill the tree first: the host cannot spawn a replacement daemon
+        // after its group / job is gone.
+        self.tree.kill();
+        let _ = self.child.start_kill();
+        let exited = tokio::time::timeout(max_wait, self.child.wait())
+            .await
+            .is_ok();
+        // Sweep anything that raced out between the first kill and the host
+        // exiting, then stop tracking the tree so a later drop cannot signal a
+        // recycled process/group id.
+        self.tree.kill();
+        self.tree.disarm();
+        if !exited {
+            log::warn!(
+                "Plugin host process (pid {}) did not exit within {} ms",
+                self.pid,
+                max_wait.as_millis()
+            );
+        }
+        exited
+    }
+}
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        self.abort_reader_tasks();
+        // Kill the direct child and the whole tree (`ProcessTree` also kills on
+        // drop, doing it here makes the intent explicit).
+        let _ = self.child.start_kill();
+        self.tree.kill();
     }
 }
 
@@ -322,10 +365,7 @@ fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String>
         .and_then(|name| name.to_str())
         .unwrap_or(MODELS_DEV_SNAPSHOT_FILE_NAME);
     let unique = MODELS_DEV_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(
-        "{file_name}.{}.{unique}.tmp",
-        std::process::id()
-    ));
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.{unique}.tmp", std::process::id()));
     let content = serde_json::to_string(payload)
         .map_err(|error| format!("Failed to serialize models.dev snapshot: {error}"))?;
     if let Err(error) = std::fs::write(&tmp_path, content) {
@@ -636,6 +676,9 @@ impl BunHost {
             // The host removes this from its environment before plugins load.
             .env("AI_TOOLBOX_GATEWAY_HOST_TOKEN", super::gateway_host_token());
         apply_create_no_window_tokio(&mut command);
+        // Own the whole process tree before the host starts: on Unix the host
+        // leads its own process group, on Windows it is tied to a Job Object.
+        proc_tree::configure_command(&mut command);
 
         let mut child = command.spawn().map_err(|error| {
             format!(
@@ -643,6 +686,7 @@ impl BunHost {
                 bun.path
             )
         })?;
+        let tree = proc_tree::attach(&child);
         let pid = child.id().unwrap_or(0);
         let stdin = child
             .stdin
@@ -668,6 +712,7 @@ impl BunHost {
             let mut inner = self.inner.lock().await;
             inner.process = Some(HostProcess {
                 child,
+                tree,
                 pid,
                 stdin_tx,
                 generation,
@@ -886,24 +931,31 @@ impl BunHost {
     }
 
     async fn stop_with_error(&self, error: &str) {
-        let mut inner = self.inner.lock().await;
-        inner.generation = inner.generation.wrapping_add(1);
-        if let Some(process) = inner.process.take() {
-            process.alive.store(false, Ordering::SeqCst);
-        }
-        inner.tools.clear();
-        inner.loaded_signature = None;
-        inner.loaded_gateway_addr = None;
-        inner.last_error = Some(error.to_string());
-        // A start that fails during `init` is as unusable as a crash; count
-        // it so an always-failing plugin set cannot retry forever.
-        inner.crashes = inner.crashes.saturating_add(1);
-        match next_backoff(inner.crashes) {
-            Some(backoff) => inner.backoff_until = Some(Instant::now() + backoff),
-            None => inner.circuit_open = true,
-        }
-        for (_, pending) in inner.pending.drain() {
-            pending.fail(error);
+        let process = {
+            let mut inner = self.inner.lock().await;
+            inner.generation = inner.generation.wrapping_add(1);
+            let process = inner.process.take();
+            if let Some(process) = process.as_ref() {
+                process.alive.store(false, Ordering::SeqCst);
+            }
+            inner.tools.clear();
+            inner.loaded_signature = None;
+            inner.loaded_gateway_addr = None;
+            inner.last_error = Some(error.to_string());
+            // A start that fails during `init` is as unusable as a crash; count
+            // it so an always-failing plugin set cannot retry forever.
+            inner.crashes = inner.crashes.saturating_add(1);
+            match next_backoff(inner.crashes) {
+                Some(backoff) => inner.backoff_until = Some(Instant::now() + backoff),
+                None => inner.circuit_open = true,
+            }
+            for (_, pending) in inner.pending.drain() {
+                pending.fail(error);
+            }
+            process
+        };
+        if let Some(process) = process {
+            process.terminate(HOST_PROCESS_EXIT_TIMEOUT).await;
         }
     }
 
@@ -932,12 +984,11 @@ impl BunHost {
             inner.started_at = None;
             old_process
         };
-        // Wait for the old process to let go of its files and ports (a page
-        // service binds a fixed port) before the replacement starts. Dropping
-        // the handle only requests a kill.
-        if let Some(mut process) = old_process {
-            let _ = process.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await;
+        // Wait for the old process tree to exit and let go of its files and
+        // ports (a page service binds a fixed port) before the replacement
+        // starts. Dropping the handle only requests a kill.
+        if let Some(process) = old_process {
+            process.terminate(HOST_PROCESS_EXIT_TIMEOUT).await;
         }
         self.start_locked().await
     }
@@ -990,20 +1041,35 @@ impl BunHost {
         self.stop_idle().await;
     }
 
-    /// Close a running host without starting an empty replacement.
+    /// Stop the Bun host and wait for it (and its child processes) to exit so
+    /// the files of a plugin being uninstalled are no longer held open. The
+    /// next request lazily starts a host from the remaining records.
+    pub async fn stop_for_plugin_removal(&self) {
+        self.stop_idle().await;
+    }
+
+    /// Close a running host without starting an empty replacement, waiting
+    /// (bounded) for its process tree to exit.
     async fn stop_idle(&self) {
         let _guard = self.start_lock.lock().await;
-        let mut inner = self.inner.lock().await;
-        inner.generation = inner.generation.wrapping_add(1);
-        if let Some(process) = inner.process.take() {
-            process.alive.store(false, Ordering::SeqCst);
-        }
-        inner.tools.clear();
-        inner.loaded_signature = None;
-        inner.loaded_gateway_addr = None;
-        inner.started_at = None;
-        for (_, pending) in inner.pending.drain() {
-            pending.fail("The plugin host was stopped");
+        let process = {
+            let mut inner = self.inner.lock().await;
+            inner.generation = inner.generation.wrapping_add(1);
+            let process = inner.process.take();
+            if let Some(process) = process.as_ref() {
+                process.alive.store(false, Ordering::SeqCst);
+            }
+            inner.tools.clear();
+            inner.loaded_signature = None;
+            inner.loaded_gateway_addr = None;
+            inner.started_at = None;
+            for (_, pending) in inner.pending.drain() {
+                pending.fail("The plugin host was stopped");
+            }
+            process
+        };
+        if let Some(process) = process {
+            process.terminate(HOST_PROCESS_EXIT_TIMEOUT).await;
         }
     }
 
@@ -1785,6 +1851,16 @@ async fn on_process_gone(
     if !was_alive || inner.generation != generation {
         return;
     }
+    // The host's pipes closed or it exited on its own. Its children may still
+    // be running unref'd in the same job / process group; reclaim them now
+    // and stop tracking the tree so the later drop cannot signal a recycled
+    // process-group id.
+    if let Some(process) = inner.process.as_mut() {
+        if process.generation == generation {
+            process.tree.kill();
+            process.tree.disarm();
+        }
+    }
     let exit = inner
         .process
         .as_mut()
@@ -2234,6 +2310,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("fake host process");
+        let tree = proc_tree::attach(&child);
         let _stdin = child.stdin.take();
         let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
         let pid = child.id().unwrap_or(0);
@@ -2243,6 +2320,7 @@ mod tests {
         let generation = inner.generation;
         inner.process = Some(HostProcess {
             child,
+            tree,
             pid,
             stdin_tx,
             generation,

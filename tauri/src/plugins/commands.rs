@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde_json::{json, Value};
 use crate::host::{AppHandle, Emitter, Manager, State};
+use serde_json::{json, Value};
 
 use crate::db::SqliteDbState;
 use crate::settings::proxy_pool::ProxySelection;
@@ -495,9 +495,26 @@ pub async fn plugins_uninstall(
     let contributes_agents = plugin_contributes_agents(&manager, &id)?;
     let released_agents = release_plugin_agents(&manager, &id)?;
     manager.readers().cancel_for_plugin(&id);
-    // Stop the plugin's running tasks before its code disappears.
+    // Stop the plugin's running tasks and native surfaces before its code
+    // disappears: a live webview can hold the page's files open on Windows.
     tasks::scheduler::stop_tasks_for_plugin(&manager, &id);
-    installer::uninstall_plugin(manager.db(), manager.paths(), manager.bun(), &id).await?;
+    extension_webview::destroy_for_plugin(&app, &id).await;
+    extension_tray::clear_for_plugin(&id);
+    // Delete the record first so a Bun host that starts or reloads while the
+    // old process is shutting down never loads the departing plugin again.
+    let uninstall = installer::prepare_plugin_uninstall(manager.db(), &id)?;
+    // Stop the Bun host that has the plugin loaded and wait for it (and its
+    // descendants) to exit, releasing file handles on `node_modules/<pkg>`
+    // before the package files are removed. The next request lazily starts a
+    // host from the remaining records.
+    manager.host().stop_for_plugin_removal().await;
+    let uninstall_result =
+        installer::uninstall_plugin(manager.paths(), manager.bun(), uninstall).await;
+    if let Err(error) = &uninstall_result {
+        log::warn!(
+            "Plugin {id} was removed from the database, but cleaning up its package files failed: {error}"
+        );
+    }
     // Task records must never outlive their plugin; run logs and storage only
     // go when the user asked to purge this plugin's data.
     if let Err(error) =
@@ -505,10 +522,6 @@ pub async fn plugins_uninstall(
     {
         log::warn!("Failed to delete the scheduled tasks of plugin {id}: {error}");
     }
-    // The plugin is gone from the database; its native webviews and tray menu
-    // must go with it before any stale label or menu id can be reused.
-    extension_webview::destroy_for_plugin(&app, &id).await;
-    extension_tray::clear_for_plugin(&id);
     let purge_result = if purge_data {
         // The record is gone already; a stale data folder is harmless, a
         // failed purge must still be reported — after the runtimes have been
@@ -528,7 +541,13 @@ pub async fn plugins_uninstall(
         // plugin manager event path only emits `plugins-changed`.
         let _ = app.emit("config-changed", "plugins");
     }
-    purge_result
+    match (uninstall_result, purge_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(uninstall_error), Err(purge_error)) => {
+            Err(format!("{uninstall_error}; {purge_error}"))
+        }
+    }
 }
 
 #[ai_toolbox_rpc_macros::command]
@@ -2196,8 +2215,9 @@ pub async fn plugins_account_check(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(provider.as_str());
-    let proxy = gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
-        .await?;
+    let proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+            .await?;
     let result = manager
         .host()
         .check(json!({ "provider": provider, "account": account, "proxy": proxy }))
@@ -2225,8 +2245,9 @@ pub async fn plugins_account_usage(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(provider.as_str());
-    let proxy = gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
-        .await?;
+    let proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+            .await?;
     let result = manager
         .host()
         .usage(json!({ "provider": provider, "account": account, "proxy": proxy }))
@@ -2251,8 +2272,9 @@ pub async fn plugins_account_checkin(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(provider.as_str());
-    let proxy = gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
-        .await?;
+    let proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+            .await?;
     let result = manager
         .host()
         .checkin(json!({ "provider": provider, "account": account, "proxy": proxy }))
@@ -2986,12 +3008,7 @@ mod tests {
     #[test]
     fn provider_listing_carries_channel_tags() {
         let db = SqliteDbState::in_memory_for_test().unwrap();
-        store::set_provider_tags(
-            &db,
-            "demo",
-            &[" vip ".to_string(), "fast".to_string()],
-        )
-        .unwrap();
+        store::set_provider_tags(&db, "demo", &[" vip ".to_string(), "fast".to_string()]).unwrap();
 
         let listing = json!([
             {"id": "demo", "name": "Demo"},
@@ -3176,8 +3193,7 @@ mod tests {
             }))
             .unwrap();
         let custom_full =
-            crate::plugins::custom_channels::create_custom_channel(&db, custom_full_input)
-                .unwrap();
+            crate::plugins::custom_channels::create_custom_channel(&db, custom_full_input).unwrap();
         store::set_provider_tags(&db, "plugin-a", &["cn".to_string()]).unwrap();
 
         let error = bulk_manage_channel_tags_for_db(

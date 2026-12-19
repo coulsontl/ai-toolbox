@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::coding::cli_resolver::apply_create_no_window_tokio;
 use crate::db::SqliteDbState;
 
-use super::bun_runtime::BunRuntime;
+use super::bun_runtime::{BunProbe, BunRuntime};
 use super::dist;
 use super::market;
 use super::paths::PluginPaths;
@@ -87,6 +87,12 @@ const BUN_UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Pause before retrying a dist add whose copy was not whole: whatever held a
 /// file (an antivirus scan, a host still letting go) gets a moment to finish.
 const DIST_ADD_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How many times a directory/file removal is retried while another process
+/// (a just-exited host, an antivirus scan or the Windows file indexer) still
+/// holds a handle inside it.
+const CLEANUP_REMOVE_ATTEMPTS: u32 = 5;
+/// First retry pause; each following attempt doubles it (100, 200, 400, 800 ms).
+const CLEANUP_RETRY_BASE_DELAY_MS: u64 = 100;
 
 fn middleware_suffix(file_name: &str) -> Option<&'static str> {
     suffix_of(file_name, &MIDDLEWARE_FILE_SUFFIXES)
@@ -981,18 +987,29 @@ fn parse_page(
     resolve_page_entry(root, &entry_file)
         .map_err(|error| format!("plugin page '{}': {error}", entry_file))?;
 
+    // A missing or otherwise unresolvable page icon must never block the whole
+    // page (or the package installation): Magpie serves the page without an
+    // icon in that case. Traversal attempts are refused just as strictly, but
+    // also simply leave the icon unset.
     let icon_file = object
         .get("icon")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(normalize_relative_path)
-        .map(|icon| {
-            resolve_page_icon(root, &icon)
-                .map_err(|error| format!("plugin page icon '{icon}': {error}"))?;
-            Ok::<String, String>(icon)
-        })
-        .transpose()?;
+        .and_then(
+            |icon| match resolve_page_icon_file(root, &entry_file, &icon) {
+                Ok(icon) => Some(icon),
+                Err(error) => {
+                    log::warn!(
+                        "Skipping the icon '{icon}' of plugin page '{}' in '{}': {error}",
+                        entry_file,
+                        root.display()
+                    );
+                    None
+                }
+            },
+        );
 
     let title = object
         .get("title")
@@ -1556,9 +1573,7 @@ fn parse_gateway_widget(root: &Path, raw: &Value) -> Result<PluginGatewayWidgetM
             slots
         }
         Some(_) => {
-            return Err(format!(
-                "gateway widget '{id}': replaces must be an array"
-            ));
+            return Err(format!("gateway widget '{id}': replaces must be an array"));
         }
     };
 
@@ -2238,6 +2253,45 @@ fn resolve_page_icon(plugin_root: &Path, icon_file: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Resolve a page icon to a package-relative path, or explain why it cannot be
+/// used.
+///
+/// The declared icon is first resolved relative to the plugin root. If it is a
+/// bare file name (no directory part) and does not exist at the root, the
+/// page's own directory is tried next, matching pages that keep `icon.svg`
+/// beside their `index.html` while declaring `"icon": "icon.svg"`. The
+/// fallback is a second lookup inside the same guarded resolver, so it can
+/// never widen the plugin-root boundary: any `..`, absolute path or symlink
+/// escaping the package is refused outright.
+fn resolve_page_icon_file(
+    plugin_root: &Path,
+    entry_file: &str,
+    icon: &str,
+) -> Result<String, String> {
+    let icon = normalize_relative_path(icon);
+    let root_error = match resolve_page_icon(plugin_root, &icon) {
+        Ok(()) => return Ok(icon),
+        Err(error) => error,
+    };
+    let is_bare_file_name = !icon.is_empty() && !icon.contains('/') && icon != "." && icon != "..";
+    if is_bare_file_name {
+        if let Some(parent) = Path::new(entry_file)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let candidate = normalize_relative_path(&format!(
+                "{}/{}",
+                parent.to_string_lossy().replace('\\', "/"),
+                icon
+            ));
+            if resolve_page_icon(plugin_root, &candidate).is_ok() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(root_error)
+}
+
 /// `rel` joined to `root`, only when the canonical result stays inside the
 /// canonical root. Both sides are canonicalized so a symlink cannot escape.
 fn resolve_inside_plugin(root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -2439,6 +2493,60 @@ fn rollback_workspace(snapshot: &WorkspaceDepsSnapshot) {
     }
 }
 
+fn cleanup_retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(CLEANUP_RETRY_BASE_DELAY_MS * (1u64 << attempt.min(16)))
+}
+
+/// Remove a directory, retrying briefly while Windows still has a handle open
+/// on a file inside it (a just-exited host, antivirus or the file indexer).
+fn remove_directory_with_retry(path: &Path) -> Result<(), String> {
+    let mut last_error = None;
+    for attempt in 0..CLEANUP_REMOVE_ATTEMPTS {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < CLEANUP_REMOVE_ATTEMPTS {
+                    std::thread::sleep(cleanup_retry_delay(attempt));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Failed to remove '{}' after {CLEANUP_REMOVE_ATTEMPTS} attempts: {}",
+        path.display(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
+/// Remove a single file with the same shared-conflict retry as
+/// [`remove_directory_with_retry`]; a missing file is already clean.
+fn remove_file_with_retry(path: &Path) -> Result<(), String> {
+    let mut last_error = None;
+    for attempt in 0..CLEANUP_REMOVE_ATTEMPTS {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < CLEANUP_REMOVE_ATTEMPTS {
+                    std::thread::sleep(cleanup_retry_delay(attempt));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Failed to remove '{}' after {CLEANUP_REMOVE_ATTEMPTS} attempts: {}",
+        path.display(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
 /// Run one `bun` command that mutates the plugin workspace.
 ///
 /// Every such command shares the same environment: the workspace as cwd, no
@@ -2456,11 +2564,25 @@ async fn run_bun_in_workspace(
     let bun = runtime.ensure().await?;
     ensure_packages_dir(paths)?;
     let packages_dir = paths.packages_dir();
-    mend_package_json(&packages_dir)?;
+    run_bun_command_in_workspace(&packages_dir, &bun.path, args, summary, timeout).await
+}
 
-    let mut command = tokio::process::Command::new(&bun.path);
+/// Run one `bun` executable in an existing plugin workspace, with the same
+/// environment, timeout and `package.json` repair as
+/// [`run_bun_in_workspace`]. Callers that already hold a probed Bun pass its
+/// path here so no download is triggered.
+async fn run_bun_command_in_workspace(
+    packages_dir: &Path,
+    bun_path: &str,
+    args: &[&str],
+    summary: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    mend_package_json(packages_dir)?;
+
+    let mut command = tokio::process::Command::new(bun_path);
     command
-        .current_dir(&packages_dir)
+        .current_dir(packages_dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2481,7 +2603,7 @@ async fn run_bun_in_workspace(
             ))
         }
     };
-    mend_package_json(&packages_dir)?;
+    mend_package_json(packages_dir)?;
     if !output.status.success() {
         return Err(format!(
             "{summary} failed: {}",
@@ -2955,6 +3077,110 @@ fn unknown_plugin_error(label: &str, inspection: &PackageInspection) -> String {
     }
 }
 
+/// Where an installed npm/GitHub package lives in the Bun workspace, refusing
+/// names that could escape `node_modules`.
+fn workspace_package_dir(paths: &PluginPaths, package_name: &str) -> Result<PathBuf, String> {
+    if !market::is_valid_package_name(package_name) {
+        return Err(format!("Invalid installed package name '{package_name}'"));
+    }
+    Ok(paths.packages_dir().join("node_modules").join(package_name))
+}
+
+fn platform_unsupported_package_error(package_name: &str, target: &Path, state: &str) -> String {
+    format!(
+        "Package '{package_name}' is not supported on this platform: bun add reported success but '{}' is {state}. The package may declare an \"os\" or \"cpu\" restriction that excludes this system",
+        target.display()
+    )
+}
+
+/// Check that `bun add` actually left a usable plugin package in
+/// `node_modules/<package_name>`.
+///
+/// Bun exits successfully when it skips a package because its `os`/`cpu`
+/// field excludes the current platform, leaving no directory behind; that case
+/// gets a clear platform message instead of a raw "failed to read" error.
+fn validate_installed_plugin_package(
+    paths: &PluginPaths,
+    package_name: &str,
+) -> Result<PackageInspection, String> {
+    let target = workspace_package_dir(paths, package_name)?;
+    let mut entries = match fs::read_dir(&target) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(platform_unsupported_package_error(
+                package_name,
+                &target,
+                "missing",
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "Failed to read the installed package directory '{}': {error}",
+                target.display()
+            ));
+        }
+    };
+    if entries.next().is_none() {
+        return Err(platform_unsupported_package_error(
+            package_name,
+            &target,
+            "empty",
+        ));
+    }
+    let inspection = inspect_installed_package(&target)?;
+    if inspection.kind == PluginKind::Unknown {
+        return Err(unknown_plugin_error(package_name, &inspection));
+    }
+    Ok(inspection)
+}
+
+/// Undo a `bun add` whose installed package failed post-install validation:
+/// restore the workspace files and remove the residual package directory.
+fn rollback_failed_workspace_install(
+    snapshot: &WorkspaceDepsSnapshot,
+    paths: &PluginPaths,
+    package_name: Option<&str>,
+) {
+    rollback_workspace(snapshot);
+    let Some(package_name) = package_name else {
+        return;
+    };
+    let Ok(target) = workspace_package_dir(paths, package_name) else {
+        return;
+    };
+    if target.is_dir() {
+        if let Err(error) = remove_directory_with_retry(&target) {
+            log::warn!(
+                "Failed to remove the residual package directory '{}' after rolling back a failed install: {error}",
+                target.display()
+            );
+        }
+    }
+}
+
+/// Validate a package installed into the Bun workspace, rolling the workspace
+/// back when validation fails for any reason (missing/empty directory on an
+/// unsupported platform, unreadable or unsupported plugin, or a package name
+/// that could not be resolved).
+fn finalize_workspace_package_install(
+    paths: &PluginPaths,
+    snapshot: &WorkspaceDepsSnapshot,
+    package_name: Result<String, String>,
+) -> Result<(String, PackageInspection), String> {
+    let cleanup_name = match &package_name {
+        Ok(name) => Some(name.clone()),
+        Err(_) => None,
+    };
+    let result = package_name.and_then(|package_name| {
+        let inspection = validate_installed_plugin_package(paths, &package_name)?;
+        Ok((package_name, inspection))
+    });
+    if result.is_err() {
+        rollback_failed_workspace_install(snapshot, paths, cleanup_name.as_deref());
+    }
+    result
+}
+
 /// Install one plugin and persist its record. Reinstalling the same package
 /// replaces the record in place, preserving `enabled` and user options.
 pub async fn install_plugin(
@@ -2984,20 +3210,19 @@ pub async fn install_plugin(
             )
         }
         PluginSource::Npm { .. } | PluginSource::Github { .. } => {
+            // Hold the pre-install workspace bytes until the package has
+            // passed inspection: `bun add` can report success while leaving
+            // nothing (platform mismatch) or a package this version rejects,
+            // and either way its dependency/lock residue must be rolled back.
+            let snapshot = WorkspaceDepsSnapshot::capture(&paths.packages_dir());
             install_package_with_bun_with_mirror(runtime, paths, client, spec, mirror.as_deref())
                 .await?;
             let package_name = match &source {
-                PluginSource::Npm { package_name, .. } => package_name.clone(),
-                _ => installed_package_name_for_spec(&paths.packages_dir(), spec)?,
+                PluginSource::Npm { package_name, .. } => Ok(package_name.clone()),
+                _ => installed_package_name_for_spec(&paths.packages_dir(), spec),
             };
-            let target = paths
-                .packages_dir()
-                .join("node_modules")
-                .join(&package_name);
-            let inspection = inspect_installed_package(&target)?;
-            if inspection.kind == PluginKind::Unknown {
-                return Err(unknown_plugin_error(&package_name, &inspection));
-            }
+            let (package_name, inspection) =
+                finalize_workspace_package_install(paths, &snapshot, package_name)?;
             (
                 package_name,
                 inspection,
@@ -3032,6 +3257,7 @@ pub(super) async fn install_plugin_from_dist(
 ) -> Result<InstalledPluginRecord, String> {
     let market_id = market_id.filter(|value| !value.trim().is_empty());
     let mirror = dist::configured_github_mirror(db);
+    let snapshot = WorkspaceDepsSnapshot::capture(&paths.packages_dir());
     install_package_from_dist_direct_with_mirror(
         client,
         runtime,
@@ -3041,15 +3267,12 @@ pub(super) async fn install_plugin_from_dist(
         mirror.as_deref(),
     )
     .await?;
-    let target = paths.packages_dir().join("node_modules").join(package);
-    let inspection = inspect_installed_package(&target)?;
-    if inspection.kind == PluginKind::Unknown {
-        return Err(unknown_plugin_error(package, &inspection));
-    }
+    let (package_name, inspection) =
+        finalize_workspace_package_install(paths, &snapshot, Ok(package.to_string()))?;
     finalize_installed_plugin(
         db,
         paths,
-        package.to_string(),
+        package_name,
         package.to_string(),
         "npm",
         market_id,
@@ -3203,50 +3426,249 @@ pub fn refresh_installed_plugins(
     Ok(refreshed)
 }
 
-/// Remove a plugin. Local records are only unlinked; npm/GitHub packages are
-/// removed from the Bun workspace when Bun is available, with the installed
-/// directory cleaned up regardless. Uninstalling never downloads Bun.
-pub async fn uninstall_plugin(
-    db: &SqliteDbState,
-    paths: &PluginPaths,
-    runtime: &BunRuntime,
-    id: &str,
-) -> Result<(), String> {
+/// The record of a plugin whose database row has already been deleted, so the
+/// runtime can be stopped and the files removed without a reloaded host ever
+/// seeing the departing plugin again.
+pub struct PluginUninstall {
+    record: InstalledPluginRecord,
+}
+
+/// Delete the installed record first and return what the file cleanup needs.
+///
+/// Removing the record before stopping the host and touching `node_modules`
+/// means any Bun host that starts or reloads during the teardown already sees
+/// a plugin list without this plugin.
+pub fn prepare_plugin_uninstall(db: &SqliteDbState, id: &str) -> Result<PluginUninstall, String> {
     let Some(record) = store::get_installed_plugin(db, id)? else {
         return Err(format!("Plugin '{id}' is not installed"));
     };
+    store::delete_installed_plugin(db, id)?;
+    Ok(PluginUninstall { record })
+}
 
-    if record.source_type != "local" && !record.package_name.is_empty() {
-        if let Some(bun) = runtime.probe().await {
-            let packages_dir = paths.packages_dir();
-            let mut command = tokio::process::Command::new(&bun.path);
-            command
-                .current_dir(&packages_dir)
-                .args(["remove", &record.package_name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .env_remove("BUN_OPTIONS")
-                .env_remove("NODE_OPTIONS")
-                .env("DO_NOT_TRACK", "1");
-            apply_create_no_window_tokio(&mut command);
-            let _ = tokio::time::timeout(Duration::from_secs(60), command.output()).await;
+fn workspace_has_dependencies(packages_dir: &Path) -> Result<bool, String> {
+    let package_json = packages_dir.join("package.json");
+    let bytes = match fs::read(&package_json) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "Failed to read '{}': {error}",
+                package_json.display()
+            ))
         }
-        let target = paths
-            .packages_dir()
-            .join("node_modules")
-            .join(&record.package_name);
-        if target.starts_with(paths.packages_dir()) && target.is_dir() {
-            let _ = fs::remove_dir_all(target);
+    };
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "Invalid package.json at '{}': {error}",
+            package_json.display()
+        )
+    })?;
+    Ok(value
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .is_some_and(|dependencies| !dependencies.is_empty()))
+}
+
+/// Edit `packages/package.json` to drop one dependency without Bun, used when
+/// no Bun executable is available or `bun remove` failed. Mirrors the
+/// fallback edit in Magpie's `leftover.go`.
+fn drop_workspace_dependency(packages_dir: &Path, package_name: &str) -> Result<bool, String> {
+    let package_json = packages_dir.join("package.json");
+    let bytes = match fs::read(&package_json) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "Failed to read '{}': {error}",
+                package_json.display()
+            ))
         }
-        // The removed dependency may have been the last reference to a dist
-        // tarball; a later install must not leave it behind.
-        dist::prune_unused_tarballs(paths);
+    };
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "Invalid package.json at '{}': {error}",
+            package_json.display()
+        )
+    })?;
+    let Some(dependencies) = value.get_mut("dependencies").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    if dependencies.remove(package_name).is_none() {
+        return Ok(false);
+    }
+    let mut serialized = serde_json::to_vec_pretty(&value)
+        .map_err(|error| format!("Failed to serialize '{}': {error}", package_json.display()))?;
+    serialized.push(b'\n');
+    write_atomic(&package_json, &serialized)?;
+    Ok(true)
+}
+
+fn prune_empty_scope_directories(node_modules: &Path) {
+    let Ok(entries) = fs::read_dir(node_modules) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with('@') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            // `remove_dir` only deletes an empty directory, so a scope folder
+            // that still holds another plugin's package is left untouched.
+            let _ = fs::remove_dir(&path);
+        }
+    }
+}
+
+/// Magpie `leftover.go` `dropDeps`: after one package was removed from the
+/// workspace, either wipe `node_modules` and the lockfile when no dependency
+/// remains, or re-run `bun install --ignore-scripts` to prune orphaned
+/// entries while keeping the dependencies other plugins still need.
+async fn drop_workspace_dependencies(
+    paths: &PluginPaths,
+    probe: Option<&BunProbe>,
+) -> Result<(), String> {
+    let packages_dir = paths.packages_dir();
+    if !packages_dir.is_dir() {
+        return Ok(());
+    }
+    if !workspace_has_dependencies(&packages_dir)? {
+        let node_modules = packages_dir.join("node_modules");
+        if node_modules.exists() {
+            remove_directory_with_retry(&node_modules)?;
+        }
+        for lock_name in ["bun.lock", "bun.lockb"] {
+            remove_file_with_retry(&packages_dir.join(lock_name))?;
+        }
+        return Ok(());
+    }
+    prune_empty_scope_directories(&packages_dir.join("node_modules"));
+    let Some(bun) = probe else {
+        log::info!(
+            "Bun is unavailable; leaving the remaining plugin workspace dependencies in place after removing the package"
+        );
+        return Ok(());
+    };
+    match run_bun_command_in_workspace(
+        &packages_dir,
+        &bun.path,
+        &["install", "--ignore-scripts"],
+        "bun install --ignore-scripts",
+        BUN_UPDATE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The removed package directory is already gone; a failed prune
+            // only leaves unreferenced entries behind, so report it without
+            // deleting dependencies other plugins still need.
+            log::warn!(
+                "Failed to prune the plugin workspace with bun install --ignore-scripts after uninstall: {error}"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Remove a plugin's files after its record has been deleted.
+///
+/// Local records are referenced in place and only unlinked; npm/GitHub
+/// packages are removed from the Bun workspace. Uninstalling never downloads
+/// Bun: only an already-probed runtime is used.
+pub async fn uninstall_plugin(
+    paths: &PluginPaths,
+    runtime: &BunRuntime,
+    uninstall: PluginUninstall,
+) -> Result<(), String> {
+    let record = uninstall.record;
+    if record.source_type == "local" || record.package_name.is_empty() {
+        return Ok(());
+    }
+    let probe = runtime.probe().await;
+    cleanup_uninstalled_plugin_package(paths, &record, probe.as_ref()).await
+}
+
+async fn cleanup_uninstalled_plugin_package(
+    paths: &PluginPaths,
+    record: &InstalledPluginRecord,
+    probe: Option<&BunProbe>,
+) -> Result<(), String> {
+    let packages_dir = paths.packages_dir();
+    let mut cleanup_errors: Vec<String> = Vec::new();
+
+    let removed_with_bun = match probe {
+        Some(bun) if packages_dir.is_dir() => {
+            let summary = format!("bun remove {}", record.package_name);
+            match run_bun_command_in_workspace(
+                &packages_dir,
+                &bun.path,
+                &["remove", &record.package_name],
+                &summary,
+                BUN_REMOVE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    log::warn!(
+                        "bun remove {} failed during uninstall; dropping the dependency directly: {error}",
+                        record.package_name
+                    );
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
+    if !removed_with_bun && packages_dir.is_dir() {
+        if let Err(error) = drop_workspace_dependency(&packages_dir, &record.package_name) {
+            let message = format!(
+                "Failed to drop {} from the plugin workspace package.json: {error}",
+                record.package_name
+            );
+            log::warn!("{message}");
+            cleanup_errors.push(message);
+        }
     }
 
-    store::delete_installed_plugin(db, id)?;
-    Ok(())
+    let target = match workspace_package_dir(paths, &record.package_name) {
+        Ok(target) => Some(target),
+        Err(error) => {
+            log::warn!("{error}");
+            cleanup_errors.push(error);
+            None
+        }
+    };
+    if let Some(target) = target {
+        if target.is_dir() {
+            if let Err(error) = remove_directory_with_retry(&target) {
+                let message = format!(
+                    "Failed to remove plugin package directory '{}': {error}",
+                    target.display()
+                );
+                log::warn!("{message}");
+                cleanup_errors.push(message);
+            }
+        }
+    }
+
+    if let Err(error) = drop_workspace_dependencies(paths, probe).await {
+        let message = format!("Failed to clean up the plugin workspace after uninstall: {error}");
+        log::warn!("{message}");
+        cleanup_errors.push(message);
+    }
+    // The removed dependency may have been the last reference to a dist
+    // tarball; a later install must not leave it behind.
+    dist::prune_unused_tarballs(paths);
+
+    if cleanup_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(cleanup_errors.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -3710,9 +4132,7 @@ mod tests {
             let dir = root.path().join(name);
             write_package(
                 &dir,
-                &format!(
-                    r#"{{"name":"{name}","magpie":{{"privacyModels":{privacy_models}}}}}"#
-                ),
+                &format!(r#"{{"name":"{name}","magpie":{{"privacyModels":{privacy_models}}}}}"#),
             );
             let inspection = inspect_installed_package(&dir).unwrap();
             assert_eq!(inspection.kind, PluginKind::Unknown, "{name}");
@@ -4000,6 +4420,67 @@ mod tests {
     }
 
     #[test]
+    fn missing_page_icons_are_skipped_and_bare_names_fall_back_to_the_page_folder() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Missing icon at the plugin root: the page still parses without one.
+        let missing = root.path().join("missing-icon");
+        write_package(
+            &missing,
+            r#"{"name":"missing-icon","magpie":{"page":{"file":"page/index.html","icon":"assets/missing.svg"}}}"#,
+        );
+        write_page(&missing, "page/index.html", "<html></html>");
+        let inspection = inspect_installed_package(&missing).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Page);
+        assert_eq!(inspection.pages.len(), 1);
+        assert_eq!(inspection.pages[0].icon_file, None);
+
+        // A bare file name not found at the root is also looked up beside the
+        // page HTML.
+        let sibling = root.path().join("sibling-icon");
+        write_package(
+            &sibling,
+            r#"{"name":"sibling-icon","magpie":{"page":{"file":"page/index.html","icon":"icon.svg"}}}"#,
+        );
+        write_page(&sibling, "page/index.html", "<html></html>");
+        write_page(&sibling, "page/icon.svg", "<svg></svg>");
+        let inspection = inspect_installed_package(&sibling).unwrap();
+        assert_eq!(
+            inspection.pages[0].icon_file.as_deref(),
+            Some("page/icon.svg")
+        );
+
+        // A path with a directory component never gets the page-folder
+        // fallback, and a root icon still wins over a sibling one.
+        let nested = root.path().join("nested-icon");
+        write_package(
+            &nested,
+            r#"{"name":"nested-icon","magpie":{"page":{"file":"page/index.html","icon":"img/icon.svg"}}}"#,
+        );
+        write_page(&nested, "page/index.html", "<html></html>");
+        write_page(&nested, "page/img/icon.svg", "<svg></svg>");
+        assert_eq!(
+            inspect_installed_package(&nested).unwrap().pages[0].icon_file,
+            None
+        );
+
+        let both = root.path().join("root-and-page-icon");
+        write_package(
+            &both,
+            r#"{"name":"root-and-page-icon","magpie":{"page":{"file":"page/index.html","icon":"icon.svg"}}}"#,
+        );
+        write_page(&both, "page/index.html", "<html></html>");
+        write_page(&both, "icon.svg", "<svg></svg>");
+        write_page(&both, "page/icon.svg", "<svg></svg>");
+        assert_eq!(
+            inspect_installed_package(&both).unwrap().pages[0]
+                .icon_file
+                .as_deref(),
+            Some("icon.svg")
+        );
+    }
+
+    #[test]
     fn page_only_packages_need_no_bun() {
         let root = tempfile::tempdir().unwrap();
         let plugin = root.path().join("page-only");
@@ -4276,7 +4757,28 @@ mod tests {
             r#"{"name":"bad-icon","magpie":{"page":{"file":"index.html","icon":"../secret.html"}}}"#,
         );
         write_page(&plugin, "index.html", "<html></html>");
-        assert!(inspect_installed_package(&plugin).is_err());
+        // An escaping icon never leaks a file and never blocks the page: it is
+        // simply dropped, exactly like a missing icon.
+        let inspection = inspect_installed_package(&plugin).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Page);
+        assert_eq!(inspection.pages.len(), 1);
+        assert_eq!(inspection.pages[0].icon_file, None);
+
+        for escape in ["../secret.html", "page/../../secret.html", "C:/secret.html"] {
+            let plugin = root.path().join("bad-icon-escape");
+            write_package(
+                &plugin,
+                &format!(
+                    r#"{{"name":"bad-icon-escape","magpie":{{"page":{{"file":"index.html","icon":"{escape}"}}}}}}"#
+                ),
+            );
+            write_page(&plugin, "index.html", "<html></html>");
+            let inspection = inspect_installed_package(&plugin).unwrap();
+            assert_eq!(
+                inspection.pages[0].icon_file, None,
+                "{escape} must not become a page icon"
+            );
+        }
     }
 
     #[test]
@@ -5300,5 +5802,197 @@ mod tests {
             "@magpie-community/demo",
             "./.dist-tarballs/demo-2.0.0.tgz"
         ));
+    }
+
+    #[test]
+    fn unsupported_package_is_reported_as_a_platform_mismatch_and_rolled_back() {
+        for state in ["missing", "empty"] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = PluginPaths::new(root.path());
+            let packages = paths.packages_dir();
+            fs::create_dir_all(packages.join("node_modules/keep")).unwrap();
+            let original_package_json = b"{\"name\":\"ai-toolbox-plugins\",\"private\":true,\"dependencies\":{\"keep\":\"^1.0.0\"}}\n".to_vec();
+            let original_lock = b"{\"lockfileVersion\":1,\"keep\":true}\n".to_vec();
+            fs::write(packages.join("package.json"), &original_package_json).unwrap();
+            fs::write(packages.join("bun.lock"), &original_lock).unwrap();
+
+            let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+            // Simulate `bun add` exiting 0 after writing the dependency and
+            // lockfile, while the package itself was skipped for this OS.
+            fs::write(
+                packages.join("package.json"),
+                b"{\"name\":\"ai-toolbox-plugins\",\"private\":true,\"dependencies\":{\"keep\":\"^1.0.0\",\"magpie-antigravity-switch\":\"^1.2.3\"}}\n",
+            )
+            .unwrap();
+            fs::write(
+                packages.join("bun.lock"),
+                b"{\"lockfileVersion\":1,\"switched\":true}\n",
+            )
+            .unwrap();
+            let target = packages
+                .join("node_modules")
+                .join("magpie-antigravity-switch");
+            if state == "empty" {
+                fs::create_dir_all(&target).unwrap();
+            }
+
+            let error = finalize_workspace_package_install(
+                &paths,
+                &snapshot,
+                Ok("magpie-antigravity-switch".to_string()),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("not supported on this platform"),
+                "{state}: {error}"
+            );
+            assert!(
+                error.contains("os") && error.contains("cpu"),
+                "{state}: {error}"
+            );
+            assert_eq!(
+                fs::read(packages.join("package.json")).unwrap(),
+                original_package_json,
+                "{state}: the dependency residue must be rolled back"
+            );
+            assert_eq!(
+                fs::read(packages.join("bun.lock")).unwrap(),
+                original_lock,
+                "{state}: the lockfile must be rolled back"
+            );
+            assert!(!target.exists(), "{state}: residual directory must be gone");
+            assert!(
+                packages.join("node_modules/keep").is_dir(),
+                "{state}: unrelated packages must be untouched"
+            );
+        }
+        assert!(
+            workspace_package_dir(&PluginPaths::new(Path::new("unused")), "../escape").is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_plugin_after_bun_add_rolls_back_workspace_and_residue() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let packages = paths.packages_dir();
+        fs::create_dir_all(&packages).unwrap();
+        let original_package_json =
+            b"{\"name\":\"ai-toolbox-plugins\",\"private\":true}\n".to_vec();
+        fs::write(packages.join("package.json"), &original_package_json).unwrap();
+        let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+
+        // Simulate `bun add utility` succeeding and creating a package that
+        // declares no plugin capabilities.
+        fs::write(
+            packages.join("package.json"),
+            b"{\"name\":\"ai-toolbox-plugins\",\"private\":true,\"dependencies\":{\"utility\":\"^1.0.0\"}}\n",
+        )
+        .unwrap();
+        fs::write(packages.join("bun.lock"), b"{\"lockfileVersion\":1}\n").unwrap();
+        let target = packages.join("node_modules/utility");
+        write_package(&target, r#"{"name":"utility","bin":{"tool":"cli.js"}}"#);
+
+        let error =
+            finalize_workspace_package_install(&paths, &snapshot, Ok("utility".to_string()))
+                .unwrap_err();
+        assert!(error.contains("is not a plugin"), "{error}");
+        assert_eq!(
+            fs::read(packages.join("package.json")).unwrap(),
+            original_package_json
+        );
+        assert!(!packages.join("bun.lock").exists());
+        assert!(!target.exists());
+    }
+
+    fn workspace_plugin_record(package_name: &str) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: package_name.to_string(),
+            spec: package_name.to_string(),
+            package_name: package_name.to_string(),
+            source_type: "npm".to_string(),
+            enabled: true,
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn uninstalling_the_last_workspace_package_removes_node_modules_and_the_lockfile() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let packages = paths.packages_dir();
+        fs::create_dir_all(packages.join("node_modules/remove-me")).unwrap();
+        fs::create_dir_all(packages.join("node_modules/@scope/other")).unwrap();
+        fs::write(packages.join("node_modules/remove-me/index.js"), "x").unwrap();
+        fs::write(packages.join("node_modules/@scope/other/index.js"), "x").unwrap();
+        fs::write(
+            packages.join("package.json"),
+            br#"{"name":"ai-toolbox-plugins","private":true,"dependencies":{"remove-me":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(packages.join("bun.lock"), "{}").unwrap();
+        store::upsert_installed_plugin(&db, &workspace_plugin_record("remove-me")).unwrap();
+
+        let uninstall = prepare_plugin_uninstall(&db, "remove-me").unwrap();
+        assert!(
+            store::get_installed_plugin(&db, "remove-me")
+                .unwrap()
+                .is_none(),
+            "the record must be deleted before any file cleanup"
+        );
+        cleanup_uninstalled_plugin_package(&paths, &uninstall.record, None)
+            .await
+            .unwrap();
+
+        assert!(!packages.join("node_modules").exists());
+        assert!(!packages.join("bun.lock").exists());
+        let package_json: Value =
+            serde_json::from_slice(&fs::read(packages.join("package.json")).unwrap()).unwrap();
+        assert_eq!(
+            package_json["dependencies"]
+                .as_object()
+                .map(|deps| deps.len()),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstalling_one_workspace_package_keeps_other_dependencies() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let packages = paths.packages_dir();
+        fs::create_dir_all(packages.join("node_modules/@scope/gone")).unwrap();
+        fs::create_dir_all(packages.join("node_modules/keep")).unwrap();
+        fs::write(packages.join("node_modules/keep/index.js"), "x").unwrap();
+        fs::write(
+            packages.join("package.json"),
+            br#"{"name":"ai-toolbox-plugins","private":true,"dependencies":{"@scope/gone":"^1.0.0","keep":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(packages.join("bun.lock"), "{\"lockfileVersion\":1}").unwrap();
+        store::upsert_installed_plugin(&db, &workspace_plugin_record("@scope/gone")).unwrap();
+
+        let uninstall = prepare_plugin_uninstall(&db, "@scope/gone").unwrap();
+        cleanup_uninstalled_plugin_package(&paths, &uninstall.record, None)
+            .await
+            .unwrap();
+
+        assert!(!packages.join("node_modules/@scope/gone").exists());
+        assert!(
+            !packages.join("node_modules/@scope").exists(),
+            "the empty scope folder is pruned"
+        );
+        assert!(packages.join("node_modules/keep/index.js").is_file());
+        assert!(packages.join("bun.lock").is_file());
+        let package_json: Value =
+            serde_json::from_slice(&fs::read(packages.join("package.json")).unwrap()).unwrap();
+        let dependencies = package_json["dependencies"].as_object().unwrap();
+        assert!(!dependencies.contains_key("@scope/gone"));
+        assert_eq!(
+            dependencies.get("keep").and_then(Value::as_str),
+            Some("^2.0.0")
+        );
     }
 }

@@ -4804,9 +4804,10 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
     }
 
     #[test]
-    fn plugin_middleware_on_provider_reports_target_and_source_protocols() {
+    fn plugin_middleware_on_provider_runs_on_native_body_with_target_origin() {
         let chat_body = br#"{"id":"chatcmpl_test","object":"chat.completion","created":1764561600,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
         let (base_url, captured_rx) = start_test_upstream_with_response(200, "OK", chat_body);
+        let origin = base_url.clone();
         let (_dir, db) = crate::host::async_runtime::block_on(create_test_db());
         insert_claude_provider(
             &db,
@@ -4831,8 +4832,16 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let manager = middleware_plugin_manager(
             plugin_root.path(),
             r#"export function onProvider(body, ctx) {
-                body.seen_protocol = ctx.protocol;
-                body.seen_source = ctx.sourceProtocol;
+                ctx.setHeader("x-seen-protocol", ctx.protocol);
+                ctx.setHeader("x-seen-source", ctx.sourceProtocol);
+                ctx.setHeader("x-seen-origin", ctx.provider.origin || "");
+                body.messages[0].content = [
+                    "seen",
+                    ctx.protocol,
+                    ctx.sourceProtocol,
+                    ctx.provider.origin || "",
+                    body.max_tokens !== undefined ? "native" : "converted",
+                ].join("|");
                 return body;
             }"#,
         );
@@ -4859,10 +4868,22 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         let captured = captured_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("captured upstream request");
-        // The body is already converted to the provider's protocol.
-        assert!(captured.contains(r#""seen_protocol":"chat""#), "{captured}");
+        // `onProvider` runs on the client-native Anthropic body with the
+        // client protocol, before conversion to the provider's Chat target.
+        let expected_marker =
+            format!(r#""type":"text","text":"seen|anthropic|anthropic|{origin}|native""#);
+        assert!(captured.contains(&expected_marker), "{captured}");
+        let captured_lower = captured.to_ascii_lowercase();
         assert!(
-            captured.contains(r#""seen_source":"anthropic""#),
+            captured_lower.contains("x-seen-protocol: anthropic"),
+            "{captured}"
+        );
+        assert!(
+            captured_lower.contains("x-seen-source: anthropic"),
+            "{captured}"
+        );
+        assert!(
+            captured_lower.contains(&format!("x-seen-origin: {origin}")),
             "{captured}"
         );
     }

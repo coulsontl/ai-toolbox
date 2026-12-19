@@ -174,6 +174,8 @@ winreg = "0.55"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -208,6 +210,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSValue",
 ], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Headless Unix builds use libc for process-group teardown of plugin host
+# children (and Linux single-instance file locks / process startup helpers),
+# so it is not part of the desktop feature.
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Secret Service entries use the `gemini:antigravity` label/attribute pair.
 zbus-secret-service-keyring-store = { version = "1", optional = true }
@@ -216,9 +224,6 @@ zbus-secret-service-keyring-store = { version = "1", optional = true }
 secret-service = { version = "5.2.0", default-features = false, features = [
     "rt-async-io-crypto-rust",
 ], optional = true }
-# Headless Linux still uses libc for single-instance file locks and process
-# startup helpers, so it is not part of the desktop feature.
-libc = "0.2"
 
 # Note: the desktop-only `tauri` test helpers are enabled through the `desktop`
 # feature (`tauri/test`) above, so the headless dependency tree contains no

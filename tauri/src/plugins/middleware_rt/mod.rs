@@ -5,21 +5,25 @@
 //! gateway process (rquickjs) rather than in the Bun host: a hook on every
 //! streamed event must cost microseconds, not a pipe round trip.
 //!
-//! Every hook invocation gets a fresh runtime. That costs a module compile per
-//! call but keeps the sandbox simple and leak-free: a hook that throws, runs
-//! out of time or corrupts the module cannot affect the next call. Limits are
-//! the Magpie ones: 32 MiB / 512 KiB stack, 250 ms per request-shaped hook,
-//! 50 ms per stream event and 1 s to load the module. All failures are
-//! fail-open except `ctx.reject`, which turns the request away.
+//! Every hook invocation runs in a persistent worker runtime that is shared
+//! across requests so module top-level state survives; a hook that throws,
+//! runs out of time or corrupts the module cannot affect the next call.
+//! Limits are the Magpie ones: 32 MiB / 512 KiB stack, 15 s for request-shaped
+//! hooks (`onRequest` / `onProvider` / `onAccount`), 5 s for `onResponse`, 1 s
+//! per stream event and per usage row, and 15 s to load the module. A
+//! middleware that runs out of time sits out the rest of its request. All
+//! failures are fail-open except `ctx.reject`, which turns the request away.
 //!
 //! Imports are restricted to relative files inside the plugin's own directory.
 //! There is no `node_modules` resolution here: a plugin that needs packages
 //! must be bundled by its author.
 
+mod bigint;
+mod builtins;
 pub mod stats;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,11 +50,31 @@ use stats::{MiddlewareStateView, MiddlewareStats};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
-const REQUEST_LIMIT: Duration = Duration::from_millis(250);
-const EVENT_LIMIT: Duration = Duration::from_millis(50);
-const USAGE_LIMIT: Duration = Duration::from_millis(250);
-const LOAD_LIMIT: Duration = Duration::from_millis(1000);
+const REQUEST_LIMIT: Duration = Duration::from_secs(15);
+const RESPONSE_LIMIT: Duration = Duration::from_secs(5);
+const EVENT_LIMIT: Duration = Duration::from_secs(1);
+const USAGE_LIMIT: Duration = Duration::from_secs(1);
+const LOAD_LIMIT: Duration = Duration::from_secs(15);
 const USAGE_QUEUE_CAPACITY: usize = 1024;
+
+/// Per-hook time limits. Tests shrink them so timeout and sit-out behaviour
+/// can be exercised without waiting out the production limits.
+#[derive(Clone, Copy, Debug)]
+struct HookLimits {
+    request: Duration,
+    response: Duration,
+    event: Duration,
+}
+
+impl Default for HookLimits {
+    fn default() -> Self {
+        Self {
+            request: REQUEST_LIMIT,
+            response: RESPONSE_LIMIT,
+            event: EVENT_LIMIT,
+        }
+    }
+}
 
 /// What a request's hooks are told of it, mirroring Magpie's `gwmw.Info`.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -64,8 +88,10 @@ pub struct RequestInfo {
     pub agent: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller: Option<JsonValue>,
-    /// The protocol the client spoke, when conversion turned it into
-    /// `protocol` for the provider (`onProvider` reads both).
+    /// The protocol the client spoke. `protocol` equals this for
+    /// `onRequest` / `onProvider` / `onEvent` / `onResponse`; `onAccount`
+    /// runs per outbound account candidate with the provider's target
+    /// protocol in `protocol`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_protocol: String,
     /// Inbound headers after [`sanitize_inbound_headers`]: credentials,
@@ -254,6 +280,10 @@ pub struct MiddlewareState {
     /// Recorded by the gateway before any hook runs so the detail survives
     /// even when a later middleware rejects the request.
     persona_rewrite: Arc<StdMutex<Option<String>>>,
+    /// Middleware that ran out of time during this request. Magpie's
+    /// `Run.out`: a stuck hook sits out the rest of the request instead of
+    /// costing the request one limit per later hook, try or event.
+    sat_out: Arc<StdMutex<HashSet<String>>>,
 }
 
 impl MiddlewareState {
@@ -374,6 +404,20 @@ impl MiddlewareState {
             .clear();
     }
 
+    fn mark_sat_out(&self, plugin_id: &str) {
+        self.sat_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(plugin_id.to_string());
+    }
+
+    fn is_sat_out(&self, plugin_id: &str) -> bool {
+        self.sat_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(plugin_id)
+    }
+
     /// Headers `onRequest` collected for the outbound request.
     pub fn request_header_mutations(&self) -> HeaderMutations {
         self.request_headers
@@ -419,6 +463,11 @@ pub struct ProviderTarget {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub account: String,
     pub model: String,
+    /// The `scheme://host[:port]` the try is sent to, with no userinfo, path,
+    /// query or fragment (`provider.UpstreamOrigin`). Absent when the
+    /// upstream URL is not an http(s) host or is only a transport placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// The account a plugin request is about to use, as `onAccount` is told it.
@@ -431,7 +480,9 @@ pub struct AccountCandidate {
     pub provider_id: String,
     pub provider_name: String,
     pub account_key: String,
-    /// The CLI family asking, e.g. `claudecode` or `codex`.
+    /// The upstream channel / subscription kind the account belongs to (for
+    /// example a plugin provider id such as `claude` or `codex`), not the
+    /// calling CLI; `ctx.agent` carries the caller.
     pub kind: String,
     pub model: String,
 }
@@ -598,12 +649,18 @@ const HOOK_QUEUE_CAPACITY: usize = 64;
 /// request without turning every plugin into a thread farm.
 const HOOK_WORKERS: usize = 2;
 
+/// Why one hook call failed, and whether it ran out of its time limit.
+struct HookFailure {
+    message: String,
+    timed_out: bool,
+}
+
 struct HookJob {
     hook: Hook,
     input: String,
     ctx: String,
     limit: Duration,
-    respond: tokio::sync::oneshot::Sender<Result<JsHookOutput, String>>,
+    respond: tokio::sync::oneshot::Sender<Result<JsHookOutput, HookFailure>>,
 }
 
 /// Read-only fields one middleware's worker threads need.
@@ -666,7 +723,7 @@ impl HookPool {
         input: String,
         ctx: String,
         limit: Duration,
-    ) -> Result<JsHookOutput, String> {
+    ) -> Result<JsHookOutput, HookFailure> {
         self.ensure_workers(config);
         let sender = {
             let senders = self
@@ -674,7 +731,10 @@ impl HookPool {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if senders.is_empty() {
-                return Err("No middleware hook worker is available".to_string());
+                return Err(HookFailure {
+                    message: "No middleware hook worker is available".to_string(),
+                    timed_out: false,
+                });
             }
             let index = self.cursor.fetch_add(1, Ordering::Relaxed) % senders.len();
             senders[index].clone()
@@ -689,10 +749,14 @@ impl HookPool {
                 respond,
             })
             .await
-            .map_err(|_| "The middleware hook worker has stopped".to_string())?;
-        response
-            .await
-            .map_err(|_| "The middleware hook worker dropped the call".to_string())?
+            .map_err(|_| HookFailure {
+                message: "The middleware hook worker has stopped".to_string(),
+                timed_out: false,
+            })?;
+        response.await.map_err(|_| HookFailure {
+            message: "The middleware hook worker dropped the call".to_string(),
+            timed_out: false,
+        })?
     }
 }
 
@@ -783,11 +847,12 @@ pub struct MiddlewareRuntime {
     /// Set only when the runtime is owned by an `Arc`, so a file change seen
     /// on the hot path can schedule a background reload.
     self_ref: StdMutex<Option<Weak<MiddlewareRuntime>>>,
+    limits: HookLimits,
 }
 
 impl MiddlewareRuntime {
     pub fn new(db: SqliteDbState, paths: PluginPaths) -> Self {
-        Self::build(db, paths, None, None)
+        Self::build(db, paths, None, None, HookLimits::default())
     }
 
     /// Build an `Arc`-owned runtime that can schedule its own hot reload when
@@ -797,7 +862,25 @@ impl MiddlewareRuntime {
         paths: PluginPaths,
         log_sink: Option<MiddlewareLogSink>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak| Self::build(db, paths, log_sink, Some(weak.clone())))
+        Arc::new_cyclic(|weak| {
+            Self::build(
+                db,
+                paths,
+                log_sink,
+                Some(weak.clone()),
+                HookLimits::default(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    fn new_shared_with_limits(
+        db: SqliteDbState,
+        paths: PluginPaths,
+        log_sink: Option<MiddlewareLogSink>,
+        limits: HookLimits,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self::build(db, paths, log_sink, Some(weak.clone()), limits))
     }
 
     fn build(
@@ -805,6 +888,7 @@ impl MiddlewareRuntime {
         paths: PluginPaths,
         log_sink: Option<MiddlewareLogSink>,
         self_ref: Option<Weak<MiddlewareRuntime>>,
+        limits: HookLimits,
     ) -> Self {
         Self {
             db,
@@ -816,6 +900,7 @@ impl MiddlewareRuntime {
             last_mtime_check: StdMutex::new(Instant::now()),
             hot_reload_pending: AtomicBool::new(false),
             self_ref: StdMutex::new(self_ref),
+            limits,
         }
     }
 
@@ -1104,12 +1189,24 @@ impl MiddlewareRuntime {
     // ---- hooks -------------------------------------------------------------
 
     /// Run `onRequest` on one agent body. A reject ends the chain; every other
-    /// failure keeps the previous body (fail-open).
+    /// failure keeps the previous body (fail-open). A hook that runs out of
+    /// time sits out the rest of this request.
     pub async fn run_on_request(
         &self,
         body: &[u8],
         info: &RequestInfo,
         state: &MiddlewareState,
+    ) -> RequestOutcome {
+        self.run_on_request_with_limit(body, info, state, self.limits.request)
+            .await
+    }
+
+    async fn run_on_request_with_limit(
+        &self,
+        body: &[u8],
+        info: &RequestInfo,
+        state: &MiddlewareState,
+        limit: Duration,
     ) -> RequestOutcome {
         let snapshot = self.current();
         let modules: Vec<Arc<LoadedMiddleware>> = snapshot
@@ -1121,7 +1218,10 @@ impl MiddlewareRuntime {
         if modules.is_empty() {
             return RequestOutcome::Continue(body.to_vec());
         }
-        let mut value: JsonValue = match serde_json::from_slice(body) {
+        let Ok(mut current_text) = String::from_utf8(body.to_vec()) else {
+            return RequestOutcome::Continue(body.to_vec());
+        };
+        let mut value: JsonValue = match serde_json::from_str(&current_text) {
             Ok(value) => value,
             Err(_) => return RequestOutcome::Continue(body.to_vec()),
         };
@@ -1132,8 +1232,11 @@ impl MiddlewareRuntime {
         let info_json = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
 
         for module in modules {
+            if state.is_sat_out(&module.plugin_id) {
+                continue;
+            }
             let ctx_json = state.ctx_json(&info_json, &module, json!({}));
-            match invoke(&module, Hook::OnRequest, &value, &ctx_json, REQUEST_LIMIT).await {
+            match invoke(&module, Hook::OnRequest, &current_text, &ctx_json, limit).await {
                 Ok(output) => {
                     let JsHookOutput {
                         value: hook_value,
@@ -1161,25 +1264,30 @@ impl MiddlewareRuntime {
                                 "onRequest returned null; keeping the request as it was",
                             );
                         }
-                        JsHookValue::Object(mut next) => {
-                            protect_stream_field(&module, &original_stream, &mut next);
+                        JsHookValue::Object {
+                            value: mut next,
+                            raw,
+                        } => {
+                            let next_text =
+                                restore_stream_field(&module, &original_stream, &mut next, raw);
                             if next != value {
                                 state.record_rewrite(MiddlewareRewriteStage::Request, &module);
                             }
                             value = next;
+                            current_text = next_text;
                         }
                     }
                 }
-                Err(_) => {
+                Err(failure) => {
                     // `invoke` already recorded the failure.
+                    if failure.timed_out {
+                        state.mark_sat_out(&module.plugin_id);
+                    }
                 }
             }
         }
 
-        match serde_json::to_vec(&value) {
-            Ok(bytes) => RequestOutcome::Continue(bytes),
-            Err(_) => RequestOutcome::Continue(body.to_vec()),
-        }
+        RequestOutcome::Continue(current_text.into_bytes())
     }
 
     /// Run `onProvider` for one provider try. `null`, a rejection, a throw or
@@ -1217,7 +1325,10 @@ impl MiddlewareRuntime {
         if modules.is_empty() {
             return (body.to_vec(), HeaderMutations::default());
         }
-        let mut value: JsonValue = match serde_json::from_slice::<JsonValue>(body) {
+        let Ok(mut current_text) = String::from_utf8(body.to_vec()) else {
+            return (body.to_vec(), HeaderMutations::default());
+        };
+        let mut value: JsonValue = match serde_json::from_str::<JsonValue>(&current_text) {
             Ok(value) if value.is_object() => value,
             _ => return (body.to_vec(), HeaderMutations::default()),
         };
@@ -1227,24 +1338,54 @@ impl MiddlewareRuntime {
         let mut mutations = HeaderMutations::default();
 
         for module in modules {
+            if state.is_sat_out(&module.plugin_id) {
+                continue;
+            }
             let ctx_json =
                 state.ctx_json(&request_json, &module, json!({ "provider": target_json }));
-            match invoke(&module, Hook::OnProvider, &value, &ctx_json, REQUEST_LIMIT).await {
-                Ok(output) => {
-                    if let Some(next_state) = output.state {
+            match invoke(
+                &module,
+                Hook::OnProvider,
+                &current_text,
+                &ctx_json,
+                self.limits.request,
+            )
+            .await
+            {
+                Ok(JsHookOutput {
+                    value: hook_value,
+                    reject,
+                    state: next_state,
+                    headers,
+                }) => {
+                    if let Some(next_state) = next_state {
                         state.set_plugin_state(&module.plugin_id, next_state);
                     }
-                    if !output.headers.is_empty() {
-                        mutations.merge(output.headers);
+                    if reject.is_some() {
+                        // `onProvider` only rewrites one try's body; it is not
+                        // allowed to reject the request, so the rejection is
+                        // ignored and the body stays as it was (fail-open).
+                        module.stats.record_failure(
+                            "onProvider called ctx.reject; onProvider cannot reject a request, keeping the body as it was",
+                        );
+                        continue;
+                    }
+                    if !headers.is_empty() {
+                        mutations.merge(headers);
                         state.record_rewrite(MiddlewareRewriteStage::Provider, &module);
                     }
-                    match output.value {
-                        JsHookValue::Object(mut next) => {
-                            protect_stream_field(&module, &original_stream, &mut next);
+                    match hook_value {
+                        JsHookValue::Object {
+                            value: mut next,
+                            raw,
+                        } => {
+                            let next_text =
+                                restore_stream_field(&module, &original_stream, &mut next, raw);
                             if next != value {
                                 state.record_rewrite(MiddlewareRewriteStage::Provider, &module);
                             }
                             value = next;
+                            current_text = next_text;
                         }
                         JsHookValue::Undefined => {}
                         JsHookValue::Null => module
@@ -1252,14 +1393,15 @@ impl MiddlewareRuntime {
                             .record_failure("onProvider returned null; a request can't be dropped"),
                     }
                 }
-                Err(_) => {}
+                Err(failure) => {
+                    if failure.timed_out {
+                        state.mark_sat_out(&module.plugin_id);
+                    }
+                }
             }
         }
 
-        (
-            serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()),
-            mutations,
-        )
+        (current_text.into_bytes(), mutations)
     }
 
     /// Ask every `onAccount` middleware about one candidate account, in
@@ -1285,6 +1427,9 @@ impl MiddlewareRuntime {
         let info_json = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
 
         for module in modules {
+            if state.is_sat_out(&module.plugin_id) {
+                continue;
+            }
             // The ref is keyed per middleware: two middleware see different
             // refs for the same account, and neither can turn one back into
             // the account's key without this machine's key.
@@ -1297,12 +1442,20 @@ impl MiddlewareRuntime {
             });
             state.set_account(&module.plugin_id, account.clone());
             let ctx_json = state.ctx_json(&info_json, &module, json!({}));
-            match invoke(&module, Hook::OnAccount, &account, &ctx_json, REQUEST_LIMIT).await {
+            match invoke(
+                &module,
+                Hook::OnAccount,
+                &account.to_string(),
+                &ctx_json,
+                self.limits.request,
+            )
+            .await
+            {
                 Ok(output) => {
                     if let Some(next_state) = output.state {
                         state.set_plugin_state(&module.plugin_id, next_state);
                     }
-                    if let JsHookValue::Object(said) = output.value {
+                    if let JsHookValue::Object { value: said, .. } = output.value {
                         if said.get("skip").and_then(JsonValue::as_bool) == Some(true) {
                             return AccountOutcome::Skip {
                                 by: rewrite_label(&module),
@@ -1310,8 +1463,11 @@ impl MiddlewareRuntime {
                         }
                     }
                 }
-                Err(_) => {
+                Err(failure) => {
                     // `invoke` already recorded the failure; fail open.
+                    if failure.timed_out {
+                        state.mark_sat_out(&module.plugin_id);
+                    }
                 }
             }
         }
@@ -1376,24 +1532,39 @@ impl MiddlewareRuntime {
         if modules.is_empty() {
             return body.to_vec();
         }
-        let mut value: JsonValue = match serde_json::from_slice(body) {
+        let Ok(mut current_text) = String::from_utf8(body.to_vec()) else {
+            return body.to_vec();
+        };
+        let mut value: JsonValue = match serde_json::from_str(&current_text) {
             Ok(value) => value,
             Err(_) => return body.to_vec(),
         };
         let request_json = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
         for module in modules {
+            if state.is_sat_out(&module.plugin_id) {
+                continue;
+            }
             let ctx_json = state.ctx_json(&request_json, &module, json!({ "status": status }));
-            match invoke(&module, Hook::OnResponse, &value, &ctx_json, REQUEST_LIMIT).await {
+            match invoke(
+                &module,
+                Hook::OnResponse,
+                &current_text,
+                &ctx_json,
+                self.limits.response,
+            )
+            .await
+            {
                 Ok(output) => {
                     if let Some(next_state) = output.state {
                         state.set_plugin_state(&module.plugin_id, next_state);
                     }
                     match output.value {
-                        JsHookValue::Object(next) => {
+                        JsHookValue::Object { value: next, raw } => {
                             if next != value {
                                 state.record_rewrite(MiddlewareRewriteStage::Response, &module);
                             }
                             value = next;
+                            current_text = raw;
                         }
                         JsHookValue::Undefined => {}
                         JsHookValue::Null => module.stats.record_failure(
@@ -1401,10 +1572,14 @@ impl MiddlewareRuntime {
                         ),
                     }
                 }
-                Err(_) => {}
+                Err(failure) => {
+                    if failure.timed_out {
+                        state.mark_sat_out(&module.plugin_id);
+                    }
+                }
             }
         }
-        serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+        current_text.into_bytes()
     }
 
     /// Run `onEvent` for one stream event whose data is a JSON object.
@@ -1426,7 +1601,10 @@ impl MiddlewareRuntime {
         if modules.is_empty() {
             return EventOutcome::Keep;
         }
-        let mut value: JsonValue = match serde_json::from_slice::<JsonValue>(data) {
+        let Ok(mut current_text) = String::from_utf8(data.to_vec()) else {
+            return EventOutcome::Keep;
+        };
+        let mut value: JsonValue = match serde_json::from_str::<JsonValue>(&current_text) {
             Ok(value) if value.is_object() => value,
             _ => return EventOutcome::Keep,
         };
@@ -1434,8 +1612,19 @@ impl MiddlewareRuntime {
         let mut changed = false;
 
         for module in modules {
+            if state.is_sat_out(&module.plugin_id) {
+                continue;
+            }
             let ctx_json = state.ctx_json(&request_json, &module, json!({}));
-            match invoke(&module, Hook::OnEvent, &value, &ctx_json, EVENT_LIMIT).await {
+            match invoke(
+                &module,
+                Hook::OnEvent,
+                &current_text,
+                &ctx_json,
+                self.limits.event,
+            )
+            .await
+            {
                 Ok(output) => {
                     if let Some(next_state) = output.state {
                         state.set_plugin_state(&module.plugin_id, next_state);
@@ -1446,26 +1635,30 @@ impl MiddlewareRuntime {
                             state.record_rewrite(MiddlewareRewriteStage::Response, &module);
                             return EventOutcome::Drop;
                         }
-                        JsHookValue::Object(next) => {
+                        JsHookValue::Object { value: next, raw } => {
                             if next != value {
                                 state.record_rewrite(MiddlewareRewriteStage::Response, &module);
                                 value = next;
+                                current_text = raw;
                                 changed = true;
                             }
                         }
                     }
                 }
-                Err(_) => {}
+                Err(failure) => {
+                    // A normal per-event error only skips this frame; a
+                    // timeout sits the plugin out for the rest of the request.
+                    if failure.timed_out {
+                        state.mark_sat_out(&module.plugin_id);
+                    }
+                }
             }
         }
 
         if !changed {
             return EventOutcome::Keep;
         }
-        match serde_json::to_vec(&value) {
-            Ok(bytes) => EventOutcome::Replace(bytes),
-            Err(_) => EventOutcome::Keep,
-        }
+        EventOutcome::Replace(current_text.into_bytes())
     }
 
     /// Compile every `onEvent` module once into a session that lives as long
@@ -1486,6 +1679,7 @@ impl MiddlewareRuntime {
             return None;
         }
         let info_json = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
+        let event_limit = self.limits.event;
         let mut workers = Vec::with_capacity(modules.len());
         for module in modules {
             let (tx, rx) = mpsc::channel(EVENT_SESSION_QUEUE);
@@ -1494,12 +1688,13 @@ impl MiddlewareRuntime {
             let worker_info = info_json.clone();
             let label = rewrite_label(&module);
             tokio::task::spawn_blocking(move || {
-                run_event_session(worker_module, worker_info, worker_state, rx);
+                run_event_session(worker_module, worker_info, worker_state, rx, event_limit);
             });
             workers.push(EventWorker {
                 tx,
                 events: module.hooks.events.clone(),
                 label,
+                plugin_id: module.plugin_id.clone(),
             });
         }
         Some(EventSession {
@@ -1689,7 +1884,13 @@ struct Reject {
 enum JsHookValue {
     Undefined,
     Null,
-    Object(JsonValue),
+    /// An object result with both its parsed value and the raw JSON text
+    /// (after unsafe-integer restoration) so large integer literals survive
+    /// the round trip.
+    Object {
+        value: JsonValue,
+        raw: String,
+    },
 }
 
 struct JsHookOutput {
@@ -1701,17 +1902,21 @@ struct JsHookOutput {
     headers: HeaderMutations,
 }
 
-fn protect_stream_field(
+/// Keep the top-level `stream` flag as it was. Returns the raw JSON text to
+/// carry forward: the hook's restored text when the flag was untouched, or a
+/// re-serialized body after rolling the tampered flag back.
+fn restore_stream_field(
     module: &LoadedMiddleware,
     original: &Option<JsonValue>,
     next: &mut JsonValue,
-) {
+    raw: String,
+) -> String {
     let Some(object) = next.as_object_mut() else {
-        return;
+        return raw;
     };
     let current = object.get("stream").cloned();
     if current == *original {
-        return;
+        return raw;
     }
     match original {
         Some(original) => {
@@ -1724,6 +1929,7 @@ fn protect_stream_field(
     module
         .stats
         .record_failure("changed the top-level stream flag; kept the request's original value");
+    serde_json::to_string(next).unwrap_or(raw)
 }
 
 /// Run one hook on this middleware's persistent worker pool.
@@ -1733,16 +1939,16 @@ fn protect_stream_field(
 async fn invoke(
     module: &Arc<LoadedMiddleware>,
     hook: Hook,
-    input: &JsonValue,
+    input_json: &str,
     ctx_json: &JsonValue,
     limit: Duration,
-) -> Result<JsHookOutput, String> {
+) -> Result<JsHookOutput, HookFailure> {
     module
         .hook_pool
         .call(
             &module.worker_config,
             hook,
-            input.to_string(),
+            input_json.to_string(),
             ctx_json.to_string(),
             limit,
         )
@@ -1872,6 +2078,18 @@ fn prepare_runtime(
     Ok(runtime)
 }
 
+/// Create a context and install the Web-platform globals Magpie's runtime
+/// provides (`TextEncoder`, `TextDecoder`, `btoa`, `atob`,
+/// `structuredClone`, `queueMicrotask`).
+fn prepare_context(runtime: &Runtime) -> Result<Context, String> {
+    let context =
+        Context::full(runtime).map_err(|error| format!("Failed to create JS context: {error}"))?;
+    context
+        .with(|ctx| builtins::install(&ctx).map_err(|error| describe_js_error(&ctx, error)))
+        .map_err(|error| format!("Failed to install middleware globals: {error}"))?;
+    Ok(context)
+}
+
 /// A deadline the interrupt handler reads without touching the runtime.
 ///
 /// `Runtime::set_interrupt_handler` locks the runtime's inner cell, and
@@ -1957,8 +2175,7 @@ fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String
     let runtime = prepare_runtime(root, sources.clone(), Some(recorded.clone()))?;
     let deadline = HookDeadline::install(&runtime);
     deadline.arm(LOAD_LIMIT);
-    let context =
-        Context::full(&runtime).map_err(|error| format!("Failed to create JS context: {error}"))?;
+    let context = prepare_context(&runtime)?;
     let discover_throttle = Arc::new(ConsoleThrottle::new());
     let hooks = context.with(|ctx| -> Result<HookSet, String> {
         // A module may log while it initializes; without `console` that would
@@ -2119,14 +2336,17 @@ fn hook_function<'js>(namespace: &Object<'js>, hook: &str) -> Result<Function<'j
     Err(format!("The middleware exports no {hook} function"))
 }
 
-/// How many console lines one hook invocation may write.
-const CONSOLE_LINE_LIMIT: usize = 20;
+/// How many console lines one hook invocation may write. Matches Magpie's
+/// per-middleware budget of 60 lines a minute; the shared throttle below
+/// enforces the per-minute cap across invocations.
+const CONSOLE_LINE_LIMIT: usize = 60;
 const CONSOLE_LINE_CHARS: usize = 2_000;
 
 /// Give the module a `console` object. Magpie middleware use it freely, and
 /// without it a single `console.log` would throw `ReferenceError` and make an
-/// otherwise healthy hook fail open. Lines are rate limited, truncated and
-/// redacted before they reach the application log and the runtime log pane.
+/// otherwise healthy hook fail open. Lines are rate limited (60 per minute per
+/// middleware), truncated to 2000 characters and redacted before they reach
+/// the application log and the runtime log pane.
 fn install_console(
     ctx: &Ctx<'_>,
     label: &str,
@@ -2144,14 +2364,22 @@ fn install_console(
             return;
         }
         *used += 1;
+        if !throttle.allow() {
+            return;
+        }
         let level = level.trim().to_string();
-        let line: String = message.chars().take(CONSOLE_LINE_CHARS).collect();
+        let mut line: String = message.chars().take(CONSOLE_LINE_CHARS).collect();
+        if message.chars().count() > CONSOLE_LINE_CHARS {
+            line.push('…');
+        }
         let line = super::bun_host::redact_secrets(&line);
         log::debug!("plugin middleware {label} console.{level}: {line}");
         if let Some(log_sink) = &log_sink {
-            if throttle.allow() {
-                log_sink(&format!("middleware:{label}"), level.as_str(), line.as_str());
-            }
+            log_sink(
+                &format!("middleware:{label}"),
+                level.as_str(),
+                line.as_str(),
+            );
         }
     }) else {
         return None;
@@ -2262,6 +2490,34 @@ fn install_header_functions<'js>(
     Ok(())
 }
 
+/// Drain pending microtasks queued by `queueMicrotask` / promise reactions.
+fn drain_pending_jobs(ctx: &Ctx<'_>, deadline: &HookDeadline) {
+    while !deadline.expired() && ctx.execute_pending_job() {}
+}
+
+/// Settle a hook's return value: a promise is driven to completion and any
+/// microtasks it queued run before the result is read back.
+fn settle_hook_result<'js>(
+    ctx: &Ctx<'js>,
+    deadline: &HookDeadline,
+    result: Value<'js>,
+) -> Result<Value<'js>, String> {
+    let settled = if result.is_promise() {
+        result
+            .into_promise()
+            .ok_or_else(|| "Middleware returned an unreadable promise".to_string())?
+            .finish::<Value>()
+            .map_err(|error| describe_js_error(ctx, error))?
+    } else {
+        result
+    };
+    drain_pending_jobs(ctx, deadline);
+    if deadline.expired() {
+        return Err("Middleware hook exceeded its time limit".to_string());
+    }
+    Ok(settled)
+}
+
 /// Call one request-shaped hook inside an already-prepared context.
 fn call_hook_in_context<'js>(
     ctx: &Ctx<'js>,
@@ -2273,6 +2529,7 @@ fn call_hook_in_context<'js>(
     deadline: &HookDeadline,
 ) -> Result<JsHookOutput, String> {
     let function = hook_function(namespace, hook.name())?;
+    let unsafe_ints = bigint::scan_unsafe_ints(input_json.as_bytes()).unwrap_or_default();
     let input: Value = ctx
         .json_parse(input_json)
         .map_err(|error| describe_js_error(ctx, error))?;
@@ -2317,10 +2574,11 @@ fn call_hook_in_context<'js>(
     let result: Value = function
         .call((input, ctx_object.clone()))
         .map_err(|error| describe_js_error(ctx, error))?;
+    let result = settle_hook_result(ctx, deadline, result)?;
     let reject = reject_slot.borrow().clone();
     let state = read_ctx_state(ctx, &ctx_object);
     let headers = headers.borrow().clone();
-    finish_hook_result(ctx, deadline, result, reject, state, headers)
+    finish_hook_result(ctx, result, reject, state, headers, &unsafe_ints)
 }
 
 /// Keep one request-path runtime alive for one middleware.
@@ -2340,11 +2598,13 @@ fn run_hook_worker(config: Arc<WorkerConfig>, mut jobs: mpsc::Receiver<HookJob>)
         };
         let deadline = HookDeadline::install(&runtime);
         deadline.arm(LOAD_LIMIT);
-        let context = match Context::full(&runtime) {
+        let context = match prepare_context(&runtime) {
             Ok(context) => context,
-            Err(error) => {
-                let message = format!("Failed to create JS context: {error}");
-                log::warn!("middleware '{}' worker cannot start: {message}", config.name);
+            Err(message) => {
+                log::warn!(
+                    "middleware '{}' worker cannot start: {message}",
+                    config.name
+                );
                 config.stats.record_failure(&message);
                 return;
             }
@@ -2377,13 +2637,7 @@ fn run_hook_worker(config: Arc<WorkerConfig>, mut jobs: mpsc::Receiver<HookJob>)
                 deadline.arm(job.limit);
                 let started = Instant::now();
                 let result = call_hook_in_context(
-                    &ctx,
-                    &namespace,
-                    &config,
-                    job.hook,
-                    &job.input,
-                    &job.ctx,
-                    &deadline,
+                    &ctx, &namespace, &config, job.hook, &job.input, &job.ctx, &deadline,
                 );
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 config.stats.record_call(micros);
@@ -2391,6 +2645,12 @@ fn run_hook_worker(config: Arc<WorkerConfig>, mut jobs: mpsc::Receiver<HookJob>)
                     config.stats.record_failure(error);
                 }
                 let expired = deadline.expired();
+                let result = result.map_err(|message| HookFailure {
+                    timed_out: expired
+                        || message.contains("exceeded its time limit")
+                        || message.contains("interrupted"),
+                    message,
+                });
                 let _ = job.respond.send(result);
                 if expired {
                     restart = true;
@@ -2428,10 +2688,9 @@ fn run_usage_worker(config: Arc<WorkerConfig>, mut rows: mpsc::Receiver<String>)
         };
         let deadline = HookDeadline::install(&runtime);
         deadline.arm(LOAD_LIMIT);
-        let context = match Context::full(&runtime) {
+        let context = match prepare_context(&runtime) {
             Ok(context) => context,
-            Err(error) => {
-                let message = format!("Failed to create JS context: {error}");
+            Err(message) => {
                 config.stats.record_failure(&message);
                 return;
             }
@@ -2465,7 +2724,7 @@ fn run_usage_worker(config: Arc<WorkerConfig>, mut rows: mpsc::Receiver<String>)
                 reset_console_budget(&console_budget);
                 deadline.arm(USAGE_LIMIT);
                 let started = Instant::now();
-                let result = call_usage_hook(&ctx, &function, &options, &row);
+                let result = call_usage_hook(&ctx, &function, &options, &row, &deadline);
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 config.stats.record_call(micros);
                 match &result {
@@ -2496,6 +2755,7 @@ fn call_usage_hook<'js>(
     function: &Function<'js>,
     options_json: &str,
     row_json: &str,
+    deadline: &HookDeadline,
 ) -> Result<(), String> {
     let input: Value = ctx
         .json_parse(row_json)
@@ -2506,13 +2766,7 @@ fn call_usage_hook<'js>(
     let result: Value = function
         .call((input, options))
         .map_err(|error| describe_js_error(ctx, error))?;
-    if result.is_promise() {
-        result
-            .into_promise()
-            .ok_or_else(|| "Middleware returned an unreadable promise".to_string())?
-            .finish::<()>()
-            .map_err(|error| describe_js_error(ctx, error))?;
-    }
+    let _ = settle_hook_result(ctx, deadline, result)?;
     Ok(())
 }
 
@@ -2528,44 +2782,39 @@ fn read_ctx_state<'js>(ctx: &Ctx<'js>, ctx_object: &Object<'js>) -> Option<JsonV
 
 fn finish_hook_result<'js>(
     ctx: &Ctx<'js>,
-    deadline: &HookDeadline,
     result: Value<'js>,
     reject: Option<Reject>,
     state: Option<JsonValue>,
     headers: HeaderMutations,
+    unsafe_ints: &[bigint::JsonNum],
 ) -> Result<JsHookOutput, String> {
-    let result = if result.is_promise() {
-        result
-            .into_promise()
-            .ok_or_else(|| "Middleware returned an unreadable promise".to_string())?
-            .finish::<Value>()
+    let value = if result.is_undefined() {
+        JsHookValue::Undefined
+    } else if result.is_null() {
+        JsHookValue::Null
+    } else if result.is_object() {
+        let json = ctx
+            .json_stringify(result)
             .map_err(|error| describe_js_error(ctx, error))?
-    } else {
-        result
-    };
-    if deadline.expired() {
-        return Err("Middleware hook exceeded its time limit".to_string());
-    }
-
-    let value =
-        if result.is_undefined() {
-            JsHookValue::Undefined
-        } else if result.is_null() {
-            JsHookValue::Null
-        } else if result.is_object() {
-            let json = ctx
-                .json_stringify(result)
-                .map_err(|error| describe_js_error(ctx, error))?
-                .ok_or_else(|| "Middleware returned a value that is not JSON".to_string())?;
-            let text = json
-                .to_string()
-                .map_err(|error| format!("Middleware result is not readable: {error}"))?;
-            JsHookValue::Object(serde_json::from_str(&text).map_err(|error| {
-                format!("Middleware returned a value that is not JSON: {error}")
-            })?)
+            .ok_or_else(|| "Middleware returned a value that is not JSON".to_string())?;
+        let text = json
+            .to_string()
+            .map_err(|error| format!("Middleware result is not readable: {error}"))?;
+        let restored = if unsafe_ints.is_empty() {
+            text
         } else {
-            return Err("Middleware returned neither an object, null nor undefined".to_string());
+            String::from_utf8_lossy(&bigint::restore_unsafe_ints(text.as_bytes(), unsafe_ints))
+                .into_owned()
         };
+        let value = serde_json::from_str(&restored)
+            .map_err(|error| format!("Middleware returned a value that is not JSON: {error}"))?;
+        JsHookValue::Object {
+            value,
+            raw: restored,
+        }
+    } else {
+        return Err("Middleware returned neither an object, null nor undefined".to_string());
+    };
     Ok(JsHookOutput {
         value,
         reject,
@@ -2581,7 +2830,7 @@ const EVENT_SESSION_QUEUE: usize = 8;
 
 struct EventJob {
     data: String,
-    respond: tokio::sync::oneshot::Sender<Result<Option<JsonValue>, String>>,
+    respond: tokio::sync::oneshot::Sender<Result<JsHookValue, HookFailure>>,
 }
 
 struct EventWorker {
@@ -2590,6 +2839,7 @@ struct EventWorker {
     events: Option<Vec<String>>,
     /// Display name recorded when this worker rewrites or drops a frame.
     label: String,
+    plugin_id: String,
 }
 
 impl EventWorker {
@@ -2600,15 +2850,19 @@ impl EventWorker {
         }
     }
 
-    async fn call(&self, data: String) -> Result<Option<JsonValue>, String> {
+    async fn call(&self, data: String) -> Result<JsHookValue, HookFailure> {
         let (respond, response) = tokio::sync::oneshot::channel();
         self.tx
             .send(EventJob { data, respond })
             .await
-            .map_err(|_| "The middleware event session has ended".to_string())?;
-        response
-            .await
-            .map_err(|_| "The middleware event session dropped the frame".to_string())?
+            .map_err(|_| HookFailure {
+                message: "The middleware event session has ended".to_string(),
+                timed_out: false,
+            })?;
+        response.await.map_err(|_| HookFailure {
+            message: "The middleware event session dropped the frame".to_string(),
+            timed_out: false,
+        })?
     }
 }
 
@@ -2624,48 +2878,49 @@ pub struct EventSession {
 
 impl EventSession {
     /// Run one frame through every middleware that wants its event. Failures
-    /// are fail-open; a `null` result drops the frame.
+    /// are fail-open; a `null` result drops the frame. A worker that already
+    /// timed out earlier in this request sits out the rest of the stream.
     pub async fn run_frame(&self, event_name: &str, data: &[u8]) -> EventOutcome {
-        let Ok(mut value) = serde_json::from_slice::<JsonValue>(data) else {
+        let Ok(mut current_text) = String::from_utf8(data.to_vec()) else {
             return EventOutcome::Keep;
         };
-        if !value.is_object() {
-            return EventOutcome::Keep;
-        }
+        let mut value: JsonValue = match serde_json::from_str::<JsonValue>(&current_text) {
+            Ok(value) if value.is_object() => value,
+            _ => return EventOutcome::Keep,
+        };
         let mut changed = false;
         for worker in &self.workers {
-            if !worker.wants(event_name) {
+            if !worker.wants(event_name) || self.state.is_sat_out(&worker.plugin_id) {
                 continue;
             }
-            let Ok(text) = serde_json::to_string(&value) else {
-                return EventOutcome::Keep;
-            };
-            match worker.call(text).await {
-                Ok(None) => {}
-                Ok(Some(JsonValue::Null)) => {
+            match worker.call(current_text.clone()).await {
+                Ok(JsHookValue::Undefined) => {}
+                Ok(JsHookValue::Null) => {
                     self.state
                         .record_rewrite_label(MiddlewareRewriteStage::Response, &worker.label);
                     return EventOutcome::Drop;
                 }
-                Ok(Some(next)) => {
+                Ok(JsHookValue::Object { value: next, raw }) => {
                     // Returning the frame object unchanged is not a rewrite.
                     if next != value {
                         self.state
                             .record_rewrite_label(MiddlewareRewriteStage::Response, &worker.label);
                         value = next;
+                        current_text = raw;
                         changed = true;
                     }
                 }
-                Err(_) => {}
+                Err(failure) => {
+                    if failure.timed_out {
+                        self.state.mark_sat_out(&worker.plugin_id);
+                    }
+                }
             }
         }
         if !changed {
             return EventOutcome::Keep;
         }
-        match serde_json::to_vec(&value) {
-            Ok(bytes) => EventOutcome::Replace(bytes),
-            Err(_) => EventOutcome::Keep,
-        }
+        EventOutcome::Replace(current_text.into_bytes())
     }
 }
 
@@ -2679,6 +2934,7 @@ fn run_event_session(
     info_json: JsonValue,
     state: MiddlewareState,
     mut jobs: mpsc::Receiver<EventJob>,
+    limit: Duration,
 ) {
     loop {
         let runtime = match prepare_runtime(&module.root, module.sources.clone(), None) {
@@ -2690,14 +2946,10 @@ fn run_event_session(
         };
         let deadline = HookDeadline::install(&runtime);
         deadline.arm(LOAD_LIMIT);
-        let context = match Context::full(&runtime) {
+        let context = match prepare_context(&runtime) {
             Ok(context) => context,
             Err(error) => {
-                fail_event_jobs(
-                    &mut jobs,
-                    &module,
-                    format!("Failed to create JS context: {error}"),
-                );
+                fail_event_jobs(&mut jobs, &module, error);
                 return;
             }
         };
@@ -2726,17 +2978,29 @@ fn run_event_session(
                     return Ok(());
                 };
                 reset_console_budget(&console_budget);
-                deadline.arm(EVENT_LIMIT);
-                match call_event_frame(&ctx, &function, &module, &info_json, &state, job.data) {
-                    Ok(outcome) => {
-                        let _ = job.respond.send(Ok(outcome));
-                    }
-                    Err(error) => {
-                        module.stats.record_failure(&error);
-                        let _ = job.respond.send(Err(error));
+                deadline.arm(limit);
+                let result = if state.is_sat_out(&module.plugin_id) {
+                    Ok(JsHookValue::Undefined)
+                } else {
+                    call_event_frame(
+                        &ctx, &function, &module, &info_json, &state, job.data, &deadline,
+                    )
+                };
+                let expired = deadline.expired();
+                let result = result.map_err(|message| HookFailure {
+                    timed_out: expired
+                        || message.contains("exceeded its time limit")
+                        || message.contains("interrupted"),
+                    message,
+                });
+                if let Err(failure) = &result {
+                    module.stats.record_failure(&failure.message);
+                    if failure.timed_out {
+                        state.mark_sat_out(&module.plugin_id);
                     }
                 }
-                if deadline.expired() {
+                let _ = job.respond.send(result);
+                if expired {
                     restart = true;
                     return Ok(());
                 }
@@ -2756,7 +3020,10 @@ fn run_event_session(
 fn fail_event_jobs(jobs: &mut mpsc::Receiver<EventJob>, module: &LoadedMiddleware, error: String) {
     module.stats.record_failure(&error);
     while let Some(job) = jobs.blocking_recv() {
-        let _ = job.respond.send(Err(error.clone()));
+        let _ = job.respond.send(Err(HookFailure {
+            message: error.clone(),
+            timed_out: false,
+        }));
     }
 }
 
@@ -2767,9 +3034,11 @@ fn call_event_frame<'js>(
     info_json: &JsonValue,
     state: &MiddlewareState,
     data: String,
-) -> Result<Option<JsonValue>, String> {
+    deadline: &HookDeadline,
+) -> Result<JsHookValue, String> {
+    let unsafe_ints = bigint::scan_unsafe_ints(data.as_bytes()).unwrap_or_default();
     let input: Value = ctx
-        .json_parse(data)
+        .json_parse(data.as_str())
         .map_err(|error| describe_js_error(ctx, error))?;
     let ctx_json = state.ctx_json(info_json, module, json!({})).to_string();
     let ctx_value: Value = ctx
@@ -2783,15 +3052,7 @@ fn call_event_frame<'js>(
     let result: Value = function
         .call((input, ctx_object.clone()))
         .map_err(|error| describe_js_error(ctx, error))?;
-    let result = if result.is_promise() {
-        result
-            .into_promise()
-            .ok_or_else(|| "Middleware returned an unreadable promise".to_string())?
-            .finish::<Value>()
-            .map_err(|error| describe_js_error(ctx, error))?
-    } else {
-        result
-    };
+    let result = settle_hook_result(ctx, deadline, result)?;
     module
         .stats
         .record_call(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
@@ -2799,24 +3060,15 @@ fn call_event_frame<'js>(
     if let Some(next_state) = read_ctx_state(ctx, &ctx_object) {
         state.set_plugin_state(&module.plugin_id, next_state);
     }
-    if result.is_undefined() {
-        Ok(None)
-    } else if result.is_null() {
-        Ok(Some(JsonValue::Null))
-    } else if result.is_object() {
-        let json = ctx
-            .json_stringify(result)
-            .map_err(|error| describe_js_error(ctx, error))?
-            .ok_or_else(|| "Middleware returned a value that is not JSON".to_string())?;
-        let text = json
-            .to_string()
-            .map_err(|error| format!("Middleware result is not readable: {error}"))?;
-        serde_json::from_str::<JsonValue>(&text)
-            .map(Some)
-            .map_err(|error| format!("Middleware returned a value that is not JSON: {error}"))
-    } else {
-        Err("Middleware returned neither an object, null nor undefined".to_string())
-    }
+    finish_hook_result(
+        ctx,
+        result,
+        None,
+        None,
+        HeaderMutations::default(),
+        &unsafe_ints,
+    )
+    .map(|output| output.value)
 }
 
 fn describe_js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
@@ -2887,6 +3139,21 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let runtime = MiddlewareRuntime::new(db.clone(), paths);
         (db, runtime)
+    }
+
+    fn runtime_with_limits(
+        root: &Path,
+        entry: &Path,
+        source: &str,
+        limits: HookLimits,
+    ) -> Arc<MiddlewareRuntime> {
+        std::fs::create_dir_all(root).unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        std::fs::write(entry, source).unwrap();
+        install_record(&db, entry, json!({}));
+        let paths = PluginPaths::new(root);
+        paths.ensure_dirs().unwrap();
+        MiddlewareRuntime::new_shared_with_limits(db, paths, None, limits)
     }
 
     fn info() -> RequestInfo {
@@ -3026,7 +3293,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = r#"export function onRequest() { while (true) {} }"#;
         let entry = write_plugin(root.path(), "spin", source);
-        let (_db, runtime) = runtime_with(root.path().join("data").as_path(), &entry, source);
+        let runtime = runtime_with_limits(
+            root.path().join("data").as_path(),
+            &entry,
+            source,
+            HookLimits {
+                request: Duration::from_millis(50),
+                response: Duration::from_millis(50),
+                event: Duration::from_millis(50),
+            },
+        );
         runtime.reload().await;
         let started = Instant::now();
         let outcome = runtime
@@ -3058,6 +3334,7 @@ mod tests {
             name: "Vendor A".to_string(),
             account: String::new(),
             model: "m".to_string(),
+            origin: Some("https://vendor-a.example".to_string()),
         };
         let body = runtime
             .run_on_provider(
@@ -3353,8 +3630,8 @@ mod tests {
     #[tokio::test]
     async fn console_budget_resets_for_each_request() {
         let root = tempfile::tempdir().unwrap();
-        // 25 lines per call; the per-call cap stops at 20, but the shared
-        // worker runtime must give the next call a fresh budget.
+        // 25 lines per call; the shared worker runtime must give the next call
+        // a fresh budget, while the 60-lines-per-minute throttle caps the total.
         let source = r#"
             export function onRequest(body) {
                 for (let index = 0; index < 25; index += 1) console.log("line", index)
@@ -3380,7 +3657,7 @@ mod tests {
                 .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
                 .await;
         }
-        // Three calls of at most 20 lines each, under the 60-per-minute cap.
+        // Three calls of 25 lines each, under the 60-per-minute cap.
         assert_eq!(logged.load(Ordering::Relaxed), 60);
     }
 
@@ -3732,10 +4009,22 @@ mod tests {
     fn stream_field_protection_keeps_the_original() {
         let module = test_module(PathBuf::from("/tmp/p.js"));
         let mut next = json!({ "stream": false, "model": "x" });
-        protect_stream_field(&module, &Some(json!(true)), &mut next);
+        let raw = serde_json::to_string(&next).unwrap();
+        let restored = restore_stream_field(&module, &Some(json!(true)), &mut next, raw);
         assert_eq!(next["stream"], true);
         assert_eq!(next["model"], "x");
+        let parsed: JsonValue = serde_json::from_str(&restored).unwrap();
+        assert_eq!(parsed["stream"], true);
+        assert_eq!(parsed["model"], "x");
         assert_eq!(module.stats.failures(), 1);
+
+        // An untouched stream flag keeps the hook's raw JSON text as it was.
+        let mut untouched = json!({ "stream": false, "model": "x" });
+        let raw = r#"{"model":"x","stream":false}"#.to_string();
+        assert_eq!(
+            restore_stream_field(&module, &Some(json!(false)), &mut untouched, raw.clone()),
+            raw
+        );
     }
 
     fn account_candidate() -> AccountCandidate {
@@ -4199,5 +4488,446 @@ mod tests {
             assert!(Instant::now() < deadline, "hot reload never picked up the edit");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[test]
+    fn hook_limits_match_magpie() {
+        let limits = HookLimits::default();
+        assert_eq!(limits.request, Duration::from_secs(15));
+        assert_eq!(limits.response, Duration::from_secs(5));
+        assert_eq!(limits.event, Duration::from_secs(1));
+        assert_eq!(REQUEST_LIMIT, Duration::from_secs(15));
+        assert_eq!(RESPONSE_LIMIT, Duration::from_secs(5));
+        assert_eq!(EVENT_LIMIT, Duration::from_secs(1));
+        assert_eq!(USAGE_LIMIT, Duration::from_secs(1));
+        assert_eq!(LOAD_LIMIT, Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn web_globals_match_magpie_and_network_globals_stay_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onRequest(body) {
+                const encoded = new TextEncoder().encode("héllo 🌍");
+                if (!(encoded instanceof Uint8Array)) throw new Error("encode must return Uint8Array");
+                if (new TextEncoder().encoding !== "utf-8") throw new Error("encoder encoding");
+                const decoded = new TextDecoder("utf-8", { fatal: true }).decode(encoded);
+                if (decoded !== "héllo 🌍") throw new Error("round trip: " + decoded);
+                const into = new Uint8Array(4);
+                const written = new TextEncoder().encodeInto("hi", into);
+                if (written.read !== 2 || written.written !== 2 || into[0] !== 104) {
+                    throw new Error("encodeInto");
+                }
+                const bom = new TextDecoder("utf-8").decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61]));
+                if (bom !== "a") throw new Error("bom: " + bom);
+                const keptBom = new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61]));
+                if (keptBom.charCodeAt(0) !== 0xFEFF || keptBom.slice(1) !== "a") {
+                    throw new Error("ignoreBOM");
+                }
+                let fatal = false;
+                try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xFF])) } catch (_) { fatal = true }
+                if (!fatal) throw new Error("fatal decoder must reject invalid bytes");
+                if (btoa("hello") !== "aGVsbG8=") throw new Error("btoa");
+                if (atob("aGVsbG8=") !== "hello") throw new Error("atob");
+                let latin1 = false;
+                try { btoa("€") } catch (_) { latin1 = true }
+                if (!latin1) throw new Error("btoa must reject non-Latin1");
+                const original = {
+                    when: new Date(123),
+                    pattern: /ab/gi,
+                    list: [1, 2],
+                    bytes: new Uint8Array([1, 2, 3]),
+                    nested: { ok: true },
+                };
+                original.self = original;
+                const clone = structuredClone(original);
+                if (clone === original || clone.self !== clone) throw new Error("clone identity");
+                if (clone.when.getTime() !== 123) throw new Error("clone date");
+                if (clone.pattern.source !== "ab" || !clone.pattern.ignoreCase) throw new Error("clone regexp");
+                if (clone.bytes[1] !== 2 || clone.bytes === original.bytes) throw new Error("clone bytes");
+                if (clone.nested === original.nested || clone.list[1] !== 2) throw new Error("clone nested");
+                const map = new Map([["k", { n: 1 }]]);
+                const set = new Set([map.get("k")]);
+                const cloned = structuredClone({ map, set });
+                if (cloned.map.get("k").n !== 1 || !cloned.set.has(cloned.map.get("k"))) {
+                    throw new Error("clone map/set");
+                }
+                body.has_fetch = typeof fetch;
+                body.has_url = typeof URL;
+                body.has_set_timeout = typeof setTimeout;
+                body.has_buffer = typeof Buffer;
+                body.encoded_len = new TextEncoder().encode(JSON.stringify({ messages: [] })).byteLength;
+                queueMicrotask(() => { body.microtask = "ran"; });
+                body.ok = true;
+                return body;
+            }
+        "#;
+        let entry = write_plugin(root.path(), "web-globals", source);
+        let (_db, runtime) = runtime_with(&root.path().join("data"), &entry, source);
+        runtime.reload().await;
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        match outcome {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["ok"], true, "{value}");
+                assert_eq!(value["has_fetch"], "undefined");
+                assert_eq!(value["has_url"], "undefined");
+                assert_eq!(value["has_set_timeout"], "undefined");
+                assert_eq!(value["has_buffer"], "undefined");
+                assert_eq!(value["encoded_len"], 15);
+                assert_eq!(value["microtask"], "ran");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let states = runtime.states();
+        assert_eq!(states[0].failures, 0, "{:?}", states[0].last_error);
+    }
+
+    #[tokio::test]
+    async fn unsafe_integers_survive_the_javascript_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onRequest(body) {
+                body.touched = true;
+                if (body.mode === "edit") body.id = 42;
+                return body;
+            }
+            export function onProvider(body) {
+                body.messages.unshift({ role: "user", content: "prepended" });
+                body.touched = true;
+                return body;
+            }
+        "#;
+        let entry = write_plugin(root.path(), "bigints", source);
+        let (_db, runtime) = runtime_with(&root.path().join("data"), &entry, source);
+        runtime.reload().await;
+
+        let input = br#"{"mode":"keep","id":9007199254740993,"neg":-9007199254740993,"u64":18446744073709551615,"huge":1000000000000000000001,"pair":[9007199254740992,9007199254740993],"messages":[{"role":"assistant","input":{"order_id":9007199254740993}}]}"#;
+        let outcome = runtime
+            .run_on_request(input, &info(), &MiddlewareState::new())
+            .await;
+        let RequestOutcome::Continue(body) = outcome else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        let text = String::from_utf8(body).unwrap();
+        for literal in [
+            r#""id":9007199254740993"#,
+            r#""neg":-9007199254740993"#,
+            r#""u64":18446744073709551615"#,
+            r#""huge":1000000000000000000001"#,
+            r#""pair":[9007199254740992,9007199254740993]"#,
+            r#""order_id":9007199254740993"#,
+            r#""touched":true"#,
+        ] {
+            assert!(text.contains(literal), "missing {literal} in {text}");
+        }
+
+        // An intentional JS edit to a field is kept as JS wrote it.
+        let edit_input = br#"{"mode":"edit","id":9007199254740993,"u64":18446744073709551615}"#;
+        let outcome = runtime
+            .run_on_request(edit_input, &info(), &MiddlewareState::new())
+            .await;
+        let RequestOutcome::Continue(body) = outcome else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains(r#""id":42"#), "{text}");
+        assert!(text.contains(r#""u64":18446744073709551615"#), "{text}");
+
+        // Prepending to an array in onProvider still restores the shifted literal.
+        let outcome = runtime
+            .run_on_request(
+                br#"{"model":"m","messages":[{"role":"assistant","input":{"order_id":9007199254740993}}]}"#,
+                &info(),
+                &MiddlewareState::new(),
+            )
+            .await;
+        let RequestOutcome::Continue(body) = outcome else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        let rewritten = runtime
+            .run_on_provider(
+                &body,
+                &info(),
+                &ProviderTarget::default(),
+                &MiddlewareState::new(),
+            )
+            .await;
+        let text = String::from_utf8(rewritten).unwrap();
+        assert!(
+            text.contains(r#""role":"user","content":"prepended""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""order_id":9007199254740993"#), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_middleware_sits_out_the_rest_of_the_request() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onRequest(body) {
+                if (body.spin) { while (true) {} }
+                body.on_request = true;
+                return body;
+            }
+            export function onProvider(body, ctx) {
+                body.provider = ctx.provider.id;
+                return body;
+            }
+            export function onAccount() { return { skip: true }; }
+            export function onResponse(body) { body.response = true; return body; }
+            export function onEvent(data) { data.event = true; return data; }
+        "#;
+        let entry = write_plugin(root.path(), "sits-out", source);
+        let runtime = runtime_with_limits(
+            &root.path().join("data"),
+            &entry,
+            source,
+            HookLimits {
+                request: Duration::from_millis(50),
+                response: Duration::from_millis(50),
+                event: Duration::from_millis(50),
+            },
+        );
+        runtime.reload().await;
+
+        let state = MiddlewareState::new();
+        let started = Instant::now();
+        let outcome = runtime
+            .run_on_request(br#"{"spin":true,"model":"m"}"#, &info(), &state)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            outcome,
+            RequestOutcome::Continue(br#"{"spin":true,"model":"m"}"#.to_vec())
+        );
+
+        let provider_body = runtime
+            .run_on_provider(
+                br#"{"model":"m"}"#,
+                &info(),
+                &ProviderTarget {
+                    id: "p".to_string(),
+                    ..ProviderTarget::default()
+                },
+                &state,
+            )
+            .await;
+        assert_eq!(
+            String::from_utf8(provider_body).unwrap(),
+            r#"{"model":"m"}"#
+        );
+        assert_eq!(
+            runtime
+                .run_on_account(&info(), &account_candidate(), &state)
+                .await,
+            AccountOutcome::Use
+        );
+        let response_body = runtime
+            .run_on_response(br#"{"ok":true}"#, &info(), 200, &state)
+            .await;
+        assert_eq!(String::from_utf8(response_body).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(
+            runtime
+                .run_on_event("message", br#"{"a":1}"#, &info(), &state)
+                .await,
+            EventOutcome::Keep
+        );
+        let session = runtime
+            .open_event_session(&info(), &state)
+            .await
+            .expect("event session");
+        assert_eq!(
+            session.run_frame("message", br#"{"a":1}"#).await,
+            EventOutcome::Keep
+        );
+
+        // A different request starts with a clean sit-out set; the worker
+        // recovers after the timeout and runs every hook again.
+        let fresh = MiddlewareState::new();
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &fresh)
+            .await;
+        let RequestOutcome::Continue(body) = outcome else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        let value: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["on_request"], true);
+        let provider_body = runtime
+            .run_on_provider(
+                br#"{"model":"m"}"#,
+                &info(),
+                &ProviderTarget {
+                    id: "p".to_string(),
+                    ..ProviderTarget::default()
+                },
+                &fresh,
+            )
+            .await;
+        let value: JsonValue = serde_json::from_slice(&provider_body).unwrap();
+        assert_eq!(value["provider"], "p");
+        assert_eq!(
+            runtime
+                .run_on_account(&info(), &account_candidate(), &fresh)
+                .await,
+            AccountOutcome::Skip {
+                by: "Demo".to_string()
+            }
+        );
+        let response_body = runtime
+            .run_on_response(br#"{}"#, &info(), 200, &fresh)
+            .await;
+        let value: JsonValue = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(value["response"], true);
+        match runtime
+            .run_on_event("message", br#"{"a":1}"#, &info(), &fresh)
+            .await
+        {
+            EventOutcome::Replace(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["event"], true);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_timeout_sits_out_later_response_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onRequest(body) { body.req = true; return body; }
+            export function onProvider() { while (true) {} }
+            export function onResponse(body) { body.resp = true; return body; }
+        "#;
+        let entry = write_plugin(root.path(), "provider-spin", source);
+        let runtime = runtime_with_limits(
+            &root.path().join("data"),
+            &entry,
+            source,
+            HookLimits {
+                request: Duration::from_millis(50),
+                response: Duration::from_millis(50),
+                event: Duration::from_millis(50),
+            },
+        );
+        runtime.reload().await;
+
+        let state = MiddlewareState::new();
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &state)
+            .await;
+        assert!(matches!(outcome, RequestOutcome::Continue(_)));
+        let started = Instant::now();
+        let provider_body = runtime
+            .run_on_provider(
+                br#"{"model":"m"}"#,
+                &info(),
+                &ProviderTarget::default(),
+                &state,
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            String::from_utf8(provider_body).unwrap(),
+            r#"{"model":"m"}"#
+        );
+        let response_body = runtime
+            .run_on_response(br#"{"ok":true}"#, &info(), 200, &state)
+            .await;
+        assert_eq!(String::from_utf8(response_body).unwrap(), r#"{"ok":true}"#);
+
+        // Without a prior timeout in this request, onResponse still runs.
+        let fresh = MiddlewareState::new();
+        let response_body = runtime
+            .run_on_response(br#"{}"#, &info(), 200, &fresh)
+            .await;
+        let value: JsonValue = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(value["resp"], true);
+    }
+
+    #[tokio::test]
+    async fn on_provider_null_or_reject_keeps_the_body_and_reports_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export function onProvider(body, ctx) {
+                if (body.mode === "null") return null;
+                if (body.mode === "reject") {
+                    ctx.reject(418, "nope");
+                    ctx.setHeader("x-should-not-apply", "1");
+                    body.changed = true;
+                    return body;
+                }
+                body.provider = ctx.provider.id;
+                body.account = ctx.provider.account;
+                body.origin = ctx.provider.origin || "none";
+                return body;
+            }
+        "#;
+        let entry = write_plugin(root.path(), "provider-target", source);
+        let (_db, runtime) = runtime_with(&root.path().join("data"), &entry, source);
+        runtime.reload().await;
+        let target = ProviderTarget {
+            id: "provider-p".to_string(),
+            name: "Provider P".to_string(),
+            account: "acc".to_string(),
+            model: "m".to_string(),
+            origin: Some("https://api.example.com:8443".to_string()),
+        };
+
+        let outcome = runtime
+            .run_on_provider(
+                br#"{"mode":"null","model":"m"}"#,
+                &info(),
+                &target,
+                &MiddlewareState::new(),
+            )
+            .await;
+        assert_eq!(
+            String::from_utf8(outcome).unwrap(),
+            r#"{"mode":"null","model":"m"}"#
+        );
+
+        let (outcome, mutations) = runtime
+            .run_on_provider_with_headers(
+                br#"{"mode":"reject","model":"m"}"#,
+                &info(),
+                &target,
+                &MiddlewareState::new(),
+            )
+            .await;
+        assert_eq!(
+            String::from_utf8(outcome).unwrap(),
+            r#"{"mode":"reject","model":"m"}"#
+        );
+        assert!(mutations.is_empty());
+        assert_eq!(runtime.states()[0].failures, 2);
+
+        let outcome = runtime
+            .run_on_provider(
+                br#"{"model":"m"}"#,
+                &info(),
+                &target,
+                &MiddlewareState::new(),
+            )
+            .await;
+        let value: JsonValue = serde_json::from_slice(&outcome).unwrap();
+        assert_eq!(value["provider"], "provider-p");
+        assert_eq!(value["account"], "acc");
+        assert_eq!(value["origin"], "https://api.example.com:8443");
+    }
+
+    #[test]
+    fn provider_target_serializes_origin_only_when_present() {
+        let value = serde_json::to_value(ProviderTarget::default()).unwrap();
+        assert!(value.get("origin").is_none());
+        let value = serde_json::to_value(ProviderTarget {
+            id: "p".to_string(),
+            origin: Some("https://api.example.com".to_string()),
+            ..ProviderTarget::default()
+        })
+        .unwrap();
+        assert_eq!(value["origin"], "https://api.example.com");
     }
 }

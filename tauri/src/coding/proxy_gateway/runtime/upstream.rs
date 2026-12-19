@@ -6247,9 +6247,10 @@ pub(super) fn set_model_router_test_sender(sender: Option<ModelRouterTestSender>
 /// Build the middleware request context shared by every hook.
 ///
 /// `protocol` is the dialect the current hook stage speaks: the client's
-/// source protocol for `onRequest` / `onEvent` / `onResponse`. `onProvider`
-/// runs on the already-converted upstream body, so it passes the provider's
-/// target protocol through [`middleware_request_info_for_protocol`].
+/// source protocol for `onRequest`, `onProvider`, `onEvent` and `onResponse`.
+/// Only `onAccount`, which runs per outbound account candidate rather than on
+/// a body, passes the provider's target protocol through
+/// [`middleware_request_info_for_protocol`].
 fn middleware_request_info(
     request: &DebugHttpRequest,
     route: &GatewayRoute,
@@ -7496,6 +7497,25 @@ fn middleware_protocol_name(protocol: AiProtocol) -> String {
         AiProtocol::GeminiNative => "gemini",
     }
     .to_string()
+}
+
+/// The `scheme://host[:port]` a middleware sees for this provider try
+/// (`gwmw.To.Origin`, Magpie's `Provider.UpstreamOrigin`): derived from the
+/// actual resolved upstream URL with no userinfo, path, query or fragment.
+/// `None` when the URL is not an http(s) URL with a host.
+fn upstream_url_origin(url: &reqwest::Url) -> Option<String> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 fn middleware_reject_response(
@@ -9382,53 +9402,27 @@ async fn send_upstream_request(
             GatewayFailureKind::RequestSchema,
         )
     })?;
-    let prepared_upstream_body = build_upstream_body_for_provider(
-        request,
-        requested_model,
-        upstream_model_id,
-        false,
-        cache_injection_enabled,
-        route.cli_key,
-        source_protocol,
-        provider.target_protocol,
+    // Resolve the destination before `onProvider` runs so the hook can see
+    // the provider's origin (`scheme://host[:port]`); the body it rewrites is
+    // then converted (or forwarded as-is) for this provider.
+    let target_streaming =
+        !aux_shaping && (request_declares_streaming(request) || route_declares_streaming(route));
+    let forwarded_path = upstream_forwarded_path(
+        route,
+        provider,
         conversion_route,
-        Some(&provider.meta),
-        Some(context),
-        Some(provider),
-        route_declares_streaming(route),
-        compact_compat,
-        remote_compaction,
-    )?;
-    let mut upstream_body = prepared_upstream_body.body;
-    if aux_shaping {
-        upstream_body = force_aux_non_streaming_body(upstream_body);
-    }
-    let conversion_context = prepared_upstream_body.conversion_context;
-    let lossy_warnings = prepared_upstream_body.lossy_warnings;
-    let pipeline = prepared_upstream_body.pipeline;
-    let pipeline_context = prepared_upstream_body.pipeline_context;
-    let xai_namespace_restore_map = prepared_upstream_body.xai_namespace_restore_map;
-    let observations = prepared_upstream_body.observations;
-    if should_filter_known_invalid_responses_ciphers(
-        responses_encrypted_content_rectifier_enabled,
-        provider.target_protocol,
-        compact_compat,
-    ) {
-        strip_known_invalid_responses_ciphers(context, provider, &mut upstream_body)?;
-    }
-    if let Some(rejection) = &force_strip_responses_opaque_state {
-        if let Some(rectified) =
-            build_responses_encrypted_content_rectified_body(&upstream_body, rejection)?
-        {
-            upstream_body = rectified;
-        }
-    }
-    // Custom-channel body overlays run on the final converted body, before
-    // privacy preparation, logging and header construction, so what is sent
-    // (and what the request detail reports as `upstream_request_body`) matches.
-    if provider.meta.transform_options.is_some() || provider.meta.body_overrides.is_some() {
-        apply_custom_channel_body_overlays(provider, &mut upstream_body)?;
-    }
+        upstream_model_id,
+        target_streaming,
+    );
+    let upstream_url = build_provider_target_url(
+        provider,
+        forwarded_path.as_ref(),
+        route.query.as_deref(),
+        conversion_route,
+        target_streaming,
+        upstream_model_id,
+    )
+    .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::GatewayParse))?;
     // An `onAccount` middleware may pass the selected account over before
     // anything is sent. The next candidate keeps the router's rotation and
     // cooldown state. If every candidate is vetoed the request must fail (or
@@ -9490,32 +9484,90 @@ async fn send_upstream_request(
         &provider.name,
         upstream_model_id,
     );
-    let pre_on_provider_body = upstream_body.clone();
+    // `onProvider` runs once per provider try on the client-native body the
+    // request arrived with (Magpie's `Tried`), before conversion to the
+    // provider's target protocol. Each try starts again from `request.body`,
+    // so a rewrite for one candidate never leaks into the next.
     let mut provider_header_mutations = HeaderMutations::default();
+    let mut provider_native_body: Option<Vec<u8>> = None;
     if let Some(middleware) = context.middleware() {
         if middleware.has_provider_hooks() {
-            // `onProvider` runs on the already-converted upstream body, so the
-            // stage protocol is the provider's target protocol, not the
-            // client's.
-            let info = middleware_request_info_for_protocol(
-                request,
-                route,
-                Some(provider.target_protocol),
-                source_protocol,
-            );
+            let info = middleware_request_info(request, route, source_protocol);
             let target = ProviderTarget {
                 id: provider.id.clone(),
                 name: provider.name.clone(),
                 account: plugin_account.clone().unwrap_or_default(),
                 model: upstream_model_id.to_string(),
+                origin: upstream_url_origin(&upstream_url),
             };
             let (next_body, mutations) = middleware
-                .run_on_provider_with_headers(&upstream_body, &info, &target, middleware_state)
+                .run_on_provider_with_headers(&request.body, &info, &target, middleware_state)
                 .await;
-            upstream_body = next_body;
             provider_header_mutations = mutations;
+            provider_native_body = Some(next_body);
         }
     }
+    let effective_request_storage;
+    let effective_request: &DebugHttpRequest = if let Some(body) = provider_native_body {
+        effective_request_storage = DebugHttpRequest {
+            id: request.id,
+            method: request.method.clone(),
+            path: request.path.clone(),
+            headers: request.headers.clone(),
+            body,
+        };
+        &effective_request_storage
+    } else {
+        request
+    };
+    let prepared_upstream_body = build_upstream_body_for_provider(
+        effective_request,
+        requested_model,
+        upstream_model_id,
+        false,
+        cache_injection_enabled,
+        route.cli_key,
+        source_protocol,
+        provider.target_protocol,
+        conversion_route,
+        Some(&provider.meta),
+        Some(context),
+        Some(provider),
+        route_declares_streaming(route),
+        compact_compat,
+        remote_compaction,
+    )?;
+    let mut upstream_body = prepared_upstream_body.body;
+    if aux_shaping {
+        upstream_body = force_aux_non_streaming_body(upstream_body);
+    }
+    let conversion_context = prepared_upstream_body.conversion_context;
+    let lossy_warnings = prepared_upstream_body.lossy_warnings;
+    let pipeline = prepared_upstream_body.pipeline;
+    let pipeline_context = prepared_upstream_body.pipeline_context;
+    let xai_namespace_restore_map = prepared_upstream_body.xai_namespace_restore_map;
+    let observations = prepared_upstream_body.observations;
+    if should_filter_known_invalid_responses_ciphers(
+        responses_encrypted_content_rectifier_enabled,
+        provider.target_protocol,
+        compact_compat,
+    ) {
+        strip_known_invalid_responses_ciphers(context, provider, &mut upstream_body)?;
+    }
+    if let Some(rejection) = &force_strip_responses_opaque_state {
+        if let Some(rectified) =
+            build_responses_encrypted_content_rectified_body(&upstream_body, rejection)?
+        {
+            upstream_body = rectified;
+        }
+    }
+    // Custom-channel body overlays run on the final converted body, before
+    // privacy preparation, logging and header construction, so what is sent
+    // (and what the request detail reports as `upstream_request_body`) matches.
+    if provider.meta.transform_options.is_some() || provider.meta.body_overrides.is_some() {
+        apply_custom_channel_body_overlays(provider, &mut upstream_body)?;
+    }
+    let converted_upstream_body = upstream_body.clone();
     if let Some(privacy) = privacy {
         upstream_body = privacy
             .prepare(&upstream_body, &provider.id)
@@ -9525,8 +9577,6 @@ async fn send_upstream_request(
             })?;
     }
     let upstream_body_snapshot = upstream_body.clone();
-    let target_streaming =
-        !aux_shaping && (request_declares_streaming(request) || route_declares_streaming(route));
     // Streaming must not use a total Client::timeout that covers the whole SSE body.
     let client = if target_streaming {
         http_client::client_streaming_with_proxy_selection(db, provider.meta.proxy.as_ref()).await
@@ -9559,38 +9609,16 @@ async fn send_upstream_request(
         )?;
     // Request-scoped `onRequest` header edits apply to every attempt; this
     // attempt's `onProvider` edits are layered on top and never reach another
-    // failover attempt.
+    // failover attempt. Rectifier retries reuse these headers because they
+    // belong to the same provider try, which runs `onProvider` only once.
     let mut headers = headers_with_middleware_mutations(
         &base_headers,
         middleware_state,
         provider_header_mutations.clone(),
     );
-    // A rectifier retry that never re-runs `onProvider` must not inherit the
-    // first attempt's provider header patch.
-    let request_scoped_headers = headers_with_middleware_mutations(
-        &base_headers,
-        middleware_state,
-        HeaderMutations::default(),
-    );
     if aux_shaping {
         force_aux_non_streaming_headers(&mut headers);
     }
-    let forwarded_path = upstream_forwarded_path(
-        route,
-        provider,
-        conversion_route,
-        upstream_model_id,
-        target_streaming,
-    );
-    let upstream_url = build_provider_target_url(
-        provider,
-        forwarded_path.as_ref(),
-        route.query.as_deref(),
-        conversion_route,
-        target_streaming,
-        upstream_model_id,
-    )
-    .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::GatewayParse))?;
 
     if let Err(message) = ensure_not_self_loopback(&upstream_url, context.listen_addr()).await {
         return Err(GatewayForwardError::new(
@@ -9932,7 +9960,7 @@ async fn send_upstream_request(
                 .remember_native_compaction_rejection(provider_config_identity(provider));
         }
         let retried = build_retry_upstream_body(
-            request,
+            effective_request,
             requested_model,
             upstream_model_id,
             false,
@@ -9947,7 +9975,7 @@ async fn send_upstream_request(
             route_declares_streaming(route),
             compact_compat,
             RemoteCompactionCompat::Fallback,
-            &pre_on_provider_body,
+            &converted_upstream_body,
         )?;
         // Unreachable for a v2 turn — the trigger is always rewritten — but a
         // retry that would resend the same request is not a retry.
@@ -9963,29 +9991,7 @@ async fn send_upstream_request(
                 upstream_response_body_bytes,
             });
         };
-        let mut retried_body = retried.body;
-        let mut retried_header_mutations = HeaderMutations::default();
-        if let Some(middleware) = context.middleware() {
-            if middleware.has_provider_hooks() {
-                let info = middleware_request_info_for_protocol(
-                    request,
-                    route,
-                    Some(provider.target_protocol),
-                    source_protocol,
-                );
-                let target = ProviderTarget {
-                    id: provider.id.clone(),
-                    name: provider.name.clone(),
-                    account: plugin_account.clone().unwrap_or_default(),
-                    model: upstream_model_id.to_string(),
-                };
-                let (next_body, mutations) = middleware
-                    .run_on_provider_with_headers(&retried_body, &info, &target, middleware_state)
-                    .await;
-                retried_body = next_body;
-                retried_header_mutations = mutations;
-            }
-        }
+        let retried_body = retried.body;
         let retried_body = match privacy {
             Some(privacy) => privacy
                 .prepare(&retried_body, &provider.id)
@@ -9995,11 +10001,7 @@ async fn send_upstream_request(
                 })?,
             None => retried_body,
         };
-        let retried_headers = headers_with_middleware_mutations(
-            &base_headers,
-            middleware_state,
-            retried_header_mutations,
-        );
+        let retried_headers = headers.clone();
         let (response, captured_attempt) = send_retry_attempt(
             context,
             provider,
@@ -10248,7 +10250,7 @@ async fn send_upstream_request(
                     let rectified_body =
                         prepare_rectified_retry_body(privacy, &provider.id, rectified_body)?;
                     let retry = RectifiedRetryBody {
-                        headers: &request_scoped_headers,
+                        headers: &headers,
                         body: rectified_body,
                         conversion_context: Some(conversion_context.clone()),
                         lossy_warnings: lossy_warnings.clone(),
@@ -10300,7 +10302,7 @@ async fn send_upstream_request(
             };
             if thinking_signature_rejection {
                 if let Some(rectified) = build_retry_upstream_body(
-                    request,
+                    effective_request,
                     requested_model,
                     upstream_model_id,
                     true,
@@ -10315,39 +10317,12 @@ async fn send_upstream_request(
                     route_declares_streaming(route),
                     compact_compat,
                     remote_compaction,
-                    &pre_on_provider_body,
+                    &converted_upstream_body,
                 )? {
-                    let mut rectified_body = rectified.body;
-                    let mut rectified_header_mutations = HeaderMutations::default();
-                    if let Some(middleware) = context.middleware() {
-                        if middleware.has_provider_hooks() {
-                            let info = middleware_request_info_for_protocol(
-                                request,
-                                route,
-                                Some(provider.target_protocol),
-                                source_protocol,
-                            );
-                            let target = ProviderTarget {
-                                id: provider.id.clone(),
-                                name: provider.name.clone(),
-                                account: plugin_account.clone().unwrap_or_default(),
-                                model: upstream_model_id.to_string(),
-                            };
-                            let (next_body, mutations) = middleware
-                                .run_on_provider_with_headers(
-                                    &rectified_body,
-                                    &info,
-                                    &target,
-                                    middleware_state,
-                                )
-                                .await;
-                            rectified_body = next_body;
-                            rectified_header_mutations = mutations;
-                        }
-                    }
-                    let rectified_body = match privacy {
-                        Some(privacy) => {
-                            privacy
+                    let rectified_body = rectified.body;
+                    let rectified_body =
+                        match privacy {
+                            Some(privacy) => privacy
                                 .prepare(&rectified_body, &provider.id)
                                 .map_err(|message| {
                                     privacy.fail();
@@ -10355,15 +10330,10 @@ async fn send_upstream_request(
                                         message,
                                         GatewayFailureKind::RequestSchema,
                                     )
-                                })?
-                        }
-                        None => rectified_body,
-                    };
-                    let rectified_headers = headers_with_middleware_mutations(
-                        &base_headers,
-                        middleware_state,
-                        rectified_header_mutations,
-                    );
+                                })?,
+                            None => rectified_body,
+                        };
+                    let rectified_headers = headers.clone();
                     let retry = RectifiedRetryBody {
                         headers: &rectified_headers,
                         body: rectified_body,
@@ -10397,7 +10367,7 @@ async fn send_upstream_request(
                 };
             if let Some(rectified_body) = rectified_body {
                 let retry = RectifiedRetryBody {
-                    headers: &request_scoped_headers,
+                    headers: &headers,
                     body: rectified_body,
                     conversion_context: Some(conversion_context.clone()),
                     lossy_warnings: lossy_warnings.clone(),
@@ -10418,7 +10388,7 @@ async fn send_upstream_request(
                 build_unsupported_media_rectified_body(&upstream_body_snapshot)?
             {
                 let retry = RectifiedRetryBody {
-                    headers: &request_scoped_headers,
+                    headers: &headers,
                     body: rectified_body,
                     conversion_context: Some(conversion_context.clone()),
                     lossy_warnings: lossy_warnings.clone(),
@@ -10441,7 +10411,7 @@ async fn send_upstream_request(
                 build_compaction_tool_choice_retry_body(&upstream_body_snapshot)?
             {
                 let retry = RectifiedRetryBody {
-                    headers: &request_scoped_headers,
+                    headers: &headers,
                     body: rectified_body,
                     conversion_context: Some(conversion_context.clone()),
                     lossy_warnings: lossy_warnings.clone(),
@@ -10464,7 +10434,7 @@ async fn send_upstream_request(
                     strip_optional_sampling_param(&upstream_body_snapshot, rejected_param)
                 {
                     let retry = RectifiedRetryBody {
-                        headers: &request_scoped_headers,
+                        headers: &headers,
                         body: rectified_body,
                         conversion_context: Some(conversion_context.clone()),
                         lossy_warnings: lossy_warnings.clone(),
@@ -10602,7 +10572,7 @@ async fn send_upstream_request(
                 let rectified_body =
                     prepare_rectified_retry_body(privacy, &provider.id, rectified_body)?;
                 let retry = RectifiedRetryBody {
-                    headers: &request_scoped_headers,
+                    headers: &headers,
                     body: rectified_body,
                     conversion_context: Some(conversion_context.clone()),
                     lossy_warnings: lossy_warnings.clone(),

@@ -1031,6 +1031,19 @@ restore map 是 provider-specific request-local runtime 状态，随 `PreparedUp
 
 transformer 只应该表达协议之间可互通的公共语义；provider adapter 负责让“最终目标供应商”接受这份 payload。
 
+### 14.8 插件中间件运行时与协议转换的时序（Magpie 对齐）
+
+rquickjs 插件中间件（`tauri/src/plugins/middleware_rt/`）的钩子执行点与 Magpie 对齐，和协议转换的先后关系如下：
+
+- `onRequest`：在客户端原生协议 body 上运行，早于任何转换；可改写 body、调用 `ctx.reject`、编辑 header。
+- `onAccount`：在每个出站账号候选发送前询问；`account.kind` 是渠道/订阅类型标识（插件 provider id，如 `claude`/`codex`），不是调用方 CLI，调用方身份在 `ctx.agent`。
+- `onProvider`：**每次候选供应商尝试在协议转换之前运行一次**（对应 Magpie 的 `gwmw.Tried`），输入是 `onRequest` 留下的客户端原生协议 body（不是已转换的目标协议 body）；`ctx.protocol` / `ctx.sourceProtocol` 是客户端协议。`ctx.provider` 为 `{ id, name, account, model, origin }`，其中 `origin` 是从本次实际选中的上游 URL 提取的 `scheme://host[:port]`（不含 userinfo/path/query/fragment，非 http(s) 或仅占位传输时省略）。每个候选都从 `onRequest` 的结果重新开始，不继承上一个候选的改写；`onProvider` 返回 `null`、调用 `ctx.reject`、抛错或超时都按无效处理并保留原 body（fail-open）。该钩子的 header 编辑只作用于本次候选尝试（含同一尝试内的整流重试）。改写后的原生 body 再进入 `build_upstream_body_for_provider`、provider pipeline/兼容整形与协议转换，或同协议直通发往上游。
+- `onEvent` / `onResponse`：在响应回转后的客户端可见 body/frame 上运行。
+- 整流重试（如 thinking signature、remote compaction fallback 等）使用已应用 `onProvider` 的原生请求重算转换结果，并与本次尝试实际转换出的基线比较；渲染后的 `upstream_request_body` 与发送内容一致。
+- 时限与宽容错：`onRequest`/`onProvider`/`onAccount` 15 s、`onResponse` 5 s、`onEvent` 1 s、`onUsage` 1 s、模块加载 15 s；超时后该中间件在本请求内 sit-out（不再参与后续钩子），`onEvent` 普通单帧异常只跳过该帧。失败除非 `ctx.reject` 均 fail-open。`console.*` 每分钟 60 行、单行截断至 2000 字符。
+- 沙箱全局对象：注入 `TextEncoder`、`TextDecoder`、`btoa`/`atob`、`structuredClone`、`queueMicrotask`；不注入 `fetch`/`URL`/`setTimeout`/`Buffer`。
+- 大整数保护：JS `JSON.parse`/`stringify` 往返会丢失超过 `±(2^53-1)` 的整数精度；运行前扫描原始 JSON 文本中的超安全范围整数字面量，运行后在未修改字段（含数组位移）恢复原字面量，显式编辑仍保留 JS 结果（移植自 Magpie `internal/middleware/bigint.go`）。
+
 ## 15. 有损转换策略
 
 检测函数在 `transformer/shared/lossy.rs`：
@@ -1154,6 +1167,7 @@ single/failover 接管写入的 `supports_websockets` 描述本机网关能力�
 | `tauri/src/coding/proxy_gateway/runtime/routes.rs` | CLI 路由匹配、forwarded path、基础 URL 拼接 |
 | `tauri/src/coding/proxy_gateway/runtime/providers.rs` | provider 读取、target protocol、auth strategy、model mapping |
 | `tauri/src/coding/proxy_gateway/runtime/middleware.rs` | request-scoped middleware context 和 middleware 实现 |
+| `tauri/src/plugins/middleware_rt/` | rquickjs 插件中间件运行时：钩子时限/sit-out、Web 全局对象（`builtins.rs`）、大整数保护（`bigint.rs`）、`onProvider`/`onAccount` 契约（§14.8） |
 | `tauri/src/coding/proxy_gateway/runtime/pipeline.rs` | middleware pipeline 与 executor customizer 骨架 |
 | `tauri/src/coding/proxy_gateway/runtime/compat/provider_kind.rs` | providerType alias（`_`→`-` 归一化）、target protocol guard 与 `ProviderBodyCompat` 分类 |
 | `tauri/src/coding/proxy_gateway/runtime/compat/codex_responses.rs` | 第三方原生 Responses 直通请求历史修复：Codex 私有字段清理、孤儿工具输出降级/延迟、批次内通知与助手消息重排、历史参数去重，以及迟到工具参数/身份 SSE 补全 |
