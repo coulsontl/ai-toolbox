@@ -407,6 +407,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_account_sign_out,
         commands::plugins_account_check,
         commands::plugins_account_usage,
+        commands::plugins_account_usage_with_options,
+        commands::plugins_run_account_action,
         commands::plugins_account_checkin,
         commands::plugins_account_set_auto_checkin,
         commands::plugins_set_provider_auto_checkin,

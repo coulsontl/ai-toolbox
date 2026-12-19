@@ -55,6 +55,10 @@ const RESPONSE_LIMIT: Duration = Duration::from_secs(5);
 const EVENT_LIMIT: Duration = Duration::from_secs(1);
 const USAGE_LIMIT: Duration = Duration::from_secs(1);
 const LOAD_LIMIT: Duration = Duration::from_secs(15);
+/// How long one routing strategy may take, waiting for its worker included.
+/// A strategy that throws, runs out of time or does not return a permutation of
+/// its seats fails open to the listed order (Magpie `strategyLimit`).
+pub const STRATEGY_LIMIT: Duration = Duration::from_secs(5);
 const USAGE_QUEUE_CAPACITY: usize = 1024;
 
 /// Per-hook time limits. Tests shrink them so timeout and sit-out behaviour
@@ -64,6 +68,7 @@ struct HookLimits {
     request: Duration,
     response: Duration,
     event: Duration,
+    strategy: Duration,
 }
 
 impl Default for HookLimits {
@@ -72,6 +77,7 @@ impl Default for HookLimits {
             request: REQUEST_LIMIT,
             response: RESPONSE_LIMIT,
             event: EVENT_LIMIT,
+            strategy: STRATEGY_LIMIT,
         }
     }
 }
@@ -611,6 +617,8 @@ type WatchedFile = (PathBuf, Option<SystemTime>, u64);
 #[derive(Debug)]
 struct DiscoveredModule {
     hooks: HookSet,
+    /// Validated routing strategy names exported by the module, sorted.
+    strategies: Vec<String>,
     sources: ModuleSources,
     watched_files: Vec<WatchedFile>,
 }
@@ -760,10 +768,53 @@ impl HookPool {
     }
 }
 
+/// One seat a routing strategy orders, matching Magpie's `routes.Seat` JSON.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategySeat {
+    pub key: String,
+    pub account: bool,
+    pub known: bool,
+    pub learns: bool,
+    pub used: f64,
+    /// When the seat's windows renew, in Unix milliseconds.
+    pub soon: Vec<i64>,
+    pub pace: f64,
+    pub weight: i32,
+    pub resting: bool,
+    pub tokens: f64,
+}
+
+/// One strategy a gateway module exports, as a router's strategy picker lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiddlewareStrategyInfo {
+    /// Full routing key `<short plugin name>/<strategy name>`.
+    pub id: String,
+    /// The strategy's own name inside the module.
+    pub name: String,
+    /// The plugin's short routing prefix.
+    pub plugin: String,
+    pub plugin_id: String,
+}
+
+struct StrategyJob {
+    strategy: String,
+    pool_json: String,
+    seats_json: String,
+    options_json: String,
+    limit: Duration,
+    respond: std::sync::mpsc::Sender<Result<String, String>>,
+}
+
 struct LoadedMiddleware {
     plugin_id: String,
     spec: String,
     name: String,
+    /// Sanitized short plugin name used as the `<short>/<name>` routing prefix.
+    strategy_prefix: String,
+    /// Routing strategy names the module exports (sorted).
+    strategies: Vec<String>,
     entry: PathBuf,
     root: PathBuf,
     options: JsonValue,
@@ -774,6 +825,8 @@ struct LoadedMiddleware {
     hook_pool: HookPool,
     /// Dedicated `onUsage` queue; `None` when the module has no `onUsage`.
     usage_tx: Option<mpsc::Sender<String>>,
+    /// Dedicated routing-strategy queue; `None` when the module exports none.
+    strategy_tx: Option<StdMutex<std::sync::mpsc::SyncSender<StrategyJob>>>,
     console_throttle: Arc<ConsoleThrottle>,
     log_sink: Option<MiddlewareLogSink>,
     /// The channel-free snapshot its worker threads own.
@@ -781,6 +834,18 @@ struct LoadedMiddleware {
 }
 
 impl LoadedMiddleware {
+    /// Full routing key for one of the module's strategies.
+    fn strategy_id(&self, name: &str) -> String {
+        format!("{}/{name}", self.strategy_prefix)
+    }
+
+    /// Whether this module serves `strategy_key`.
+    fn has_strategy(&self, strategy_key: &str) -> bool {
+        self.strategies
+            .iter()
+            .any(|name| self.strategy_id(name) == strategy_key)
+    }
+
     /// Whether any source file changed since it was loaded (or vanished).
     fn files_changed(&self) -> bool {
         self.watched_files
@@ -792,6 +857,155 @@ impl LoadedMiddleware {
                 Err(_) => true,
             })
     }
+
+    /// Ask one of this module's strategies for an order of `seats`.
+    ///
+    /// A passed `Null` options value means the module's configured plugin
+    /// options, the same object every hook receives. The returned order is
+    /// checked to be a permutation of `seats`; any failure is recorded on the
+    /// module's stats and returned so the caller can fail open.
+    fn run_strategy(
+        &self,
+        strategy_key: &str,
+        pool_info: &str,
+        seats: &[StrategySeat],
+        options: &JsonValue,
+        limit: Duration,
+    ) -> Result<Vec<usize>, String> {
+        let Some(strategy_name) = self
+            .strategies
+            .iter()
+            .find(|name| self.strategy_id(name) == strategy_key)
+        else {
+            return Err(format!(
+                "Middleware strategy '{strategy_key}' is not exported by '{}'",
+                self.name
+            ));
+        };
+        let Some(sender) = self.strategy_tx.as_ref() else {
+            return Err(format!(
+                "Middleware strategy '{strategy_key}' has no worker"
+            ));
+        };
+        let effective_options = if options.is_null() {
+            &self.options
+        } else {
+            options
+        };
+        let pool_json = serde_json::to_string(pool_info)
+            .map_err(|error| format!("Failed to encode strategy pool: {error}"))?;
+        let seats_json = serde_json::to_string(seats)
+            .map_err(|error| format!("Failed to encode strategy seats: {error}"))?;
+        let options_json = serde_json::to_string(effective_options)
+            .map_err(|error| format!("Failed to encode strategy options: {error}"))?;
+
+        let started = Instant::now();
+        let (respond, response) = std::sync::mpsc::channel();
+        let job = StrategyJob {
+            strategy: strategy_name.clone(),
+            pool_json,
+            seats_json,
+            options_json,
+            limit,
+            respond,
+        };
+        let send_result = {
+            let sender = sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sender.try_send(job)
+        };
+        let outcome = match send_result {
+            Ok(()) => match response.recv_timeout(limit) {
+                Ok(Ok(raw_order)) => parse_strategy_order(&raw_order, seats),
+                Ok(Err(message)) => Err(message),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                    "strategy '{strategy_key}' exceeded its {} ms time limit",
+                    limit.as_millis()
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+                    "strategy '{strategy_key}' worker stopped without an answer"
+                )),
+            },
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Err(format!(
+                "strategy '{strategy_key}' runtime was busy past the time a strategy has"
+            )),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(format!(
+                "strategy '{strategy_key}' worker has stopped"
+            )),
+        };
+        let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.stats.record_call(micros);
+        match outcome {
+            Ok(order) => Ok(order),
+            Err(message) => {
+                self.stats.record_failure(&message);
+                log::warn!(
+                    "middleware '{}' strategy '{strategy_key}' failed: {message}; keeping the listed order",
+                    self.name
+                );
+                Err(message)
+            }
+        }
+    }
+}
+
+/// Parse and validate the JSON a strategy returned as a permutation of
+/// `seats`. Both seat indexes and seat keys are accepted; duplicates,
+/// unknown keys, out-of-range or fractional indexes, and lists of the wrong
+/// length are rejected.
+fn parse_strategy_order(raw_order: &str, seats: &[StrategySeat]) -> Result<Vec<usize>, String> {
+    let invalid = || {
+        let preview: String = raw_order.chars().take(200).collect();
+        format!(
+            "strategy returned {preview}, not an order of its {} seats",
+            seats.len()
+        )
+    };
+    let value: JsonValue = serde_json::from_str(raw_order).map_err(|_| invalid())?;
+    let Some(items) = value.as_array() else {
+        return Err(invalid());
+    };
+    if items.len() != seats.len() {
+        return Err(invalid());
+    }
+    let mut order = Vec::with_capacity(seats.len());
+    let mut seen = vec![false; seats.len()];
+    for item in items {
+        let index = match item {
+            JsonValue::Number(number) => {
+                let Some(value) = number.as_f64() else {
+                    return Err(invalid());
+                };
+                if !value.is_finite()
+                    || value.fract() != 0.0
+                    || value < 0.0
+                    || value >= seats.len() as f64
+                {
+                    return Err(invalid());
+                }
+                value as usize
+            }
+            JsonValue::String(key) => {
+                let Some(index) = seats
+                    .iter()
+                    .enumerate()
+                    .find(|(index, seat)| !seen[*index] && seat.key == *key)
+                    .map(|(index, _)| index)
+                else {
+                    return Err(invalid());
+                };
+                index
+            }
+            _ => return Err(invalid()),
+        };
+        if seen[index] {
+            return Err(invalid());
+        }
+        seen[index] = true;
+        order.push(index);
+    }
+    Ok(order)
 }
 
 struct LoadError {
@@ -850,6 +1064,53 @@ pub struct MiddlewareRuntime {
     limits: HookLimits,
 }
 
+/// Every runtime built through `new_shared`, so the model router can reach
+/// loaded middleware strategies without holding a middleware handle of its
+/// own. Weak references keep test runtimes from leaking.
+static STRATEGY_RUNTIMES: std::sync::OnceLock<StdMutex<Vec<Weak<MiddlewareRuntime>>>> =
+    std::sync::OnceLock::new();
+
+fn register_strategy_runtime(runtime: &Arc<MiddlewareRuntime>) {
+    let registry = STRATEGY_RUNTIMES.get_or_init(|| StdMutex::new(Vec::new()));
+    let mut runtimes = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    runtimes.retain(|weak| weak.strong_count() > 0);
+    runtimes.push(Arc::downgrade(runtime));
+}
+
+/// Run a loaded middleware routing strategy by its `<short>/<name>` key.
+///
+/// Not loaded, a throw, a timeout and an invalid order all return `Err`;
+/// callers fail open by keeping the listed order.
+pub fn run_registered_strategy(
+    strategy_key: &str,
+    pool_info: &str,
+    seats: &[StrategySeat],
+    options: &JsonValue,
+) -> Result<Vec<usize>, String> {
+    let runtimes: Vec<Arc<MiddlewareRuntime>> = {
+        let registry = STRATEGY_RUNTIMES.get_or_init(|| StdMutex::new(Vec::new()));
+        let mut registered = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registered.retain(|weak| weak.strong_count() > 0);
+        registered
+            .iter()
+            .rev()
+            .filter_map(|weak| weak.upgrade())
+            .collect()
+    };
+    for runtime in runtimes {
+        if runtime.has_strategy(strategy_key) {
+            return runtime.run_strategy(strategy_key, pool_info, seats, options);
+        }
+    }
+    Err(format!(
+        "Middleware strategy '{strategy_key}' is not loaded"
+    ))
+}
+
 impl MiddlewareRuntime {
     pub fn new(db: SqliteDbState, paths: PluginPaths) -> Self {
         Self::build(db, paths, None, None, HookLimits::default())
@@ -862,7 +1123,7 @@ impl MiddlewareRuntime {
         paths: PluginPaths,
         log_sink: Option<MiddlewareLogSink>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak| {
+        let runtime = Arc::new_cyclic(|weak| {
             Self::build(
                 db,
                 paths,
@@ -870,7 +1131,9 @@ impl MiddlewareRuntime {
                 Some(weak.clone()),
                 HookLimits::default(),
             )
-        })
+        });
+        register_strategy_runtime(&runtime);
+        runtime
     }
 
     #[cfg(test)]
@@ -880,7 +1143,10 @@ impl MiddlewareRuntime {
         log_sink: Option<MiddlewareLogSink>,
         limits: HookLimits,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak| Self::build(db, paths, log_sink, Some(weak.clone()), limits))
+        let runtime =
+            Arc::new_cyclic(|weak| Self::build(db, paths, log_sink, Some(weak.clone()), limits));
+        register_strategy_runtime(&runtime);
+        runtime
     }
 
     fn build(
@@ -1002,6 +1268,63 @@ impl MiddlewareRuntime {
         self.current().has_usage
     }
 
+    fn has_strategy(&self, strategy_key: &str) -> bool {
+        self.current_raw()
+            .modules
+            .iter()
+            .any(|module| module.has_strategy(strategy_key))
+    }
+
+    /// Every routing strategy the loaded middleware export, sorted by ID.
+    pub fn list_strategies(&self) -> Vec<MiddlewareStrategyInfo> {
+        let snapshot = self.current();
+        let mut strategies = Vec::new();
+        for module in &snapshot.modules {
+            for name in &module.strategies {
+                strategies.push(MiddlewareStrategyInfo {
+                    id: module.strategy_id(name),
+                    name: name.clone(),
+                    plugin: module.strategy_prefix.clone(),
+                    plugin_id: module.plugin_id.clone(),
+                });
+            }
+        }
+        strategies.sort_by(|left, right| left.id.cmp(&right.id));
+        strategies
+    }
+
+    /// Run one routing strategy loaded from middleware.
+    ///
+    /// `strategy_key` is `<short plugin name>/<strategy name>`. The returned
+    /// order is a permutation of indexes into `seats`. A missing strategy,
+    /// throw, timeout or invalid return is an error; callers fail open by
+    /// keeping the listed order.
+    pub fn run_strategy(
+        &self,
+        strategy_key: &str,
+        pool_info: &str,
+        seats: &[StrategySeat],
+        options: &JsonValue,
+    ) -> Result<Vec<usize>, String> {
+        let snapshot = self.current();
+        let Some(module) = snapshot
+            .modules
+            .iter()
+            .find(|module| module.has_strategy(strategy_key))
+        else {
+            return Err(format!(
+                "Middleware strategy '{strategy_key}' is not loaded"
+            ));
+        };
+        module.run_strategy(
+            strategy_key,
+            pool_info,
+            seats,
+            options,
+            self.limits.strategy,
+        )
+    }
+
     /// Re-read installed plugins, compile-check their modules and swap the
     /// active set. Called at startup and after every plugin change.
     pub async fn reload(&self) -> Vec<MiddlewareStateView> {
@@ -1065,7 +1388,14 @@ impl MiddlewareRuntime {
                     } else {
                         (None, None)
                     };
+                    let (strategy_tx, strategy_rx) = if discovered.strategies.is_empty() {
+                        (None, None)
+                    } else {
+                        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                        (Some(StdMutex::new(sender)), Some(receiver))
+                    };
                     let display_name = display_name(&record);
+                    let strategy_prefix = plugin_strategy_prefix(&record);
                     let console_throttle = Arc::new(ConsoleThrottle::new());
                     let worker_config = Arc::new(WorkerConfig {
                         name: display_name.clone(),
@@ -1081,6 +1411,8 @@ impl MiddlewareRuntime {
                         plugin_id: record.id.clone(),
                         spec: record.spec.clone(),
                         name: display_name,
+                        strategy_prefix,
+                        strategies: discovered.strategies,
                         entry,
                         root,
                         options: record.options.clone(),
@@ -1090,12 +1422,17 @@ impl MiddlewareRuntime {
                         watched_files: discovered.watched_files,
                         hook_pool: HookPool::new(),
                         usage_tx,
+                        strategy_tx,
                         console_throttle,
                         log_sink: self.log_sink.clone(),
                         worker_config: worker_config.clone(),
                     });
                     if let Some(receiver) = usage_rx {
-                        std::thread::spawn(move || run_usage_worker(worker_config, receiver));
+                        let usage_config = worker_config.clone();
+                        std::thread::spawn(move || run_usage_worker(usage_config, receiver));
+                    }
+                    if let Some(receiver) = strategy_rx {
+                        std::thread::spawn(move || run_strategy_worker(worker_config, receiver));
                     }
                     modules.push(module);
                 }
@@ -1164,6 +1501,11 @@ impl MiddlewareRuntime {
                 load_error: None,
                 usage_rows: module.stats.usage_rows(),
                 usage_dropped: module.stats.usage_dropped(),
+                strategies: module
+                    .strategies
+                    .iter()
+                    .map(|name| module.strategy_id(name))
+                    .collect(),
             });
         }
         for error in &snapshot.errors {
@@ -1181,6 +1523,7 @@ impl MiddlewareRuntime {
                 load_error: Some(error.error.clone()),
                 usage_rows: 0,
                 usage_dropped: 0,
+                strategies: Vec::new(),
             });
         }
         views
@@ -1747,6 +2090,88 @@ fn display_name(record: &InstalledPluginRecord) -> String {
     }
 }
 
+/// The `<short plugin name>` prefix of a module's routing strategy IDs,
+/// aligned with Magpie's `internal/middleware/points.go` routing().
+fn plugin_strategy_prefix(record: &InstalledPluginRecord) -> String {
+    let spec = record.spec.trim();
+    let raw = if is_path_spec(spec) {
+        let trimmed = spec.strip_prefix("file://").unwrap_or(spec);
+        let mut base = trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string();
+        for ext in [".js", ".mjs", ".cjs", ".middleware", ".gateway"] {
+            if let Some(stripped) = base.strip_suffix(ext) {
+                base = stripped.to_string();
+            }
+        }
+        base
+    } else {
+        let package = if record.package_name.trim().is_empty() {
+            spec
+        } else {
+            record.package_name.trim()
+        };
+        short_package_name(package).to_string()
+    };
+    let sanitized = sanitize_strategy_prefix(&raw);
+    if sanitized.is_empty() {
+        "plugin".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Magpie's `plugin.IsPath`: a file:// URL, a relative marker or an absolute path.
+fn is_path_spec(spec: &str) -> bool {
+    if spec.starts_with("file://")
+        || spec.starts_with('.')
+        || spec.starts_with('/')
+        || spec.starts_with('\\')
+        || Path::new(spec).is_absolute()
+    {
+        return true;
+    }
+    let bytes = spec.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Magpie's `plugin.ShortName`: the bare name without scope, one known
+/// prefix and a `-auth` suffix.
+fn short_package_name(package: &str) -> &str {
+    let mut name = package.rsplit(['/', '\\']).next().unwrap_or(package);
+    for prefix in ["middleware-", "opencode-", "tools-", "page-", "agent-"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                name = rest;
+                break;
+            }
+        }
+    }
+    name.strip_suffix("-auth").unwrap_or(name)
+}
+
+/// Replace every run of characters outside `[A-Za-z0-9._-]` with `-` and
+/// trim leading and trailing `-`, as points.go does.
+fn sanitize_strategy_prefix(input: &str) -> String {
+    let mut out = String::new();
+    let mut in_bad_run = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+            in_bad_run = false;
+        } else if !in_bad_run {
+            out.push('-');
+            in_bad_run = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 /// What a rewrite is reported under: the plugin's display name, falling back
 /// to its package spec when the display name is empty.
 fn rewrite_label(module: &LoadedMiddleware) -> String {
@@ -2177,7 +2602,7 @@ fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String
     deadline.arm(LOAD_LIMIT);
     let context = prepare_context(&runtime)?;
     let discover_throttle = Arc::new(ConsoleThrottle::new());
-    let hooks = context.with(|ctx| -> Result<HookSet, String> {
+    let (hooks, strategies) = context.with(|ctx| -> Result<(HookSet, Vec<String>), String> {
         // A module may log while it initializes; without `console` that would
         // abort the probe with a `ReferenceError`.
         let _ = install_console(&ctx, "", None, &discover_throttle);
@@ -2216,19 +2641,14 @@ fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String
                 }
             }
         }
-        if !hooks.any() {
-            if exports_gateway_strategies(&namespace) {
-                return Err(
-                    "Middleware only exports gateway routing strategies (strategies), which are not supported in this runtime yet"
-                        .to_string(),
-                );
-            }
+        let strategies = discover_strategies(&ctx, &namespace)?;
+        if !hooks.any() && strategies.is_empty() {
             return Err(
-                "Middleware exports none of onRequest, onProvider, onAccount, onEvent, onResponse and onUsage"
+                "Middleware exports none of onRequest, onProvider, onAccount, onEvent, onResponse, strategies and onUsage"
                     .to_string(),
             );
         }
-        Ok(hooks)
+        Ok((hooks, strategies))
     })?;
 
     // Watch the entry plus every relative import the resolver loaded. The
@@ -2247,6 +2667,7 @@ fn discover_module(entry: &Path, root: &Path) -> Result<DiscoveredModule, String
     let watched_files = files.iter().map(|path| watched_file(path)).collect();
     Ok(DiscoveredModule {
         hooks,
+        strategies,
         sources,
         watched_files,
     })
@@ -2256,28 +2677,82 @@ fn export_is_function(ctx: &Ctx<'_>, namespace: &Object<'_>, name: &str) -> Resu
     object_is_function(ctx, namespace, name)
 }
 
-/// Whether the module exports a gateway routing-strategy table, either as the
-/// named `strategies` export or as `default.strategies`.
-fn exports_gateway_strategies(namespace: &Object<'_>) -> bool {
-    if namespace
-        .get::<_, Value>("strategies")
-        .ok()
-        .is_some_and(|value| is_strategies_object(&value))
-    {
-        return true;
-    }
-    if let Ok(default) = namespace.get::<_, Value>("default") {
-        if let Some(object) = default.into_object() {
-            if object
-                .get::<_, Value>("strategies")
-                .ok()
-                .is_some_and(|value| is_strategies_object(&value))
-            {
-                return true;
+/// Discover and validate the strategies a module exports, from the named
+/// `strategies` object or `default.strategies`. Names are sorted.
+fn discover_strategies(ctx: &Ctx<'_>, namespace: &Object<'_>) -> Result<Vec<String>, String> {
+    let value = match namespace.get::<_, Value>("strategies") {
+        Ok(value) if !value.is_undefined() => Some(value),
+        Ok(_) => {
+            let default = namespace
+                .get::<_, Value>("default")
+                .map_err(|error| describe_js_error(ctx, error))?;
+            match default.into_object() {
+                Some(object) => match object.get::<_, Value>("strategies") {
+                    Ok(value) if !value.is_undefined() => Some(value),
+                    Ok(_) => None,
+                    Err(error) => return Err(describe_js_error(ctx, error)),
+                },
+                None => None,
             }
         }
+        Err(error) => return Err(describe_js_error(ctx, error)),
+    };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if !is_strategies_object(&value) {
+        return Err("strategies isn't an object of strategies by name".to_string());
     }
-    false
+    let object = value
+        .into_object()
+        .ok_or_else(|| "strategies isn't an object of strategies by name".to_string())?;
+    let mut names = Vec::new();
+    for key in object.keys::<String>() {
+        let name = key.map_err(|error| describe_js_error(ctx, error))?;
+        if !is_valid_strategy_name(&name) {
+            return Err(format!(
+                "strategy \"{name}\": a name is letters, digits, '.', '_' and '-'"
+            ));
+        }
+        names.push(name);
+    }
+    names.sort();
+    for name in &names {
+        let member = object
+            .get::<_, Value>(name.as_str())
+            .map_err(|error| describe_js_error(ctx, error))?;
+        if !strategy_member_is_callable(ctx, member)? {
+            return Err(format!(
+                "strategy \"{name}\" is neither a function nor an object with an order function"
+            ));
+        }
+    }
+    Ok(names)
+}
+
+fn is_valid_strategy_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn strategy_member_is_callable(ctx: &Ctx<'_>, member: Value<'_>) -> Result<bool, String> {
+    if member.is_function() {
+        return Ok(true);
+    }
+    if !member.is_object() || member.is_array() {
+        return Ok(false);
+    }
+    let Some(object) = member.into_object() else {
+        return Ok(false);
+    };
+    match object.get::<_, Value>("order") {
+        Ok(order) => Ok(order.is_function()),
+        Err(error) => Err(describe_js_error(ctx, error)),
+    }
 }
 
 fn is_strategies_object(value: &Value<'_>) -> bool {
@@ -2770,6 +3245,168 @@ fn call_usage_hook<'js>(
     Ok(())
 }
 
+/// Run one module's routing strategies on a persistent runtime of its own, one
+/// call at a time. A strategy that runs out of time can leave QuickJS
+/// mid-exception, so the runtime is rebuilt afterwards and keeps serving.
+fn run_strategy_worker(
+    config: Arc<WorkerConfig>,
+    jobs: std::sync::mpsc::Receiver<StrategyJob>,
+) {
+    loop {
+        let runtime = match prepare_runtime(&config.root, config.sources.clone(), None) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log::warn!(
+                    "middleware '{}' strategy worker cannot start: {error}",
+                    config.name
+                );
+                return;
+            }
+        };
+        let deadline = HookDeadline::install(&runtime);
+        deadline.arm(LOAD_LIMIT);
+        let context = match prepare_context(&runtime) {
+            Ok(context) => context,
+            Err(message) => {
+                log::warn!(
+                    "middleware '{}' strategy worker cannot start: {message}",
+                    config.name
+                );
+                return;
+            }
+        };
+
+        let mut restart = false;
+        let outcome = context.with(|ctx| -> Result<(), String> {
+            let console_budget = install_console(
+                &ctx,
+                &config.name,
+                config.log_sink.as_ref(),
+                &config.console_throttle,
+            );
+            let loaded = load_module(&ctx, &config.entry, &config.sources)?;
+            if deadline.expired() {
+                return Err(format!(
+                    "Middleware module load exceeded {} ms",
+                    LOAD_LIMIT.as_millis()
+                ));
+            }
+            let namespace = loaded
+                .namespace()
+                .map_err(|error| describe_js_error(&ctx, error))?;
+
+            loop {
+                let Some(job) = jobs.recv().ok() else {
+                    return Ok(());
+                };
+                reset_console_budget(&console_budget);
+                deadline.arm(job.limit);
+                let result = call_strategy_in_context(&ctx, &namespace, &job, &deadline);
+                let expired = deadline.expired();
+                let _ = job.respond.send(result);
+                if expired {
+                    restart = true;
+                    return Ok(());
+                }
+            }
+        });
+
+        match outcome {
+            Ok(()) if restart => continue,
+            Ok(()) => return,
+            Err(error) => {
+                log::warn!(
+                    "middleware '{}' strategy worker stopped: {error}",
+                    config.name
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn call_strategy_in_context<'js>(
+    ctx: &Ctx<'js>,
+    namespace: &Object<'js>,
+    job: &StrategyJob,
+    deadline: &HookDeadline,
+) -> Result<String, String> {
+    let function = strategy_function(ctx, namespace, &job.strategy)?;
+    let pool: Value = ctx
+        .json_parse(job.pool_json.as_str())
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let seats: Value = ctx
+        .json_parse(job.seats_json.as_str())
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let options: Value = ctx
+        .json_parse(job.options_json.as_str())
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let result: Value = function
+        .call((pool, seats, options))
+        .map_err(|error| describe_js_error(ctx, error))?;
+    let result = settle_hook_result(ctx, deadline, result)?;
+    if result.is_undefined() {
+        return Err(format!(
+            "strategy '{}' returned undefined, not an order of its seats",
+            job.strategy
+        ));
+    }
+    let json = ctx
+        .json_stringify(result)
+        .map_err(|error| describe_js_error(ctx, error))?
+        .ok_or_else(|| format!("strategy '{}' returned no JSON", job.strategy))?;
+    json.to_string()
+        .map_err(|error| format!("Failed to read strategy result: {error}"))
+}
+
+fn strategy_function<'js>(
+    ctx: &Ctx<'js>,
+    namespace: &Object<'js>,
+    strategy: &str,
+) -> Result<Function<'js>, String> {
+    let value = match namespace.get::<_, Value>("strategies") {
+        Ok(value) if !value.is_undefined() => value,
+        Ok(_) => {
+            let default = namespace
+                .get::<_, Value>("default")
+                .map_err(|error| describe_js_error(ctx, error))?;
+            let Some(default_object) = default.into_object() else {
+                return Err(format!("strategy '{strategy}' is not exported"));
+            };
+            default_object
+                .get::<_, Value>("strategies")
+                .map_err(|error| describe_js_error(ctx, error))?
+        }
+        Err(error) => return Err(describe_js_error(ctx, error)),
+    };
+    if !is_strategies_object(&value) {
+        return Err(format!("strategy '{strategy}' is not exported"));
+    }
+    let table = value
+        .into_object()
+        .ok_or_else(|| format!("strategy '{strategy}' is not exported"))?;
+    let member = table
+        .get::<_, Value>(strategy)
+        .map_err(|error| describe_js_error(ctx, error))?;
+    if member.is_function() {
+        return member
+            .into_function()
+            .ok_or_else(|| format!("strategy '{strategy}' is not a function"));
+    }
+    if !member.is_object() || member.is_array() {
+        return Err(format!("strategy '{strategy}' is not a function"));
+    }
+    let member_object = member
+        .into_object()
+        .ok_or_else(|| format!("strategy '{strategy}' is not a function"))?;
+    let order = member_object
+        .get::<_, Value>("order")
+        .map_err(|error| describe_js_error(ctx, error))?;
+    order
+        .into_function()
+        .ok_or_else(|| format!("strategy '{strategy}' has no order function"))
+}
+
 fn read_ctx_state<'js>(ctx: &Ctx<'js>, ctx_object: &Object<'js>) -> Option<JsonValue> {
     let value = ctx_object.get::<_, Value>("state").ok()?;
     if value.is_undefined() {
@@ -3130,6 +3767,51 @@ mod tests {
         store::upsert_installed_plugin(db, &record).unwrap();
     }
 
+    fn install_record_as(
+        db: &SqliteDbState,
+        entry: &Path,
+        options: JsonValue,
+        id: &str,
+        package_name: &str,
+        spec: &str,
+    ) {
+        let record = InstalledPluginRecord {
+            id: id.to_string(),
+            spec: spec.to_string(),
+            package_name: package_name.to_string(),
+            display_name: package_name.to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Middleware,
+            enabled: true,
+            source_type: "local".to_string(),
+            local_path: entry.parent().unwrap().to_string_lossy().to_string(),
+            middleware_entry: entry.file_name().unwrap().to_string_lossy().to_string(),
+            options,
+            ..InstalledPluginRecord::default()
+        };
+        store::upsert_installed_plugin(db, &record).unwrap();
+    }
+
+    fn seat_fixture() -> Vec<StrategySeat> {
+        vec![
+            StrategySeat {
+                key: "a".to_string(),
+                weight: 1,
+                ..Default::default()
+            },
+            StrategySeat {
+                key: "b".to_string(),
+                weight: 7,
+                ..Default::default()
+            },
+            StrategySeat {
+                key: "c".to_string(),
+                weight: 3,
+                ..Default::default()
+            },
+        ]
+    }
+
     fn runtime_with(root: &Path, entry: &Path, source: &str) -> (SqliteDbState, MiddlewareRuntime) {
         std::fs::create_dir_all(root).unwrap();
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -3191,6 +3873,8 @@ mod tests {
             plugin_id: "p".to_string(),
             spec: "p".to_string(),
             name: "p".to_string(),
+            strategy_prefix: "p".to_string(),
+            strategies: Vec::new(),
             entry,
             root,
             options: json!({}),
@@ -3200,6 +3884,7 @@ mod tests {
             watched_files: Vec::new(),
             hook_pool: HookPool::new(),
             usage_tx: None,
+            strategy_tx: None,
             console_throttle,
             log_sink: None,
             worker_config,
@@ -3301,6 +3986,7 @@ mod tests {
                 request: Duration::from_millis(50),
                 response: Duration::from_millis(50),
                 event: Duration::from_millis(50),
+                strategy: Duration::from_millis(50),
             },
         );
         runtime.reload().await;
@@ -3938,38 +4624,32 @@ mod tests {
     }
 
     #[test]
-    fn strategies_only_gateway_modules_are_reported_clearly() {
+    fn strategies_only_gateway_modules_load_and_bad_strategies_report_clearly() {
         let root = tempfile::tempdir().unwrap();
 
         let named = write_plugin(
             root.path(),
             "strategies-named",
-            "export const strategies = { route() { return 'x' } }",
+            "export const strategies = { route: (pool, seats) => seats.map((_, i) => i) }",
         );
-        let error = discover_module(&named, named.parent().unwrap()).unwrap_err();
-        assert!(
-            error.contains("only exports gateway routing strategies (strategies)"),
-            "{error}"
-        );
-        assert!(!error.contains("exports none of onRequest"), "{error}");
+        let discovered = discover_module(&named, named.parent().unwrap()).unwrap();
+        assert_eq!(discovered.strategies, vec!["route".to_string()]);
+        assert!(!discovered.hooks.any());
 
         let default_strategies = write_plugin(
             root.path(),
             "strategies-default",
-            "export default { strategies: { route() { return 'x' } } }",
+            "export default { strategies: { route: { order: (pool, seats) => seats.map((_, i) => i) } } }",
         );
-        let error = discover_module(&default_strategies, default_strategies.parent().unwrap())
-            .unwrap_err();
-        assert!(
-            error.contains("only exports gateway routing strategies (strategies)"),
-            "{error}"
-        );
+        let discovered =
+            discover_module(&default_strategies, default_strategies.parent().unwrap()).unwrap();
+        assert_eq!(discovered.strategies, vec!["route".to_string()]);
 
         let empty = write_plugin(root.path(), "no-exports", "export const nothing = 1");
         let error = discover_module(&empty, empty.parent().unwrap()).unwrap_err();
         assert!(
             error.contains(
-                "Middleware exports none of onRequest, onProvider, onAccount, onEvent, onResponse and onUsage"
+                "Middleware exports none of onRequest, onProvider, onAccount, onEvent, onResponse, strategies and onUsage"
             ),
             "{error}"
         );
@@ -3981,7 +4661,36 @@ mod tests {
         );
         let error =
             discover_module(&array_strategies, array_strategies.parent().unwrap()).unwrap_err();
-        assert!(error.contains("exports none of onRequest"), "{error}");
+        assert!(error.contains("isn't an object of strategies by name"), "{error}");
+
+        let scalar_strategies = write_plugin(
+            root.path(),
+            "strategies-scalar",
+            "export const strategies = 3",
+        );
+        let error =
+            discover_module(&scalar_strategies, scalar_strategies.parent().unwrap()).unwrap_err();
+        assert!(error.contains("isn't an object of strategies by name"), "{error}");
+
+        let bad_name = write_plugin(
+            root.path(),
+            "strategies-bad-name",
+            "export const strategies = { 'a/b': () => [] }",
+        );
+        let error = discover_module(&bad_name, bad_name.parent().unwrap()).unwrap_err();
+        assert!(error.contains("strategy \"a/b\""), "{error}");
+
+        let not_callable = write_plugin(
+            root.path(),
+            "strategies-not-callable",
+            "export const strategies = { a: 1 }",
+        );
+        let error =
+            discover_module(&not_callable, not_callable.parent().unwrap()).unwrap_err();
+        assert!(
+            error.contains("neither a function nor an object with an order function"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -4003,6 +4712,282 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn strategies_run_on_their_worker_and_receive_pool_seats_and_options() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export const strategies = {
+                reverse: (pool, seats) => seats.map((_, i) => i).reverse(),
+                keyed: { order(pool, seats, options) {
+                    if (pool !== "route-pool" || seats[0].key !== "a" || seats[0].weight !== 1
+                        || seats[1].weight !== 7 || seats[2].key !== "c" || options.first !== 2) {
+                        throw new Error("wrong input " + JSON.stringify([pool, seats, options]));
+                    }
+                    return ["c", "a", "b"];
+                } },
+            };
+            export function onRequest(body) { body.hook = true; return body }
+        "#;
+        let entry = write_plugin(root.path(), "strategies-demo", source);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        install_record(&db, &entry, json!({ "first": 2 }));
+        let paths = PluginPaths::new(root.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let runtime = MiddlewareRuntime::new_shared(db, paths, None);
+
+        let states = runtime.reload().await;
+        assert_eq!(states.len(), 1);
+        assert!(states[0].load_error.is_none(), "{:?}", states[0].load_error);
+        assert_eq!(
+            states[0].strategies,
+            vec!["demo/keyed".to_string(), "demo/reverse".to_string()]
+        );
+        assert_eq!(states[0].hooks, vec!["onRequest".to_string()]);
+        assert!(runtime.has_active_middlewares());
+
+        let listed = runtime.list_strategies();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "demo/keyed");
+        assert_eq!(listed[0].name, "keyed");
+        assert_eq!(listed[0].plugin, "demo");
+        assert_eq!(listed[0].plugin_id, "demo");
+
+        let seats = seat_fixture();
+        assert_eq!(
+            runtime
+                .run_strategy("demo/reverse", "route-pool", &seats, &JsonValue::Null)
+                .unwrap(),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            runtime
+                .run_strategy("demo/keyed", "route-pool", &seats, &JsonValue::Null)
+                .unwrap(),
+            vec![2, 0, 1]
+        );
+
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        match outcome {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["hook"], true);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let states = runtime.states();
+        assert_eq!(states[0].calls, 3);
+        assert_eq!(states[0].failures, 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_strategy_orders_and_errors_fail_open_and_are_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export const strategies = {
+                throws: () => { throw new Error("nope"); },
+                twice: () => [0, 0, 1],
+                short: () => [1, 0],
+                forged: () => ["a", "b", "nope"],
+                fractional: () => [0.5, 1, 2],
+                text: () => "0,1,2",
+                nulls: () => [null, 1, 2],
+                undefined: () => undefined,
+                dupeKey: () => ["a", "a", "b"],
+                good: () => [2, 1, 0],
+            };
+        "#;
+        let entry = write_plugin(root.path(), "strategies-bad", source);
+        let (_db, runtime) = runtime_with(&root.path().join("data"), &entry, source);
+        runtime.reload().await;
+        let seats = seat_fixture();
+        let bad_names = [
+            "throws",
+            "twice",
+            "short",
+            "forged",
+            "fractional",
+            "text",
+            "nulls",
+            "undefined",
+            "dupeKey",
+        ];
+        for name in bad_names {
+            let key = format!("demo/{name}");
+            let error = runtime
+                .run_strategy(&key, "pool", &seats, &JsonValue::Null)
+                .unwrap_err();
+            assert!(!error.is_empty(), "{key} should fail");
+        }
+        assert_eq!(
+            runtime
+                .run_strategy("demo/good", "pool", &seats, &JsonValue::Null)
+                .unwrap(),
+            vec![2, 1, 0]
+        );
+        let states = runtime.states();
+        assert_eq!(states[0].failures, bad_names.len() as u64);
+        assert_eq!(states[0].calls, bad_names.len() as u64 + 1);
+        let last_error = states[0].last_error.as_deref().unwrap();
+        assert!(
+            last_error.contains("not an order of its 3 seats"),
+            "{last_error}"
+        );
+
+        let error = runtime
+            .run_strategy("demo/missing", "pool", &seats, &JsonValue::Null)
+            .unwrap_err();
+        assert!(error.contains("not loaded"), "{error}");
+        assert_eq!(runtime.states()[0].calls, bad_names.len() as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn slow_strategy_times_out_fail_open_and_worker_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export const strategies = {
+                slow: (pool, seats) => { for (;;) {} },
+                pending: () => new Promise(() => {}),
+                fast: (pool, seats) => seats.map((_, i) => i).reverse(),
+            };
+        "#;
+        let entry = write_plugin(root.path(), "strategies-slow", source);
+        let runtime = runtime_with_limits(
+            &root.path().join("data"),
+            &entry,
+            source,
+            HookLimits {
+                request: Duration::from_millis(50),
+                response: Duration::from_millis(50),
+                event: Duration::from_millis(50),
+                strategy: Duration::from_millis(80),
+            },
+        );
+        runtime.reload().await;
+        let seats = seat_fixture();
+
+        let started = Instant::now();
+        let error = runtime
+            .run_strategy("demo/slow", "pool", &seats, &JsonValue::Null)
+            .unwrap_err();
+        assert!(
+            error.contains("exceeded its 80 ms time limit")
+                || error.contains("interrupted")
+                || error.contains("time limit"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "slow strategy held the caller {:?}",
+            started.elapsed()
+        );
+
+        // Let the worker leave its interrupt and rebuild the runtime.
+        std::thread::sleep(Duration::from_millis(300));
+        let pending = runtime
+            .run_strategy("demo/pending", "pool", &seats, &JsonValue::Null)
+            .unwrap_err();
+        assert!(!pending.is_empty());
+        assert_eq!(
+            runtime
+                .run_strategy("demo/fast", "pool", &seats, &JsonValue::Null)
+                .unwrap(),
+            vec![2, 1, 0]
+        );
+        let states = runtime.states();
+        assert_eq!(states[0].failures, 2);
+    }
+
+    #[tokio::test]
+    async fn default_export_strategies_and_default_hooks_coexist() {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            export default {
+                strategies: { flip: (pool, seats) => seats.map((_, i) => seats.length - 1 - i) },
+                onRequest(body) { body.defaultHook = true; return body },
+            };
+        "#;
+        let entry = write_plugin(root.path(), "strategies-default-runtime", source);
+        let (_db, runtime) = runtime_with(&root.path().join("data"), &entry, source);
+        runtime.reload().await;
+        assert_eq!(runtime.list_strategies()[0].id, "demo/flip");
+        let seats = seat_fixture();
+        assert_eq!(
+            runtime
+                .run_strategy("demo/flip", "pool", &seats, &JsonValue::Null)
+                .unwrap(),
+            vec![2, 1, 0]
+        );
+        let outcome = runtime
+            .run_on_request(br#"{"model":"m"}"#, &info(), &MiddlewareState::new())
+            .await;
+        match outcome {
+            RequestOutcome::Continue(body) => {
+                let value: JsonValue = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["defaultHook"], true);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strategy_routing_prefix_matches_magpie_short_name() {
+        let mut record = InstalledPluginRecord::default();
+        record.spec = "some-package".to_string();
+        record.package_name = "@scope/middleware-weather-auth".to_string();
+        assert_eq!(plugin_strategy_prefix(&record), "weather");
+        record.package_name = "my plugin".to_string();
+        assert_eq!(plugin_strategy_prefix(&record), "my-plugin");
+        record.package_name = "!!!".to_string();
+        assert_eq!(plugin_strategy_prefix(&record), "plugin");
+        record.spec = "C:\\plugins\\pace-drain.middleware.js".to_string();
+        assert_eq!(plugin_strategy_prefix(&record), "pace-drain");
+        record.spec = "./spread.gateway.js".to_string();
+        assert_eq!(plugin_strategy_prefix(&record), "spread");
+        record.spec = "file:///opt/plugins/middleware-opencode-x.mjs".to_string();
+        assert_eq!(plugin_strategy_prefix(&record), "middleware-opencode-x");
+        assert_eq!(short_package_name("@scope/page-foo-auth"), "foo");
+    }
+
+    #[tokio::test]
+    async fn registered_strategy_is_reachable_by_routing_key() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "export const strategies = { flip: (pool, seats) => seats.map((_, i) => seats.length - 1 - i) }";
+        let entry = write_plugin(root.path(), "strategy-registry-probe", source);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        install_record_as(
+            &db,
+            &entry,
+            json!({}),
+            "probe",
+            "strategy-registry-probe",
+            "strategy-registry-probe",
+        );
+        let paths = PluginPaths::new(root.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let runtime = MiddlewareRuntime::new_shared(db, paths, None);
+        runtime.reload().await;
+        let seats = seat_fixture();
+        assert_eq!(
+            run_registered_strategy(
+                "strategy-registry-probe/flip",
+                "pool",
+                &seats,
+                &JsonValue::Null
+            )
+            .unwrap(),
+            vec![2, 1, 0]
+        );
+        assert!(run_registered_strategy(
+            "strategy-registry-probe/missing",
+            "pool",
+            &seats,
+            &JsonValue::Null
+        )
+        .is_err());
     }
 
     #[test]
@@ -4496,11 +5481,13 @@ mod tests {
         assert_eq!(limits.request, Duration::from_secs(15));
         assert_eq!(limits.response, Duration::from_secs(5));
         assert_eq!(limits.event, Duration::from_secs(1));
+        assert_eq!(limits.strategy, Duration::from_secs(5));
         assert_eq!(REQUEST_LIMIT, Duration::from_secs(15));
         assert_eq!(RESPONSE_LIMIT, Duration::from_secs(5));
         assert_eq!(EVENT_LIMIT, Duration::from_secs(1));
         assert_eq!(USAGE_LIMIT, Duration::from_secs(1));
         assert_eq!(LOAD_LIMIT, Duration::from_secs(15));
+        assert_eq!(STRATEGY_LIMIT, Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -4689,6 +5676,7 @@ mod tests {
                 request: Duration::from_millis(50),
                 response: Duration::from_millis(50),
                 event: Duration::from_millis(50),
+                strategy: Duration::from_millis(50),
             },
         );
         runtime.reload().await;
@@ -4810,6 +5798,7 @@ mod tests {
                 request: Duration::from_millis(50),
                 response: Duration::from_millis(50),
                 event: Duration::from_millis(50),
+                strategy: Duration::from_millis(50),
             },
         );
         runtime.reload().await;

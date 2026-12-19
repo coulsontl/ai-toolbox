@@ -4,15 +4,25 @@
 // <script src="_magpie/bridge.js"></script>.
 //
 //   await magpie.ready            the host's theme, once it has answered
-//   magpie.theme                  { dark, lang, tokens: { bg, fg, … } }
+//   magpie.theme                  { dark, lang, tokens: { bg, fg, … },
+//                                 wall }: wall is true while the host draws a
+//                                 picture behind its pages, and the page's html
+//                                 and body become clear so it shows through
 //   magpie.onTheme(fn)            fn(theme) on each change of it
 //   await magpie.options.get()    the plugin's own options
-//   await magpie.options.set(o)   sets them, and answers with them
+//   await magpie.options.set(o)   sets them, and answers with them; 1 MiB of
+//                                 JSON at most, refused over it with an error
+//                                 whose code is "options_too_large"
 //   await magpie.read(name, p)    a read its package.json's
 //                                 magpie.permissions declares
+//   await magpie.copy(text)       puts text on the clipboard (text.copy) and
+//                                 answers { ok: true }
+//   magpie.text.copy(text)        the same call on the text helper
 //   await magpie.image.copy(png)  puts a picture on the clipboard
 //   await magpie.image.save(png, name)
 //                                 saves it in Downloads and answers { path }
+//   magpie.busy(active)           tells the host the page is working, so its
+//                                 frame is kept while it is hidden
 //   await magpie.storage.get/set/delete/list/clear
 //                                 the plugin's private key-value store
 //                                 (needs the storage:kv permission)
@@ -144,7 +154,7 @@
       /* no media query support */
     }
     const lang = String(document.documentElement.lang || navigator.language || "en").split("-")[0];
-    return { dark, lang, tokens: {} };
+    return { dark, lang, tokens: {}, wall: false };
   }
 
   function paint(theme) {
@@ -154,6 +164,7 @@
     // leaves the frame as the host left it.
     root.style.colorScheme = theme.dark ? "dark" : "light only";
     root.lang = theme.lang || "en";
+    root.toggleAttribute("data-magpie-wall", !!theme.wall);
     for (const [key, value] of Object.entries(theme.tokens || {})) {
       root.style.setProperty("--magpie-" + key, value);
     }
@@ -236,8 +247,14 @@
     if (!waiter) return;
     waiting.delete(message.id);
     clearTimeout(waiter.timer);
-    if (message.error) waiter.reject(new Error(message.error));
-    else waiter.resolve(message.result);
+    if (message.error) {
+      waiter.reject(
+        Object.assign(
+          new Error(message.error),
+          typeof message.code === "string" ? { code: message.code } : {}
+        )
+      );
+    } else waiter.resolve(message.result);
   });
 
   // What the page's own code did wrong is what breaks it. Two things that
@@ -450,6 +467,17 @@
     },
     read: (name, params) => call("read", { name, params }),
     openPlugin: (name) => call("plugin.open", { name }),
+    copy: (text) => call("text.copy", { text }),
+    text: {
+      copy: (text) => call("text.copy", { text }),
+    },
+    busy: (active) => {
+      if (!connected) return;
+      parent.postMessage(
+        { magpie: 1, nonce: bridgeNonce, event: "busy", data: { busy: Boolean(active) } },
+        "*"
+      );
+    },
     image: {
       copy: (png) => imageData(png).then((data) => call("image.copy", { png: data })),
       save: (png, name) =>
@@ -870,6 +898,7 @@
 :where(pre) { background: var(--magpie-card, Canvas); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 8px; padding: 8px 10px; overflow: auto; }
 :where(hr) { border: 0; border-top: 1px solid var(--magpie-line, ButtonBorder); margin: 12px 0; }
 :where(::selection) { background: var(--magpie-accent-soft, Highlight); }
+html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent; }
 `;
   (document.head || document.documentElement).prepend(base);
 

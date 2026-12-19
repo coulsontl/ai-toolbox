@@ -633,6 +633,20 @@ impl PluginGatewayState {
     }
 }
 
+/// Extra per-model metadata the plugin listing may carry besides the fields
+/// [`PluginModelInfo`] keeps (which custom channels also construct).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginModelMetadata {
+    /// Declared context window in tokens; 0 when the plugin did not say.
+    pub max_context: u64,
+    /// Older model ids this id replaced, as declared by the plugin.
+    pub former: Vec<String>,
+    /// Whether the model has a search tool.
+    pub search_tool: bool,
+    /// The tag the listing declared (`""` when none).
+    pub tag: String,
+}
+
 /// One provider as the host lists it.
 #[derive(Clone, Debug, Default)]
 pub struct PluginProviderRow {
@@ -654,6 +668,101 @@ pub struct PluginProviderRow {
     pub renew_lead_ms: Option<i64>,
     /// The vendor spends a refresh token once, so never copy the sign-in.
     pub rotating: bool,
+    /// The plugin has deferred tools (`magpie.deferredTools` in its manifest).
+    pub deferred_tools: bool,
+    /// The plugin asks for passthrough handling.
+    pub passthrough: bool,
+    /// Usage needs the provider's own usage command (`usageCmdOnly`).
+    pub usage_cmd_only: bool,
+    /// Whether the provider's auth hook declares card actions (`auth.action`).
+    pub actions: bool,
+    /// Per-account plan labels the listing declared (`plan`).
+    pub account_plans: HashMap<String, String>,
+    /// Per-model metadata keyed by lowercase model id.
+    pub model_metadata: HashMap<String, PluginModelMetadata>,
+    /// Tags pushed at runtime by `magpie.tag`, keyed by lowercase model id.
+    /// A null pushed by the plugin removes its entry, leaving the listed tag.
+    pub dynamic_model_tags: HashMap<String, String>,
+}
+
+impl PluginProviderRow {
+    /// The effective tag for one model: a pushed tag wins (with a model@suffix
+    /// falling back to its base model's pushed tag), otherwise the listed tag.
+    pub fn model_tag(&self, model_id: &str) -> String {
+        let lower = model_id.trim().to_lowercase();
+        if let Some(tag) = self.dynamic_model_tags.get(&lower) {
+            return tag.clone();
+        }
+        if let Some((base, _)) = lower.split_once('@') {
+            if let Some(tag) = self.dynamic_model_tags.get(base) {
+                return tag.clone();
+            }
+            if let Some(metadata) = self.model_metadata.get(base) {
+                if !metadata.tag.is_empty() {
+                    return metadata.tag.clone();
+                }
+            }
+        }
+        self.model_metadata
+            .get(&lower)
+            .map(|metadata| metadata.tag.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The leading model id of `model@suffix` when a suffix is present.
+fn base_model_id(lower_id: &str) -> &str {
+    lower_id.split_once('@').map(|(base, _)| base).unwrap_or(lower_id)
+}
+
+/// Overlay `magpie.tag` pushed tags on a raw host `providers` listing: a
+/// provider's pushed tags replace each matching model's `tag` field (an empty
+/// string overrides the listed tag; null pushes are already gone from `tags`).
+/// Models not pushed keep the tag the listing declared.
+pub fn attach_host_model_tags_to_listing(
+    mut listing: Value,
+    dynamic: &HashMap<String, HashMap<String, String>>,
+) -> Value {
+    let Some(entries) = listing.as_array_mut() else {
+        return listing;
+    };
+    for entry in entries {
+        let Some(provider_id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tags) = dynamic.get(provider_id).filter(|tags| !tags.is_empty()) else {
+            continue;
+        };
+        let Some(models) = entry.get_mut("models").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for model in models {
+            let Some(model_id) = model.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let lower = model_id.trim().to_lowercase();
+            let tag = tags
+                .get(&lower)
+                .or_else(|| tags.get(base_model_id(&lower)));
+            let Some(tag) = tag else {
+                continue;
+            };
+            if let Some(object) = model.as_object_mut() {
+                object.insert("tag".to_string(), Value::String(tag.clone()));
+            }
+        }
+    }
+    listing
+}
+
+/// Copy the host's pushed model tags onto parsed provider rows.
+pub fn apply_dynamic_model_tags(
+    rows: &mut [PluginProviderRow],
+    dynamic: &HashMap<String, HashMap<String, String>>,
+) {
+    for row in rows {
+        row.dynamic_model_tags = dynamic.get(&row.id).cloned().unwrap_or_default();
+    }
 }
 
 /// List every provider the installed plugins expose, cached briefly.
@@ -669,7 +778,9 @@ pub async fn list_plugin_provider_rows(
     }
     let params = provider_listing_params(manager).await?;
     let listing = manager.host().providers(params).await?;
-    let rows = parse_provider_rows(&listing);
+    let mut rows = parse_provider_rows(&listing);
+    let dynamic_tags = manager.host().model_tags().await;
+    apply_dynamic_model_tags(&mut rows, &dynamic_tags);
     state.store_rows("providers".to_string(), rows.clone());
     Ok(rows)
 }
@@ -884,6 +995,7 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
         .iter()
         .filter_map(|entry| {
             let id = json_text(entry.get("id"))?;
+            let mut model_metadata: HashMap<String, PluginModelMetadata> = HashMap::new();
             let models = entry
                 .get("models")
                 .and_then(Value::as_array)
@@ -892,6 +1004,25 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                         .iter()
                         .filter_map(|model| {
                             let model_id = json_text(model.get("id"))?;
+                            let max_context = model
+                                .get("maxContext")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let former = json_string_array(model.get("former"));
+                            let search_tool = model
+                                .get("searchTool")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let tag = json_text(model.get("tag")).unwrap_or_default();
+                            model_metadata.insert(
+                                model_id.trim().to_lowercase(),
+                                PluginModelMetadata {
+                                    max_context,
+                                    former,
+                                    search_tool,
+                                    tag,
+                                },
+                            );
                             Some(PluginModelInfo {
                                 id: model_id,
                                 name: json_text(model.get("name")).unwrap_or_default(),
@@ -920,6 +1051,7 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                 })
                 .unwrap_or_default();
             let mut account_models = HashMap::new();
+            let mut account_plans = HashMap::new();
             if let Some(accounts) = entry.get("accounts").and_then(Value::as_array) {
                 for account in accounts {
                     let Some(key) = json_text(account.get("key")) else {
@@ -927,7 +1059,10 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                     };
                     let per_account = json_string_array(account.get("models"));
                     if !per_account.is_empty() {
-                        account_models.insert(key, per_account);
+                        account_models.insert(key.clone(), per_account);
+                    }
+                    if let Some(plan) = json_text(account.get("plan")) {
+                        account_plans.insert(key, plan);
                     }
                 }
             }
@@ -959,6 +1094,25 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                     .get("rotating")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                deferred_tools: entry
+                    .get("deferredTools")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                passthrough: entry
+                    .get("passthrough")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                usage_cmd_only: entry
+                    .get("usageCmdOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                actions: entry
+                    .get("actions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                account_plans,
+                model_metadata,
+                dynamic_model_tags: HashMap::new(),
             })
         })
         .collect()
@@ -2790,6 +2944,68 @@ mod tests {
         assert_eq!(row.models[0].also, vec!["@ai-sdk/anthropic"]);
         assert_eq!(row.models[0].outputs, vec!["text"]);
         assert!(row.models[0].outputs_said);
+    }
+
+    #[test]
+    fn provider_rows_carry_new_magpie_fields_and_dynamic_tags() {
+        let mut rows = parse_provider_rows(&json!([{
+            "id": "demo",
+            "spec": "demo-plugin",
+            "name": "Demo",
+            "deferredTools": true,
+            "passthrough": true,
+            "usageCmdOnly": true,
+            "actions": true,
+            "accounts": [
+                { "key": "demo", "plan": "Pro" }
+            ],
+            "models": [{
+                "id": "alpha",
+                "maxContext": 128000,
+                "former": ["alpha-old"],
+                "searchTool": true,
+                "tag": "Listed"
+            }]
+        }]));
+        assert_eq!(rows.len(), 1);
+        let row = &mut rows[0];
+        assert!(row.deferred_tools);
+        assert!(row.passthrough);
+        assert!(row.usage_cmd_only);
+        assert!(row.actions);
+        assert_eq!(row.account_plans.get("demo"), Some(&"Pro".to_string()));
+        let metadata = row.model_metadata.get("alpha").unwrap();
+        assert_eq!(metadata.max_context, 128_000);
+        assert_eq!(metadata.former, vec!["alpha-old".to_string()]);
+        assert!(metadata.search_tool);
+        assert_eq!(row.model_tag("alpha"), "Listed");
+
+        let dynamic = HashMap::from([(
+            "demo".to_string(),
+            HashMap::from([
+                ("alpha".to_string(), "Pushed".to_string()),
+                ("beta".to_string(), "".to_string()),
+            ]),
+        )]);
+        apply_dynamic_model_tags(std::slice::from_mut(row), &dynamic);
+        assert_eq!(row.model_tag("alpha"), "Pushed");
+        // model@size without its own push falls back to the base model's push.
+        assert_eq!(row.model_tag("beta@200k"), "");
+        assert_eq!(row.model_tag("ALPHA"), "Pushed");
+
+        let listing = json!([{
+            "id": "demo",
+            "models": [
+                { "id": "alpha", "tag": "Listed" },
+                { "id": "beta@200k", "tag": "Listed beta" },
+                { "id": "gamma", "tag": "Listed gamma" }
+            ]
+        }]);
+        let tagged = attach_host_model_tags_to_listing(listing, &dynamic);
+        assert_eq!(tagged[0]["models"][0]["tag"], "Pushed");
+        assert_eq!(tagged[0]["models"][1]["tag"], "");
+        // Models never pushed keep the listing's own tag.
+        assert_eq!(tagged[0]["models"][2]["tag"], "Listed gamma");
     }
 
     #[test]

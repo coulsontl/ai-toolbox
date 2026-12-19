@@ -6,6 +6,8 @@ export interface PluginBridgeTheme {
   dark: boolean;
   lang: string;
   tokens: Record<string, string>;
+  /** True while the host draws a picture behind its pages. */
+  wall: boolean;
 }
 
 /**
@@ -53,7 +55,8 @@ export const readPluginBridgeTheme = (language: string): PluginBridgeTheme => {
     : '';
   tokens.font = bodyFont || FALLBACK_FONT_STACK;
   tokens.code = CODE_FONT_STACK;
-  return { dark, lang: language, tokens };
+  const wall = document.documentElement.hasAttribute('data-magpie-wall');
+  return { dark, lang: language, tokens, wall };
 };
 
 /** Track the live app theme and language for plugin page handshakes. */
@@ -75,7 +78,7 @@ export const usePluginBridgeTheme = (): PluginBridgeTheme => {
     const observer = new MutationObserver(update);
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-theme', 'style', 'class'],
+      attributeFilter: ['data-theme', 'style', 'class', 'data-magpie-wall'],
     });
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     media.addEventListener('change', update);

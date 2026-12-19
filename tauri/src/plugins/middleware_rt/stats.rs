@@ -92,6 +92,10 @@ pub struct MiddlewareStateView {
     pub load_error: Option<String>,
     pub usage_rows: u64,
     pub usage_dropped: u64,
+    /// Routing strategy IDs `<short plugin name>/<strategy name>` the module
+    /// exports. Defaulted so older consumers keep deserializing.
+    #[serde(default)]
+    pub strategies: Vec<String>,
 }
 
 #[cfg(test)]

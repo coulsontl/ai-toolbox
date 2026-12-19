@@ -1956,6 +1956,8 @@ pub async fn plugins_list_providers(
     };
     // Option values and channel settings live in the database, so merge them
     // into the cached reply on every read.
+    let dynamic_tags = manager.host().model_tags().await;
+    let listing = gateway_bridge::attach_host_model_tags_to_listing(listing, &dynamic_tags);
     let listing = attach_provider_option_values(manager.db(), listing)?;
     attach_provider_settings(manager.db(), listing)
 }
@@ -1983,6 +1985,8 @@ pub async fn plugins_refresh_provider_models(
     let _ = manager
         .gateway()
         .store_raw_provider_listing_if_current(listing.clone(), generation);
+    let dynamic_tags = manager.host().model_tags().await;
+    let listing = gateway_bridge::attach_host_model_tags_to_listing(listing, &dynamic_tags);
     let listing = attach_provider_option_values(manager.db(), listing)?;
     attach_provider_settings(manager.db(), listing)
 }
@@ -2159,7 +2163,7 @@ pub async fn plugins_account_sign_out(
 /// at least one field carries real content; `error` alone is not a snapshot.
 fn usage_snapshot_has_meaningful_data(object: &serde_json::Map<String, Value>) -> bool {
     object.iter().any(|(key, value)| {
-        if key == "error" {
+        if key == "error" || key == "notRead" {
             return false;
         }
         match value {
@@ -2185,7 +2189,11 @@ fn record_usage_snapshot(
         .get("error")
         .and_then(Value::as_str)
         .is_some_and(|message| !message.trim().is_empty());
-    if has_error || !usage_snapshot_has_meaningful_data(object) {
+    let not_read = object
+        .get("notRead")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_error || not_read || !usage_snapshot_has_meaningful_data(object) {
         return Ok(());
     }
     let account_key = account
@@ -2232,11 +2240,86 @@ pub async fn plugins_account_check(
     Ok(result)
 }
 
+async fn run_account_usage(
+    manager: PluginManagerState,
+    provider: String,
+    account: Option<String>,
+    proxy: Option<String>,
+    print_only: bool,
+    asked: bool,
+    usage_cmd_only: bool,
+) -> Result<Value, String> {
+    let account_key = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider.as_str());
+    let proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+            .await?;
+    let result = manager
+        .host()
+        .usage(json!({
+            "provider": provider,
+            "account": account,
+            "proxy": proxy,
+            "printOnly": print_only,
+            "asked": asked,
+            "usageCmdOnly": usage_cmd_only,
+        }))
+        .await?;
+    if let Err(error) = record_usage_snapshot(manager.db(), &provider, account.as_deref(), &result)
+    {
+        log::warn!("saving the usage snapshot of {provider} failed: {error}");
+    }
+    Ok(result)
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_account_usage(
     manager: State<'_, PluginManagerState>,
     provider: String,
     account: Option<String>,
+    proxy: Option<String>,
+) -> Result<Value, String> {
+    let manager = manager.inner().clone();
+    run_account_usage(manager, provider, account, proxy, false, false, false).await
+}
+
+/// `plugins_account_usage` with the host's Magpie `usageOf` flags: `printOnly`,
+/// `asked` and `usageCmdOnly`. Kept as its own command so the existing
+/// four-argument callers stay source-compatible.
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_account_usage_with_options(
+    manager: State<'_, PluginManagerState>,
+    provider: String,
+    account: Option<String>,
+    proxy: Option<String>,
+    print_only: Option<bool>,
+    asked: Option<bool>,
+    usage_cmd_only: Option<bool>,
+) -> Result<Value, String> {
+    let manager = manager.inner().clone();
+    run_account_usage(
+        manager,
+        provider,
+        account,
+        proxy,
+        print_only.unwrap_or(false),
+        asked.unwrap_or(false),
+        usage_cmd_only.unwrap_or(false),
+    )
+    .await
+}
+
+/// Run one card action a provider declared (`auth.action`, e.g. renew or
+/// redeem a code). Returns `{message, messages?, url?}` from the plugin.
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_run_account_action(
+    manager: State<'_, PluginManagerState>,
+    provider: String,
+    account: Option<String>,
+    id: String,
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
@@ -2248,15 +2331,15 @@ pub async fn plugins_account_usage(
     let proxy =
         gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
             .await?;
-    let result = manager
+    manager
         .host()
-        .usage(json!({ "provider": provider, "account": account, "proxy": proxy }))
-        .await?;
-    if let Err(error) = record_usage_snapshot(manager.db(), &provider, account.as_deref(), &result)
-    {
-        log::warn!("saving the usage snapshot of {provider} failed: {error}");
-    }
-    Ok(result)
+        .action(json!({
+            "provider": provider,
+            "account": account,
+            "id": id,
+            "proxy": proxy,
+        }))
+        .await
 }
 
 #[ai_toolbox_rpc_macros::command]

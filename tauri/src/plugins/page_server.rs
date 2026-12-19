@@ -580,8 +580,31 @@ fn is_svg(path: &Path) -> bool {
 const SVG_CSP: &str =
     "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; connect-src 'none'";
 
-/// The page policy: scripts and inline styles of its own files, pictures as
-/// data or blob, no network at all unless the page declares a local service.
+/// Who may frame a plugin page: its own origin, the Tauri desktop window
+/// origins, and the Vite dev server when the page itself is served from
+/// loopback. A headless external deployment names only `'self'`.
+fn html_csp_frame_ancestors(origin: &str) -> String {
+    let mut sources = vec![
+        "'self'".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+        "tauri://localhost".to_string(),
+    ];
+    let origin = origin.trim();
+    if origin.is_empty()
+        || origin.starts_with("http://127.0.0.1")
+        || origin.starts_with("http://localhost")
+        || origin.starts_with("http://[::1]")
+    {
+        sources.push("http://127.0.0.1:5173".to_string());
+        sources.push("http://localhost:5173".to_string());
+    }
+    sources.join(" ")
+}
+
+/// The page policy: scripts, styles, fonts, pictures and media of its own
+/// files, no network at all unless the page declares a local service, and no
+/// framing, form posts, plugins or workers beyond the host window.
 ///
 /// `origin` is the exact `http://<address>/_plugin/<token>/` prefix. It is
 /// listed beside `'self'` because a WKWebView sandbox gives the page an opaque
@@ -591,13 +614,14 @@ fn html_csp(service_port: Option<u16>, origin: &str) -> String {
         Some(port) => format!("connect-src http://127.0.0.1:{port} ws://127.0.0.1:{port}"),
         None => "connect-src 'none'".to_string(),
     };
+    let frame_ancestors = html_csp_frame_ancestors(origin);
     let origin = if origin.trim().is_empty() {
         String::new()
     } else {
         format!(" {}", origin.trim())
     };
     format!(
-        "sandbox allow-scripts; default-src 'self'{origin}; script-src 'self' 'unsafe-inline'{origin}; style-src 'self' 'unsafe-inline'{origin}; img-src 'self' data: blob:{origin}; font-src 'self' data:{origin}; {connect_src}"
+        "sandbox allow-scripts; default-src 'self'{origin}; script-src 'self' 'unsafe-inline'{origin}; style-src 'self' 'unsafe-inline'{origin}; img-src 'self' data: blob:{origin}; font-src 'self' data:{origin}; media-src 'self'{origin}; {connect_src}; frame-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {frame_ancestors}"
     )
 }
 
@@ -740,6 +764,90 @@ mod tests {
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
         assert!(head.headers.contains("Content-Length: 58"));
+    }
+
+    #[test]
+    fn html_csp_completes_magpie_directives_without_loosening_connect_or_sandbox() {
+        let origin = "http://127.0.0.1:3456/_plugin/abc/";
+        let plain = html_csp(None, origin);
+        let directives: Vec<&str> = plain.split("; ").collect();
+        assert_eq!(directives[0], "sandbox allow-scripts");
+        assert!(plain.contains("connect-src 'none'"));
+        assert!(plain.contains(&format!("media-src 'self' {origin}")));
+        for expected in [
+            "frame-src 'none'",
+            "worker-src 'none'",
+            "object-src 'none'",
+            "form-action 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(
+                directives.contains(&expected),
+                "missing {expected} in {plain}"
+            );
+        }
+        let frame_ancestors = directives
+            .iter()
+            .find(|directive| directive.starts_with("frame-ancestors "))
+            .unwrap_or_else(|| panic!("missing frame-ancestors in {plain}"));
+        assert!(frame_ancestors.contains("'self'"), "{frame_ancestors}");
+        assert!(
+            frame_ancestors.contains("http://tauri.localhost")
+                && frame_ancestors.contains("https://tauri.localhost")
+                && frame_ancestors.contains("tauri://localhost"),
+            "{frame_ancestors}"
+        );
+        assert!(
+            frame_ancestors.contains("http://127.0.0.1:5173")
+                && frame_ancestors.contains("http://localhost:5173"),
+            "{frame_ancestors}"
+        );
+        assert!(!plain.contains("connect-src http:"), "{plain}");
+        assert!(!plain.contains("connect-src https:"), "{plain}");
+        assert!(!plain.contains("connect-src *"), "{plain}");
+        // Only the one sandbox directive, and no numeric service port on a
+        // plain page.
+        assert_eq!(plain.matches("sandbox").count(), 1, "{plain}");
+        assert!(!plain.contains("connect-src http://127.0.0.1:3477"), "{plain}");
+
+        let service = html_csp(Some(3477), origin);
+        assert!(service.contains(
+            "connect-src http://127.0.0.1:3477 ws://127.0.0.1:3477; frame-src 'none'"
+        ));
+        assert!(service.contains(&format!("media-src 'self' {origin}")));
+        for expected in [
+            "frame-src 'none'",
+            "worker-src 'none'",
+            "object-src 'none'",
+            "form-action 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(
+                service.split("; ").any(|directive| directive == expected),
+                "missing {expected} in {service}"
+            );
+        }
+        let connect = service
+            .split("; ")
+            .find(|directive| directive.starts_with("connect-src "))
+            .unwrap();
+        assert_eq!(connect, "connect-src http://127.0.0.1:3477 ws://127.0.0.1:3477");
+        assert!(!connect.contains("https:"), "{connect}");
+        assert!(!connect.contains("*"), "{connect}");
+
+        // A headless deployment behind an external origin stays free of the
+        // loopback dev-server sources; `'self'` covers its own framing.
+        let external = html_csp(None, "https://toolbox.example.com/_plugin/token/");
+        assert!(!external.contains("127.0.0.1"), "{external}");
+        assert!(!external.contains("localhost:5173"), "{external}");
+        assert!(
+            external.contains("frame-ancestors 'self' http://tauri.localhost"),
+            "{external}"
+        );
+        assert!(
+            external.contains("media-src 'self' https://toolbox.example.com/_plugin/token/"),
+            "{external}"
+        );
     }
 
     #[tokio::test]

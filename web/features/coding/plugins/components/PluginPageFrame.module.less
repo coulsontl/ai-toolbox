@@ -66,6 +66,34 @@
   font-variant-numeric: tabular-nums;
 }
 
+.busyStatus {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+}
+
+.busyDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  animation: busyPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes busyPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.45;
+  }
+}
+
 .actions {
   display: flex;
   flex: 0 0 auto;
@@ -236,5 +264,9 @@
   .toolButton,
   .retryButton {
     transition: none;
+  }
+
+  .busyDot {
+    animation: none;
   }
 }

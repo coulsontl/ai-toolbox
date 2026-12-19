@@ -27,8 +27,9 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "ai-toolbox-plugin-tools";
 /// Tool calls run in the host; the MCP call waits a little longer than the
-/// host's own tool deadline so the host's error wins.
-const TOOL_TIMEOUT_MS: u64 = 55_000;
+/// host's own tool deadline so the host's error wins. Ten minutes, the
+/// deadline Magpie gives plugin tools.
+const TOOL_TIMEOUT_MS: u64 = 600_000;
 const MAX_TOOL_NAME_BYTES: usize = 64;
 const MAX_PREFIX_BYTES: usize = 24;
 
@@ -362,13 +363,15 @@ async fn handle_tools_call(
         )
         .await
     {
-        Ok(value) => jsonrpc_result(id, tool_result(&tool_text(&value), false)),
+        Ok(value) => jsonrpc_result(id, tool_result_from_value(&value, false)),
         Err(error) => jsonrpc_result(id, tool_result(&error, true)),
     }
 }
 
-/// `host.js::runTool` answers `{ text }`; anything else is serialized so a
-/// surprising shape still reaches the agent.
+/// `host.js::runTool` answers `{ text, content? }`: `content` carries the
+/// multimodal MCP blocks the plugin returned (text, image, audio, resource,
+/// resource_link). Older hosts and plain string results only give `text`;
+/// anything else is serialized so a surprising shape still reaches the agent.
 fn tool_text(value: &Value) -> String {
     if let Some(text) = value.get("text").and_then(Value::as_str) {
         return text.to_string();
@@ -377,6 +380,20 @@ fn tool_text(value: &Value) -> String {
         return text.to_string();
     }
     value.to_string()
+}
+
+fn tool_result_from_value(value: &Value, is_error: bool) -> Value {
+    if let Some(content) = value
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|content| !content.is_empty())
+    {
+        return json!({
+            "content": content,
+            "isError": is_error,
+        });
+    }
+    tool_result(&tool_text(value), is_error)
 }
 
 fn tool_result(text: &str, is_error: bool) -> Value {
@@ -404,6 +421,7 @@ mod tests {
                     parameters: json!({ "type": "object", "properties": {} }),
                 })
                 .collect(),
+            reads_skills: false,
         }
     }
 
@@ -479,6 +497,40 @@ mod tests {
                 .map(|tool| tool.mcp_name.as_str())
                 .collect::<Vec<_>>(),
             vec!["demo_run", "demo_run_2", "demo_run_3"]
+        );
+    }
+
+    #[test]
+    fn tool_results_keep_multimodal_content_and_fall_back_to_text() {
+        assert_eq!(TOOL_TIMEOUT_MS, 600_000);
+
+        let multimodal = json!({
+            "text": "caption",
+            "content": [
+                { "type": "text", "text": "caption" },
+                { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" }
+            ]
+        });
+        let result = tool_result_from_value(&multimodal, false);
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"].as_array().unwrap().len(), 2);
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+
+        let plain = json!({ "text": "hello" });
+        assert_eq!(
+            tool_result_from_value(&plain, false),
+            json!({ "content": [{ "type": "text", "text": "hello" }], "isError": false })
+        );
+        assert_eq!(
+            tool_result_from_value(&json!("raw string"), true),
+            json!({ "content": [{ "type": "text", "text": "raw string" }], "isError": true })
+        );
+        // An empty content list falls back to the text field.
+        let empty_content = json!({ "text": "only text", "content": [] });
+        assert_eq!(
+            tool_result_from_value(&empty_content, false)["content"][0]["text"],
+            "only text"
         );
     }
 

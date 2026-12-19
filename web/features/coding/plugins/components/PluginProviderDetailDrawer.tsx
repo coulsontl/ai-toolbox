@@ -46,7 +46,9 @@ import {
   checkPluginAccount,
   checkinPluginAccount,
   getPluginAccountUsage,
+  openExternalUrl,
   reorderPluginAccounts,
+  runPluginAccountAction,
   setPluginAccountEnabled,
   setPluginAccountProxy,
   setPluginProviderAccountStrategy,
@@ -58,6 +60,7 @@ import {
   type ChannelScheduleStrategy,
   type InstalledPluginRecord,
   type PluginAccountSummary,
+  type PluginCardAction,
   type PluginCheckinResult,
   type PluginProviderOptionDeclaration,
   type PluginProviderRow,
@@ -270,6 +273,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   const [usageBusy, setUsageBusy] = React.useState(false);
   const [checkinResults, setCheckinResults] = React.useState<Record<string, PluginCheckinResult>>({});
   const [checkinBusy, setCheckinBusy] = React.useState(false);
+  const [cardActionBusyKey, setCardActionBusyKey] = React.useState<string | null>(null);
   const [checkBusyAccount, setCheckBusyAccount] = React.useState<string | null>(null);
   const [accountBusyKey, setAccountBusyKey] = React.useState<string | null>(null);
   const [providerAutoCheckinBusy, setProviderAutoCheckinBusy] = React.useState(false);
@@ -463,7 +467,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     return t('plugins.units.minute', { value: parts.value });
   };
 
-  const refreshUsage = React.useCallback(async (accountKeys?: string[], silent = false) => {
+  const refreshUsage = React.useCallback(async (accountKeys?: string[], silent = false, asked = false) => {
     if (!provider) return;
     const providerId = provider.id;
     const keys = accountKeys
@@ -481,7 +485,12 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
       try {
         return {
           accountKey,
-          usage: await getPluginAccountUsage(providerId, accountKey),
+          usage: await getPluginAccountUsage(
+            providerId,
+            accountKey,
+            null,
+            asked ? { asked: true } : undefined,
+          ),
           error: '',
         };
       } catch (error) {
@@ -561,7 +570,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
         autoFetchedUsageRef.current.delete(key);
       }
     }
-    void refreshUsage();
+    void refreshUsage(undefined, false, true);
   }, [open, provider, refreshUsage, usageRefreshNonce]);
 
   React.useEffect(() => {
@@ -609,7 +618,19 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     const failed = results.filter((result) =>
       result.result.outcome === 'failed' || result.result.outcome === 'captcha',
     ).length;
-    message.success(t('plugins.accounts.checkinSummary', { claimed, done, failed }));
+    const actionRequired = results.filter(
+      (result) => result.result.outcome === 'action_required',
+    ).length;
+    if (actionRequired > 0) {
+      message.warning(t('plugins.accounts.checkinSummaryActionRequired', {
+        claimed,
+        done,
+        failed,
+        actionRequired,
+      }));
+    } else {
+      message.success(t('plugins.accounts.checkinSummary', { claimed, done, failed }));
+    }
   };
 
   const handleCheck = async (account: PluginAccountSummary) => {
@@ -961,6 +982,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     if (result.outcome === 'captcha') {
       return t('plugins.accounts.checkinCaptcha');
     }
+    if (result.outcome === 'action_required') {
+      return t('plugins.accounts.checkinActionRequired');
+    }
     return t('plugins.accounts.checkinFailed');
   };
 
@@ -980,8 +1004,62 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     if (outcome === 'ineligible') return t('plugins.accounts.checkinOutcomeIneligible');
     if (outcome === 'inactive') return t('plugins.accounts.checkinOutcomeInactive');
     if (outcome === 'captcha') return t('plugins.accounts.checkinOutcomeCaptcha');
+    if (outcome === 'action_required') return t('plugins.accounts.checkinOutcomeActionRequired');
     if (outcome === 'failed') return t('plugins.accounts.checkinOutcomeFailed');
     return t('plugins.accounts.checkinOutcomeUnknown');
+  };
+
+  const runCardAction = async (
+    account: PluginAccountSummary,
+    action: PluginCardAction,
+  ) => {
+    if (!provider) {
+      return;
+    }
+    const providerId = provider.id;
+    const accountKey = account.account;
+    const actionLabel = pickLocalizedText(action.labels, action.label, i18n.language);
+    const confirmText = pickLocalizedText(action.confirms, action.confirm, i18n.language);
+    const execute = async () => {
+      const busyKey = `${accountKey}:${action.id}`;
+      setCardActionBusyKey(busyKey);
+      try {
+        const result = await runPluginAccountAction(providerId, accountKey, action.id);
+        const resultText = pickLocalizedText(result.messages, result.message, i18n.language);
+        if (resultText) {
+          message.success(resultText);
+        } else {
+          message.success(t('plugins.accounts.cardActionDone'));
+        }
+        if (result.url) {
+          try {
+            await openExternalUrl(result.url);
+          } catch (error) {
+            message.warning(
+              t('plugins.accounts.actionFailed', { error: formatPluginError(error) }),
+            );
+          }
+        }
+        await refreshUsage([accountKey], true, true);
+      } catch (error) {
+        message.error(
+          t('plugins.accounts.actionFailed', { error: formatPluginError(error) }),
+        );
+      } finally {
+        setCardActionBusyKey(null);
+      }
+    };
+    if (!confirmText) {
+      await execute();
+      return;
+    }
+    modal.confirm({
+      title: t('plugins.accounts.cardActionConfirmTitle', { label: actionLabel }),
+      content: confirmText,
+      okText: t('common.confirm'),
+      cancelText: t('common.cancel'),
+      onOk: execute,
+    });
   };
 
   const providerName = provider?.name || provider?.id || '';
@@ -1084,7 +1162,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                   type="button"
                   className={styles.actionButton}
                   disabled={usageBusy}
-                  onClick={() => void refreshUsage()}
+                  onClick={() => void refreshUsage(undefined, false, true)}
                 >
                   <Gauge size={15} aria-hidden="true" />
                   <span>{t('plugins.accounts.refreshUsageAll')}</span>
@@ -1252,6 +1330,11 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                   const usageError = usageErrors[account.account];
                   const quotaRows = quotaRowsByAccount[account.account] ?? [];
                   const checkinResult = checkinResults[account.account];
+                  const providerAccount = provider.accounts.find(
+                    (entry) => entry.key === account.account,
+                  );
+                  const planLabel = usage?.plan || providerAccount?.plan || '';
+                  const cardActions = usage?.actions ?? [];
                   const expiresAtTimestamp = account.expiresAt ? account.expiresAt : Number.NaN;
                   const expiry = Number.isFinite(expiresAtTimestamp)
                     && !Number.isNaN(new Date(expiresAtTimestamp).getTime())
@@ -1320,8 +1403,8 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                             <span className={styles.accountName} title={label}>
                               {primaryIdentity}
                             </span>
-                            {usage?.plan ? (
-                              <span className={styles.planPill}>{usage.plan}</span>
+                            {planLabel ? (
+                              <span className={styles.planPill}>{planLabel}</span>
                             ) : null}
                             <span className={styles.accountType}>
                               {account.authType === 'oauth'
@@ -1342,7 +1425,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                               className={styles.inlineIconButton}
                               aria-label={t('plugins.accounts.refreshUsage')}
                               disabled={usageBusy}
-                              onClick={() => void refreshUsage([account.account], true)}
+                              onClick={() => void refreshUsage([account.account], true, true)}
                             >
                               <RefreshCw size={13} aria-hidden="true" />
                             </button>
@@ -1531,7 +1614,11 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                                         ) : null}
                                       </span>
                                       {row.percent != null ? (
-                                        <span className={styles.quotaTrack} aria-hidden="true">
+                                        <span
+                                          className={styles.quotaTrack}
+                                          style={{ position: 'relative' }}
+                                          aria-hidden="true"
+                                        >
                                           <span
                                             className={`${styles.quotaFill} ${
                                               row.level === 'error'
@@ -1542,6 +1629,21 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                                             }`}
                                             style={{ width: `${Math.min(100, row.percent)}%` }}
                                           />
+                                          {row.marker != null ? (
+                                            <span
+                                              data-quota-marker="true"
+                                              style={{
+                                                position: 'absolute',
+                                                top: 0,
+                                                bottom: 0,
+                                                left: `${row.marker}%`,
+                                                width: 2,
+                                                marginLeft: -1,
+                                                background: 'currentColor',
+                                                opacity: 0.65,
+                                              }}
+                                            />
+                                          ) : null}
                                         </span>
                                       ) : null}
                                       {valueText ? (
@@ -1627,6 +1729,14 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                                   })}
                               </span>
                             ) : null}
+                            {account.lastCheckinOutcome === 'action_required' ? (
+                              <span className={styles.usageWarning}>
+                                {t('plugins.accounts.checkinActionRequired')}
+                                {account.lastCheckinMessage
+                                  ? ` · ${account.lastCheckinMessage}`
+                                  : ''}
+                              </span>
+                            ) : null}
                           </div>
                         ) : null}
                         {checkinResult ? (
@@ -1640,6 +1750,34 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                               {checkinStatusText(checkinResult)}
                               {checkinResult.message ? ` · ${checkinResult.message}` : ''}
                             </span>
+                          </div>
+                        ) : null}
+                        {cardActions.length > 0 ? (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                            {cardActions.map((action) => {
+                              const actionLabel = pickLocalizedText(
+                                action.labels,
+                                action.label,
+                                i18n.language,
+                              );
+                              const actionBusy = cardActionBusyKey === `${account.account}:${action.id}`;
+                              return (
+                                <button
+                                  key={action.id}
+                                  type="button"
+                                  className={styles.textButton}
+                                  disabled={Boolean(cardActionBusyKey)}
+                                  onClick={() => void runCardAction(account, action)}
+                                >
+                                  {actionBusy ? (
+                                    <Loader2 size={13} className={styles.spin} aria-hidden="true" />
+                                  ) : (
+                                    <Play size={13} aria-hidden="true" />
+                                  )}
+                                  <span>{actionLabel}</span>
+                                </button>
+                              );
+                            })}
                           </div>
                         ) : null}
                         </div>
@@ -1682,6 +1820,10 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
             ) : (
               <div className={styles.modelWall}>
                 {filteredModels.map((model) => {
+                  const contextWindow = model.maxContext && model.maxContext > 0
+                    ? model.maxContext
+                    : model.context;
+                  const modelTag = model.tag?.trim() ?? '';
                   const capabilityLabels = [
                     model.reasoning ? t('plugins.accounts.modelFlags.reasoning') : '',
                     model.image ? t('plugins.accounts.modelFlags.vision') : '',
@@ -1710,7 +1852,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                           </span>
                           <span>
                             {t('plugins.accounts.modelTooltipContext', {
-                              context: formatContextWindow(model.context),
+                              context: formatContextWindow(contextWindow),
                             })}
                           </span>
                           <span>
@@ -1777,9 +1919,12 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                         ) : model.rate > 0 ? (
                           <span className={styles.modelBadge}>{model.rate}×</span>
                         ) : null}
-                        {model.context > 0 ? (
+                        {modelTag ? (
+                          <span className={styles.modelBadge}>{modelTag}</span>
+                        ) : null}
+                        {contextWindow > 0 ? (
                           <span className={styles.modelBadge}>
-                            {formatContextWindow(model.context)}
+                            {formatContextWindow(contextWindow)}
                           </span>
                         ) : null}
                       </button>

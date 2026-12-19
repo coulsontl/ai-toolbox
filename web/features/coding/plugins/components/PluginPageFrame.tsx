@@ -16,7 +16,6 @@ import {
   isPluginBridgeRecord,
   readPluginBridgeImagePayload,
   requirePluginBridgeString,
-  type PluginBridgeResponse,
 } from '../utils/pluginBridge';
 import {
   subscribeExtensionTaskStatusChanges,
@@ -26,11 +25,14 @@ import { handleExtensionTaskBridgeRequest } from '../utils/extensionTaskBridge';
 import { handleExtensionChannelsBridgeRequest } from '../utils/extensionChannelsBridge';
 import { handleExtensionGatewayBridgeRequest } from '../utils/extensionGatewayBridge';
 import {
+  describePluginPageBridgeError,
   isEarlyServiceHelloMessage,
   isPluginPageExtensionTaskBridgeAllowed,
+  readPluginPageBusySignal,
   resolvePluginPageLoadDecision,
   resolveTrustedServiceOrigin,
   shouldAcceptPluginPageBridgeMessage,
+  validatePluginPageCopyText,
 } from '../utils/pluginPageBridgeGuard';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
 import type { PluginBridgeTheme } from '../utils/pluginPageTheme';
@@ -38,6 +40,10 @@ import PluginPageGlyph from './PluginPageGlyph';
 import styles from './PluginPageFrame.module.less';
 
 const HELLO_TIMEOUT_MS = 10_000;
+
+type PluginPageBridgeResponse =
+  | { ok: true; result?: unknown }
+  | { ok: false; error: string; code?: string };
 
 interface BridgeError {
   kind: 'timeout' | 'page' | 'navigation';
@@ -73,6 +79,8 @@ interface PluginPageFrameProps {
   onOpenInstall: (packageName: string) => void;
   /** Confirms the latest queued action reached the page's bridge. */
   onActionDelivered?: (seq: number) => void;
+  /** Whether the page reports itself busy (`magpie.busy`). */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 /**
@@ -97,6 +105,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   onOpenOptions,
   onOpenInstall,
   onActionDelivered,
+  onBusyChange,
 }) => {
   const { t, i18n } = useTranslation();
   const title = getPluginPageTitle(page, i18n.language);
@@ -125,6 +134,8 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   const [handshakeEpoch, setHandshakeEpoch] = React.useState(0);
   const [handshakeDone, setHandshakeDone] = React.useState(false);
   const [bridgeError, setBridgeError] = React.useState<BridgeError | null>(null);
+  const [pageBusy, setPageBusy] = React.useState(false);
+  const pageBusyRef = React.useRef(false);
 
   // The bridge listener is bound once per iframe, so everything it answers
   // reads from this latest-values ref instead of a stale closure.
@@ -135,6 +146,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     pendingAction,
     onOptionsChanged,
     onOpenInstall,
+    onBusyChange,
   });
   React.useLayoutEffect(() => {
     liveRef.current = {
@@ -144,8 +156,27 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       pendingAction,
       onOptionsChanged,
       onOpenInstall,
+      onBusyChange,
     };
-  }, [onOpenInstall, onOptionsChanged, options, pendingAction, theme, visible]);
+  }, [onBusyChange, onOpenInstall, onOptionsChanged, options, pendingAction, theme, visible]);
+
+  const updatePageBusy = React.useCallback((busy: boolean) => {
+    if (pageBusyRef.current === busy) {
+      return;
+    }
+    pageBusyRef.current = busy;
+    setPageBusy(busy);
+    liveRef.current.onBusyChange?.(busy);
+  }, []);
+
+  const resetPageBusy = React.useCallback(() => {
+    if (!pageBusyRef.current) {
+      return;
+    }
+    pageBusyRef.current = false;
+    setPageBusy(false);
+    liveRef.current.onBusyChange?.(false);
+  }, []);
 
   const describeError = React.useCallback(
     (error: unknown) => formatPluginError(error),
@@ -196,7 +227,15 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     deliveredActionSeqRef.current = 0;
     setHandshakeDone(false);
     setBridgeError(null);
-  }, [frameKey, sessionUrl]);
+    resetPageBusy();
+  }, [frameKey, resetPageBusy, sessionUrl]);
+
+  React.useEffect(() => () => {
+    if (pageBusyRef.current) {
+      pageBusyRef.current = false;
+      liveRef.current.onBusyChange?.(false);
+    }
+  }, []);
 
   const handleFrameLoad = React.useCallback(() => {
     loadCountRef.current += 1;
@@ -234,11 +273,12 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     // The iframe navigated itself (link click, form submit, script redirect).
     // Its origin no longer matches the trusted plugin page, so stop talking to
     // it rather than expose host capabilities to whatever it loaded.
+    resetPageBusy();
     setBridgeError({
       kind: 'navigation',
       detail: t('plugins.pageHost.navigationBlockedDetail'),
     });
-  }, [session?.serviceUrl, t]);
+  }, [resetPageBusy, session?.serviceUrl, t]);
 
   // A page hidden from the reader has not had its chance to answer yet; the
   // ten-second fuse only runs while the page is actually shown.
@@ -367,7 +407,10 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         id?: number | string;
         method?: string;
         params?: Record<string, unknown>;
+        event?: string;
+        data?: unknown;
         error?: string;
+        code?: string;
       } | null;
       if (!message || message.magpie !== 1) {
         return;
@@ -383,6 +426,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         }
         handshakeRef.current = false;
         setHandshakeDone(false);
+        resetPageBusy();
         setBridgeError({
           kind: 'navigation',
           detail: t('plugins.pageHost.navigationBlockedDetail'),
@@ -420,11 +464,18 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         return;
       }
 
+      const busySignal = readPluginPageBusySignal(message);
+      if (busySignal !== null) {
+        updatePageBusy(busySignal);
+        return;
+      }
+
       if (message.method === 'error') {
         if (helloTimerRef.current !== null) {
           window.clearTimeout(helloTimerRef.current);
           helloTimerRef.current = null;
         }
+        resetPageBusy();
         setBridgeError({
           kind: 'page',
           detail: String(message.params?.message ?? t('plugins.pageHost.errorFallback')),
@@ -437,14 +488,14 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         return;
       }
 
-      const respond = (payload: PluginBridgeResponse) => {
+      const respond = (payload: PluginPageBridgeResponse) => {
         iframe.contentWindow?.postMessage(
           { magpie: 1, id: requestId, ...payload },
           getBridgeTargetOrigin(),
         );
       };
 
-      const handleRequest = async (): Promise<PluginBridgeResponse> => {
+      const handleRequest = async (): Promise<PluginPageBridgeResponse> => {
         const params = message.params ?? {};
         if (message.method !== 'hello' && !handshakeRef.current) {
           return { ok: false, error: 'hello required before bridge requests' };
@@ -468,6 +519,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
                 dark: current.theme.dark,
                 lang: current.theme.lang,
                 tokens: current.theme.tokens,
+                wall: current.theme.wall,
                 context: {
                   pluginId: page.pluginId,
                   pageId: page.pageId,
@@ -484,13 +536,22 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             return { ok: true, result: liveRef.current.options ?? {} };
           case 'options.set': {
             const nextOptions = isPluginBridgeRecord(params.options) ? params.options : params;
-            const stored = await setPluginPageBridgeOptions(
-              page.pluginId,
-              nextOptions,
-            );
-            liveRef.current = { ...liveRef.current, options: stored };
-            liveRef.current.onOptionsChanged(page.pluginId, stored);
-            return { ok: true, result: stored };
+            try {
+              const stored = await setPluginPageBridgeOptions(
+                page.pluginId,
+                nextOptions,
+              );
+              liveRef.current = { ...liveRef.current, options: stored };
+              liveRef.current.onOptionsChanged(page.pluginId, stored);
+              return { ok: true, result: stored };
+            } catch (error) {
+              const described = describePluginPageBridgeError(error, describeError(error));
+              return {
+                ok: false,
+                error: described.message,
+                ...(described.code ? { code: described.code } : {}),
+              };
+            }
           }
           case 'read': {
             const scope = typeof params.scope === 'string'
@@ -656,6 +717,24 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
             });
             return { ok: true, result };
           }
+          case 'text.copy': {
+            const validated = validatePluginPageCopyText(params.text);
+            if (!validated.ok) {
+              return { ok: false, error: validated.error };
+            }
+            try {
+              if (!navigator.clipboard?.writeText) {
+                return { ok: false, error: 'Clipboard is unavailable in this window' };
+              }
+              await navigator.clipboard.writeText(validated.text);
+            } catch (error) {
+              const detail = error instanceof Error && error.message
+                ? `: ${error.message}`
+                : '';
+              return { ok: false, error: `Could not write to the clipboard${detail}` };
+            }
+            return { ok: true, result: { ok: true } };
+          }
           case 'image.copy': {
             const data = await readPluginBridgeImagePayload(params.data ?? params.png);
             if (!data) {
@@ -730,7 +809,17 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [bridgeNonce, describeError, expectedServiceOrigin, page.pageId, page.pluginId, session, t]);
+  }, [
+    bridgeNonce,
+    describeError,
+    expectedServiceOrigin,
+    page.pageId,
+    page.pluginId,
+    resetPageBusy,
+    session,
+    t,
+    updatePageBusy,
+  ]);
 
   const handleReload = () => {
     handshakeRef.current = false;
@@ -796,6 +885,16 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
               ) : null}
             </span>
           </div>
+          {pageBusy ? (
+            <span
+              className={styles.busyStatus}
+              role="status"
+              aria-label={t('plugins.tasks.status.running')}
+              title={t('plugins.tasks.status.running')}
+            >
+              <span className={styles.busyDot} aria-hidden="true" />
+            </span>
+          ) : null}
           <div className={styles.actions}>
             <Tooltip title={t('plugins.pageHost.showInTopBarTooltip')}>
               <label className={styles.pinToggle}>

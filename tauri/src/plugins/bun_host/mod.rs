@@ -16,7 +16,7 @@ pub mod proc_tree;
 pub mod protocol;
 pub mod stream;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -110,6 +110,9 @@ pub struct PluginToolDef {
 pub struct PluginToolSet {
     pub spec: String,
     pub tools: Vec<PluginToolDef>,
+    /// Whether the plugin's package.json asked for `skills:read`; only such
+    /// tools are handed the central skills list and `ctx.readSkill`.
+    pub reads_skills: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -328,6 +331,10 @@ struct HostInner {
     /// The `MAGPIE_ADDR` this process was started with. When the gateway moves,
     /// a running page service must be restarted to read the new value.
     loaded_gateway_addr: Option<String>,
+    /// Model tags pushed by `magpie.tag` while the current host runs:
+    /// provider id → lowercase model id → tag. Cleared when the host starts
+    /// again or stops, as the plugin's pushed tags last only while it runs.
+    model_tags: HashMap<String, HashMap<String, String>>,
 }
 
 impl HostInner {
@@ -345,6 +352,44 @@ impl HostInner {
             tools: Vec::new(),
             loaded_signature: None,
             loaded_gateway_addr: None,
+            model_tags: HashMap::new(),
+        }
+    }
+
+    /// Keep the tags a `tag` event named, as Magpie's `noteTags` does: a
+    /// cleaned string (\"\" for none) overrides the listed tag, `None` gives
+    /// the listed tag back, and both providers and models per provider are
+    /// capped. Models keep their lowercase id so `ModelTag` lookup is case
+    /// insensitive.
+    fn note_model_tags(&mut self, provider: &str, tags: &[(String, Option<String>)]) {
+        if provider.is_empty() || tags.is_empty() {
+            return;
+        }
+        const TAG_PROVIDERS: usize = 200;
+        const TAG_MODELS: usize = 1000;
+        if !self.model_tags.contains_key(provider) && self.model_tags.len() >= TAG_PROVIDERS {
+            return;
+        }
+        let map = self.model_tags.entry(provider.to_string()).or_default();
+        for (model_id, tag) in tags {
+            let key = model_id.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            match tag {
+                None => {
+                    map.remove(&key);
+                }
+                Some(tag) => {
+                    if !map.contains_key(&key) && map.len() >= TAG_MODELS {
+                        continue;
+                    }
+                    map.insert(key, tag.clone());
+                }
+            }
+        }
+        if map.is_empty() {
+            self.model_tags.remove(provider);
         }
     }
 
@@ -489,6 +534,10 @@ pub struct BunHost {
     /// hooks. The gateway consults this on every request, so it is cached and
     /// refreshed with the plugin list instead of reading the database.
     gateway_hooks_enabled: AtomicBool,
+    /// `(provider, account, expires_at)` pairs already announced as an
+    /// `ending` sign-in to gateway hooks, so a failed renewal does not spawn
+    /// a notice on every background pass.
+    notified_sign_in_ending: StdMutex<HashSet<(String, String, i64)>>,
 }
 
 impl BunHost {
@@ -502,7 +551,13 @@ impl BunHost {
             start_lock: Mutex::new(()),
             logs: Arc::new(RuntimeLogRing::new()),
             gateway_hooks_enabled,
+            notified_sign_in_ending: StdMutex::new(HashSet::new()),
         }
+    }
+
+    /// Every pushed model tag, by provider id and lowercase model id.
+    pub async fn model_tags(&self) -> HashMap<String, HashMap<String, String>> {
+        self.inner.lock().await.model_tags.clone()
     }
 
     // ---- asynchronous gateway hooks ---------------------------------------
@@ -786,6 +841,7 @@ impl BunHost {
             inner.process = None;
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
+            inner.model_tags.clear();
             inner.backoff_until = None;
         }
 
@@ -1142,6 +1198,7 @@ impl BunHost {
             inner.tools.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
+            inner.model_tags.clear();
             inner.last_error = Some(error.to_string());
             // A start that fails during `init` is as unusable as a crash; count
             // it so an always-failing plugin set cannot retry forever.
@@ -1178,6 +1235,7 @@ impl BunHost {
             inner.tools.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
+            inner.model_tags.clear();
             inner.crashes = 0;
             inner.circuit_open = false;
             inner.backoff_until = None;
@@ -1263,6 +1321,7 @@ impl BunHost {
             inner.tools.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
+            inner.model_tags.clear();
             inner.started_at = None;
             for (_, pending) in inner.pending.drain() {
                 pending.fail("The plugin host was stopped");
@@ -1556,7 +1615,23 @@ impl BunHost {
         timeout_ms: u64,
         agent: Option<&str>,
     ) -> Result<Value, String> {
-        self.call(
+        let reads_skills = {
+            let inner = self.inner.lock().await;
+            inner
+                .tools
+                .iter()
+                .any(|set| set.spec == spec && set.reads_skills)
+        };
+        let (skills, skills_error) = if reads_skills {
+            match self.collect_tool_skills().await {
+                Ok(list) => (Value::Array(list), String::new()),
+                Err(error) => (Value::Null, error),
+            }
+        } else {
+            (Value::Null, String::new())
+        };
+        let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+        self.call_with_timeout(
             "tool",
             json!({
                 "spec": spec,
@@ -1564,9 +1639,62 @@ impl BunHost {
                 "args": args,
                 "ms": timeout_ms,
                 "agent": agent.unwrap_or(""),
+                "skills": skills,
+                "skillsError": skills_error,
             }),
+            rpc_timeout,
         )
         .await
+    }
+
+    /// The central Skills library given to tools whose package asked for
+    /// `skills:read`: a read-only list of `{name, description, source, manual,
+    /// file}`. Only `SKILL.md` files inside the central repo are listed, so
+    /// the host's `ctx.readSkill(name)` can only open those files.
+    async fn collect_tool_skills(&self) -> Result<Vec<Value>, String> {
+        use crate::coding::skills::{central_repo, frontmatter, skill_store};
+
+        let central = central_repo::resolve_central_repo_path_without_app(&self.db)?;
+        if !central.exists() {
+            return Ok(Vec::new());
+        }
+        let central_canonical = std::fs::canonicalize(&central)
+            .map_err(|error| format!("Failed to resolve the skills directory: {error}"))?;
+        let skills = skill_store::get_managed_skills(&self.db).await?;
+        let mut listed = Vec::new();
+        for skill in skills {
+            if !skill.management_enabled {
+                continue;
+            }
+            let name = skill.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let folder =
+                central_repo::resolve_skill_central_path(&skill.central_path, &central);
+            let Ok(folder_canonical) = std::fs::canonicalize(&folder) else {
+                continue;
+            };
+            if !folder_canonical.starts_with(&central_canonical) {
+                continue;
+            }
+            let Ok(file_canonical) = std::fs::canonicalize(folder_canonical.join("SKILL.md"))
+            else {
+                continue;
+            };
+            if !file_canonical.starts_with(&central_canonical) || !file_canonical.is_file() {
+                continue;
+            }
+            let (_, description) = frontmatter::parse_skill_md_frontmatter(&file_canonical);
+            listed.push(json!({
+                "name": name,
+                "description": description.unwrap_or_default(),
+                "source": skill.source_type,
+                "manual": false,
+                "file": display_path(&file_canonical),
+            }));
+        }
+        Ok(listed)
     }
 
     // ---- provider-specific helpers ----------------------------------------
@@ -1629,15 +1757,130 @@ impl BunHost {
         self.call("usage", params).await
     }
 
+    /// Run one card action the provider declared (`auth.action`).
+    pub async fn action(&self, params: Value) -> Result<Value, String> {
+        self.call("action", params).await
+    }
+
     pub async fn checkin(&self, params: Value) -> Result<Value, String> {
-        self.call("checkin", params).await
+        let result = self.call("checkin", params).await?;
+        Ok(normalize_checkin_result(result, chrono::Utc::now()))
     }
 
     /// Renew one OAuth account if it is due (`keepSignedIn`). The host itself
     /// honours the plugin's `auth.keepAlive !== false` and does nothing when
     /// the token is not near expiry.
-    pub async fn keep_signed_in(&self, params: Value) -> Result<Value, String> {
-        self.call("keepSignedIn", params).await
+    ///
+    /// A due sign-in that did not renew is announced to gateway hooks as
+    /// `state: "ending"` with its `endsAt`, once per token expiry.
+    pub async fn keep_signed_in(self: &Arc<Self>, params: Value) -> Result<Value, String> {
+        let result = self.call("keepSignedIn", params.clone()).await?;
+        self.announce_sign_in_ending(&params, &result);
+        Ok(result)
+    }
+
+    fn announce_sign_in_ending(self: &Arc<Self>, params: &Value, result: &Value) {
+        let due = result.get("due").and_then(Value::as_bool).unwrap_or(false);
+        let renewed = result
+            .get("renewed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let gone = result.get("gone").and_then(Value::as_bool).unwrap_or(false);
+        if !due || renewed || gone || !self.has_enabled_gateway_hooks() {
+            return;
+        }
+        let Some(provider) = params.get("provider").and_then(Value::as_str) else {
+            return;
+        };
+        let requested_account = params
+            .get("account")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let accounts = match auth::list_accounts(&self.db, &self.paths) {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                log::debug!("could not read accounts for sign-in ending notice: {error}");
+                return;
+            }
+        };
+        let account_key = if requested_account.trim().is_empty() {
+            provider.to_string()
+        } else {
+            requested_account.trim().to_string()
+        };
+        let Some(account) = accounts
+            .iter()
+            .find(|account| account.account == account_key && account.provider == provider)
+        else {
+            return;
+        };
+        let Some(expires_at) = account.expires_at.filter(|expires| *expires > 0) else {
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if expires_at <= now_ms {
+            return;
+        }
+        {
+            let mut notified = self
+                .notified_sign_in_ending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !notified.insert((
+                provider.to_string(),
+                account.account.clone(),
+                expires_at,
+            )) {
+                return;
+            }
+            // One expiry per account is remembered; an older token's entry is
+            // dropped once a newer expiry is announced.
+            notified.retain(|(known_provider, known_account, known_expires)| {
+                !(known_provider == provider
+                    && known_account == &account.account
+                    && *known_expires != expires_at)
+            });
+        }
+        let provider_name = store::list_installed_plugins(&self.db)
+            .ok()
+            .and_then(|records| {
+                records.into_iter().find_map(|record| {
+                    if !record.providers.iter().any(|id| id == provider) {
+                        return None;
+                    }
+                    let display = record.display_name.trim();
+                    if !display.is_empty() {
+                        Some(display.to_string())
+                    } else {
+                        let package = record.package_name.trim();
+                        (!package.is_empty()).then(|| package.to_string())
+                    }
+                })
+            })
+            .unwrap_or_else(|| provider.to_string());
+        let label = [&account.display_name, &account.email, &account.user]
+            .into_iter()
+            .map(|text| text.trim())
+            .find(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| account.account.clone());
+        let ends_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expires_at)
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_default();
+        if ends_at.is_empty() {
+            return;
+        }
+        let event = json!({
+            "provider": provider,
+            "providerName": provider_name,
+            "account": label,
+            "state": "ending",
+            "endsAt": ends_at,
+        });
+        let host = Arc::clone(self);
+        tokio::spawn(async move {
+            host.gateway_request_sign_in(event).await;
+        });
     }
 
     pub async fn check(&self, params: Value) -> Result<Value, String> {
@@ -1788,6 +2031,10 @@ fn parse_plugin_tool_set(plugin: &Value) -> Option<PluginToolSet> {
     Some(PluginToolSet {
         spec: spec.to_string(),
         tools,
+        reads_skills: plugin
+            .get("readsSkills")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -2006,11 +2253,88 @@ async fn handle_host_line(line: &str, state: &Arc<Mutex<HostInner>>, logs: &Arc<
                 }
             }
         }
-        HostMessage::Event(event) => handle_host_event(event, logs),
+        HostMessage::Event(event) => {
+            if let HostEvent::Other { kind } = &event {
+                if kind == "tag" {
+                    if let Some((provider, tags)) = parse_model_tag_event(line) {
+                        state.lock().await.note_model_tags(&provider, &tags);
+                    }
+                }
+            }
+            handle_host_event(event, logs);
+        }
         HostMessage::Invalid(message) => {
             logs.push("protocol", "warn", &message);
         }
     }
+}
+
+/// A canonicalized path without Windows' `\\?\` verbatim prefix, so the
+/// Bun host can open it like any ordinary path.
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.replace('\\', "/");
+        }
+    }
+    text.to_string()
+}
+
+/// `checkin` results: `action_required` stands until the next Beijing day
+/// (as `captcha` does), so when the plugin gave no `until` it gets the next
+/// Beijing midnight. Without it the background pass would ask again on every
+/// tick, since it only knows the outcomes it was written with.
+fn normalize_checkin_result(result: Value, now: chrono::DateTime<chrono::Utc>) -> Value {
+    let mut result = result;
+    let Some(object) = result.as_object_mut() else {
+        return result;
+    };
+    let outcome = object.get("outcome").and_then(Value::as_str).unwrap_or("");
+    if outcome != "action_required" {
+        return result;
+    }
+    let has_until = object
+        .get("until")
+        .and_then(Value::as_str)
+        .is_some_and(|until| !until.trim().is_empty());
+    if has_until {
+        return result;
+    }
+    if let Some(until) = next_beijing_midnight_rfc3339(now) {
+        object.insert("until".to_string(), Value::String(until));
+    }
+    result
+}
+
+/// RFC 3339 of the next midnight in Beijing (UTC+8), the day boundary the
+/// plugin check-in schedule uses.
+fn next_beijing_midnight_rfc3339(now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    use chrono::{FixedOffset, TimeZone};
+    let zone = FixedOffset::east_opt(8 * 3600)?;
+    let next_date = now.with_timezone(&zone).date_naive().succ_opt()?;
+    let midnight = zone
+        .from_local_datetime(&next_date.and_hms_opt(0, 0, 0)?)
+        .single()?;
+    Some(midnight.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+}
+
+/// Decode a `tag` event's provider and pushed tags from its raw line.
+/// `protocol.rs` discards unknown event payloads, so the line is read again
+/// here: `tags` maps model ids to a cleaned string (or null to drop the push).
+fn parse_model_tag_event(line: &str) -> Option<(String, Vec<(String, Option<String>)>)> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let provider = value.get("provider").and_then(Value::as_str)?;
+    let object = value.get("tags").and_then(Value::as_object)?;
+    let mut tags = Vec::with_capacity(object.len());
+    for (model_id, tag) in object {
+        match tag {
+            Value::Null => tags.push((model_id.clone(), None)),
+            Value::String(text) => tags.push((model_id.clone(), Some(text.clone()))),
+            _ => {}
+        }
+    }
+    Some((provider.to_string(), tags))
 }
 
 fn handle_host_event(event: HostEvent, logs: &Arc<RuntimeLogRing>) {
@@ -2099,6 +2423,7 @@ async fn on_process_gone(
     inner.last_error = Some(message.clone());
     inner.tools.clear();
     inner.loaded_signature = None;
+    inner.model_tags.clear();
     match next_backoff(inner.crashes) {
         Some(backoff) => inner.backoff_until = Some(Instant::now() + backoff),
         None => {
@@ -3142,5 +3467,75 @@ mod tests {
         let result = rx.try_recv().unwrap();
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn model_tag_events_are_parsed_cached_and_removed() {
+        let line = r#"{"event":"tag","provider":"demo","tags":{"Model-1":"New","Model-2":"","Model-3":null}}"#;
+        let (provider, tags) = parse_model_tag_event(line).unwrap();
+        assert_eq!(provider, "demo");
+        assert_eq!(
+            tags,
+            vec![
+                ("Model-1".to_string(), Some("New".to_string())),
+                ("Model-2".to_string(), Some(String::new())),
+                ("Model-3".to_string(), None),
+            ]
+        );
+
+        let mut inner = HostInner::new();
+        inner.note_model_tags(&provider, &tags);
+        assert_eq!(
+            inner.model_tags.get("demo").and_then(|tags| tags.get("model-1")),
+            Some(&"New".to_string())
+        );
+        // An empty pushed tag overrides the listed one; null gives it back.
+        assert_eq!(
+            inner.model_tags.get("demo").and_then(|tags| tags.get("model-2")),
+            Some(&String::new())
+        );
+        inner.note_model_tags(
+            "demo",
+            &[("Model-1".to_string(), None), ("Model-2".to_string(), None)],
+        );
+        assert!(!inner.model_tags.contains_key("demo"));
+    }
+
+    #[test]
+    fn action_required_checkin_stands_until_the_next_beijing_midnight() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-03-10T15:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let result = normalize_checkin_result(
+            json!({ "outcome": "action_required", "message": "claim the reward", "until": "" }),
+            now,
+        );
+        assert_eq!(result["outcome"], "action_required");
+        assert_eq!(result["until"], "2026-03-11T00:00:00+08:00");
+
+        // A plugin-provided until and non-action_required outcomes stay as sent.
+        let with_until = normalize_checkin_result(
+            json!({ "outcome": "action_required", "until": "2026-03-11T02:00:00Z" }),
+            now,
+        );
+        assert_eq!(with_until["until"], "2026-03-11T02:00:00Z");
+        let failed = normalize_checkin_result(json!({ "outcome": "failed" }), now);
+        assert!(failed.get("until").is_none());
+    }
+
+    #[test]
+    fn display_path_strips_the_windows_verbatim_prefix() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\data\skills\demo\SKILL.md")),
+            if cfg!(windows) {
+                "C:/data/skills/demo/SKILL.md"
+            } else {
+                r"\\?\C:\data\skills\demo\SKILL.md"
+            }
+        );
+        assert_eq!(
+            display_path(Path::new("/data/skills/demo/SKILL.md")),
+            "/data/skills/demo/SKILL.md"
+        );
     }
 }

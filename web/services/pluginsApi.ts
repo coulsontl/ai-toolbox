@@ -770,6 +770,27 @@ export interface PluginProviderOptionDeclaration {
   placement?: string | null;
 }
 
+/** One card action a usage reading declared (`auth.action`). */
+export interface PluginCardAction {
+  /** Lower-case letters, digits, dashes and underscores, at most 40. */
+  id: string;
+  label: string;
+  /** Asked before the action runs; empty when no confirmation is needed. */
+  confirm: string;
+  /** Localized labels keyed by language code. */
+  labels?: Record<string, string>;
+  /** Localized confirmations keyed by language code. */
+  confirms?: Record<string, string>;
+}
+
+/** What running one card action came back with. */
+export interface PluginActionRunResult {
+  message: string;
+  messages?: Record<string, string>;
+  /** An https URL to open after the click; empty when none. */
+  url?: string;
+}
+
 export interface PluginProviderModel {
   id: string;
   name: string;
@@ -779,6 +800,14 @@ export interface PluginProviderModel {
   context: number;
   input: number;
   output: number;
+  /** Declared context window in tokens, when the plugin says it. */
+  maxContext?: number;
+  /** Older model ids this id replaced. */
+  former?: string[];
+  /** Whether the model has a search tool. */
+  searchTool?: boolean;
+  /** The tag the listing or `magpie.tag` gives the model; empty for none. */
+  tag?: string;
   reasoning: boolean;
   image: boolean;
   imageSaid: boolean;
@@ -806,6 +835,8 @@ export interface PluginProviderAccount {
   accountId: string;
   hint: string;
   models?: string[];
+  /** Plan label the listing declared for this account. */
+  plan?: string;
   fellBack: boolean;
   listError: string;
 }
@@ -834,6 +865,14 @@ export interface PluginProviderRow {
   renews: boolean;
   renewLead: number;
   rotating: boolean;
+  /** The plugin declared deferred tools. */
+  deferredTools?: boolean;
+  /** The plugin asks for passthrough handling. */
+  passthrough?: boolean;
+  /** Usage only reads through the provider's usage command. */
+  usageCmdOnly?: boolean;
+  /** Whether the provider declares card actions (`auth.action`). */
+  actions?: boolean;
   options: PluginProviderOptionDeclaration[];
   /** Persisted per-provider option switches; missing entries fall back to `options[].default`. */
   optionValues?: Record<string, boolean>;
@@ -967,8 +1006,14 @@ export interface PluginUsageWindow {
   aside: boolean;
   runsOutAt: string;
   runsOut: number;
+  outlasts?: number;
   credits: boolean;
+  free?: boolean;
   balance: number | null;
+  /** The plugin's own balance text, when it gave one. */
+  balanceText?: string;
+  /** Marker position (0–100) a card may draw on the quota bar, or null. */
+  marker?: number | null;
 }
 
 export interface PluginUsageResetList {
@@ -978,10 +1023,12 @@ export interface PluginUsageResetList {
   fiveHour: number;
   weekly: number;
   team: boolean;
-  each: Array<{ until: string; window: string }>;
+  each: Array<{ id?: string; until: string; window: string }>;
 }
 
 export interface PluginUsage {
+  /** The host could not read usage for this account (not an error). */
+  notRead?: boolean;
   plan: string;
   until: string;
   /** `auto` | `off` | empty. */
@@ -993,10 +1040,12 @@ export interface PluginUsage {
   signIn: string;
   resets: PluginUsageResetList | null;
   windows: PluginUsageWindow[];
+  /** Card actions the provider's usage hook declared. */
+  actions?: PluginCardAction[];
 }
 
 export interface PluginCheckinResult {
-  /** `claimed` | `done` | `ineligible` | `inactive` | `captcha` | `failed`. */
+  /** `claimed` | `done` | `ineligible` | `inactive` | `captcha` | `action_required` | `failed`. */
   outcome: string;
   credit: number;
   streak: number;
@@ -1666,14 +1715,46 @@ export const checkPluginAccount = (
     proxy: proxy ?? null,
   });
 
+export interface PluginAccountUsageOptions {
+  printOnly?: boolean;
+  asked?: boolean;
+  usageCmdOnly?: boolean;
+}
+
 export const getPluginAccountUsage = (
   provider: string,
   account?: string | null,
   proxy?: string | null,
-): Promise<PluginUsage> =>
-  invoke<PluginUsage>('plugins_account_usage', {
+  options?: PluginAccountUsageOptions,
+): Promise<PluginUsage> => {
+  if (options?.printOnly || options?.asked || options?.usageCmdOnly) {
+    return invoke<PluginUsage>('plugins_account_usage_with_options', {
+      provider,
+      account: account ?? null,
+      proxy: proxy ?? null,
+      printOnly: options.printOnly ?? false,
+      asked: options.asked ?? false,
+      usageCmdOnly: options.usageCmdOnly ?? false,
+    });
+  }
+  return invoke<PluginUsage>('plugins_account_usage', {
     provider,
     account: account ?? null,
+    proxy: proxy ?? null,
+  });
+};
+
+/** Run one card action (`auth.action`) a provider declared for this account. */
+export const runPluginAccountAction = (
+  provider: string,
+  account: string | null | undefined,
+  id: string,
+  proxy?: string | null,
+): Promise<PluginActionRunResult> =>
+  invoke<PluginActionRunResult>('plugins_run_account_action', {
+    provider,
+    account: account ?? null,
+    id,
     proxy: proxy ?? null,
   });
 

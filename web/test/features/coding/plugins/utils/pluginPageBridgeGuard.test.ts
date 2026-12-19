@@ -4,11 +4,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  describePluginPageBridgeError,
   isEarlyServiceHelloMessage,
   isPluginPageExtensionTaskBridgeAllowed,
+  MAX_PLUGIN_PAGE_COPY_BYTES,
+  readPluginPageBusySignal,
   resolvePluginPageLoadDecision,
   resolveTrustedServiceOrigin,
   shouldAcceptPluginPageBridgeMessage,
+  validatePluginPageCopyText,
 } from '../../../../../features/coding/plugins/utils/pluginPageBridgeGuard.ts';
 
 const SERVICE_URL = 'http://127.0.0.1:3488';
@@ -287,4 +291,64 @@ test('early service hello: the adopted mode then accepts its nonce-less hello', 
     }),
     true,
   );
+});
+
+test('bridge errors expose the options_too_large code from a backend string prefix', () => {
+  assert.deepEqual(
+    describePluginPageBridgeError(
+      'options_too_large: Plugin options are 1048577 bytes of compact JSON; at most 1 MiB is allowed',
+      'fallback',
+    ),
+    {
+      message: 'Plugin options are 1048577 bytes of compact JSON; at most 1 MiB is allowed',
+      code: 'options_too_large',
+    },
+  );
+  assert.deepEqual(
+    describePluginPageBridgeError({ code: 'options_too_large' }, 'fallback'),
+    { message: 'Plugin options can be at most 1 MiB of JSON', code: 'options_too_large' },
+  );
+  assert.deepEqual(
+    describePluginPageBridgeError(new Error('Plugin is disabled'), 'fallback'),
+    { message: 'Plugin is disabled' },
+  );
+  assert.deepEqual(describePluginPageBridgeError(null, 'fallback'), { message: 'fallback' });
+});
+
+test('text.copy payloads must be strings of at most 2 MiB of UTF-8', () => {
+  assert.deepEqual(validatePluginPageCopyText(undefined), {
+    ok: false,
+    error: 'text.copy requires a string',
+  });
+  assert.deepEqual(validatePluginPageCopyText(42), {
+    ok: false,
+    error: 'text.copy requires a string',
+  });
+  assert.deepEqual(validatePluginPageCopyText(''), { ok: true, text: '' });
+
+  const exact = 'a'.repeat(MAX_PLUGIN_PAGE_COPY_BYTES);
+  assert.deepEqual(validatePluginPageCopyText(exact), { ok: true, text: exact });
+  assert.deepEqual(validatePluginPageCopyText(`${exact}a`), {
+    ok: false,
+    error: 'text.copy text exceeds 2 MiB',
+  });
+  // Multi-byte characters count in UTF-8 bytes, not UTF-16 code units.
+  const multibyte = 'é'.repeat(MAX_PLUGIN_PAGE_COPY_BYTES / 2 + 1);
+  assert.equal(validatePluginPageCopyText(multibyte).ok, false);
+});
+
+test('busy signals are read from event/data and method/params shapes', () => {
+  assert.equal(readPluginPageBusySignal({ event: 'busy', data: { busy: true } }), true);
+  assert.equal(readPluginPageBusySignal({ event: 'busy', data: { busy: false } }), false);
+  assert.equal(readPluginPageBusySignal({ event: 'busy', data: {} }), false);
+  assert.equal(
+    readPluginPageBusySignal({ method: 'busy', params: { busy: true } }),
+    true,
+  );
+  assert.equal(
+    readPluginPageBusySignal({ method: 'busy', params: { busy: 0 } }),
+    false,
+  );
+  assert.equal(readPluginPageBusySignal({ event: 'theme', data: { wall: true } }), null);
+  assert.equal(readPluginPageBusySignal({ method: 'hello', params: {} }), null);
 });

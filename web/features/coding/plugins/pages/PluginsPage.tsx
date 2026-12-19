@@ -134,6 +134,7 @@ const PluginsPage: React.FC = () => {
   const [pagesLoaded, setPagesLoaded] = React.useState(false);
   const [pagesError, setPagesError] = React.useState<string | null>(null);
   const [mountedPages, setMountedPages] = React.useState<MountedPageEntry[]>([]);
+  const [busyPageKeys, setBusyPageKeys] = React.useState<Set<string>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
   const [installedRefreshing, setInstalledRefreshing] = React.useState(false);
@@ -375,6 +376,21 @@ const PluginsPage: React.FC = () => {
     }
   }, []);
 
+  const handlePageBusyChange = React.useCallback((key: string, busy: boolean) => {
+    setBusyPageKeys((current) => {
+      if (current.has(key) === busy) {
+        return current;
+      }
+      const next = new Set(current);
+      if (busy) {
+        next.add(key);
+      } else {
+        next.delete(key);
+      }
+      return next;
+    });
+  }, []);
+
   const openPageSession = React.useCallback(async (page: RegisteredPluginPage) => {
     const key = getPageKey(page);
     setMountedPages((current) => current.map((entry) => (
@@ -452,6 +468,16 @@ const PluginsPage: React.FC = () => {
       void closePluginPage(entry.page.pluginId, entry.page.pageId).catch(() => undefined);
     }
     setMountedPages((current) => current.filter((entry) => knownKeys.has(entry.key)));
+    setBusyPageKeys((current) => {
+      if (!staleEntries.some((entry) => current.has(entry.key))) {
+        return current;
+      }
+      const next = new Set(current);
+      for (const entry of staleEntries) {
+        next.delete(entry.key);
+      }
+      return next;
+    });
   }, [clearRecycleTimer, mountedPages, pagesError, pagesLoaded, registeredPages]);
 
   // Hidden pages keep running only while their package asks for it; the rest
@@ -461,7 +487,11 @@ const PluginsPage: React.FC = () => {
 
   React.useEffect(() => {
     for (const entry of mountedPages) {
-      if (entry.key === visiblePageKey || entry.page.keepAlive) {
+      if (
+        entry.key === visiblePageKey
+        || entry.page.keepAlive
+        || busyPageKeys.has(entry.key)
+      ) {
         clearRecycleTimer(entry.key);
         continue;
       }
@@ -476,7 +506,7 @@ const PluginsPage: React.FC = () => {
       }, PAGE_RECYCLE_MS);
       recycleTimersRef.current.set(entry.key, timer);
     }
-  }, [clearRecycleTimer, mountedPages, visiblePageKey]);
+  }, [busyPageKeys, clearRecycleTimer, mountedPages, visiblePageKey]);
 
   React.useEffect(() => () => {
     for (const timer of recycleTimersRef.current.values()) {
@@ -1013,6 +1043,7 @@ const PluginsPage: React.FC = () => {
                       onOpenOptions={handleOpenPageOptions}
                       onOpenInstall={(packageName) => openInstallModal(packageName)}
                       onActionDelivered={(seq) => handleActionDelivered(entry.key, seq)}
+                      onBusyChange={(busy) => handlePageBusyChange(entry.key, busy)}
                     />
                   );
                 })}

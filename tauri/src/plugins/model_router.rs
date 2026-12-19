@@ -400,20 +400,44 @@ fn write_model_route(db: &SqliteDbState, record: &PluginModelRouteRecord) -> Res
     db.with_conn(|conn| db_put(conn, table(), &record.id, &value))
 }
 
-fn normalize_route_strategy(value: Option<&str>) -> Result<String, String> {
-    let trimmed = value.unwrap_or_default().trim().to_ascii_lowercase();
-    let value = if trimmed.is_empty() {
-        POLICY_INHERIT.to_string()
-    } else {
-        trimmed
+/// A middleware strategy ID `<short plugin name>/<strategy name>`, matching
+/// the routing key shape `middleware_rt` registers.
+fn is_custom_strategy_id(value: &str) -> bool {
+    let Some((prefix, name)) = value.split_once('/') else {
+        return false;
     };
-    if ROUTE_LOAD_BALANCER_STRATEGIES.contains(&value.as_str()) {
-        Ok(value)
-    } else {
-        Err(format!(
-            "Invalid model route load balancer strategy '{value}'; expected default, adaptive, weighted_round_robin or failover"
-        ))
+    if prefix.is_empty()
+        || name.is_empty()
+        || name.contains('/')
+        || !prefix
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return false;
     }
+    let mut name_chars = name.chars();
+    match name_chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    name_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn normalize_route_strategy(value: Option<&str>) -> Result<String, String> {
+    let trimmed = value.unwrap_or_default().trim();
+    if trimmed.is_empty() {
+        return Ok(POLICY_INHERIT.to_string());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if ROUTE_LOAD_BALANCER_STRATEGIES.contains(&lowered.as_str()) {
+        return Ok(lowered);
+    }
+    if is_custom_strategy_id(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    Err(format!(
+        "Invalid model route load balancer strategy '{lowered}'; expected default, adaptive, weighted_round_robin, failover or a middleware strategy id like '<plugin>/<name>'"
+    ))
 }
 
 fn normalize_route_sticky_mode(value: Option<&str>) -> Result<String, String> {
@@ -1170,9 +1194,12 @@ impl Default for ModelRouterPolicy {
 impl ModelRouterPolicy {
     pub fn from_settings(settings: &PluginSettings) -> Self {
         let strategy = settings.model_router_load_balancer_strategy.trim();
+        let lowered = strategy.to_ascii_lowercase();
         let sticky_mode = settings.model_router_sticky_mode.trim();
         Self {
-            load_balancer_strategy: if LOAD_BALANCER_STRATEGIES.contains(&strategy) {
+            load_balancer_strategy: if LOAD_BALANCER_STRATEGIES.contains(&lowered.as_str()) {
+                lowered
+            } else if is_custom_strategy_id(strategy) {
                 strategy.to_string()
             } else {
                 "adaptive".to_string()
@@ -1522,8 +1549,64 @@ fn order_group(
             order_weighted_round_robin(state, route_id, priority, is_cooling, group)
         }
         "failover" => order_by_weight(group),
+        "adaptive" => order_adaptive(state, group),
+        custom if is_custom_strategy_id(custom) => {
+            order_by_middleware_strategy(route_id, is_cooling, custom, group)
+        }
         _ => order_adaptive(state, group),
     }
+}
+
+/// Reorder one priority layer with a middleware routing strategy.
+///
+/// The strategy sees the layer as seats keyed by target id. Any failure
+/// (plugin not loaded, throw, timeout, invalid order) fails open to the
+/// listed order, which is the default priority order.
+fn order_by_middleware_strategy(
+    route_id: &str,
+    is_cooling: bool,
+    strategy: &str,
+    group: Vec<ModelRouteTarget>,
+) -> Vec<ModelRouteTarget> {
+    if group.len() <= 1 {
+        return group;
+    }
+    let seats: Vec<super::middleware_rt::StrategySeat> = group
+        .iter()
+        .map(|target| super::middleware_rt::StrategySeat {
+            key: target.id.clone(),
+            weight: i32::try_from(effective_weight(target)).unwrap_or(i32::MAX),
+            resting: is_cooling,
+            ..Default::default()
+        })
+        .collect();
+    let order = match super::middleware_rt::run_registered_strategy(
+        strategy,
+        route_id,
+        &seats,
+        &Value::Null,
+    ) {
+        Ok(order) => order,
+        Err(error) => {
+            log::debug!(
+                "model router strategy '{strategy}' failed open for route '{route_id}': {error}"
+            );
+            return group;
+        }
+    };
+    let mut seen = vec![false; group.len()];
+    if order.len() != group.len()
+        || order
+            .iter()
+            .any(|index| *index >= group.len() || std::mem::replace(&mut seen[*index], true))
+    {
+        return group;
+    }
+    let mut slots: Vec<Option<ModelRouteTarget>> = group.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect()
 }
 
 /// Highest weight first; equal weights keep their configured order.
@@ -1666,14 +1749,17 @@ pub fn extract_session_key(headers: &[(String, String)], body: &[u8]) -> Option<
 // ---- commands ---------------------------------------------------------------
 
 fn normalize_global_strategy(value: &str) -> Result<String, String> {
-    let value = value.trim().to_ascii_lowercase();
-    if LOAD_BALANCER_STRATEGIES.contains(&value.as_str()) {
-        Ok(value)
-    } else {
-        Err(format!(
-            "Invalid model router load balancer strategy '{value}'; expected adaptive, weighted_round_robin or failover"
-        ))
+    let trimmed = value.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    if LOAD_BALANCER_STRATEGIES.contains(&lowered.as_str()) {
+        return Ok(lowered);
     }
+    if is_custom_strategy_id(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    Err(format!(
+        "Invalid model router load balancer strategy '{lowered}'; expected adaptive, weighted_round_robin, failover or a middleware strategy id like '<plugin>/<name>'"
+    ))
 }
 
 fn normalize_global_sticky_mode(value: &str) -> Result<String, String> {
@@ -3331,6 +3417,178 @@ mod tests {
         assert_eq!(policy.load_balancer_strategy, "adaptive");
         assert_eq!(policy.sticky_mode, "prefer_previous_channel");
         assert_eq!(policy.sticky_ttl_secs, MIN_STICKY_TTL_SECS);
+    }
+
+    #[test]
+    fn custom_middleware_strategy_ids_pass_validation() {
+        assert_eq!(
+            normalize_route_strategy(Some(" my-plugin/Reverse_1.2-rc ")).unwrap(),
+            "my-plugin/Reverse_1.2-rc"
+        );
+        assert_eq!(
+            normalize_route_strategy(Some(" Weighted_Round_Robin ")).unwrap(),
+            "weighted_round_robin"
+        );
+        assert_eq!(
+            normalize_route_strategy(Some("default")).unwrap(),
+            POLICY_INHERIT
+        );
+        assert!(normalize_route_strategy(Some("random")).is_err());
+        assert!(normalize_route_strategy(Some("a/b/c")).is_err());
+        assert!(normalize_route_strategy(Some("/name")).is_err());
+        assert!(normalize_route_strategy(Some("plugin/")).is_err());
+        assert!(normalize_route_strategy(Some("plugin/-bad")).is_err());
+        assert!(normalize_route_strategy(Some("plugin/bad name")).is_err());
+
+        assert_eq!(
+            normalize_global_strategy(" my-plugin/Reverse ").unwrap(),
+            "my-plugin/Reverse"
+        );
+        assert!(normalize_global_strategy("plugin/").is_err());
+
+        let settings = PluginSettings {
+            model_router_load_balancer_strategy: "my-plugin/Reverse".to_string(),
+            ..PluginSettings::default()
+        };
+        assert_eq!(
+            ModelRouterPolicy::from_settings(&settings).load_balancer_strategy,
+            "my-plugin/Reverse"
+        );
+
+        let db = test_db();
+        let mut input = route_input("custom-strategy", vec![target("a", "m")]);
+        input.load_balancer_strategy = Some("my-plugin/Reverse".to_string());
+        let saved = upsert_model_route(&db, input).unwrap();
+        assert_eq!(saved.load_balancer_strategy, "my-plugin/Reverse");
+    }
+
+    fn middleware_strategy_runtime(
+        name: &str,
+        source: &str,
+        options: Value,
+    ) -> (std::sync::Arc<super::super::middleware_rt::MiddlewareRuntime>, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("package.json"),
+            serde_json::json!({
+                "name": name,
+                "magpie": { "middleware": "index.middleware.js" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(directory.join("index.middleware.js"), source).unwrap();
+        let db = test_db();
+        let record = super::super::types::InstalledPluginRecord {
+            id: name.to_string(),
+            spec: name.to_string(),
+            package_name: name.to_string(),
+            display_name: name.to_string(),
+            version: "1.0.0".to_string(),
+            kind: super::super::types::PluginKind::Middleware,
+            enabled: true,
+            source_type: "local".to_string(),
+            local_path: directory.to_string_lossy().to_string(),
+            middleware_entry: "index.middleware.js".to_string(),
+            options,
+            ..Default::default()
+        };
+        super::super::store::upsert_installed_plugin(&db, &record).unwrap();
+        let paths = super::super::paths::PluginPaths::new(root.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let middleware =
+            super::super::middleware_rt::MiddlewareRuntime::new_shared(db, paths, None);
+        (middleware, root)
+    }
+
+    #[tokio::test]
+    async fn middleware_strategy_reorders_targets_and_fails_open() {
+        let source = r#"
+            export const strategies = {
+                reverse: (pool, seats) => seats.map((_, i) => i).reverse(),
+                byKey: (pool, seats, options) => {
+                    if (pool !== "route-router-strategy" || options.take !== 2
+                        || seats.length !== 3 || seats[1].key !== "t-b") {
+                        throw new Error("wrong input " + JSON.stringify([pool, seats, options]));
+                    }
+                    return [seats[2].key, seats[0].key, seats[1].key];
+                },
+                throws: () => { throw new Error("boom"); },
+                invalid: () => [0, 0, 1],
+            };
+        "#;
+        let (middleware, _root) = middleware_strategy_runtime(
+            "router-strategy-probe",
+            source,
+            serde_json::json!({ "take": 2 }),
+        );
+        middleware.reload().await;
+        let listed: Vec<String> = middleware
+            .list_strategies()
+            .into_iter()
+            .map(|strategy| strategy.id)
+            .collect();
+        assert!(listed.contains(&"router-strategy-probe/reverse".to_string()));
+        assert!(listed.contains(&"router-strategy-probe/byKey".to_string()));
+
+        let router = ModelRouterRuntime::new();
+        let policy = ModelRouterPolicy::default();
+        let targets = || {
+            vec![
+                stored_target("t-a", "p-a", 100, 0),
+                stored_target("t-b", "p-b", 100, 0),
+                stored_target("t-c", "p-c", 100, 0),
+            ]
+        };
+        let select_ids = |route: &PluginModelRouteRecord| {
+            router
+                .select_targets(route, &policy, None, |_| false)
+                .into_iter()
+                .map(|target| target.id)
+                .collect::<Vec<_>>()
+        };
+
+        let mut route = stored_route("router-strategy", targets());
+        route.load_balancer_strategy = "router-strategy-probe/reverse".to_string();
+        route.sticky_mode = "disabled".to_string();
+        assert_eq!(select_ids(&route), vec!["t-c", "t-b", "t-a"]);
+
+        route.load_balancer_strategy = "router-strategy-probe/byKey".to_string();
+        assert_eq!(select_ids(&route), vec!["t-c", "t-a", "t-b"]);
+
+        // The custom strategy orders each priority layer, not across layers.
+        let mut layered = stored_route(
+            "router-strategy-layered",
+            vec![
+                stored_target("t-a", "p-a", 100, 0),
+                stored_target("t-b", "p-b", 100, 0),
+                stored_target("t-c", "p-c", 100, 1),
+            ],
+        );
+        layered.load_balancer_strategy = "router-strategy-probe/reverse".to_string();
+        layered.sticky_mode = "disabled".to_string();
+        assert_eq!(select_ids(&layered), vec!["t-b", "t-a", "t-c"]);
+
+        // A strategy that throws, returns an invalid order, or is not loaded
+        // all fail open to the listed priority order.
+        for strategy in [
+            "router-strategy-probe/throws",
+            "router-strategy-probe/invalid",
+            "not-loaded-plugin/reverse",
+        ] {
+            let mut failing = stored_route("router-strategy", targets());
+            failing.load_balancer_strategy = strategy.to_string();
+            failing.sticky_mode = "disabled".to_string();
+            assert_eq!(
+                select_ids(&failing),
+                vec!["t-a", "t-b", "t-c"],
+                "{strategy} should fail open"
+            );
+        }
+        let states = middleware.states();
+        assert!(states[0].failures >= 2, "{:?}", states[0].failures);
     }
 
     #[test]

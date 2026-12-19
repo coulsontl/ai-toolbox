@@ -6336,6 +6336,9 @@ struct GatewayHookRun {
     manager: crate::plugins::PluginManagerState,
     run_id: String,
     token: String,
+    /// No enabled hook declares `onResponse`: skip the response capture (and
+    /// the 8 MiB SSE tee) and release the run with a plain `close`.
+    quiet: bool,
     settled: bool,
 }
 
@@ -6344,6 +6347,10 @@ impl GatewayHookRun {
     /// `GatewayHookCapture::settle` can do the SSE parsing and the host call
     /// in the same background task.
     async fn finish_now(self, reply: Value, success: bool, request: Option<Value>) {
+        if self.quiet {
+            self.close_now().await;
+            return;
+        }
         let mut response = json!({ "reply": reply, "success": success });
         if let (Some(object), Some(request)) = (response.as_object_mut(), request) {
             object.insert("request".to_string(), request);
@@ -6400,10 +6407,36 @@ impl Drop for GatewayHookRun {
 
 /// The identity a `magpie.hooks` context carries. Never headers or
 /// credentials: the body is the plugin's input, the context is who asked.
+/// Test-only: production requests use [`gateway_hook_context_with_identity`].
+#[cfg(test)]
 fn gateway_hook_context(
     request: &DebugHttpRequest,
     route: &GatewayRoute,
     is_loopback_peer: bool,
+) -> Value {
+    let (origin, key) = gateway_hook_origin_and_key(None, request, is_loopback_peer);
+    gateway_hook_context_fields(request, route, origin, key)
+}
+
+/// The hook context for a live request: `origin` distinguishes local,
+/// `magpie-key` (the internal host token on this computer), `gateway-key`
+/// (a named API key, or a key that did not authenticate) and `remote`; `key`
+/// names an authenticated API key as `{id, name}`, never its secret.
+fn gateway_hook_context_with_identity(
+    manager: Option<&crate::plugins::PluginManagerState>,
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    is_loopback_peer: bool,
+) -> Value {
+    let (origin, key) = gateway_hook_origin_and_key(manager, request, is_loopback_peer);
+    gateway_hook_context_fields(request, route, origin, key)
+}
+
+fn gateway_hook_context_fields(
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    origin: &'static str,
+    key: Option<Value>,
 ) -> Value {
     json!({
         "protocol": source_protocol_from_route(route)
@@ -6414,7 +6447,8 @@ fn gateway_hook_context(
         "path": route.forwarded_path,
         "agent": route.identity_label(),
         "session": gateway_hook_session(request),
-        "origin": gateway_hook_origin(request, is_loopback_peer),
+        "origin": origin,
+        "key": key.unwrap_or(Value::Null),
         "kind": gateway_hook_kind(request),
         "cwd": gateway_hook_working_directory(&request.body),
         "query": gateway_hook_query(&request.body),
@@ -6422,20 +6456,54 @@ fn gateway_hook_context(
     })
 }
 
-/// Whether the request really came from this machine. A loopback peer with a
-/// forwarding header was relayed by another proxy, so it is treated as remote.
-fn gateway_hook_origin(request: &DebugHttpRequest, is_loopback_peer: bool) -> &'static str {
+fn gateway_hook_forwarded(request: &DebugHttpRequest) -> bool {
     const FORWARDING_HEADERS: [&str; 3] = ["x-forwarded-for", "forwarded", "x-real-ip"];
-    let forwarded = request.headers.iter().any(|(name, _)| {
+    request.headers.iter().any(|(name, _)| {
         FORWARDING_HEADERS
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
-    });
-    if is_loopback_peer && !forwarded {
-        "local"
-    } else {
-        "remote"
+    })
+}
+
+/// Magpie's four origins plus the named key the request authenticated with.
+/// Requests without a plugin manager (tests and minimal gateways) keep the
+/// older local/remote split.
+fn gateway_hook_origin_and_key(
+    manager: Option<&crate::plugins::PluginManagerState>,
+    request: &DebugHttpRequest,
+    is_loopback_peer: bool,
+) -> (&'static str, Option<Value>) {
+    let own_computer = is_loopback_peer && !gateway_hook_forwarded(request);
+    let Some(manager) = manager else {
+        return (if own_computer { "local" } else { "remote" }, None);
+    };
+    let (_, query) = split_request_target(&request.path);
+    let presented = crate::plugins::api_keys::runtime::extract_api_key_from_request(
+        &request.headers,
+        query.as_deref(),
+    );
+    if let Ok(key) = manager
+        .api_keys()
+        .authenticate_configured_key(&request.headers, query.as_deref())
+    {
+        return (
+            "gateway-key",
+            Some(json!({ "id": key.id, "name": key.name })),
+        );
     }
+    if own_computer {
+        if presented.is_some() {
+            return ("gateway-key", None);
+        }
+        let host_token = header_value_ci(&request.headers, "x-ai-toolbox-host-token")
+            .map(str::trim)
+            .unwrap_or("");
+        if !host_token.is_empty() && crate::plugins::verify_gateway_host_token(host_token) {
+            return ("magpie-key", None);
+        }
+        return ("local", None);
+    }
+    ("remote", None)
 }
 
 /// Magpie's `kind`: subagent traffic is identified by Claude Code's agent id
@@ -6708,7 +6776,7 @@ async fn begin_gateway_hooks(
     }
     let params = json!({
         "body": body.clone(),
-        "context": gateway_hook_context(request, route, is_loopback_peer),
+        "context": gateway_hook_context_with_identity(Some(manager), request, route, is_loopback_peer),
     });
     let reply = match manager
         .host()
@@ -6732,23 +6800,34 @@ async fn begin_gateway_hooks(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())?
         .to_string();
+    let quiet = reply
+        .get("quiet")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let run = GatewayHookRun {
+        manager: manager.clone(),
+        run_id: run_id.clone(),
+        token: token.clone(),
+        quiet,
+        settled: false,
+    };
+    // A newer host answers `unchanged: true` without echoing the body when no
+    // hook changed anything; skip the comparison and re-serialization.
+    if reply
+        .get("unchanged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some((None, run));
+    }
     let Some(mut next) = reply.get("body").cloned().filter(Value::is_object) else {
         // The host holds a run we cannot use: release it now.
-        let manager = manager.clone();
-        tokio::spawn(async move {
-            manager.host().gateway_request_close(&run_id, &token).await;
-        });
+        drop(run);
         return None;
     };
     if protect_gateway_hook_stream(&body, &mut next) {
         log::warn!("gateway hook changed the top-level stream flag; kept the request's value");
     }
-    let run = GatewayHookRun {
-        manager: manager.clone(),
-        run_id,
-        token,
-        settled: false,
-    };
     if next == body {
         return Some((None, run));
     }
@@ -6792,6 +6871,12 @@ fn settle_gateway_hook_run(
     let Some(run) = run else {
         return;
     };
+    if run.quiet {
+        // No hook onResponse: release the host run and pass the reply through
+        // untouched, without installing the bounded SSE tee.
+        run.close();
+        return;
+    }
     if let Some(body_stream) = response.body_stream.take() {
         let capture = GatewayHookCapture::new(
             run,
@@ -37342,6 +37427,7 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             manager,
             run_id: "run-1".to_string(),
             token: "token".to_string(),
+            quiet: false,
             settled: false,
         };
         let mut capture =
@@ -37760,6 +37846,60 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             gateway_hook_context(&codex, &route, true)["kind"],
             "subagent"
         );
+    }
+
+    #[test]
+    fn gateway_hook_identity_names_gateway_keys_without_leaking_secrets() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (record, secret) = crate::plugins::api_keys::store::create_api_key(
+            &db,
+            crate::plugins::api_keys::CreatePluginApiKeyInput {
+                name: "Owner key".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let manager =
+            crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        manager.api_keys().refresh(manager.db()).unwrap();
+        let route = match_gateway_route("/anthropic/v1/messages").unwrap();
+
+        let authorized_header = format!("Bearer {secret}");
+        let request = debug_request_with_headers(
+            b"{}",
+            vec![("authorization", authorized_header.as_str())],
+        );
+        let context =
+            gateway_hook_context_with_identity(Some(&manager), &request, &route, true);
+        assert_eq!(context["origin"], "gateway-key");
+        assert_eq!(context["key"]["id"], record.id);
+        assert_eq!(context["key"]["name"], "Owner key");
+        let serialized = context.to_string();
+        assert!(!serialized.contains(&secret), "{serialized}");
+
+        // A named key that did not authenticate is still not the local surface.
+        let unknown = debug_request_with_headers(b"{}", vec![("x-api-key", "sk-atb-unknown")]);
+        let context =
+            gateway_hook_context_with_identity(Some(&manager), &unknown, &route, true);
+        assert_eq!(context["origin"], "gateway-key");
+        assert!(context["key"].is_null());
+
+        // A direct loopback request without a key is local; forwarding or a
+        // non-loopback peer is remote.
+        let plain = debug_request(b"{}");
+        let context = gateway_hook_context_with_identity(Some(&manager), &plain, &route, true);
+        assert_eq!(context["origin"], "local");
+        assert!(context["key"].is_null());
+        let context = gateway_hook_context_with_identity(Some(&manager), &plain, &route, false);
+        assert_eq!(context["origin"], "remote");
+        let forwarded = debug_request_with_headers(
+            b"{}",
+            vec![("x-forwarded-for", "10.0.0.1")],
+        );
+        let context =
+            gateway_hook_context_with_identity(Some(&manager), &forwarded, &route, true);
+        assert_eq!(context["origin"], "remote");
     }
 
     #[test]

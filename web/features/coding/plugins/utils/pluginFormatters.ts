@@ -241,6 +241,8 @@ export interface PluginQuotaRow {
   runsOutAt: string;
   credits: boolean;
   aside: boolean;
+  /** Marker position on the quota bar (0–100), when the plugin gave one. */
+  marker: number | null;
   level: PluginQuotaLevel;
 }
 
@@ -296,9 +298,11 @@ export const buildPluginQuotaRows = (
       percent,
       percentText: percent == null ? '' : `${Math.round(percent)}%`,
       amountText,
-      balanceText: window.balance == null
-        ? ''
-        : `${formatAmount(window.balance, language)} ${window.unit}`.trim(),
+      balanceText: window.balanceText?.trim()
+        ? window.balanceText
+        : window.balance == null
+          ? ''
+          : `${formatAmount(window.balance, language)} ${window.unit}`.trim(),
       // The host already renders the window's structured count; the vendor's
       // display text is its fallback, so showing both duplicates the amount.
       displayText: amountText ? '' : window.display,
@@ -306,6 +310,9 @@ export const buildPluginQuotaRows = (
       runsOutAt: window.runsOutAt,
       credits: window.credits,
       aside: window.aside,
+      marker: typeof window.marker === 'number' && Number.isFinite(window.marker)
+        ? Math.max(0, Math.min(100, window.marker))
+        : null,
       level: getQuotaLevel(percent),
     };
   });

@@ -509,6 +509,8 @@ async fn plugins(
         "plugins_account_sign_out" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_sign_out, app, args),
         "plugins_account_check" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_check, app, args),
         "plugins_account_usage" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_usage, app, args),
+        "plugins_account_usage_with_options" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_usage_with_options, app, args),
+        "plugins_run_account_action" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_run_account_action, app, args),
         "plugins_account_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_checkin, app, args),
         "plugins_account_set_auto_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_set_auto_checkin, app, args),
         "plugins_set_provider_auto_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_auto_checkin, app, args),

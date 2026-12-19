@@ -1334,7 +1334,19 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     const failed = results.filter((result) =>
       result.outcome === 'failed' || result.outcome === 'captcha',
     ).length;
-    message.success(t('plugins.accounts.checkinSummary', { claimed, done, failed }));
+    const actionRequired = results.filter(
+      (result) => result.outcome === 'action_required',
+    ).length;
+    if (actionRequired > 0) {
+      message.warning(t('plugins.accounts.checkinSummaryActionRequired', {
+        claimed,
+        done,
+        failed,
+        actionRequired,
+      }));
+    } else {
+      message.success(t('plugins.accounts.checkinSummary', { claimed, done, failed }));
+    }
   };
 
   const handleProviderRowMenu = (

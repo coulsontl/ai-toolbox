@@ -481,9 +481,16 @@ pub fn read_scope(
     }
 }
 
+/// Maximum compact JSON size of one page plugin's saved options, matching
+/// Magpie's `plugin.MaxOptions`.
+pub const MAX_PAGE_OPTIONS_BYTES: usize = 1024 * 1024;
+/// Stable error-code prefix the page frame turns into a bridge error `code`.
+pub const OPTIONS_TOO_LARGE_CODE: &str = "options_too_large";
+
 /// Replace one page plugin's options. Only a plugin that actually has pages is
 /// allowed through; enabled state and the object shape are validated by the
-/// store.
+/// store. Options over 1 MiB of compact JSON are refused with an
+/// `options_too_large:` error.
 pub fn set_page_options(
     db: &SqliteDbState,
     plugin_id: &str,
@@ -492,6 +499,14 @@ pub fn set_page_options(
     load_enabled_page_or_tab_plugin(db, plugin_id)?;
     if !options.is_object() {
         return Err("Plugin options must be a JSON object".to_string());
+    }
+    let size = serde_json::to_vec(options)
+        .map_err(|error| format!("Plugin options are not valid JSON: {error}"))?
+        .len();
+    if size > MAX_PAGE_OPTIONS_BYTES {
+        return Err(format!(
+            "{OPTIONS_TOO_LARGE_CODE}: Plugin options are {size} bytes of compact JSON; at most 1 MiB is allowed"
+        ));
     }
     let saved = store::set_plugin_options(db, plugin_id, options)?;
     Ok(saved.options)
@@ -2407,5 +2422,33 @@ mod tests {
         assert!(!serialized.contains("sk-quota-channel-secret-1234"));
         assert!(!serialized.contains("sk-quota-secret"));
         assert!(!serialized.contains("spoofed"));
+    }
+
+    #[test]
+    fn page_options_are_limited_to_one_mib_of_compact_json() {
+        let (manager, _root) = test_manager();
+        insert_page_plugin(manager.db(), "options-limit", Vec::new(), true);
+        let overhead = serde_json::to_vec(&json!({ "pad": "" })).unwrap().len();
+        let exact_pad = "a".repeat(MAX_PAGE_OPTIONS_BYTES - overhead);
+        let exact = json!({ "pad": exact_pad });
+        assert_eq!(
+            serde_json::to_vec(&exact).unwrap().len(),
+            MAX_PAGE_OPTIONS_BYTES
+        );
+        let saved = set_page_options(manager.db(), "options-limit", &exact).unwrap();
+        assert_eq!(saved["pad"].as_str().unwrap().len(), exact_pad.len());
+
+        let over = json!({ "pad": "a".repeat(MAX_PAGE_OPTIONS_BYTES - overhead + 1) });
+        let error = set_page_options(manager.db(), "options-limit", &over).unwrap_err();
+        assert!(error.starts_with("options_too_large:"), "{error}");
+        assert!(error.contains("1 MiB"), "{error}");
+
+        let record = store::get_installed_plugin(manager.db(), "options-limit")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.options["pad"].as_str().unwrap().len(), exact_pad.len());
+
+        let error = set_page_options(manager.db(), "options-limit", &json!([])).unwrap_err();
+        assert!(error.contains("must be a JSON object"), "{error}");
     }
 }

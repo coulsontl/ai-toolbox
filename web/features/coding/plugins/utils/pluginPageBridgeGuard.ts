@@ -169,3 +169,107 @@ export const shouldAcceptPluginPageBridgeMessage = (
  */
 export const isPluginPageExtensionTaskBridgeAllowed = (inServiceMode: boolean): boolean =>
   !inServiceMode;
+
+export const MAX_PLUGIN_PAGE_COPY_BYTES = 2 * 1024 * 1024;
+
+export type PluginPageBridgeErrorCode = 'options_too_large';
+
+export interface PluginPageBridgeErrorDescription {
+  message: string;
+  code?: PluginPageBridgeErrorCode;
+}
+
+const OPTIONS_TOO_LARGE_CODE: PluginPageBridgeErrorCode = 'options_too_large';
+const OPTIONS_TOO_LARGE_PREFIX = `${OPTIONS_TOO_LARGE_CODE}:`;
+
+/**
+ * Turn a host error (Tauri rejects with strings; fetch/clipboard code may
+ * throw `Error`) into the bridge's `{ error, code? }` fields. The backend
+ * prefixes oversized options errors with `options_too_large:` so the page
+ * learns the stable code even though Tauri commands only carry strings.
+ */
+export const describePluginPageBridgeError = (
+  error: unknown,
+  fallbackMessage: string,
+): PluginPageBridgeErrorDescription => {
+  let message = '';
+  if (typeof error === 'string') {
+    message = error;
+  } else if (error instanceof Error) {
+    message = error.message;
+  } else if (
+    error
+    && typeof error === 'object'
+    && typeof (error as { message?: unknown }).message === 'string'
+  ) {
+    message = (error as { message: string }).message;
+  }
+  const trimmed = message.trim();
+  if (trimmed.startsWith(OPTIONS_TOO_LARGE_PREFIX) || trimmed === OPTIONS_TOO_LARGE_CODE) {
+    const detail = trimmed
+      .slice(OPTIONS_TOO_LARGE_CODE.length)
+      .replace(/^:\s*/, '')
+      .trim();
+    return {
+      message: detail || 'Plugin options can be at most 1 MiB of JSON',
+      code: OPTIONS_TOO_LARGE_CODE,
+    };
+  }
+  if (
+    error
+    && typeof error === 'object'
+    && (error as { code?: unknown }).code === OPTIONS_TOO_LARGE_CODE
+  ) {
+    return {
+      message: trimmed || 'Plugin options can be at most 1 MiB of JSON',
+      code: OPTIONS_TOO_LARGE_CODE,
+    };
+  }
+  return { message: trimmed || fallbackMessage };
+};
+
+export type PluginPageCopyTextResult =
+  | { ok: true; text: string }
+  | { ok: false; error: string };
+
+/** Validate the `text.copy` payload: a string of at most 2 MiB of UTF-8. */
+export const validatePluginPageCopyText = (value: unknown): PluginPageCopyTextResult => {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'text.copy requires a string' };
+  }
+  const byteLength = new TextEncoder().encode(value).length;
+  if (byteLength > MAX_PLUGIN_PAGE_COPY_BYTES) {
+    return { ok: false, error: 'text.copy text exceeds 2 MiB' };
+  }
+  return { ok: true, text: value };
+};
+
+export interface PluginPageBusySignalInput {
+  event?: unknown;
+  method?: unknown;
+  data?: unknown;
+  params?: unknown;
+}
+
+/**
+ * Read a page's busy signal. Our bridge sends the nonce-bearing
+ * `{ event: 'busy', data: { busy } }`; service UIs built on upstream
+ * `pagebridge.js` send `{ method: 'busy', params: { busy } }`.
+ */
+export const readPluginPageBusySignal = (
+  message: PluginPageBusySignalInput,
+): boolean | null => {
+  const readBusy = (value: unknown): boolean =>
+    Boolean(
+      value
+      && typeof value === 'object'
+      && (value as { busy?: unknown }).busy,
+    );
+  if (message.event === 'busy') {
+    return readBusy(message.data);
+  }
+  if (message.method === 'busy') {
+    return readBusy(message.params);
+  }
+  return null;
+};
