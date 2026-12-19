@@ -253,6 +253,7 @@ fn diagnostic_record(
         credits: None,
         duration_ms: None,
         first_token_ms: None,
+        reasoning_effort: None,
     })
 }
 

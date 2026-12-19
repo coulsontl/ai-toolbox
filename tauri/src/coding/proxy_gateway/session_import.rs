@@ -180,6 +180,10 @@ struct SessionUsageRecord {
     /// Time from request start to first output chunk/token, when the native
     /// store or transcript records a reliable mark (`None` otherwise).
     first_token_ms: Option<u64>,
+    /// Raw reasoning effort recorded by the CLI for this call. Codex
+    /// `turn_context` keeps its original value, including `persistent`, rather
+    /// than mapping it to a wire-level effort.
+    reasoning_effort: Option<String>,
 }
 
 impl SessionUsageRecord {
@@ -223,6 +227,13 @@ impl SessionUsageRecord {
             self.duration_ms,
             self.first_token_ms,
         ]);
+        // Only mix in a recorded effort when there is one, so transcripts that
+        // never carry it (and every non-Codex parser) keep their existing
+        // fingerprint and stay skipped on re-read.
+        let mut value = value;
+        if let (Some(effort), Some(fields)) = (&self.reasoning_effort, value.as_array_mut()) {
+            fields.push(serde_json::Value::String(effort.clone()));
+        }
         format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
     }
 
@@ -3903,11 +3914,11 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             latency_ms, first_token_ms, duration_ms, status_code, error_message,
             session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source,
             usage_metadata, usage_request_count, extra_tokens, project_path, credits,
-            pricing_model, pricing_tier
+            pricing_model, pricing_tier, reasoning_effort
          ) VALUES (
             ?1, 'session', ?2, ?3, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12, 0, ?21, ?20, 200, NULL, ?13, 'session', 0, '1.0', ?14, 'session',
-            jsonb(?15), ?16, ?17, ?18, ?19, ?22, ?23
+            jsonb(?15), ?16, ?17, ?18, ?19, ?22, ?23, ?24
          ) ON CONFLICT(request_id) DO UPDATE SET
             app_type = excluded.app_type,
             model = excluded.model, request_model = excluded.request_model,
@@ -3920,7 +3931,8 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             extra_tokens = excluded.extra_tokens, project_path = excluded.project_path,
             credits = excluded.credits, duration_ms = excluded.duration_ms,
             first_token_ms = excluded.first_token_ms,
-            pricing_model = excluded.pricing_model, pricing_tier = excluded.pricing_tier
+            pricing_model = excluded.pricing_model, pricing_tier = excluded.pricing_tier,
+            reasoning_effort = excluded.reasoning_effort
          WHERE proxy_request_logs.data_source = 'session'",
         params![record.request_id, record.app_type(), record.model, input as i64, output as i64, read as i64, creation as i64,
             format_decimal_cost(costs.input_cost_usd), format_decimal_cost(costs.output_cost_usd),
@@ -3931,7 +3943,7 @@ fn write_record(conn: &Connection, record: &SessionUsageRecord) -> Result<(), St
             record.project_path, record.credits,
             record.duration_ms.map(|value| value as i64),
             record.first_token_ms.map(|value| value as i64),
-            pricing_model, pricing_tier],
+            pricing_model, pricing_tier, record.reasoning_effort],
     ).map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -4314,6 +4326,7 @@ fn reconcile_late_proxy_rows(
             credits: None,
             duration_ms: None,
             first_token_ms: None,
+            reasoning_effort: None,
         };
         let matched = db.with_conn(|conn| find_matching_proxy(conn, &record, None))?;
         let Some(proxy_id) = matched.filter(|proxy_id| !claimed_proxies.contains_key(proxy_id))

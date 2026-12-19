@@ -167,6 +167,7 @@ fn session_difference_record(
         // A session aggregate describes no single call, so it has no duration.
         duration_ms: None,
         first_token_ms: None,
+        reasoning_effort: None,
     })
 }
 

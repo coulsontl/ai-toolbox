@@ -347,6 +347,8 @@ Gemini 的通用工具语义见架构文档 §8.5：同批结果归为一个 use
 
 只记录明确发送的 effort；原生 `none` 等字符串保留原意，boolean thinking 开关和 `budget_tokens` 不猜成 low/high。若 provider 兼容或 rectifier 删除了 effort，则该次记录为空，不能回退到客户端原字段或模型名后缀。无上游 URL/响应快照的本地 schema 拒绝也不记录该字段；实际上游错误响应不因失败而丢失 effort。此信息独立于正文保存开关，SQLite 摘要和 JSONL summary 使用同一结果。
 
+Responses 目标（仅该协议）在展示层把最终上游 body 的 `reasoning.effort="disabled"` 归一记为 `persistent`（Codex 的 persistent 档位在线上就写作 `disabled`，openai/codex#40799）；这只是展示/统计值，出站 wire body 不被改写。Chat 目标的 `reasoning_effort="disabled"` / `reasoning.effort="disabled"` 仍记为 `disabled`。在途行 `runtime/live_requests.rs::LiveRequestBodyHints::extract` 按 `forwarded_path`（去 query）区分请求路径：`/v1/responses` 与 `/v1/responses/compact` 上 `/reasoning/effort="disabled"` 同样归一为 `persistent`，`/v1/chat/completions`、Anthropic、Gemini 路径保留原值（Responses 路径上的顶层 `reasoning_effort` 也不归一）。回归：`final_effort_reads_explicit_upstream_dialects_without_inference`、`body_hints_normalize_responses_disabled_effort_to_persistent`。
+
 Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的发送入口前统一解析，连接失败和本地拒绝继续使用同一份 effective provider。首包失败/空响应包装继承原 response 的 target，不能用供应商默认 API 格式覆盖。
 
 回归：`runtime/observability.rs::tests::final_effort_reads_explicit_upstream_dialects_without_inference`、`final_effort_ignores_fields_from_other_protocols`、`final_effort_round_trips_with_body_storage_disabled_and_metrics_only`，以及 `runtime.rs` 的同协议 Messages（含冲突协议字段）、Messages → Responses 真实转发和 `copilot_failed_requests_keep_effective_protocol_and_effort`（空响应、流式首包失败、连接失败）测试。更完整的指标范围见 [架构文档](gateway-protocol-conversion.md) §11.4 和 [Gateway 模块约束](../tauri/src/coding/proxy_gateway/AGENTS.md)。
@@ -668,7 +670,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `response_format.type=json_schema` 降为 `json_object`，移除 `json_schema`。
 - 按 `reasoning_effort` 写 `thinking.type=enabled|disabled`。
 - disabled 时移除 `reasoning_effort` 并清理 assistant reasoning 字段。
-- enabled 时 effort 映射：`minimal/low -> low`、`medium/high/xhigh -> high`、`max -> max`（cc-switch `2122f7da`）。
+- enabled 时 effort 映射：`minimal/low -> low`、`medium/high/xhigh -> high`、`max/ultra/persistent -> max`（cc-switch `2122f7da`）。
 - 原生 Responses 路径走 `codex_responses::repair_strict_tool_history`，清理空助手文本并将工具批次内插入的助手说明提到批次首个调用之前。
 - 有 tool_calls 的 assistant 历史保留/回填 `reasoning_content`；无 tool_calls 的 assistant 历史移除 `reasoning_content` 和 `reasoning`。
 
@@ -830,7 +832,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧：
 
 - 顶层 `reasoning_effort` 移到 `reasoning.effort`。
-- effort 映射：`max/xhigh/ultra -> xhigh`；`high/medium/low/minimal` 保留；`none/off/disabled -> none`。
+- effort 映射：`max/xhigh/ultra/persistent -> xhigh`；`high/medium/low/minimal` 保留；`none/off/disabled -> none`。
 - 默认 reasoning field policy 为 `reasoning`，除非 meta 显式覆盖。
 - Codex -> Chat reasoning 矩阵使用 `reasoning.effort`。
 - OpenRouter 在 `reasoningField=none` / disabled thinking 时仍会剥离 assistant reasoning 字段；“其它 none”仅对显式 disabled 成立，不是默认对所有非 OpenRouter 路径都 none。
@@ -1022,7 +1024,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - **非 Claude 模型名一律保持旧写法**：DeepSeek / GLM / Kimi / MiMo 等中转的 `/anthropic` 兼容端点模仿的是旧版 Messages API，不能被当成新版 Claude。判断条件是 `is_claude_model_id(model)`（模型 id 含 `claude`），不含就属于这一类；同时无签名 reasoning 剥离与无签名工具历史关闭 thinking 的降级门控也仅对 Claude 模型生效，非 Claude `/anthropic` 端点保留无签名 thinking 块且在工具续轮继续开启 thinking。
 - 目标模型匹配旧模型白名单（`LEGACY_THINKING_BUDGET_MODEL_MARKERS`，覆盖 4.5 及更早、以及 2.x/Instant）时，`reasoning_effort` 写 `thinking.type=enabled` + `budget_tokens`；`none` 写 `disabled`。
 - 其余所有 Claude 模型（4.6 起，含未来新 id）写 `thinking.type=adaptive` + `display=summarized` + `output_config.effort`；`none` 改为只写 `output_config.effort=low` 并省略 `thinking`（`EffortOnly`），因为 5.5 代拒绝 `disabled`；`adjust_thinking_plan_for_unsigned_history` 绝不把 `EffortOnly` 改写成 `Disabled`。
-- `none` / `off` / `disabled` 在 `normalize_reasoning_effort` 中是同一语义的线上别名；Codex 的 `persistent` 档位到达网关时就是 `reasoning.effort="disabled"`（openai/codex#40799），上述两条分代规则对三者一致。
+- `none` / `off` / `disabled` 在 `normalize_reasoning_effort` 中仍是同一语义的线上别名（Chat / Anthropic 来源自身的 `disabled` 仍表示关闭思考）。Responses 来源的 `reasoning.effort="disabled"` 是 Codex `persistent` 档位的线上写法（openai/codex#40799），Responses 入站 transformer（`openai/responses/request.rs::responses_request_to_llm`）会把它归一为 IR `persistent`；`persistent` 在 Anthropic 目标上按最强档处理：adaptive 模型写 `output_config.effort="max"`（4.6 系仍受代际上限约束写 `high`），legacy 与非 Claude `/anthropic` 模型走最大 budget（与 `max` 同档），不再当作关闭思考。Anthropic 入站 `output_config.effort="persistent"` 也映射为同一 IR 档；恒等 Anthropic 直通时，runtime outbound adapter 把字面 `output_config.effort="persistent"` 改写为模型最高可接受 effort（`strongest_anthropic_effort`：4.6 系 `high`，其它 `max`），不改 `thinking` 结构。
 - **开启 thinking 时剥离采样参数**：Anthropic 出站只要最终 `thinking_plan` 启用思考（`Budget` 或 `Adaptive`），即剥离 `temperature` 与 `top_p`（Anthropic 端点会因两者并存报 400）；`Disabled`、`EffortOnly` 或未启用思考时照常透传。
 - **消息规范化**：Anthropic 出站会合并相邻同 role 消息（`user` 保持 `tool_result` 在文本/图片前、`assistant` 保持 `thinking`/`redacted_thinking` 在前）并裁剪末尾 assistant 文本块的尾随空白。
 - `xhigh` 在 4.6 上降级为 `high`（该代尚不支持），`minimal` 一律收敛为 `low`。
@@ -1043,7 +1045,8 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `openai_reasoning_effort_maps_to_adaptive_thinking_on_claude_4_6_and_later`（transformer kernel；覆盖 issue #437 的 adaptive 写法与 4.6 的 `xhigh` 降级）
 - `openai_reasoning_effort_maps_to_anthropic_budget_tokens_on_legacy_models`（4.5 及更早仍走旧式 budget）
 - `disabling_thinking_on_claude_5_omits_the_field_instead_of_sending_disabled`
-- `disabled_reasoning_effort_plans_like_none_on_legacy_and_adaptive_models`
+- `disabled_reasoning_effort_plans_like_none_on_legacy_and_adaptive_models`（仅覆盖 Chat/Anthropic 来源的 `disabled` 语义；Responses 来源的 `disabled` 在入站归一为 `persistent`，见上）
+- `persistent_reasoning_effort_maps_like_max_on_both_generations`
 
 ### 5.16 Gemini Direct / Vertex
 
@@ -1060,7 +1063,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - Gemini Vertex target 删除 `contents[].parts[].functionCall.id` 和 `functionResponse.id`；删除前依据同轮原生调用 ID 排列 functionResponse，匿名结果再匹配尚未被显式 ID 占用的同名调用位置，不能把已移除合成 ID 的结果统一排到末尾。Gemini 2.x 后随 marker/inline media 与 Gemini 3.x nested media 必须随各自结果一起移动。同名工具逆序完成时，直接删 ID 会交换结果归属。该规则仅由 `GeminiVertex` provider compat 触发，普通 Gemini 保留原生 ID 与结果提交顺序。
 - `thinkingConfig` 能力矩阵（`transformer/gemini/convert.rs::gemini_thinking_control()`，按模型名数字 major 版本判定，不再依赖字符串前缀猜测）：
   - 模型 tail 归一化为 lowercase 最后一个 `/` 片段并剥 `gemini-`；非聊天模型（`-` 分段含 `image`、`tts`、`live`、`audio`、`transcribe`、`translate`、`embedding`、`imagen`）以及本身带 thinking level 后缀的 relay alias（`-minimal`、`-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-none`、`-off`、`-nothinking`、`-no-thinking`）不写 `thinkingConfig`。
-  - major >= 3（Gemini 3.x 及未来数字 major，例如 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-10`）写 `thinkingLevel`：`minimal` 仅对 `flash-lite*` 或 (3,0)/(3,6) 的 `flash*` 允许；`medium` 对 3.0 `pro*` 不允许（此时降为 `high`）；其它 3.x 均允许 `minimal`/`medium`。effort / budget 到 level 的映射：`none`/`off`/`disabled`/`minimal`/`min` → 允许则 `minimal` 否则 `low`；`low` → `low`；`medium` → 允许则 `medium` 否则 `high`；`high`/`xhigh`/`extra_high`/`max` → `high`；无显式 effort 时按 budget：`<=0` → `minimal`/`low`，`<=4096` → `low`，`<=10240` → `medium`/`high`，`>10240` → `high`。
+  - major >= 3（Gemini 3.x 及未来数字 major，例如 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-10`）写 `thinkingLevel`：`minimal` 仅对 `flash-lite*` 或 (3,0)/(3,6) 的 `flash*` 允许；`medium` 对 3.0 `pro*` 不允许（此时降为 `high`）；其它 3.x 均允许 `minimal`/`medium`。effort / budget 到 level 的映射：`none`/`off`/`disabled`/`minimal`/`min` → 允许则 `minimal` 否则 `low`；`low` → `low`；`medium` → 允许则 `medium` 否则 `high`；`high`/`xhigh`/`extra_high`/`max`/`persistent` → `high`；无显式 effort 时按 budget：`<=0` → `minimal`/`low`，`<=4096` → `low`，`<=10240` → `medium`/`high`，`>10240` → `high`。Gemini 入站 `thinkingLevel="persistent"` 映射为 IR `persistent`；`persistent` 经 `reasoning_effort_to_budget_tokens` 取最大 budget（2.5 受 24576 上限与 `off` 约束，3.x 输出 `thinkingLevel="high"` 且 `includeThoughts=true`）。恒等 Gemini 直通时，runtime outbound adapter 把 camelCase `generationConfig.thinkingConfig.thinkingLevel` 或 snake_case `generation_config.thinking_config.thinking_level` 的字面 `persistent` 改写为 `high`。
   - Gemini 2.5：`pro*` 使用 budget 模式（关闭时 `off=128`），`flash*` 使用 budget 模式（关闭时 `off=0`）；其它版本或 family（如 `gemini-2.0-*`、`gemma-*`）不写 `thinkingConfig`。
   - `is_gemini_3_or_newer_model` 与 Gemini 3+ Chat 签名回退使用同一数字 major >= 3 判定。回归：`kernel_tests.rs::gemini_thinking_config_capability_matrix_and_newer_versions`。
 - Anthropic `document` 内容块转 Gemini Native（`transformer/anthropic/inbound.rs::anthropic_document_to_llm_part()` + `transformer/gemini/convert.rs::gemini_document_media_part()`）：`source.type=="text"` 保持文本文档转 text；`source.type=="base64"` 生成 data URL `data:{media_type|application/pdf};base64,{data}`，Gemini 出站转 `inlineData {mimeType,data}`；`source.type=="url"` 保留 URL 与可选 `media_type`，Gemini 出站转 `fileData {mimeType,fileUri}`（`mimeType` 可为空字符串）；`cache_control` 保留；document media 在 media plan 之前从 user content / tool result 中抽出并按顺序附加到输出 parts。有损检测 `shared/lossy.rs::is_anthropic_content_block_lossy_for_target()` 递归检查 `tool_result.content` 数组内嵌 part，只对目标 `GeminiNative` 把 base64/url document 视为无损；目标 Chat / Responses 仍按嵌套路径 `/messages/{i}/content/{j}/content/{k}` 标记为有损（text document 三目标均不报有损）。非 Gemini 出站的安全兜底：Chat `llm_message_to_chat()` 与 Responses `append_llm_message_as_responses_input()` 的 tool 输出先剥离 IR `document` part——剩余全为 text 时合并为纯文本、空则 `""`、其它情况仅序列化安全剩余 part，避免内部 `DocumentUrl` JSON/base64 倾倒入 tool output；不含 document part 时行为逐字节不变。回归：`kernel_tests.rs::anthropic_base64_and_url_documents_convert_to_gemini_media_parts`、`kernel_tests.rs::anthropic_tool_result_documents_stay_out_of_chat_and_responses_tool_output`、`shared/lossy.rs::allows_anthropic_base64_and_url_documents_for_gemini_native_only`、`shared/lossy.rs::detects_nested_tool_result_documents_for_non_gemini_targets`。
@@ -1269,15 +1272,21 @@ disabled 行为：
 - disabled 时删除顶层 `reasoning_effort`。
 - 如果 effortParam 是 `reasoning.effort`，写 `reasoning:{effort:none}`。
 - `supportsEffort=false` 时删除 `reasoning_effort`。
-- Codex 客户端的 `persistent` 档位在发出请求前已映射为 `reasoning.effort="disabled"`（openai/codex#40799）；原生 Responses 直通原样保留该值，持续工作行为由 Codex 自己处理。网关不得把任意其它档位改写成 `disabled`，也不得把 `disabled` 改写成别的档位；Chat / Anthropic / Gemini 目标继续沿用上面的既有 disabled 语义。
+- Codex 客户端的 `persistent` 档位在发出请求前已映射为线上值 `reasoning.effort="disabled"`（openai/codex#40799）。网关的语义与 wire 规则：
+  - **原生 Responses 直通**：wire 上的 `reasoning.effort="disabled"` 原样保留（上游持续工作行为由 Codex 处理）；仅展示层（observability / live hints）把它记为 `persistent`。
+  - **Responses 来源转换到 Chat / Anthropic / Gemini**：入站 transformer 把 `disabled` 归一为 IR `persistent`，按各目标最强档输出（Chat→`persistent` 语义标记，由 runtime outbound adapter 解析为 `max`/模型 clamp 后的 `xhigh`；Anthropic adaptive `max`/4.6 `high`/legacy 最大 budget；Gemini 3.x `high`/2.5 最大 budget），不再当作关闭思考。
+  - **任意客户端字面 `persistent`**：Responses 目标出站归一为 `reasoning.effort="disabled"`（包括既有 `input[]` `configuration_update` 项内的 `reasoning.effort`；网关不新建/合成 `configuration_update`）；Chat / Anthropic / Gemini 目标按目标最强档发送（Anthropic 恒等直通改写 `output_config.effort` 为模型最高可接受 effort，Gemini 恒等直通改写 `thinkingLevel` 为 `high`）。
+  - **Chat / Anthropic / Gemini 来源自身的 `disabled`**：语义不变（Chat `disabled` 视为关闭思考/无 effort；Anthropic `thinking.type="disabled"` 仍关闭 thinking；Gemini `thinkingBudget=0` 仍 `none`）。网关不得把 `none`/`off` 等其它档位改写成 `disabled`；仅 `persistent`（或展示层的 Responses `disabled`）归一为 Responses 的 `disabled`。
+  - 放置顺序：Responses 的 `persistent → disabled` 发生在 `normalize_outbound_reasoning_effort_for_model` 之前，模型 clamp 看到的是 `disabled`。
 
 effort 映射：
 
-- `deepseek`：`minimal/low -> low`、`medium/high/xhigh -> high`、`max -> max`。
-- `low_high`：`minimal/low -> low`，其它 -> `high`。
-- `openrouter`：`max/xhigh -> xhigh`，`high/medium/low/minimal` 保留，其它 none。
-- `zen`：OpenCode/OpenCode Zen 当前无专属裁剪表，走默认透传映射（传入值原样下发）；按模型 `reasoningLevels` 裁剪尚未实现（FIX-32）。
-- `passthrough`：支持 `minimal/low/medium/high/xhigh/max`。
+- `deepseek`：`minimal/low -> low`、`medium/high/xhigh -> high`、`max/ultra/persistent -> max`（`map_deepseek_reasoning_effort` 同）。
+- `low_high`：`minimal/low -> low`，其它（含 `persistent`）-> `high`。
+- `openrouter`：`max/xhigh/ultra/persistent -> xhigh`，`high/medium/low/minimal` 保留，其它 none（`map_openrouter_reasoning_effort` 同）。
+- `zen`：OpenCode/OpenCode Zen 当前无专属裁剪表，走默认透传映射（传入值原样下发；`persistent` 按 passthrough 映射为 `max`）；按模型 `reasoningLevels` 裁剪尚未实现（FIX-32）。
+- `passthrough`：支持 `minimal/low/medium/high/xhigh/max`，`ultra` 原样透传，`persistent -> max`（不把 `persistent` 原样透传给 Chat）。
+- 通用自定义 Chat provider（无 provider meta / 无 `codexChatReasoning`）：字面 `persistent`（顶层 `reasoning_effort` 或 `reasoning.effort`）不会被通用 Chat 清理删除，最终经模型 clamp 输出 `max`（GPT-5.6+ 保留 `max`，如 `gpt-6.3-astra`）或 `xhigh`/`high`（其余模型）；其它 effort 仍需显式 `preserveReasoningEffort=true` 才保留。
 
 inferred provider：
 
@@ -1298,12 +1307,12 @@ inferred provider：
 
 - 归一化模型名 `bare_model = model_tail_lowercase(model)`：剥 `[1M]`/`[1m]`、trim、取最后一个 `/` 之后的片段、trim、转小写；空值直接返回。
 - 已知非推理模型（`is_known_non_reasoning_effort_model`）：`chatgpt-4*`、`llama*`，以及 `gpt-<数字>` 且 major < 5（例如 `gpt-4o`、`gpt-3.5-turbo`）；`gpt-oss-*` 有意不匹配。命中时删除顶层 `reasoning_effort`，删除 `reasoning.effort`，若 `reasoning` 对象因此为空则删除 `reasoning`，但保留 `reasoning` 中其它键（如 `summary`）。
-- 其它模型对 `reasoning_effort` 与 `reasoning.effort` 分别执行同一裁剪：trim+lowercase；`none`/`off`/`disabled` 原样保留；未知档位值原样保留；有效档位 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`：
-  - `gpt-5-pro` 或以 `gpt-5-pro-` 开头：任意有效档位一律收敛为 `high`；
-  - `ultra` 先按 `max` 同档处理（GPT-5.6+ 保留 `max`，其余降为 `xhigh`），不原样透传 `ultra`；
+- 其它模型对 `reasoning_effort` 与 `reasoning.effort` 分别执行同一裁剪：trim+lowercase；`none`/`off`/`disabled` 原样保留；未知档位值原样保留；有效档位 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`：
+  - `gpt-5-pro` 或以 `gpt-5-pro-` 开头：任意有效档位（含 `persistent`）一律收敛为 `high`；
+  - `ultra` 与 `persistent` 先按 `max` 同档处理（GPT-5.6+ 保留 `max`，其余降为 `xhigh`），不原样透传 `ultra` 或 `persistent`；
   - `max` 仅当 `supports_max_reasoning_effort_for_bare_model()` 为真时保留：bare 以 `gpt-` 开头，按首个 `-` 分成 version 与 variant，variant 必须属于 `""` / `sol` / `terra` / `luna` / `astra`，version 按 `major.minor`（无点号 minor 按 0）解析后满足 `major > 5 || (major == 5 && minor >= 6)`；否则 `max` 降为 `xhigh`（例如 `gpt-5.5`、`gpt-5.6-codex` 降为 `xhigh`，`gpt-5.6-sol`、`gpt-6.2-astra`、`gpt-6.3-astra` 保留 `max`）；
   - bare 以 `gpt-` 开头且以 `-pro` 结尾或包含 `-pro-`，且裁剪结果为 `low` 时提升为 `medium`（例如 `gpt-5.4-pro` 的 `low -> medium`、`max -> xhigh`）。
-- 该裁剪同时作用于 `reasoning_effort` 与 `reasoning.effort`，不修改 `reasoning.summary` 等其它字段。Codex Chat reasoning effort 映射同样识别 `ultra`：passthrough 保留 `ultra`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`（`map_deepseek_reasoning_effort` / `map_openrouter_reasoning_effort` 一致）。回归：`outbound_reasoning_effort_clamps_by_target_model`、`codex_chat_reasoning_effort_maps_ultra_tier`。
+- 该裁剪同时作用于 `reasoning_effort` 与 `reasoning.effort`，不修改 `reasoning.summary` 等其它字段。Codex Chat reasoning effort 映射同样识别 `ultra`：passthrough 保留 `ultra`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`（`map_deepseek_reasoning_effort` / `map_openrouter_reasoning_effort` 一致）；`persistent` 在 passthrough（含无 mode / `zen`）映射为 `max`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`，`low_high` 落入 `high`。回归：`outbound_reasoning_effort_clamps_by_target_model`、`codex_chat_reasoning_effort_maps_ultra_tier`、`chat_target_maps_literal_persistent_effort_to_strongest_tier`、`chat_provider_configs_map_persistent_effort_per_effort_value_mode`、`responses_target_normalizes_literal_persistent_effort_to_disabled`、`responses_disabled_effort_resolves_after_conversion_to_chat_and_anthropic`、`anthropic_and_gemini_identity_requests_resolve_literal_persistent_effort`、`chat_and_anthropic_disabled_effort_semantics_stay_unchanged`、`responses_disabled_and_literal_persistent_efforts_resolve_to_strongest_targets`、`chat_anthropic_and_gemini_persistent_effort_normalizes_to_responses_disabled`、`chat_and_anthropic_disabled_effort_keeps_disable_semantics`。
 
 默认 reasoning field 额外漏记行为：
 

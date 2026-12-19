@@ -158,7 +158,9 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // 9: track request boundaries with the full `CodexRequestTimer`
         // (matching `response_item` user messages, `turn_context`, tool-wait
         // fallback, and legacy flush slack).
-        GatewayUsageTool::Codex => 9,
+        // 10: record the turn's raw reasoning effort (`persistent` preserved)
+        // and backfill retained session rows.
+        GatewayUsageTool::Codex => 10,
         // 5: bracket each call with the `turn/start` / `request/header` /
         // `llm/retry-started` event that sent it and the settled message.
         // 6: derive `first_token_ms` from the earliest chunk in `data.stream`.
@@ -1281,6 +1283,7 @@ pub(super) fn parse_value_with_project(
         credits: None,
         duration_ms: usage_row_duration(cli_key, value),
         first_token_ms: None,
+        reasoning_effort: None,
     })
 }
 
@@ -1575,6 +1578,30 @@ impl CodexRequestTimer {
     }
 }
 
+/// Raw reasoning effort recorded on a Codex rollout row. `turn_context` carries
+/// `effort`; newer turn payloads may also nest it under `thread_settings`, and
+/// legacy token notifications can repeat it on the payload or its `info`.
+fn codex_reasoning_effort(payload: &Value) -> Option<String> {
+    string(
+        payload,
+        &[
+            "/effort",
+            "/reasoning_effort",
+            "/reasoning/effort",
+            "/info/effort",
+            "/info/reasoning_effort",
+        ],
+    )
+    .or_else(|| {
+        let settings = payload.get("thread_settings")?;
+        string(
+            settings,
+            &["/reasoning_effort", "/effort", "/reasoning/effort"],
+        )
+    })
+    .map(|effort| effort.to_ascii_lowercase())
+}
+
 fn parse_codex_lines(
     reader: Box<dyn BufRead>,
     initial_thread_id: String,
@@ -1584,6 +1611,7 @@ fn parse_codex_lines(
     let mut parsed = ParsedSession::default();
     let mut thread_id = initial_thread_id;
     let mut model = "unknown".to_string();
+    let mut current_reasoning_effort: Option<String> = None;
     let mut high_water = Counters::default();
     let mut signatures_by_source = HashMap::<String, String>::new();
     let mut previous_signature = None;
@@ -1605,7 +1633,8 @@ fn parse_codex_lines(
             && !(line.contains("\"event_msg\"")
                 && (line.contains("\"token_count\"")
                     || line.contains("\"task_started\"")
-                    || line.contains("\"turn_aborted\"")))
+                    || line.contains("\"turn_aborted\"")
+                    || line.contains("\"thread_settings_applied\"")))
         {
             continue;
         }
@@ -1640,6 +1669,21 @@ fn parse_codex_lines(
                 if let Some(name) = string(payload, &["/model", "/info/model"]) {
                     model = name;
                 }
+                current_reasoning_effort = codex_reasoning_effort(payload);
+            }
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str)
+                    == Some("thread_settings_applied") =>
+            {
+                if let Some(settings) = payload.get("thread_settings") {
+                    if settings.is_object()
+                        && (settings.get("reasoning_effort").is_some()
+                            || settings.get("effort").is_some()
+                            || settings.get("reasoning").is_some())
+                    {
+                        current_reasoning_effort = codex_reasoning_effort(settings);
+                    }
+                }
             }
             Some("event_msg")
                 if matches!(
@@ -1668,6 +1712,11 @@ fn parse_codex_lines(
                     .or_else(|| string(payload, &["/model"]))
                 {
                     model = name;
+                }
+                if let Some(effort) =
+                    codex_reasoning_effort(payload).or_else(|| codex_reasoning_effort(info))
+                {
+                    current_reasoning_effort = Some(effort);
                 }
                 let signature = counter_signature(info);
                 let lane = string(payload, &["/rate_limits/limit_id"]).unwrap_or_default();
@@ -1751,6 +1800,7 @@ fn parse_codex_lines(
                         credits: None,
                         duration_ms,
                         first_token_ms,
+                        reasoning_effort: current_reasoning_effort.clone(),
                     });
                 }
                 parsed.snapshots.push(CodexSnapshot {
@@ -1846,6 +1896,7 @@ fn parse_codex_lines(
                     credits: None,
                     duration_ms,
                     first_token_ms,
+                    reasoning_effort: current_reasoning_effort.clone(),
                 });
             }
             _ => {}
@@ -2107,6 +2158,7 @@ pub(super) fn native_record(
         credits: None,
         duration_ms: None,
         first_token_ms: None,
+        reasoning_effort: None,
     }
 }
 

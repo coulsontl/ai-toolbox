@@ -19716,3 +19716,199 @@ fn gemini_tool_call_args_are_rectified_in_stream_for_chat_and_responses_sources(
     );
     assert_rectified_tool_inputs(&responses_stream_tool_inputs(&responses_stream));
 }
+
+/// Responses source `disabled` is Codex's `persistent` tier; converting it to
+/// any other target must request the target's strongest thinking level rather
+/// than turning thinking off. Raw literal `persistent` means the same on every
+/// source dialect.
+#[test]
+fn responses_disabled_and_literal_persistent_efforts_resolve_to_strongest_targets() {
+    let responses_request = |model: &str, effort: &str| {
+        json!({
+            "model": model,
+            "max_output_tokens": 64_000,
+            "reasoning": {"effort": effort},
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }]
+        })
+    };
+    let anthropic_route =
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages);
+    let chat_route =
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+    let gemini_route =
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative);
+
+    for effort in ["disabled", "persistent"] {
+        // Anthropic adaptive (5.x -> max, 4.6 -> high) and legacy max budget.
+        let adaptive = convert_request_value(
+            anthropic_route,
+            responses_request("claude-opus-5-5", effort),
+        )
+        .unwrap();
+        assert_eq!(
+            adaptive["thinking"],
+            json!({"type": "adaptive", "display": "summarized"}),
+            "effort={effort}"
+        );
+        assert_eq!(adaptive["output_config"]["effort"], "max", "effort={effort}");
+        assert!(adaptive.get("temperature").is_none(), "effort={effort}");
+
+        let opus_4_6 = convert_request_value(
+            anthropic_route,
+            responses_request("claude-sonnet-4-6", effort),
+        )
+        .unwrap();
+        assert_eq!(
+            opus_4_6["output_config"]["effort"], "high",
+            "effort={effort}"
+        );
+
+        let legacy = convert_request_value(
+            anthropic_route,
+            responses_request("claude-sonnet-4-5-20250929", effort),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy["thinking"],
+            json!({"type": "enabled", "budget_tokens": 32_000}),
+            "effort={effort}"
+        );
+        assert!(legacy.get("output_config").is_none(), "effort={effort}");
+
+        // Chat keeps the semantic marker; the runtime outbound adapter maps it
+        // to the strongest Chat tier (max, clamped by target model).
+        let chat = convert_request_value(chat_route, responses_request("gpt-6.3-astra", effort))
+            .unwrap();
+        assert_eq!(chat["reasoning_effort"], "persistent", "effort={effort}");
+
+        // Gemini 3.x drives thinking to high; Gemini 2.5 uses the max budget.
+        let gemini_3 = convert_request_value(
+            gemini_route,
+            responses_request("gemini-3-pro", effort),
+        )
+        .unwrap();
+        assert_eq!(
+            gemini_3["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high",
+            "effort={effort}"
+        );
+        assert_eq!(
+            gemini_3["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true,
+            "effort={effort}"
+        );
+        let gemini_2_5 = convert_request_value(
+            gemini_route,
+            responses_request("gemini-2.5-flash", effort),
+        )
+        .unwrap();
+        assert_eq!(
+            gemini_2_5["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24_576,
+            "effort={effort}"
+        );
+        assert_eq!(
+            gemini_2_5["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true,
+            "effort={effort}"
+        );
+    }
+}
+
+#[test]
+fn chat_anthropic_and_gemini_persistent_effort_normalizes_to_responses_disabled() {
+    let chat_source = json!({
+        "model": "gpt-6.3-astra",
+        "reasoning_effort": "persistent",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let to_responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses),
+        chat_source,
+    )
+    .unwrap();
+    assert_eq!(to_responses["reasoning"]["effort"], "disabled");
+
+    let anthropic_persistent = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64_000,
+        "output_config": {"effort": "persistent"},
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let to_responses = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        anthropic_persistent.clone(),
+    )
+    .unwrap();
+    assert_eq!(to_responses["reasoning"]["effort"], "disabled");
+
+    // Anthropic -> Anthropic identity keeps the literal until the runtime
+    // adapter resolves it to the model's strongest effort.
+    let identity = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::AnthropicMessages),
+        anthropic_persistent,
+    )
+    .unwrap();
+    assert_eq!(identity["output_config"]["effort"], "persistent");
+
+    let gemini_persistent = json!({
+        "model": "claude-opus-5-5",
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "persistent"}}
+    });
+    let to_anthropic = convert_request_value(
+        ConversionRoute::new(AiProtocol::GeminiNative, AiProtocol::AnthropicMessages),
+        gemini_persistent,
+    )
+    .unwrap();
+    assert_eq!(to_anthropic["thinking"]["type"], "adaptive");
+    assert_eq!(to_anthropic["output_config"]["effort"], "max");
+}
+
+#[test]
+fn chat_and_anthropic_disabled_effort_keeps_disable_semantics() {
+    let chat_disabled = json!({
+        "model": "claude-opus-5-5",
+        "reasoning_effort": "disabled",
+        "max_tokens": 20_000,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let anthropic = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        chat_disabled,
+    )
+    .unwrap();
+    assert!(anthropic.get("thinking").is_none());
+    assert_eq!(anthropic["output_config"]["effort"], "low");
+
+    let chat_disabled_legacy = json!({
+        "model": "claude-sonnet-4-5-20250929",
+        "reasoning_effort": "disabled",
+        "max_tokens": 20_000,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let anthropic_legacy = convert_request_value(
+        ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::AnthropicMessages),
+        chat_disabled_legacy,
+    )
+    .unwrap();
+    assert_eq!(anthropic_legacy["thinking"], json!({"type": "disabled"}));
+
+    let anthropic_thinking_disabled = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1_024,
+        "thinking": {"type": "disabled"},
+        "output_config": {"effort": "high"},
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let chat = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiChat),
+        anthropic_thinking_disabled,
+    )
+    .unwrap();
+    assert_eq!(chat["reasoning_effort"], "none");
+}

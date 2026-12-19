@@ -349,6 +349,7 @@ fn reasoning_effort_from_gemini_thinking_config(config: &Value) -> Option<String
             "minimal" | "low" => Some("low".to_string()),
             "medium" => Some("medium".to_string()),
             "high" => Some("high".to_string()),
+            "persistent" => Some("persistent".to_string()),
             _ => None,
         };
     }
@@ -1394,7 +1395,7 @@ fn gemini_3_thinking_level(
                 "high"
             }
         }
-        "high" | "xhigh" | "extra_high" | "max" | "ultra" => "high",
+        "high" | "xhigh" | "extra_high" | "max" | "ultra" | "persistent" => "high",
         _ if budget_tokens <= 0 => {
             if accepts_minimal {
                 "minimal"

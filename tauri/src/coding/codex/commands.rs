@@ -3516,7 +3516,9 @@ struct CodexCatalogModelSpec {
 /// the official models.json uses. `none` disables thinking. `persistent` is a
 /// continuous work mode (Codex maps ordinary requests to
 /// `reasoning.effort="disabled"`), not a depth tier above `ultra`, so it is
-/// listed last but must never be picked as an implicit default. Source:
+/// listed last but must never be picked as an implicit default. Its
+/// description is the one Codex's official gpt-6.3-astra entry carries
+/// (mirrored by magpie's `persistentDescription`). Source:
 /// codex-rs/models-manager/models.json.
 const CODEX_REASONING_LEVEL_DESCRIPTIONS: &[(&str, &str)] = &[
     ("none", "Disable Thinking"),
@@ -3530,8 +3532,15 @@ const CODEX_REASONING_LEVEL_DESCRIPTIONS: &[(&str, &str)] = &[
     ("xhigh", "Extra high reasoning depth for complex problems"),
     ("max", "Maximum reasoning depth for the hardest problems"),
     ("ultra", "Maximum reasoning with automatic task delegation"),
-    ("persistent", "Continue working until put to sleep"),
+    (CODEX_PERSISTENT_EFFORT, CODEX_PERSISTENT_DESCRIPTION),
 ];
+
+/// Effort id Codex's catalog uses for Persistent Mode.
+const CODEX_PERSISTENT_EFFORT: &str = "persistent";
+
+/// Official description Codex's models.json gives the `persistent` level on
+/// gpt-6.3-astra. Source: Codex models.json, mirrored by magpie.
+const CODEX_PERSISTENT_DESCRIPTION: &str = "Keep working on long-running tasks";
 
 fn codex_reasoning_level_description(effort: &str) -> Option<&'static str> {
     CODEX_REASONING_LEVEL_DESCRIPTIONS
@@ -3601,7 +3610,7 @@ fn codex_implicit_default_reasoning_level<'a>(canonical: &[&'a str]) -> Option<&
     canonical
         .iter()
         .rev()
-        .find(|level| **level != "persistent")
+        .find(|level| **level != CODEX_PERSISTENT_EFFORT)
         .copied()
         .or_else(|| canonical.last().copied())
 }
@@ -3643,6 +3652,106 @@ fn apply_codex_reasoning_level_override(
         );
     }
     true
+}
+
+/// Whether Codex's official models.json offers Persistent Mode for this model.
+///
+/// Currently only `gpt-6.3-astra` (and its dated snapshots) does. The model id
+/// is normalized like cc-switch: trim, drop a `[1M]`/`[1m]` suffix, keep the
+/// segment after the last `/`, and compare case-insensitively.
+fn codex_model_officially_offers_persistent(model: &str) -> bool {
+    let trimmed = model.trim();
+    let without_suffix = trimmed
+        .strip_suffix("[1M]")
+        .or_else(|| trimmed.strip_suffix("[1m]"))
+        .unwrap_or(trimmed);
+    let segment = without_suffix.rsplit('/').next().unwrap_or(without_suffix);
+    let normalized = segment.to_ascii_lowercase();
+    normalized == "gpt-6.3-astra" || normalized.starts_with("gpt-6.3-astra-")
+}
+
+/// Canonical `supported_reasoning_levels` entry for Persistent Mode.
+fn codex_persistent_level_value() -> Value {
+    serde_json::json!({
+        "effort": CODEX_PERSISTENT_EFFORT,
+        "description": CODEX_PERSISTENT_DESCRIPTION,
+    })
+}
+
+fn codex_entry_lists_persistent_level(entry_obj: &serde_json::Map<String, Value>) -> bool {
+    entry_obj
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .is_some_and(|levels| {
+            levels.iter().any(|level| {
+                level.get("effort").and_then(Value::as_str) == Some(CODEX_PERSISTENT_EFFORT)
+            })
+        })
+}
+
+/// `model_messages.persistent_turn_budget` as Codex's official gpt-6.3-astra
+/// entry declares it (openai/codex rust-v0.177.4 models-manager/models.json),
+/// copied verbatim from magpie's `withPersistentTurnBudget`.
+fn codex_persistent_turn_budget_value() -> Value {
+    serde_json::json!({
+        "instructions": "# Instructions\n\nBe extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. Keep improving and verifying your work before submitting your final answer.\n\nBefore ending your turn, ask yourself what you would do next if the user simply replied \u{201c}keep going.\u{201d} If that would meaningfully improve, complete, or verify the requested result and is within scope, do it now and reassess.\n\nYou will be given a deadline to complete your task. Make sure to be as thorough as possible within that time budget. You can use clock.curr_time to check current time after long periods of thinking.",
+        "deadline_template": "The task deadline is {{ deadline }}.",
+        "budget_seconds": 86400,
+        "refresh_interval_seconds": 43200
+    })
+}
+
+/// Add the catalog fields Codex pairs with the `persistent` level: the
+/// `clock` experimental tool and `model_messages.persistent_turn_budget`.
+/// Only entries that list `persistent` are touched; existing tool lists and
+/// other `model_messages` fields are preserved, and an existing
+/// `persistent_turn_budget` is kept as is. Returns whether the entry changed.
+fn codex_apply_persistent_catalog_fields(
+    entry_obj: &mut serde_json::Map<String, Value>,
+) -> bool {
+    if !codex_entry_lists_persistent_level(entry_obj) {
+        return false;
+    }
+    let mut changed = false;
+
+    match entry_obj.get_mut("experimental_supported_tools") {
+        Some(Value::Array(tools)) => {
+            if !tools.iter().any(|tool| tool.as_str() == Some("clock")) {
+                tools.push(Value::String("clock".to_string()));
+                changed = true;
+            }
+        }
+        _ => {
+            entry_obj.insert(
+                "experimental_supported_tools".to_string(),
+                serde_json::json!(["clock"]),
+            );
+            changed = true;
+        }
+    }
+
+    match entry_obj.get_mut("model_messages") {
+        Some(Value::Object(messages)) => {
+            if !messages.contains_key("persistent_turn_budget") {
+                messages.insert(
+                    "persistent_turn_budget".to_string(),
+                    codex_persistent_turn_budget_value(),
+                );
+                changed = true;
+            }
+        }
+        _ => {
+            entry_obj.insert(
+                "model_messages".to_string(),
+                serde_json::json!({
+                    "persistent_turn_budget": codex_persistent_turn_budget_value(),
+                }),
+            );
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 fn parse_codex_positive_u64(value: Option<&Value>) -> Option<u64> {
@@ -3970,7 +4079,38 @@ fn codex_model_catalog_entry(
             "input_modalities".to_string(),
             serde_json::json!(codex_catalog_effective_input_modalities(spec, None)),
         );
-        apply_codex_reasoning_level_override(entry_obj, Some("medium"), spec);
+        // Models Codex's official catalog offers Persistent Mode for get the
+        // persistent level in the Full profile's base levels. NativeSafe keeps
+        // the neutral levels (strict native providers may reject `clock`).
+        let offers_official_persistent = tool_profile == CodexCatalogToolProfile::Full
+            && codex_model_officially_offers_persistent(&spec.model);
+        if offers_official_persistent {
+            if let Some(levels) = entry_obj
+                .get_mut("supported_reasoning_levels")
+                .and_then(Value::as_array_mut)
+            {
+                levels.push(codex_persistent_level_value());
+            }
+        }
+        let reasoning_overridden =
+            apply_codex_reasoning_level_override(entry_obj, Some("medium"), spec);
+        if offers_official_persistent
+            && reasoning_overridden
+            && !codex_entry_lists_persistent_level(entry_obj)
+        {
+            // A row that declares reasoningLevels replaces the whole table
+            // (cc-switch keep_official_persistent_level): put the official
+            // persistent level back without touching the computed default.
+            if let Some(levels) = entry_obj
+                .get_mut("supported_reasoning_levels")
+                .and_then(Value::as_array_mut)
+            {
+                levels.push(codex_persistent_level_value());
+            }
+        }
+        if tool_profile == CodexCatalogToolProfile::Full {
+            codex_apply_persistent_catalog_fields(entry_obj);
+        }
         // Per-model service (speed) tiers: when the spec declares tiers they
         // are emitted as full {id,name,description} objects; otherwise the
         // neutral template advertises no speed tier (empty array, matching
@@ -4050,6 +4190,11 @@ const HIDDEN_ALIAS_PRIORITY_BASE: u64 = 9000;
 struct AggregateCatalogEntry {
     /// The configured aggregate slug — what Codex shows and sends back verbatim.
     slug: String,
+    /// The real upstream model id behind `slug` (`entry.slug` carries the site
+    /// prefix under `site_model` naming). Official catalog capabilities such as
+    /// Persistent Mode are keyed on the upstream model, not the aggregate slug,
+    /// so `aggregate_catalog_from_entries` reads them from this field.
+    upstream_model: String,
     /// Site that owns this entry; `None` for the hidden bare-name aliases, which
     /// are addressable but advertise no auto-review override. Used while
     /// building the catalog to turn the provider-level bare auto-review model id
@@ -4109,15 +4254,31 @@ fn aggregate_catalog_from_entries(entries: &[AggregateCatalogEntry]) -> Value {
                 entry.configured_context_window,
                 CodexCatalogToolProfile::Full,
             );
-            if entry.hidden {
-                if let Some(object) = value.as_object_mut() {
+            if let Some(object) = value.as_object_mut() {
+                // `spec.model` is the aggregate slug, which under `site_model`
+                // naming carries a site prefix (`site-a.gpt-6.3-astra`). Judge
+                // Persistent Mode against the real upstream model instead so
+                // the visible site row gets the official persistent level and
+                // its clock/turn-budget fields, exactly like a single-provider
+                // catalog. Non-official rows keep whatever the template or an
+                // explicit row override already produced.
+                if codex_model_officially_offers_persistent(&entry.upstream_model) {
+                    if !codex_entry_lists_persistent_level(object) {
+                        if let Some(levels) = object
+                            .get_mut("supported_reasoning_levels")
+                            .and_then(Value::as_array_mut)
+                        {
+                            levels.push(codex_persistent_level_value());
+                        }
+                    }
+                    codex_apply_persistent_catalog_fields(object);
+                }
+                if entry.hidden {
                     object.insert(
                         "visibility".to_string(),
                         serde_json::Value::String("hide".to_string()),
                     );
                 }
-            }
-            if let Some(object) = value.as_object_mut() {
                 object.insert("priority".to_string(), serde_json::json!(entry.priority));
             }
             value
@@ -4292,6 +4453,7 @@ fn codex_aggregate_catalog_entries_with_failover(
 
             entries.push(AggregateCatalogEntry {
                 slug,
+                upstream_model: spec.model.clone(),
                 site_id: Some(site_id.clone()),
                 hidden: false,
                 // Rewritten once the promoted rows are known: the site slugs
@@ -4466,6 +4628,7 @@ fn codex_aggregate_catalog_entries_with_failover(
             .unwrap_or((None, None));
         entries.push(AggregateCatalogEntry {
             slug: model.clone(),
+            upstream_model: model.clone(),
             site_id: None,
             hidden: false,
             priority,
@@ -4514,6 +4677,7 @@ fn codex_aggregate_catalog_entries_with_failover(
             .unwrap_or((None, None));
         entries.push(AggregateCatalogEntry {
             slug: model.clone(),
+            upstream_model: model.clone(),
             site_id: None,
             hidden: true,
             priority: HIDDEN_ALIAS_PRIORITY_BASE + hidden_offset,
@@ -4912,7 +5076,43 @@ fn codex_vendor_catalog_model_entry(
         .get("default_reasoning_level")
         .and_then(|value| value.as_str())
         .map(str::to_string);
-    apply_codex_reasoning_level_override(entry_obj, template_default.as_deref(), spec);
+    let reasoning_overridden =
+        apply_codex_reasoning_level_override(entry_obj, template_default.as_deref(), spec);
+    if reasoning_overridden {
+        // Good neighbor to cc-switch's keep_official_persistent_level: a
+        // row-level reasoningLevels override replaces the whole table, so
+        // restore the official persistent level when the matched vendor entry
+        // lists it (preserving the vendor's description). An unknown model
+        // clones the first vendor entry, so that flagship is its official
+        // source too.
+        let official_source = matched.or_else(|| vendor_models.first());
+        let official_persistent_level = official_source.and_then(|found| {
+            found
+                .get("supported_reasoning_levels")
+                .and_then(Value::as_array)
+                .and_then(|levels| {
+                    levels.iter().find(|level| {
+                        level.get("effort").and_then(Value::as_str)
+                            == Some(CODEX_PERSISTENT_EFFORT)
+                    })
+                })
+                .cloned()
+        });
+        if let Some(official_persistent_level) = official_persistent_level {
+            if !codex_entry_lists_persistent_level(entry_obj) {
+                if let Some(levels) = entry_obj
+                    .get_mut("supported_reasoning_levels")
+                    .and_then(Value::as_array_mut)
+                {
+                    levels.push(official_persistent_level);
+                }
+            }
+        }
+    }
+    // Entries listing `persistent` get the `clock` tool and the turn budget
+    // (DeepSeek's official entries list no persistent level, so they stay
+    // untouched; an unknown model cloning a persistent flagship inherits both).
+    codex_apply_persistent_catalog_fields(entry_obj);
 
     // Per-model service (speed) tiers override: when the spec declares tiers
     // they replace the vendor's declared set; absent override keeps the
@@ -6516,10 +6716,12 @@ mod tests {
         build_codex_launch_catalog, build_managed_codex_config, build_written_codex_config_toml,
         capture_codex_pre_aggregate_catalog,
         codex_aggregate_catalog_entries, codex_aggregate_catalog_entries_with_failover,
-        codex_aggregate_slug_table, codex_catalog_display_name,
-        codex_catalog_effective_input_modalities, codex_catalog_model_specs,
-        codex_catalog_tool_profile_for_provider, codex_feature_overrides_for_tool_profile,
-        codex_model_catalog_entry, codex_tool_profile_from_preset_value,
+        codex_aggregate_slug_table, codex_apply_persistent_catalog_fields,
+        codex_catalog_display_name, codex_catalog_effective_input_modalities,
+        codex_catalog_model_specs, codex_catalog_tool_profile_for_provider,
+        codex_feature_overrides_for_tool_profile, codex_model_catalog_entry,
+        codex_model_officially_offers_persistent, codex_tool_profile_from_preset_value,
+        codex_vendor_catalog_model_entry,
         ensure_codex_model_catalog_pointer, extract_codex_common_config_from_settings_toml,
         extract_provider_settings_for_storage, fill_template_fields_from_static,
         heal_dangling_codex_model_provider, infer_codex_provider_category_from_settings,
@@ -6978,6 +7180,15 @@ wire_api = "responses"
         }
     }
 
+    fn supported_reasoning_efforts(entry: &Value) -> Vec<&str> {
+        entry["supported_reasoning_levels"]
+            .as_array()
+            .expect("supported_reasoning_levels array")
+            .iter()
+            .filter_map(|level| level.get("effort").and_then(Value::as_str))
+            .collect()
+    }
+
     fn codex_provider_for_catalog_profile(
         category: &str,
         settings_config: &str,
@@ -7390,6 +7601,477 @@ wire_api = "chat"
                 .and_then(|v| v.as_str()),
             Some("persistent")
         );
+    }
+
+    #[test]
+    fn gpt_6_3_astra_full_catalog_adds_official_persistent_mode() {
+        let entry = codex_model_catalog_entry(
+            &catalog_spec("gpt-6.3-astra"),
+            0,
+            None,
+            CodexCatalogToolProfile::Full,
+        );
+
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        let persistent = entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(persistent["effort"], json!("persistent"));
+        assert_eq!(
+            persistent["description"],
+            json!("Keep working on long-running tasks")
+        );
+        assert_eq!(entry["default_reasoning_level"], json!("medium"));
+        assert_eq!(entry["experimental_supported_tools"], json!(["clock"]));
+
+        let messages = &entry["model_messages"];
+        assert!(messages["instructions_template"].is_string());
+        let budget = &messages["persistent_turn_budget"];
+        assert!(
+            budget["instructions"]
+                .as_str()
+                .is_some_and(|instructions| instructions.contains("Be extremely persistent"))
+        );
+        assert_eq!(
+            budget["deadline_template"],
+            json!("The task deadline is {{ deadline }}.")
+        );
+        assert_eq!(budget["budget_seconds"], json!(86400));
+        assert_eq!(budget["refresh_interval_seconds"], json!(43200));
+    }
+
+    #[test]
+    fn official_persistent_model_matching_normalizes_model_ids() {
+        assert!(codex_model_officially_offers_persistent("gpt-6.3-astra"));
+        assert!(codex_model_officially_offers_persistent(" GPT-6.3-Astra "));
+        assert!(codex_model_officially_offers_persistent(
+            "openrouter/openai/gpt-6.3-astra-2026-12-11"
+        ));
+        assert!(codex_model_officially_offers_persistent("gpt-6.3-astra[1M]"));
+        assert!(codex_model_officially_offers_persistent("gpt-6.3-astra[1m]"));
+        assert!(!codex_model_officially_offers_persistent("gpt-6.3-astra2"));
+        assert!(!codex_model_officially_offers_persistent("gpt-6-astra"));
+        assert!(!codex_model_officially_offers_persistent(
+            "deepseek-v4-flash"
+        ));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_full_reasoning_override_restores_official_persistent_mode() {
+        let mut spec = catalog_spec("gpt-6.3-astra");
+        spec.reasoning_levels = Some(vec![
+            "low".to_string(),
+            "high".to_string(),
+            "max".to_string(),
+        ]);
+
+        // No explicit default: the implicit fallback picks the highest real
+        // level, never the restored persistent mode.
+        let entry = codex_model_catalog_entry(&spec, 0, None, CodexCatalogToolProfile::Full);
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "high", "max", "persistent"]
+        );
+        assert_eq!(entry["default_reasoning_level"], json!("max"));
+        let persistent = entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            persistent["description"],
+            json!("Keep working on long-running tasks")
+        );
+        assert_eq!(entry["experimental_supported_tools"], json!(["clock"]));
+        assert!(entry["model_messages"]["persistent_turn_budget"].is_object());
+
+        // Explicit default wins and the restored persistent entry leaves it
+        // untouched.
+        let mut explicit_default = spec.clone();
+        explicit_default.default_reasoning_level = Some("high".to_string());
+        let entry = codex_model_catalog_entry(
+            &explicit_default,
+            1,
+            None,
+            CodexCatalogToolProfile::Full,
+        );
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "high", "max", "persistent"]
+        );
+        assert_eq!(entry["default_reasoning_level"], json!("high"));
+
+        // A declaration that already lists persistent does not duplicate it.
+        let mut declared_persistent = spec.clone();
+        declared_persistent.reasoning_levels = Some(vec![
+            "low".to_string(),
+            "high".to_string(),
+            "persistent".to_string(),
+        ]);
+        let entry = codex_model_catalog_entry(
+            &declared_persistent,
+            2,
+            None,
+            CodexCatalogToolProfile::Full,
+        );
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "high", "persistent"]
+        );
+        assert_eq!(entry["default_reasoning_level"], json!("high"));
+    }
+
+    #[test]
+    fn non_persistent_model_full_catalog_stays_clean() {
+        let neutral = codex_model_catalog_entry(
+            &catalog_spec("gpt-5.5"),
+            0,
+            None,
+            CodexCatalogToolProfile::Full,
+        );
+        assert!(!supported_reasoning_efforts(&neutral).contains(&"persistent"));
+        assert_eq!(neutral["experimental_supported_tools"], json!([]));
+        assert!(neutral["model_messages"]
+            .get("persistent_turn_budget")
+            .is_none());
+
+        let mut spec = catalog_spec("gpt-5.5");
+        spec.reasoning_levels = Some(vec!["low".to_string(), "high".to_string()]);
+        let entry = codex_model_catalog_entry(&spec, 1, None, CodexCatalogToolProfile::Full);
+        assert_eq!(supported_reasoning_efforts(&entry), vec!["low", "high"]);
+        assert_eq!(entry["experimental_supported_tools"], json!([]));
+        assert!(entry["model_messages"]
+            .get("persistent_turn_budget")
+            .is_none());
+    }
+
+    #[test]
+    fn explicit_persistent_level_on_any_full_model_adds_catalog_fields() {
+        let mut spec = catalog_spec("gpt-5.5");
+        spec.reasoning_levels = Some(vec![
+            "low".to_string(),
+            "high".to_string(),
+            "persistent".to_string(),
+        ]);
+        let entry = codex_model_catalog_entry(&spec, 0, None, CodexCatalogToolProfile::Full);
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "high", "persistent"]
+        );
+        assert_eq!(entry["default_reasoning_level"], json!("high"));
+        assert_eq!(entry["experimental_supported_tools"], json!(["clock"]));
+        assert!(entry["model_messages"]["persistent_turn_budget"].is_object());
+    }
+
+    #[test]
+    fn gpt_6_3_astra_native_safe_catalog_omits_persistent_mode() {
+        let entry = codex_model_catalog_entry(
+            &catalog_spec("gpt-6.3-astra"),
+            0,
+            None,
+            CodexCatalogToolProfile::NativeSafe,
+        );
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        assert_eq!(entry["experimental_supported_tools"], json!([]));
+        assert!(entry["model_messages"]
+            .get("persistent_turn_budget")
+            .is_none());
+
+        // Even an explicit persistent declaration on NativeSafe only keeps the
+        // user's levels; it never adds the official clock/budget fields.
+        let mut explicit = catalog_spec("gpt-6.3-astra");
+        explicit.reasoning_levels = Some(vec!["low".to_string(), "persistent".to_string()]);
+        let entry =
+            codex_model_catalog_entry(&explicit, 1, None, CodexCatalogToolProfile::NativeSafe);
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "persistent"]
+        );
+        assert_eq!(entry["experimental_supported_tools"], json!([]));
+        assert!(entry["model_messages"]
+            .get("persistent_turn_budget")
+            .is_none());
+    }
+
+    #[test]
+    fn persistent_catalog_fields_preserve_existing_tools_and_turn_budget() {
+        let mut entry = json!({
+            "supported_reasoning_levels": [
+                { "effort": "high", "description": "Greater reasoning depth for complex problems" },
+                { "effort": "persistent", "description": "Keep working on long-running tasks" }
+            ],
+            "experimental_supported_tools": ["web_search", "clock"],
+            "model_messages": {
+                "instructions_template": "existing template",
+                "persistent_turn_budget": { "budget_seconds": 1 }
+            }
+        });
+        let entry_obj = entry.as_object_mut().expect("entry object");
+        assert!(!codex_apply_persistent_catalog_fields(entry_obj));
+        assert_eq!(
+            entry["experimental_supported_tools"],
+            json!(["web_search", "clock"])
+        );
+        assert_eq!(
+            entry["model_messages"]["persistent_turn_budget"]["budget_seconds"],
+            json!(1)
+        );
+        assert_eq!(
+            entry["model_messages"]["instructions_template"],
+            json!("existing template")
+        );
+
+        // Missing tools/model_messages fields are created on an entry that
+        // lists persistent; an entry without persistent is a no-op.
+        let mut missing = json!({
+            "supported_reasoning_levels": [
+                { "effort": "persistent", "description": "Keep working on long-running tasks" }
+            ]
+        });
+        let missing_obj = missing.as_object_mut().expect("entry object");
+        assert!(codex_apply_persistent_catalog_fields(missing_obj));
+        assert_eq!(missing["experimental_supported_tools"], json!(["clock"]));
+        assert!(missing["model_messages"]["persistent_turn_budget"].is_object());
+
+        let mut without_persistent = json!({
+            "supported_reasoning_levels": [
+                { "effort": "high", "description": "Greater reasoning depth for complex problems" }
+            ],
+            "experimental_supported_tools": [],
+            "model_messages": {}
+        });
+        let without_obj = without_persistent
+            .as_object_mut()
+            .expect("entry object");
+        assert!(!codex_apply_persistent_catalog_fields(without_obj));
+        assert_eq!(
+            without_persistent["experimental_supported_tools"],
+            json!([])
+        );
+        assert!(without_persistent["model_messages"]
+            .get("persistent_turn_budget")
+            .is_none());
+    }
+
+    #[test]
+    fn vendor_catalog_keeps_persistent_level_and_fields_across_reasoning_override() {
+        let vendor_models = vec![json!({
+            "slug": "vendor-flagship",
+            "display_name": "Vendor Flagship",
+            "default_reasoning_level": "medium",
+            "supported_reasoning_levels": [
+                { "effort": "low", "description": "Fast" },
+                { "effort": "medium", "description": "Balanced" },
+                { "effort": "high", "description": "Deep" },
+                { "effort": "persistent", "description": "Keep working on long-running tasks" }
+            ],
+            "experimental_supported_tools": ["existing_tool"],
+            "model_messages": {
+                "instructions_template": "vendor template"
+            }
+        })];
+
+        let mut overridden = catalog_spec("vendor-flagship");
+        overridden.reasoning_levels = Some(vec!["low".to_string(), "high".to_string()]);
+        let entry = codex_vendor_catalog_model_entry(&vendor_models, &overridden, 0);
+        assert_eq!(
+            supported_reasoning_efforts(&entry),
+            vec!["low", "high", "persistent"]
+        );
+        let persistent = entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            persistent["description"],
+            json!("Keep working on long-running tasks")
+        );
+        assert_eq!(entry["default_reasoning_level"], json!("high"));
+        assert_eq!(
+            entry["experimental_supported_tools"],
+            json!(["existing_tool", "clock"])
+        );
+        assert!(entry["model_messages"]["persistent_turn_budget"].is_object());
+        assert_eq!(
+            entry["model_messages"]["instructions_template"],
+            json!("vendor template")
+        );
+
+        // An unknown model cloning a persistent flagship inherits the
+        // persistent level and its paired catalog fields.
+        let cloned =
+            codex_vendor_catalog_model_entry(&vendor_models, &catalog_spec("vendor-unknown"), 1);
+        assert_eq!(cloned["slug"], json!("vendor-unknown"));
+        assert_eq!(
+            supported_reasoning_efforts(&cloned),
+            vec!["low", "medium", "high", "persistent"]
+        );
+        assert_eq!(
+            cloned["experimental_supported_tools"],
+            json!(["existing_tool", "clock"])
+        );
+        assert!(cloned["model_messages"]["persistent_turn_budget"].is_object());
+
+        // An unknown model cloning a persistent flagship also restores the
+        // official persistent level when its row overrides the levels.
+        let mut cloned_override = catalog_spec("vendor-unknown-overridden");
+        cloned_override.reasoning_levels = Some(vec!["low".to_string(), "high".to_string()]);
+        let cloned_override =
+            codex_vendor_catalog_model_entry(&vendor_models, &cloned_override, 2);
+        assert_eq!(
+            supported_reasoning_efforts(&cloned_override),
+            vec!["low", "high", "persistent"]
+        );
+        assert_eq!(cloned_override["default_reasoning_level"], json!("high"));
+        assert_eq!(
+            cloned_override["experimental_supported_tools"],
+            json!(["existing_tool", "clock"])
+        );
+        assert!(cloned_override["model_messages"]["persistent_turn_budget"].is_object());
+    }
+
+    #[test]
+    fn aggregate_catalog_gpt_6_3_astra_includes_persistent_catalog_fields() {
+        let sites = vec![aggregate_site(
+            "site-a",
+            "Site A",
+            json!([{ "model": "gpt-6.3-astra" }]),
+        )];
+        let model_only = AggregateNamingConfig {
+            naming: AggregateNamingMode::ModelOnly,
+            ..AggregateNamingConfig::default()
+        };
+        let (entries, _) = codex_aggregate_catalog_entries(&sites, &model_only).unwrap();
+        let catalog = aggregate_catalog_from_entries(&entries);
+        let model = &catalog["models"][0];
+        assert_eq!(model["slug"], json!("gpt-6.3-astra"));
+        assert_eq!(
+            supported_reasoning_efforts(model),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert_eq!(model["default_reasoning_level"], json!("medium"));
+        assert_eq!(model["experimental_supported_tools"], json!(["clock"]));
+        assert!(model["model_messages"]["persistent_turn_budget"].is_object());
+
+        // With the default site-prefixed naming, the visible site row carries
+        // the prefixed slug (`site-a.gpt-6.3-astra`) but is still matched by
+        // its real upstream model and gets the official persistent fields.
+        let (entries, _) = codex_aggregate_catalog_entries(&sites, &aggregate_naming(".")).unwrap();
+        let catalog = aggregate_catalog_from_entries(&entries);
+        let site_row = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == json!("site-a.gpt-6.3-astra"))
+            .expect("site row entry");
+        assert_eq!(
+            supported_reasoning_efforts(site_row),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert_eq!(site_row["default_reasoning_level"], json!("medium"));
+        assert_eq!(site_row["experimental_supported_tools"], json!(["clock"]));
+        assert!(site_row["model_messages"]["persistent_turn_budget"].is_object());
+
+        // The bare-name alias row carries the same official fields.
+        let bare_alias = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == json!("gpt-6.3-astra"))
+            .expect("bare alias entry");
+        assert_eq!(
+            supported_reasoning_efforts(bare_alias),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert_eq!(bare_alias["default_reasoning_level"], json!("medium"));
+        assert_eq!(bare_alias["experimental_supported_tools"], json!(["clock"]));
+        assert!(bare_alias["model_messages"]["persistent_turn_budget"].is_object());
+    }
+
+    #[test]
+    fn aggregate_catalog_site_row_restores_persistent_after_reasoning_override() {
+        let sites = vec![aggregate_site(
+            "site-a",
+            "Site A",
+            json!([{
+                "model": "gpt-6.3-astra",
+                "reasoningLevels": ["low", "high", "max"]
+            }]),
+        )];
+        let (entries, _) = codex_aggregate_catalog_entries(&sites, &aggregate_naming(".")).unwrap();
+        let catalog = aggregate_catalog_from_entries(&entries);
+        let site_row = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == json!("site-a.gpt-6.3-astra"))
+            .expect("site row entry");
+        assert_eq!(
+            supported_reasoning_efforts(site_row),
+            vec!["low", "high", "max", "persistent"]
+        );
+        assert_eq!(site_row["default_reasoning_level"], json!("max"));
+        let persistent = site_row["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            persistent["description"],
+            json!("Keep working on long-running tasks")
+        );
+        assert_eq!(site_row["experimental_supported_tools"], json!(["clock"]));
+        assert!(site_row["model_messages"]["persistent_turn_budget"].is_object());
+
+        // A non-official aggregate model keeps its overridden levels only.
+        let sites = vec![aggregate_site(
+            "site-a",
+            "Site A",
+            json!([{
+                "model": "gpt-5.5",
+                "reasoningLevels": ["low", "high"]
+            }]),
+        )];
+        let (entries, _) = codex_aggregate_catalog_entries(&sites, &aggregate_naming(".")).unwrap();
+        let catalog = aggregate_catalog_from_entries(&entries);
+        let site_row = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == json!("site-a.gpt-5.5"))
+            .expect("site row entry");
+        assert_eq!(supported_reasoning_efforts(site_row), vec!["low", "high"]);
+        assert_eq!(site_row["experimental_supported_tools"], json!([]));
+        assert!(site_row["model_messages"]
+            .get("persistent_turn_budget")
+            .is_none());
+    }
+
+    #[test]
+    fn launch_catalog_gpt_6_3_astra_full_includes_persistent_catalog_fields() {
+        let catalog = build_codex_launch_catalog(
+            &json!({}),
+            "model = \"gpt-6.3-astra\"\n",
+            CodexCatalogToolProfile::Full,
+        )
+        .expect("launch catalog");
+        let model = &catalog["models"][0];
+        assert_eq!(model["slug"], json!("gpt-6.3-astra"));
+        assert_eq!(
+            supported_reasoning_efforts(model),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert_eq!(model["experimental_supported_tools"], json!(["clock"]));
+        assert!(model["model_messages"]["persistent_turn_budget"].is_object());
     }
 
     #[test]

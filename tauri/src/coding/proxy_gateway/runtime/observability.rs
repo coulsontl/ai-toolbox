@@ -69,7 +69,8 @@ fn final_upstream_reasoning_effort(response: &DebugHttpResponse) -> Option<Strin
         return None;
     }
     let body: Value = serde_json::from_slice(response.upstream_request_body.as_deref()?).ok()?;
-    let effort_paths: &[&str] = match response.target_protocol? {
+    let target_protocol = response.target_protocol?;
+    let effort_paths: &[&str] = match target_protocol {
         AiProtocol::OpenAiChat => &["/reasoning_effort", "/reasoning/effort"],
         AiProtocol::OpenAiResponses => &["/reasoning/effort"],
         AiProtocol::AnthropicMessages => &["/output_config/effort"],
@@ -80,7 +81,18 @@ fn final_upstream_reasoning_effort(response: &DebugHttpResponse) -> Option<Strin
     };
     effort_paths.iter().find_map(|path| {
         let effort = body.pointer(path)?.as_str()?.trim();
-        (!effort.is_empty()).then(|| effort.to_ascii_lowercase())
+        if effort.is_empty() {
+            return None;
+        }
+        let normalized = effort.to_ascii_lowercase();
+        // Codex's persistent tier travels on the Responses wire as
+        // `reasoning.effort="disabled"` (openai/codex#40799). The wire body is
+        // never rewritten here; only the displayed/logged dialect name is
+        // normalized back to `persistent`.
+        if target_protocol == AiProtocol::OpenAiResponses && normalized == "disabled" {
+            return Some("persistent".to_string());
+        }
+        Some(normalized)
     })
 }
 
@@ -1081,6 +1093,29 @@ mod tests {
                 AiProtocol::OpenAiResponses,
                 json!({"reasoning": {"effort": "xhigh"}}),
                 Some("xhigh"),
+            ),
+            (
+                // Responses `disabled` is the wire spelling of Codex's
+                // persistent tier; the display layer normalizes it back.
+                AiProtocol::OpenAiResponses,
+                json!({"reasoning": {"effort": "disabled"}}),
+                Some("persistent"),
+            ),
+            (
+                AiProtocol::OpenAiResponses,
+                json!({"reasoning": {"effort": " Disabled "}}),
+                Some("persistent"),
+            ),
+            (
+                // Chat's own `disabled` keeps its meaning.
+                AiProtocol::OpenAiChat,
+                json!({"reasoning_effort": "disabled"}),
+                Some("disabled"),
+            ),
+            (
+                AiProtocol::OpenAiChat,
+                json!({"reasoning": {"effort": "disabled"}}),
+                Some("disabled"),
             ),
             (
                 AiProtocol::AnthropicMessages,

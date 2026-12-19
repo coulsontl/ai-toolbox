@@ -10,7 +10,7 @@ pub fn reasoning_effort_to_budget_tokens(effort: &str, max_tokens: Option<i64>) 
         Some("low") => Some(THINKING_BUDGET_LOW),
         Some("medium") => Some(THINKING_BUDGET_MEDIUM),
         Some("high") => Some(THINKING_BUDGET_HIGH),
-        Some("xhigh" | "max") => Some(max_tokens.unwrap_or(THINKING_BUDGET_HIGH)),
+        Some("xhigh" | "max" | "persistent") => Some(max_tokens.unwrap_or(THINKING_BUDGET_HIGH)),
         _ => None,
     }
 }
@@ -42,8 +42,11 @@ pub fn normalize_reasoning_effort(value: &str) -> Option<String> {
         "xhigh" | "extra_high" => Some("xhigh".to_string()),
         // Codex's `ultra` tier is the highest reasoning level; clamp it to
         // Anthropic's highest accepted effort (`max`), matching cc-switch
-        // `transform_codex_anthropic.rs`.
+        // `transform_codex_anthropic.rs`. `persistent` is Codex's long-task
+        // tier and stays distinct in the IR so Responses targets can spell it
+        // `disabled`; every other target maps it to its strongest tier.
         "max" | "ultra" => Some("max".to_string()),
+        "persistent" => Some("persistent".to_string()),
         _ => None,
     }
 }
@@ -201,17 +204,23 @@ pub fn anthropic_accepts_unsigned_tool_history(model: &str) -> bool {
 
 /// Anthropic accepts `low`/`medium`/`high`/`xhigh`/`max`; `minimal` collapses
 /// to `low`, and `xhigh`/`max` fall back to `high` on models that do not list
-/// the levels above `high`.
+/// the levels above `high`. Codex's `persistent` is treated like `max`.
 fn adaptive_effort(effort: &str, supports_xhigh: bool) -> &'static str {
     match effort {
         "medium" => "medium",
         "high" => "high",
         "xhigh" if supports_xhigh => "xhigh",
         "xhigh" => "high",
-        "max" if supports_xhigh => "max",
-        "max" => "high",
+        "max" | "persistent" if supports_xhigh => "max",
+        "max" | "persistent" => "high",
         _ => "low",
     }
+}
+
+/// Highest thinking effort an Anthropic Messages model accepts: `high` on the
+/// 4.6 generation (which predates `xhigh`/`max`), `max` everywhere else.
+pub fn strongest_anthropic_effort(model: &str) -> &'static str {
+    adaptive_effort("max", supports_xhigh_effort(model))
 }
 
 /// Claude 4.6 is adaptive but predates the effort levels above `high`
@@ -364,10 +373,10 @@ mod thinking_plan_tests {
         );
     }
 
-    /// Codex's `persistent` tier reaches the wire as `reasoning.effort="disabled"`
-    /// (openai/codex#40799). It is the same "no thinking" intent as `none`, so
-    /// both generations must plan it identically instead of dropping or
-    /// forwarding the raw alias.
+    /// `none` / `off` / `disabled` are the "no thinking" aliases for Chat and
+    /// Anthropic sources. Responses source `disabled` is Codex's `persistent`
+    /// tier and is normalized to `persistent` by the Responses inbound
+    /// transformer, so it never reaches this helper as `disabled`.
     #[test]
     fn disabled_reasoning_effort_plans_like_none_on_legacy_and_adaptive_models() {
         for model in ["claude-sonnet-4-5-20250929", "claude-opus-5-5"] {
@@ -415,6 +424,51 @@ mod thinking_plan_tests {
             reasoning_effort_to_budget_tokens("ultra", Some(64_000)),
             Some(64_000)
         );
+    }
+
+    #[test]
+    fn persistent_reasoning_effort_maps_like_max_on_both_generations() {
+        assert_eq!(
+            normalize_reasoning_effort("PERSISTENT"),
+            Some("persistent".to_string())
+        );
+        assert_eq!(
+            normalize_reasoning_effort("disabled"),
+            Some("none".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_to_budget_tokens("persistent", Some(64_000)),
+            Some(64_000)
+        );
+        assert_eq!(
+            reasoning_effort_to_budget_tokens("persistent", None),
+            Some(THINKING_BUDGET_HIGH)
+        );
+        for model in ["claude-sonnet-4-5-20250929", "claude-opus-5-5", "claude-opus-4-6"] {
+            assert_eq!(
+                plan(model, "persistent"),
+                plan(model, "max"),
+                "{model} persistent must plan like max"
+            );
+        }
+        assert_eq!(
+            plan("claude-sonnet-4-5-20250929", "persistent"),
+            Some(AnthropicThinkingPlan::Budget {
+                budget_tokens: 64_000
+            })
+        );
+        assert_eq!(
+            plan("claude-opus-5-5", "persistent"),
+            Some(AnthropicThinkingPlan::Adaptive { effort: "max" })
+        );
+        assert_eq!(
+            plan("claude-opus-4-6", "persistent"),
+            Some(AnthropicThinkingPlan::Adaptive { effort: "high" })
+        );
+        assert_eq!(strongest_anthropic_effort("claude-opus-4-6"), "high");
+        assert_eq!(strongest_anthropic_effort("claude-sonnet-4.6"), "high");
+        assert_eq!(strongest_anthropic_effort("claude-opus-5-5"), "max");
+        assert_eq!(strongest_anthropic_effort("claude-sonnet-4-5"), "max");
     }
 
     #[test]

@@ -313,6 +313,7 @@ fn to_usage_record(app_type: &str, record: NormalizedAgentUsageRecord) -> Sessio
         credits: None,
         duration_ms: record.duration_ms,
         first_token_ms: record.first_token_ms,
+        reasoning_effort: None,
     }
 }
 

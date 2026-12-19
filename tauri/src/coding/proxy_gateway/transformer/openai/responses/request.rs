@@ -34,7 +34,15 @@ pub fn responses_request_to_llm(body: Value) -> Request {
         reasoning_effort: body
             .pointer("/reasoning/effort")
             .and_then(Value::as_str)
-            .map(ToString::to_string),
+            .map(|effort| {
+                if effort.trim().eq_ignore_ascii_case("disabled") {
+                    // Responses spells Codex's persistent tier as `disabled`
+                    // (openai/codex#40799); the IR carries the semantic tier.
+                    "persistent".to_string()
+                } else {
+                    effort.to_string()
+                }
+            }),
         temperature: body.get("temperature").and_then(Value::as_f64),
         top_p: body.get("top_p").and_then(Value::as_f64),
         frequency_penalty: body.get("frequency_penalty").and_then(Value::as_f64),
@@ -321,6 +329,13 @@ pub fn llm_request_to_responses(request: Request) -> Value {
     if request.reasoning_effort.is_some() || request_reasoning_context.is_some() {
         let mut reasoning = serde_json::Map::new();
         if let Some(effort) = request.reasoning_effort {
+            let effort = if effort.trim().eq_ignore_ascii_case("persistent") {
+                // Responses has no `persistent` effort; Codex's persistent tier
+                // is spelled `disabled` on the wire (openai/codex#40799).
+                "disabled".to_string()
+            } else {
+                effort
+            };
             reasoning.insert("effort".to_string(), json!(effort));
         }
         if let Some(context) = request_reasoning_context {

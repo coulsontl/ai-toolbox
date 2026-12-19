@@ -248,6 +248,7 @@ fn anthropic_reasoning_effort(body: &Value) -> Option<&'static str> {
             "high" => Some("high"),
             "xhigh" | "extra_high" => Some("xhigh"),
             "max" => Some("max"),
+            "persistent" => Some("persistent"),
             _ => None,
         };
     }

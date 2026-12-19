@@ -726,6 +726,332 @@ fn codex_cache_write_revision_repairs_unchanged_native_rows_and_keeps_the_ledger
 }
 
 #[test]
+fn codex_rollout_tracks_turn_reasoning_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let usage = |input: u64, output: u64| {
+        json!({
+            "input_tokens": input,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": output,
+            "reasoning_output_tokens": 0,
+            "total_tokens": input + output
+        })
+    };
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            // Before any turn context: no effort is known yet.
+            token_event(1000, 100, 10, THEN - 5),
+            // Codex's persistent mode keeps its raw effort verbatim.
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"persistent"}}),
+            codex_token_usage_record("resp-persistent", usage(200, 20), THEN),
+            // Whitespace/case are normalized.
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"  HIGH  "}}),
+            codex_token_usage_record("resp-high", usage(300, 30), THEN + 1),
+            // Newer payloads can nest the setting under thread_settings.
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra",
+                "thread_settings":{"reasoning_effort":"xhigh"}}}),
+            token_event(3000, 400, 40, THEN + 2),
+            // Legacy token notifications can also carry the effort on info.
+            json!({"type":"event_msg","timestamp":THEN + 3,"payload":{
+                "type":"token_count",
+                "info":{
+                    "effort":" Medium ",
+                    "total_token_usage":usage(5000, 500),
+                    "last_token_usage":usage(500, 50)
+                },
+                "rate_limits":{"limit_id":"codex"}}}),
+        ],
+    );
+    let parsed = parsers::parse_file(GatewayUsageTool::Codex, &file, THEN - 100).unwrap();
+    let efforts = parsed
+        .records
+        .iter()
+        .map(|record| record.reasoning_effort.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        efforts,
+        vec![
+            None,
+            Some("persistent"),
+            Some("high"),
+            Some("xhigh"),
+            Some("medium"),
+        ]
+    );
+}
+
+#[test]
+fn codex_rollout_thread_settings_applied_updates_reasoning_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let usage = |input: u64, output: u64| {
+        json!({
+            "input_tokens": input,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": output,
+            "reasoning_output_tokens": 0,
+            "total_tokens": input + output
+        })
+    };
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"persistent"}}),
+            codex_token_usage_record("resp-persistent", usage(200, 20), THEN),
+            // Desktop/resumed threads can change effort without another turn_context.
+            // This event carries no token_count/task_started/turn_aborted, so it
+            // also exercises the rollout line pre-filter.
+            json!({"type":"event_msg","timestamp":THEN + 1,"payload":{
+                "type":"thread_settings_applied",
+                "thread_settings":{"reasoning_effort":"high"}}}),
+            codex_token_usage_record("resp-high", usage(300, 30), THEN + 2),
+        ],
+    );
+    let parsed = parsers::parse_file(GatewayUsageTool::Codex, &file, THEN - 100).unwrap();
+    let efforts = parsed
+        .records
+        .iter()
+        .map(|record| record.reasoning_effort.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(efforts, vec![Some("persistent"), Some("high")]);
+}
+
+#[test]
+fn codex_rollout_turn_context_without_effort_clears_reasoning_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let usage = |input: u64, output: u64| {
+        json!({
+            "input_tokens": input,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": output,
+            "reasoning_output_tokens": 0,
+            "total_tokens": input + output
+        })
+    };
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"persistent"}}),
+            codex_token_usage_record("resp-persistent", usage(200, 20), THEN),
+            // A later turn_context that omits effort must clear the stale value.
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}),
+            codex_token_usage_record("resp-default", usage(300, 30), THEN + 1),
+        ],
+    );
+    let parsed = parsers::parse_file(GatewayUsageTool::Codex, &file, THEN - 100).unwrap();
+    let efforts = parsed
+        .records
+        .iter()
+        .map(|record| record.reasoning_effort.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(efforts, vec![Some("persistent"), None]);
+}
+
+#[test]
+fn codex_reasoning_effort_write_record_and_conflict_backfill() {
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let mut record = parsers::native_record(
+        GatewayUsageTool::Codex,
+        PARENT,
+        "resp-persistent",
+        Some("gpt-6.3-astra".into()),
+        TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            ..Default::default()
+        },
+        THEN,
+    );
+    record.reasoning_effort = Some("persistent".into());
+    let request_id = record.request_id.clone();
+    db.with_conn(|conn| write_record(conn, &record)).unwrap();
+    let read_effort = || -> Option<String> {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT reasoning_effort FROM proxy_request_logs WHERE request_id = ?1",
+                [&request_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+    };
+    assert_eq!(read_effort().as_deref(), Some("persistent"));
+
+    // An older row was written before this column was populated. The conflict
+    // update must backfill it in place instead of inserting a second row.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE proxy_request_logs SET reasoning_effort = NULL WHERE request_id = ?1",
+            [&request_id],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read_effort(), None);
+    record.reasoning_effort = Some("high".into());
+    db.with_conn(|conn| write_record(conn, &record)).unwrap();
+    assert_eq!(read_effort().as_deref(), Some("high"));
+    let rows = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM proxy_request_logs WHERE request_id = ?1",
+                [&request_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn codex_reasoning_effort_revision_backfills_retained_row_without_revival() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let usage = json!({
+        "input_tokens": 1000,
+        "cached_input_tokens": 400,
+        "cache_write_input_tokens": 100,
+        "output_tokens": 50,
+        "reasoning_output_tokens": 10,
+        "total_tokens": 1050
+    });
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"event_msg","timestamp":THEN - 9,"payload":{"type":"task_started"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"persistent"}}),
+            codex_token_usage_record("resp-effort", usage, THEN),
+        ],
+    );
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Codex, root.path()).inserted_records,
+        1
+    );
+    let request_id = format!("SESSION:codex:{PARENT}:resp-effort");
+    assert_eq!(parsers::revision(GatewayUsageTool::Codex), 10);
+
+    // Reproduce a revision-9 ledger entry whose row was stored with a NULL
+    // reasoning_effort, then let the revision-10 re-read backfill it.
+    let parsed = parsers::parse_file(GatewayUsageTool::Codex, &file, THEN - 100)
+        .unwrap()
+        .records
+        .into_iter()
+        .find(|record| record.request_id == request_id)
+        .unwrap();
+    let mut legacy_record = parsed;
+    legacy_record.reasoning_effort = None;
+    let legacy_fingerprint = legacy_record.fingerprint();
+    let mut states = load_states(&db).unwrap();
+    let (source_id, state) = states
+        .iter_mut()
+        .find(|(_, state)| state.records.contains_key(&request_id))
+        .unwrap();
+    state.parser_revision = 9;
+    state.records.get_mut(&request_id).unwrap().fingerprint = legacy_fingerprint.clone();
+    db.with_conn(|conn| save_state(conn, source_id, state))
+        .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE proxy_request_logs SET reasoning_effort = NULL
+             WHERE request_id = ?1 AND data_source = 'session'",
+            [&request_id],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+
+    let backfill = run_sync(&db, GatewayCliKey::Codex, root.path());
+    assert_eq!(backfill.failed_files, 0);
+    assert_eq!(backfill.inserted_records, 0);
+    assert_eq!(backfill.updated_records, 1);
+    let (rows, effort): (i64, Option<String>) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), MAX(reasoning_effort) FROM proxy_request_logs
+                 WHERE request_id = ?1 AND data_source = 'session'",
+                [&request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(effort.as_deref(), Some("persistent"));
+    let logs =
+        usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true).unwrap();
+    assert_eq!(logs.data[0].reasoning_effort.as_deref(), Some("persistent"));
+    let detail = usage_stats::request_log_detail_from_summary(&db, &request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail.summary.reasoning_effort.as_deref(),
+        Some("persistent")
+    );
+
+    // Re-parsing the same file with the same fingerprint must skip the row.
+    let mut states = load_states(&db).unwrap();
+    let (source_id, state) = states
+        .iter_mut()
+        .find(|(_, state)| state.records.contains_key(&request_id))
+        .unwrap();
+    assert_eq!(
+        state.parser_revision,
+        parsers::revision(GatewayUsageTool::Codex)
+    );
+    state.pending = true;
+    db.with_conn(|conn| save_state(conn, source_id, state))
+        .unwrap();
+    let idempotent = run_sync(&db, GatewayCliKey::Codex, root.path());
+    assert_eq!(idempotent.parsed_records, 1);
+    assert_eq!(idempotent.updated_records, 0);
+    assert_eq!(idempotent.inserted_records, 0);
+    assert_eq!(idempotent.skipped_records, 1);
+
+    // A row already pruned into rollups must not be resurrected by the re-read.
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM proxy_request_logs WHERE request_id = ?1 AND data_source = 'session'",
+            [&request_id],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+    let mut states = load_states(&db).unwrap();
+    let (source_id, state) = states
+        .iter_mut()
+        .find(|(_, state)| state.records.contains_key(&request_id))
+        .unwrap();
+    state.parser_revision = 9;
+    state.records.get_mut(&request_id).unwrap().fingerprint = legacy_fingerprint;
+    db.with_conn(|conn| save_state(conn, source_id, state))
+        .unwrap();
+    let pruned = run_sync(&db, GatewayCliKey::Codex, root.path());
+    assert_eq!(pruned.failed_files, 0);
+    assert_eq!(pruned.inserted_records, 0);
+    assert_eq!(pruned.skipped_records, 1);
+    let exists = db
+        .with_conn(|conn| usage_stats::request_exists(conn, &request_id))
+        .unwrap();
+    assert!(!exists);
+}
+
+#[test]
 fn codex_known_cache_write_mismatch_does_not_merge_independent_calls() {
     let root = tempfile::tempdir().unwrap();
     write_codex_cache_write_session(
@@ -1690,6 +2016,7 @@ fn exact_envelope_match_finds_bare_and_scoped_proxy_ids() {
         credits: None,
         duration_ms: None,
         first_token_ms: None,
+        reasoning_effort: None,
     };
     let find = |cli_key, envelope| {
         db.with_conn(|conn| {
@@ -5639,6 +5966,7 @@ fn session_write_record_applies_context_tiers_only_to_single_request_rows() {
         credits: None,
         duration_ms: None,
         first_token_ms: None,
+        reasoning_effort: None,
     };
     let read_row = |request_id: &str| -> (String, Option<String>, Option<String>) {
         db.with_conn(|conn| {
@@ -5758,6 +6086,7 @@ fn archived_rollup_app_type_migration_moves_only_the_matching_pricing_tier() {
         credits: None,
         duration_ms: None,
         first_token_ms: None,
+        reasoning_effort: None,
     };
     let date: String = db
         .with_conn(|conn| {

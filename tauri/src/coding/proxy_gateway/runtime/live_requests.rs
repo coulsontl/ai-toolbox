@@ -352,12 +352,19 @@ pub(super) struct LiveRequestBodyHints {
 impl LiveRequestBodyHints {
     /// Parse `body` exactly once and read every hint from that one document.
     pub(super) fn extract(body: &[u8], forwarded_path: &str, request_path: &str) -> Self {
+        let (forwarded_route_path, _) = super::routes::split_request_target(forwarded_path);
+        let is_responses_api = matches!(
+            forwarded_route_path.as_str(),
+            "/v1/responses" | "/v1/responses/compact"
+        );
         let value = serde_json::from_slice::<Value>(body).ok();
         let requested_model = value
             .as_ref()
             .and_then(super::upstream::extract_model_from_json_value)
             .or_else(|| super::upstream::extract_gemini_model_from_path(forwarded_path));
-        let reasoning_effort = value.as_ref().and_then(reasoning_effort_from_value);
+        let reasoning_effort = value
+            .as_ref()
+            .and_then(|value| reasoning_effort_from_value(value, is_responses_api));
         let service_tier = value.as_ref().and_then(service_tier_from_value);
         // Path-based streaming markers stay authoritative even when the body is
         // not JSON, matching the previous helper's fallback.
@@ -375,7 +382,7 @@ impl LiveRequestBodyHints {
     }
 }
 
-fn reasoning_effort_from_value(value: &Value) -> Option<String> {
+fn reasoning_effort_from_value(value: &Value, is_responses_api: bool) -> Option<String> {
     [
         "/reasoning/effort",
         "/reasoning_effort",
@@ -385,12 +392,19 @@ fn reasoning_effort_from_value(value: &Value) -> Option<String> {
     ]
     .iter()
     .find_map(|path| {
-        value
+        let effort = value
             .pointer(path)?
             .as_str()
             .map(str::trim)
             .filter(|effort| !effort.is_empty())
-            .map(str::to_ascii_lowercase)
+            .map(str::to_ascii_lowercase)?;
+        // On the Responses API `disabled` is the wire spelling of Codex's
+        // persistent tier (openai/codex#40799); Chat/Anthropic/Gemini keep
+        // their own `disabled` meaning.
+        if is_responses_api && *path == "/reasoning/effort" && effort == "disabled" {
+            return Some("persistent".to_string());
+        }
+        Some(effort)
     })
 }
 
@@ -578,6 +592,67 @@ mod tests {
         assert!(
             LiveRequestBodyHints::extract(b"not json", "/v1/messages", "/v1/messages?alt=sse")
                 .is_streaming
+        );
+    }
+
+    #[test]
+    fn body_hints_normalize_responses_disabled_effort_to_persistent() {
+        let effort = |body: &[u8], forwarded_path: &str| {
+            LiveRequestBodyHints::extract(body, forwarded_path, forwarded_path).reasoning_effort
+        };
+        // Responses `disabled` is the wire spelling of Codex's persistent tier.
+        assert_eq!(
+            effort(br#"{"reasoning":{"effort":"disabled"}}"#, "/v1/responses").as_deref(),
+            Some("persistent")
+        );
+        assert_eq!(
+            effort(
+                br#"{"reasoning":{"effort":" Disabled "}}"#,
+                "/v1/responses?trace=1"
+            )
+            .as_deref(),
+            Some("persistent")
+        );
+        assert_eq!(
+            effort(
+                br#"{"reasoning":{"effort":"disabled"}}"#,
+                "/v1/responses/compact"
+            )
+            .as_deref(),
+            Some("persistent")
+        );
+        // Only `/reasoning/effort` and only Responses routes are normalized.
+        assert_eq!(
+            effort(
+                br#"{"reasoning_effort":"disabled"}"#,
+                "/v1/responses"
+            )
+            .as_deref(),
+            Some("disabled")
+        );
+        assert_eq!(
+            effort(
+                br#"{"reasoning":{"effort":"disabled"}}"#,
+                "/v1/chat/completions"
+            )
+            .as_deref(),
+            Some("disabled")
+        );
+        assert_eq!(
+            effort(
+                br#"{"reasoning_effort":"disabled"}"#,
+                "/v1/chat/completions"
+            )
+            .as_deref(),
+            Some("disabled")
+        );
+        assert_eq!(
+            effort(
+                br#"{"output_config":{"effort":"disabled"}}"#,
+                "/v1/messages"
+            )
+            .as_deref(),
+            Some("disabled")
         );
     }
 }

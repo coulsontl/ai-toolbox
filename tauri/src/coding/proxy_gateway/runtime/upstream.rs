@@ -64,7 +64,8 @@ use crate::coding::proxy_gateway::transformer::{
     find_sse_block_delimiter as shared_find_sse_block_delimiter, find_sse_block_delimiter_str,
     merge_gemini_function_call_part, normalize_chat_system_messages, placement_for_protocol,
     split_first_sse_line as shared_split_first_sse_line, split_sse_lines, strip_sse_field,
-    AiProtocol, ConversionContext, ConversionRoute, InstructionPlacement, MAX_SSE_EVENT_BYTES,
+    strongest_anthropic_effort, AiProtocol, ConversionContext, ConversionRoute,
+    InstructionPlacement, MAX_SSE_EVENT_BYTES,
 };
 use crate::coding::proxy_gateway::types::{
     normalize_service_tier, service_tier_wire_value, CodexChatReasoningMeta,
@@ -18469,14 +18470,18 @@ fn clamp_outbound_reasoning_effort_for_bare_model(
     }
     if !matches!(
         lower.as_str(),
-        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
     ) {
         return effort.to_string();
     }
     if bare_model == "gpt-5-pro" || bare_model.starts_with("gpt-5-pro-") {
         return "high".to_string();
     }
-    let mut clamped = if lower == "ultra" { "max" } else { lower.as_str() };
+    let mut clamped = if matches!(lower.as_str(), "ultra" | "persistent") {
+        "max"
+    } else {
+        lower.as_str()
+    };
     if clamped == "max" && !supports_max_reasoning_effort_for_bare_model(bare_model) {
         clamped = "xhigh";
     }
@@ -18560,6 +18565,125 @@ fn strip_codex_hosted_web_search(body: &mut Value) -> bool {
     changed
 }
 
+fn is_literal_persistent_effort(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("persistent")
+}
+
+/// Returns whether the request spells its reasoning effort as Codex's
+/// `persistent` tier (top-level Chat field or the `reasoning.effort` object).
+fn chat_request_uses_literal_persistent_effort(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(is_literal_persistent_effort)
+        || object
+            .get("reasoning")
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str)
+            .is_some_and(is_literal_persistent_effort)
+}
+
+/// Rewrites Responses `persistent` to the API's wire spelling `disabled`.
+/// Existing `disabled` stays untouched; `configuration_update` items are only
+/// rewritten in place (the gateway never synthesizes one).
+fn normalize_responses_persistent_reasoning_effort(value: &mut Value) {
+    let rewrite_reasoning = |reasoning: &mut Value| {
+        let Some(reasoning_object) = reasoning.as_object_mut() else {
+            return;
+        };
+        let is_persistent = reasoning_object
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(is_literal_persistent_effort);
+        if is_persistent {
+            reasoning_object.insert("effort".to_string(), Value::String("disabled".to_string()));
+        }
+    };
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(reasoning) = object.get_mut("reasoning") {
+        rewrite_reasoning(reasoning);
+    }
+    if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input {
+            let Some(item_object) = item.as_object_mut() else {
+                continue;
+            };
+            if item_object.get("type").and_then(Value::as_str) != Some("configuration_update") {
+                continue;
+            }
+            if let Some(reasoning) = item_object.get_mut("reasoning") {
+                rewrite_reasoning(reasoning);
+            }
+        }
+    }
+}
+
+/// A raw Anthropic request cannot carry `persistent`; resolve it to the
+/// strongest effort the target model accepts (4.6 -> `high`, others -> `max`).
+fn normalize_anthropic_persistent_reasoning_effort(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let is_persistent = object
+        .get("output_config")
+        .and_then(|output_config| output_config.get("effort"))
+        .and_then(Value::as_str)
+        .is_some_and(is_literal_persistent_effort);
+    if !is_persistent {
+        return;
+    }
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let strongest = strongest_anthropic_effort(model);
+    if let Some(output_config) = object
+        .get_mut("output_config")
+        .and_then(Value::as_object_mut)
+    {
+        output_config.insert(
+            "effort".to_string(),
+            Value::String(strongest.to_string()),
+        );
+    }
+}
+
+/// A raw Gemini request cannot carry `persistent`; resolve it to the highest
+/// thinking level `high` in both camelCase and snake_case spellings.
+fn normalize_gemini_persistent_thinking_level(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for (generation_config_key, thinking_config_key, thinking_level_key) in [
+        ("generationConfig", "thinkingConfig", "thinkingLevel"),
+        ("generation_config", "thinking_config", "thinking_level"),
+    ] {
+        let Some(thinking_config) = object
+            .get_mut(generation_config_key)
+            .and_then(Value::as_object_mut)
+            .and_then(|generation_config| generation_config.get_mut(thinking_config_key))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let is_persistent = thinking_config
+            .get(thinking_level_key)
+            .and_then(Value::as_str)
+            .is_some_and(is_literal_persistent_effort);
+        if is_persistent {
+            thinking_config.insert(
+                thinking_level_key.to_string(),
+                Value::String("high".to_string()),
+            );
+        }
+    }
+}
+
 fn normalize_outbound_reasoning_effort_for_model(value: &mut Value) {
     let Some(model) = value.get("model").and_then(Value::as_str) else {
         return;
@@ -18604,6 +18728,14 @@ fn apply_outbound_adapter_compat_value(
     provider_meta: Option<&ProviderGatewayMeta>,
 ) -> Result<(), GatewayForwardError> {
     filter_private_outbound_fields(value, false);
+    match target_protocol {
+        // Responses spells Codex's persistent tier as `disabled`; normalize
+        // before the model clamp so it sees the final wire value.
+        AiProtocol::OpenAiResponses => normalize_responses_persistent_reasoning_effort(value),
+        AiProtocol::AnthropicMessages => normalize_anthropic_persistent_reasoning_effort(value),
+        AiProtocol::GeminiNative => normalize_gemini_persistent_thinking_level(value),
+        AiProtocol::OpenAiChat => {}
+    }
     let provider_kind = ProviderBodyCompat::from_provider_meta(provider_meta, target_protocol);
     let reasoning_policy = ReasoningFieldPolicy::from_provider_meta(provider_meta);
     let inferred_codex_chat_reasoning;
@@ -18645,6 +18777,7 @@ fn apply_outbound_adapter_compat_value(
             .and_then(|meta| meta.preserve_reasoning_effort)
             .unwrap_or_else(|| {
                 should_preserve_chat_reasoning_effort(provider_kind, codex_chat_reasoning)
+                    || chat_request_uses_literal_persistent_effort(value)
             });
         normalize_openai_chat_for_provider_compat(
             value,
@@ -19913,7 +20046,7 @@ fn map_deepseek_reasoning_effort(value: &str) -> Option<&'static str> {
     }
     match normalized.as_str() {
         "minimal" | "low" => Some("low"),
-        "max" | "ultra" => Some("max"),
+        "max" | "ultra" | "persistent" => Some("max"),
         _ => Some("high"),
     }
 }
@@ -19939,7 +20072,7 @@ fn apply_openrouter_openai_chat_reasoning_effort(object: &mut serde_json::Map<St
 
 fn map_openrouter_reasoning_effort(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "max" | "xhigh" | "ultra" => Some("xhigh"),
+        "max" | "xhigh" | "ultra" | "persistent" => Some("xhigh"),
         "high" => Some("high"),
         "medium" => Some("medium"),
         "low" => Some("low"),
@@ -21113,7 +21246,7 @@ fn map_codex_chat_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&
     match mode.unwrap_or("passthrough") {
         "deepseek" => match effort.as_str() {
             "minimal" | "low" => Some("low"),
-            "max" | "ultra" => Some("max"),
+            "max" | "ultra" | "persistent" => Some("max"),
             _ => Some("high"),
         },
         "low_high" => match effort.as_str() {
@@ -21121,7 +21254,7 @@ fn map_codex_chat_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&
             _ => Some("high"),
         },
         "openrouter" => match effort.as_str() {
-            "max" | "xhigh" | "ultra" => Some("xhigh"),
+            "max" | "xhigh" | "ultra" | "persistent" => Some("xhigh"),
             "high" => Some("high"),
             "medium" => Some("medium"),
             "low" => Some("low"),
@@ -21136,6 +21269,7 @@ fn map_codex_chat_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&
             "xhigh" => Some("xhigh"),
             "max" => Some("max"),
             "ultra" => Some("ultra"),
+            "persistent" => Some("max"),
             _ => None,
         },
     }
@@ -43175,6 +43309,390 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .expect("converted output_text part");
         assert_eq!(output_text["text"], "ok", "{value}");
         assert_eq!(output_text["annotations"], json!([]), "{value}");
+    }
+
+    #[test]
+    fn responses_target_normalizes_literal_persistent_effort_to_disabled() {
+        let run = |body: Value, provider_meta: Option<&ProviderGatewayMeta>| -> Value {
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiResponses,
+                provider_meta,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "reasoning": {"effort": " Persistent ", "summary": "auto"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "persistent"}},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ]
+        });
+        let codex_official = ProviderGatewayMeta {
+            provider_type: Some("openai-codex".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for meta in [None, Some(&codex_official)] {
+            let value = run(body.clone(), meta);
+            assert_eq!(value["reasoning"]["effort"], "disabled");
+            assert_eq!(value["reasoning"]["summary"], "auto");
+            let input = value["input"].as_array().unwrap();
+            assert_eq!(input.len(), 3);
+            assert_eq!(input[0]["reasoning"]["effort"], "disabled");
+            assert_eq!(input[1]["reasoning"]["effort"], "high");
+        }
+
+        // Existing wire `disabled` stays untouched on both official and
+        // third-party Responses targets.
+        for meta in [None, Some(&codex_official)] {
+            let value = run(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "reasoning": {"effort": "disabled"},
+                    "input": "hi"
+                }),
+                meta,
+            );
+            assert_eq!(value["reasoning"]["effort"], "disabled");
+        }
+
+        // A request without `configuration_update` never gets one synthesized.
+        let plain = run(
+            json!({
+                "model": "gpt-6.3-astra",
+                "reasoning": {"effort": "persistent"},
+                "input": "hi"
+            }),
+            None,
+        );
+        assert_eq!(plain["reasoning"]["effort"], "disabled");
+        assert!(plain["input"].is_string());
+    }
+
+    #[test]
+    fn chat_target_maps_literal_persistent_effort_to_strongest_tier() {
+        assert_eq!(
+            map_codex_chat_reasoning_effort("persistent", Some("deepseek")),
+            Some("max")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("persistent", Some("openrouter")),
+            Some("xhigh")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("persistent", Some("low_high")),
+            Some("high")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("persistent", Some("passthrough")),
+            Some("max")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("persistent", Some("zen")),
+            Some("max")
+        );
+        assert_eq!(
+            map_codex_chat_reasoning_effort("persistent", None),
+            Some("max")
+        );
+        assert_eq!(map_deepseek_reasoning_effort("persistent"), Some("max"));
+        assert_eq!(map_openrouter_reasoning_effort("persistent"), Some("xhigh"));
+
+        for (model, expected) in [
+            ("gpt-6.3-astra", "max"),
+            ("gpt-5.5", "xhigh"),
+            ("gpt-5.4-pro", "xhigh"),
+            ("gpt-5-pro", "high"),
+        ] {
+            assert_eq!(
+                clamp_outbound_reasoning_effort_for_bare_model(model, "persistent"),
+                expected,
+                "{model}"
+            );
+            let out = apply_outbound_adapter_compat(
+                serde_json::to_vec(&json!({
+                    "model": model,
+                    "reasoning_effort": "persistent",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+                None,
+                AiProtocol::OpenAiChat,
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value["reasoning_effort"], expected, "{model}: {value}");
+        }
+
+        // The `reasoning.effort` dialect keeps its sibling fields.
+        let out = apply_outbound_adapter_compat(
+            serde_json::to_vec(&json!({
+                "model": "gpt-6.3-astra",
+                "reasoning": {"effort": "persistent", "summary": "auto"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+            None,
+            AiProtocol::OpenAiChat,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning"]["effort"], "max");
+        assert_eq!(value["reasoning"]["summary"], "auto");
+    }
+
+    #[test]
+    fn chat_provider_configs_map_persistent_effort_per_effort_value_mode() {
+        let deepseek_meta = ProviderGatewayMeta {
+            provider_type: Some("deepseek".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let out = apply_outbound_adapter_compat_for_provider(
+            br#"{
+                "model":"gpt-6.3-astra",
+                "reasoning_effort":"persistent",
+                "messages":[{"role":"user","content":"hi"}]
+            }"#
+            .to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&deepseek_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"], json!({"type": "enabled"}));
+        assert_eq!(value["reasoning_effort"], "max");
+
+        let openrouter_meta = ProviderGatewayMeta {
+            provider_type: Some("openrouter".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let out = apply_outbound_adapter_compat_for_provider(
+            br#"{
+                "model":"openrouter/model",
+                "reasoning_effort":"persistent",
+                "messages":[{"role":"user","content":"hi"}]
+            }"#
+            .to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&openrouter_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["reasoning"]["effort"], "xhigh");
+    }
+
+    #[test]
+    fn chat_and_anthropic_disabled_effort_semantics_stay_unchanged() {
+        let preserved_meta = ProviderGatewayMeta {
+            provider_type: Some("custom".to_string()),
+            preserve_reasoning_effort: Some(true),
+            ..ProviderGatewayMeta::default()
+        };
+        let out = apply_outbound_adapter_compat_for_provider(
+            br#"{
+                "model":"gpt-6.3-astra",
+                "reasoning_effort":"disabled",
+                "messages":[{"role":"user","content":"hi"}]
+            }"#
+            .to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&preserved_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning_effort"], "disabled");
+
+        let deepseek_meta = ProviderGatewayMeta {
+            provider_type: Some("deepseek".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let out = apply_outbound_adapter_compat_for_provider(
+            br#"{
+                "model":"deepseek-v4-pro",
+                "reasoning_effort":"disabled",
+                "messages":[{"role":"user","content":"hi"}]
+            }"#
+            .to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&deepseek_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"], json!({"type": "disabled"}));
+        assert!(value.get("reasoning_effort").is_none());
+
+        let anthropic_disabled = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1_024,
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = apply_outbound_adapter_compat(
+            serde_json::to_vec(&anthropic_disabled).unwrap(),
+            None,
+            AiProtocol::AnthropicMessages,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"], json!({"type": "disabled"}));
+        assert_eq!(value["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn anthropic_and_gemini_identity_requests_resolve_literal_persistent_effort() {
+        let run_anthropic = |model: &str, effort: &str| -> Value {
+            let body = json!({
+                "model": model,
+                "max_tokens": 1_024,
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let out = apply_outbound_adapter_compat(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::AnthropicMessages,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let opus_5 = run_anthropic("claude-opus-5-5", "persistent");
+        assert_eq!(opus_5["output_config"]["effort"], "max");
+        assert_eq!(
+            opus_5["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
+        assert_eq!(
+            run_anthropic("claude-sonnet-4-6", "persistent")["output_config"]["effort"],
+            "high"
+        );
+        assert_eq!(
+            run_anthropic("deepseek-v4-pro", "persistent")["output_config"]["effort"],
+            "max"
+        );
+        // Non-persistent values keep their existing spelling.
+        assert_eq!(
+            run_anthropic("claude-opus-5-5", "max")["output_config"]["effort"],
+            "max"
+        );
+        assert_eq!(
+            run_anthropic("claude-sonnet-4-6", "high")["output_config"]["effort"],
+            "high"
+        );
+
+        let run_gemini = |body: Value| -> Value {
+            let out = apply_outbound_adapter_compat(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::GeminiNative,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let camel = run_gemini(json!({
+            "model": "gemini-3-pro",
+            "contents": [],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "persistent"}}
+        }));
+        assert_eq!(
+            camel["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        let snake = run_gemini(json!({
+            "model": "gemini-3-pro",
+            "contents": [],
+            "generation_config": {
+                "thinking_config": {"thinking_level": " Persistent "}
+            }
+        }));
+        assert_eq!(
+            snake["generation_config"]["thinking_config"]["thinking_level"],
+            "high"
+        );
+        let untouched = run_gemini(json!({
+            "model": "gemini-3-pro",
+            "contents": [],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}
+        }));
+        assert_eq!(
+            untouched["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+    }
+
+    #[test]
+    fn responses_disabled_effort_resolves_after_conversion_to_chat_and_anthropic() {
+        use crate::coding::proxy_gateway::transformer::convert_request_value;
+
+        let responses_request = |model: &str| {
+            json!({
+                "model": model,
+                "max_output_tokens": 64_000,
+                "reasoning": {"effort": "disabled"},
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}]
+                }]
+            })
+        };
+        let chat_route =
+            ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::OpenAiChat);
+        for (model, expected) in [("gpt-6.3-astra", "max"), ("gpt-5.5", "xhigh")] {
+            let converted =
+                convert_request_value(chat_route, responses_request(model)).unwrap();
+            assert_eq!(converted["reasoning_effort"], "persistent", "{model}");
+            let out = apply_outbound_adapter_compat(
+                serde_json::to_vec(&converted).unwrap(),
+                Some(chat_route),
+                AiProtocol::OpenAiChat,
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value["reasoning_effort"], expected, "{model}: {value}");
+        }
+
+        let anthropic_route = ConversionRoute::new(
+            AiProtocol::OpenAiResponses,
+            AiProtocol::AnthropicMessages,
+        );
+        for (model, expected) in [("claude-opus-5-5", "max"), ("claude-sonnet-4-6", "high")] {
+            let converted =
+                convert_request_value(anthropic_route, responses_request(model)).unwrap();
+            let out = apply_outbound_adapter_compat(
+                serde_json::to_vec(&converted).unwrap(),
+                Some(anthropic_route),
+                AiProtocol::AnthropicMessages,
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value["thinking"]["type"], "adaptive", "{model}");
+            assert_eq!(value["output_config"]["effort"], expected, "{model}");
+        }
+        let legacy_model = "claude-sonnet-4-5-20250929";
+        let converted =
+            convert_request_value(anthropic_route, responses_request(legacy_model)).unwrap();
+        let out = apply_outbound_adapter_compat(
+            serde_json::to_vec(&converted).unwrap(),
+            Some(anthropic_route),
+            AiProtocol::AnthropicMessages,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["thinking"],
+            json!({"type": "enabled", "budget_tokens": 32_000})
+        );
     }
 }
 
