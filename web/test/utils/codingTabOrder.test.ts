@@ -551,3 +551,72 @@ test('buildCodingTabOrder restores a temporarily disabled pinned plugin page to 
     'claudecode',
   ]);
 });
+
+test('resolveOrderedCodingSubTabs orders plugin and gateway shortcut tabs by visibleTabs', () => {
+  const ordered = resolveOrderedCodingSubTabs(
+    [
+      ...BUILTIN_TABS,
+      pluginTab('pluginAccounts'),
+      pluginTab('pluginRoutes'),
+      pluginTab('pluginPersonas'),
+      pluginTab('gatewayStatistics'),
+      pluginTab('gatewayRequests'),
+    ],
+    [],
+    [
+      'opencode',
+      'gatewayStatistics',
+      'pluginPersonas',
+      'codex',
+      'gatewayRequests',
+      'pluginAccounts',
+    ],
+  );
+
+  assert.deepEqual(keysOf(ordered), [
+    'opencode',
+    'gatewayStatistics',
+    'pluginPersonas',
+    'codex',
+    'gatewayRequests',
+    'pluginAccounts',
+  ]);
+});
+
+test('rebuildVisibleTabsAfterCodingToggle toggles persona and gateway shortcut tabs like built-ins', () => {
+  const builtin = [
+    'opencode',
+    'claudecode',
+    'pluginPersonas',
+    'gatewayStatistics',
+    'gatewayRequests',
+  ];
+  const order = ['opencode', 'gatewayStatistics', 'claudecode', 'gatewayRequests'];
+
+  const toggledOn = rebuildVisibleTabsAfterCodingToggle(
+    order,
+    ['opencode', 'claudecode', 'gatewayRequests'],
+    'gatewayStatistics',
+    true,
+    builtin,
+    [],
+    [],
+  );
+  assert.deepEqual(toggledOn, [
+    'opencode',
+    'gatewayStatistics',
+    'claudecode',
+    'gatewayRequests',
+  ]);
+
+  const toggledOff = rebuildVisibleTabsAfterCodingToggle(
+    order,
+    ['opencode', 'gatewayStatistics', 'claudecode', 'gatewayRequests'],
+    'gatewayRequests',
+    false,
+    builtin,
+    [],
+    [],
+  );
+  assert.deepEqual(toggledOff, ['opencode', 'gatewayStatistics', 'claudecode']);
+});

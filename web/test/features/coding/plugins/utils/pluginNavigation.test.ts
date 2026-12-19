@@ -12,11 +12,13 @@ import {
   getPluginsCustomPagePath,
   getPluginsStandaloneAccountsPath,
   getPluginsStandalonePagePath,
+  getPluginsStandalonePersonasPath,
   getPluginsStandaloneRoutesPath,
   isPluginsPathPinnedToTopTab,
   isStandalonePluginsTabPath,
   PLUGIN_ACCOUNTS_TAB_KEY,
   PLUGINS_STANDALONE_TAB_PREFIX,
+  PLUGIN_PERSONAS_TAB_KEY,
   PLUGIN_ROUTES_TAB_KEY,
   rememberLastPluginsPath,
   resetPluginsNavigationHistoryForTest,
@@ -55,6 +57,7 @@ test('isStandalonePluginsTabPath detects only /plugins/tab/* pathnames', () => {
     '/plugins/tab',
     '/plugins/tab/accounts',
     '/plugins/tab/routes',
+    '/plugins/tab/personas',
     '/plugins/tab/page/demo/notes',
   ]) {
     assert.equal(isStandalonePluginsTabPath(pathname), true, pathname);
@@ -75,6 +78,7 @@ test('isStandalonePluginsTabPath detects only /plugins/tab/* pathnames', () => {
 test('standalone path builders produce /plugins/tab routes', () => {
   assert.equal(getPluginsStandaloneAccountsPath(), '/plugins/tab/accounts');
   assert.equal(getPluginsStandaloneRoutesPath(), '/plugins/tab/routes');
+  assert.equal(getPluginsStandalonePersonasPath(), '/plugins/tab/personas');
   assert.equal(getPluginsStandalonePagePath('demo', 'notes'), '/plugins/tab/page/demo/notes');
   assert.equal(getPluginsStandalonePagePath('demo'), '/plugins/tab/page/demo');
   assert.equal(getPluginsStandalonePagePath('demo', null), '/plugins/tab/page/demo');
@@ -97,6 +101,10 @@ test('resolvePluginsRoute parses standalone and plugin-center paths alike', () =
   assert.deepEqual(resolvePluginsRoute('/plugins/tab/routes'), {
     kind: 'tab',
     tab: 'routes',
+  });
+  assert.deepEqual(resolvePluginsRoute('/plugins/tab/personas'), {
+    kind: 'tab',
+    tab: 'personas',
   });
   assert.deepEqual(resolvePluginsRoute('/plugins/tab/page/demo/notes'), {
     kind: 'page',
@@ -135,7 +143,7 @@ test('resolveMatchedPluginPage decodes percent-encoded local-path plugin ids', (
   assert.equal(resolveMatchedPluginPage(pathname, pages), pages[0]);
 });
 
-test('resolvePluginTopTabKeyForPath maps only standalone accounts and routes shortcuts', () => {
+test('resolvePluginTopTabKeyForPath maps only standalone accounts, routes, and personas shortcuts', () => {
   assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/accounts'), PLUGIN_ACCOUNTS_TAB_KEY);
   assert.equal(
     resolvePluginTopTabKeyForPath('/plugins/tab/accounts/detail'),
@@ -143,6 +151,11 @@ test('resolvePluginTopTabKeyForPath maps only standalone accounts and routes sho
   );
   assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/routes'), PLUGIN_ROUTES_TAB_KEY);
   assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/routes/extra'), PLUGIN_ROUTES_TAB_KEY);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/personas'), PLUGIN_PERSONAS_TAB_KEY);
+  assert.equal(
+    resolvePluginTopTabKeyForPath('/plugins/tab/personas/extra'),
+    PLUGIN_PERSONAS_TAB_KEY,
+  );
   assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/installed'), null);
 });
 
@@ -208,6 +221,8 @@ test('isPluginsPathPinnedToTopTab only treats standalone paths as top tabs', () 
     true,
   );
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/routes', ['pluginRoutes']), true);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/personas', ['pluginPersonas']), true);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/personas', []), false);
   assert.equal(
     isPluginsPathPinnedToTopTab('/plugins/tab/page/demo/notes', [pageKey], PAGES),
     true,
@@ -221,6 +236,7 @@ test('isPluginsPathPinnedToTopTab only treats standalone paths as top tabs', () 
   // Plugin-center management paths are owned by the Plugins button, never a top tab.
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/accounts', ['pluginAccounts']), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/routes', ['pluginRoutes']), false);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/personas', ['pluginPersonas']), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/page/demo/notes', [pageKey], PAGES), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/installed', ['plugins']), false);
 });
@@ -238,6 +254,7 @@ test('rememberLastPluginsPath ignores /plugins, non-plugin routes, and standalon
   rememberLastPluginsPath('/settings');
   rememberLastPluginsPath('/plugins/tab/accounts');
   rememberLastPluginsPath('/plugins/tab/routes');
+  rememberLastPluginsPath('/plugins/tab/personas');
   rememberLastPluginsPath('/plugins/tab/page/demo/notes');
 
   assert.equal(getLastPluginsPath(), DEFAULT_PLUGINS_PATH);
@@ -255,6 +272,7 @@ test('rememberLastPluginsPath remembers only plugin-center management routes wit
 
   // Visiting a standalone top-bar tab never replaces the management target.
   rememberLastPluginsPath('/plugins/tab/accounts');
+  rememberLastPluginsPath('/plugins/tab/personas');
   rememberLastPluginsPath('/plugins/tab/page/demo/notes');
 
   assert.equal(getLastPluginsPath(), '/plugins/accounts?provider=demo');

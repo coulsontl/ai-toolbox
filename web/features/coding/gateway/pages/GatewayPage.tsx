@@ -40,6 +40,9 @@ import {
   DEFAULT_GATEWAY_PATH,
   GATEWAY_TABS,
   getGatewayPathForTab,
+  isGatewayPath,
+  isStandaloneGatewayTabPath,
+  rememberLastGatewayPath,
   resolveGatewayTabFromPath,
   type GatewayPageTab,
 } from '../utils/gatewayNavigation';
@@ -66,6 +69,9 @@ const GatewayPage: React.FC = () => {
   const location = useLocation();
   const { isActive } = useKeepAlive();
   const activeTab = resolveGatewayTabFromPath(location.pathname);
+  // `/gateway/tab/*` routes render as full standalone top-bar tabs: the gateway
+  // header and its notices are hidden and the filter bars pin at the top.
+  const isStandaloneTab = isStandaloneGatewayTabPath(location.pathname);
   const [status, setStatus] = React.useState<ProxyGatewayStatus | null>(null);
   const [busyAction, setBusyAction] = React.useState<GatewayAction | null>('load');
   const [notice, setNotice] = React.useState<{ kind: GatewayNoticeKind; text: string } | null>(null);
@@ -87,6 +93,10 @@ const GatewayPage: React.FC = () => {
   const [headerHeight, setHeaderHeight] = React.useState(64);
 
   React.useLayoutEffect(() => {
+    // The same KeepAlive instance switches between the management header and
+    // the standalone top-bar views, so `headerRef.current` goes null <-> DOM
+    // and the observer must re-bind whenever `isStandaloneTab` flips.
+    if (isStandaloneTab) return;
     const node = headerRef.current;
     if (!node) return;
     const syncHeaderHeight = () => {
@@ -102,7 +112,7 @@ const GatewayPage: React.FC = () => {
     const observer = new ResizeObserver(syncHeaderHeight);
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [isStandaloneTab]);
 
   const handleStatusChange = React.useCallback((nextStatus: ProxyGatewayStatus) => {
     // An authoritative command result must not be overwritten by an older poll.
@@ -113,8 +123,12 @@ const GatewayPage: React.FC = () => {
   React.useEffect(() => {
     if (location.pathname === '/gateway') {
       navigate(DEFAULT_GATEWAY_PATH, { replace: true });
+      return;
     }
-  }, [location.pathname, navigate]);
+    if (isGatewayPath(location.pathname)) {
+      rememberLastGatewayPath(`${location.pathname}${location.search}`);
+    }
+  }, [location.pathname, location.search, navigate]);
 
   React.useEffect(() => {
     let disposed = false;
@@ -478,8 +492,11 @@ const GatewayPage: React.FC = () => {
   return (
     <div
       className={styles.gatewayPage}
-      style={{ ['--gateway-header-height' as any]: `${headerHeight}px` }}
+      style={{
+        ['--gateway-header-height' as any]: isStandaloneTab ? '0px' : `${headerHeight}px`,
+      }}
     >
+      {isStandaloneTab ? null : (
       <div className={styles.header} ref={headerRef}>
         <div className={styles.titleBlock}>
           <span className={styles.titleIcon}>
@@ -578,13 +595,14 @@ const GatewayPage: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
 
-      {notice ? (
+      {!isStandaloneTab && notice ? (
         <div className={joinClassNames(styles.notice, styles[`notice_${notice.kind}`])} role="status" aria-live="polite">
           {notice.text}
         </div>
       ) : null}
-      {status?.last_error ? (
+      {!isStandaloneTab && status?.last_error ? (
         <div className={joinClassNames(styles.notice, styles.notice_error)} role="alert">
           {status.last_error}
         </div>

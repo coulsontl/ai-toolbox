@@ -63,6 +63,17 @@ export const MODULES: Module[] = [
 export const PLUGIN_SHORTCUT_SUB_TABS: SubTab[] = [
   { key: 'pluginAccounts', labelKey: 'subModules.pluginAccounts', path: '/plugins/tab/accounts' },
   { key: 'pluginRoutes', labelKey: 'subModules.pluginRoutes', path: '/plugins/tab/routes' },
+  { key: 'pluginPersonas', labelKey: 'subModules.pluginPersonas', path: '/plugins/tab/personas' },
+];
+
+/**
+ * Built-in gateway shortcuts that can be pinned to the left side of the top
+ * tab bar. They are opt-in (absent from default `visible_tabs`) and toggled in
+ * Settings -> Module Visibility like a regular CLI tab.
+ */
+export const GATEWAY_SHORTCUT_SUB_TABS: SubTab[] = [
+  { key: 'gatewayStatistics', labelKey: 'subModules.gatewayStatistics', path: '/gateway/tab/statistics' },
+  { key: 'gatewayRequests', labelKey: 'subModules.gatewayRequests', path: '/gateway/tab/requests' },
 ];
 
 export const SETTINGS_MODULE: Module = {

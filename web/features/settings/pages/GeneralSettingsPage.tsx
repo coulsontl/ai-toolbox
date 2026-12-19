@@ -167,10 +167,17 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
 const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
 
 /** Built-in plugin shortcuts toggleable from the left row (opt-in, off by default). */
-const PLUGIN_SHORTCUT_TABS = ['pluginAccounts', 'pluginRoutes'] as const;
+const PLUGIN_SHORTCUT_TABS = ['pluginAccounts', 'pluginRoutes', 'pluginPersonas'] as const;
 
-/** Built-in left-row chips: coding CLIs plus plugin management shortcuts. */
-const LEFT_TOGGLEABLE_TABS = [...CODING_TABS, ...PLUGIN_SHORTCUT_TABS] as const;
+/** Built-in gateway shortcuts toggleable from the left row (opt-in, off by default). */
+const GATEWAY_SHORTCUT_TABS = ['gatewayStatistics', 'gatewayRequests'] as const;
+
+/** Built-in left-row chips: coding CLIs plus plugin/gateway management shortcuts. */
+const LEFT_TOGGLEABLE_TABS = [
+  ...CODING_TABS,
+  ...PLUGIN_SHORTCUT_TABS,
+  ...GATEWAY_SHORTCUT_TABS,
+] as const;
 
 /** Local mutable holder so Modal.confirm content can toggle without reopening. */
 const createSkipCliCustomRootsHolder = () => {

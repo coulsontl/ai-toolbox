@@ -3,6 +3,7 @@ import { buildPluginPageTabKey } from '../../../../utils/codingTabOrder.ts';
 
 export const PLUGIN_ACCOUNTS_TAB_KEY = 'pluginAccounts';
 export const PLUGIN_ROUTES_TAB_KEY = 'pluginRoutes';
+export const PLUGIN_PERSONAS_TAB_KEY = 'pluginPersonas';
 
 /**
  * Prefix of routes rendered as full standalone top-bar tabs (no plugin-center
@@ -175,6 +176,10 @@ export const getPluginsStandaloneAccountsPath = () =>
 export const getPluginsStandaloneRoutesPath = () =>
   `${PLUGINS_STANDALONE_TAB_PREFIX}/routes`;
 
+/** Standalone top-bar route for the persona management view. */
+export const getPluginsStandalonePersonasPath = () =>
+  `${PLUGINS_STANDALONE_TAB_PREFIX}/personas`;
+
 /** Standalone top-bar route for one plugin page, optionally its first page. */
 export const getPluginsStandalonePagePath = (pluginId: string, pageId?: string | null) => {
   const basePath = `${PLUGINS_STANDALONE_PAGE_PREFIX}${encodeURIComponent(pluginId)}`;
@@ -273,6 +278,9 @@ export const resolvePluginTopTabKeyForPath = (
     }
     if (route.tab === 'routes') {
       return PLUGIN_ROUTES_TAB_KEY;
+    }
+    if (route.tab === 'personas') {
+      return PLUGIN_PERSONAS_TAB_KEY;
     }
     return null;
   }

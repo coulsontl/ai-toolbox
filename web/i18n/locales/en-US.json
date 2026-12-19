@@ -35,7 +35,10 @@
     "mcp": "MCP",
     "plugins": "Plugins",
     "pluginAccounts": "Channels & Accounts",
-    "pluginRoutes": "Model Routes"
+    "pluginRoutes": "Model Routes",
+    "pluginPersonas": "Personas",
+    "gatewayStatistics": "Usage Stats",
+    "gatewayRequests": "Request Logs"
   },
   "providerBilling": {
     "title": "Billing Config",

@@ -4,10 +4,15 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { RobotOutlined, SettingOutlined } from '@ant-design/icons';
-import { ChevronsLeft, Route, Users } from 'lucide-react';
+import { BarChart3, ChevronsLeft, FileText, Route, UserCog, Users } from 'lucide-react';
 import { platform } from '@tauri-apps/plugin-os';
 import { takePendingTrayNavigation } from '@/services';
-import { MODULES, PLUGIN_SHORTCUT_SUB_TABS, type SubTab } from '@/constants';
+import {
+  GATEWAY_SHORTCUT_SUB_TABS,
+  MODULES,
+  PLUGIN_SHORTCUT_SUB_TABS,
+  type SubTab,
+} from '@/constants';
 import { usePluginAgentTabs } from '@/features/coding/shared/plugins/usePluginAgentTabs';
 import { usePluginPages } from '@/features/coding/shared/plugins/usePluginPages';
 import { isPluginPageTabKey, resolveOrderedCodingSubTabs } from '@/utils/codingTabOrder';
@@ -31,6 +36,11 @@ import {
   isStandalonePluginsTabPath,
   resolvePluginTopTabKeyForPath,
 } from '@/features/coding/plugins/utils/pluginNavigation';
+import {
+  getLastGatewayPath,
+  isGatewayPathPinnedToTopTab,
+  isStandaloneGatewayTabPath,
+} from '@/features/coding/gateway/utils/gatewayNavigation';
 import { ensureExtensionTrayClickListener } from '@/features/coding/plugins/utils/extensionTrayEvents';
 import { ensureExtensionTaskTriggerListener } from '@/features/coding/plugins/utils/extensionTaskEvents';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
@@ -249,9 +259,10 @@ const MainLayout: React.FC = () => {
     [pluginPageSubTabs, visibleTabs],
   );
   // Get coding module's subTabs, gated by visibility settings. Built-in plugin
-  // shortcuts (`pluginAccounts` / `pluginRoutes`) join the static left-side
-  // tabs, while plugin CLI agent tabs (`agent:*`), custom workbench tabs
-  // (`tab:*`) and pinned plugin pages (`page:*`) are positioned by
+  // shortcuts (`pluginAccounts` / `pluginRoutes` / `pluginPersonas`) and gateway
+  // shortcuts (`gatewayStatistics` / `gatewayRequests`) join the static
+  // left-side tabs, while plugin CLI agent tabs (`agent:*`), custom workbench
+  // tabs (`tab:*`) and pinned plugin pages (`page:*`) are positioned by
   // `visibleTabs` when it has a slot for them and appended at the end otherwise.
   const codingModule = MODULES.find((m) => m.key === 'coding');
   const pluginDynamicTabs = React.useMemo(
@@ -260,7 +271,11 @@ const MainLayout: React.FC = () => {
   );
   const subTabs = React.useMemo(
     () => resolveOrderedCodingSubTabs(
-      [...(codingModule?.subTabs || []), ...PLUGIN_SHORTCUT_SUB_TABS],
+      [
+        ...(codingModule?.subTabs || []),
+        ...PLUGIN_SHORTCUT_SUB_TABS,
+        ...GATEWAY_SHORTCUT_SUB_TABS,
+      ],
       pluginDynamicTabs,
       visibleTabs,
     ),
@@ -287,12 +302,14 @@ const MainLayout: React.FC = () => {
     }
     return null;
   }, [isPluginsPage, location.pathname, pluginPages, subTabs]);
-  // A `/plugins/*` route backed by an enabled top tab behaves like a normal
-  // tab page: the coding tab strip highlights it and the Plugins button does
-  // not claim the active state.
+  // A `/plugins/*` or `/gateway/*` route backed by an enabled top tab behaves
+  // like a normal tab page: the coding tab strip highlights it and the
+  // corresponding toolbar button does not claim the active state.
   const isPluginsPathInTopTabs = isPluginsPage && matchedSubTab !== null;
+  const isGatewayPathInTopTabs = isGatewayPage && matchedSubTab !== null;
   const isNonTabPage =
-    !isPluginsPathInTopTabs && (isStandalonePage || routeChrome.mode !== 'default');
+    !isPluginsPathInTopTabs && !isGatewayPathInTopTabs
+    && (isStandalonePage || routeChrome.mode !== 'default');
 
   // Current active tab key
   const currentTabKey = React.useMemo(() => {
@@ -411,12 +428,23 @@ const MainLayout: React.FC = () => {
   }, [isImagePage, isImageVisible, navigate, subTabs]);
 
   React.useEffect(() => {
-    if (!isGatewayPage || isGatewayVisible) {
+    if (!isGatewayPage) {
       return;
     }
-
-    navigate(subTabs[0]?.path ?? '/settings', { replace: true });
-  }, [isGatewayPage, isGatewayVisible, navigate, subTabs]);
+    if (isStandaloneGatewayTabPath(location.pathname)) {
+      // Opt-in top-bar gateway tabs stay reachable even when the right-side
+      // Gateway entry is hidden.
+      if (isGatewayPathPinnedToTopTab(location.pathname, visibleTabs)) {
+        return;
+      }
+      navigate(subTabs[0]?.path ?? '/settings', { replace: true });
+      return;
+    }
+    // Gateway management paths stay gated by the right-side entry.
+    if (!isGatewayVisible) {
+      navigate(subTabs[0]?.path ?? '/settings', { replace: true });
+    }
+  }, [isGatewayPage, isGatewayVisible, location.pathname, navigate, subTabs, visibleTabs]);
 
   React.useEffect(() => {
     if (!isPluginsPage) {
@@ -529,7 +557,13 @@ const MainLayout: React.FC = () => {
     rightToolbarNodeByKey.set('miniBrowser', <MiniBrowserButton />);
   }
   if (isGatewayVisible) {
-    rightToolbarNodeByKey.set('gateway', <GatewayButton />);
+    rightToolbarNodeByKey.set(
+      'gateway',
+      <GatewayButton
+        hasActiveTopTab={isGatewayPathInTopTabs}
+        targetPath={getLastGatewayPath()}
+      />,
+    );
   }
   if (isPluginsVisible) {
     rightToolbarNodeByKey.set(
@@ -652,6 +686,12 @@ const MainLayout: React.FC = () => {
                             <Users size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'pluginRoutes' ? (
                             <Route size={16} className={styles.tabIconColor} />
+                          ) : tab.key === 'pluginPersonas' ? (
+                            <UserCog size={16} className={styles.tabIconColor} />
+                          ) : tab.key === 'gatewayStatistics' ? (
+                            <BarChart3 size={16} className={styles.tabIconColor} />
+                          ) : tab.key === 'gatewayRequests' ? (
+                            <FileText size={16} className={styles.tabIconColor} />
                           ) : tab.key.startsWith('page:') ? (
                             tab.icon ?? null
                           ) : tab.key.startsWith('agent:') ? (

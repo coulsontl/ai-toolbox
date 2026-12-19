@@ -35,7 +35,10 @@
     "mcp": "MCP",
     "plugins": "插件",
     "pluginAccounts": "渠道与账号",
-    "pluginRoutes": "模型路由"
+    "pluginRoutes": "模型路由",
+    "pluginPersonas": "人设管理",
+    "gatewayStatistics": "用量统计",
+    "gatewayRequests": "请求明细"
   },
   "providerBilling": {
     "title": "计费配置",
