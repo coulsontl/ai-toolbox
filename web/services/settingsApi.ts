@@ -155,6 +155,8 @@ export interface AppSettings {
   keep_computer_awake: boolean;
   proxy_mode: ProxyMode;
   proxy_url: string;
+  /** Named proxy profile the global `custom` mode points at. */
+  active_proxy_id?: string | null;
   theme: string;
   auto_backup_enabled: boolean;
   auto_backup_interval_days: number;
@@ -276,6 +278,7 @@ export const defaultSettings: AppSettings = {
   keep_computer_awake: false,
   proxy_mode: 'system',
   proxy_url: '',
+  active_proxy_id: null,
   theme: 'system',
   auto_backup_enabled: false,
   auto_backup_interval_days: 7,
@@ -334,6 +337,7 @@ export const getSettings = async (): Promise<AppSettings> => {
       backup_file_filter_rules: settings.backup_file_filter_rules ?? [],
       backup_cli_config_files_enabled: settings.backup_cli_config_files_enabled ?? true,
       backup_plugins_enabled: settings.backup_plugins_enabled ?? true,
+      active_proxy_id: settings.active_proxy_id ?? null,
       codex_preserve_official_auth_on_switch: settings.codex_preserve_official_auth_on_switch ?? false,
       codex_daemon_restart_mode: settings.codex_daemon_restart_mode ?? 'prompt',
       opencode_runtime_restart_mode: settings.opencode_runtime_restart_mode ?? 'prompt',

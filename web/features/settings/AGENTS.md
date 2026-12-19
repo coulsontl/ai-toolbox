@@ -7,6 +7,7 @@
 ## Source of Truth
 
 - 设置页的持久化数据主来源是后端 Tauri 命令和 SQLite JSONB，不允许前端自己持久化到 localStorage。
+- 命名代理池与选择事实源：`web/services/proxyPoolApi.ts` 封装 `list_proxy_profiles` / `save_proxy_profile` / `delete_proxy_profile` / `toggle_proxy_profile` / `test_proxy_profile` / `test_proxy_draft` / `save_proxy_test_url` / `get_proxy_profile_references`；全局代理模式保存于 `AppSettings.proxy_mode`（`system` / `direct` / `custom`）与 `active_proxy_id`（`custom` 时指向代理 profile，改名或删除后允许后端返回空并由 UI 警告）。`proxy_url` 字段继续保留给旧契约，但不再作为代理池 UI 的输入源。`settingsStore.setGlobalProxy(mode, activeProxyId)` 一次全量保存两个字段，失败回滚；`useProxyProfiles` 为渠道/账户/登录选择器提供共享读取与错误标记。纯函数（URL 解析、地址格式化、登录覆盖编码、徽章文案）在 `utils/proxyPoolHelpers.ts`，由 `web/test/features/settings/utils/proxyPoolHelpers.test.ts` 回归。
 - 「Agent 集成（本地控制）」的设置事实源是独立 `settings` 行 `control_api`（`control_api_get_settings` / `control_api_save_settings`），不是 `AppSettings`。不要把它并进全量 `save_settings`；前端只持有 camelCase 状态与 snake_case 设置字段，永远不接触 Bearer Token。
 - WSL/SSH 设置页中的 `moduleStatuses` 来自后端统一计算，不是前端基于路径字符串自己推导。
 - WSL 与 SSH 虽然都会消费 `moduleStatuses`，但 skip 规则不同：WSL 会基于 `isWslDirect` 构造 `skipModules`，SSH 只会按可见模块构造 `skipModules`，不会因为 `isWslDirect` 禁用模块。
@@ -22,7 +23,7 @@
 - 默认 mappings 的初始化放在 hook 里做一次性补全，避免后端返回空映射后页面无法操作。
 - WSL/SSH 模块 tab 的可见性依赖 `visibleTabs`，这样同步 UI 和主功能页的启用范围保持一致。
 - 应用设置页（`/settings`）与网关设置 Tab 共用 `web/components/layout/SettingsSplitLayout` 的左右分类外壳：应用页用 `variant="page"` 并依赖路由 `contentPadding: 'none'` 自己滚动右侧；网关设置用 `variant="embedded"`，左侧导航按 `--gateway-header-height` 粘性定位并撑到视口底部，避免与 `GatewayPage` 顶栏形成双滚动条，也避免短页面留下孤立的侧栏色块。导航可收起为图标栏（窄屏自动恢复横向胶囊条），收起按钮固定在该栏顶部 header（与插件中心 `PluginSidebar` 一致，不再放底部），header 还显示调用方传入的纯文字 `title`（不放品牌图标，与插件中心一致）；网关侧栏标题用 `gateway.page.tabs.settings`（「设置」），避免与 `GatewayPage` 顶栏的「网关」重复；选中态同样复用插件中心的柔和 accent 底 + 主色蓝字（暗色模式用半透明 accent 底），不要再改回实心主色底 + 白字。新增分类只扩展两侧的 `items` 与右侧内容，不要各写一份侧栏样式。
-- `/settings` 的分类状态写入 `?section=`（`general | modules | agent | data | about`），并保留旧的 `?section=gateway` → `/gateway/settings` 重定向。网络代理已并入「数据与备份」分类（`data`）卡片，旧 `?section=network` 会重定向到 `?section=data`。`BackupSettingsModal`、`RemoteBackupRestoreModal`、`PluginRestoreConflictModal`、`UpdateProgressModal` 必须挂在 `SettingsSplitLayout` 外侧，切换分类不得卸载或打断备份/恢复/更新。恢复冲突弹窗内的提示条使用 `InlineNotice`，禁止 antd `<Alert>`。网关设置切换分类前必须先 `flushSave`，把 200ms debounce 内未落盘的改动立即提交。
+- `/settings` 的分类状态写入 `?section=`（`general | modules | agent | network | data | about`），菜单顺序为通用设置 → 模块显示 → Agent 集成 → 网络代理 → 数据与备份 → 关于与更新，并保留旧的 `?section=gateway` → `/gateway/settings` 重定向。网络代理是独立分类 `network`（不再重定向到 `data`，也不再嵌在「数据与备份」卡片底部），由 `components/NetworkProxySettings.tsx` 渲染「全局应用代理」+「代理列表」：全局模式 `system` / `direct` / `profile` 映射为 `setGlobalProxy('system'|'direct'|'custom', id)`，列表支持搜索、协议筛选、单个/全部测试、启停、编辑与删除引用检查（删除前 `getProxyProfileReferences`，有引用时在确认弹窗中列出全局/渠道/账户）；新增/编辑弹窗 `ProxyProfileEditorModal` 用原生 Modal + `InlineNotice`（禁止 antd `<Alert>`），顶部粘贴 URL 自动解析填充，支持保存前 `testProxyDraft` 测试延迟。`BackupSettingsModal`、`RemoteBackupRestoreModal`、`PluginRestoreConflictModal`、`UpdateProgressModal` 必须挂在 `SettingsSplitLayout` 外侧，切换分类不得卸载或打断备份/恢复/更新。恢复冲突弹窗内的提示条使用 `InlineNotice`，禁止 antd `<Alert>`。网关设置切换分类前必须先 `flushSave`，把 200ms debounce 内未落盘的改动立即提交。
 
 ## 关键流程
 
@@ -42,6 +43,7 @@ sequenceDiagram
 
 ## 易错点与历史坑（Gotchas）
 
+- 网络代理的协议支持 `http` / `https` / `socks5`（粘贴解析时 `socks5h://` 归一为 `socks5`），IPv6 地址显示时需加方括号；`formatProxySelectionBadge` 需兼容已删除、已停用的 profile 与 `profile` 模式缺失 `proxyId`，不得在界面显示原始 `undefined` 或崩溃。全局模式选择 profile 时若没有任何启用代理，前端只提示并保持原模式，不提交 `custom` 空选择。`get_proxy_profile_references` 返回扁平字符串列表（全局引用为 `Global settings`，渠道为渠道名/provider id，账户为 `provider / account`），删除确认弹窗据此区分全局、渠道与账户引用；`test_proxy_profile` 返回带 `lastTest` 的更新后 profile，`delete_proxy_profile` 返回剩余池快照，前端直接以其更新列表。
 - SSH/WSL 设置页和恢复确认弹窗中的 host-local 提示是行为契约的一部分：`settings.ssh.hostLocalFieldsHint`、`settings.wsl.hostLocalFieldsHint`、`settings.backupSettings.hostLocalFieldsRestoreHint` 必须与后端 `host_local_config.rs` 的字段清单一致。改字段范围时同步更新这三条文案和英文翻译，避免用户以为 hooks（含 Codex）/statusLine/Codex notify/projects 会随同步或跨平台恢复复制。SSH/WSL 提示必须注明只对单文件映射生效：目录/pattern 映射不参与 host-local 合并。
 - Linux 渲染偏好走独立的启动配置命令，不进入全量 `AppSettings`。界面必须区分已保存模式和当前进程模式：保存后保留“下次启动生效”和重启入口，失败不切换已保存选项；环境变量覆盖时禁用选择并说明原因，性能模式启动失败后的兼容回退也要显示。组件只在 Linux 挂载，不增加其它平台的启动读取。
 
@@ -107,6 +109,7 @@ sequenceDiagram
 ## 最小验证
 
 - `pnpm test:backup-settings`（`scripts/verify-backup-settings.mjs`，40 项断言，已在 `pnpm test` 链上）运行真实设置表单、真实 store 与远端列表，模拟 Tauri 持久化响应；验证三渠道保存往返、自动备份回显、加载前禁止保存、Token 平台切换、失败保留密码草稿、目录条目的排除正则，以及零额外滚动高度的渐变。**排除正则的前端检查只拦 Rust 不兼容语法**（`rustRegexCompat.ts` 的 `findRustRegexIncompatibility`），结构错误（如 `[`、`*a`）故意放给后端编译器——所以浏览器断言必须用 `\1` 这类 Rust 拒绝、JS 接受的构造，用 `[` 会误判为前端该拦。HTTP/SQLite/系统凭据的后端行为必须另跑 Rust 回归，不能把前端 mock 当成真实远端验证。
+- 代理池纯函数回归：`web/test/features/settings/utils/proxyPoolHelpers.test.ts`（URL 解析/拒绝、IPv6 格式化、登录覆盖编码、徽章缺失/停用兜底）。修改代理解析或选择语义时必须同步该测试并通过 `pnpm run test:web`。
 - Skills 警告翻译回归位于 `web/test/features/settings/utils/syncMessageTranslator.test.ts`；同步 UI 需验证有警告完成后的单次展示，以及下一次无警告同步后提示清空。
 - 防休眠改动验证 `web/test/stores/keepAwakeSettings.test.ts` 和 Rust `keep_awake::tests` / `keep_awake_preference_round_trips_and_old_records_default_to_disabled`；覆盖连续开关、保存失败、系统失败后重试、跨线程释放和旧配置的默认值。
 - 至少验证：打开设置页能正常加载 config、status 和默认 mappings。

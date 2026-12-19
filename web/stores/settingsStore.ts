@@ -119,6 +119,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   // Proxy settings
   proxyMode: ProxyMode;
   proxyUrl: string;
+  /** Named proxy profile the global `custom` mode points at. */
+  activeProxyId: string | null;
 
   // Auto backup settings
   autoBackupEnabled: boolean;
@@ -193,6 +195,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   setLightweightOnClose: (enabled: boolean) => Promise<void>;
   setProxyMode: (mode: ProxyMode) => Promise<void>;
   setProxyUrl: (url: string) => Promise<void>;
+  /** Persist global proxy mode plus the selected named proxy profile in one save. */
+  setGlobalProxy: (mode: ProxyMode, activeProxyId: string | null) => Promise<void>;
   setLastAutoBackupTime: (time: string) => void;
   setAutoCheckUpdate: (enabled: boolean) => Promise<void>;
   setReceiveBetaUpdates: (enabled: boolean) => Promise<void>;
@@ -300,6 +304,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   lightweightOnClose: false,
   proxyMode: 'system',
   proxyUrl: '',
+  activeProxyId: null,
   autoBackupEnabled: false,
   autoBackupIntervalDays: 7,
   autoBackupMaxKeep: 10,
@@ -355,6 +360,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         keepComputerAwake: settings.keep_computer_awake ?? false,
         proxyMode: settings.proxy_mode ?? 'system',
         proxyUrl: settings.proxy_url || '',
+        activeProxyId: settings.active_proxy_id ?? null,
         autoBackupEnabled: settings.auto_backup_enabled ?? false,
         autoBackupIntervalDays: settings.auto_backup_interval_days ?? 7,
         autoBackupMaxKeep: settings.auto_backup_max_keep ?? 10,
@@ -539,6 +545,27 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
       proxy_url: url,
     };
     await saveSettings(newSettings);
+  },
+
+  setGlobalProxy: async (mode, activeProxyId) => {
+    const previous = {
+      proxyMode: get().proxyMode,
+      activeProxyId: get().activeProxyId,
+    };
+    set({ proxyMode: mode, activeProxyId });
+
+    try {
+      const currentSettings = await getSettings();
+      const newSettings: AppSettings = {
+        ...currentSettings,
+        proxy_mode: mode,
+        active_proxy_id: activeProxyId,
+      };
+      await saveSettings(newSettings);
+    } catch (error) {
+      set(previous);
+      throw error;
+    }
   },
 
   setLastAutoBackupTime: (time) => {

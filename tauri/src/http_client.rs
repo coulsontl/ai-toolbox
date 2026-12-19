@@ -27,6 +27,9 @@ use reqwest::{Client, Proxy};
 use std::time::Duration;
 
 use crate::db::SqliteDbState;
+use crate::settings::proxy_pool::{
+    ProxySelection, ProxyTestResult, DEFAULT_PROXY_TEST_URL,
+};
 use crate::settings::store::load_settings_from_sqlite_state;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,7 +430,300 @@ pub async fn get_proxy_from_settings(
     db_state: &SqliteDbState,
 ) -> Result<(ProxyMode, String), String> {
     let settings = load_settings_from_sqlite_state(db_state)?;
-    Ok((ProxyMode::parse(&settings.proxy_mode), settings.proxy_url))
+    let proxy_mode = ProxyMode::parse(&settings.proxy_mode);
+    if proxy_mode == ProxyMode::Custom {
+        if let Some(active_proxy_id) = settings
+            .active_proxy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let profile =
+                crate::settings::proxy_pool::find_proxy_profile_by_id(db_state, active_proxy_id)?;
+            return match profile {
+                Some(profile) if profile.enabled => Ok((ProxyMode::Custom, profile.to_url())),
+                _ => Err(format!(
+                    "Active proxy profile '{active_proxy_id}' is disabled or not found"
+                )),
+            };
+        }
+        return Ok((ProxyMode::Custom, settings.proxy_url));
+    }
+    Ok((proxy_mode, settings.proxy_url))
+}
+
+/// Resolve a channel/account proxy selection into a concrete mode/URL pair.
+///
+/// `inherit` keeps the parent's effective proxy when provided; otherwise the
+/// global app proxy settings apply.
+pub async fn resolve_proxy_selection(
+    db_state: &SqliteDbState,
+    selection: Option<&ProxySelection>,
+    inherit: Option<(ProxyMode, String)>,
+) -> Result<(ProxyMode, String), String> {
+    let Some(selection) = selection else {
+        return match inherit {
+            Some(resolved) => Ok(resolved),
+            None => get_proxy_from_settings(db_state).await,
+        };
+    };
+    match selection.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "inherit" => match inherit {
+            Some(resolved) => Ok(resolved),
+            None => get_proxy_from_settings(db_state).await,
+        },
+        "system" => Ok((ProxyMode::System, String::new())),
+        "direct" => Ok((ProxyMode::Direct, String::new())),
+        "profile" => {
+            let profile_id = selection
+                .proxy_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "Proxy selection mode 'profile' requires a proxy id".to_string())?;
+            let profile =
+                crate::settings::proxy_pool::find_proxy_profile_by_id(db_state, profile_id)?;
+            match profile {
+                Some(profile) if profile.enabled => Ok((ProxyMode::Custom, profile.to_url())),
+                _ => Err(format!(
+                    "Selected proxy profile '{profile_id}' is disabled or not found"
+                )),
+            }
+        }
+        other => Err(format!("Invalid proxy selection mode '{other}'")),
+    }
+}
+
+/// Build an HTTP client with an explicit proxy mode/URL.
+pub fn client_with_proxy(
+    proxy_mode: ProxyMode,
+    proxy_url: &str,
+    timeout_secs: u64,
+    disable_content_decoding: bool,
+) -> Result<Client, String> {
+    build_client(
+        proxy_mode,
+        proxy_url,
+        Some(timeout_secs),
+        disable_content_decoding,
+    )
+}
+
+/// Build a streaming HTTP client with an explicit proxy mode/URL.
+pub fn client_streaming_with_proxy(
+    proxy_mode: ProxyMode,
+    proxy_url: &str,
+) -> Result<Client, String> {
+    build_client(proxy_mode, proxy_url, None, true)
+}
+
+/// Build an HTTP client honoring a channel/account proxy selection.
+pub async fn client_with_proxy_selection(
+    db_state: &SqliteDbState,
+    selection: Option<&ProxySelection>,
+    timeout_secs: u64,
+    disable_content_decoding: bool,
+) -> Result<Client, String> {
+    let (proxy_mode, proxy_url) = resolve_proxy_selection(db_state, selection, None).await?;
+    client_with_proxy(proxy_mode, &proxy_url, timeout_secs, disable_content_decoding)
+}
+
+/// Build a streaming HTTP client honoring a channel/account proxy selection.
+pub async fn client_streaming_with_proxy_selection(
+    db_state: &SqliteDbState,
+    selection: Option<&ProxySelection>,
+) -> Result<Client, String> {
+    let (proxy_mode, proxy_url) = resolve_proxy_selection(db_state, selection, None).await?;
+    client_streaming_with_proxy(proxy_mode, &proxy_url)
+}
+
+/// Read the operating system's configured proxy URL, if any.
+///
+/// Windows reads the current user's Internet Settings registry key first and
+/// falls back to environment variables; other platforms read the standard
+/// `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` environment variables.
+pub fn read_system_proxy_url() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(url) = read_windows_registry_proxy_url() {
+            return Some(url);
+        }
+    }
+    read_env_proxy_url()
+}
+
+fn read_env_proxy_url() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        let Ok(raw) = std::env::var(key) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return Some(ensure_proxy_scheme(trimmed, "http"));
+    }
+    None
+}
+
+fn ensure_proxy_scheme(value: &str, default_scheme: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("{default_scheme}://{trimmed}")
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_proxy_server(server: &str) -> Option<String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut http_proxy: Option<String> = None;
+        let mut https_proxy: Option<String> = None;
+        let mut socks_proxy: Option<String> = None;
+        for part in trimmed.split(';') {
+            let Some((name, value)) = part.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match name.trim().to_ascii_lowercase().as_str() {
+                "https" => https_proxy = Some(value.to_string()),
+                "http" => http_proxy = Some(value.to_string()),
+                "socks" => socks_proxy = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        if let Some(value) = https_proxy.or(http_proxy) {
+            return Some(ensure_proxy_scheme(&value, "http"));
+        }
+        if let Some(value) = socks_proxy {
+            return Some(ensure_proxy_scheme(&value, "socks5"));
+        }
+        return None;
+    }
+    Some(ensure_proxy_scheme(trimmed, "http"))
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_registry_proxy_url() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let settings = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled: u32 = settings.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = settings.get_value("ProxyServer").ok()?;
+    parse_windows_proxy_server(&server)
+}
+
+/// Convert an app/system proxy configuration into the proxy URL a Bun plugin
+/// host accepts. SOCKS5 endpoints are exposed through the local HTTP bridge;
+/// unsupported schemes resolve to an empty string (direct).
+pub async fn resolve_bun_proxy_url(
+    proxy_mode: ProxyMode,
+    proxy_url: &str,
+) -> Result<String, String> {
+    match proxy_mode {
+        ProxyMode::Direct => Ok(String::new()),
+        ProxyMode::System => match read_system_proxy_url() {
+            Some(url) => normalize_bun_proxy_url(&url).await,
+            None => Ok(String::new()),
+        },
+        ProxyMode::Custom => normalize_bun_proxy_url(proxy_url).await,
+    }
+}
+
+async fn normalize_bun_proxy_url(proxy_url: &str) -> Result<String, String> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let normalized = normalize_proxy_url(trimmed);
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
+        crate::proxy_bridge::ensure_http_bridge_for_socks5(&normalized).await
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        Ok(normalized)
+    } else {
+        Ok(String::new())
+    }
+}
+
+/// Probe one proxy URL against a target URL and report latency / failure info.
+pub async fn test_proxy_url_with_target(proxy_url: &str, test_url: &str) -> ProxyTestResult {
+    let tested_at = chrono::Utc::now().to_rfc3339();
+    let proxy_url = proxy_url.trim();
+    if proxy_url.is_empty() {
+        return ProxyTestResult {
+            ok: false,
+            latency_ms: None,
+            error: Some("Proxy URL is empty".to_string()),
+            tested_at,
+        };
+    }
+    let target = test_url.trim();
+    let target = if target.is_empty() {
+        DEFAULT_PROXY_TEST_URL
+    } else {
+        target
+    };
+    let client = match build_client(ProxyMode::Custom, proxy_url, Some(15), false) {
+        Ok(client) => client,
+        Err(error) => {
+            return ProxyTestResult {
+                ok: false,
+                latency_ms: None,
+                error: Some(error),
+                tested_at,
+            }
+        }
+    };
+    let started = std::time::Instant::now();
+    match client.get(target).send().await {
+        Ok(response) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let status = response.status();
+            if status.is_success() || status.is_redirection() {
+                ProxyTestResult {
+                    ok: true,
+                    latency_ms: Some(latency_ms),
+                    error: None,
+                    tested_at,
+                }
+            } else {
+                ProxyTestResult {
+                    ok: false,
+                    latency_ms: Some(latency_ms),
+                    error: Some(format!("Proxy test failed with status: {status}")),
+                    tested_at,
+                }
+            }
+        }
+        Err(error) => ProxyTestResult {
+            ok: false,
+            latency_ms: None,
+            error: Some(format!("Proxy connection failed: {}", error.without_url())),
+            tested_at,
+        },
+    }
 }
 
 /// Build a reqwest::Proxy from URL string.
@@ -551,5 +847,183 @@ mod tests {
         let result = build_proxy("http://user:password@proxy.example.com:8080");
         assert!(result.is_ok());
         assert!(result.unwrap().is_some());
+    }
+
+    #[test]
+    fn windows_proxy_server_values_are_parsed_with_scheme() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("https://proxy.example.test:8443").as_deref(),
+            Some("https://proxy.example.test:8443")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[tokio::test]
+    async fn proxy_selection_resolves_profiles_and_overrides() {
+        use crate::settings::proxy_pool::{
+            save_proxy_profile, SaveProxyProfileInput,
+        };
+        use crate::settings::store::{
+            load_settings_from_sqlite_state, save_settings_to_sqlite_state,
+        };
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let profile = save_proxy_profile(
+            &db,
+            SaveProxyProfileInput {
+                id: None,
+                name: "Pool".to_string(),
+                protocol: "http".to_string(),
+                host: "pool.example.test".to_string(),
+                port: 8080,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let mut settings = load_settings_from_sqlite_state(&db).unwrap();
+        settings.proxy_mode = "custom".to_string();
+        settings.active_proxy_id = Some(profile.id.clone());
+        save_settings_to_sqlite_state(&db, &settings).unwrap();
+
+        // Global custom settings resolve through the active profile.
+        assert_eq!(
+            get_proxy_from_settings(&db).await.unwrap(),
+            (ProxyMode::Custom, "http://pool.example.test:8080".to_string())
+        );
+
+        // Inherit / None follow the global setting unless the caller supplies one.
+        assert_eq!(
+            resolve_proxy_selection(&db, None, None).await.unwrap(),
+            (ProxyMode::Custom, "http://pool.example.test:8080".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_selection(
+                &db,
+                Some(&ProxySelection::inherit()),
+                Some((ProxyMode::Direct, String::new()))
+            )
+            .await
+            .unwrap(),
+            (ProxyMode::Direct, String::new())
+        );
+        assert_eq!(
+            resolve_proxy_selection(&db, Some(&ProxySelection::direct()), None)
+                .await
+                .unwrap(),
+            (ProxyMode::Direct, String::new())
+        );
+        assert_eq!(
+            resolve_proxy_selection(&db, Some(&ProxySelection::system()), None)
+                .await
+                .unwrap(),
+            (ProxyMode::System, String::new())
+        );
+        assert_eq!(
+            resolve_proxy_selection(&db, Some(&ProxySelection::profile(&profile.id)), None)
+                .await
+                .unwrap(),
+            (ProxyMode::Custom, "http://pool.example.test:8080".to_string())
+        );
+
+        // Legacy fallback when no active profile id is set.
+        settings.active_proxy_id = None;
+        settings.proxy_url = "http://legacy.example.test:3128".to_string();
+        save_settings_to_sqlite_state(&db, &settings).unwrap();
+        assert_eq!(
+            get_proxy_from_settings(&db).await.unwrap(),
+            (ProxyMode::Custom, "http://legacy.example.test:3128".to_string())
+        );
+
+        // Disabled or missing profiles produce the documented error.
+        crate::settings::proxy_pool::toggle_proxy_profile(&db, &profile.id, false).unwrap();
+        let error = resolve_proxy_selection(
+            &db,
+            Some(&ProxySelection::profile(&profile.id)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!("Selected proxy profile '{}' is disabled or not found", profile.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_or_missing_active_proxy_profile_does_not_fallback_to_legacy_url() {
+        use crate::settings::proxy_pool::{
+            save_proxy_profile, toggle_proxy_profile, SaveProxyProfileInput,
+        };
+        use crate::settings::store::{
+            load_settings_from_sqlite_state, save_settings_to_sqlite_state,
+        };
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let profile = save_proxy_profile(
+            &db,
+            SaveProxyProfileInput {
+                id: None,
+                name: "Active".to_string(),
+                protocol: "http".to_string(),
+                host: "active.example.test".to_string(),
+                port: 8080,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let mut settings = load_settings_from_sqlite_state(&db).unwrap();
+        settings.proxy_mode = "custom".to_string();
+        settings.active_proxy_id = Some(profile.id.clone());
+        settings.proxy_url = "http://legacy.example.test:3128".to_string();
+        save_settings_to_sqlite_state(&db, &settings).unwrap();
+
+        assert_eq!(
+            get_proxy_from_settings(&db).await.unwrap(),
+            (
+                ProxyMode::Custom,
+                "http://active.example.test:8080".to_string()
+            )
+        );
+
+        toggle_proxy_profile(&db, &profile.id, false).unwrap();
+        let disabled_error = get_proxy_from_settings(&db).await.unwrap_err();
+        assert_eq!(
+            disabled_error,
+            format!("Active proxy profile '{}' is disabled or not found", profile.id)
+        );
+
+        settings.active_proxy_id = Some("missing-profile-id".to_string());
+        save_settings_to_sqlite_state(&db, &settings).unwrap();
+        let missing_error = get_proxy_from_settings(&db).await.unwrap_err();
+        assert_eq!(
+            missing_error,
+            "Active proxy profile 'missing-profile-id' is disabled or not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_test_reports_empty_proxy_error() {
+        let result = test_proxy_url_with_target("", DEFAULT_PROXY_TEST_URL).await;
+        assert!(!result.ok);
+        assert!(result.error.is_some());
+        assert!(!result.tested_at.is_empty());
     }
 }

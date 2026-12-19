@@ -4,3 +4,4 @@ export { default as RemoteBackupRestoreModal } from './RemoteBackupRestoreModal'
 export type { RemoteBackupSelection } from './RemoteBackupRestoreModal';
 export { default as PluginRestoreConflictModal } from './PluginRestoreConflictModal';
 export { default as ControlApiSettingsCard } from './ControlApiSettingsCard';
+export { default as NetworkProxySettings } from './NetworkProxySettings';

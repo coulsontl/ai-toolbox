@@ -1,0 +1,66 @@
+.root {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.controls {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modeSelect {
+  width: 236px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+.profileSelect {
+  min-width: 220px;
+  max-width: 100%;
+  flex: 1 1 220px;
+}
+
+.warningHint {
+  color: var(--color-status-warning);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.emptyHint {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.linkButton {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ant-color-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+
+  &:hover:not(:disabled) {
+    color: var(--ant-color-primary-hover);
+    text-decoration: underline;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+}

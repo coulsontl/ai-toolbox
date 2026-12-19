@@ -113,7 +113,9 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "reset_gateway_dashboard_layout" | "get_provider_list_state" | "save_provider_sort_mode" | "save_provider_view_mode" |
         "record_provider_last_used" | "probe_manual_cli_version" | "set_manual_cli_path" | "detect_manual_cli_path" |
         "normalize_backup_custom_entry_path" | "list_backup_file_filter_path_options" | "set_auto_launch" | "get_auto_launch_status" |
-        "set_keep_awake" | "restart_app" | "test_proxy_connection" | "backup_database" |
+        "set_keep_awake" | "restart_app" | "test_proxy_connection" | "list_proxy_profiles" |
+        "save_proxy_profile" | "delete_proxy_profile" | "toggle_proxy_profile" | "test_proxy_profile" |
+        "test_proxy_draft" | "save_proxy_test_url" | "get_proxy_profile_references" | "backup_database" |
         "restore_database" | "complete_pending_restore" | "cancel_pending_restore" | "get_database_path" |
         "save_backup_settings" | "get_backup_repository_settings" | "get_backup_encryption_status" |
         "backup_to_repository" | "list_repository_backups" | "restore_from_repository" | "delete_repository_backup" |
@@ -359,6 +361,14 @@ async fn host_settings(
         "set_keep_awake" => invoke_rpc!(crate::settings::__rpc_set_keep_awake, app, args),
         "restart_app" => invoke_rpc!(crate::settings::__rpc_restart_app, app, args),
         "test_proxy_connection" => invoke_rpc!(crate::settings::__rpc_test_proxy_connection, app, args),
+        "list_proxy_profiles" => invoke_rpc!(crate::settings::__rpc_list_proxy_profiles, app, args),
+        "save_proxy_profile" => invoke_rpc!(crate::settings::__rpc_save_proxy_profile, app, args),
+        "delete_proxy_profile" => invoke_rpc!(crate::settings::__rpc_delete_proxy_profile, app, args),
+        "toggle_proxy_profile" => invoke_rpc!(crate::settings::__rpc_toggle_proxy_profile, app, args),
+        "test_proxy_profile" => invoke_rpc!(crate::settings::__rpc_test_proxy_profile, app, args),
+        "test_proxy_draft" => invoke_rpc!(crate::settings::__rpc_test_proxy_draft, app, args),
+        "save_proxy_test_url" => invoke_rpc!(crate::settings::__rpc_save_proxy_test_url, app, args),
+        "get_proxy_profile_references" => invoke_rpc!(crate::settings::__rpc_get_proxy_profile_references, app, args),
         "backup_database" => invoke_rpc!(crate::settings::backup::__rpc_backup_database, app, args),
         "restore_database" => invoke_rpc!(crate::settings::backup::__rpc_restore_database, app, args),
         "complete_pending_restore" => invoke_rpc!(crate::settings::backup::restore::__rpc_complete_pending_restore, app, args),
@@ -503,6 +513,8 @@ async fn plugins(
         "plugins_account_set_auto_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_account_set_auto_checkin, app, args),
         "plugins_set_provider_auto_checkin" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_auto_checkin, app, args),
         "plugins_set_provider_account_strategy" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_account_strategy, app, args),
+        "plugins_set_provider_proxy" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_proxy, app, args),
+        "plugins_set_account_proxy" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_account_proxy, app, args),
         "plugins_set_provider_tags" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_provider_tags, app, args),
         "plugins_bulk_manage_channel_tags" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_bulk_manage_channel_tags, app, args),
         "plugins_reorder_accounts" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_reorder_accounts, app, args),

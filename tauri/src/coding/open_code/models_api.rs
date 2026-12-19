@@ -7,6 +7,7 @@ use crate::coding::pi_config_value;
 use crate::coding::runtime_location;
 use crate::db::SqliteDbState;
 use crate::http_client;
+use crate::settings::proxy_pool::ProxySelection;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -657,6 +658,23 @@ pub(crate) async fn fetch_provider_models_with_db_and_header_transform(
     request: FetchModelsRequest,
     header_transform: Option<&(dyn Fn(&mut Vec<(String, String)>) + Sync)>,
 ) -> Result<FetchModelsResponse, String> {
+    fetch_provider_models_with_db_and_header_transform_and_proxy(
+        state,
+        request,
+        header_transform,
+        None,
+    )
+    .await
+}
+
+/// Same discovery path as [`fetch_provider_models_with_db_and_header_transform`],
+/// honoring a channel-level proxy selection override.
+pub(crate) async fn fetch_provider_models_with_db_and_header_transform_and_proxy(
+    state: &SqliteDbState,
+    request: FetchModelsRequest,
+    header_transform: Option<&(dyn Fn(&mut Vec<(String, String)>) + Sync)>,
+    proxy_selection: Option<&ProxySelection>,
+) -> Result<FetchModelsResponse, String> {
     // Pi / OMP credentials are resolved in that tool's own runtime, so they are
     // resolved before the provider fallback to keep another tool's stored
     // credential out of the config value syntax.
@@ -681,7 +699,8 @@ pub(crate) async fn fetch_provider_models_with_db_and_header_transform(
         && matches!(request.sdk_type.as_deref(), Some("@ai-sdk/google"));
 
     // Create HTTP client with timeout and proxy support
-    let client = http_client::client_with_timeout(state, 30).await?;
+    let client =
+        http_client::client_with_proxy_selection(state, proxy_selection, 30, false).await?;
 
     // Build request URL based on API type and SDK type
     // Use custom_url if provided, otherwise calculate it

@@ -524,6 +524,10 @@ pub struct AppSettings {
     pub proxy_mode: String,
     /// Proxy URL for network requests (e.g., http://user:pass@proxy.com:8080 or socks5://proxy.com:1080)
     pub proxy_url: String,
+    /// Id of the enabled profile in the named proxy pool used when
+    /// `proxy_mode == "custom"`. `None` keeps the legacy `proxy_url` fallback.
+    #[serde(default)]
+    pub active_proxy_id: Option<String>,
     /// Theme mode: "light", "dark", or "system" (default: "system")
     pub theme: String,
     /// Enable auto backup (default: false)
@@ -676,6 +680,7 @@ impl Default for AppSettings {
             keep_computer_awake: false,
             proxy_mode: "system".to_string(),
             proxy_url: String::new(),
+            active_proxy_id: None,
             theme: "system".to_string(),
             auto_backup_enabled: false,
             auto_backup_interval_days: 7,

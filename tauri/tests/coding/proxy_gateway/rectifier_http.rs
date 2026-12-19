@@ -1505,6 +1505,7 @@ fn create_custom_channel_for_gateway_tests(
             usage_query: None,
             enabled: None,
             remark: None,
+            proxy: None,
         },
     )
     .expect("create custom channel")

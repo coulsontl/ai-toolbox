@@ -1258,7 +1258,8 @@
       "data": "Data & Backup",
       "about": "About & Updates",
       "collapse": "Collapse navigation",
-      "expand": "Expand navigation"
+      "expand": "Expand navigation",
+      "network": "Network Proxy"
     },
     "currentLanguage": "Current Language",
     "currentTheme": "Current Theme",
@@ -2187,6 +2188,117 @@
       "hint": "Model catalog data comes from models.dev. It updates independently of the app and is used for model presets and automatic matching on third-party imports.",
       "refreshSuccess": "Model catalog updated: {{providerCount}} providers, {{modelCount}} models",
       "refreshFailed": "Failed to update model catalog: {{reason}}"
+    },
+    "network": {
+      "loading": "Loading proxy profiles...",
+      "testInvokeFailed": "Test request failed",
+      "testAllPartialFailed": "{{count}} proxy tests failed to run",
+      "toggleFailed": "Failed to update proxy status: {{error}}",
+      "referencesLoadFailed": "Failed to load proxy references: {{error}}",
+      "deleteSuccess": "Proxy deleted",
+      "deleteFailed": "Failed to delete proxy: {{error}}",
+      "authBadge": "Auth",
+      "authTooltip": "Username: {{username}}",
+      "authTooltipNoUsername": "Password authentication configured",
+      "global": {
+        "title": "Global app proxy",
+        "hint": "Choose the default proxy for the app. Channels and accounts can override it.",
+        "modeLabel": "Proxy mode",
+        "modeSystem": "System proxy",
+        "modeDirect": "Direct",
+        "modeProfile": "Use a proxy from the list",
+        "proxyLabel": "Proxy",
+        "proxyPlaceholder": "Select an enabled proxy",
+        "proxyOption": "{{name}} · {{protocol}} · {{address}}",
+        "noEnabledProfiles": "No enabled proxies in the list. Add or enable one below first.",
+        "activeMissing": "The global proxy is disabled or missing. Select another one.",
+        "chooseProxyHint": "Select an enabled proxy.",
+        "testUrlLabel": "Test URL",
+        "testUrlHint": "Target URL used to test proxy connectivity. Leave empty to use the default {{defaultUrl}}.",
+        "resetTestUrl": "Reset to default",
+        "testUrlSaved": "Test URL saved",
+        "testUrlSaveFailed": "Failed to save test URL: {{error}}",
+        "saveFailed": "Failed to save global proxy: {{error}}"
+      },
+      "list": {
+        "title": "Proxy list",
+        "summary": "{{total}} proxies · {{enabled}} enabled",
+        "searchPlaceholder": "Search name or address",
+        "filterAll": "All",
+        "testAll": "Test all",
+        "testingAll": "Testing...",
+        "add": "Add proxy",
+        "empty": "No proxies yet",
+        "emptyHint": "Add a proxy to use it globally or per channel.",
+        "filteredEmpty": "No proxies match the filters",
+        "clearFilters": "Clear filters",
+        "loadFailed": "Failed to load proxy profiles",
+        "activeTag": "In use"
+      },
+      "columns": {
+        "name": "Name / Protocol",
+        "address": "Address",
+        "status": "Status / Latency",
+        "enabled": "Enabled",
+        "actions": "Actions"
+      },
+      "status": {
+        "untested": "Not tested",
+        "testing": "Testing...",
+        "ok": "OK",
+        "failed": "Failed",
+        "latency": "{{ms}} ms"
+      },
+      "actions": {
+        "test": "Test connection",
+        "edit": "Edit",
+        "delete": "Delete",
+        "toggle": "Enable or disable proxy"
+      },
+      "delete": {
+        "title": "Delete proxy “{{name}}”?",
+        "message": "This proxy is still referenced by the following places; they will no longer be able to use it after deletion:",
+        "noRefs": "No global proxy, channel or account references this proxy. Delete it?",
+        "refGlobal": "Global app proxy",
+        "refChannels": "Channels",
+        "refAccounts": "Accounts"
+      },
+      "editor": {
+        "createTitle": "Add proxy",
+        "editTitle": "Edit proxy",
+        "pasteLabel": "Paste proxy URL",
+        "pastePlaceholder": "http://user:pass@host:port or socks5://host:port",
+        "pasteHint": "Supports http://, https://, socks5://, socks5h:// and host:port. Valid input fills the fields automatically.",
+        "parse": "Parse & fill",
+        "parseFailed": "Could not parse this proxy URL. Check the protocol, host and port.",
+        "name": "Name",
+        "namePlaceholder": "e.g. Tokyo node",
+        "nameRequired": "Proxy name is required.",
+        "protocol": "Protocol",
+        "host": "Host",
+        "hostPlaceholder": "e.g. 127.0.0.1 or proxy.example.com",
+        "hostRequired": "Proxy host is required.",
+        "port": "Port",
+        "portPlaceholder": "e.g. 7890",
+        "portRequired": "Proxy port is required.",
+        "portInvalid": "Port must be a number between 1 and 65535.",
+        "username": "Username (optional)",
+        "usernamePlaceholder": "Proxy auth username",
+        "password": "Password (optional)",
+        "passwordPlaceholder": "Proxy auth password",
+        "authHint": "Fill in username and password if the proxy requires authentication; leave empty otherwise.",
+        "testConnection": "Test connection",
+        "testingAction": "Testing...",
+        "testing": "Testing proxy connectivity...",
+        "testOk": "Connection succeeded",
+        "testOkLatency": "Connection succeeded, latency {{ms}} ms",
+        "testFailed": "Connection failed",
+        "testFailedUnknown": "Unknown error",
+        "testInvokeFailed": "Test request failed",
+        "saving": "Saving...",
+        "saveFailed": "Failed to save proxy: {{error}}",
+        "saved": "Proxy “{{name}}” saved"
+      }
     }
   },
   "theme": {
@@ -7383,6 +7495,7 @@
       "modelIdCopyHint": "Click to copy the model ID",
       "pageTitle": "Channels & accounts",
       "subtitle": "Manage plugin channels and custom API channels: sign in, curate models, and add them to a CLI in one place.",
+      "addChannelOrAccount": "Add channel or account",
       "searchPlaceholder": "Search channel name, ID, base URL, protocol or model ID",
       "source": {
         "plugin": "Plugins",
@@ -7409,7 +7522,8 @@
       "columns": {
         "settings": "Columns",
         "toggleTitle": "Toggle columns",
-        "reset": "Restore defaults"
+        "reset": "Restore defaults",
+        "proxy": "Proxy"
       },
       "tags": {
         "label": "Tags",
@@ -7443,7 +7557,8 @@
         "account": "Account / credential",
         "status": "Status",
         "actions": "Actions",
-        "quota": "Balance / quota"
+        "quota": "Balance / quota",
+        "proxy": "Proxy"
       },
       "details": "Details",
       "moreActions": "More actions",
@@ -7520,7 +7635,8 @@
           "saveFailed": "Failed to save the custom channel: {{error}}",
           "save": "Save",
           "create": "Create channel",
-          "saving": "Saving..."
+          "saving": "Saving...",
+          "proxy": "Network proxy"
         },
         "modelsModal": {
           "title": "Manage models · {{name}}",
@@ -7965,6 +8081,48 @@
         "balanceLabel": "Balance",
         "notQueried": "Not queried",
         "accountCount": "{{count}} accounts"
+      },
+      "picker": {
+        "title": "Add channel or account",
+        "searchPlaceholder": "Search plugins, templates, or custom channels",
+        "category": {
+          "all": "All",
+          "plugin": "Plugin channels",
+          "template": "API templates",
+          "existing": "Custom channels"
+        },
+        "onlyThisCategory": "Show only this",
+        "viewAll": "View all",
+        "pluginSingleSignedIn": "Single account only (signed in)",
+        "pluginUnsigned": "Not signed in · Click to add account",
+        "pluginAccountCount": "{{count}} account(s) · Click to add",
+        "useTemplate": "Create a custom channel from this template",
+        "createCustom": "New custom channel",
+        "createCustomHint": "Connect a compatible upstream",
+        "customKeyCount": "{{count}} key(s)",
+        "noProviderPlugins": "No plugin with a Provider entry is installed yet",
+        "goToMarket": "Go to plugin market",
+        "emptyTitle": "No matching channels or templates",
+        "emptyDesc": "Try another keyword, or create a new custom channel."
+      },
+      "proxy": {
+        "badgeProfile": "{{name}}",
+        "badgeProfileDisabled": "{{name}} (disabled)",
+        "badgeProfileMissing": "Proxy unavailable",
+        "channelLabel": "Channel proxy",
+        "accountButtonAria": "Account proxy settings",
+        "accountPopoverTitle": "Account proxy",
+        "accountPopoverHint": "Follows the channel by default. Override the proxy for this account only.",
+        "saved": "Proxy settings saved",
+        "saveFailed": "Failed to save proxy settings: {{error}}",
+        "followApp": "Follow app",
+        "followAppHint": "Uses the global app proxy from Network Proxy settings",
+        "systemHint": "Uses the system proxy",
+        "directHint": "Connects directly without a proxy",
+        "profilesUnavailable": "Proxy details unavailable",
+        "missingProfileHint": "Selected proxy no longer exists: {{id}}",
+        "overrideAccountsTitle": "Account proxy overrides",
+        "overrideAccounts": "+{{count}} account override(s)"
       }
     },
     "routes": {
@@ -8455,7 +8613,7 @@
       "title": "Sign in to {{name}}",
       "chooseMethod": "Choose a sign-in method",
       "methodHint": "The plugin offers these sign-in methods; credentials stay on this machine.",
-      "oauthMeta": "OAuth browser sign-in",
+      "oauthMeta": "Plugin sign-in",
       "apiKeyMeta": "API key",
       "keylessMeta": "No key required",
       "noMethods": "This channel declares no sign-in methods.",
@@ -8465,6 +8623,7 @@
       "promptSelectPlaceholder": "Select an option",
       "starting": "Starting…",
       "waiting": "Waiting for browser authorization…",
+      "completing": "Completing sign-in…",
       "openUrl": "Open authorization link",
       "codeLabel": "Authorization code",
       "codePlaceholder": "Paste the callback code",
@@ -8477,6 +8636,8 @@
       "continue": "Continue",
       "submit": "Sign in",
       "loginSuccess": "Signed in",
+      "loginSuccessWithProvider": "Signed in to {{provider}}",
+      "loginFailed": "Sign-in failed: {{error}}",
       "loginFailedNoReason": "The plugin did not say why the sign-in failed",
       "oauthUnsupported": "The plugin returned no usable authorization session",
       "importReading": "Reading account files…",
@@ -8490,7 +8651,11 @@
       "importStatusAddedCount": "Added {{count}}",
       "importStatusUpdatedCount": "Updated {{count}}",
       "importStatusFailedCount": "Failed {{count}}",
-      "done": "Done"
+      "importToastSummary": "{{provider}} import finished: {{added}} added, {{updated}} updated, {{failed}} failed",
+      "importToastSummaryNoProvider": "Import finished: {{added}} added, {{updated}} updated, {{failed}} failed",
+      "done": "Done",
+      "proxyLabel": "Login proxy",
+      "proxyHint": "Applies to this login attempt only; defaults to the channel or global proxy."
     },
     "runtime": {
       "bunTitle": "Bun runtime",
@@ -9757,6 +9922,23 @@
         "scriptDeleted": "Script deleted",
         "scriptDeleteFailed": "Failed to delete the script: {{error}}"
       }
+    },
+    "channelProxy": {
+      "modeInheritApp": "Follow app setting (default)",
+      "modeInheritChannel": "Follow channel (default)",
+      "modeInheritLogin": "Follow channel/global (default)",
+      "modeSystem": "System proxy",
+      "modeDirect": "Direct",
+      "modeProfile": "Specific proxy",
+      "modeLabel": "Proxy mode",
+      "proxyLabel": "Proxy",
+      "proxyPlaceholder": "Select a proxy",
+      "profileOption": "{{name}} · {{protocol}} · {{address}}",
+      "noProfiles": "No enabled proxies in the proxy list yet.",
+      "loadFailed": "Failed to load proxy profiles.",
+      "goToNetworkSettings": "Open Network Proxy settings",
+      "inheritBadgeChannel": "Follow channel",
+      "missingCurrent": "The selected proxy is disabled or missing. Pick another one."
     }
   },
   "agentCli": {

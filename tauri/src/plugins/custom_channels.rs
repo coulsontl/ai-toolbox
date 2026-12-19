@@ -43,6 +43,7 @@ use crate::plugins::paths::PluginPaths;
 use crate::plugins::test_runs::{append_test_run, TestRunRecord, TestRunRequest, TestRunResponse};
 use crate::plugins::types::{normalize_channel_tags, normalize_channel_tags_lenient};
 use crate::plugins::PluginManagerState;
+use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 use super::channel_usage::types::{CustomChannelUsageQueryConfig, CustomChannelUsageQueryView};
 
 /// Plugin spec every custom channel is published under.
@@ -233,6 +234,9 @@ pub struct CustomChannelRecord {
     pub enabled: bool,
     #[serde(default)]
     pub remark: String,
+    /// Per-channel proxy selection override.
+    #[serde(default)]
+    pub proxy: Option<ProxySelection>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -322,6 +326,9 @@ pub struct CustomChannelView {
     pub usage_query: Option<CustomChannelUsageQueryView>,
     pub enabled: bool,
     pub remark: String,
+    /// Per-channel proxy selection override.
+    #[serde(default)]
+    pub proxy: Option<ProxySelection>,
     pub referenced_route_count: usize,
     pub created_at: String,
     pub updated_at: String,
@@ -368,6 +375,9 @@ pub struct CustomChannelCreateInput {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub remark: Option<String>,
+    /// Per-channel proxy selection override.
+    #[serde(default)]
+    pub proxy: Option<ProxySelection>,
 }
 
 /// Partial update payload. Omitted fields keep their stored value; an omitted
@@ -427,6 +437,10 @@ pub struct CustomChannelUpdateInput {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub remark: Option<String>,
+    /// Per-channel proxy selection override. Omitted keeps the stored value;
+    /// `inherit` clears it.
+    #[serde(default)]
+    pub proxy: Option<ProxySelection>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -537,6 +551,8 @@ pub struct CustomChannelEndpoint {
     /// a different upstream id.
     pub upstream_model_id: Option<String>,
     pub models: Vec<CustomChannelModel>,
+    /// Per-channel proxy selection override, applied to gateway requests.
+    pub proxy: Option<ProxySelection>,
 }
 
 /// One gateway channel endpoint: either the Bun-hosted plugin bridge or a
@@ -1956,6 +1972,7 @@ fn view_from_record(
             .map(CustomChannelUsageQueryView::from_config),
         enabled: record.enabled,
         remark: record.remark.clone(),
+        proxy: record.proxy.clone(),
         referenced_route_count,
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
@@ -2027,6 +2044,7 @@ fn build_create_record(
         usage_query,
         enabled: input.enabled.unwrap_or(true),
         remark: input.remark.unwrap_or_default().trim().to_string(),
+        proxy: normalize_proxy_selection(input.proxy)?,
         created_at: String::new(),
         updated_at: String::new(),
     })
@@ -2144,6 +2162,9 @@ fn apply_update(
     }
     if let Some(remark) = input.remark {
         record.remark = remark.trim().to_string();
+    }
+    if let Some(proxy) = input.proxy {
+        record.proxy = normalize_proxy_selection(Some(proxy))?;
     }
     Ok(record)
 }
@@ -2540,6 +2561,7 @@ pub fn resolve_custom_channel_endpoint(
         custom_path,
         upstream_model_id,
         models: record.models.clone(),
+        proxy: record.proxy.clone(),
     })
 }
 
@@ -2658,6 +2680,7 @@ struct ResolvedChannelInput {
     body_overrides: Vec<CustomBodyOverride>,
     transform_options: CustomTransformOptions,
     models: Vec<CustomChannelModel>,
+    proxy: Option<ProxySelection>,
 }
 
 /// Merge an optional stored record with the request's per-field overrides.
@@ -2717,7 +2740,11 @@ fn resolve_channel_input(
         header_overrides,
         body_overrides,
         transform_options,
-        models: record.map(|record| record.models).unwrap_or_default(),
+        models: record
+            .as_ref()
+            .map(|record| record.models.clone())
+            .unwrap_or_default(),
+        proxy: record.and_then(|record| record.proxy),
     })
 }
 
@@ -2740,7 +2767,7 @@ pub async fn fetch_custom_channel_models(
     let header_transform = move |headers: &mut Vec<(String, String)>| {
         apply_header_overrides_to_vec(headers, &header_overrides);
     };
-    models_api::fetch_provider_models_with_db_and_header_transform(
+    models_api::fetch_provider_models_with_db_and_header_transform_and_proxy(
         db,
         FetchModelsRequest {
             provider_id: None,
@@ -2753,6 +2780,7 @@ pub async fn fetch_custom_channel_models(
             config_value_mode: None,
         },
         Some(&header_transform),
+        channel.proxy.as_ref(),
     )
     .await
 }
@@ -2943,7 +2971,7 @@ pub async fn test_custom_channel_model(
     // Only a masked hint reaches the trace; the key itself stays in memory.
     let key_hint = channel.api_key.as_deref().map(api_key_preview);
 
-    let client = http_client::client_with_timeout(db, 30).await?;
+    let client = http_client::client_with_proxy_selection(db, channel.proxy.as_ref(), 30, false).await?;
     let target_protocol = protocol_ai_protocol(&channel.protocol).unwrap_or(AiProtocol::OpenAiChat);
     // A custom path is relative to the endpoint's own base URL; the default
     // connectivity path still uses the protocol's versioned base.
@@ -3123,7 +3151,10 @@ pub async fn detect_custom_channel_endpoints(
         .unwrap_or_default();
     let requested_model = input.model;
 
-    let client = http_client::client_with_timeout(db, DETECT_ENDPOINT_TIMEOUT_SECS).await?;
+    let proxy = record.as_ref().and_then(|record| record.proxy.clone());
+    let client =
+        http_client::client_with_proxy_selection(db, proxy.as_ref(), DETECT_ENDPOINT_TIMEOUT_SECS, false)
+            .await?;
     let (openai_chat, openai_responses, anthropic, gemini) = tokio::join!(
         detect_one_endpoint(
             &client,
@@ -3589,6 +3620,7 @@ mod tests {
             enabled: None,
             remark: None,
             usage_query: None,
+            proxy: None,
         }
     }
 
@@ -3611,6 +3643,7 @@ mod tests {
             enabled: None,
             remark: None,
             usage_query: None,
+            proxy: None,
         }
     }
 

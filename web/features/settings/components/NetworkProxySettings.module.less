@@ -1,0 +1,513 @@
+// Network proxy workbench section + proxy profile editor modal.
+// Everything here reads theme CSS variables so light/dark stay balanced.
+
+.root {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sectionHeading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sectionTitle {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.sectionHint {
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sectionDivider {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--color-border);
+}
+
+.globalForm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.formRow {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.formLabel {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.formControl {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.modeSelect {
+  width: 220px;
+  max-width: 100%;
+}
+
+.proxySelect {
+  min-width: 260px;
+  max-width: 100%;
+  flex: 1;
+}
+
+.testUrlInput {
+  min-width: 240px;
+  max-width: 460px;
+  flex: 1;
+}
+
+.inlineHint {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.linkAction {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ant-color-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+
+  &:hover:not(:disabled) {
+    color: var(--ant-color-primary-hover);
+    text-decoration: underline;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+}
+
+.listHeader {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.listTitleGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.listToolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.searchInput {
+  width: 220px;
+  max-width: 100%;
+}
+
+.protocolFilter {
+  width: 128px;
+}
+
+.toolbarSpacer {
+  flex: 1;
+  min-width: 0;
+}
+
+.profileNameCell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.profileName {
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profileTags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.protocolTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg-container);
+  color: var(--color-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+.activeTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--ant-color-primary) 28%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ant-color-primary) 8%, transparent);
+  color: var(--ant-color-primary);
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 17px;
+}
+
+.addressCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.addressText {
+  min-width: 0;
+  padding: 1px 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg-container);
+  color: var(--color-text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.authBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.statusCell {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.statusDot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--color-text-tertiary);
+}
+
+.statusDotIdle {
+  background: var(--color-text-tertiary);
+}
+
+.statusDotOk {
+  background: var(--color-status-success);
+}
+
+.statusDotFail {
+  background: var(--color-status-error);
+}
+
+.statusOk {
+  color: var(--color-status-success);
+}
+
+.statusFail {
+  color: var(--color-status-error);
+}
+
+.statusMuted {
+  color: var(--color-text-tertiary);
+}
+
+.statusFailGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.latency {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.actionButtons {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.iconActionButton {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition:
+    background 0.16s ease,
+    color 0.16s ease,
+    border-color 0.16s ease;
+
+  &:hover:not(:disabled) {
+    border-color: var(--color-border);
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+.iconActionButtonDanger {
+  &:hover:not(:disabled) {
+    color: var(--color-status-error);
+  }
+}
+
+.spin {
+  animation: networkProxySpin 0.9s linear infinite;
+}
+
+@keyframes networkProxySpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.profileRowDisabled {
+  :global(.ant-table-cell) {
+    opacity: 0.62;
+  }
+}
+
+.loadingState,
+.errorState {
+  padding: 20px 0;
+}
+
+.loadingState {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 23px 12px;
+  color: var(--color-text-secondary);
+}
+
+.emptyTitle {
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.emptyHint {
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.deleteConfirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.deleteConfirmText {
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.deleteRefList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-status-warning) 30%, var(--color-border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-status-warning) 6%, transparent);
+}
+
+.deleteRefGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.deleteRefLabel {
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.deleteRefItems {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.deleteRefItem {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+// ---- editor modal ----------------------------------------------------------
+
+.editorContent {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pasteSection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg-elevated);
+}
+
+.pasteRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pasteInput {
+  flex: 1;
+  min-width: 0;
+}
+
+.editorForm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fieldInput {
+  width: 100%;
+}
+
+.protocolSelect {
+  width: 160px;
+  max-width: 100%;
+}
+
+.portInput {
+  width: 120px;
+}
+
+.editorFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.editorFooterActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+@media (max-width: 640px) {
+  .formRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .searchInput,
+  .modeSelect,
+  .proxySelect,
+  .protocolSelect {
+    width: 100%;
+  }
+
+  .toolbarSpacer {
+    display: none;
+  }
+}

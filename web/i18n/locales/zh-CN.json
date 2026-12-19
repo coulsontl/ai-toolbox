@@ -1258,7 +1258,8 @@
       "data": "数据与备份",
       "about": "关于与更新",
       "collapse": "收起导航",
-      "expand": "展开导航"
+      "expand": "展开导航",
+      "network": "网络代理"
     },
     "currentLanguage": "当前语言",
     "currentTheme": "当前主题",
@@ -2187,6 +2188,117 @@
       "hint": "模型目录来自 models.dev，可独立于应用版本更新，并用于模型预设与第三方导入自动匹配。",
       "refreshSuccess": "模型目录已更新：{{providerCount}} 个供应商，{{modelCount}} 个模型",
       "refreshFailed": "模型目录更新失败：{{reason}}"
+    },
+    "network": {
+      "loading": "正在加载代理列表...",
+      "testInvokeFailed": "测试请求失败",
+      "testAllPartialFailed": "有 {{count}} 个代理的测试请求失败",
+      "toggleFailed": "更新代理状态失败：{{error}}",
+      "referencesLoadFailed": "读取代理引用信息失败：{{error}}",
+      "deleteSuccess": "代理已删除",
+      "deleteFailed": "删除代理失败：{{error}}",
+      "authBadge": "认证",
+      "authTooltip": "用户名：{{username}}",
+      "authTooltipNoUsername": "已配置密码认证",
+      "global": {
+        "title": "全局应用代理",
+        "hint": "选择应用默认使用的网络代理；渠道和账户可单独覆盖。",
+        "modeLabel": "代理模式",
+        "modeSystem": "系统代理",
+        "modeDirect": "直连",
+        "modeProfile": "使用代理列表中的代理",
+        "proxyLabel": "指定代理",
+        "proxyPlaceholder": "选择已启用的代理",
+        "proxyOption": "{{name}} · {{protocol}} · {{address}}",
+        "noEnabledProfiles": "代理列表中没有已启用的代理，请先在下方添加或启用代理。",
+        "activeMissing": "当前全局代理已被停用或删除，请重新选择。",
+        "chooseProxyHint": "请选择一个已启用的代理。",
+        "testUrlLabel": "测试地址",
+        "testUrlHint": "用于测试代理连通性的目标地址；留空则使用默认地址 {{defaultUrl}}。",
+        "resetTestUrl": "恢复默认",
+        "testUrlSaved": "测试地址已保存",
+        "testUrlSaveFailed": "保存测试地址失败：{{error}}",
+        "saveFailed": "保存全局代理失败：{{error}}"
+      },
+      "list": {
+        "title": "代理列表",
+        "summary": "{{total}} 个代理 · {{enabled}} 个已启用",
+        "searchPlaceholder": "搜索名称或地址",
+        "filterAll": "全部",
+        "testAll": "全部测试",
+        "testingAll": "测试中...",
+        "add": "添加代理",
+        "empty": "还没有代理",
+        "emptyHint": "添加一个代理后，可在全局或渠道中启用它。",
+        "filteredEmpty": "没有符合筛选条件的代理",
+        "clearFilters": "清除筛选",
+        "loadFailed": "加载代理列表失败",
+        "activeTag": "当前使用"
+      },
+      "columns": {
+        "name": "名称 / 协议",
+        "address": "地址",
+        "status": "状态 / 延迟",
+        "enabled": "启用",
+        "actions": "操作"
+      },
+      "status": {
+        "untested": "未测试",
+        "testing": "测试中...",
+        "ok": "正常",
+        "failed": "失败",
+        "latency": "{{ms}} ms"
+      },
+      "actions": {
+        "test": "测试连接",
+        "edit": "编辑",
+        "delete": "删除",
+        "toggle": "启用或停用代理"
+      },
+      "delete": {
+        "title": "删除代理“{{name}}”？",
+        "message": "该代理仍被以下位置引用，删除后这些位置将无法继续使用它：",
+        "noRefs": "没有全局代理、渠道或账户引用此代理。确定要删除吗？",
+        "refGlobal": "全局应用代理",
+        "refChannels": "渠道",
+        "refAccounts": "账户"
+      },
+      "editor": {
+        "createTitle": "添加代理",
+        "editTitle": "编辑代理",
+        "pasteLabel": "粘贴代理地址",
+        "pastePlaceholder": "http://user:pass@host:port 或 socks5://host:port",
+        "pasteHint": "支持 http://、https://、socks5://、socks5h:// 及 host:port，粘贴后自动解析填充。",
+        "parse": "解析填充",
+        "parseFailed": "无法解析该代理地址，请检查协议、主机和端口格式。",
+        "name": "名称",
+        "namePlaceholder": "例如：东京节点",
+        "nameRequired": "请填写代理名称。",
+        "protocol": "协议",
+        "host": "主机",
+        "hostPlaceholder": "例如：127.0.0.1 或 proxy.example.com",
+        "hostRequired": "请填写代理主机。",
+        "port": "端口",
+        "portPlaceholder": "例如：7890",
+        "portRequired": "请填写代理端口。",
+        "portInvalid": "端口必须是 1 到 65535 之间的数字。",
+        "username": "用户名（可选）",
+        "usernamePlaceholder": "代理认证用户名",
+        "password": "密码（可选）",
+        "passwordPlaceholder": "代理认证密码",
+        "authHint": "如代理需要认证，请填写用户名和密码；留空表示无需认证。",
+        "testConnection": "测试连接",
+        "testingAction": "测试中...",
+        "testing": "正在测试代理连通性...",
+        "testOk": "连接成功",
+        "testOkLatency": "连接成功，延迟 {{ms}} ms",
+        "testFailed": "连接失败",
+        "testFailedUnknown": "未知错误",
+        "testInvokeFailed": "测试请求失败",
+        "saving": "保存中...",
+        "saveFailed": "保存代理失败：{{error}}",
+        "saved": "代理“{{name}}”已保存"
+      }
     }
   },
   "theme": {
@@ -7380,6 +7492,7 @@
       "modelIdCopyHint": "点击复制模型 ID",
       "pageTitle": "渠道与账号",
       "subtitle": "管理插件渠道与自定义 API 渠道：登录账号、维护模型，并一键添加到 CLI。",
+      "addChannelOrAccount": "添加渠道或账号",
       "searchPlaceholder": "搜索渠道名、ID、Base URL、协议或模型 ID",
       "source": {
         "plugin": "插件",
@@ -7406,7 +7519,8 @@
       "columns": {
         "settings": "列设置",
         "toggleTitle": "切换显示列",
-        "reset": "恢复默认"
+        "reset": "恢复默认",
+        "proxy": "代理"
       },
       "tags": {
         "label": "标签",
@@ -7440,7 +7554,8 @@
         "account": "账号 / 凭据",
         "status": "状态",
         "actions": "操作",
-        "quota": "余额 / 额度"
+        "quota": "余额 / 额度",
+        "proxy": "代理"
       },
       "details": "详情",
       "moreActions": "更多操作",
@@ -7517,7 +7632,8 @@
           "saveFailed": "保存自定义渠道失败：{{error}}",
           "save": "保存",
           "create": "创建渠道",
-          "saving": "保存中..."
+          "saving": "保存中...",
+          "proxy": "网络代理"
         },
         "modelsModal": {
           "title": "管理模型 · {{name}}",
@@ -7962,6 +8078,48 @@
         "balanceLabel": "余额",
         "notQueried": "未查询",
         "accountCount": "{{count}} 个账号"
+      },
+      "picker": {
+        "title": "添加渠道或账号",
+        "searchPlaceholder": "搜索插件、模板或自定义渠道",
+        "category": {
+          "all": "全部",
+          "plugin": "插件渠道",
+          "template": "API 模板",
+          "existing": "已建自定义渠道"
+        },
+        "onlyThisCategory": "只看这一类",
+        "viewAll": "查看全部",
+        "pluginSingleSignedIn": "仅支持单账号（已登录）",
+        "pluginUnsigned": "未登录 · 点击添加账号",
+        "pluginAccountCount": "已有 {{count}} 个账号 · 点击添加",
+        "useTemplate": "使用模板新建自定义渠道",
+        "createCustom": "新建自定义渠道",
+        "createCustomHint": "接入一个兼容上游",
+        "customKeyCount": "{{count}} 个 Key",
+        "noProviderPlugins": "尚未安装带 Provider 入口的插件",
+        "goToMarket": "前往插件市场",
+        "emptyTitle": "没有匹配的渠道或模板",
+        "emptyDesc": "换个关键词试试，或新建一个自定义渠道。"
+      },
+      "proxy": {
+        "badgeProfile": "{{name}}",
+        "badgeProfileDisabled": "{{name}}（已停用）",
+        "badgeProfileMissing": "代理已失效",
+        "channelLabel": "渠道代理",
+        "accountButtonAria": "账户代理设置",
+        "accountPopoverTitle": "账户代理",
+        "accountPopoverHint": "默认跟随所属渠道；可仅为此账户指定代理。",
+        "saved": "代理设置已保存",
+        "saveFailed": "保存代理设置失败：{{error}}",
+        "followApp": "跟随应用",
+        "followAppHint": "使用网络代理设置中的全局应用代理",
+        "systemHint": "使用系统代理",
+        "directHint": "直接连接，不经过代理",
+        "profilesUnavailable": "代理信息不可用",
+        "missingProfileHint": "指定的代理不存在：{{id}}",
+        "overrideAccountsTitle": "账号级代理",
+        "overrideAccounts": "+{{count}} 个账号自定义"
       }
     },
     "routes": {
@@ -8452,7 +8610,7 @@
       "title": "登录 {{name}}",
       "chooseMethod": "选择登录方式",
       "methodHint": "插件提供以下登录方式，凭据只保存在本机。",
-      "oauthMeta": "OAuth 浏览器授权",
+      "oauthMeta": "插件授权登录",
       "apiKeyMeta": "API Key",
       "keylessMeta": "无需密钥",
       "noMethods": "该渠道没有声明可用的登录方式。",
@@ -8462,6 +8620,7 @@
       "promptSelectPlaceholder": "请选择",
       "starting": "正在启动…",
       "waiting": "等待浏览器授权完成…",
+      "completing": "正在完成登录…",
       "openUrl": "打开授权链接",
       "codeLabel": "授权码",
       "codePlaceholder": "粘贴授权回调中的 code",
@@ -8474,6 +8633,8 @@
       "continue": "继续",
       "submit": "登录",
       "loginSuccess": "登录成功",
+      "loginSuccessWithProvider": "{{provider}} 登录成功",
+      "loginFailed": "登录失败：{{error}}",
       "loginFailedNoReason": "插件没有说明登录失败的原因",
       "oauthUnsupported": "插件没有返回可用的授权会话",
       "importReading": "正在读取账号文件…",
@@ -8487,7 +8648,11 @@
       "importStatusAddedCount": "新增 {{count}} 个",
       "importStatusUpdatedCount": "更新 {{count}} 个",
       "importStatusFailedCount": "失败 {{count}} 个",
-      "done": "完成"
+      "importToastSummary": "{{provider}} 导入完成：新增 {{added}}，更新 {{updated}}，失败 {{failed}}",
+      "importToastSummaryNoProvider": "导入完成：新增 {{added}}，更新 {{updated}}，失败 {{failed}}",
+      "done": "完成",
+      "proxyLabel": "登录代理",
+      "proxyHint": "仅对本次登录尝试生效；默认跟随渠道或全局代理设置。"
     },
     "runtime": {
       "bunTitle": "Bun 运行时",
@@ -9754,6 +9919,23 @@
         "scriptDeleted": "脚本已删除",
         "scriptDeleteFailed": "删除脚本失败：{{error}}"
       }
+    },
+    "channelProxy": {
+      "modeInheritApp": "跟随应用设置（默认）",
+      "modeInheritChannel": "跟随所属渠道（默认）",
+      "modeInheritLogin": "跟随渠道/全局（默认）",
+      "modeSystem": "系统代理",
+      "modeDirect": "直连",
+      "modeProfile": "指定代理",
+      "modeLabel": "代理模式",
+      "proxyLabel": "代理",
+      "proxyPlaceholder": "选择代理",
+      "profileOption": "{{name}} · {{protocol}} · {{address}}",
+      "noProfiles": "代理列表中还没有已启用的代理。",
+      "loadFailed": "加载代理列表失败。",
+      "goToNetworkSettings": "前往网络代理设置",
+      "inheritBadgeChannel": "跟随渠道",
+      "missingCurrent": "当前指定的代理已停用或不存在，请重新选择。"
     }
   },
   "agentCli": {

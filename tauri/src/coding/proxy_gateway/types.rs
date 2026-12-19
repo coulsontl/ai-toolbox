@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+use crate::settings::proxy_pool::ProxySelection;
+
 pub use crate::plugins::gateway_bridge::{PluginAccountStrategy, PluginProviderRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -584,6 +586,15 @@ pub struct ProviderGatewayMeta {
     /// restoration. Request details never store its bodies or headers.
     #[serde(default, alias = "skipPrivacy")]
     pub skip_privacy: bool,
+    /// Per-channel proxy selection carried by custom channels. `None`
+    /// inherits the global app proxy settings.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "proxy",
+        alias = "proxySelection"
+    )]
+    pub proxy: Option<ProxySelection>,
 }
 
 /// One user-defined exact model rewrite rule: when the CLI requests `from`
@@ -767,6 +778,7 @@ impl Default for ProviderGatewayMeta {
             declared_models: Vec::new(),
             plugin_provider: None,
             skip_privacy: false,
+            proxy: None,
         }
     }
 }

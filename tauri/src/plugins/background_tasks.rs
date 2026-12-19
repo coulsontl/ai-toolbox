@@ -20,10 +20,10 @@ use super::channel_usage::http::UsageHttpClient;
 use super::channel_usage::types::ChannelQuotaRecord;
 use super::channel_usage::{refresh_channel_usage_with_client, MAX_USAGE_REFRESH_CONCURRENCY};
 use super::custom_channels::{self, CustomChannelRecord, SyncCustomChannelModelsInput};
-use super::gateway_bridge::PluginProviderRow;
+use super::gateway_bridge::{self, PluginProviderRow};
 use super::store;
 use super::types::{InstalledPluginRecord, PluginAccountMetaRecord};
-use super::{updater, PluginManager, PluginManagerState};
+use super::{updater, PluginManagerState};
 
 /// Refresh an OAuth token once it is this close to expiry (or already past).
 pub const REFRESH_LEAD_MS: i64 = 15 * 60 * 1000;
@@ -73,9 +73,6 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
         let meta_by_account: HashMap<&str, &PluginAccountMetaRecord> =
             metas.iter().map(|meta| (meta.id.as_str(), meta)).collect();
         let now = beijing_now();
-        // Reading the proxy only touches SQLite; the host is still started
-        // lazily by the first RPC that actually needs it.
-        let proxy = manager.proxy_url().await.unwrap_or_default();
         // Renewal leads come from the last provider listing when one is
         // cached. Never ask the host for a listing here: that would start Bun
         // before any account is due.
@@ -88,7 +85,6 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
             &provider_plugins,
             &enabled_plugins,
             &provider_rows,
-            &proxy,
             now,
         )
         .await;
@@ -99,7 +95,6 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
             &provider_auto_checkin,
             &provider_plugins,
             &enabled_plugins,
-            &proxy,
             now,
         )
         .await;
@@ -337,27 +332,22 @@ async fn maybe_auto_refresh_custom_channel_usage(
     if due.is_empty() {
         return;
     }
-    let client = match UsageHttpClient::from_db(manager.db()).await {
-        Ok(client) => client,
-        Err(error) => {
-            log::warn!("custom channel usage refresh could not build an HTTP client: {error}");
-            return;
-        }
-    };
     let mut updated_count = 0usize;
     for chunk in due.chunks(MAX_USAGE_REFRESH_CONCURRENCY) {
-        let futures = chunk.iter().map(|record| {
-            let client = client.clone();
-            async move {
-                refresh_channel_usage_with_client(
-                    manager.db(),
-                    manager.paths(),
-                    &client,
-                    record,
-                    None,
-                )
-                .await
-            }
+        let futures = chunk.iter().map(|record| async move {
+            let client = UsageHttpClient::from_db_with_selection(
+                manager.db(),
+                record.proxy.as_ref(),
+            )
+            .await?;
+            refresh_channel_usage_with_client(
+                manager.db(),
+                manager.paths(),
+                &client,
+                record,
+                None,
+            )
+            .await
         });
         for (record, result) in chunk.iter().zip(futures_util::future::join_all(futures).await) {
             match result {
@@ -380,13 +370,12 @@ async fn maybe_auto_refresh_custom_channel_usage(
 
 #[allow(clippy::too_many_arguments)]
 async fn refresh_due_accounts(
-    manager: &PluginManager,
+    manager: &PluginManagerState,
     accounts: &[PluginAccountSummary],
     meta_by_account: &HashMap<&str, &PluginAccountMetaRecord>,
     provider_plugins: &HashMap<String, String>,
     enabled_plugins: &HashSet<String>,
     provider_rows: &[PluginProviderRow],
-    proxy: &str,
     now: DateTime<FixedOffset>,
 ) {
     let now_ms = now.timestamp_millis();
@@ -399,6 +388,23 @@ async fn refresh_due_accounts(
         if !account_plugin_enabled(meta, &account.provider, provider_plugins, enabled_plugins) {
             continue;
         }
+        let proxy = match gateway_bridge::resolve_plugin_proxy(
+            manager,
+            &account.provider,
+            &account.account,
+            None,
+        )
+        .await
+        {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                log::warn!(
+                    "plugin background pass could not resolve the proxy of {}: {error}",
+                    account.account
+                );
+                continue;
+            }
+        };
         let params = json!({
             "provider": account.provider,
             "account": account.account,
@@ -425,13 +431,12 @@ async fn refresh_due_accounts(
 
 #[allow(clippy::too_many_arguments)]
 async fn checkin_due_accounts(
-    manager: &PluginManager,
+    manager: &PluginManagerState,
     accounts: &[PluginAccountSummary],
     meta_by_account: &HashMap<&str, &PluginAccountMetaRecord>,
     provider_auto_checkin: &HashMap<String, bool>,
     provider_plugins: &HashMap<String, String>,
     enabled_plugins: &HashSet<String>,
-    proxy: &str,
     now: DateTime<FixedOffset>,
 ) {
     for (provider, account_key) in due_checkin_accounts(
@@ -442,6 +447,18 @@ async fn checkin_due_accounts(
         enabled_plugins,
         now,
     ) {
+        let proxy =
+            match gateway_bridge::resolve_plugin_proxy(manager, &provider, &account_key, None)
+                .await
+            {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    log::warn!(
+                        "plugin background pass could not resolve the proxy of {account_key}: {error}"
+                    );
+                    continue;
+                }
+            };
         let params = json!({ "provider": provider, "account": account_key, "proxy": proxy });
         match manager.host().checkin(params).await {
             Ok(result) => {
@@ -699,6 +716,7 @@ mod tests {
     use super::*;
     use crate::db::SqliteDbState;
     use crate::plugins::types::PluginKind;
+    use crate::plugins::PluginManager;
 
     fn meta() -> PluginAccountMetaRecord {
         PluginAccountMetaRecord {
@@ -1128,6 +1146,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             usage_query: None,
+            proxy: None,
         }
     }
 
@@ -1279,6 +1298,7 @@ mod tests {
                 usage_query: None,
                 enabled: Some(true),
                 remark: None,
+                proxy: None,
             },
         )
         .expect("create channel");

@@ -5,6 +5,7 @@ import {
   Bot as AgentIcon,
   Database as DatabaseIcon,
   FolderOpen,
+  Globe,
   Info as AboutIcon,
   LayoutGrid as ModulesIcon,
   Puzzle,
@@ -19,7 +20,6 @@ import {
   SyncOutlined,
   DesktopOutlined,
   InfoCircleOutlined,
-  ApiOutlined,
   CloudSyncOutlined,
   AppstoreOutlined,
   CloudServerOutlined,
@@ -57,7 +57,7 @@ import {
 import { getPluginsCustomPagePath } from '@/features/coding/plugins';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
-import { BackupSettingsModal, ControlApiSettingsCard, PluginRestoreConflictModal, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
+import { BackupSettingsModal, ControlApiSettingsCard, NetworkProxySettings, PluginRestoreConflictModal, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
 import UpdateProgressModal from '@/components/common/UpdateProgressModal';
 import MarkdownPreview from '@/components/common/MarkdownPreview';
 import SettingsSplitLayout, { type SettingsSplitLayoutItem } from '@/components/layout/SettingsSplitLayout';
@@ -80,7 +80,6 @@ import {
   listWebDAVBackups,
   deleteWebDAVBackup,
   getBackupRepositorySettings,
-  type ProxyMode,
   type RestoreResult,
   type PluginConflictErrorPayload,
   type PluginConflictItem,
@@ -93,7 +92,6 @@ import {
   openExternalUrl,
   installUpdate,
   LATEST_RELEASE_URL,
-  testProxyConnection,
   type UpdateInfo,
   type AppDataDirInfo,
   getAppDataDirInfo,
@@ -138,7 +136,7 @@ import styles from './GeneralSettingsPage.module.less';
 
 const { Text } = Typography;
 
-export const SETTINGS_SECTIONS = ['general', 'modules', 'agent', 'data', 'about'] as const;
+export const SETTINGS_SECTIONS = ['general', 'modules', 'agent', 'network', 'data', 'about'] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
 export const isSettingsSection = (value: string | null | undefined): value is SettingsSection =>
@@ -364,10 +362,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setStartLightweight,
     setLightweightOnClose,
     setKeepComputerAwake,
-    proxyMode,
-    setProxyMode,
-    proxyUrl,
-    setProxyUrl,
     autoBackupEnabled,
     autoBackupIntervalDays,
     lastAutoBackupTime,
@@ -434,10 +428,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
   React.useEffect(() => {
     refreshRepositoryConfig();
   }, [refreshRepositoryConfig]);
-
-  // Proxy settings states
-  const [proxyInput, setProxyInput] = React.useState(proxyUrl);
-  const [proxyTesting, setProxyTesting] = React.useState(false);
 
   // Update GitHub mirror states
   const [mirrorSelectValue, setMirrorSelectValue] = React.useState<string>(() =>
@@ -570,11 +560,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     };
   }, [t]);
 
-  // Sync proxyInput with proxyUrl from store
-  React.useEffect(() => {
-    setProxyInput(proxyUrl);
-  }, [proxyUrl]);
-
   // Sync update mirror UI state with store
   React.useEffect(() => {
     const nextSelect = resolveUpdateMirrorSelectValue(updateGithubMirror);
@@ -585,7 +570,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setCustomMirrorError(null);
   }, [updateGithubMirror]);
 
-  const isCustomProxyMode = proxyMode === 'custom';
   const isCustomUpdateMirror = mirrorSelectValue === UPDATE_GITHUB_MIRROR_CUSTOM_VALUE;
 
   const updateMirrorOptions = React.useMemo(
@@ -1271,47 +1255,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     }
   };
 
-  // Save proxy URL when input loses focus
-  const handleProxySave = async () => {
-    if (proxyInput !== proxyUrl) {
-      try {
-        await setProxyUrl(proxyInput);
-        message.success(t('common.success'));
-      } catch (error) {
-        console.error('Failed to save proxy:', error);
-        message.error(t('common.error'));
-      }
-    }
-  };
-
-  const handleProxyModeChange = async (nextProxyMode: ProxyMode) => {
-    try {
-      await setProxyMode(nextProxyMode);
-    } catch (error) {
-      console.error('Failed to save proxy mode:', error);
-      message.error(t('common.error'));
-    }
-  };
-
-  // Test proxy connection
-  const handleProxyTest = async () => {
-    if (!proxyInput) {
-      message.warning(t('settings.proxy.urlRequired'));
-      return;
-    }
-
-    setProxyTesting(true);
-    try {
-      await testProxyConnection(proxyInput);
-      message.success(t('settings.proxy.testSuccess'));
-    } catch (error) {
-      console.error('Proxy test failed:', error);
-      message.error(t('settings.proxy.testFailed') + ': ' + String(error));
-    } finally {
-      setProxyTesting(false);
-    }
-  };
-
   // Backup settings table data
   const backupColumns = [
     { title: t('settings.backupSettings.storageType'), dataIndex: 'storageType', key: 'storageType' },
@@ -1532,6 +1475,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     { key: 'general', label: t('settings.nav.general'), icon: <GeneralIcon size={16} /> },
     { key: 'modules', label: t('settings.nav.modules'), icon: <ModulesIcon size={16} /> },
     { key: 'agent', label: t('settings.nav.agent'), icon: <AgentIcon size={16} /> },
+    { key: 'network', label: t('settings.nav.network'), icon: <Globe size={16} /> },
     { key: 'data', label: t('settings.nav.data'), icon: <DatabaseIcon size={16} /> },
     { key: 'about', label: t('settings.nav.about'), icon: <AboutIcon size={16} /> },
   ];
@@ -1790,6 +1734,15 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
 
   const agentSection = <ControlApiSettingsCard />;
 
+  const networkSection = (
+    <Card
+      title={<CardTitle icon={<Globe size={16} aria-hidden="true" className={styles.dataDirIcon} />} title={t('settings.nav.network')} />}
+      className={styles.card}
+    >
+      <NetworkProxySettings />
+    </Card>
+  );
+
   const dataSection = (
     <Card
       title={<CardTitle icon={<CloudServerOutlined style={{ color: '#52c41a' }} />} title={t('settings.nav.data')} />}
@@ -1952,50 +1905,6 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           </Text>
         </div>
       )}
-
-      <Divider />
-
-      {/* Network Proxy */}
-      <SectionTitle icon={<ApiOutlined style={{ color: '#fa8c16' }} />} title={t('settings.cards.proxy')} />
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <Text>{t('settings.proxy.modeLabel')}</Text>
-          <Select
-            value={proxyMode}
-            onChange={(value: ProxyMode) => void handleProxyModeChange(value)}
-            style={{ width: 160 }}
-            options={[
-              { value: 'direct', label: t('settings.proxy.modeDirect') },
-              { value: 'custom', label: t('settings.proxy.modeCustom') },
-              { value: 'system', label: t('settings.proxy.modeSystem') },
-            ]}
-          />
-        </div>
-        {isCustomProxyMode ? (
-          <>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <Input
-                value={proxyInput}
-                onChange={(e) => setProxyInput(e.target.value)}
-                onBlur={handleProxySave}
-                onPressEnter={handleProxySave}
-                placeholder={t('settings.proxy.urlPlaceholder')}
-                style={{ flex: 1 }}
-              />
-              <Button
-                onClick={handleProxyTest}
-                loading={proxyTesting}
-                disabled={!proxyInput}
-              >
-                {proxyTesting ? t('settings.proxy.testing') : t('settings.proxy.testConnection')}
-              </Button>
-            </div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {t('settings.proxy.hint')}
-            </Text>
-          </>
-        ) : null}
-      </div>
     </Card>
   );
 
@@ -2149,6 +2058,7 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     general: generalSection,
     modules: modulesSection,
     agent: agentSection,
+    network: networkSection,
     data: dataSection,
     about: aboutSection,
   };

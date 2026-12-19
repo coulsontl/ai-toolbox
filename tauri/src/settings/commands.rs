@@ -1,3 +1,6 @@
+use super::proxy_pool::{
+    self, ProxyPoolSnapshot, ProxyProfile, ProxyTestResult, SaveProxyProfileInput,
+};
 use super::store;
 use super::types::{
     AppSettings, BackupFileFilterPathOption, GatewayDashboardLayout, GatewayUsageRangeSelection,
@@ -344,4 +347,111 @@ pub fn restart_app(_app: crate::host::AppHandle) -> Result<(), String> {
 #[ai_toolbox_rpc_macros::command]
 pub async fn test_proxy_connection(proxy_url: String) -> Result<(), String> {
     crate::http_client::test_proxy(&proxy_url).await
+}
+
+/// List every named proxy profile plus the effective connectivity test URL.
+#[ai_toolbox_rpc_macros::command]
+pub async fn list_proxy_profiles(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+) -> Result<ProxyPoolSnapshot, String> {
+    proxy_pool::list_proxy_profiles(&sqlite_state)
+}
+
+/// Create or update one named proxy profile.
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_proxy_profile(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    input: SaveProxyProfileInput,
+) -> Result<ProxyProfile, String> {
+    proxy_pool::save_proxy_profile(&sqlite_state, input)
+}
+
+/// Delete one named proxy profile and return the remaining pool snapshot.
+#[ai_toolbox_rpc_macros::command]
+pub async fn delete_proxy_profile(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    id: String,
+) -> Result<ProxyPoolSnapshot, String> {
+    proxy_pool::delete_proxy_profile(&sqlite_state, &id)
+}
+
+/// Enable or disable one named proxy profile. When `enabled` is omitted the
+/// current enabled state is flipped.
+#[ai_toolbox_rpc_macros::command]
+pub async fn toggle_proxy_profile(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    id: String,
+    enabled: Option<bool>,
+) -> Result<ProxyProfile, String> {
+    let next_enabled = match enabled {
+        Some(value) => value,
+        None => {
+            let current = proxy_pool::find_proxy_profile_by_id(&sqlite_state, &id)?
+                .ok_or_else(|| format!("Proxy profile '{}' was not found", id.trim()))?;
+            !current.enabled
+        }
+    };
+    proxy_pool::toggle_proxy_profile(&sqlite_state, &id, next_enabled)
+}
+
+/// Run a connectivity test for one stored proxy profile and persist the result.
+#[ai_toolbox_rpc_macros::command]
+pub async fn test_proxy_profile(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    id: String,
+    test_url: Option<String>,
+) -> Result<ProxyProfile, String> {
+    let profile = proxy_pool::find_proxy_profile_by_id(&sqlite_state, &id)?
+        .ok_or_else(|| format!("Proxy profile '{}' was not found", id.trim()))?;
+    let target_url = match test_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        Some(url) => url.to_string(),
+        None => proxy_pool::proxy_test_url(&sqlite_state)?,
+    };
+    let result =
+        crate::http_client::test_proxy_url_with_target(&profile.to_url(), &target_url).await;
+    proxy_pool::record_proxy_profile_test_result(&sqlite_state, &id, result)
+}
+
+/// Test an unsaved proxy draft without persisting it.
+#[ai_toolbox_rpc_macros::command]
+pub async fn test_proxy_draft(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    input: SaveProxyProfileInput,
+    test_url: Option<String>,
+) -> Result<ProxyTestResult, String> {
+    let profile = proxy_pool::draft_profile_from_input(&input)?;
+    let target_url = match test_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        Some(url) => url.to_string(),
+        None => proxy_pool::proxy_test_url(&sqlite_state)?,
+    };
+    Ok(
+        crate::http_client::test_proxy_url_with_target(&profile.to_url(), &target_url).await,
+    )
+}
+
+/// Persist the connectivity test target URL used by proxy profile tests.
+#[ai_toolbox_rpc_macros::command]
+pub async fn save_proxy_test_url(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    test_url: String,
+) -> Result<String, String> {
+    proxy_pool::save_proxy_test_url(&sqlite_state, &test_url)
+}
+
+/// List every channel / account / global setting that references a proxy
+/// profile.
+#[ai_toolbox_rpc_macros::command]
+pub async fn get_proxy_profile_references(
+    sqlite_state: crate::host::State<'_, SqliteDbState>,
+    id: String,
+) -> Result<Vec<String>, String> {
+    proxy_pool::get_proxy_profile_references(&sqlite_state, &id)
 }

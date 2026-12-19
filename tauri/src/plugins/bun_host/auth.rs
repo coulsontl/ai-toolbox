@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::db::SqliteDbState;
+use crate::settings::proxy_pool::ProxySelection;
 
 use super::super::paths::PluginPaths;
 use super::super::store;
@@ -53,6 +54,9 @@ pub struct PluginAccountSummary {
     pub quota: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_updated_at: Option<String>,
+    /// Account-level proxy selection override, when one is configured.
+    #[serde(default)]
+    pub proxy: Option<ProxySelection>,
 }
 
 /// Enumerate the auth file. Returns an empty list when no one signed in yet.
@@ -133,6 +137,7 @@ pub fn list_accounts(
                         .map(|_| meta.quota.clone())
                 }),
                 quota_updated_at: meta.and_then(|meta| meta.quota_updated_at.clone()),
+                proxy: meta.and_then(|meta| meta.proxy.clone()),
             })
         })
         .collect();

@@ -1404,6 +1404,7 @@ fn provider_meta_from_record(
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         skip_privacy: json_bool_compat(meta_value, "skip_privacy", "skipPrivacy")
             .unwrap_or(false),
+        proxy: None,
     };
     apply_gateway_profile_reference(cli_key, &mut meta);
     if meta.provider_type.is_none() {

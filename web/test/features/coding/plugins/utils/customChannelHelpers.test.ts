@@ -1285,7 +1285,7 @@ test('filterChannelRows combines status, tag, model, source and search filters',
 test('normalizeChannelColumnVisibility restores booleans and defaults the rest', () => {
   assert.deepEqual(
     CHANNEL_OPTIONAL_COLUMNS,
-    ['source', 'tags', 'endpoints', 'account', 'quota', 'status'],
+    ['source', 'tags', 'endpoints', 'account', 'quota', 'proxy', 'status'],
   );
   assert.deepEqual(
     normalizeChannelColumnVisibility(null),
@@ -1319,15 +1319,39 @@ test('normalizeChannelColumnVisibility restores booleans and defaults the rest',
       endpoints: true,
       account: false,
       quota: false,
+      proxy: true,
       status: true,
     },
   );
+  // Older localStorage payloads predate the proxy column; it must default on.
+  assert.deepEqual(
+    normalizeChannelColumnVisibility({
+      source: false,
+      tags: false,
+      endpoints: false,
+      account: false,
+      quota: false,
+      status: false,
+    }),
+    {
+      source: false,
+      tags: false,
+      endpoints: false,
+      account: false,
+      quota: false,
+      proxy: true,
+      status: false,
+    },
+  );
+  assert.equal(normalizeChannelColumnVisibility({ proxy: false }).proxy, false);
+  assert.equal(normalizeChannelColumnVisibility({ proxy: 'no' }).proxy, true);
   assert.deepEqual(DEFAULT_CHANNEL_COLUMN_VISIBILITY, {
     source: true,
     tags: true,
     endpoints: true,
     account: true,
     quota: true,
+    proxy: true,
     status: true,
   });
 });
@@ -1336,16 +1360,16 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
   const allVisible = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, false);
   assert.equal(
     allVisible.gridTemplateColumns,
-    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
   );
-  assert.equal(allVisible.minWidth, 1150);
+  assert.equal(allVisible.minWidth, 1292);
 
   const bulk = buildChannelTableGridLayout(DEFAULT_CHANNEL_COLUMN_VISIBILITY, true);
   assert.equal(
     bulk.gridTemplateColumns,
-    '28px minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
+    '28px minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
   );
-  assert.equal(bulk.minWidth, 1150 + 28 + 10);
+  assert.equal(bulk.minWidth, 1292 + 28 + 10);
 
   const compact = buildChannelTableGridLayout({
     source: false,
@@ -1353,6 +1377,7 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
     endpoints: false,
     account: false,
     quota: false,
+    proxy: false,
     status: false,
   }, false);
   assert.equal(
@@ -1367,13 +1392,14 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
     endpoints: false,
     account: true,
     quota: false,
+    proxy: true,
     status: false,
   }, false);
   assert.equal(
     partial.gridTemplateColumns,
-    'minmax(200px, 1.8fr) minmax(124px, 1.05fr) minmax(144px, 1.15fr) minmax(196px, auto)',
+    'minmax(200px, 1.8fr) minmax(124px, 1.05fr) minmax(144px, 1.15fr) minmax(132px, 1fr) minmax(196px, auto)',
   );
-  assert.equal(partial.minWidth, 200 + 124 + 144 + 196 + 28 + 30);
+  assert.equal(partial.minWidth, 200 + 124 + 144 + 132 + 196 + 28 + 40);
   assert.ok(partial.minWidth < allVisible.minWidth);
 
   const withoutQuota = buildChannelTableGridLayout({
@@ -1382,10 +1408,21 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
   }, false);
   assert.equal(
     withoutQuota.gridTemplateColumns,
-    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) 68px minmax(196px, auto)',
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
   );
-  assert.equal(withoutQuota.minWidth, 1008);
+  assert.equal(withoutQuota.minWidth, 1150);
   assert.equal(allVisible.minWidth - withoutQuota.minWidth, 132 + 10);
+
+  const withoutProxy = buildChannelTableGridLayout({
+    ...DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    proxy: false,
+  }, false);
+  assert.equal(
+    withoutProxy.gridTemplateColumns,
+    'minmax(200px, 1.8fr) 68px minmax(124px, 1.05fr) 120px minmax(144px, 1.15fr) minmax(132px, 1fr) 68px minmax(196px, auto)',
+  );
+  assert.equal(withoutProxy.minWidth, 1150);
+  assert.equal(allVisible.minWidth - withoutProxy.minWidth, 132 + 10);
 
   const malformed = buildChannelTableGridLayout(
     { tags: 'no' } as unknown as ChannelColumnVisibility,

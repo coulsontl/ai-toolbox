@@ -2449,6 +2449,7 @@ mod tests {
                 usage_query: None,
                 enabled: Some(true),
                 remark: None,
+                proxy: None,
             },
         )
         .expect("create custom channel")
@@ -2494,6 +2495,7 @@ mod tests {
                 usage_query: None,
                 enabled: None,
                 remark: None,
+                proxy: None,
             },
         )
         .expect("update custom channel models");
@@ -2536,6 +2538,7 @@ mod tests {
                 usage_query: None,
                 enabled: Some(enabled),
                 remark: None,
+                proxy: None,
             },
         )
         .expect("update custom channel");

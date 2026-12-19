@@ -30,6 +30,8 @@ use serde_json::{json, Map as JsonMap, Value};
 
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::db::SqliteDbState;
+use crate::http_client::{self, ProxyMode};
+use crate::settings::proxy_pool::{find_proxy_profile_by_id, ProxySelection};
 
 use super::bun_host::auth::{list_accounts, PluginAccountSummary};
 use super::bun_host::protocol::CapturedWireRequest;
@@ -673,32 +675,190 @@ pub async fn list_plugin_provider_rows(
 }
 
 /// The params the host's `providers` RPC takes. `proxies` is keyed by
-/// provider id and then by account key (`""` covers every account), so one
-/// entry per declared provider is enough.
+/// provider id and then by account key (`""` covers every account). Every
+/// installed / cached provider gets a channel-level value, and accounts with
+/// their own override get an account-keyed entry.
 pub async fn provider_listing_params(manager: &PluginManagerState) -> Result<Value, String> {
-    let proxy = manager.proxy_url().await?;
-    let mut proxies = JsonMap::new();
-    if !proxy.trim().is_empty() {
-        for record in super::store::list_installed_plugins(manager.db())? {
-            for provider in record.providers {
-                proxies
-                    .entry(provider)
-                    .or_insert_with(|| json!({ "": proxy }));
+    let db = manager.db();
+    let mut provider_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for record in super::store::list_installed_plugins(db)? {
+        for provider in record.providers {
+            let provider = provider.trim().to_string();
+            if !provider.is_empty() && seen.insert(provider.clone()) {
+                provider_ids.push(provider);
             }
         }
-        // A legacy package may not declare `magpie.providers`; the previous
-        // listing still knows the ids it exposed.
-        for row in manager.gateway().cached_provider_rows() {
-            proxies
-                .entry(row.id)
-                .or_insert_with(|| json!({ "": proxy }));
+    }
+    // A legacy package may not declare `magpie.providers`; the previous
+    // listing still knows the ids it exposed.
+    for row in manager.gateway().cached_provider_rows() {
+        let provider = row.id.trim().to_string();
+        if !provider.is_empty() && seen.insert(provider.clone()) {
+            provider_ids.push(provider);
         }
     }
+
+    let mut proxies = JsonMap::new();
+    for provider_id in &provider_ids {
+        let proxy = match resolve_plugin_proxy(manager, provider_id, "", None).await {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                log::warn!(
+                    "Skipping proxy for plugin provider '{provider_id}' in provider listing: {error}"
+                );
+                continue;
+            }
+        };
+        let mut entry = JsonMap::new();
+        entry.insert(String::new(), Value::String(proxy));
+        proxies.insert(provider_id.clone(), Value::Object(entry));
+    }
+
+    for meta in store::list_account_metas(db)? {
+        if meta.proxy.is_none() {
+            continue;
+        }
+        let provider_id = store::provider_id_for_meta(&meta).trim().to_string();
+        if provider_id.is_empty() || meta.id.trim().is_empty() {
+            continue;
+        }
+        let proxy = match resolve_plugin_proxy(manager, &provider_id, &meta.id, None).await {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                log::warn!(
+                    "Skipping proxy for plugin account '{}' of provider '{}' in provider listing: {error}",
+                    meta.id,
+                    provider_id
+                );
+                continue;
+            }
+        };
+        let entry = proxies
+            .entry(provider_id)
+            .or_insert_with(|| Value::Object(JsonMap::new()));
+        if let Some(object) = entry.as_object_mut() {
+            object.insert(meta.id.clone(), Value::String(proxy));
+        }
+    }
+
     if proxies.is_empty() {
         Ok(json!({}))
     } else {
         Ok(json!({ "proxies": proxies }))
     }
+}
+
+async fn resolve_plugin_selection_proxy(
+    db: &SqliteDbState,
+    selection: &ProxySelection,
+) -> Result<Option<String>, String> {
+    match selection.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "inherit" => Ok(None),
+        "system" => Ok(Some(
+            http_client::resolve_bun_proxy_url(ProxyMode::System, "").await?,
+        )),
+        "direct" => Ok(Some(String::new())),
+        "profile" => {
+            let proxy_id = selection
+                .proxy_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "Proxy selection mode 'profile' requires a proxy id".to_string())?;
+            let profile = find_proxy_profile_by_id(db, proxy_id)?;
+            match profile {
+                Some(profile) if profile.enabled => Ok(Some(
+                    http_client::resolve_bun_proxy_url(ProxyMode::Custom, &profile.to_url())
+                        .await?,
+                )),
+                _ => Err(format!(
+                    "Selected proxy profile '{proxy_id}' is disabled or not found"
+                )),
+            }
+        }
+        other => Err(format!("Invalid proxy selection mode '{other}'")),
+    }
+}
+
+async fn resolve_explicit_plugin_proxy(
+    db: &SqliteDbState,
+    explicit: &str,
+) -> Result<String, String> {
+    let lower = explicit.to_ascii_lowercase();
+    if lower == "direct" {
+        return Ok(String::new());
+    }
+    if lower == "system" {
+        return http_client::resolve_bun_proxy_url(ProxyMode::System, "").await;
+    }
+    if lower.starts_with("profile:") {
+        // `profile:` is ASCII, so slicing at byte 8 is always on a char boundary.
+        let proxy_id = explicit[8..].trim();
+        if proxy_id.is_empty() {
+            return Err("Proxy selection mode 'profile' requires a proxy id".to_string());
+        }
+        let profile = find_proxy_profile_by_id(db, proxy_id)?;
+        return match profile {
+            Some(profile) if profile.enabled => {
+                http_client::resolve_bun_proxy_url(ProxyMode::Custom, &profile.to_url()).await
+            }
+            _ => Err(format!(
+                "Selected proxy profile '{proxy_id}' is disabled or not found"
+            )),
+        };
+    }
+    http_client::resolve_bun_proxy_url(ProxyMode::Custom, explicit).await
+}
+
+/// Resolve the proxy URL the Bun host should use for one plugin provider call.
+///
+/// Precedence: an explicit caller override (`direct` / `system` /
+/// `profile:<id>` / raw URL), then the account-level override, then the
+/// channel-level provider proxy, then the app proxy when plugin settings follow
+/// it. SOCKS5 endpoints are exposed through the local HTTP bridge.
+pub async fn resolve_plugin_proxy(
+    manager: &PluginManagerState,
+    provider_id: &str,
+    account_key: &str,
+    explicit_override: Option<&str>,
+) -> Result<String, String> {
+    let db = manager.db();
+    let provider_id = provider_id.trim();
+    let account_key = account_key.trim();
+    if let Some(explicit) = explicit_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return resolve_explicit_plugin_proxy(db, explicit).await;
+    }
+    let settings = store::get_plugin_settings(db)?;
+    if !account_key.is_empty() {
+        let metas = store::list_account_metas(db)?;
+        if let Some(selection) = metas
+            .iter()
+            .find(|meta| {
+                meta.id == account_key
+                    && (meta.provider_id.trim().is_empty()
+                        || meta.provider_id.trim() == provider_id)
+            })
+            .and_then(|meta| meta.proxy.as_ref())
+        {
+            if let Some(resolved) = resolve_plugin_selection_proxy(db, selection).await? {
+                return Ok(resolved);
+            }
+        }
+    }
+    if let Some(selection) = settings.provider_proxies.get(provider_id) {
+        if let Some(resolved) = resolve_plugin_selection_proxy(db, selection).await? {
+            return Ok(resolved);
+        }
+    }
+    if settings.follow_app_proxy {
+        let (proxy_mode, proxy_url) = http_client::get_proxy_from_settings(db).await?;
+        return http_client::resolve_bun_proxy_url(proxy_mode, &proxy_url).await;
+    }
+    Ok(String::new())
 }
 
 /// The proxy a plugin host call should use: an explicit caller override wins,
@@ -873,7 +1033,7 @@ pub async fn resolve_plugin_provider_endpoint_for_account(
             || host.is_running().await
             || has_enabled_installed_plugin(manager, &row.spec);
         if should_load_options {
-            let proxy = manager.proxy_url().await.unwrap_or_default();
+            let proxy = resolve_plugin_proxy(manager, &row.id, &loader_account, None).await?;
             match host
                 .load_provider_options(json!({
                     "provider": row.id,
@@ -1297,6 +1457,8 @@ where
     let session = session_from_headers(headers);
 
     loop {
+        let resolved_proxy =
+            resolve_plugin_proxy(manager, &reference.provider_id, &account, proxy).await?;
         let mut params = json!({
             "provider": reference.provider_id,
             "account": account,
@@ -1306,7 +1468,7 @@ where
             "method": method,
             "headers": header_map_to_json(headers),
             "body": base64::engine::general_purpose::STANDARD.encode(body),
-            "proxy": proxy.unwrap_or(""),
+            "proxy": resolved_proxy,
         });
         if let Some(object) = params.as_object_mut() {
             if let Some(capture) = capture_request_json(capture.as_ref()) {
@@ -3105,5 +3267,337 @@ mod tests {
         .expect_err("disabled accounts are not signed in");
         assert!(error.contains("not signed in"), "{error}");
         assert!(!manager.host().is_running().await);
+    }
+
+    #[tokio::test]
+    async fn plugin_proxy_hierarchy_account_channel_global_and_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        let input = |name: &str, host: &str, port: u16| {
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: name.to_string(),
+                protocol: "http".to_string(),
+                host: host.to_string(),
+                port,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            }
+        };
+        let account_profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Account", "account.proxy.test", 1081),
+        )
+        .unwrap();
+        let channel_profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Channel", "channel.proxy.test", 1082),
+        )
+        .unwrap();
+        let global_profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Global", "global.proxy.test", 1083),
+        )
+        .unwrap();
+
+        // Global app proxy follows the active pool profile.
+        let mut app_settings =
+            crate::settings::store::load_settings_from_sqlite_state(&db).unwrap();
+        app_settings.proxy_mode = "custom".to_string();
+        app_settings.active_proxy_id = Some(global_profile.id.clone());
+        crate::settings::store::save_settings_to_sqlite_state(&db, &app_settings).unwrap();
+
+        store::set_provider_proxy(
+            &db,
+            "demo",
+            Some(ProxySelection::profile(channel_profile.id.clone())),
+        )
+        .unwrap();
+        store::set_account_proxy(
+            &db,
+            "demo",
+            "demo#2",
+            Some(ProxySelection::profile(account_profile.id.clone())),
+        )
+        .unwrap();
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![PluginProviderRow {
+                id: "demo".to_string(),
+                spec: "demo-plugin".to_string(),
+                ..PluginProviderRow::default()
+            }]);
+
+        // Channel-level resolution and account override.
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "", None).await.unwrap(),
+            "http://channel.proxy.test:1082"
+        );
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "demo", None).await.unwrap(),
+            "http://channel.proxy.test:1082"
+        );
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "demo#2", None)
+                .await
+                .unwrap(),
+            "http://account.proxy.test:1081"
+        );
+
+        // Provider listing exposes channel-level and account-level entries.
+        let params = provider_listing_params(&manager).await.unwrap();
+        assert_eq!(params["proxies"]["demo"][""], "http://channel.proxy.test:1082");
+        assert_eq!(
+            params["proxies"]["demo"]["demo#2"],
+            "http://account.proxy.test:1081"
+        );
+
+        // Clearing channel and account overrides falls back to the global proxy.
+        store::set_provider_proxy(&db, "demo", None).unwrap();
+        store::set_account_proxy(&db, "demo", "demo#2", None).unwrap();
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "demo#2", None)
+                .await
+                .unwrap(),
+            "http://global.proxy.test:1083"
+        );
+
+        // Explicit overrides win over the hierarchy.
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "demo#2", Some("direct"))
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_plugin_proxy(
+                &manager,
+                "demo",
+                "demo#2",
+                Some(&format!("profile:{}", account_profile.id))
+            )
+            .await
+            .unwrap(),
+            "http://account.proxy.test:1081"
+        );
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "demo#2", Some("http://raw.proxy.test:9999"))
+                .await
+                .unwrap(),
+            "http://raw.proxy.test:9999"
+        );
+
+        // Turning off follow-app-proxy stops inheriting the global proxy.
+        let mut plugin_settings = store::get_plugin_settings(&db).unwrap();
+        plugin_settings.follow_app_proxy = false;
+        store::save_plugin_settings(&db, &plugin_settings).unwrap();
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "demo#2", None)
+                .await
+                .unwrap(),
+            ""
+        );
+
+        // A disabled referenced profile is reported instead of silently bypassed.
+        store::set_account_proxy(
+            &db,
+            "demo",
+            "demo#2",
+            Some(ProxySelection::profile(account_profile.id.clone())),
+        )
+        .unwrap();
+        crate::settings::proxy_pool::toggle_proxy_profile(&db, &account_profile.id, false)
+            .unwrap();
+        let error = resolve_plugin_proxy(&manager, "demo", "demo#2", None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("disabled or not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn provider_listing_params_skips_failing_proxy_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        let input = |name: &str, host: &str, port: u16| {
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: name.to_string(),
+                protocol: "http".to_string(),
+                host: host.to_string(),
+                port,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            }
+        };
+        let good = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Good", "good.proxy.test", 8080),
+        )
+        .unwrap();
+        let disabled = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Disabled", "disabled.proxy.test", 8081),
+        )
+        .unwrap();
+        crate::settings::proxy_pool::toggle_proxy_profile(&db, &disabled.id, false).unwrap();
+        let deleted = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Deleted", "deleted.proxy.test", 8082),
+        )
+        .unwrap();
+        crate::settings::proxy_pool::delete_proxy_profile(&db, &deleted.id).unwrap();
+
+        store::set_provider_proxy(
+            &db,
+            "good",
+            Some(ProxySelection::profile(good.id.clone())),
+        )
+        .unwrap();
+        store::set_provider_proxy(
+            &db,
+            "disabled",
+            Some(ProxySelection::profile(disabled.id.clone())),
+        )
+        .unwrap();
+        store::set_provider_proxy(
+            &db,
+            "deleted",
+            Some(ProxySelection::profile(deleted.id.clone())),
+        )
+        .unwrap();
+        store::set_account_proxy(
+            &db,
+            "good",
+            "good#2",
+            Some(ProxySelection::profile(good.id.clone())),
+        )
+        .unwrap();
+        store::set_account_proxy(
+            &db,
+            "disabled",
+            "disabled#2",
+            Some(ProxySelection::profile(disabled.id.clone())),
+        )
+        .unwrap();
+        store::set_account_proxy(
+            &db,
+            "deleted",
+            "deleted#2",
+            Some(ProxySelection::profile(deleted.id.clone())),
+        )
+        .unwrap();
+
+        manager
+            .gateway()
+            .seed_provider_rows_for_test(vec![
+                PluginProviderRow {
+                    id: "good".to_string(),
+                    ..PluginProviderRow::default()
+                },
+                PluginProviderRow {
+                    id: "disabled".to_string(),
+                    ..PluginProviderRow::default()
+                },
+                PluginProviderRow {
+                    id: "deleted".to_string(),
+                    ..PluginProviderRow::default()
+                },
+            ]);
+
+        let params = provider_listing_params(&manager)
+            .await
+            .expect("provider listing params must tolerate a broken proxy entry");
+        assert_eq!(params["proxies"]["good"][""], "http://good.proxy.test:8080");
+        assert_eq!(
+            params["proxies"]["good"]["good#2"],
+            "http://good.proxy.test:8080"
+        );
+        assert!(params["proxies"].get("disabled").is_none(), "{params}");
+        assert!(params["proxies"].get("deleted").is_none(), "{params}");
+    }
+
+    #[tokio::test]
+    async fn account_proxy_meta_must_match_provider_when_declared() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().to_path_buf());
+        let input = |name: &str, host: &str, port: u16| {
+            crate::settings::proxy_pool::SaveProxyProfileInput {
+                id: None,
+                name: name.to_string(),
+                protocol: "http".to_string(),
+                host: host.to_string(),
+                port,
+                username: None,
+                password: None,
+                enabled: Some(true),
+            }
+        };
+        let other_profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Other", "other.proxy.test", 1080),
+        )
+        .unwrap();
+        let demo_profile = crate::settings::proxy_pool::save_proxy_profile(
+            &db,
+            input("Demo", "demo.proxy.test", 1081),
+        )
+        .unwrap();
+        store::set_provider_proxy(
+            &db,
+            "demo",
+            Some(ProxySelection::profile(demo_profile.id.clone())),
+        )
+        .unwrap();
+
+        store::upsert_account_meta(
+            &manager.db(),
+            &PluginAccountMetaRecord {
+                id: "shared-account".to_string(),
+                plugin_id: "other-plugin".to_string(),
+                provider_id: "other-provider".to_string(),
+                proxy: Some(ProxySelection::profile(other_profile.id.clone())),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+
+        // The same account key under another provider must not reuse this
+        // meta's proxy; it falls through to that provider's own selection.
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "shared-account", None)
+                .await
+                .unwrap(),
+            "http://demo.proxy.test:1081"
+        );
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "other-provider", "shared-account", None)
+                .await
+                .unwrap(),
+            "http://other.proxy.test:1080"
+        );
+
+        // A legacy meta with an empty provider_id still matches by account key.
+        store::upsert_account_meta(
+            &manager.db(),
+            &PluginAccountMetaRecord {
+                id: "legacy-account".to_string(),
+                plugin_id: "other-plugin".to_string(),
+                provider_id: String::new(),
+                proxy: Some(ProxySelection::profile(other_profile.id.clone())),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_plugin_proxy(&manager, "demo", "legacy-account", None)
+                .await
+                .unwrap(),
+            "http://other.proxy.test:1080"
+        );
     }
 }

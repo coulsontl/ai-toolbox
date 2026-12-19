@@ -41,6 +41,7 @@ pub mod linux_webview;
 #[cfg(feature = "desktop")]
 pub mod mini_browser;
 pub mod plugins;
+pub mod proxy_bridge;
 #[cfg(feature = "headless")]
 pub mod rpc;
 pub mod settings;
@@ -2498,6 +2499,14 @@ pub fn run() {
             linux_webview::get_linux_webview_rendering,
             linux_webview::set_linux_webview_rendering,
             settings::test_proxy_connection,
+            settings::list_proxy_profiles,
+            settings::save_proxy_profile,
+            settings::delete_proxy_profile,
+            settings::toggle_proxy_profile,
+            settings::test_proxy_profile,
+            settings::test_proxy_draft,
+            settings::save_proxy_test_url,
+            settings::get_proxy_profile_references,
             // Proxy Gateway
             coding::proxy_gateway::proxy_gateway_get_settings,
             coding::proxy_gateway::proxy_gateway_get_privacy_settings,

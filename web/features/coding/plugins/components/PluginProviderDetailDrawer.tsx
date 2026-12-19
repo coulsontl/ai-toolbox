@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Drawer, Dropdown, Input, Select, Spin, Switch, Tooltip } from 'antd';
+import { App, Drawer, Dropdown, Input, Popover, Select, Spin, Switch, Tooltip } from 'antd';
 import {
   Brain,
   CalendarCheck,
@@ -13,6 +13,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  Network,
   Play,
   PlugZap,
   Puzzle,
@@ -47,9 +48,11 @@ import {
   getPluginAccountUsage,
   reorderPluginAccounts,
   setPluginAccountEnabled,
+  setPluginAccountProxy,
   setPluginProviderAccountStrategy,
   setPluginProviderAutoCheckin,
   setPluginProviderOption,
+  setPluginProviderProxy,
   setPluginProviderTags,
   signOutPluginAccount,
   type ChannelScheduleStrategy,
@@ -59,10 +62,16 @@ import {
   type PluginProviderOptionDeclaration,
   type PluginProviderRow,
   type PluginUsage,
+  type ProxySelection,
   type RegisteredPluginAction,
   type RegisteredPluginPanel,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
+import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
+import {
+  formatProxySelectionBadge,
+  type ProxySelectionBadgeLabels,
+} from '@/features/settings/utils/proxyPoolHelpers';
 import {
   CHANNEL_SCHEDULE_STRATEGIES,
   normalizeChannelTags,
@@ -87,11 +96,34 @@ import {
 } from '../utils/pluginFormatters';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import AddPluginToCliModal from './AddPluginToCliModal';
+import ChannelProxySelect from './ChannelProxySelect';
 import ChannelTagsInput from './ChannelTagsInput';
 import PluginIcon from './PluginIcon';
 import PluginLoginModal from './PluginLoginModal';
 import PluginPanelSlot from './PluginPanelSlot';
 import styles from './PluginAccountsView.module.less';
+
+const normalizeProxySelection = (
+  selection: ProxySelection | null | undefined,
+): ProxySelection => {
+  if (!selection || selection.mode === 'inherit') {
+    return { mode: 'inherit', proxyId: null };
+  }
+  if (selection.mode === 'profile') {
+    return { mode: 'profile', proxyId: selection.proxyId ?? null };
+  }
+  return { mode: selection.mode, proxyId: null };
+};
+
+const sameProxySelection = (
+  left: ProxySelection | null | undefined,
+  right: ProxySelection | null | undefined,
+): boolean => {
+  const normalizedLeft = normalizeProxySelection(left);
+  const normalizedRight = normalizeProxySelection(right);
+  return normalizedLeft.mode === normalizedRight.mode
+    && (normalizedLeft.proxyId ?? null) === (normalizedRight.proxyId ?? null);
+};
 
 interface PluginProviderDetailDrawerProps {
   open: boolean;
@@ -114,6 +146,8 @@ interface PluginProviderDetailDrawerProps {
   onDataChanged: () => Promise<void>;
   /** Re-read accounts after a sign-out or an enable toggle. */
   onAccountsChanged: () => void | Promise<void>;
+  /** Unified post-sign-in refresh; falls back to accounts + shared data. */
+  onAccountSignedIn?: () => void;
   /** Re-read plugin providers after a model refresh. */
   onProvidersChanged: () => void | Promise<void>;
   /** Patch the parent's provider row after a channel-level switch. */
@@ -125,6 +159,14 @@ interface PluginProviderDetailDrawerProps {
   ) => void;
   /** Patch the parent's provider row after its tags change. */
   onProviderTagsChanged?: (providerId: string, tags: string[]) => void;
+  /** Patch the parent's provider row after its channel proxy changes. */
+  onProviderProxyChanged?: (providerId: string, proxy: ProxySelection | null) => void;
+  /** Patch one account row after its proxy override changes. */
+  onAccountProxyChanged?: (
+    providerId: string,
+    account: string,
+    proxy: ProxySelection | null,
+  ) => void;
   /** Replace one provider's account slice after a drag reorder. */
   onAccountsReordered?: (providerId: string, nextAccounts: PluginAccountSummary[]) => void;
   onClose: () => void;
@@ -206,10 +248,13 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   onOpenModelTest,
   onDataChanged,
   onAccountsChanged,
+  onAccountSignedIn,
   onProvidersChanged,
   onProviderAutoCheckinChanged,
   onProviderAccountStrategyChanged,
   onProviderTagsChanged,
+  onProviderProxyChanged,
+  onAccountProxyChanged,
   onAccountsReordered,
   onClose,
   usageRefreshNonce,
@@ -229,6 +274,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   const [accountBusyKey, setAccountBusyKey] = React.useState<string | null>(null);
   const [providerAutoCheckinBusy, setProviderAutoCheckinBusy] = React.useState(false);
   const [providerTagsBusy, setProviderTagsBusy] = React.useState(false);
+  const [providerProxyBusy, setProviderProxyBusy] = React.useState(false);
+  const [accountProxyBusyKey, setAccountProxyBusyKey] = React.useState<string | null>(null);
+  const [accountProxyOpenKey, setAccountProxyOpenKey] = React.useState<string | null>(null);
   const [loginProvider, setLoginProvider] = React.useState<PluginProviderRow | null>(null);
   const [addToCliOpen, setAddToCliOpen] = React.useState(false);
   const [providerOptionValues, setProviderOptionValues] = React.useState<
@@ -249,6 +297,21 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     if (!provider) return [];
     return accounts.filter((account) => account.provider === provider.id);
   }, [accounts, provider]);
+
+  const {
+    profiles: proxyProfiles,
+    loading: proxyProfilesLoading,
+    loadFailed: proxyProfilesLoadFailed,
+  } = useProxyProfiles(open && Boolean(provider));
+
+  const accountProxyBadgeLabels = React.useMemo<ProxySelectionBadgeLabels>(() => ({
+    inherit: t('plugins.channelProxy.inheritBadgeChannel'),
+    system: t('plugins.channelProxy.modeSystem'),
+    direct: t('plugins.channelProxy.modeDirect'),
+    profile: t('plugins.accounts.proxy.badgeProfile'),
+    profileDisabled: t('plugins.accounts.proxy.badgeProfileDisabled'),
+    profileMissing: t('plugins.accounts.proxy.badgeProfileMissing'),
+  }), [t]);
 
   const providerTags = React.useMemo(
     () => normalizeChannelTags(provider?.tags),
@@ -291,6 +354,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
     setAccountStrategyOverride(null);
     setAccountStrategyBusy(false);
     setProviderTagsBusy(false);
+    setProviderProxyBusy(false);
+    setAccountProxyBusyKey(null);
+    setAccountProxyOpenKey(null);
     setReorderingAccounts(false);
   }, [provider?.id]);
 
@@ -445,6 +511,11 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
       return next;
     });
     setUsageBusy(false);
+    if (results.some((result) => result.usage)) {
+      // Usage snapshots are persisted by the backend; re-read accounts so the
+      // main table's "balance / quota" column reflects the fresh numbers.
+      void onAccountsChanged();
+    }
     if (!silent) {
       const failed = results.filter((result) => result.error).length;
       if (failed > 0) {
@@ -453,7 +524,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
         message.success(t('plugins.accounts.usageRefreshed'));
       }
     }
-  }, [message, provider, providerAccounts, t]);
+  }, [message, onAccountsChanged, provider, providerAccounts, t]);
 
   React.useEffect(() => {
     if (!open || !provider?.usage) {
@@ -551,6 +622,7 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
           ...current,
           [account.account]: result.usage as PluginUsage,
         }));
+        void onAccountsChanged();
       }
       if (result.refused) {
         message.warning(t('plugins.accounts.checkRefused', { reason: result.refused }));
@@ -641,6 +713,65 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
       );
     } finally {
       setProviderTagsBusy(false);
+    }
+  };
+
+  const handleProviderProxyChange = async (nextProxy: ProxySelection) => {
+    if (!provider || providerProxyBusy) {
+      return;
+    }
+    const previousProxy = provider.proxy ?? null;
+    if (sameProxySelection(previousProxy, nextProxy)) {
+      return;
+    }
+    const providerId = provider.id;
+    setProviderProxyBusy(true);
+    onProviderProxyChanged?.(providerId, nextProxy);
+    invalidatePluginProvidersCache();
+    try {
+      await setPluginProviderProxy(providerId, nextProxy);
+      invalidatePluginProvidersCache();
+      const normalizedNext = nextProxy.mode === 'inherit' ? null : nextProxy;
+      onProviderProxyChanged?.(providerId, normalizedNext);
+      message.success(t('plugins.accounts.proxy.saved'));
+    } catch (error) {
+      onProviderProxyChanged?.(providerId, previousProxy);
+      message.error(
+        t('plugins.accounts.proxy.saveFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setProviderProxyBusy(false);
+    }
+  };
+
+  const handleAccountProxyChange = async (
+    account: PluginAccountSummary,
+    nextProxy: ProxySelection,
+  ) => {
+    if (!provider || accountProxyBusyKey) {
+      return;
+    }
+    const previousProxy = account.proxy ?? null;
+    if (sameProxySelection(previousProxy, nextProxy)) {
+      return;
+    }
+    const providerId = provider.id;
+    const accountKey = account.account;
+    setAccountProxyBusyKey(accountKey);
+    onAccountProxyChanged?.(providerId, accountKey, nextProxy);
+    try {
+      await setPluginAccountProxy(providerId, accountKey, nextProxy);
+      const normalizedNext = nextProxy.mode === 'inherit' ? null : nextProxy;
+      onAccountProxyChanged?.(providerId, accountKey, normalizedNext);
+      message.success(t('plugins.accounts.proxy.saved'));
+      await onAccountsChanged();
+    } catch (error) {
+      onAccountProxyChanged?.(providerId, accountKey, previousProxy);
+      message.error(
+        t('plugins.accounts.proxy.saveFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setAccountProxyBusyKey(null);
     }
   };
 
@@ -1046,6 +1177,24 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
             />
           </div>
 
+          <div className={styles.providerTagsRow}>
+            <span className={styles.providerTagsLabel}>
+              <Network size={13} aria-hidden="true" />
+              <span>{t('plugins.accounts.proxy.channelLabel')}</span>
+            </span>
+            <div className={styles.providerTagsInput}>
+              <ChannelProxySelect
+                context="plugin-channel"
+                value={provider.proxy ?? null}
+                onChange={(nextProxy) => void handleProviderProxyChange(nextProxy)}
+                disabled={providerProxyBusy}
+                profiles={proxyProfiles}
+                profilesLoading={proxyProfilesLoading}
+                profilesLoadFailed={proxyProfilesLoadFailed}
+              />
+            </div>
+          </div>
+
           <section className={styles.section}>
             <div className={styles.sectionHeader}>
               <h3>{t('plugins.accounts.accountsTitle')}</h3>
@@ -1114,6 +1263,19 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                     ? formatDateTime(usage.until, i18n.language)
                     : '';
                   const accountBusy = accountBusyKey === account.account;
+                  const accountProxySelection = account.proxy ?? null;
+                  const hasAccountProxyOverride = Boolean(
+                    accountProxySelection && accountProxySelection.mode !== 'inherit',
+                  );
+                  const accountProxyBadge = hasAccountProxyOverride
+                    ? formatProxySelectionBadge(
+                      accountProxySelection,
+                      proxyProfiles,
+                      accountProxyBadgeLabels,
+                    )
+                    : '';
+                  const accountProxyOpen = accountProxyOpenKey === account.account;
+                  const accountProxyBusy = accountProxyBusyKey === account.account;
                   const lastCheckinTime = account.lastCheckinAt
                     ? formatDateTime(account.lastCheckinAt, i18n.language)
                     : '';
@@ -1209,6 +1371,69 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                           </Tooltip>
                           <span className={styles.controlsDivider} aria-hidden="true" />
                           <div className={styles.iconActions}>
+                            <Popover
+                              trigger="click"
+                              placement="bottomRight"
+                              arrow={false}
+                              open={accountProxyOpen}
+                              onOpenChange={(nextOpen) => {
+                                setAccountProxyOpenKey((current) => {
+                                  if (nextOpen) {
+                                    return account.account;
+                                  }
+                                  return current === account.account ? null : current;
+                                });
+                              }}
+                              content={(
+                                <div className={styles.accountProxyPopover}>
+                                  <span className={styles.accountProxyPopoverTitle}>
+                                    {t('plugins.accounts.proxy.accountPopoverTitle')}
+                                  </span>
+                                  <ChannelProxySelect
+                                    context="plugin-account"
+                                    value={accountProxySelection}
+                                    onChange={(nextProxy) =>
+                                      void handleAccountProxyChange(account, nextProxy)}
+                                    disabled={Boolean(accountProxyBusyKey)}
+                                    profiles={proxyProfiles}
+                                    profilesLoading={proxyProfilesLoading}
+                                    profilesLoadFailed={proxyProfilesLoadFailed}
+                                  />
+                                  <span className={styles.accountProxyPopoverHint}>
+                                    {t('plugins.accounts.proxy.accountPopoverHint')}
+                                  </span>
+                                </div>
+                              )}
+                            >
+                              <button
+                                type="button"
+                                className={`${styles.accountProxyButton} ${
+                                  hasAccountProxyOverride
+                                    ? styles.accountProxyButtonActive
+                                    : ''
+                                }`}
+                                aria-label={t('plugins.accounts.proxy.accountButtonAria')}
+                                aria-pressed={hasAccountProxyOverride}
+                                title={hasAccountProxyOverride
+                                  ? accountProxyBadge
+                                  : t('plugins.accounts.proxy.accountButtonAria')}
+                              >
+                                {accountProxyBusy ? (
+                                  <Loader2
+                                    size={13}
+                                    className={styles.spin}
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Network size={13} aria-hidden="true" />
+                                )}
+                                {accountProxyBadge ? (
+                                  <span className={styles.accountProxyBadge}>
+                                    {accountProxyBadge}
+                                  </span>
+                                ) : null}
+                              </button>
+                            </Popover>
                             <Tooltip title={t('plugins.accounts.check')}>
                               <button
                                 type="button"
@@ -1624,9 +1849,16 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
         onClose={() => setLoginProvider(null)}
         onSignedIn={() => {
           setLoginProvider(null);
-          void onAccountsChanged();
-          void onDataChanged();
+          if (onAccountSignedIn) {
+            onAccountSignedIn();
+          } else {
+            void onAccountsChanged();
+            void onDataChanged();
+          }
         }}
+        proxyProfiles={proxyProfiles}
+        proxyProfilesLoading={proxyProfilesLoading}
+        proxyProfilesLoadFailed={proxyProfilesLoadFailed}
       />
       <AddPluginToCliModal
         open={addToCliOpen}

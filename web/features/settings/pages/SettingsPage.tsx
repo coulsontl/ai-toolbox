@@ -11,23 +11,13 @@ const SettingsPage: React.FC = () => {
   const requestedSection = searchParams.get('section');
   const activeSection: SettingsSection = isSettingsSection(requestedSection)
     ? requestedSection
-    : requestedSection === 'network'
-      ? 'data'
-      : 'general';
+    : 'general';
 
   // The gateway settings used to live at `/settings?section=gateway`; keep the
   // old link working so bookmarks and in-app shortcuts do not go stale.
   React.useEffect(() => {
     if (requestedSection === 'gateway') {
       navigate('/gateway/settings', { replace: true });
-    }
-  }, [navigate, requestedSection]);
-
-  // Network proxy settings moved into the "Data & Backup" card; keep the old
-  // `?section=network` link working by redirecting it to the data section.
-  React.useEffect(() => {
-    if (requestedSection === 'network') {
-      navigate('/settings?section=data', { replace: true });
     }
   }, [navigate, requestedSection]);
 

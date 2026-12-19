@@ -20,6 +20,7 @@ use crate::coding::proxy_gateway::self_loop;
 use crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state;
 use crate::db::SqliteDbState;
 use crate::http_client::{self, ProxyMode};
+use crate::settings::proxy_pool::ProxySelection;
 
 pub const MAX_USAGE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TEST_RAW_RESPONSE_BYTES: usize = 16 * 1024;
@@ -190,7 +191,16 @@ impl UsageHttpClient {
     /// Build a client from the application proxy settings and refuse requests
     /// aimed at the configured local proxy gateway.
     pub async fn from_db(db: &SqliteDbState) -> Result<Self, String> {
-        let (proxy_mode, proxy_url) = http_client::get_proxy_from_settings(db).await?;
+        Self::from_db_with_selection(db, None).await
+    }
+
+    /// Build a client honoring a channel-level proxy selection override.
+    pub async fn from_db_with_selection(
+        db: &SqliteDbState,
+        selection: Option<&ProxySelection>,
+    ) -> Result<Self, String> {
+        let (proxy_mode, proxy_url) =
+            http_client::resolve_proxy_selection(db, selection, None).await?;
         let client = build_usage_http_client(proxy_mode, &proxy_url)?;
         let gateway_addrs = load_settings_from_sqlite_state(db)
             .map(|settings| self_loop::gateway_addrs_from_status_and_settings(None, Some(&settings)))?;

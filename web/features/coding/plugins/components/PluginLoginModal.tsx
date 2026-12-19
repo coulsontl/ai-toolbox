@@ -27,9 +27,15 @@ import {
   type PluginLoginPrompt,
   type PluginProviderMethod,
   type PluginProviderRow,
+  type ProxyProfile,
+  type ProxySelection,
 } from '@/services';
+import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
+import { encodeLoginProxyOverride } from '@/features/settings/utils/proxyPoolHelpers';
 import { formatPluginError, pickLocalizedText } from '../utils/pluginFormatters';
+import { hasAuthorizationUrl, isSelectPromptMissing } from '../utils/pluginLoginHelpers';
 import OAuthCallbackPasteHelper from '@/features/auth/OAuthCallbackPasteHelper';
+import ChannelProxySelect from './ChannelProxySelect';
 import styles from './PluginModals.module.less';
 
 type LoginMode = 'methods' | 'prompt' | 'oauth' | 'apikey' | 'import';
@@ -39,6 +45,10 @@ interface PluginLoginModalProps {
   provider: PluginProviderRow | null;
   onClose: () => void;
   onSignedIn: () => void;
+  /** Shared proxy profiles from a parent drawer; omit to self-load. */
+  proxyProfiles?: ProxyProfile[];
+  proxyProfilesLoading?: boolean;
+  proxyProfilesLoadFailed?: boolean;
 }
 
 const MAX_IMPORT_FILES = 20;
@@ -49,9 +59,21 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
   provider,
   onClose,
   onSignedIn,
+  proxyProfiles,
+  proxyProfilesLoading,
+  proxyProfilesLoadFailed,
 }) => {
   const { t, i18n } = useTranslation();
   const { message } = App.useApp();
+  const shouldSelfLoadProxyProfiles = proxyProfiles === undefined;
+  const {
+    profiles: loadedProxyProfiles,
+    loading: hookProxyProfilesLoading,
+    loadFailed: hookProxyProfilesLoadFailed,
+  } = useProxyProfiles(open && shouldSelfLoadProxyProfiles);
+  const resolvedProxyProfiles = proxyProfiles ?? loadedProxyProfiles;
+  const resolvedProxyProfilesLoading = proxyProfilesLoading ?? hookProxyProfilesLoading;
+  const resolvedProxyProfilesLoadFailed = proxyProfilesLoadFailed ?? hookProxyProfilesLoadFailed;
 
   const [mode, setMode] = React.useState<LoginMode>('methods');
   const [methodIndex, setMethodIndex] = React.useState<number | null>(null);
@@ -66,8 +88,13 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
   const [importResults, setImportResults] = React.useState<PluginImportResult[]>([]);
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [proxySelection, setProxySelection] = React.useState<ProxySelection>({ mode: 'inherit' });
+  const importCommittedRef = React.useRef(false);
 
   React.useEffect(() => {
+    // Reset on every open/provider change (including close) so a committed
+    // import can never leak into the next login session.
+    importCommittedRef.current = false;
     if (!open) return;
     setMode('methods');
     setMethodIndex(null);
@@ -82,6 +109,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
     setImportResults([]);
     setSubmitting(false);
     setError(null);
+    setProxySelection({ mode: 'inherit' });
   }, [open, provider?.id]);
 
   const methodLabel = (method: PluginProviderMethod | undefined) => {
@@ -92,6 +120,8 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
   const currentMethod = methodIndex == null
     ? undefined
     : provider?.methods[methodIndex];
+  const providerDisplayName = provider?.name?.trim() || provider?.id || '';
+  const proxyOverride = encodeLoginProxyOverride(proxySelection);
 
   const resetToMethods = () => {
     setMode('methods');
@@ -112,12 +142,33 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
     if (submitting || waitingForCallback) {
       void cancelPluginLogin().catch(() => undefined);
     }
+    // Importing writes accounts on the backend immediately; closing via the ×
+    // button, mask or "back" after a successful import must still refresh the
+    // parent, exactly once.
+    if (importCommittedRef.current) {
+      importCommittedRef.current = false;
+      onSignedIn();
+    }
     onClose();
   };
 
-  const finishLogin = () => {
-    message.success(t('plugins.loginModal.loginSuccess'));
+  const handleImportDone = () => {
+    importCommittedRef.current = false;
     onSignedIn();
+  };
+
+  const finishLogin = () => {
+    message.success(
+      providerDisplayName
+        ? t('plugins.loginModal.loginSuccessWithProvider', { provider: providerDisplayName })
+        : t('plugins.loginModal.loginSuccess'),
+    );
+    onSignedIn();
+  };
+
+  const reportLoginFailure = (reason: string) => {
+    setError(reason);
+    message.error(t('plugins.loginModal.loginFailed', { error: reason }));
   };
 
   const runApiKey = async (
@@ -136,15 +187,15 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
         currentInputs,
         keyless ? null : key || null,
         null,
-        null,
+        proxyOverride,
       );
       if (completion.ok) {
         finishLogin();
       } else {
-        setError(completion.error ?? t('plugins.loginModal.loginFailedNoReason'));
+        reportLoginFailure(completion.error ?? t('plugins.loginModal.loginFailedNoReason'));
       }
     } catch (loginError) {
-      setError(formatPluginError(loginError));
+      reportLoginFailure(formatPluginError(loginError));
     } finally {
       setSubmitting(false);
     }
@@ -163,16 +214,16 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
         String(index),
         currentInputs,
         null,
-        null,
+        proxyOverride,
       );
       if (!result.ok) {
-        setError(result.error ?? t('plugins.loginModal.oauthUnsupported'));
+        reportLoginFailure(result.error ?? t('plugins.loginModal.oauthUnsupported'));
         return;
       }
       setOauthState(result);
       if (result.method !== 'code') {
         if (!result.session) {
-          setError(t('plugins.loginModal.oauthUnsupported'));
+          reportLoginFailure(t('plugins.loginModal.oauthUnsupported'));
           return;
         }
         setWaitingForCallback(true);
@@ -180,11 +231,11 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
         if (completion.ok) {
           finishLogin();
         } else {
-          setError(completion.error ?? t('plugins.loginModal.loginFailedNoReason'));
+          reportLoginFailure(completion.error ?? t('plugins.loginModal.loginFailedNoReason'));
         }
       }
     } catch (loginError) {
-      setError(formatPluginError(loginError));
+      reportLoginFailure(formatPluginError(loginError));
     } finally {
       setWaitingForCallback(false);
       setSubmitting(false);
@@ -220,7 +271,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
       }
       await runApiKey(index, currentInputs, '', method?.keyless === true);
     } catch (promptError) {
-      setError(formatPluginError(promptError));
+      reportLoginFailure(formatPluginError(promptError));
       setSubmitting(false);
     }
   };
@@ -242,7 +293,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
 
   const handlePromptContinue = async () => {
     if (!provider || methodIndex == null || !prompt) return;
-    if (!promptValue.trim()) {
+    if (isSelectPromptMissing(prompt.type, promptValue)) {
       setValidationError(t('plugins.loginModal.promptRequired'));
       return;
     }
@@ -264,7 +315,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
       setInputs(nextInputs);
       await advancePrompt(methodIndex, nextInputs);
     } catch (promptError) {
-      setError(formatPluginError(promptError));
+      reportLoginFailure(formatPluginError(promptError));
     } finally {
       setSubmitting(false);
     }
@@ -272,7 +323,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
 
   const handleOAuthCode = async () => {
     if (!oauthState?.session) {
-      setError(t('plugins.loginModal.oauthUnsupported'));
+      reportLoginFailure(t('plugins.loginModal.oauthUnsupported'));
       return;
     }
     if (!oauthCode.trim()) {
@@ -286,10 +337,10 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
       if (completion.ok) {
         finishLogin();
       } else {
-        setError(completion.error ?? t('plugins.loginModal.loginFailedNoReason'));
+        reportLoginFailure(completion.error ?? t('plugins.loginModal.loginFailedNoReason'));
       }
     } catch (callbackError) {
-      setError(formatPluginError(callbackError));
+      reportLoginFailure(formatPluginError(callbackError));
     } finally {
       setSubmitting(false);
     }
@@ -317,7 +368,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
         filters: [{ name: 'Account files', extensions: ['json', 'txt'] }],
       });
     } catch (dialogError) {
-      setError(formatPluginError(dialogError));
+      reportLoginFailure(formatPluginError(dialogError));
       return;
     }
     const files = typeof selection === 'string'
@@ -336,22 +387,46 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
         const text = await readTextFile(file);
         if (!text.trim()) continue;
         if (new TextEncoder().encode(text).length > MAX_IMPORT_BYTES) {
-          setError(t('plugins.loginModal.importTooLarge', { file }));
+          reportLoginFailure(t('plugins.loginModal.importTooLarge', { file }));
           return;
         }
         texts.push(text);
       }
       if (texts.length === 0) {
-        setError(t('plugins.loginModal.importEmpty'));
+        reportLoginFailure(t('plugins.loginModal.importEmpty'));
         return;
       }
-      const response = await loginPluginImportFiles(provider.id, texts);
+      const response = await loginPluginImportFiles(provider.id, texts, proxyOverride);
       setImportResults(response.results);
       if (response.results.length === 0) {
-        setError(t('plugins.loginModal.importNoResults'));
+        reportLoginFailure(t('plugins.loginModal.importNoResults'));
+        return;
+      }
+      const added = response.results.filter((result) => result.status === 'added').length;
+      const updated = response.results.filter((result) => result.status === 'updated').length;
+      const failed = response.results.filter((result) => result.status === 'failed').length;
+      if (added + updated > 0) {
+        // Accounts are persisted by the backend immediately; remember that a
+        // parent refresh is owed even if the user backs out before clicking Done.
+        importCommittedRef.current = true;
+      }
+      const summary = providerDisplayName
+        ? t('plugins.loginModal.importToastSummary', {
+          provider: providerDisplayName,
+          added,
+          updated,
+          failed,
+        })
+        : t('plugins.loginModal.importToastSummaryNoProvider', { added, updated, failed });
+      if (failed === 0) {
+        message.success(summary);
+      } else if (added + updated > 0) {
+        message.warning(summary);
+      } else {
+        message.error(summary);
       }
     } catch (importError) {
-      setError(formatPluginError(importError));
+      reportLoginFailure(formatPluginError(importError));
     } finally {
       setSubmitting(false);
     }
@@ -456,6 +531,21 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
                 {t('plugins.loginModal.noMethods')}
               </div>
             ) : null}
+            <div className={styles.formFieldRow}>
+              <span className={styles.formLabel}>{t('plugins.loginModal.proxyLabel')}</span>
+              <div className={styles.formControl}>
+                <ChannelProxySelect
+                  context="login"
+                  value={proxySelection}
+                  onChange={setProxySelection}
+                  disabled={submitting}
+                  profiles={resolvedProxyProfiles}
+                  profilesLoading={resolvedProxyProfilesLoading}
+                  profilesLoadFailed={resolvedProxyProfilesLoadFailed}
+                />
+              </div>
+            </div>
+            <p className={styles.sectionHint}>{t('plugins.loginModal.proxyHint')}</p>
             <div className={styles.footerActions}>
               <button type="button" className={styles.actionButton} onClick={handleClose}>
                 {t('common.cancel')}
@@ -613,7 +703,11 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
                 ) : waitingForCallback ? (
                   <div className={styles.waitingRow}>
                     <Spin size="small" />
-                    <span>{t('plugins.loginModal.waiting')}</span>
+                    <span>
+                      {hasAuthorizationUrl(oauthState.url)
+                        ? t('plugins.loginModal.waiting')
+                        : t('plugins.loginModal.completing')}
+                    </span>
                   </div>
                 ) : null}
               </>
@@ -728,7 +822,7 @@ const PluginLoginModal: React.FC<PluginLoginModalProps> = ({
                   <button
                     type="button"
                     className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-                    onClick={onSignedIn}
+                    onClick={handleImportDone}
                   >
                     {t('plugins.loginModal.done')}
                   </button>

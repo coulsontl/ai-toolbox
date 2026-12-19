@@ -49,6 +49,7 @@ pub fn from_db_value(value: Value) -> AppSettings {
         keep_computer_awake: get_bool(&value, "keep_computer_awake", false),
         proxy_mode: get_proxy_mode(&value),
         proxy_url: get_str(&value, "proxy_url", ""),
+        active_proxy_id: get_opt_str(&value, "active_proxy_id"),
         theme: get_str(&value, "theme", "system"),
         auto_backup_enabled: get_bool(&value, "auto_backup_enabled", false),
         auto_backup_interval_days: get_u32(&value, "auto_backup_interval_days", 7),

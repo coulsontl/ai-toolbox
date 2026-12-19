@@ -7,6 +7,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
+import type { ProxySelection } from './proxyPoolApi';
 
 /** The virtual plugin provider the model router is registered under. */
 export const MODEL_ROUTER_PROVIDER_ID = 'model-router';
@@ -698,6 +699,8 @@ export interface PluginAccountSummary {
   quota?: PluginUsage | null;
   /** Timestamp when `quota` was last persisted. */
   quotaUpdatedAt?: string | null;
+  /** Per-account proxy override; missing/inherit falls back to the provider/global proxy. */
+  proxy?: ProxySelection | null;
 }
 
 export interface PluginAccountMetaRecord {
@@ -813,6 +816,8 @@ export interface PluginProviderRow {
   autoCheckin?: boolean;
   /** How the gateway chooses among this provider's accounts. */
   accountStrategy?: ChannelScheduleStrategy;
+  /** Channel-level proxy override; missing/inherit falls back to the global proxy. */
+  proxy?: ProxySelection | null;
   signedIn: boolean;
   authType: string;
   accountId: string;
@@ -1728,6 +1733,21 @@ export const setPluginProviderTags = (
 ): Promise<string[]> =>
   invoke<string[]>('plugins_set_provider_tags', { providerId, tags });
 
+/** Persist the channel-level proxy override; `null` restores inheritance. */
+export const setPluginProviderProxy = (
+  providerId: string,
+  proxy: ProxySelection | null,
+): Promise<void> =>
+  invoke<void>('plugins_set_provider_proxy', { providerId, proxy });
+
+/** Persist one account's proxy override; `null` restores channel/global inheritance. */
+export const setPluginAccountProxy = (
+  providerId: string,
+  account: string,
+  proxy: ProxySelection | null,
+): Promise<void> =>
+  invoke<void>('plugins_set_account_proxy', { providerId, account, proxy });
+
 /** Patch tags on several channels in one call. */
 export interface BulkManageChannelTagsInput {
   channelIds: string[];
@@ -2011,6 +2031,8 @@ export interface CustomChannelView {
   remark: string;
   /** Free-form channel tags used for filtering and downstream search. */
   tags: string[];
+  /** Channel-level proxy override; missing/inherit falls back to the global proxy. */
+  proxy?: ProxySelection | null;
   /** Sanitized usage-query config; absent when the channel has none. */
   usageQuery?: CustomChannelUsageQueryView | null;
   referencedRouteCount: number;
@@ -2224,6 +2246,8 @@ export interface CustomChannelCreateInput {
   autoSyncModels?: boolean;
   /** Persisted auto-sync regex filter. */
   autoSyncModelPattern?: string;
+  /** Channel-level proxy override; inherit falls back to the global proxy. */
+  proxy?: ProxySelection | null;
 }
 
 export interface CustomChannelUpdateInput {
@@ -2246,6 +2270,8 @@ export interface CustomChannelUpdateInput {
   modelProtocols?: CustomChannelModelProtocol[];
   autoSyncModels?: boolean;
   autoSyncModelPattern?: string;
+  /** Channel-level proxy override; inherit falls back to the global proxy. */
+  proxy?: ProxySelection | null;
 }
 
 export interface DeleteCustomChannelResult {

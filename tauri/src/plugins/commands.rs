@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::host::{AppHandle, Emitter, Manager, State};
 
 use crate::db::SqliteDbState;
+use crate::settings::proxy_pool::ProxySelection;
 
 use super::bun_host::auth::{self, PluginAccountSummary};
 use super::bun_host::{BunHostStatus, RuntimeLogEntry};
@@ -93,6 +94,7 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
     let settings = store::get_plugin_settings(db)?;
     let strategies = settings.provider_account_strategy;
     let provider_tags = settings.provider_tags;
+    let provider_proxies = settings.provider_proxies;
     let Some(rows) = listing.as_array() else {
         return Ok(listing);
     };
@@ -126,6 +128,11 @@ fn attach_provider_settings(db: &SqliteDbState, listing: Value) -> Result<Value,
                     "tags".to_string(),
                     Value::Array(tags.into_iter().map(Value::String).collect()),
                 );
+                let proxy = provider_proxies
+                    .get(&provider_id)
+                    .and_then(|selection| serde_json::to_value(selection).ok())
+                    .unwrap_or(Value::Null);
+                object.insert("proxy".to_string(), proxy);
             }
             row
         })
@@ -2009,6 +2016,14 @@ pub async fn plugins_login_authorize(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
+    let account_key = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider.as_str());
+    let resolved_proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+            .await?;
     manager
         .host()
         .authorize(json!({
@@ -2016,7 +2031,7 @@ pub async fn plugins_login_authorize(
             "method": method,
             "inputs": inputs.unwrap_or_else(empty_json_object),
             "account": account,
-            "proxy": proxy,
+            "proxy": resolved_proxy,
         }))
         .await
 }
@@ -2047,6 +2062,14 @@ pub async fn plugins_login_api_key(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
+    let account_key = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider.as_str());
+    let resolved_proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+            .await?;
     let result = manager
         .host()
         .api_key(json!({
@@ -2055,7 +2078,7 @@ pub async fn plugins_login_api_key(
             "inputs": inputs.unwrap_or_else(empty_json_object),
             "key": key,
             "account": account,
-            "proxy": proxy,
+            "proxy": resolved_proxy,
         }))
         .await?;
     manager.gateway().clear_provider_cache();
@@ -2070,9 +2093,11 @@ pub async fn plugins_login_import_files(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
+    let resolved_proxy =
+        gateway_bridge::resolve_plugin_proxy(&manager, &provider, "", proxy.as_deref()).await?;
     let result = manager
         .host()
-        .import_files(json!({ "provider": provider, "texts": texts, "proxy": proxy }))
+        .import_files(json!({ "provider": provider, "texts": texts, "proxy": resolved_proxy }))
         .await?;
     manager.gateway().clear_provider_cache();
     Ok(result)
@@ -2166,7 +2191,13 @@ pub async fn plugins_account_check(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    let proxy = gateway_bridge::effective_proxy(&manager, proxy).await?;
+    let account_key = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider.as_str());
+    let proxy = gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+        .await?;
     let result = manager
         .host()
         .check(json!({ "provider": provider, "account": account, "proxy": proxy }))
@@ -2189,7 +2220,13 @@ pub async fn plugins_account_usage(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    let proxy = gateway_bridge::effective_proxy(&manager, proxy).await?;
+    let account_key = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider.as_str());
+    let proxy = gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+        .await?;
     let result = manager
         .host()
         .usage(json!({ "provider": provider, "account": account, "proxy": proxy }))
@@ -2209,7 +2246,13 @@ pub async fn plugins_account_checkin(
     proxy: Option<String>,
 ) -> Result<Value, String> {
     let manager = manager.inner().clone();
-    let proxy = gateway_bridge::effective_proxy(&manager, proxy).await?;
+    let account_key = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider.as_str());
+    let proxy = gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
+        .await?;
     let result = manager
         .host()
         .checkin(json!({ "provider": provider, "account": account, "proxy": proxy }))
@@ -2271,6 +2314,31 @@ pub fn plugins_set_provider_account_strategy(
     strategy: String,
 ) -> Result<String, String> {
     store::set_provider_account_strategy(manager.db(), &provider_id, &strategy)
+}
+
+/// Persist one channel-level proxy selection for a plugin provider.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_provider_proxy(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    proxy: Option<ProxySelection>,
+) -> Result<(), String> {
+    store::set_provider_proxy(manager.db(), &provider_id, proxy)?;
+    manager.gateway().clear_provider_cache();
+    Ok(())
+}
+
+/// Persist one account-level proxy selection override.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_account_proxy(
+    manager: State<'_, PluginManagerState>,
+    provider_id: String,
+    account: String,
+    proxy: Option<ProxySelection>,
+) -> Result<(), String> {
+    store::set_account_proxy(manager.db(), &provider_id, &account, proxy)?;
+    manager.gateway().clear_provider_cache();
+    Ok(())
 }
 
 /// Persist one provider channel's tags and return the normalized list.

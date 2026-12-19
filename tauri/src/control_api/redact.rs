@@ -47,6 +47,41 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/@?#\s]+)@").expect("valid URL userinfo regex")
 });
 
+/// Declarative plugin option ids use a short lowercase slug, which can exceed
+/// the generic `*key` credential-length heuristic (20 characters) without being
+/// a secret.
+static DECLARATIVE_OPTION_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").expect("valid declarative option key regex")
+});
+
+/// Whether an object is a plugin-declared option descriptor
+/// (`{ key, label|labels, default|description|descriptions|confirm, ... }`).
+///
+/// Only this exact structural shape keeps its `key` readable; the slug guard
+/// prevents opaque credential-looking ids from escaping redaction.
+fn is_declarative_option_object(object: &Map<String, Value>) -> bool {
+    let Some(key) = object.get("key").and_then(Value::as_str) else {
+        return false;
+    };
+    if !DECLARATIVE_OPTION_KEY_RE.is_match(key) {
+        return false;
+    }
+    let has_label = object
+        .get("label")
+        .is_some_and(|value| !value.is_null())
+        || object
+            .get("labels")
+            .is_some_and(|value| !value.is_null());
+    let has_metadata = ["default", "description", "descriptions", "confirm"]
+        .iter()
+        .any(|field| object.get(*field).is_some_and(|value| !value.is_null()));
+    has_label && has_metadata
+}
+
+fn is_declarative_option_key_field(object: &Map<String, Value>, key: &str) -> bool {
+    key == "key" && is_declarative_option_object(object)
+}
+
 /// Masks secret-looking values inside a JSON tree in place.
 pub fn redact_value(value: &mut Value) {
     match value {
@@ -66,7 +101,12 @@ pub fn redact_value(value: &mut Value) {
 }
 
 fn redact_object(object: &mut Map<String, Value>) {
+    let declare_option_object = is_declarative_option_object(object);
     for (key, value) in object.iter_mut() {
+        if declare_option_object && key == "key" {
+            // `options[].key` is a declarative slug, not a credential.
+            continue;
+        }
         if is_secret_key(key, value) {
             *value = Value::String(REDACTED.to_string());
             continue;
@@ -490,7 +530,7 @@ pub fn has_secret_value(value: &Value) -> bool {
                 Value::String(text) => !text.trim().is_empty(),
                 _ => true,
             };
-            (is_secret_key(key, value) && non_empty)
+            (!is_declarative_option_key_field(object, key) && is_secret_key(key, value) && non_empty)
                 || (!matches!(value, Value::String(_)) && has_secret_value(value))
         }),
         Value::Array(items) => items
@@ -921,6 +961,87 @@ mod tests {
         assert!(!value
             .to_string()
             .contains("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"));
+    }
+
+    #[test]
+    fn declarative_option_keys_survive_redaction_while_real_keys_stay_masked() {
+        let mut value = json!({
+            "options": [
+                {
+                    "key": "site-pat-today-spend",
+                    "label": "Today spend",
+                    "default": false
+                },
+                {
+                    "key": "another-long-option-key-identifier",
+                    "labels": { "zh": "另一个选项" },
+                    "description": "details"
+                },
+                {
+                    "key": "third-long-option-key-value",
+                    "label": "Third",
+                    "confirm": "Are you sure?"
+                },
+                // Not a declarative option (missing label/description/default):
+                // the long `key` stays a credential candidate.
+                {
+                    "key": "third-long-option-key-value-credential",
+                    "value": "x"
+                },
+                // Uppercase slug fails the option-key guard and stays masked.
+                {
+                    "key": "UPPERCASE_SECRET_KEY_12345",
+                    "label": "Looks like an option",
+                    "default": true
+                }
+            ],
+            "longKey": "abcdefghijklmnopqrstuvwxyz0123456789",
+            "apiKey": "sk-secret",
+            "secret": "top-secret"
+        });
+
+        redact_value(&mut value);
+
+        assert_eq!(value["options"][0]["key"], "site-pat-today-spend");
+        assert_eq!(value["options"][0]["label"], "Today spend");
+        assert_eq!(value["options"][0]["default"], false);
+        assert_eq!(value["options"][1]["key"], "another-long-option-key-identifier");
+        assert_eq!(value["options"][2]["key"], "third-long-option-key-value");
+        assert_eq!(
+            value["options"][3]["key"],
+            REDACTED,
+            "non-option long keys must still be masked"
+        );
+        assert_eq!(value["options"][4]["key"], REDACTED);
+        assert_eq!(value["longKey"], REDACTED);
+        assert_eq!(value["apiKey"], REDACTED);
+        assert_eq!(value["secret"], REDACTED);
+        let text = value.to_string();
+        for secret in [
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+            "sk-secret",
+            "top-secret",
+            "UPPERCASE_SECRET_KEY_12345",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+    }
+
+    #[test]
+    fn declarative_option_objects_do_not_report_a_secret() {
+        let options = json!({
+            "options": [
+                { "key": "site-pat-today-spend", "label": "Today spend", "default": false }
+            ]
+        });
+        assert!(!has_secret_value(&options));
+        let with_secret = json!({
+            "options": [
+                { "key": "site-pat-today-spend", "label": "Today spend", "default": false }
+            ],
+            "apiKey": "sk-real"
+        });
+        assert!(has_secret_value(&with_secret));
     }
 
     #[test]

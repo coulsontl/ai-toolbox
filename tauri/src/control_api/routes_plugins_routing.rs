@@ -1583,6 +1583,7 @@ mod tests {
             last_auto_sync_at: None,
             enabled: true,
             remark: "demo".to_string(),
+            proxy: None,
             referenced_route_count: 1,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -2803,6 +2804,7 @@ mod tests {
                 usage_query: None,
                 enabled: Some(true),
                 remark: None,
+                proxy: None,
             },
         )
         .expect("create custom channel");

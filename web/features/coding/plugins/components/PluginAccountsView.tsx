@@ -32,6 +32,12 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
+import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
+import {
+  formatProxyAddress,
+  formatProxySelectionBadge,
+  type ProxySelectionBadgeLabels,
+} from '@/features/settings/utils/proxyPoolHelpers';
 import {
   checkinPluginAccount,
   deleteCustomChannel,
@@ -93,6 +99,7 @@ import {
   paginateItems,
   type PluginTablePageSize,
 } from '../utils/tablePagination';
+import AddChannelOrAccountModal from './AddChannelOrAccountModal';
 import AddPluginToCliModal from './AddPluginToCliModal';
 import ChannelBulkTagsModal from './ChannelBulkTagsModal';
 import ChannelColumnSettings, {
@@ -110,6 +117,7 @@ import CustomChannelTransformModal from './CustomChannelTransformModal';
 import CustomChannelUsageModal from './CustomChannelUsageModal';
 import EndpointProtocolBadges from './EndpointProtocolBadges';
 import PluginIcon from './PluginIcon';
+import PluginLoginModal from './PluginLoginModal';
 import PluginSearchInput from './PluginSearchInput';
 import PluginProviderDetailDrawer from './PluginProviderDetailDrawer';
 import PluginProviderTestModal from './PluginProviderTestModal';
@@ -212,8 +220,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     () => new Set(),
   );
   const [bulkTagsOpen, setBulkTagsOpen] = React.useState(false);
+  const [pickerOpen, setPickerOpen] = React.useState(false);
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [editorChannel, setEditorChannel] = React.useState<CustomChannelView | null>(null);
+  const [editorInitialPresetId, setEditorInitialPresetId] = React.useState<string | null>(null);
+  const [directLoginProvider, setDirectLoginProvider] = React.useState<PluginProviderRow | null>(
+    null,
+  );
   const [modelsChannel, setModelsChannel] = React.useState<CustomChannelView | null>(null);
   const [testChannel, setTestChannel] = React.useState<CustomChannelView | null>(null);
   const [testProvider, setTestProvider] = React.useState<PluginProviderRow | null>(null);
@@ -233,6 +246,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [modelsRefreshing, setModelsRefreshing] = React.useState(false);
   const [checkinProviderId, setCheckinProviderId] = React.useState<string | null>(null);
   const [usageRefreshNonce, setUsageRefreshNonce] = React.useState(0);
+  const loadSeqRef = React.useRef(0);
+  const providerRequestSeqRef = React.useRef(0);
+  const pluginProvidersRef = React.useRef<PluginProviderRow[]>([]);
+
+  React.useEffect(() => {
+    pluginProvidersRef.current = pluginProviders;
+  }, [pluginProviders]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), SEARCH_DEBOUNCE_MS);
@@ -244,29 +264,82 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     [providerActions],
   );
 
+  const {
+    profiles: proxyProfiles,
+    loading: proxyProfilesLoading,
+    loaded: proxyProfilesLoaded,
+    loadFailed: proxyProfilesLoadFailed,
+  } = useProxyProfiles(active && columnVisibility.proxy);
+
+  const tableProxyBadgeLabels = React.useMemo<ProxySelectionBadgeLabels>(() => ({
+    inherit: t('plugins.accounts.proxy.followApp'),
+    system: t('plugins.channelProxy.modeSystem'),
+    direct: t('plugins.channelProxy.modeDirect'),
+    profile: t('plugins.accounts.proxy.badgeProfile'),
+    profileDisabled: t('plugins.accounts.proxy.badgeProfileDisabled'),
+    profileMissing: t('plugins.accounts.proxy.badgeProfileMissing'),
+  }), [t]);
+
   const loadAll = React.useCallback(async (manual: boolean) => {
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
     if (manual) {
       setRefreshing(true);
     } else {
+      // A newer background load supersedes any in-flight manual refresh, so
+      // make sure its spinner cannot get stuck when that stale call bails out.
+      setRefreshing(false);
       setLoading(true);
     }
-    const [providersResult, customResult, accountsResult, quotasResult] = await Promise.allSettled([
-      hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
+
+    // Slow lane: one Bun `providers` RPC that runs every plugin's upstream
+    // models hook. Start it together with the fast lane, but let it land on
+    // its own so local data never waits for the network.
+    const providerSeq = providerRequestSeqRef.current + 1;
+    providerRequestSeqRef.current = providerSeq;
+    const providersPromise = hasProviderPlugins
+      ? loadPluginProvidersShared(manual)
+      : Promise.resolve<PluginProviderRow[]>([]);
+    const slowLane = providersPromise.then(
+      (rows) => {
+        if (seq !== loadSeqRef.current || providerSeq !== providerRequestSeqRef.current) {
+          return { error: null as string | null };
+        }
+        setPluginProviders(rows);
+        setPluginLoadError(null);
+        if (!manual) {
+          setLoading(false);
+        }
+        return { error: null as string | null };
+      },
+      (error) => {
+        if (seq !== loadSeqRef.current || providerSeq !== providerRequestSeqRef.current) {
+          return { error: null as string | null };
+        }
+        let nextPluginError: string | null = null;
+        if (hasProviderPlugins) {
+          nextPluginError = formatPluginError(error);
+          setPluginLoadError(nextPluginError);
+        } else {
+          setPluginProviders([]);
+          setPluginLoadError(null);
+        }
+        if (!manual) {
+          setLoading(false);
+        }
+        return { error: nextPluginError };
+      },
+    );
+
+    // Fast lane: local SQLite queries (~5ms) for custom channels, accounts and
+    // quota snapshots.
+    const [customResult, accountsResult, quotasResult] = await Promise.allSettled([
       listCustomChannels(),
       listPluginAccounts(),
       listCustomChannelQuotas(),
     ]);
-
-    let nextPluginError: string | null = null;
-    if (providersResult.status === 'fulfilled') {
-      setPluginProviders(providersResult.value);
-      setPluginLoadError(null);
-    } else if (hasProviderPlugins) {
-      nextPluginError = formatPluginError(providersResult.reason);
-      setPluginLoadError(nextPluginError);
-    } else {
-      setPluginProviders([]);
-      setPluginLoadError(null);
+    if (seq !== loadSeqRef.current) {
+      return;
     }
 
     let nextCustomError: string | null = null;
@@ -293,22 +366,42 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       ));
     }
 
-    if (manual) {
-      if (nextPluginError) {
-        message.warning(
-          t('plugins.accounts.pluginLoadFailed', { error: nextPluginError }),
-        );
-      } else if (nextCustomError) {
-        message.warning(
-          t('plugins.accounts.custom.loadFailed', { error: nextCustomError }),
-        );
-      } else {
-        message.success(t('plugins.page.notice.refreshed'));
+    if (!manual) {
+      // Reveal the page as soon as local data lands when there is already
+      // something to show (custom channels or cached providers). A cold
+      // plugin-only start keeps the spinner until the provider probe returns
+      // so the empty state does not flash.
+      const hasCustomChannels =
+        customResult.status === 'fulfilled' && customResult.value.length > 0;
+      if (
+        !hasProviderPlugins
+        || hasCustomChannels
+        || pluginProvidersRef.current.length > 0
+      ) {
+        setLoading(false);
       }
-      setRefreshing(false);
-    } else {
-      setLoading(false);
     }
+
+    const slowResult = await slowLane;
+    if (!manual || seq !== loadSeqRef.current) {
+      return;
+    }
+    if (slowResult.error) {
+      message.warning(
+        t('plugins.accounts.pluginLoadFailed', { error: slowResult.error }),
+      );
+    } else if (nextCustomError) {
+      message.warning(
+        t('plugins.accounts.custom.loadFailed', { error: nextCustomError }),
+      );
+    } else {
+      message.success(t('plugins.page.notice.refreshed'));
+    }
+    setRefreshing(false);
+    // A manual refresh may have superseded an in-flight background load whose
+    // completion path sets `loading=false`; clear it here too so the page
+    // spinner cannot stay stuck.
+    setLoading(false);
   }, [hasProviderPlugins, message, t]);
 
   React.useEffect(() => {
@@ -324,8 +417,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     if (active) {
       return;
     }
+    setPickerOpen(false);
     setEditorOpen(false);
     setEditorChannel(null);
+    setEditorInitialPresetId(null);
+    setDirectLoginProvider(null);
     setModelsChannel(null);
     setTestChannel(null);
     setTestProvider(null);
@@ -353,13 +449,35 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     if (!hasProviderPlugins) {
       return;
     }
+    // Bump the provider generation so an older slow `loadAll` response cannot
+    // overwrite this fresher probe when it settles later.
+    const providerSeq = providerRequestSeqRef.current + 1;
+    providerRequestSeqRef.current = providerSeq;
     try {
-      setPluginProviders(await loadPluginProvidersShared(true));
+      const rows = await loadPluginProvidersShared(true);
+      if (providerSeq !== providerRequestSeqRef.current) {
+        return;
+      }
+      setPluginProviders(rows);
       setPluginLoadError(null);
     } catch (error) {
+      if (providerSeq !== providerRequestSeqRef.current) {
+        return;
+      }
       setPluginLoadError(formatPluginError(error));
     }
   }, [hasProviderPlugins]);
+
+  const refreshAfterSignIn = React.useCallback(() => {
+    // Trigger parent shared-data reload first so `PluginsPage`'s synchronous
+    // `invalidatePluginProvidersCache()` runs before our fresh provider probe.
+    void onDataChanged();
+    // Fast lane (~5ms): immediately show newly signed-in accounts/channels.
+    void reloadAccounts();
+    // Slow lane (background): force-refresh providers without blocking or
+    // showing a duplicate "refreshed" toast.
+    void reloadPluginProviders();
+  }, [onDataChanged, reloadAccounts, reloadPluginProviders]);
 
   const reloadCustomChannelQuotas = React.useCallback(async () => {
     try {
@@ -699,6 +817,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       visible: columnVisibility.quota,
     },
     {
+      key: 'proxy',
+      label: t('plugins.accounts.columns.proxy'),
+      visible: columnVisibility.proxy,
+    },
+    {
       key: 'status',
       label: t('plugins.accounts.table.status'),
       visible: columnVisibility.status,
@@ -790,10 +913,12 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
   const openCreateChannel = () => {
     setEditorChannel(null);
+    setEditorInitialPresetId(null);
     setEditorOpen(true);
   };
 
   const openEditChannel = (channel: CustomChannelView) => {
+    setEditorInitialPresetId(null);
     setEditorChannel(channel);
     setEditorOpen(true);
   };
@@ -804,8 +929,41 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       ?? editorChannel?.id
       ?? null;
     setEditorOpen(false);
+    setEditorInitialPresetId(null);
     clearCustomChannelParams(editorChannel?.id);
     setEditorChannel(null);
+  };
+
+  const handlePickerSelectPlugin = (provider: PluginProviderRow) => {
+    setPickerOpen(false);
+    setDirectLoginProvider(provider);
+  };
+
+  const handlePickerSelectTemplate = (presetId: string) => {
+    setPickerOpen(false);
+    setEditorChannel(null);
+    setEditorInitialPresetId(presetId);
+    setEditorOpen(true);
+  };
+
+  const handlePickerCreateBlankCustom = () => {
+    setPickerOpen(false);
+    openCreateChannel();
+  };
+
+  const handlePickerSelectCustomChannel = (channel: CustomChannelView) => {
+    setPickerOpen(false);
+    openEditChannel(channel);
+  };
+
+  const handlePickerBrowseMarket = () => {
+    setPickerOpen(false);
+    onBrowseMarket();
+  };
+
+  const handleDirectLoginSignedIn = () => {
+    setDirectLoginProvider(null);
+    refreshAfterSignIn();
   };
 
   // Deep links from the tray, other plugin tabs and older bookmarks:
@@ -829,6 +987,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     if (editorOpen && editorChannel?.id === channel.id) {
       return;
     }
+    setEditorInitialPresetId(null);
     setEditorChannel(channel);
     setEditorOpen(true);
   }, [
@@ -856,6 +1015,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       ?? requestedProviderId
       ?? saved.id;
     setEditorOpen(false);
+    setEditorInitialPresetId(null);
     setEditorChannel(null);
     clearCustomChannelParams(saved.id);
     message.success(t('plugins.accounts.custom.saved'));
@@ -1042,6 +1202,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           setEditorChannel((current) => {
             if (current?.id === channel.id) {
               setEditorOpen(false);
+              setEditorInitialPresetId(null);
               return null;
             }
             return current;
@@ -1321,7 +1482,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     );
   };
 
-  const renderQuotaTooltip = (lines: string[]) => (
+  const renderMultilineTooltip = (lines: string[]) => (
     <div>
       {lines.map((line, index) => (
         <div key={`${line}-${index}`}>{line}</div>
@@ -1350,7 +1511,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return (
       <>
         {summary.tooltipLines.length > 0 ? (
-          <Tooltip title={renderQuotaTooltip(summary.tooltipLines)}>{pill}</Tooltip>
+          <Tooltip title={renderMultilineTooltip(summary.tooltipLines)}>{pill}</Tooltip>
         ) : pill}
         {summary.secondaryText ? (
           <span className={styles.quotaSecondaryText}>{summary.secondaryText}</span>
@@ -1438,7 +1599,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       </button>
     );
     return summary.tooltipLines.length > 0 ? (
-      <Tooltip title={renderQuotaTooltip(summary.tooltipLines)}>{refreshButton}</Tooltip>
+      <Tooltip title={renderMultilineTooltip(summary.tooltipLines)}>{refreshButton}</Tooltip>
     ) : refreshButton;
   };
 
@@ -1487,6 +1648,113 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         setDetailProvider(provider.id);
       }
     };
+
+    const proxySelection = customChannel?.proxy ?? provider.proxy ?? null;
+    const proxyMode = proxySelection?.mode ?? 'inherit';
+    const selectedProxyId = proxyMode === 'profile'
+      ? proxySelection?.proxyId?.trim() ?? ''
+      : '';
+    const proxyProfilesPending = proxyProfiles.length === 0
+      && !proxyProfilesLoadFailed
+      && (!proxyProfilesLoaded || proxyProfilesLoading);
+    const proxyProfilesUnavailable = proxyProfilesLoadFailed && proxyProfiles.length === 0;
+    const proxyBadgeText = proxyMode === 'profile' && proxyProfilesPending
+      ? t('common.loading')
+      : proxyMode === 'profile' && proxyProfilesUnavailable
+        ? t('plugins.accounts.proxy.profilesUnavailable')
+        : formatProxySelectionBadge(
+          proxySelection,
+          proxyProfiles,
+          tableProxyBadgeLabels,
+        );
+    const selectedProxyProfile = selectedProxyId
+      ? proxyProfiles.find((profile) => profile.id === selectedProxyId)
+      : undefined;
+    const proxyBadgeWarning = proxyMode === 'profile'
+      && !proxyProfilesPending
+      && !proxyProfilesUnavailable
+      && (!selectedProxyProfile || !selectedProxyProfile.enabled);
+    const overrideProxyAccounts = customChannel
+      ? []
+      : (accountsByProvider.get(provider.id) ?? []).filter((account) => {
+        const mode = account.proxy?.mode;
+        return Boolean(mode && mode !== 'inherit');
+      });
+    const proxyTooltipLines: string[] = [];
+    if (proxyMode === 'profile' && proxyProfilesPending) {
+      proxyTooltipLines.push(t('common.loading'));
+    } else if (proxyMode === 'profile' && proxyProfilesUnavailable) {
+      proxyTooltipLines.push(t('plugins.channelProxy.loadFailed'));
+    } else if (proxyMode === 'inherit') {
+      proxyTooltipLines.push(t('plugins.accounts.proxy.followAppHint'));
+    } else if (proxyMode === 'system') {
+      proxyTooltipLines.push(t('plugins.accounts.proxy.systemHint'));
+    } else if (proxyMode === 'direct') {
+      proxyTooltipLines.push(t('plugins.accounts.proxy.directHint'));
+    } else if (proxyMode === 'profile') {
+      if (selectedProxyProfile) {
+        proxyTooltipLines.push(proxyBadgeText);
+        proxyTooltipLines.push(
+          `${selectedProxyProfile.protocol.toUpperCase()} · ${formatProxyAddress(selectedProxyProfile)}`,
+        );
+      } else {
+        proxyTooltipLines.push(proxyBadgeText);
+        if (selectedProxyId) {
+          proxyTooltipLines.push(
+            t('plugins.accounts.proxy.missingProfileHint', { id: selectedProxyId }),
+          );
+        }
+      }
+    }
+    if (!customChannel && overrideProxyAccounts.length > 0) {
+      proxyTooltipLines.push(t('plugins.accounts.proxy.overrideAccountsTitle'));
+      if (!proxyProfilesPending && !proxyProfilesUnavailable) {
+        for (const account of overrideProxyAccounts) {
+          const accountLabel = account.displayName?.trim() || account.account;
+          const accountBadge = formatProxySelectionBadge(
+            account.proxy ?? null,
+            proxyProfiles,
+            tableProxyBadgeLabels,
+          );
+          const accountProxyId = account.proxy?.mode === 'profile'
+            ? account.proxy.proxyId?.trim() ?? ''
+            : '';
+          const accountProfile = accountProxyId
+            ? proxyProfiles.find((profile) => profile.id === accountProxyId)
+            : undefined;
+          const accountProxyDetail = accountProfile
+            ? ` · ${accountProfile.protocol.toUpperCase()} · ${formatProxyAddress(accountProfile)}`
+            : '';
+          proxyTooltipLines.push(`${accountLabel}: ${accountBadge}${accountProxyDetail}`);
+        }
+      } else {
+        proxyTooltipLines.push(t('plugins.accounts.proxy.overrideAccounts', {
+          count: overrideProxyAccounts.length,
+        }));
+      }
+    }
+    const proxyCellContent = (
+      <div className={styles.cellStack}>
+        {proxyMode === 'inherit' ? (
+          <span className={styles.proxyInheritText}>{proxyBadgeText}</span>
+        ) : (
+          <span
+            className={`${styles.proxyPill}${
+              proxyBadgeWarning ? ` ${styles.proxyPillWarning}` : ''
+            }`}
+          >
+            <span className={styles.proxyPillText}>{proxyBadgeText}</span>
+          </span>
+        )}
+        {!customChannel && overrideProxyAccounts.length > 0 ? (
+          <span className={styles.cellMeta}>
+            {t('plugins.accounts.proxy.overrideAccounts', {
+              count: overrideProxyAccounts.length,
+            })}
+          </span>
+        ) : null}
+      </div>
+    );
 
     return (
       <div
@@ -1654,6 +1922,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           </div>
         ) : null}
 
+        {columnVisibility.proxy ? (
+          <div className={styles.proxyCell}>
+            {proxyTooltipLines.length > 0 ? (
+              <Tooltip title={renderMultilineTooltip(proxyTooltipLines)}>
+                {proxyCellContent}
+              </Tooltip>
+            ) : proxyCellContent}
+          </div>
+        ) : null}
+
         {columnVisibility.status ? (
           <div className={styles.statusCell}>
             {customChannel ? (
@@ -1783,10 +2061,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           <button
             type="button"
             className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-            onClick={openCreateChannel}
+            onClick={() => setPickerOpen(true)}
           >
             <Plus size={15} aria-hidden="true" />
-            <span>{t('plugins.accounts.custom.add')}</span>
+            <span>{t('plugins.accounts.addChannelOrAccount')}</span>
           </button>
           <button
             type="button"
@@ -1832,10 +2110,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           <button
             type="button"
             className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
-            onClick={openCreateChannel}
+            onClick={() => setPickerOpen(true)}
           >
             <Plus size={15} aria-hidden="true" />
-            <span>{t('plugins.accounts.custom.add')}</span>
+            <span>{t('plugins.accounts.addChannelOrAccount')}</span>
           </button>
           <Tooltip title={t('plugins.accounts.refresh')}>
             <button
@@ -2091,6 +2369,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               {columnVisibility.quota ? (
                 <span>{t('plugins.accounts.table.quota')}</span>
               ) : null}
+              {columnVisibility.proxy ? (
+                <span>{t('plugins.accounts.table.proxy')}</span>
+              ) : null}
               {columnVisibility.status ? (
                 <span>{t('plugins.accounts.table.status')}</span>
               ) : null}
@@ -2127,6 +2408,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         onOpenInstall={onOpenInstall}
         onDataChanged={onDataChanged}
         onAccountsChanged={reloadAccounts}
+        onAccountSignedIn={refreshAfterSignIn}
         onProvidersChanged={reloadPluginProviders}
         onProviderAutoCheckinChanged={(providerId, enabled) => {
           setPluginProviders((current) => current.map((provider) => (
@@ -2149,6 +2431,20 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               : provider
           )));
         }}
+        onProviderProxyChanged={(providerId, proxy) => {
+          setPluginProviders((current) => current.map((provider) => (
+            provider.id === providerId
+              ? { ...provider, proxy }
+              : provider
+          )));
+        }}
+        onAccountProxyChanged={(providerId, accountKey, proxy) => {
+          setAccounts((current) => current.map((account) => (
+            account.provider === providerId && account.account === accountKey
+              ? { ...account, proxy }
+              : account
+          )));
+        }}
         onAccountsReordered={(providerId, nextAccounts) => {
           setAccounts((current) => [
             ...current.filter((account) => account.provider !== providerId),
@@ -2166,9 +2462,31 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         onClose={() => setTestProvider(null)}
       />
 
+      <AddChannelOrAccountModal
+        open={active && pickerOpen}
+        providers={pluginProviders}
+        customChannels={customChannels}
+        accountCountByProvider={accountCountByProvider}
+        hasProviderPlugins={hasProviderPlugins}
+        onClose={() => setPickerOpen(false)}
+        onSelectPlugin={handlePickerSelectPlugin}
+        onSelectTemplate={handlePickerSelectTemplate}
+        onCreateBlankCustom={handlePickerCreateBlankCustom}
+        onSelectCustomChannel={handlePickerSelectCustomChannel}
+        onBrowseMarket={handlePickerBrowseMarket}
+      />
+
+      <PluginLoginModal
+        open={active && Boolean(directLoginProvider)}
+        provider={directLoginProvider}
+        onClose={() => setDirectLoginProvider(null)}
+        onSignedIn={handleDirectLoginSignedIn}
+      />
+
       <CustomChannelEditorModal
         open={active && editorOpen}
         channel={editorChannel}
+        initialPresetId={editorInitialPresetId}
         allTags={allTags}
         onClose={closeEditor}
         onSaved={handleEditorSaved}

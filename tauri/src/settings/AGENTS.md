@@ -4,7 +4,7 @@
 
 ## 一句话职责
 
-- `settings/` 负责应用级设置（外观、启动、代理、备份开关、CLI 手动路径、UI 偏好）的读写：对外是 `AppSettings`，对内是 `settings` 表里 id=`app` 的单例 JSONB 记录。
+- `settings/` 负责应用级设置（外观、启动、代理、备份开关、CLI 手动路径、UI 偏好）的读写：对外是 `AppSettings`，对内是 `settings` 表里 id=`app` 的单例 JSONB 记录；命名代理池单独存于 `settings` 表的 id=`proxy_pool` 记录（`proxy_pool.rs`）。
 
 ## Source of Truth
 
@@ -12,7 +12,7 @@
 
 - 权威数据是 SQLite `settings/app` 记录里的 JSONB；`AppSettings` 只是它的 Rust 投影，`adapter` 是唯一转换层（`from_db_value` 容错读取、`to_db_value` 全量序列化）。前端、托盘、各 coding 模块读到的都是这份记录。
 - 记录不存在时读取返回 `AppSettings::default()`，**不会**回写；首次写入由各写入口按需创建。
-- `settings` 表里还有别的 id：`backup_repository` 与 legacy `repository_sync`（备份域，见 backup 文档）。不要假设这张表只有一条记录。
+- `settings` 表里还有别的 id：`proxy_pool`（命名代理池，camelCase 存储 `ProxyProfile[]` 与 `test_url`）、`backup_repository` 与 legacy `repository_sync`（备份域，见 backup 文档）。不要假设这张表只有一条记录。
 - 派生/进程内状态，不是事实源：
   - `cli_resolver` 的手动 CLI 覆盖注册表——每次 `load/save` 用持久化值**整体替换**，空设置即清空；
   - 托盘菜单、窗口代理客户端、keep-awake、自动备份调度器都是读设置的消费者，不反向持有设置。
@@ -68,11 +68,12 @@ sequenceDiagram
 - **`get_session_detail_filters` 的 `None` 有语义**：表示「从未保存」，前端回落全可见；若 key 存在但嵌套布尔只写了一部分，adapter 按逐项默认（全可见）补齐，不会整块丢弃。
 - **`set_auto_launch` 与 `launch_on_startup` 是两条路**：命令直接操作系统自启动项（不写库），库里的 `launch_on_startup` 只在启动时被读一次并调用 `enable_auto_launch()`（关闭时**不**主动 disable）。前端 `setLaunchOnStartup` 会同时写库、调 `setAutoLaunch`，并顺手把 `start_minimized` 一并归零——后端不做这层联动。
 - **托盘读的就是这份设置**：`tray::refresh_tray_menus` 内部调 `get_settings` 取 `visible_tabs` 与 `language`，且带 coalesce（并发刷新会合并）。设置保存后如果托盘没更新，先看这里而不是找事件。
-- 代理设置（`proxy_mode`/`proxy_url`）由 `http_client` 在**每次建 client 时**重新读，改完即生效；`cli_manual_paths` 靠注册表同步即时生效；而 `minimize_to_tray_on_close`/`lightweight_on_close` 是关窗事件里现读库，`keep_computer_awake`/`start_minimized`/`start_lightweight` 只在启动时读一次。
+- 代理设置（`proxy_mode`/`proxy_url`/`active_proxy_id`）与 `proxy_pool` 由 `http_client` 在**每次建 client 时**重新读，改完即生效；`cli_manual_paths` 靠注册表同步即时生效；而 `minimize_to_tray_on_close`/`lightweight_on_close` 是关窗事件里现读库，`keep_computer_awake`/`start_minimized`/`start_lightweight` 只在启动时读一次。
+- **多代理池与代理链路**：`AppSettings.active_proxy_id: Option<String>`（`#[serde(default)]`，adapter 缺键读成 `None`）在 `proxy_mode == "custom"` 时优先指向代理池里启用中的 profile（`to_url()` 生成含认证与 IPv6 括号的 URL），找不到或为空才回落旧 `proxy_url`。`proxy_pool` 记录首次读取时若不存在且旧设置为 custom + 非空 `proxy_url`，在同一次 `with_conn` 内自动迁移为 `"Default Proxy"` profile 并回填 `active_proxy_id`（只发生一次）。`ProxySelection`（camelCase：`inherit` / `system` / `direct` / `profile`）挂在自定义渠道与插件渠道/账号上，`http_client::resolve_proxy_selection` 按「子级选择 → 全局设置」解析，`profile` 指向停用或不存在的 profile 时返回错误而不是静默直连。Bun 宿主（只接受 HTTP/HTTPS 代理）使用 `http_client::resolve_bun_proxy_url` 时，会把 SOCKS5 代理经 `proxy_bridge.rs` 的进程内延迟启动回环 HTTP→SOCKS5 桥（`127.0.0.1:0`，RFC 1928/1929，Tunnel CONNECT + 明文 HTTP 绝对 URI 改写）转换；系统代理读取在 Windows 上优先注册表 `HKCU\...\Internet Settings`（`ProxyEnable`/`ProxyServer`，支持 `https=...;http=...`），其余平台只读环境变量。8 个代理池命令（`list_proxy_profiles` / `save_proxy_profile` / `delete_proxy_profile` / `toggle_proxy_profile` / `test_proxy_profile` / `test_proxy_draft` / `save_proxy_test_url` / `get_proxy_profile_references`）同时注册在桌面 handler 与 `rpc.rs`；`get_proxy_profile_references` 汇总全局设置、自定义渠道名、插件渠道 provider id 与插件账号 `provider / account`。
 
 ## 跨模块依赖
 
-- 依赖 `db::helpers` + `SqliteDbState`；依赖 `tray`（保存后刷新）、`auto_launch`、`keep_awake`、`coding::cli_resolver`（注册表）、`http_client`（代理）。
+- 依赖 `db::helpers` + `SqliteDbState`；依赖 `tray`（保存后刷新）、`auto_launch`、`keep_awake`、`coding::cli_resolver`（注册表）、`http_client`（代理）、`proxy_bridge`（SOCKS5 桥）；`proxy_pool::get_proxy_profile_references` 会读取 `plugins::custom_channels` 与 `plugins::store` 统计引用。
 - 被几乎所有后端模块依赖：`runtime_location`（`opencode_use_legacy_oh_my_config` 决定 OMO 写入目标）、`session_manager`、`proxy_gateway`、`update`、各 coding 模块的启动初始化等，都通过 `settings::store` 读。
 - `control_api/routes_settings.rs` 通过 `settings::commands::{get_settings,save_settings}` 复用本模块（`/v1/settings`），不要在控制面新增第二套读写。
 - 对外契约：`AppSettings` 的字段名/类型就是 DB 键与前端接口（`web/services/settingsApi.ts` 手工镜像同一套类型）；`settings::store` 的 load/save 是唯一入口，不要绕过它直接写 `settings/app`（否则注册表不同步）。

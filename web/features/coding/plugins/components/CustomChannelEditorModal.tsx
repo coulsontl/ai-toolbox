@@ -9,7 +9,9 @@ import {
   type CustomChannelModel,
   type CustomChannelProtocol,
   type CustomChannelView,
+  type ProxySelection,
 } from '@/services';
+import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import {
   CHANNEL_SCHEDULE_STRATEGIES,
   CUSTOM_CHANNEL_PRESETS,
@@ -21,6 +23,7 @@ import {
 } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import ChannelTagsInput from './ChannelTagsInput';
+import ChannelProxySelect from './ChannelProxySelect';
 import CustomChannelModelsWorkspace from './CustomChannelModelsWorkspace';
 import styles from './CustomChannelModals.module.less';
 
@@ -28,6 +31,8 @@ interface CustomChannelEditorModalProps {
   open: boolean;
   /** `null` creates a new channel; a row edits it. */
   channel: CustomChannelView | null;
+  /** Built-in preset (excluding `blank`) used to prefill a new channel. */
+  initialPresetId?: string | null;
   /** Existing tags across channels, offered as autocomplete suggestions. */
   allTags?: string[];
   onClose: () => void;
@@ -37,11 +42,17 @@ interface CustomChannelEditorModalProps {
 const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
   open,
   channel,
+  initialPresetId = null,
   allTags = [],
   onClose,
   onSaved,
 }) => {
   const { t } = useTranslation();
+  const {
+    profiles: proxyProfiles,
+    loading: proxyProfilesLoading,
+    loadFailed: proxyProfilesLoadFailed,
+  } = useProxyProfiles(open);
 
   const lastInitRef = React.useRef<string | null>(null);
   const [name, setName] = React.useState('');
@@ -49,6 +60,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
   const [baseUrl, setBaseUrl] = React.useState('');
   const [apiKey, setApiKey] = React.useState('');
   const [keyStrategy, setKeyStrategy] = React.useState<ChannelScheduleStrategy>('round_robin');
+  const [proxy, setProxy] = React.useState<ProxySelection>({ mode: 'inherit' });
   const [remark, setRemark] = React.useState('');
   const [tags, setTags] = React.useState<string[]>([]);
   const [models, setModels] = React.useState<CustomChannelModel[]>([]);
@@ -66,16 +78,22 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
       setTags([]);
       return;
     }
-    const initKey = channel?.id ?? 'new-channel';
+    const initKey = channel?.id ?? `new-channel:${initialPresetId ?? 'blank'}`;
     if (lastInitRef.current === initKey) {
       return;
     }
     lastInitRef.current = initKey;
-    setName(channel?.name ?? '');
-    setProtocol(channel?.protocol ?? 'openai-chat');
-    setBaseUrl(channel?.baseUrl ?? '');
+    const initialPreset = !channel && initialPresetId
+      ? CUSTOM_CHANNEL_PRESETS.find(
+        (entry) => entry.id === initialPresetId && entry.id !== 'blank',
+      ) ?? null
+      : null;
+    setName(channel?.name ?? initialPreset?.label ?? '');
+    setProtocol(channel?.protocol ?? initialPreset?.protocol ?? 'openai-chat');
+    setBaseUrl(channel?.baseUrl ?? initialPreset?.baseUrl ?? '');
     setApiKey((channel?.apiKeys ?? []).join('\n'));
     setKeyStrategy(channel?.keyStrategy ?? 'round_robin');
+    setProxy(channel?.proxy ?? { mode: 'inherit' });
     setRemark(channel?.remark ?? '');
     setTags(normalizeChannelTags(channel?.tags));
     setModels(channel?.models ?? []);
@@ -85,7 +103,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
     setSaving(false);
     setFormError(null);
     setPresetsExpanded(false);
-  }, [channel, open]);
+  }, [channel, initialPresetId, open]);
 
   const handleAutoSyncChange = (patch: CustomChannelAutoSyncPatch) => {
     if (patch.autoSyncModels !== undefined) {
@@ -168,6 +186,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           apiKeys: parsedApiKeys,
           autoSyncModels,
           autoSyncModelPattern: autoSyncModelPattern.trim(),
+          proxy,
         })
         : await createCustomChannel({
           name: trimmedName,
@@ -181,6 +200,7 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
           keyStrategy,
           autoSyncModels,
           autoSyncModelPattern: autoSyncModelPattern.trim(),
+          proxy,
         });
       onSaved(saved);
     } catch (error) {
@@ -374,6 +394,22 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
               <span className={styles.sectionHint}>
                 {t('plugins.accounts.custom.editor.keyStrategyHint')}
               </span>
+            </div>
+          </div>
+
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
+            <span className={styles.formLabel}>
+              {t('plugins.accounts.custom.editor.proxy')}
+            </span>
+            <div className={styles.formControl}>
+              <ChannelProxySelect
+                context="custom-channel"
+                value={proxy}
+                onChange={setProxy}
+                profiles={proxyProfiles}
+                profilesLoading={proxyProfilesLoading}
+                profilesLoadFailed={proxyProfilesLoadFailed}
+              />
             </div>
           </div>
         </CustomChannelModelsWorkspace>

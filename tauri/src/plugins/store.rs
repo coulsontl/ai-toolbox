@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::db::helpers::{db_delete, db_get, db_list, db_patch_fields, db_put};
 use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEntityKind};
 use crate::db::SqliteDbState;
+use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 
 use super::market::{
     is_builtin_market_id, BUILTIN_MARKET_ID, BUILTIN_MARKET_NAME, BUILTIN_MARKET_URL,
@@ -374,6 +375,9 @@ pub fn save_plugin_settings(
         // Channel tags are managed by their own commands; a full settings save
         // must never clear the stored tag map.
         next.provider_tags = existing.provider_tags;
+        // Channel proxies are written by `set_provider_proxy`; a full settings
+        // save must never clear the stored proxy map.
+        next.provider_proxies = existing.provider_proxies;
         // The update timestamp is backend-owned. Preserve it even when the caller
         // sends a stale value, so a full save can never roll back a fresher check.
         next.last_auto_update_check_at = existing.last_auto_update_check_at;
@@ -578,6 +582,71 @@ pub fn set_provider_account_strategy(
         )
     })?;
     Ok(strategy)
+}
+
+/// Persist one channel-level proxy selection for a plugin provider.
+///
+/// This is the only writer of `PluginSettings.provider_proxies` entries;
+/// `save_plugin_settings` preserves whatever is stored here. `None` or an
+/// `inherit` selection removes the entry so the provider follows the global
+/// app proxy.
+pub fn set_provider_proxy(
+    db: &SqliteDbState,
+    provider_id: &str,
+    proxy: Option<ProxySelection>,
+) -> Result<(), String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let normalized = normalize_proxy_selection(proxy)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        match normalized {
+            Some(selection) => {
+                settings
+                    .provider_proxies
+                    .insert(provider_id.to_string(), selection);
+            }
+            None => {
+                settings.provider_proxies.remove(provider_id);
+            }
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })
+}
+
+/// Persist one account-level proxy selection override.
+///
+/// `None` or an `inherit` selection clears the account override so it follows
+/// the channel/global proxy. The metadata row is created when the account never
+/// had one.
+pub fn set_account_proxy(
+    db: &SqliteDbState,
+    provider_id: &str,
+    account: &str,
+    proxy: Option<ProxySelection>,
+) -> Result<(), String> {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty".to_string());
+    }
+    let account = account.trim();
+    if account.is_empty() {
+        return Err("Account key cannot be empty".to_string());
+    }
+    let normalized = normalize_proxy_selection(proxy)?;
+    let mut record = super::background_tasks::find_account_meta(db, account, provider_id)?;
+    record.provider_id = provider_id.to_string();
+    record.proxy = normalized;
+    upsert_account_meta(db, &record)?;
+    Ok(())
 }
 
 /// Persist one plugin provider's tags and return the normalized list.
@@ -1590,6 +1659,75 @@ mod tests {
         assert!(bulk_manage_provider_tags(&db, &[], &["vip".to_string()], &[])
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn provider_and_account_proxies_persist_and_survive_generic_saves() {
+        let db = test_db();
+
+        // Channel-level proxy selection.
+        set_provider_proxy(&db, " demo ", Some(ProxySelection::profile("p1"))).unwrap();
+        assert_eq!(
+            get_plugin_settings(&db)
+                .unwrap()
+                .provider_proxies
+                .get("demo"),
+            Some(&ProxySelection::profile("p1"))
+        );
+        // `inherit` normalizes to None and removes the stored entry.
+        set_provider_proxy(&db, "demo", Some(ProxySelection::inherit())).unwrap();
+        assert!(!get_plugin_settings(&db)
+            .unwrap()
+            .provider_proxies
+            .contains_key("demo"));
+        // Profile mode requires an id; invalid provider ids are rejected.
+        assert!(set_provider_proxy(&db, "demo", Some(ProxySelection::profile("  "))).is_err());
+        assert!(set_provider_proxy(&db, "  ", Some(ProxySelection::direct())).is_err());
+        set_provider_proxy(&db, "demo", Some(ProxySelection::system())).unwrap();
+        set_provider_proxy(&db, "other", Some(ProxySelection::direct())).unwrap();
+
+        // The runtime settings form must not clear the proxy map.
+        let mut stale = get_plugin_settings(&db).unwrap();
+        stale.provider_proxies.clear();
+        stale.npm_registry = "https://registry.npmmirror.com".to_string();
+        let saved = save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(
+            saved.provider_proxies.get("demo"),
+            Some(&ProxySelection::system())
+        );
+        assert_eq!(
+            saved.provider_proxies.get("other"),
+            Some(&ProxySelection::direct())
+        );
+        assert_eq!(saved.npm_registry, "https://registry.npmmirror.com");
+
+        // Account-level proxy override, creating the metadata row when missing.
+        set_account_proxy(
+            &db,
+            "demo",
+            "demo#2",
+            Some(ProxySelection::profile("p2")),
+        )
+        .unwrap();
+        let metas = list_account_metas(&db).unwrap();
+        let meta = metas.iter().find(|meta| meta.id == "demo#2").unwrap();
+        assert_eq!(meta.provider_id, "demo");
+        assert_eq!(meta.proxy, Some(ProxySelection::profile("p2")));
+
+        // Updating keeps other metadata fields and can clear the override.
+        set_account_proxy(&db, "demo", "demo#2", Some(ProxySelection::direct())).unwrap();
+        let metas = list_account_metas(&db).unwrap();
+        assert_eq!(
+            metas.iter().find(|meta| meta.id == "demo#2").unwrap().proxy,
+            Some(ProxySelection::direct())
+        );
+        set_account_proxy(&db, "demo", "demo#2", None).unwrap();
+        let metas = list_account_metas(&db).unwrap();
+        assert_eq!(
+            metas.iter().find(|meta| meta.id == "demo#2").unwrap().proxy,
+            None
+        );
+        assert!(set_account_proxy(&db, "demo", "  ", None).is_err());
     }
 
     #[test]

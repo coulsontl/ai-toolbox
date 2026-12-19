@@ -78,6 +78,7 @@ use crate::coding::proxy_gateway::usage_parser::{
 };
 use crate::db::SqliteDbState;
 use crate::http_client::{self, ProxyMode};
+use crate::settings::proxy_pool::ProxySelection;
 use crate::plugins::api_keys::AuthenticatedApiKey;
 use crate::plugins::custom_channels::{
     self as custom_channels, ChannelEndpoint, CustomChannelEndpoint, CustomChannelKeyPlan,
@@ -4029,6 +4030,7 @@ fn custom_channel_provider_meta(endpoint: &CustomChannelEndpoint) -> ProviderGat
         transform_options: (!endpoint.transform_options.is_empty())
             .then(|| endpoint.transform_options.clone()),
         preserve_reasoning_effort,
+        proxy: endpoint.proxy.clone(),
         ..ProviderGatewayMeta::default()
     }
 }
@@ -4119,6 +4121,7 @@ fn apply_custom_channel_override(
         .reasoning_effort_mapping
         .is_empty())
     .then_some(true);
+    provider.meta.proxy = endpoint.proxy.clone();
     Ok(Some(CustomChannelOverride {
         upstream_model_id: endpoint.upstream_model_id.clone(),
         key_plan: CustomChannelKeyPlan::from_endpoint(&endpoint),
@@ -9525,9 +9528,15 @@ async fn send_upstream_request(
         !aux_shaping && (request_declares_streaming(request) || route_declares_streaming(route));
     // Streaming must not use a total Client::timeout that covers the whole SSE body.
     let client = if target_streaming {
-        http_client::client_streaming_no_compression(db).await
+        http_client::client_streaming_with_proxy_selection(db, provider.meta.proxy.as_ref()).await
     } else {
-        http_client::client_with_timeout_no_compression(db, non_streaming_timeout_secs.max(1)).await
+        http_client::client_with_proxy_selection(
+            db,
+            provider.meta.proxy.as_ref(),
+            non_streaming_timeout_secs.max(1),
+            true,
+        )
+        .await
     }
     .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?;
     if let Some(copilot_token) = resolve_copilot_token_for_provider(&client, provider)
@@ -9589,7 +9598,8 @@ async fn send_upstream_request(
         ));
     }
 
-    let header_preserving_proxy = header_preserving_proxy(db).await;
+    let header_preserving_proxy =
+        header_preserving_proxy(db, provider.meta.proxy.as_ref()).await;
 
     // Request-side capture is driven entirely by the log settings: both
     // switches off means the host is not asked for a wire request at all.
@@ -9601,12 +9611,8 @@ async fn send_upstream_request(
         context.plugin_manager.as_ref(),
         provider.plugin_provider.as_ref(),
     ) {
-        // The plugin host owns the connection: pass the proxy the gateway
-        // resolved for this database, if any.
-        let plugin_proxy = match header_preserving_proxy.clone() {
-            Some(Some(url)) => Some(url),
-            _ => None,
-        };
+        // The plugin host owns the connection and resolves the account ->
+        // channel -> global proxy chain itself.
         let account_check = plugin_account_guard.clone();
         let reply = gateway_bridge::send_via_plugin_host_with_account_check(
             manager,
@@ -9617,7 +9623,7 @@ async fn send_upstream_request(
             method.as_str(),
             &headers.map,
             &upstream_body,
-            plugin_proxy.as_deref(),
+            None,
             plugin_account.as_deref().unwrap_or(&reference.provider_id),
             plugin_session_key.as_deref(),
             plugin_capture,
@@ -11137,10 +11143,6 @@ async fn send_retry_attempt(
         context.plugin_manager.as_ref(),
         provider.plugin_provider.as_ref(),
     ) {
-        let plugin_proxy = match header_preserving_proxy.clone() {
-            Some(Some(url)) => Some(url),
-            _ => None,
-        };
         let account_check = account_guard.clone();
         let reply = gateway_bridge::send_via_plugin_host_with_account_check(
             manager,
@@ -11151,7 +11153,7 @@ async fn send_retry_attempt(
             method.as_str(),
             &headers.map,
             upstream_body,
-            plugin_proxy.as_deref(),
+            None,
             plugin_account.unwrap_or(&reference.provider_id),
             plugin_session_key,
             plugin_request_capture(&capture_settings),
@@ -24204,8 +24206,13 @@ fn should_retry_status_or_kind(
     should_retry_failure(kind)
 }
 
-async fn header_preserving_proxy(db: &SqliteDbState) -> Option<Option<String>> {
-    let Ok((proxy_mode, proxy_url)) = http_client::get_proxy_from_settings(db).await else {
+async fn header_preserving_proxy(
+    db: &SqliteDbState,
+    selection: Option<&ProxySelection>,
+) -> Option<Option<String>> {
+    let Ok((proxy_mode, proxy_url)) =
+        http_client::resolve_proxy_selection(db, selection, None).await
+    else {
         return Some(None);
     };
     match proxy_mode {
@@ -38437,6 +38444,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 enabled: None,
                 remark: None,
                 usage_query: None,
+                proxy: None,
             },
         )
         .expect("create custom channel")
@@ -38981,6 +38989,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 enabled: None,
                 remark: None,
                 usage_query: None,
+                proxy: None,
             },
         )
         .expect("create custom channel")
@@ -39008,6 +39017,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 enabled: None,
                 remark: None,
                 usage_query: None,
+                proxy: None,
             },
         )
         .expect("disable the first key");
@@ -39115,6 +39125,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 enabled: None,
                 remark: None,
                 usage_query: None,
+                proxy: None,
             },
         )
         .expect("create custom channel")
@@ -39185,6 +39196,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 enabled: None,
                 remark: None,
                 usage_query: None,
+                proxy: None,
             },
         )
         .expect("create mapped custom channel")
@@ -39587,6 +39599,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 enabled: None,
                 remark: None,
                 usage_query: None,
+                proxy: None,
             },
         )
         .expect("create custom channel")

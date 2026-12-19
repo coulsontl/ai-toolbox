@@ -453,6 +453,78 @@ export const CUSTOM_CHANNEL_PRESETS: readonly CustomChannelPreset[] = [
     protocol: 'openai-chat',
     baseUrl: 'https://api.siliconflow.cn/v1',
   },
+  {
+    id: 'xai',
+    label: 'xAI',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.x.ai/v1',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.groq.com/openai/v1',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.mistral.ai/v1',
+  },
+  {
+    id: 'kimi',
+    label: 'Kimi / Moonshot',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.moonshot.cn/v1',
+  },
+  {
+    id: 'zhipu',
+    label: 'Zhipu GLM',
+    protocol: 'openai-chat',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+  },
+  {
+    id: 'minimax',
+    label: 'MiniMax',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.minimaxi.com/v1',
+  },
+  {
+    id: 'qwen',
+    label: 'Alibaba DashScope',
+    protocol: 'openai-chat',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  },
+  {
+    id: 'volcengine',
+    label: 'Volcengine Ark',
+    protocol: 'openai-chat',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+  },
+  {
+    id: 'stepfun',
+    label: 'StepFun',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.stepfun.com/v1',
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama',
+    protocol: 'openai-chat',
+    baseUrl: 'http://localhost:11434/v1',
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio',
+    protocol: 'openai-chat',
+    baseUrl: 'http://localhost:1234/v1',
+  },
+  {
+    id: 'newapi',
+    label: 'NewAPI',
+    protocol: 'openai-chat',
+    baseUrl: 'http://localhost:3000/v1',
+  },
 ];
 
 /** npm group that supplies quick-add preset models for one protocol. */
@@ -607,6 +679,7 @@ export function customChannelToProviderRow(channel: CustomChannelView): PluginPr
     kind: 'custom',
     name: channel.name,
     tags: channel.tags ?? [],
+    proxy: channel.proxy ?? null,
     npm,
     api: channel.baseUrl,
     methods: [],
@@ -979,6 +1052,7 @@ export type ChannelOptionalColumnKey =
   | 'endpoints'
   | 'account'
   | 'quota'
+  | 'proxy'
   | 'status';
 
 export const CHANNEL_OPTIONAL_COLUMNS: readonly ChannelOptionalColumnKey[] = [
@@ -987,6 +1061,7 @@ export const CHANNEL_OPTIONAL_COLUMNS: readonly ChannelOptionalColumnKey[] = [
   'endpoints',
   'account',
   'quota',
+  'proxy',
   'status',
 ];
 
@@ -998,6 +1073,7 @@ export const DEFAULT_CHANNEL_COLUMN_VISIBILITY: ChannelColumnVisibility = {
   endpoints: true,
   account: true,
   quota: true,
+  proxy: true,
   status: true,
 };
 
@@ -1034,6 +1110,7 @@ const CHANNEL_OPTIONAL_COLUMN_LAYOUT: Readonly<
   endpoints: { track: '120px', minWidth: 120 },
   account: { track: 'minmax(144px, 1.15fr)', minWidth: 144 },
   quota: { track: 'minmax(132px, 1fr)', minWidth: 132 },
+  proxy: { track: 'minmax(132px, 1fr)', minWidth: 132 },
   status: { track: '68px', minWidth: 68 },
 };
 

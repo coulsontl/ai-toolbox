@@ -2282,6 +2282,7 @@ mod tests {
                 usage_query: None,
                 enabled: Some(true),
                 remark: None,
+                proxy: None,
             },
         )
         .expect("create custom channel")

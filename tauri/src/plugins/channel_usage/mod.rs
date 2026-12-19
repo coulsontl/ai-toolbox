@@ -1011,7 +1011,7 @@ pub async fn plugins_refresh_custom_channel_usage<R: crate::host::Runtime>(
     }
     let record = custom_channels::get_custom_channel_record(db.inner(), &channel_id)?
         .ok_or_else(|| format!("Custom channel '{channel_id}' was not found"))?;
-    let client = UsageHttpClient::from_db(db.inner()).await?;
+    let client = UsageHttpClient::from_db_with_selection(db.inner(), record.proxy.as_ref()).await?;
     let updated = refresh_channel_usage_with_client(
         db.inner(),
         manager.paths(),
@@ -1030,8 +1030,13 @@ pub async fn plugins_test_custom_channel_usage(
     db: State<'_, SqliteDbState>,
     input: TestCustomChannelUsageInput,
 ) -> Result<CustomChannelUsageTestResult, String> {
-    let client = UsageHttpClient::from_db(db.inner()).await?;
     let channel_id = input.channel_id.trim().to_string();
+    if channel_id.is_empty() {
+        return Err("Custom channel id cannot be empty".to_string());
+    }
+    let record = custom_channels::get_custom_channel_record(db.inner(), &channel_id)?
+        .ok_or_else(|| format!("Custom channel '{channel_id}' was not found"))?;
+    let client = UsageHttpClient::from_db_with_selection(db.inner(), record.proxy.as_ref()).await?;
     let result = test_custom_channel_usage_with_client(db.inner(), &client, input).await?;
     log::debug!(
         "channel usage test channel={} template={} ok={} origin={}",
@@ -1049,7 +1054,13 @@ pub async fn plugins_detect_custom_channel_usage(
     db: State<'_, SqliteDbState>,
     input: DetectCustomChannelUsageInput,
 ) -> Result<probe::DetectUsageTemplateResult, String> {
-    let client = UsageHttpClient::from_db(db.inner()).await?;
+    let channel_id = input.channel_id.trim().to_string();
+    if channel_id.is_empty() {
+        return Err("Custom channel id cannot be empty".to_string());
+    }
+    let record = custom_channels::get_custom_channel_record(db.inner(), &channel_id)?
+        .ok_or_else(|| format!("Custom channel '{channel_id}' was not found"))?;
+    let client = UsageHttpClient::from_db_with_selection(db.inner(), record.proxy.as_ref()).await?;
     detect_custom_channel_usage_with_client(db.inner(), &client, input).await
 }
 
