@@ -619,6 +619,36 @@
   padding: 12px;
 }
 
+// SKILL.md frontmatter is YAML, not Markdown: keep one key per line instead of
+// letting the markdown renderer fold it into a single paragraph. Keys and
+// values are styled separately so the block scans as metadata, not prose.
+.docFrontmatter {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-card-subtle);
+  border-radius: 8px;
+  background: var(--color-bg-base);
+  font-family: SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.docFrontmatterLine {
+  display: block;
+  color: var(--color-text-primary);
+}
+
+.docFrontmatterKey {
+  color: var(--color-text-secondary);
+  font-weight: 600;
+}
+
+.docFrontmatterValue {
+  color: var(--color-text-primary);
+}
+
 .docEmpty {
   margin: 0;
   color: var(--color-text-secondary);
