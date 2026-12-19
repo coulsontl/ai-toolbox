@@ -191,6 +191,11 @@ pub struct McpSyncResultDto {
     pub tool: String,
     pub success: bool,
     pub error_message: Option<String>,
+    /// Server that produced this result (omitted for legacy payload shapes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
 }
 
 /// Preview result for a group-inventory JSON import (server grouping only).

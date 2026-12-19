@@ -51,6 +51,7 @@ aitoolbox cli list --json
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 模型目录：`aitoolbox catalog status|sync`。`status`（L0）查看当前 `models.dev` 动态目录的来源（`cache` / `bundled`）、更新时间与供应商/模型规模；`sync`（L1）同步最新 `models.dev` 动态目录并热刷新预设索引。该目录与全局 `model_pricing` 解耦，不会覆盖 L1 精校预设或价格表；导入供应商/拉取模型时仍自动按模型 ID 补齐能力预设。
 - Skills：`aitoolbox skills list`（L0）查看已托管 Skill、来源与各工具目标状态；`aitoolbox skills update <id>`（L1）从源更新单个 Skill 并同步受影响工具，返回 `content_changed` 与每目标 `targets[]`。部分目标失败时退出码 5、`error.code=skill_sync_failed`，完整结果在 `error.details`；按 `targets[].error` 修复后重跑同一条命令即可自动重试失败目标。
+- MCP：`aitoolbox mcp list|get|tools|scan`（L0）查看 Server、可用工具与可导入来源；`mcp create` / `mcp update <id>` / `mcp delete <id>` / `mcp enable-tool` / `mcp disable-tool` / `mcp enable` / `mcp disable` / `mcp sync` / `mcp import` 管理 Server 与同步（除 `delete` 为 L2 外均为 L1）。`server_config` 的 env / headers / secret 只能通过 `--json-body` 传入，不要放进 argv；`create` / `update` 的 `--timeout` 是 MCP Server 自身的 OpenCode 毫秒超时（`McpServer.timeout`，单位 ms），本地请求超时写在 `mcp` 之前（例如 `aitoolbox --timeout 300 mcp create --json-body server.json --timeout 60000`）。`mcp sync` 或 `mcp enable` 的恢复同步有失败目标时退出码 5、`error.code=mcp_sync_failed`，完整详情在 `error.details`；响应里的 `***` 是掩码，`update` 省略或传 `***` 会保留旧 secret。完整参数与脱敏规则见 `references/control-cli.md` §2.16。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
 - 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
 - Docker / Headless 部署中，以上命令在容器内执行：`docker exec ai-toolbox aitoolbox <command> ...`；审批策略由 `AI_TOOLBOX_CONTROL_API_MODE` 控制，默认 `read_only`（写操作返回 `read_only`、退出码 4），可设为 `web_approve`（写操作在面板审批）或 `auto_approve`（仅限可信环境）。
@@ -79,7 +80,7 @@ aitoolbox cli list --json
 | Proxy Gateway | 在本机启动多协议代理网关，接管 Claude Code / Claude Desktop / Codex / Grok / Kimi / Gemini CLI / OpenCode / WorkBuddy / CodeBuddy 等客户端，做协议转换、故障切换、请求日志和用量统计 | `Gateway` Tab，或 `aitoolbox gateway` |
 | 数据脱敏 | 在请求发往上游前把密钥、个人信息和自定义词替换为确定性占位符，响应再还原；支持内置规则、字面量/正则/前缀规则、脱敏词、本地模型、插件模型、Provider 跳过与 `route_to` | `Gateway` → 设置 → 数据脱敏，或 `aitoolbox privacy settings` |
 | Skills 中央仓库 | 从 Git 仓库或本地目录安装 Skill，保存在中央仓库，再按工具同步；支持 Universal 公共目录、自动发现、分组、标签和批量操作；可用 `aitoolbox skills list` / `aitoolbox skills update <id>` 查询与单条更新 | `Skills` Tab，或 `aitoolbox skills` |
-| MCP 管理 | 集中维护 MCP Server，导入导出、分组、收藏，并同步到多个支持 MCP 的工具 | `MCP` Tab |
+| MCP 管理 | 集中维护 MCP Server，导入导出、分组、收藏，并同步到多个支持 MCP 的工具 | `MCP` Tab，或 `aitoolbox mcp` |
 | 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录；插件 Agent（`agent:<id>`）通过 `magpie.agent` 的 `sessions` 提供只读浏览，动态 CLI 会出现在筛选列表 | 各 CLI Tab 的会话区或 `Session` 入口 |
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
@@ -151,6 +152,24 @@ aitoolbox pricing sync                   # 增量补齐官方价格，不覆盖�
 ```bash
 aitoolbox catalog status                 # 当前 models.dev 目录来源/时间/规模（L0）
 aitoolbox catalog sync                   # 同步最新 models.dev 目录并热刷新预设索引（L1）
+```
+
+MCP 速览（`server_config` 里的 env / headers 等 secret 只走 `--json-body`，不要放进 argv）：
+
+```bash
+aitoolbox mcp list                                # Server 列表（secret 显示为 ***，L0）
+aitoolbox mcp get <id>                            # 单个 Server 详情与 sync 状态（L0）
+aitoolbox mcp tools                               # 支持 MCP 的工具（L0）
+aitoolbox mcp scan                                # 扫描可导入的 MCP Server（L0）
+aitoolbox mcp create --name demo --type stdio --command npx --arg -y --arg pkg --tool codex  # 简单 stdio（L1）
+aitoolbox mcp create --json-body server.json      # env / headers / secret 走 JSON（flags 覆盖同名字段）
+aitoolbox mcp update <id> --json-body patch.json  # *** 或省略的 secret 保留原值（L1）
+aitoolbox mcp enable-tool <id> --tool codex       # 绑定工具（L1，disable-tool 解除绑定）
+aitoolbox mcp enable <id> --restore-previous      # 重新启用并恢复禁用前的工具绑定（L1）
+aitoolbox mcp disable <id>                        # 从所有工具移除（L1）
+aitoolbox mcp sync --tool codex                   # 同步到指定工具或全部（L1；失败退出码 5 mcp_sync_failed）
+aitoolbox mcp import --tool codex --target-tool claude_code  # 从工具配置导入（L1）
+aitoolbox mcp delete <id>                         # 删除 MCP Server（L2）
 ```
 
 安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；只声明合法 `magpie.privacyModels` launcher（无 provider / middleware / hooks / agent 入口）的包归类为扩展插件（`PluginKind::Extension`），安装不启动 Bun。这是明确提示，不是静默失效。扩展插件的网关首页组件 `aiToolbox.gatewayWidgets[]` 已接入（记录在 `contributions.hasGatewayWidgets`），供网关首页自定义画布展示。开发细节见 `references/plugins.md`。

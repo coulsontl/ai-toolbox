@@ -21,6 +21,8 @@ mod kimi_runtime_location;
 mod kimi_sessions;
 #[path = "coding/mcp/command_normalize.rs"]
 mod mcp_command_normalize;
+#[path = "coding/mcp/sync_results.rs"]
+mod mcp_sync_results;
 #[path = "coding/oh_my_opencode_slim/adapter.rs"]
 mod oh_my_opencode_slim_adapter;
 #[path = "coding/open_code/opencode_roundtrip.rs"]

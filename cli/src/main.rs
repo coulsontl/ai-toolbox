@@ -6,12 +6,12 @@ use std::io::Read;
 
 use args::{
     CatalogCommand, ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand,
-    ConfigMode, GatewayCommand, ModelCommand, PersonaAppendPosition, PersonaCommand,
-    PersonaCreateFields, PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields,
-    PersonaTargetKind, PersonaUpdateFields, PluginApiKeysCommand, PluginCommand,
-    PluginSettingsFields, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
-    ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, SkillsCommand,
-    TakeoverMode,
+    ConfigMode, GatewayCommand, McpCommand, McpCreateFields, McpUpdateFields, ModelCommand,
+    PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
+    PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
+    PluginApiKeysCommand, PluginCommand, PluginSettingsFields, PluginTasksCommand, PricingCommand,
+    PrivacyCommand, PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand,
+    RouteFields, SkillsCommand, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -129,6 +129,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Pricing { command } => run_pricing(cli, command),
         Command::Catalog { command } => run_catalog(cli, command),
         Command::Skills { command } => run_skills(cli, command),
+        Command::Mcp { command, .. } => run_mcp(cli, command),
     }
 }
 
@@ -1431,6 +1432,360 @@ fn run_skills(cli: &Cli, command: &SkillsCommand) -> Result<Value, Failure> {
             let path = skill_update_path(id);
             Ok(client
                 .request(Method::Post, &path, Some(&json!({})))?
+                .body)
+        }
+    }
+}
+
+fn ensure_mcp_id(id: &str) -> Result<(), Failure> {
+    if id.trim().is_empty() {
+        Err(Failure::Usage("MCP server ID cannot be empty".to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+fn normalize_cli_tool(raw: &str, flag: &str) -> Result<String, Failure> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err(Failure::Usage(format!("{flag} value cannot be empty")))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn normalize_cli_tool_values(values: &[String], flag: &str) -> Result<Vec<String>, Failure> {
+    values
+        .iter()
+        .map(|raw| normalize_cli_tool(raw, flag))
+        .collect()
+}
+
+fn mcp_server_path(id: &str) -> String {
+    format!("/v1/mcp/servers/{}", encode_segment(id))
+}
+
+fn mcp_server_action_path(id: &str, action: &str) -> String {
+    format!("/v1/mcp/servers/{}/{}", encode_segment(id), action)
+}
+
+fn mcp_server_tool_path(id: &str, tool: &str) -> String {
+    format!(
+        "/v1/mcp/servers/{}/tools/{}",
+        encode_segment(id),
+        encode_segment(tool)
+    )
+}
+
+/// MCP scan/sync/import talk to tools and can wait on slow upstream configs.
+fn mcp_command_timeout(command: &McpCommand, base: u64) -> u64 {
+    match command {
+        McpCommand::Scan | McpCommand::Sync { .. } | McpCommand::Import { .. } => base.max(180),
+        _ => base,
+    }
+}
+
+/// Picks the field spelling already present in `--json-body` so a flag override
+/// never leaves both a snake_case and a camelCase alias in the same object
+/// (the server rejects duplicate aliases as a 400).
+fn set_mcp_alias(object: &mut Map<String, Value>, snake: &str, camel: &str, value: Value) {
+    let key = if object.contains_key(camel) && !object.contains_key(snake) {
+        camel
+    } else {
+        snake
+    };
+    object.insert(key.to_string(), value);
+}
+
+fn mcp_config_field_key(object: &Map<String, Value>) -> Result<&'static str, Failure> {
+    match (
+        object.contains_key("server_config"),
+        object.contains_key("serverConfig"),
+    ) {
+        (true, true) => Err(Failure::Usage(
+            "--json-body must not contain both 'server_config' and 'serverConfig'".to_string(),
+        )),
+        (false, true) => Ok("serverConfig"),
+        _ => Ok("server_config"),
+    }
+}
+
+/// Writes `--command` / `--arg` / `--url` into `server_config` without dropping
+/// other keys (`env`, `headers`, `args`, ...) already present in `--json-body`.
+fn write_mcp_config_flags(
+    body: &mut Value,
+    command: Option<&String>,
+    args: &[String],
+    url: Option<&String>,
+) -> Result<(), Failure> {
+    if command.is_none() && args.is_empty() && url.is_none() {
+        return Ok(());
+    }
+    let object = body.as_object_mut().expect("body is an object");
+    let config_key = mcp_config_field_key(object)?;
+    if !object.contains_key(config_key) {
+        object.insert(config_key.to_string(), json!({}));
+    }
+    let config = object
+        .get_mut(config_key)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            Failure::Usage(format!(
+                "--json-body '{config_key}' must be a JSON object"
+            ))
+        })?;
+    if let Some(command) = command {
+        config.insert("command".to_string(), json!(command));
+    }
+    if !args.is_empty() {
+        config.insert("args".to_string(), json!(args));
+    }
+    if let Some(url) = url {
+        config.insert("url".to_string(), json!(url));
+    }
+    Ok(())
+}
+
+/// `--json-body` is the base object; explicit flags override matching fields.
+fn mcp_create_body(fields: &McpCreateFields) -> Result<Value, Failure> {
+    let tools = normalize_cli_tool_values(&fields.tools, "--tool")?;
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    {
+        let object = body.as_object_mut().expect("body is an object");
+        if let Some(name) = &fields.name {
+            object.insert("name".to_string(), json!(name));
+        }
+        if let Some(server_type) = &fields.server_type {
+            set_mcp_alias(object, "server_type", "serverType", json!(server_type));
+        }
+        if !tools.is_empty() {
+            set_mcp_alias(object, "enabled_tools", "enabledTools", json!(tools));
+        }
+        if let Some(description) = &fields.description {
+            object.insert("description".to_string(), json!(description));
+        }
+        if !fields.tags.is_empty() {
+            object.insert("tags".to_string(), json!(fields.tags));
+        }
+        if let Some(timeout) = fields.timeout {
+            object.insert("timeout".to_string(), json!(timeout));
+        }
+    }
+    write_mcp_config_flags(
+        &mut body,
+        fields.command.as_ref(),
+        &fields.args,
+        fields.url.as_ref(),
+    )?;
+    Ok(body)
+}
+
+fn mcp_update_has_changes(fields: &McpUpdateFields) -> bool {
+    fields.json_body.is_some()
+        || fields.name.is_some()
+        || fields.server_type.is_some()
+        || fields.command.is_some()
+        || !fields.args.is_empty()
+        || fields.url.is_some()
+        || !fields.tools.is_empty()
+        || fields.clear_tools
+        || fields.description.is_some()
+        || !fields.tags.is_empty()
+        || fields.clear_tags
+        || fields.timeout.is_some()
+        || fields.clear_timeout
+}
+
+/// `--json-body` is the base object; explicit flags override matching fields.
+/// Without a body and without any flag the request is a guaranteed 400, so it
+/// fails locally as a usage error (exit 2) before reading discovery or connecting.
+/// An empty final object (for example `--json-body {}`) is the same guaranteed
+/// 400, so it is rejected locally too.
+fn mcp_update_body(fields: &McpUpdateFields) -> Result<Value, Failure> {
+    if !mcp_update_has_changes(fields) {
+        return Err(Failure::Usage(
+            "mcp update needs --json-body or at least one field flag".to_string(),
+        ));
+    }
+    let tools = normalize_cli_tool_values(&fields.tools, "--tool")?;
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    {
+        let object = body.as_object_mut().expect("body is an object");
+        if let Some(name) = &fields.name {
+            object.insert("name".to_string(), json!(name));
+        }
+        if let Some(server_type) = &fields.server_type {
+            set_mcp_alias(object, "server_type", "serverType", json!(server_type));
+        }
+        if !tools.is_empty() {
+            set_mcp_alias(object, "enabled_tools", "enabledTools", json!(tools));
+        } else if fields.clear_tools {
+            set_mcp_alias(object, "enabled_tools", "enabledTools", json!([]));
+        }
+        if let Some(description) = &fields.description {
+            object.insert("description".to_string(), json!(description));
+        }
+        if !fields.tags.is_empty() {
+            object.insert("tags".to_string(), json!(fields.tags));
+        } else if fields.clear_tags {
+            object.insert("tags".to_string(), json!([]));
+        }
+        if let Some(timeout) = fields.timeout {
+            object.insert("timeout".to_string(), json!(timeout));
+        } else if fields.clear_timeout {
+            object.insert("timeout".to_string(), Value::Null);
+        }
+    }
+    write_mcp_config_flags(
+        &mut body,
+        fields.command.as_ref(),
+        &fields.args,
+        fields.url.as_ref(),
+    )?;
+    if body.as_object().is_some_and(|map| map.is_empty()) {
+        return Err(Failure::Usage(
+            "Provide at least one field to update".to_string(),
+        ));
+    }
+    Ok(body)
+}
+
+fn run_mcp(cli: &Cli, command: &McpCommand) -> Result<Value, Failure> {
+    let timeout = mcp_command_timeout(command, cli.timeout);
+    match command {
+        McpCommand::List => {
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(Method::Get, "/v1/mcp/servers", None)?
+                .body)
+        }
+        McpCommand::Get { id } => {
+            ensure_mcp_id(id)?;
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(Method::Get, &mcp_server_path(id), None)?
+                .body)
+        }
+        McpCommand::Tools => {
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client.request(Method::Get, "/v1/mcp/tools", None)?.body)
+        }
+        McpCommand::Create { fields } => {
+            let body = mcp_create_body(fields)?;
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(Method::Post, "/v1/mcp/servers", Some(&body))?
+                .body)
+        }
+        McpCommand::Update { id, fields } => {
+            ensure_mcp_id(id)?;
+            let body = mcp_update_body(fields)?;
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(Method::Patch, &mcp_server_path(id), Some(&body))?
+                .body)
+        }
+        McpCommand::Delete { id } => {
+            ensure_mcp_id(id)?;
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(Method::Delete, &mcp_server_path(id), None)?
+                .body)
+        }
+        McpCommand::EnableTool { id, tool } => {
+            ensure_mcp_id(id)?;
+            let tool = normalize_cli_tool(tool, "--tool")?;
+            let client = connect_with_timeout(cli, timeout)?;
+            let body = json!({ "enabled": true });
+            Ok(client
+                .request(
+                    Method::Put,
+                    &mcp_server_tool_path(id, &tool),
+                    Some(&body),
+                )?
+                .body)
+        }
+        McpCommand::DisableTool { id, tool } => {
+            ensure_mcp_id(id)?;
+            let tool = normalize_cli_tool(tool, "--tool")?;
+            let client = connect_with_timeout(cli, timeout)?;
+            let body = json!({ "enabled": false });
+            Ok(client
+                .request(
+                    Method::Put,
+                    &mcp_server_tool_path(id, &tool),
+                    Some(&body),
+                )?
+                .body)
+        }
+        McpCommand::Enable {
+            id,
+            restore_previous,
+            tool,
+        } => {
+            ensure_mcp_id(id)?;
+            let tools = normalize_cli_tool_values(tool, "--tool")?;
+            let mut body = Map::new();
+            if *restore_previous {
+                body.insert("restorePrevious".to_string(), json!(true));
+            }
+            if !tools.is_empty() {
+                body.insert("tools".to_string(), json!(tools));
+            }
+            let client = connect_with_timeout(cli, timeout)?;
+            let body = Value::Object(body);
+            Ok(client
+                .request(Method::Post, &mcp_server_action_path(id, "enable"), Some(&body))?
+                .body)
+        }
+        McpCommand::Disable { id } => {
+            ensure_mcp_id(id)?;
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(
+                    Method::Post,
+                    &mcp_server_action_path(id, "disable"),
+                    Some(&json!({})),
+                )?
+                .body)
+        }
+        McpCommand::Sync { tool } => {
+            let tool = match tool {
+                Some(raw) => Some(normalize_cli_tool(raw, "--tool")?),
+                None => None,
+            };
+            let body = match &tool {
+                Some(tool) => json!({ "tool": tool }),
+                None => json!({}),
+            };
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client
+                .request(Method::Post, "/v1/mcp/sync", Some(&body))?
+                .body)
+        }
+        McpCommand::Scan => {
+            let client = connect_with_timeout(cli, timeout)?;
+            Ok(client.request(Method::Get, "/v1/mcp/scan", None)?.body)
+        }
+        McpCommand::Import {
+            tool,
+            target_tool,
+            no_follow_cc_switch_marks,
+        } => {
+            let source = normalize_cli_tool(tool, "--tool")?;
+            let tools = normalize_cli_tool_values(target_tool, "--target-tool")?;
+            let mut body = Map::new();
+            body.insert("toolKey".to_string(), json!(source));
+            if !tools.is_empty() {
+                body.insert("enabledTools".to_string(), json!(tools));
+            }
+            if *no_follow_cc_switch_marks {
+                body.insert("followCcSwitchMarks".to_string(), json!(false));
+            }
+            let client = connect_with_timeout(cli, timeout)?;
+            let body = Value::Object(body);
+            Ok(client
+                .request(Method::Post, "/v1/mcp/import", Some(&body))?
                 .body)
         }
     }
@@ -2911,6 +3266,50 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        if object.contains_key("server")
+            && object.contains_key("previousTools")
+            && object.contains_key("syncResults")
+        {
+            for line in format_mcp_enable_result(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("total_tools_scanned")
+            && object.contains_key("total_servers_found")
+            && object.contains_key("servers")
+        {
+            for line in format_mcp_scan_result(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("servers_imported")
+            && object.contains_key("servers_skipped")
+            && object.contains_key("servers_duplicated")
+        {
+            for line in format_mcp_import_result(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("tool")
+            && object.get("results").is_some_and(Value::is_array)
+        {
+            for line in format_mcp_sync_response(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("server_type")
+            && object.contains_key("server_config")
+            && object.contains_key("enabled_tools")
+        {
+            for line in format_mcp_server_detail(object) {
+                println!("{line}");
+            }
+            return;
+        }
         for key in ["clis", "providers", "plugins", "prompts", "models", "items"] {
             if let Some(items) = object.get(key).and_then(Value::as_array) {
                 if items.is_empty() {
@@ -3265,6 +3664,22 @@ fn summarize_item(item: &Value) -> String {
         Some(object) => object,
         None => return item.to_string(),
     };
+    // MCP server list rows, MCP runtime tools and MCP sync result items.
+    if object.contains_key("server_type")
+        && object.contains_key("server_config")
+        && object.contains_key("enabled_tools")
+    {
+        return summarize_mcp_server(object);
+    }
+    if object.contains_key("supports_mcp") && object.contains_key("mcp_config_path") {
+        return summarize_runtime_tool(object);
+    }
+    if object.contains_key("tool")
+        && object.contains_key("success")
+        && object.contains_key("error_message")
+    {
+        return summarize_mcp_sync_result_item(object);
+    }
     // Model routing / custom channel shapes.
     if object.contains_key("referencedRouteCount") {
         return summarize_custom_channel(object);
@@ -4194,6 +4609,268 @@ fn format_skill_update_result(object: &Map<String, Value>) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+fn mcp_tools_text(value: Option<&Value>) -> String {
+    let tools = value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|tool| !tool.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    if tools.is_empty() {
+        "-".to_string()
+    } else {
+        tools
+    }
+}
+
+/// `<id>  <name>  type=<type>  tools=<list|->` for `mcp list`, with
+/// `[disabled]` and `errors=<n>` suffixes when they carry signal.
+fn summarize_mcp_server(object: &Map<String, Value>) -> String {
+    let mut line = format!(
+        "{}  {}  type={}  tools={}",
+        text(object.get("id")),
+        text(object.get("name")),
+        text(object.get("server_type")),
+        mcp_tools_text(object.get("enabled_tools"))
+    );
+    if object.get("management_enabled").and_then(Value::as_bool) == Some(false) {
+        line.push_str("  [disabled]");
+    }
+    let error_count = object
+        .get("sync_details")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.get("status").and_then(Value::as_str) == Some("error"))
+                .count()
+        })
+        .unwrap_or(0);
+    if error_count > 0 {
+        line.push_str(&format!("  errors={error_count}"));
+    }
+    line
+}
+
+/// `<key>  <display_name>  [installed|not-installed]  <mcp_config_path|->`
+/// for `mcp tools`.
+fn summarize_runtime_tool(object: &Map<String, Value>) -> String {
+    let installed = if object.get("installed").and_then(Value::as_bool) == Some(true) {
+        "installed"
+    } else {
+        "not-installed"
+    };
+    let config_path = object
+        .get("mcp_config_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("-");
+    format!(
+        "{}  {}  [{installed}]  {config_path}",
+        text(object.get("key")),
+        text(object.get("display_name"))
+    )
+}
+
+/// `<server_name?>  <tool>  <ok|error>  <error_message?>` for one sync result.
+fn summarize_mcp_sync_result_item(object: &Map<String, Value>) -> String {
+    let mut line = String::new();
+    if let Some(server_name) = object
+        .get("server_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        line.push_str(server_name);
+        line.push_str("  ");
+    }
+    let status = if object.get("success").and_then(Value::as_bool) == Some(true) {
+        "ok"
+    } else {
+        "error"
+    };
+    line.push_str(&format!("{}  {status}", text(object.get("tool"))));
+    if let Some(message) = object
+        .get("error_message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        line.push_str("  ");
+        line.push_str(message);
+    }
+    line
+}
+
+/// Full human view of one MCP server DTO (`mcp get/create/update/enable-tool/
+/// disable-tool/disable`). `server_config` is intentionally never printed.
+fn format_mcp_server_detail(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("id:             {}", text(object.get("id"))),
+        format!("name:           {}", text(object.get("name"))),
+        format!("type:           {}", text(object.get("server_type"))),
+        format!(
+            "enabled:        {}",
+            bool_text(object.get("management_enabled"))
+        ),
+        format!(
+            "tools:          {}",
+            mcp_tools_text(object.get("enabled_tools"))
+        ),
+    ];
+    if let Some(timeout) = object.get("timeout").filter(|value| !value.is_null()) {
+        lines.push(format!("timeout:        {}", text(Some(timeout))));
+    }
+    lines.push("sync:".to_string());
+    let sync_details = object
+        .get("sync_details")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if sync_details.is_empty() {
+        lines.push("  (none)".to_string());
+    }
+    for detail in sync_details {
+        let Some(detail) = detail.as_object() else {
+            lines.push(format!("  {detail}"));
+            continue;
+        };
+        let mut line = format!(
+            "  {}  {}",
+            text(detail.get("tool")),
+            text(detail.get("status"))
+        );
+        if let Some(message) = detail
+            .get("error_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            line.push_str("  ");
+            line.push_str(message);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn format_mcp_sync_lines(results: &[Value]) -> Vec<String> {
+    if results.is_empty() {
+        return vec!["  (none)".to_string()];
+    }
+    results
+        .iter()
+        .map(|result| match result.as_object() {
+            Some(object) => format!("  {}", summarize_mcp_sync_result_item(object)),
+            None => format!("  {result}"),
+        })
+        .collect()
+}
+
+/// `mcp sync` response: optional `tool:` line plus per-result lines.
+fn format_mcp_sync_response(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(tool) = object.get("tool").and_then(Value::as_str) {
+        lines.push(format!("tool:           {tool}"));
+    }
+    lines.push("results:".to_string());
+    let results = object
+        .get("results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    lines.extend(format_mcp_sync_lines(results));
+    lines
+}
+
+/// `mcp enable` response: server detail, `previous tools` and restore sync results.
+fn format_mcp_enable_result(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = match object.get("server").and_then(Value::as_object) {
+        Some(server) => format_mcp_server_detail(server),
+        None => vec![format!("server:         {}", text(object.get("server")))],
+    };
+    lines.push(format!(
+        "previous tools: {}",
+        mcp_tools_text(object.get("previousTools"))
+    ));
+    lines.push("sync results:".to_string());
+    let sync_results = object
+        .get("syncResults")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    lines.extend(format_mcp_sync_lines(sync_results));
+    lines
+}
+
+/// `mcp scan` response: summary counts plus discovered server rows.
+fn format_mcp_scan_result(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "tools scanned:  {}",
+            count_text(object.get("total_tools_scanned"))
+        ),
+        format!(
+            "servers found:  {}",
+            count_text(object.get("total_servers_found"))
+        ),
+    ];
+    let servers = object
+        .get("servers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if servers.is_empty() {
+        lines.push("servers:        (none)".to_string());
+    } else {
+        lines.push("servers:".to_string());
+        for server in servers {
+            let Some(server) = server.as_object() else {
+                lines.push(format!("  {server}"));
+                continue;
+            };
+            lines.push(format!(
+                "  {}  {}  type={}",
+                text(server.get("tool_key")),
+                text(server.get("name")),
+                text(server.get("server_type"))
+            ));
+        }
+    }
+    lines
+}
+
+/// `mcp import` response: imported / skipped counts, duplicated names and errors.
+fn format_mcp_import_result(object: &Map<String, Value>) -> Vec<String> {
+    let duplicated = string_list(object.get("servers_duplicated")).join(", ");
+    let errors = string_list(object.get("errors")).join("; ");
+    let or_dash = |text: String| {
+        if text.is_empty() {
+            "-".to_string()
+        } else {
+            text
+        }
+    };
+    vec![
+        format!(
+            "imported:       {}",
+            count_text(object.get("servers_imported"))
+        ),
+        format!(
+            "skipped:        {}",
+            count_text(object.get("servers_skipped"))
+        ),
+        format!("duplicated:     {}", or_dash(duplicated)),
+        format!("errors:         {}", or_dash(errors)),
+    ]
 }
 
 fn bool_text(value: Option<&Value>) -> &'static str {
@@ -6241,5 +6918,588 @@ mod tests {
         assert!(lines.contains(&"  gpt-5  requests=2 tokens=120 cost=$0.001000".to_string()));
         assert!(lines.contains(&"by channel:".to_string()));
         assert!(lines.contains(&"  Channel A  requests=2 tokens=120 cost=$0.001000".to_string()));
+    }
+
+    fn temp_mcp_body(name: &str, value: &Value) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aitoolbox-{name}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, value.to_string()).expect("write temp body");
+        path
+    }
+
+    fn empty_mcp_create_fields() -> McpCreateFields {
+        McpCreateFields {
+            name: None,
+            server_type: None,
+            command: None,
+            args: Vec::new(),
+            url: None,
+            tools: Vec::new(),
+            description: None,
+            tags: Vec::new(),
+            timeout: None,
+            json_body: None,
+            request_timeout: None,
+        }
+    }
+
+    fn empty_mcp_update_fields() -> McpUpdateFields {
+        McpUpdateFields {
+            name: None,
+            server_type: None,
+            command: None,
+            args: Vec::new(),
+            url: None,
+            tools: Vec::new(),
+            clear_tools: false,
+            description: None,
+            tags: Vec::new(),
+            clear_tags: false,
+            timeout: None,
+            clear_timeout: false,
+            json_body: None,
+            request_timeout: None,
+        }
+    }
+
+    fn mcp_test_cli(command: Command) -> Cli {
+        Cli {
+            json: false,
+            timeout: 120,
+            control_file: Some(std::path::PathBuf::from("/nonexistent/control.json")),
+            command,
+        }
+    }
+
+    #[test]
+    fn mcp_create_body_keeps_json_base_and_overrides_fields() {
+        let path = temp_mcp_body(
+            "mcp-create-body",
+            &json!({
+                "name": "Base",
+                "serverType": "http",
+                "serverConfig": {
+                    "url": "https://base.test/mcp",
+                    "headers": {"Authorization": "Bearer token"},
+                    "extra": true
+                },
+                "enabledTools": ["old_tool"],
+                "tags": ["old"]
+            }),
+        );
+        let fields = McpCreateFields {
+            name: Some("Named".to_string()),
+            server_type: Some("stdio".to_string()),
+            command: Some("npx".to_string()),
+            args: vec!["-y".to_string(), "demo".to_string()],
+            url: Some("https://override.test/mcp".to_string()),
+            tools: vec!["codex".to_string()],
+            description: Some("desc".to_string()),
+            tags: vec!["a".to_string()],
+            timeout: Some(20),
+            json_body: Some(path.to_string_lossy().to_string()),
+            request_timeout: None,
+        };
+        let body = mcp_create_body(&fields).expect("create body");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(body["name"], "Named");
+        assert_eq!(body["serverType"], "stdio");
+        assert!(!body.as_object().unwrap().contains_key("server_type"));
+        assert!(!body.as_object().unwrap().contains_key("server_config"));
+        let config = body["serverConfig"].as_object().unwrap();
+        assert_eq!(config["command"], "npx");
+        assert_eq!(config["args"], json!(["-y", "demo"]));
+        assert_eq!(config["url"], "https://override.test/mcp");
+        assert_eq!(config["headers"]["Authorization"], "Bearer token");
+        assert_eq!(config["extra"], true);
+        assert_eq!(body["enabledTools"], json!(["codex"]));
+        assert!(!body.as_object().unwrap().contains_key("enabled_tools"));
+        assert_eq!(body["description"], "desc");
+        assert_eq!(body["tags"], json!(["a"]));
+        assert_eq!(body["timeout"], 20);
+
+        // No base: flags create the snake_case config object.
+        let mut fields = empty_mcp_create_fields();
+        fields.name = Some("Demo".to_string());
+        fields.server_type = Some("stdio".to_string());
+        fields.command = Some("npx".to_string());
+        fields.args = vec!["-y".to_string(), "demo".to_string()];
+        let body = mcp_create_body(&fields).expect("create body without base");
+        assert_eq!(
+            body,
+            json!({
+                "name": "Demo",
+                "server_type": "stdio",
+                "server_config": {"command": "npx", "args": ["-y", "demo"]}
+            })
+        );
+
+        // Whitespace tool values are rejected before reading/connecting.
+        let mut fields = empty_mcp_create_fields();
+        fields.tools = vec!["   ".to_string()];
+        let error = mcp_create_body(&fields).unwrap_err();
+        assert!(matches!(error, Failure::Usage(ref message) if message.contains("--tool")));
+        assert_eq!(error.exit_code(), 2);
+
+        // A non-object base config with config flags is a usage error.
+        let path = temp_mcp_body("mcp-create-bad-config", &json!({"server_config": null}));
+        let mut fields = empty_mcp_create_fields();
+        fields.command = Some("npx".to_string());
+        fields.json_body = Some(path.to_string_lossy().to_string());
+        let error = mcp_create_body(&fields).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(error, Failure::Usage(ref message) if message.contains("server_config")));
+    }
+
+    #[test]
+    fn mcp_update_body_requires_changes_and_supports_clear_flags() {
+        let error = mcp_update_body(&empty_mcp_update_fields()).unwrap_err();
+        assert!(matches!(error, Failure::Usage(ref message) if message.contains("at least one")));
+        assert_eq!(error.exit_code(), 2);
+
+        // `--json-body` pointing at `{}` is the same guaranteed server-side 400,
+        // so it is rejected locally with exit 2 instead of connecting.
+        let path = temp_mcp_body("mcp-update-empty-body", &json!({}));
+        let mut fields = empty_mcp_update_fields();
+        fields.json_body = Some(path.to_string_lossy().to_string());
+        let error = mcp_update_body(&fields).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            matches!(error, Failure::Usage(ref message) if message.contains("at least one field")),
+            "unexpected failure: {error:?}"
+        );
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.code(), "usage_error");
+
+        let path = temp_mcp_body(
+            "mcp-update-body",
+            &json!({
+                "enabledTools": ["old_tool"],
+                "tags": ["old"],
+                "serverConfig": {"url": "https://base.test/mcp", "env": {"A": "1"}}
+            }),
+        );
+        let fields = McpUpdateFields {
+            clear_tools: true,
+            description: Some(String::new()),
+            tags: vec!["new".to_string()],
+            clear_timeout: true,
+            url: Some("https://new.test/mcp".to_string()),
+            json_body: Some(path.to_string_lossy().to_string()),
+            ..empty_mcp_update_fields()
+        };
+        let body = mcp_update_body(&fields).expect("update body");
+        let _ = std::fs::remove_file(&path);
+        let object = body.as_object().unwrap();
+        assert_eq!(body["enabledTools"], json!([]));
+        assert!(!object.contains_key("enabled_tools"));
+        assert_eq!(body["description"], "");
+        assert_eq!(body["tags"], json!(["new"]));
+        assert_eq!(body["timeout"], Value::Null);
+        assert_eq!(body["serverConfig"]["url"], "https://new.test/mcp");
+        assert_eq!(body["serverConfig"]["env"]["A"], "1");
+        assert!(!object.contains_key("server_config"));
+
+        // Explicit --tool overrides the base list, preserving its alias spelling.
+        let path = temp_mcp_body(
+            "mcp-update-tools",
+            &json!({"enabledTools": ["old"], "timeout": 30}),
+        );
+        let mut fields = empty_mcp_update_fields();
+        fields.tools = vec![" codex ".to_string(), "claude_code".to_string()];
+        fields.json_body = Some(path.to_string_lossy().to_string());
+        let body = mcp_update_body(&fields).expect("update tools body");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(body["enabledTools"], json!(["codex", "claude_code"]));
+        assert!(!body.as_object().unwrap().contains_key("enabled_tools"));
+        assert_eq!(body["timeout"], 30);
+
+        // A bare --json-body counts as a change and passes the base through.
+        let path = temp_mcp_body("mcp-update-base-only", &json!({"name": "Renamed"}));
+        let mut fields = empty_mcp_update_fields();
+        fields.json_body = Some(path.to_string_lossy().to_string());
+        let body = mcp_update_body(&fields).expect("base-only update body");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(body, json!({"name": "Renamed"}));
+
+        // clear flags without a base create fresh snake_case fields.
+        let mut fields = empty_mcp_update_fields();
+        fields.clear_tools = true;
+        fields.clear_tags = true;
+        fields.timeout = Some(15);
+        let body = mcp_update_body(&fields).expect("clear flags body");
+        assert_eq!(
+            body,
+            json!({"enabled_tools": [], "tags": [], "timeout": 15})
+        );
+    }
+
+    #[test]
+    fn mcp_routes_validate_ids_and_tools_before_connecting() {
+        let cases: Vec<(McpCommand, &str)> = vec![
+            (McpCommand::Get { id: "  ".to_string() }, "MCP server ID"),
+            (McpCommand::Delete { id: "".to_string() }, "MCP server ID"),
+            (McpCommand::Disable { id: "\t".to_string() }, "MCP server ID"),
+            (
+                McpCommand::Update {
+                    id: " ".to_string(),
+                    fields: empty_mcp_update_fields(),
+                },
+                "MCP server ID",
+            ),
+            (
+                McpCommand::EnableTool {
+                    id: "srv-1".to_string(),
+                    tool: "  ".to_string(),
+                },
+                "--tool",
+            ),
+            (
+                McpCommand::DisableTool {
+                    id: "srv-1".to_string(),
+                    tool: "".to_string(),
+                },
+                "--tool",
+            ),
+            (
+                McpCommand::Enable {
+                    id: "srv-1".to_string(),
+                    restore_previous: false,
+                    tool: vec![" ".to_string()],
+                },
+                "--tool",
+            ),
+            (
+                McpCommand::Sync {
+                    tool: Some("  ".to_string()),
+                },
+                "--tool",
+            ),
+            (
+                McpCommand::Import {
+                    tool: " ".to_string(),
+                    target_tool: Vec::new(),
+                    no_follow_cc_switch_marks: false,
+                },
+                "--tool",
+            ),
+            (
+                McpCommand::Import {
+                    tool: "codex".to_string(),
+                    target_tool: vec!["".to_string()],
+                    no_follow_cc_switch_marks: false,
+                },
+                "--target-tool",
+            ),
+        ];
+        for (command, needle) in cases {
+            let cli = mcp_test_cli(Command::Mcp {
+                command: command.clone(),
+            });
+            let error = run_mcp(&cli, &command).expect_err("usage error expected");
+            assert!(
+                matches!(error, Failure::Usage(ref message) if message.contains(needle)),
+                "command={command:?} error={error:?}"
+            );
+            assert_eq!(error.exit_code(), 2);
+            assert_eq!(error.code(), "usage_error");
+        }
+
+        let cli = mcp_test_cli(Command::Mcp {
+            command: McpCommand::Update {
+                id: "srv-1".to_string(),
+                fields: empty_mcp_update_fields(),
+            },
+        });
+        let error = run_mcp(
+            &cli,
+            &McpCommand::Update {
+                id: "srv-1".to_string(),
+                fields: empty_mcp_update_fields(),
+            },
+        )
+        .expect_err("bare update must be a usage error");
+        assert!(matches!(error, Failure::Usage(ref message) if message.contains("at least one")));
+    }
+
+    #[test]
+    fn mcp_paths_percent_encode_ids_and_tool_keys() {
+        assert_eq!(
+            mcp_server_path("srv:1/a b"),
+            "/v1/mcp/servers/srv%3A1%2Fa%20b"
+        );
+        assert_eq!(
+            mcp_server_action_path("srv:1", "enable"),
+            "/v1/mcp/servers/srv%3A1/enable"
+        );
+        assert_eq!(
+            mcp_server_tool_path("srv:1", "plugin::x/y"),
+            "/v1/mcp/servers/srv%3A1/tools/plugin%3A%3Ax%2Fy"
+        );
+    }
+
+    #[test]
+    fn mcp_timeout_has_a_180_second_floor_for_scan_sync_and_import() {
+        assert_eq!(mcp_command_timeout(&McpCommand::List, 120), 120);
+        assert_eq!(mcp_command_timeout(&McpCommand::Scan, 120), 180);
+        assert_eq!(
+            mcp_command_timeout(&McpCommand::Sync { tool: None }, 120),
+            180
+        );
+        assert_eq!(
+            mcp_command_timeout(
+                &McpCommand::Import {
+                    tool: "codex".to_string(),
+                    target_tool: Vec::new(),
+                    no_follow_cc_switch_marks: false,
+                },
+                120,
+            ),
+            180
+        );
+        assert_eq!(mcp_command_timeout(&McpCommand::Scan, 900), 900);
+    }
+
+    #[test]
+    fn summarize_item_formats_mcp_servers_tools_and_sync_results() {
+        let server = json!({
+            "id": "srv-1",
+            "name": "Demo",
+            "server_type": "stdio",
+            "server_config": {"command": "npx", "env": {"SECRET": "hidden"}},
+            "enabled_tools": ["codex", "claude_code"],
+            "management_enabled": true,
+            "sync_details": []
+        });
+        assert_eq!(
+            summarize_item(&server),
+            "srv-1  Demo  type=stdio  tools=codex,claude_code"
+        );
+
+        let disabled = json!({
+            "id": "srv-2",
+            "name": "Broken",
+            "server_type": "http",
+            "server_config": {"url": "https://example.test/mcp"},
+            "enabled_tools": [],
+            "management_enabled": false,
+            "sync_details": [
+                {"tool": "codex", "status": "error", "synced_at": null, "error_message": "boom"},
+                {"tool": "claude_code", "status": "error", "synced_at": null, "error_message": "boom"},
+                {"tool": "kimi", "status": "ok", "synced_at": 1, "error_message": null}
+            ]
+        });
+        assert_eq!(
+            summarize_item(&disabled),
+            "srv-2  Broken  type=http  tools=-  [disabled]  errors=2"
+        );
+
+        let tool = json!({
+            "key": "codex",
+            "display_name": "Codex",
+            "installed": true,
+            "supports_mcp": true,
+            "mcp_config_path": "/tmp/codex/config.toml"
+        });
+        assert_eq!(
+            summarize_item(&tool),
+            "codex  Codex  [installed]  /tmp/codex/config.toml"
+        );
+        let missing = json!({
+            "key": "custom_tool",
+            "display_name": "Custom Tool",
+            "installed": false,
+            "supports_mcp": true,
+            "mcp_config_path": null
+        });
+        assert_eq!(
+            summarize_item(&missing),
+            "custom_tool  Custom Tool  [not-installed]  -"
+        );
+
+        let ok = json!({
+            "tool": "codex",
+            "success": true,
+            "error_message": null,
+            "server_id": "srv-1",
+            "server_name": "Demo"
+        });
+        assert_eq!(summarize_item(&ok), "Demo  codex  ok");
+        let legacy = json!({"tool": "codex", "success": true, "error_message": null});
+        assert_eq!(summarize_item(&legacy), "codex  ok");
+        let failed = json!({
+            "tool": "codex",
+            "success": false,
+            "error_message": "disk full",
+            "server_name": "Demo"
+        });
+        assert_eq!(summarize_item(&failed), "Demo  codex  error  disk full");
+    }
+
+    #[test]
+    fn format_mcp_server_detail_and_enable_result() {
+        let server = json!({
+            "id": "srv-1",
+            "name": "Demo",
+            "server_type": "stdio",
+            "server_config": {"command": "npx-secret-command"},
+            "enabled_tools": ["codex"],
+            "management_enabled": true,
+            "timeout": 30,
+            "sync_details": [
+                {"tool": "codex", "status": "ok", "synced_at": 1, "error_message": null},
+                {"tool": "claude_code", "status": "error", "synced_at": null, "error_message": "disk full"}
+            ]
+        });
+        let lines = format_mcp_server_detail(server.as_object().unwrap());
+        assert_eq!(
+            lines,
+            vec![
+                "id:             srv-1",
+                "name:           Demo",
+                "type:           stdio",
+                "enabled:        yes",
+                "tools:          codex",
+                "timeout:        30",
+                "sync:",
+                "  codex  ok",
+                "  claude_code  error  disk full",
+            ]
+        );
+        assert!(!lines.join("\n").contains("npx-secret-command"));
+
+        let minimal = json!({
+            "id": "srv-2",
+            "name": "Minimal",
+            "server_type": "http",
+            "server_config": {"url": "https://example.test/mcp"},
+            "enabled_tools": [],
+            "management_enabled": false,
+            "timeout": null,
+            "sync_details": []
+        });
+        let lines = format_mcp_server_detail(minimal.as_object().unwrap());
+        assert_eq!(
+            lines,
+            vec![
+                "id:             srv-2",
+                "name:           Minimal",
+                "type:           http",
+                "enabled:        no",
+                "tools:          -",
+                "sync:",
+                "  (none)",
+            ]
+        );
+
+        let enable = json!({
+            "server": server,
+            "previousTools": ["codex", "claude_code"],
+            "syncResults": [{
+                "tool": "codex",
+                "success": true,
+                "error_message": null,
+                "server_id": "srv-1",
+                "server_name": "Demo"
+            }]
+        });
+        let lines = format_mcp_enable_result(enable.as_object().unwrap());
+        assert!(lines.contains(&"id:             srv-1".to_string()));
+        assert!(lines.contains(&"previous tools: codex,claude_code".to_string()));
+        assert!(lines.contains(&"sync results:".to_string()));
+        assert!(lines.contains(&"  Demo  codex  ok".to_string()));
+    }
+
+    #[test]
+    fn format_mcp_sync_scan_and_import_results() {
+        let sync = json!({
+            "tool": "codex",
+            "results": [
+                {"tool": "codex", "success": true, "error_message": null, "server_name": "Demo"},
+                {"tool": "codex", "success": false, "error_message": "boom", "server_name": "Other"},
+                {"tool": "codex", "success": true, "error_message": null}
+            ]
+        });
+        assert_eq!(
+            format_mcp_sync_response(sync.as_object().unwrap()),
+            vec![
+                "tool:           codex",
+                "results:",
+                "  Demo  codex  ok",
+                "  Other  codex  error  boom",
+                "  codex  ok",
+            ]
+        );
+        let sync_all = json!({"tool": null, "results": []});
+        assert_eq!(
+            format_mcp_sync_response(sync_all.as_object().unwrap()),
+            vec!["results:", "  (none)"]
+        );
+
+        let scan = json!({
+            "total_tools_scanned": 3,
+            "total_servers_found": 2,
+            "servers": [
+                {"name": "Demo", "tool_key": "codex", "tool_name": "Codex", "server_type": "stdio", "server_config": {"command": "npx"}},
+                {"name": "Remote", "tool_key": "claude_code", "tool_name": "Claude Code", "server_type": "http", "server_config": {"url": "https://x"}}
+            ]
+        });
+        assert_eq!(
+            format_mcp_scan_result(scan.as_object().unwrap()),
+            vec![
+                "tools scanned:  3",
+                "servers found:  2",
+                "servers:",
+                "  codex  Demo  type=stdio",
+                "  claude_code  Remote  type=http",
+            ]
+        );
+        let empty_scan = json!({
+            "total_tools_scanned": 0,
+            "total_servers_found": 0,
+            "servers": []
+        });
+        assert_eq!(
+            format_mcp_scan_result(empty_scan.as_object().unwrap()),
+            vec![
+                "tools scanned:  0",
+                "servers found:  0",
+                "servers:        (none)",
+            ]
+        );
+
+        let imported = json!({
+            "servers_imported": 2,
+            "servers_skipped": 1,
+            "servers_duplicated": ["Demo (2)", "Other (2)"],
+            "errors": ["bad entry", "missing url"]
+        });
+        assert_eq!(
+            format_mcp_import_result(imported.as_object().unwrap()),
+            vec![
+                "imported:       2",
+                "skipped:        1",
+                "duplicated:     Demo (2), Other (2)",
+                "errors:         bad entry; missing url",
+            ]
+        );
+        let clean = json!({
+            "servers_imported": 0,
+            "servers_skipped": 0,
+            "servers_duplicated": [],
+            "errors": []
+        });
+        assert_eq!(
+            format_mcp_import_result(clean.as_object().unwrap()),
+            vec![
+                "imported:       0",
+                "skipped:        0",
+                "duplicated:     -",
+                "errors:         -",
+            ]
+        );
     }
 }

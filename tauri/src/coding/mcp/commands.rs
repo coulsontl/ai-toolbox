@@ -102,6 +102,30 @@ fn parse_antigravity_wsl_mcp_distro(tool_key: &str) -> Option<&str> {
 
 // ==================== MCP Server CRUD ====================
 
+/// Convert a stored MCP server row into its public DTO. Shared by the Tauri
+/// commands below and the control API's `/v1/mcp/*` routes.
+pub(crate) fn mcp_server_to_dto(server: McpServer) -> McpServerDto {
+    let sync_details = parse_sync_details_dto(&server);
+    McpServerDto {
+        id: server.id,
+        name: server.name,
+        server_type: server.server_type,
+        server_config: server.server_config,
+        enabled_tools: server.enabled_tools,
+        sync_details,
+        description: server.description,
+        user_group: server.user_group,
+        user_note: server.user_note,
+        tags: server.tags,
+        timeout: server.timeout,
+        sort_index: server.sort_index,
+        management_enabled: server.management_enabled,
+        disabled_previous_tools: server.disabled_previous_tools,
+        created_at: server.created_at,
+        updated_at: server.updated_at,
+    }
+}
+
 /// List all MCP servers
 #[ai_toolbox_rpc_macros::command]
 pub async fn mcp_list_servers(
@@ -109,27 +133,7 @@ pub async fn mcp_list_servers(
 ) -> Result<Vec<McpServerDto>, String> {
     let servers = mcp_store::get_mcp_servers(&state).await?;
 
-    Ok(servers
-        .into_iter()
-        .map(|s| McpServerDto {
-            id: s.id.clone(),
-            name: s.name.clone(),
-            server_type: s.server_type.clone(),
-            server_config: s.server_config.clone(),
-            enabled_tools: s.enabled_tools.clone(),
-            sync_details: parse_sync_details_dto(&s),
-            description: s.description.clone(),
-            user_group: s.user_group.clone(),
-            user_note: s.user_note.clone(),
-            tags: s.tags.clone(),
-            timeout: s.timeout,
-            sort_index: s.sort_index,
-            management_enabled: s.management_enabled,
-            disabled_previous_tools: s.disabled_previous_tools.clone(),
-            created_at: s.created_at,
-            updated_at: s.updated_at,
-        })
-        .collect())
+    Ok(servers.into_iter().map(mcp_server_to_dto).collect())
 }
 
 /// Resolve latest package versions for MCP stdio runner packages.
@@ -209,25 +213,7 @@ pub async fn mcp_create_server<R: Runtime>(
     let _ = app.emit("config-changed", "window");
     let _ = app.emit("mcp-changed", "window");
 
-    let sync_details = parse_sync_details_dto(&created);
-    Ok(McpServerDto {
-        id: created.id,
-        name: created.name,
-        server_type: created.server_type,
-        server_config: created.server_config,
-        enabled_tools: created.enabled_tools,
-        sync_details,
-        description: created.description,
-        user_group: created.user_group,
-        user_note: created.user_note,
-        tags: created.tags,
-        timeout: created.timeout,
-        sort_index: created.sort_index,
-        management_enabled: created.management_enabled,
-        disabled_previous_tools: created.disabled_previous_tools,
-        created_at: created.created_at,
-        updated_at: created.updated_at,
-    })
+    Ok(mcp_server_to_dto(created))
 }
 
 /// Update an existing MCP server
@@ -292,25 +278,7 @@ pub async fn mcp_update_server<R: Runtime>(
     let _ = app.emit("config-changed", "window");
     let _ = app.emit("mcp-changed", "window");
 
-    let sync_details = parse_sync_details_dto(&updated);
-    Ok(McpServerDto {
-        id: updated.id,
-        name: updated.name,
-        server_type: updated.server_type,
-        server_config: updated.server_config,
-        enabled_tools: updated.enabled_tools,
-        sync_details,
-        description: updated.description,
-        user_group: updated.user_group,
-        user_note: updated.user_note,
-        tags: updated.tags,
-        timeout: updated.timeout,
-        sort_index: updated.sort_index,
-        management_enabled: updated.management_enabled,
-        disabled_previous_tools: updated.disabled_previous_tools,
-        created_at: updated.created_at,
-        updated_at: updated.updated_at,
-    })
+    Ok(mcp_server_to_dto(updated))
 }
 
 /// Write-back half of `mcp_update_server`: clean up configs for removed tools
@@ -600,6 +568,8 @@ pub async fn mcp_restore_tools<R: Runtime>(
                 tool: tool_key.clone(),
                 success: false,
                 error_message: Some(format!("Tool not found: {}", tool_key)),
+                server_id: Some(server.id.clone()),
+                server_name: Some(server.name.clone()),
             });
             continue;
         };
@@ -610,6 +580,8 @@ pub async fn mcp_restore_tools<R: Runtime>(
                     tool: tool_key.clone(),
                     success: true,
                     error_message: None,
+                    server_id: Some(server.id.clone()),
+                    server_name: Some(server.name.clone()),
                 });
             }
             Err(e) => {
@@ -624,6 +596,8 @@ pub async fn mcp_restore_tools<R: Runtime>(
                     tool: tool_key.clone(),
                     success: false,
                     error_message: Some(e),
+                    server_id: Some(server.id.clone()),
+                    server_name: Some(server.name.clone()),
                 });
             }
         }
@@ -1026,6 +1000,8 @@ pub async fn mcp_sync_to_tool<R: Runtime>(
                     tool: toolKey.clone(),
                     success: true,
                     error_message: None,
+                    server_id: Some(server.id.clone()),
+                    server_name: Some(server.name.clone()),
                 });
             }
             Err(e) => {
@@ -1040,6 +1016,8 @@ pub async fn mcp_sync_to_tool<R: Runtime>(
                     tool: toolKey.clone(),
                     success: false,
                     error_message: Some(e),
+                    server_id: Some(server.id.clone()),
+                    server_name: Some(server.name.clone()),
                 });
             }
         }
@@ -1103,6 +1081,8 @@ async fn mcp_sync_all_internal<R: Runtime>(
                         tool: tool_key.clone(),
                         success: true,
                         error_message: None,
+                        server_id: Some(server.id.clone()),
+                        server_name: Some(server.name.clone()),
                     });
                 }
                 Err(e) => {
@@ -1117,6 +1097,8 @@ async fn mcp_sync_all_internal<R: Runtime>(
                         tool: tool_key.clone(),
                         success: false,
                         error_message: Some(e),
+                        server_id: Some(server.id.clone()),
+                        server_name: Some(server.name.clone()),
                     });
                 }
             }

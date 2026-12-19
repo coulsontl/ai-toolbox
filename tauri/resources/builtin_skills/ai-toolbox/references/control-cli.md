@@ -498,6 +498,40 @@ aitoolbox skills update <id>
 - 单目标失败不会中止其余目标：中央内容已刷新但至少一个目标 `status="error"` 时，HTTP 返回 500 `skill_sync_failed`（CLI 退出码 5），`error.message` 汇总 Skill 名称、`content_hash`、失败数量与每个 `tool: error`，完整结果放在 `error.details`；失败目标已写回 `sync_details` 的 `status="error"` 并保留原 `target_path` / `mode` / `synced_at`。修复工具目录或权限后重跑同一条 `skills update <id>` 即可：即使中央内容未变，之前 `status="error"` 的目标也会自动重试并在成功后清除错误。内置工具未安装属于 `status="skipped"`（`error` 为 `tool is not installed`），不算失败、不会返回 500。`management_enabled=false` 的 Skill 只刷新中央仓库内容，不同步任何工具（`targets` 为空）。
 - 命令名也接受单数别名 `skill`；文档与脚本统一写 `skills`。
 
+### 2.16 MCP（`mcp`）
+
+```bash
+aitoolbox mcp list
+aitoolbox mcp get <id>
+aitoolbox mcp tools
+aitoolbox mcp create --name <name> --type <stdio|http|sse> --command <cmd> [--arg <ARG>]... [--url <URL>] [--tool <TOOL>]... [--description <TEXT>] [--tag <TAG>]... [--timeout <MS>] [--json-body <PATH|->]
+aitoolbox mcp update <id> [--name <name>] [--type <stdio|http|sse>] [--command <cmd>] [--arg <ARG>]... [--url <URL>] [--tool <TOOL>]... [--clear-tools] [--description <TEXT>] [--tag <TAG>]... [--clear-tags] [--timeout <MS>] [--clear-timeout] [--json-body <PATH|->]
+aitoolbox mcp delete <id>
+aitoolbox mcp enable-tool <id> --tool <TOOL>
+aitoolbox mcp disable-tool <id> --tool <TOOL>
+aitoolbox mcp enable <id> [--restore-previous] [--tool <TOOL>]...
+aitoolbox mcp disable <id>
+aitoolbox mcp sync [--tool <TOOL>]
+aitoolbox mcp scan
+aitoolbox mcp import --tool <SOURCE_TOOL> [--target-tool <TOOL>]... [--no-follow-cc-switch-marks]
+```
+
+- 通用：所有 `<id>` 为空/仅空白、`--tool` 或 `--target-tool` 值为空时在本地报用法错误（退出码 2，不读取发现文件也不连接应用）。返回的 `McpServerDto` 在响应边界做**双层脱敏**：先 `redact_value`（覆盖 `server_config.env` 的密钥、URL userinfo 等），再检查 `server_config.headers` / `server_config.http_headers` 中命中 `is_secret_header_name` 的键（`Authorization`、`X-API-Key`、`X-Key`、`Proxy-Authorization`、`Api-Key` 等），非空值统一替换为 `***`；`bearer_token_env_var` 和非敏感头（如 `X-Trace`）保持可读。**`server_config` 里的 env、headers 和密钥只能通过 `--json-body`（文件或 `-` stdin）提交，不要写进 argv**；`create` / `update` 的显式 CLI 参数会覆盖 `--json-body` 中的同名字段（`--command` / `--arg` / `--url` 写入 `server_config` 对象，保留其中已有的 `env`、`headers` 等其它键，不产生重复的 snake_case/camelCase 别名）。
+- `mcp list`（L0，`GET /v1/mcp/servers`）返回全部 `McpServerDto`；人类输出每行 `<id>  <name>  type=<type>  tools=<list|->`，禁用时追加 `[disabled]`，`sync_details` 中有 `status="error"` 时追加 `errors=<N>`。
+- `mcp get <id>`（L0，`GET /v1/mcp/servers/:id`）返回单个 `McpServerDto`（不存在 404）；人类输出 `id` / `name` / `type` / `enabled` / `tools`、存在时的 `timeout`（毫秒），以及 `sync:` 下逐行 `tool  status  [error_message]`。`server_config` 永不打印。
+- `mcp tools`（L0，`GET /v1/mcp/tools`）返回支持 MCP 的 `RuntimeToolDto` 数组；人类输出每行 `<key>  <display_name>  [installed|not-installed]  <mcp_config_path|->`。
+- `mcp create`（L1，`mcp.server.create`，`POST /v1/mcp/servers`）：body 必须是 JSON 对象，顶层只接受 `name`、`server_type`/`serverType`、`server_config`/`serverConfig`、`enabled_tools`/`enabledTools`、`description`、`tags`、`timeout`；未知顶层字段、同义字段同时出现、非对象、类型错误都在授权前 400。`server_type` 只接受 `stdio` / `http` / `sse`（大小写不敏感，归一为小写）。`server_config` 必须是 JSON 对象且不得包含 `***`（掩码不可写回，400）：`stdio` 要求非空字符串 `command`，`http` / `sse` 要求非空字符串 `url`。`enabled_tools` 每项 trim、去重保序，且必须存在于支持 MCP 的运行时工具列表，否则 400。`timeout`（OpenCode 顶层毫秒字段，单位 ms；Codex/Grok 的秒级超时放在 `server_config.startup_timeout_sec` / `tool_timeout_sec`）必须是正整数（或省略/null）。`--json-body` 的字段拼写（含 camelCase）会被保留，CLI 参数覆盖同名字段。审批摘要只含操作、Server 名称、类型与工具键，**绝不包含 `server_config`**。
+- `mcp update <id>`（L1，`mcp.server.update`，`PATCH /v1/mcp/servers/:id`）：局部更新，顶层字段与 `create` 相同且严格拒绝未知字段；空对象或没有任何修改字段的 CLI 调用在本地报用法错误（退出码 2）。`description` 只能为字符串，`description: null` 400（空字符串 `""` 可写入以清空）；`timeout`（毫秒，单位 ms）是三态：省略保留旧值，`null` 清除，正整数设置，`<= 0` 或非整数 400。请求在授权前先针对当前原始记录做一次“试合并 + 校验”（不存在 404、缺少 `command` / `url` 等 400，不弹审批窗）；审批通过后**重新读取最新原始记录**再做 secret-preserving 合并（`merge_patch_preserving_secrets`：`***`、省略的键或 secret 键上的 `null` 保留原密文，`""` 清空），并沿用最新记录的 `timeout`（避免隐含覆盖）。`enabled_tools` / `tags` 更新为整体替换（trim、去重保序；`enabled_tools` 仍校验工具键）。CLI 的 `--clear-tools` / `--clear-tags` / `--clear-timeout` 分别与 `--tool` / `--tag` / `--timeout` 互斥。
+- `mcp delete <id>`（L2，`mcp.server.delete`，`DELETE /v1/mcp/servers/:id`）：body 必须是空 / `null` / `{}`（其它字段 400）；授权前确认 Server 存在（404），审批后再次确认仍存在再调用删除；成功返回 `{ "ok": true, "id": "<id>" }`。
+- `mcp enable-tool <id> --tool <TOOL>` / `mcp disable-tool <id> --tool <TOOL>`（L1，`mcp.server.set_tool`，`PUT /v1/mcp/servers/:id/tools/:tool`）：body 只接受 `{ "enabled": true|false }`（缺字段、未知键、非布尔 400）。Server 不存在 404；`management_enabled=false` 400；未知工具键 400（均在授权前）。审批后重新读取并确认；目标状态已满足时幂等不调用切换，否则调用 `mcp_toggle_tool`，最后返回重新读取并脱敏后的 `McpServerDto`。
+- `mcp enable <id> [--restore-previous] [--tool <TOOL>]...`（L1，`mcp.server.enable`，`POST /v1/mcp/servers/:id/enable`）：body 可为 `null` / `{}` 或 `{ "restorePrevious"?: bool, "tools"?: string[] }`；未知键、错误类型、`restorePrevious: true` 与非空 `tools` 同时出现（400）、`tools` 中的未知工具键（400）均在授权前拒绝；Server 不存在 404。审批后再次确认存在，调用 `mcp_set_management_enabled(..., true)` 取回 `previous_tools`；要恢复的列表优先用显式 `tools`（即使为空数组也不自动恢复），否则在 `restorePrevious: true` 时用 `previous_tools`，都不满足则不恢复。非空时调用 `mcp_restore_tools`。返回 `{ "server": <脱敏 McpServerDto>, "previousTools": [...], "syncResults": [...] }`（人类输出 Server 摘要、`previous tools` 与逐行 `sync results`）；任一恢复同步 `success=false` 时返回 500 `mcp_sync_failed`，完整已脱敏结果放在 `error.details`。
+- `mcp disable <id>`（L1，`mcp.server.disable`，`POST /v1/mcp/servers/:id/disable`）：body 只接受空 / `null` / `{}`；授权前检查存在（404），审批后再确认存在，调用 `mcp_set_management_enabled(..., false)`（会从各工具移除并记录 `disabled_previous_tools`），返回重新读取并脱敏后的 `McpServerDto`。
+- `mcp sync [--tool <TOOL>]`（L1，`mcp.sync`，`POST /v1/mcp/sync`）：body 可为 `null` / `{}` / `{ "tool": "<toolKey>" }`；未知键、空字符串、非字符串 400；指定 `tool` 时在授权前校验其存在于支持 MCP 的运行时工具列表（`get_mcp_runtime_tools`；仅支持 Skills 的内置工具如 `trae` / `shared_agents` / `qclaw` 返回 400，不弹审批窗）。审批后调用 `mcp_sync_to_tool` 或 `mcp_sync_all`；响应 `{ "tool": <tool|null>, "results": [...] }`，每条结果包含 `tool`、`success`、`error_message` 以及来源 `server_id` / `server_name`（历史载荷可省略）。任意结果 `success=false` 时返回 500 `mcp_sync_failed`，`error.details` 为 `{ "tool": ..., "results": [...] }`（已脱敏）；`error.message` 含失败的 `server_name/tool: error`。CLI 本地超时至少 180 秒。
+- `mcp scan`（L0，`GET /v1/mcp/scan`）扫描已安装工具中可导入的 MCP Server（不弹授权、不写库），返回 `total_tools_scanned`、`total_servers_found` 与 `servers[]`；每个 `servers[].server_config` 同样经过上述双层脱敏。人类输出统计与逐行 `<tool_key>  <name>  type=<server_type>`。
+- `mcp import --tool <SOURCE_TOOL> [--target-tool <TOOL>]... [--no-follow-cc-switch-marks]`（L1，`mcp.import`，`POST /v1/mcp/import`）：body 必须是 JSON 对象，只接受必填非空 `toolKey`（兼容 `tool_key`）、可选 `enabledTools`（兼容 `enabled_tools`，字符串数组，每项须为支持 MCP 的运行时工具）、可选 `followCcSwitchMarks`（兼容 `follow_cc_switch_marks`，布尔）；未知键、空串、类型错误 400。`toolKey` 为合成来源前缀 `cc_switch`、`plugin::`、`antigravity_plugin::`、`antigravity_wsl_mcp::` 时不校验静态运行时工具表，其余必须存在于支持 MCP 的运行时工具列表（`get_mcp_runtime_tools`，仅支持 Skills 的工具返回 400）。审批后调用 `mcp_import_from_tool` 并返回脱敏的 `McpImportResultDto`（`servers_imported` / `servers_skipped` / `servers_duplicated` / `errors`；人类输出同名统计行）。CLI `--target-tool` 映射为 `enabledTools`，`--no-follow-cc-switch-marks` 写入 `followCcSwitchMarks: false`；本地超时至少 180 秒。
+- CLI 的 `create` / `update` 中 `--timeout <MS>` 表示 MCP Server 自身的 OpenCode 毫秒超时（`McpServer.timeout`，单位 ms；秒级字段请写进 `--json-body` 的 `server_config.startup_timeout_sec` / `tool_timeout_sec`）；需要调整本地请求/授权等待超时时，把全局 `--timeout`（秒）写在 `mcp` 之前（例如 `aitoolbox --timeout 300 mcp create ... --timeout 60000`）。`mcp scan` / `mcp sync` / `mcp import` 的本地超时下限为 180 秒（`max(--timeout, 180)`）。
+- `read_only` 模式下所有写路由在授权弹窗前直接返回 403 `read_only`（退出码 4）；`approvalMode` 等策略与其它写域一致。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -548,13 +582,13 @@ aitoolbox skills update <id>
 | `read_only` | 控制面处于只读模式 | 停止写操作；请用户在设置里切换授权模式 |
 | `unsupported` | 该 CLI/能力不存在（如 WorkBuddy 的 `config`） | 换 CLI 或换能力；不要重试、不要尝试改数据库 |
 
-退出码 `5` 的常见 code：`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`skill_sync_failed`。`skill_sync_failed` 表示 Skill 内容已刷新但部分工具目标同步失败：按 `error.message` / `error.details.targets[]` 修复对应工具目录或权限后重试一次（重跑会只重试失败目标）。其它 code 可以修正参数/目标后重试一次。
+退出码 `5` 的常见 code：`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`skill_sync_failed`、`mcp_sync_failed`。`skill_sync_failed` 表示 Skill 内容已刷新但部分工具目标同步失败：按 `error.message` / `error.details.targets[]` 修复对应工具目录或权限后重试一次（重跑会只重试失败目标）。`mcp_sync_failed` 表示 MCP 同步（`mcp sync` 或 `mcp enable` 的恢复同步）至少有一个目标失败：按 `error.message` / `error.details.results[]`（`mcp enable` 为 `error.details.syncResults[]`）中的 `server_name`、`tool`、`error_message` 修复对应工具配置后重试一次。其它 code 可以修正参数/目标后重试一次。
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表、更新单个已托管 Skill（`skill.update`）。
-- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`skills list`、`POST /v1/plugins/personas/preview`。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表、更新单个已托管 Skill（`skill.update`）、创建/更新/启用/禁用 MCP Server 与工具绑定（`mcp.server.create` / `mcp.server.update` / `mcp.server.set_tool` / `mcp.server.enable` / `mcp.server.disable`）、同步 MCP（`mcp.sync`）、导入 MCP Server（`mcp.import`）。
+- L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价、删除 MCP Server（`mcp.server.delete`）。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`skills list`、`mcp list` / `mcp get` / `mcp tools` / `mcp scan`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -600,6 +634,18 @@ GET    /v1/catalog/status
 POST   /v1/catalog/sync
 GET    /v1/skills
 POST   /v1/skills/:id/update
+GET    /v1/mcp/servers
+POST   /v1/mcp/servers
+GET    /v1/mcp/servers/:id
+PATCH  /v1/mcp/servers/:id
+DELETE /v1/mcp/servers/:id
+PUT    /v1/mcp/servers/:id/tools/:tool
+POST   /v1/mcp/servers/:id/enable
+POST   /v1/mcp/servers/:id/disable
+GET    /v1/mcp/tools
+POST   /v1/mcp/sync
+GET    /v1/mcp/scan
+POST   /v1/mcp/import
 GET    /v1/plugins/providers
 GET    /v1/plugins/test-runs?kind=...&target=...&model=...&success=...&limit=...
 GET    /v1/plugins/providers/:provider/options

@@ -18,7 +18,7 @@ pub struct Cli {
     /// Request timeout in seconds. Keep it above the desktop approval timeout
     /// (`approvalTimeoutSecs` in the control API settings, default 60) or a
     /// write that is waiting for the user's click will be cut off locally.
-    #[arg(long, global = true, default_value_t = 120)]
+    #[arg(long, global = true, default_value_t = 120, id = "request_timeout", value_name = "TIMEOUT")]
     pub timeout: u64,
     /// Override the discovery file path
     #[arg(long, global = true, value_name = "PATH")]
@@ -112,6 +112,11 @@ pub enum Command {
     Skills {
         #[command(subcommand)]
         command: SkillsCommand,
+    },
+    /// Manage MCP servers and sync them to tools
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
     },
 }
 
@@ -833,6 +838,182 @@ pub enum SkillsCommand {
     Update {
         /// Managed Skill ID (from `aitoolbox skills list`)
         id: String,
+    },
+}
+
+/// Fields for `aitoolbox mcp create`. `--json-body` is the base object and
+/// explicit flags override the matching fields on it.
+#[derive(Debug, Args, Clone)]
+pub struct McpCreateFields {
+    /// MCP server display name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Transport type: stdio, http or sse
+    #[arg(long = "type", value_name = "TYPE")]
+    pub server_type: Option<String>,
+    /// Stdio command written into server_config.command
+    #[arg(long, value_name = "COMMAND")]
+    pub command: Option<String>,
+    /// Stdio command argument written into server_config.args (repeatable)
+    #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub args: Vec<String>,
+    /// HTTP/SSE endpoint URL written into server_config.url
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// Tool key enabled for this server (repeatable)
+    #[arg(long = "tool", value_name = "TOOL")]
+    pub tools: Vec<String>,
+    /// Free-form description
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Server tag (repeatable)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Per-server OpenCode timeout in milliseconds (positive integer)
+    #[arg(long = "timeout", value_name = "MS")]
+    pub timeout: Option<i64>,
+    /// Full MCP server JSON object (file path or - for stdin); use this for
+    /// env vars and headers so secrets never appear in argv
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+    /// Internal shadow of the global request `--timeout` flag so this
+    /// subcommand's `--timeout` can mean the per-server timeout instead. Pass
+    /// the request timeout before `mcp` (`aitoolbox --timeout N mcp ...`).
+    #[arg(long = "mcp-request-timeout", id = "request_timeout", hide = true, value_name = "SECONDS")]
+    pub request_timeout: Option<u64>,
+}
+
+/// Fields for `aitoolbox mcp update`. Every flag is optional; omitted fields
+/// keep their stored value. `--json-body` is the base object and explicit
+/// flags override the matching fields on it.
+#[derive(Debug, Args, Clone)]
+pub struct McpUpdateFields {
+    /// MCP server display name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Transport type: stdio, http or sse
+    #[arg(long = "type", value_name = "TYPE")]
+    pub server_type: Option<String>,
+    /// Stdio command written into server_config.command
+    #[arg(long, value_name = "COMMAND")]
+    pub command: Option<String>,
+    /// Stdio command argument written into server_config.args (repeatable, replaces the list)
+    #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub args: Vec<String>,
+    /// HTTP/SSE endpoint URL written into server_config.url
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// Tool key enabled for this server (repeatable, replaces the list)
+    #[arg(long = "tool", value_name = "TOOL")]
+    pub tools: Vec<String>,
+    /// Clear all enabled tools
+    #[arg(long, conflicts_with = "tools")]
+    pub clear_tools: bool,
+    /// Free-form description (empty string clears it)
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Server tag (repeatable, replaces the list)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Clear all tags
+    #[arg(long, conflicts_with = "tags")]
+    pub clear_tags: bool,
+    /// Per-server OpenCode timeout in milliseconds (positive integer)
+    #[arg(long = "timeout", value_name = "MS")]
+    pub timeout: Option<i64>,
+    /// Clear the per-server timeout
+    #[arg(long, conflicts_with = "timeout")]
+    pub clear_timeout: bool,
+    /// Partial MCP server JSON object (file path or - for stdin); use this for
+    /// env vars and headers so secrets never appear in argv
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+    /// Internal shadow of the global request `--timeout` flag so this
+    /// subcommand's `--timeout` can mean the per-server timeout instead. Pass
+    /// the request timeout before `mcp` (`aitoolbox --timeout N mcp ...`).
+    #[arg(long = "mcp-request-timeout", id = "request_timeout", hide = true, value_name = "SECONDS")]
+    pub request_timeout: Option<u64>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum McpCommand {
+    /// List MCP servers (secrets masked)
+    List,
+    /// Show one MCP server (secrets masked)
+    Get {
+        /// MCP server ID (from `aitoolbox mcp list`)
+        id: String,
+    },
+    /// List tools that support MCP
+    Tools,
+    /// Create an MCP server
+    Create {
+        #[command(flatten)]
+        fields: McpCreateFields,
+    },
+    /// Update an MCP server (omitted fields keep their stored value)
+    Update {
+        /// MCP server ID
+        id: String,
+        #[command(flatten)]
+        fields: McpUpdateFields,
+    },
+    /// Delete an MCP server
+    Delete {
+        /// MCP server ID
+        id: String,
+    },
+    /// Enable an MCP tool binding for a server
+    EnableTool {
+        /// MCP server ID
+        id: String,
+        /// Tool key to enable
+        #[arg(long, value_name = "TOOL")]
+        tool: String,
+    },
+    /// Disable an MCP tool binding for a server
+    DisableTool {
+        /// MCP server ID
+        id: String,
+        /// Tool key to disable
+        #[arg(long, value_name = "TOOL")]
+        tool: String,
+    },
+    /// Re-enable a management-disabled MCP server
+    Enable {
+        /// MCP server ID
+        id: String,
+        /// Restore the tool bindings recorded when the server was disabled
+        #[arg(long, conflicts_with = "tool")]
+        restore_previous: bool,
+        /// Explicit tool keys to bind after enabling (repeatable)
+        #[arg(long = "tool", value_name = "TOOL")]
+        tool: Vec<String>,
+    },
+    /// Disable an MCP server and remove it from all tools
+    Disable {
+        /// MCP server ID
+        id: String,
+    },
+    /// Sync MCP servers to one tool, or to every enabled tool
+    Sync {
+        /// Only sync to this tool key
+        #[arg(long, value_name = "TOOL")]
+        tool: Option<String>,
+    },
+    /// Scan installed tools for importable MCP servers
+    Scan,
+    /// Import MCP servers from a tool's config
+    Import {
+        /// Source tool key (or `cc_switch`)
+        #[arg(long, value_name = "TOOL")]
+        tool: String,
+        /// Enable each imported server for this AI Toolbox tool (repeatable)
+        #[arg(long = "target-tool", value_name = "TOOL")]
+        target_tool: Vec<String>,
+        /// Ignore CC Switch enabled_* markers when importing from `cc_switch`
+        #[arg(long)]
+        no_follow_cc_switch_marks: bool,
     },
 }
 
@@ -3300,5 +3481,293 @@ mod tests {
                 }
             } if range == "last_7_days"
         ));
+    }
+
+    #[test]
+    fn mcp_timeout_flag_is_the_server_timeout_not_the_request_timeout() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "mcp", "create", "--timeout", "30"]).unwrap();
+        assert_eq!(parsed.timeout, 120);
+        match parsed.command {
+            Command::Mcp {
+                command: McpCommand::Create { fields },
+                ..
+            } => assert_eq!(fields.timeout, Some(30)),
+            other => panic!("expected mcp create, got {other:?}"),
+        }
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "--timeout", "10", "mcp", "create"]).unwrap();
+        assert_eq!(parsed.timeout, 10);
+        match parsed.command {
+            Command::Mcp {
+                command: McpCommand::Create { fields },
+                ..
+            } => assert!(fields.timeout.is_none()),
+            other => panic!("expected mcp create, got {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "mcp",
+            "update",
+            "srv-1",
+            "--timeout",
+            "45",
+        ])
+        .unwrap();
+        assert_eq!(parsed.timeout, 120);
+        match parsed.command {
+            Command::Mcp {
+                command: McpCommand::Update { fields, .. },
+                ..
+            } => assert_eq!(fields.timeout, Some(45)),
+            other => panic!("expected mcp update, got {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "--timeout",
+            "300",
+            "mcp",
+            "create",
+            "--timeout",
+            "60",
+        ])
+        .unwrap();
+        assert_eq!(parsed.timeout, 300);
+        match parsed.command {
+            Command::Mcp {
+                command: McpCommand::Create { fields },
+                ..
+            } => assert_eq!(fields.timeout, Some(60)),
+            other => panic!("expected mcp create, got {other:?}"),
+        }
+
+        // Other commands keep the global request timeout after the subcommand.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "provider",
+            "list",
+            "--cli",
+            "claude",
+            "--timeout",
+            "10",
+        ])
+        .unwrap();
+        assert_eq!(parsed.timeout, 10);
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "mcp", "scan", "--timeout", "10"]).unwrap();
+        assert_eq!(parsed.timeout, 10);
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "mcp", "list", "--timeout", "10"]).unwrap();
+        assert_eq!(parsed.timeout, 10);
+    }
+
+    fn parse_mcp(args: &[&str]) -> McpCommand {
+        let parsed = Cli::try_parse_from(
+            std::iter::once("aitoolbox")
+                .chain(["mcp"].iter().copied())
+                .chain(args.iter().copied()),
+        )
+        .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+        match parsed.command {
+            Command::Mcp { command, .. } => command,
+            other => panic!("expected `mcp`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_all_mcp_subcommands() {
+        assert!(matches!(parse_mcp(&["list"]), McpCommand::List));
+        match parse_mcp(&["get", "srv-1"]) {
+            McpCommand::Get { id } => assert_eq!(id, "srv-1"),
+            other => panic!("expected mcp get, got {other:?}"),
+        }
+        assert!(matches!(parse_mcp(&["tools"]), McpCommand::Tools));
+        assert!(matches!(parse_mcp(&["scan"]), McpCommand::Scan));
+        match parse_mcp(&["delete", "srv-1"]) {
+            McpCommand::Delete { id } => assert_eq!(id, "srv-1"),
+            other => panic!("expected mcp delete, got {other:?}"),
+        }
+        match parse_mcp(&["disable", "srv-1"]) {
+            McpCommand::Disable { id } => assert_eq!(id, "srv-1"),
+            other => panic!("expected mcp disable, got {other:?}"),
+        }
+        match parse_mcp(&["enable-tool", "srv-1", "--tool", "codex"]) {
+            McpCommand::EnableTool { id, tool } => {
+                assert_eq!(id, "srv-1");
+                assert_eq!(tool, "codex");
+            }
+            other => panic!("expected mcp enable-tool, got {other:?}"),
+        }
+        match parse_mcp(&["disable-tool", "srv-1", "--tool", "codex"]) {
+            McpCommand::DisableTool { id, tool } => {
+                assert_eq!(id, "srv-1");
+                assert_eq!(tool, "codex");
+            }
+            other => panic!("expected mcp disable-tool, got {other:?}"),
+        }
+        match parse_mcp(&["sync"]) {
+            McpCommand::Sync { tool } => assert!(tool.is_none()),
+            other => panic!("expected mcp sync, got {other:?}"),
+        }
+        match parse_mcp(&["sync", "--tool", "codex"]) {
+            McpCommand::Sync { tool } => assert_eq!(tool.as_deref(), Some("codex")),
+            other => panic!("expected mcp sync, got {other:?}"),
+        }
+        match parse_mcp(&["enable", "srv-1", "--restore-previous"]) {
+            McpCommand::Enable {
+                id,
+                restore_previous,
+                tool,
+            } => {
+                assert_eq!(id, "srv-1");
+                assert!(restore_previous);
+                assert!(tool.is_empty());
+            }
+            other => panic!("expected mcp enable, got {other:?}"),
+        }
+        match parse_mcp(&["enable", "srv-1", "--tool", "codex", "--tool", "claude_code"]) {
+            McpCommand::Enable {
+                id,
+                restore_previous,
+                tool,
+            } => {
+                assert_eq!(id, "srv-1");
+                assert!(!restore_previous);
+                assert_eq!(tool, vec!["codex", "claude_code"]);
+            }
+            other => panic!("expected mcp enable, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "mcp",
+            "enable",
+            "srv-1",
+            "--restore-previous",
+            "--tool",
+            "codex"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_mcp_create_flags_and_json_body() {
+        let command = parse_mcp(&[
+            "create",
+            "--name",
+            "Demo",
+            "--type",
+            "stdio",
+            "--command",
+            "npx",
+            "--arg",
+            "-y",
+            "--arg",
+            "demo-server",
+            "--url",
+            "https://example.test/mcp",
+            "--tool",
+            "codex",
+            "--tool",
+            "claude_code",
+            "--description",
+            "hello",
+            "--tag",
+            "a",
+            "--tag",
+            "b",
+            "--timeout",
+            "30",
+            "--json-body",
+            "body.json",
+        ]);
+        let McpCommand::Create { fields } = command else {
+            panic!("expected mcp create");
+        };
+        assert_eq!(fields.name.as_deref(), Some("Demo"));
+        assert_eq!(fields.server_type.as_deref(), Some("stdio"));
+        assert_eq!(fields.command.as_deref(), Some("npx"));
+        assert_eq!(fields.args, vec!["-y", "demo-server"]);
+        assert_eq!(fields.url.as_deref(), Some("https://example.test/mcp"));
+        assert_eq!(fields.tools, vec!["codex", "claude_code"]);
+        assert_eq!(fields.description.as_deref(), Some("hello"));
+        assert_eq!(fields.tags, vec!["a", "b"]);
+        assert_eq!(fields.timeout, Some(30));
+        assert_eq!(fields.json_body.as_deref(), Some("body.json"));
+    }
+
+    #[test]
+    fn parses_mcp_update_flags_and_clear_conflicts() {
+        let command = parse_mcp(&[
+            "update",
+            "srv-1",
+            "--name",
+            "Renamed",
+            "--url",
+            "https://example.test/mcp",
+            "--clear-tools",
+            "--clear-tags",
+            "--clear-timeout",
+        ]);
+        let McpCommand::Update { id, fields } = command else {
+            panic!("expected mcp update");
+        };
+        assert_eq!(id, "srv-1");
+        assert_eq!(fields.name.as_deref(), Some("Renamed"));
+        assert_eq!(fields.url.as_deref(), Some("https://example.test/mcp"));
+        assert!(fields.clear_tools);
+        assert!(fields.clear_tags);
+        assert!(fields.clear_timeout);
+        assert!(fields.tools.is_empty());
+        assert!(fields.tags.is_empty());
+        assert!(fields.timeout.is_none());
+
+        for conflicting in [
+            vec!["update", "srv-1", "--tool", "codex", "--clear-tools"],
+            vec!["update", "srv-1", "--tag", "a", "--clear-tags"],
+            vec!["update", "srv-1", "--timeout", "10", "--clear-timeout"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    std::iter::once("aitoolbox")
+                        .chain(["mcp"].iter().copied())
+                        .chain(conflicting.iter().copied())
+                )
+                .is_err(),
+                "{conflicting:?}"
+            );
+        }
+
+        assert!(
+            Cli::try_parse_from(["aitoolbox", "mcp", "update", "srv-1", "--timeout", "abc"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_mcp_import_flags() {
+        let command = parse_mcp(&[
+            "import",
+            "--tool",
+            "codex",
+            "--target-tool",
+            "claude_code",
+            "--target-tool",
+            "codex",
+            "--no-follow-cc-switch-marks",
+        ]);
+        let McpCommand::Import {
+            tool,
+            target_tool,
+            no_follow_cc_switch_marks,
+        } = command
+        else {
+            panic!("expected mcp import");
+        };
+        assert_eq!(tool, "codex");
+        assert_eq!(target_tool, vec!["claude_code", "codex"]);
+        assert!(no_follow_cc_switch_marks);
     }
 }

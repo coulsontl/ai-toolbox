@@ -83,6 +83,8 @@ export interface McpSyncResult {
   tool: string;
   success: boolean;
   error_message: string | null;
+  server_id?: string | null;
+  server_name?: string | null;
 }
 
 export interface McpImportResult {
