@@ -23,6 +23,7 @@ import GatewayPrivacyCustomRulesSection from './GatewayPrivacyCustomRulesSection
 import GatewayPrivacyModelSection from './GatewayPrivacyModelSection';
 import GatewayPrivacyPreviewSection from './GatewayPrivacyPreviewSection';
 import GatewayPrivacyRouteToSection from './GatewayPrivacyRouteToSection';
+import GatewayPrivacyRulePacksSection from './GatewayPrivacyRulePacksSection';
 import GatewayPrivacyWordsSection from './GatewayPrivacyWordsSection';
 import styles from './GatewayPrivacySettings.module.less';
 
@@ -172,6 +173,17 @@ const GatewayPrivacyRulesModal: React.FC<Props> = ({ settings, onClose, onSaved 
               onScoreChange={(modelId, score) => change(
                 withPrivacyModelScore(draft, modelId, score),
               )}
+            />
+          ),
+        },
+        {
+          key: 'rulePacks',
+          label: t('gateway.privacy.tabs.rulePacks'),
+          children: (
+            <GatewayPrivacyRulePacksSection
+              switches={draft.plugin_rule_categories ?? {}}
+              disabled={saving}
+              onChange={(plugin_rule_categories) => change({ ...draft, plugin_rule_categories })}
             />
           ),
         },

@@ -32,6 +32,24 @@ impl PluginPaths {
         self.root().join("packages")
     }
 
+    /// `<app_data>/plugins/magpie-compat` — read-only Magpie-layout config
+    /// view (`plugins.json`, `library.json`) used as the plugin host's
+    /// working directory. Rebuilt on every host start and deliberately not
+    /// backed up: everything in it is derived or empty scaffolding.
+    pub fn magpie_compat_dir(&self) -> PathBuf {
+        self.root().join("magpie-compat")
+    }
+
+    /// `<app_data>/plugins/magpie-compat/plugins.json`.
+    pub fn magpie_compat_plugins_path(&self) -> PathBuf {
+        self.magpie_compat_dir().join("plugins.json")
+    }
+
+    /// `<app_data>/plugins/magpie-compat/library.json`.
+    pub fn magpie_compat_library_path(&self) -> PathBuf {
+        self.magpie_compat_dir().join("library.json")
+    }
+
     /// `<app_data>/plugins/plugin-auth.json` — OpenCode-shaped sign-in state.
     pub fn auth_path(&self) -> PathBuf {
         self.root().join("plugin-auth.json")
@@ -191,6 +209,7 @@ impl PluginPaths {
         for dir in [
             self.root(),
             self.packages_dir(),
+            self.magpie_compat_dir(),
             self.market_cache_dir(),
             self.runtime_host_dir(),
             self.bun_runtimes_dir(),
@@ -275,6 +294,15 @@ mod tests {
         let root = paths.root();
 
         assert_eq!(paths.packages_dir(), root.join("packages"));
+        assert_eq!(paths.magpie_compat_dir(), root.join("magpie-compat"));
+        assert_eq!(
+            paths.magpie_compat_plugins_path(),
+            root.join("magpie-compat").join("plugins.json")
+        );
+        assert_eq!(
+            paths.magpie_compat_library_path(),
+            root.join("magpie-compat").join("library.json")
+        );
         assert_eq!(paths.auth_path(), root.join("plugin-auth.json"));
         assert_eq!(paths.auth_lock_path(), root.join("plugin-auth.json.lock"));
         assert_eq!(paths.account_ref_key_path(), root.join("account-ref.key"));
@@ -369,6 +397,7 @@ mod tests {
         for dir in [
             paths.root(),
             paths.packages_dir(),
+            paths.magpie_compat_dir(),
             paths.market_cache_dir(),
             paths.runtime_host_dir(),
             paths.bun_runtimes_dir(),

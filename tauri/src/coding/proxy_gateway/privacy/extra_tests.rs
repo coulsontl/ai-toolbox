@@ -573,6 +573,7 @@ fn policy_updates_persist_actions_words_and_flags() {
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -1350,6 +1351,7 @@ fn keep_key_shape_defaults_false_for_legacy_json_and_partial_updates_publish_it(
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();

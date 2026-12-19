@@ -29,6 +29,11 @@ pub struct PrivacySettings {
     pub model: PrivacyModelSettings,
     /// Per-model minimum confidence. Keys must be known model names.
     pub model_scores: BTreeMap<String, f64>,
+    /// Per-category switches for plugin privacy rule packs, keyed by their
+    /// full `plugin:<package>:<category_id>` id. Missing keys use the
+    /// category's declared `on` default, so existing records need no migration.
+    #[serde(default)]
+    pub plugin_rule_categories: BTreeMap<String, bool>,
 }
 
 impl Default for PrivacySettings {
@@ -45,6 +50,7 @@ impl Default for PrivacySettings {
             route_to: None,
             model: PrivacyModelSettings::default(),
             model_scores: BTreeMap::new(),
+            plugin_rule_categories: BTreeMap::new(),
         }
     }
 }
@@ -138,6 +144,7 @@ pub struct PrivacySettingsUpdate {
     pub route_to: Option<Option<String>>,
     pub model: Option<PrivacyModelSettings>,
     pub model_scores: Option<BTreeMap<String, f64>>,
+    pub plugin_rule_categories: Option<BTreeMap<String, bool>>,
 }
 
 /// Distinguish an omitted field (`None`) from an explicit `null`

@@ -81,7 +81,7 @@ fn span(kind: &'static str, start: usize, end: usize) -> models::ModelSpan {
     models::ModelSpan {
         start,
         end,
-        kind,
+        kind: kind.to_string(),
         score: 0.9,
     }
 }
@@ -300,6 +300,7 @@ fn plugin_model_settings_save_and_survive_unrelated_updates() {
                 name: Some("plugin:demo:v1".into()),
             }),
             model_scores: Some(scores.clone()),
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -325,6 +326,7 @@ fn plugin_model_settings_save_and_survive_unrelated_updates() {
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -368,7 +370,13 @@ fn plugin_model_spans_use_the_selected_name_in_rule_ids() {
             "hello",
             false,
             &GlobalMappings::default(),
-            &[span("EMAIL", 0, 5)],
+            &[RequestSpan {
+                start: 0,
+                end: 5,
+                kind: "EMAIL".to_string(),
+                score: 0.9,
+                rule_id: "model:plugin:demo:v1".to_string(),
+            }],
         )
         .unwrap();
     assert_eq!(selected.len(), 1);
@@ -422,6 +430,7 @@ fn route_to_round_trips_and_updates_distinguish_null_from_missing() {
             route_to: Some(Some("plugin:demo:v1".into())),
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -445,6 +454,7 @@ fn route_to_round_trips_and_updates_distinguish_null_from_missing() {
             route_to: Some(None),
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -728,9 +738,10 @@ fn model_budget_disables_further_scans() {
         name: models::MODEL_NAME.to_string(),
         min_score: 0.8,
     };
-    let first = scan_text_with_cache(&cache, &dispatcher, "first");
+    let source = ScanSource::Model(dispatcher);
+    let first = scan_text_with_cache(&cache, &source, "first");
     assert_eq!(first.len(), 1);
-    let second = scan_text_with_cache(&cache, &dispatcher, "second");
+    let second = scan_text_with_cache(&cache, &source, "second");
     assert!(second.is_empty());
     assert_eq!(fake.calls(), 1);
     assert_eq!(
@@ -1009,4 +1020,73 @@ fn preview_runs_rules_only_without_a_detector() {
     assert_eq!(preview.detail.model_used, None);
     assert_eq!(preview.detail.model_failed, None);
     assert!(preview.detail.hits.iter().any(|hit| hit.by == "rule"));
+}
+
+
+#[test]
+fn plugin_rule_categories_default_for_legacy_settings_and_round_trip() {
+    let legacy: PrivacySettings =
+        serde_json::from_value(json!({"enabled": true})).unwrap();
+    assert!(legacy.plugin_rule_categories.is_empty());
+    let policy = CompiledPolicy::compile(&legacy).unwrap();
+    assert!(policy.rule_category_enabled("plugin:pkg:cat", true));
+    assert!(!policy.rule_category_enabled("plugin:pkg:cat", false));
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let update: PrivacySettingsUpdate = serde_json::from_value(json!({
+        "plugin_rule_categories": {
+            " plugin:pkg:cat ": false,
+            "plugin:pkg:other": true
+        }
+    }))
+    .unwrap();
+    let (saved, policy) = update_settings(&db, update).unwrap();
+    assert_eq!(
+        saved.plugin_rule_categories.get("plugin:pkg:cat"),
+        Some(&false)
+    );
+    assert_eq!(
+        saved.plugin_rule_categories.get("plugin:pkg:other"),
+        Some(&true)
+    );
+    assert!(!policy.rule_category_enabled("plugin:pkg:cat", true));
+    assert!(policy.rule_category_enabled("plugin:pkg:other", false));
+    assert_eq!(load_settings(&db).unwrap(), saved);
+    let value = serde_json::to_value(&saved).unwrap();
+    assert_eq!(value["plugin_rule_categories"]["plugin:pkg:cat"], false);
+    assert_eq!(value["plugin_rule_categories"]["plugin:pkg:other"], true);
+
+    // A partial update that omits the map keeps the saved switches.
+    let keep_update: PrivacySettingsUpdate =
+        serde_json::from_value(json!({"enabled": true})).unwrap();
+    let (kept, _) = update_settings(&db, keep_update).unwrap();
+    assert_eq!(kept.plugin_rule_categories, saved.plugin_rule_categories);
+}
+
+#[test]
+fn invalid_plugin_rule_category_keys_are_rejected_and_never_saved() {
+    let long_key = format!("plugin:{}", "a".repeat(600));
+    for invalid in ["", "plugin:", "not-prefixed", "plugin:a b", "plugin:a\nb", long_key.as_str()] {
+        let mut settings = PrivacySettings {
+            enabled: true,
+            ..PrivacySettings::default()
+        };
+        settings
+            .plugin_rule_categories
+            .insert(invalid.to_string(), true);
+        assert_eq!(
+            CompiledPolicy::compile(&settings).err().as_deref(),
+            Some("privacy_rule_category_invalid"),
+            "{invalid:?}"
+        );
+    }
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let update: PrivacySettingsUpdate = serde_json::from_value(json!({
+        "enabled": true,
+        "plugin_rule_categories": {"not-prefixed": false}
+    }))
+    .unwrap();
+    assert!(update_settings(&db, update).is_err());
+    assert!(load_settings(&db).unwrap().plugin_rule_categories.is_empty());
 }

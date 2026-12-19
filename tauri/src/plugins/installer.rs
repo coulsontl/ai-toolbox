@@ -28,10 +28,11 @@ use super::tasks::types::{
 };
 use super::types::{
     empty_json_object, InstalledPluginRecord, PluginActionManifest, PluginContributions,
-    PluginDeclaredFsRoot, PluginGatewayWidgetManifest, PluginKind, PluginPageManifest,
-    PluginPanelManifest, PluginPrivacyModelsLauncher, PluginReaderManifest, PluginReaderSupport,
-    PluginTabManifest, PluginTaskManifest, PluginTrayManifest, PluginTrayMenuItem,
-    DEFAULT_GATEWAY_WIDGET_HEIGHT, DEFAULT_GATEWAY_WIDGET_SPAN,
+    PluginDeclaredFsRoot, PluginGatewayWidgetManifest, PluginKind, PluginLocalizedText,
+    PluginPageManifest, PluginPanelManifest, PluginPrivacyModelsLauncher,
+    PluginPrivacyRuleCategory, PluginPrivacyRulesManifest, PluginReaderManifest,
+    PluginReaderSupport, PluginTabManifest, PluginTaskManifest, PluginTrayManifest,
+    PluginTrayMenuItem, DEFAULT_GATEWAY_WIDGET_HEIGHT, DEFAULT_GATEWAY_WIDGET_SPAN,
 };
 
 /// Single-file middleware entries Magpie accepts, in match order.
@@ -125,6 +126,12 @@ pub enum PluginSource {
         owner: String,
         repo: String,
     },
+    /// Any other git source `bun add` accepts (GitLab/Bitbucket, `git+https://`,
+    /// `git+ssh://`). Recorded with source type `github` so update checks keep
+    /// reinstalling it through the saved spec.
+    Git {
+        spec: String,
+    },
     Local {
         spec: String,
         path: PathBuf,
@@ -134,14 +141,17 @@ pub enum PluginSource {
 impl PluginSource {
     pub fn spec(&self) -> &str {
         match self {
-            Self::Npm { spec, .. } | Self::Github { spec, .. } | Self::Local { spec, .. } => spec,
+            Self::Npm { spec, .. }
+            | Self::Github { spec, .. }
+            | Self::Git { spec }
+            | Self::Local { spec, .. } => spec,
         }
     }
 
     pub fn source_type(&self) -> &'static str {
         match self {
             Self::Npm { .. } => "npm",
-            Self::Github { .. } => "github",
+            Self::Github { .. } | Self::Git { .. } => "github",
             Self::Local { .. } => "local",
         }
     }
@@ -162,13 +172,54 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
         return Err("A plugin source is required".to_string());
     }
 
+    if let Some(rest) = spec.strip_prefix("npm:") {
+        let after = rest.trim();
+        if after.is_empty() || contains_unsafe_source_chars(after) {
+            return Err(format!("'{after}' is not an npm package name"));
+        }
+        let (package_name, _version) = split_npm_spec(after);
+        if !market::is_valid_package_name(package_name) {
+            return Err(format!("'{after}' is not an npm package name"));
+        }
+        return Ok(PluginSource::Npm {
+            spec: after.to_string(),
+            package_name: package_name.to_string(),
+        });
+    }
+
     if let Some(rest) = spec.strip_prefix("github:") {
-        let (owner, repo) = parse_github_spec(rest)?;
+        let owner_repo = parse_git_repo_spec(rest)?;
         return Ok(PluginSource::Github {
             spec: spec.to_string(),
-            owner,
-            repo,
+            owner: owner_repo.0,
+            repo: owner_repo.1,
         });
+    }
+    if let Some(rest) = spec
+        .strip_prefix("gitlab:")
+        .or_else(|| spec.strip_prefix("bitbucket:"))
+    {
+        parse_git_repo_spec(rest)?;
+        return Ok(PluginSource::Git {
+            spec: spec.to_string(),
+        });
+    }
+
+    if spec.starts_with("git+") || spec.starts_with("git://") {
+        validate_git_url(spec)?;
+        return Ok(PluginSource::Git {
+            spec: spec.to_string(),
+        });
+    }
+
+    if spec.starts_with("https://") || spec.starts_with("http://") {
+        return parse_hosted_git_url(spec);
+    }
+
+    if spec.starts_with("file:") && !spec.starts_with("file://") {
+        return Err(
+            "file: sources are not supported; give a local path or file:// URL".to_string(),
+        );
     }
 
     if looks_like_local_path(spec) {
@@ -179,34 +230,240 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
         });
     }
 
-    let (package_name, _version) = split_npm_spec(spec);
-    if market::is_valid_package_name(package_name) {
-        return Ok(PluginSource::Npm {
-            spec: spec.to_string(),
-            package_name: package_name.to_string(),
+    // `owner/repo[#ref]` is GitHub shorthand unless a local path with that
+    // exact name exists.
+    if let Ok((owner, repo, reference)) = parse_github_shorthand(spec) {
+        if Path::new(spec).exists() {
+            let path = resolve_local_path(spec)?;
+            return Ok(PluginSource::Local {
+                spec: spec.to_string(),
+                path,
+            });
+        }
+        let normalized = match reference {
+            Some(reference) => format!("github:{owner}/{repo}#{reference}"),
+            None => format!("github:{owner}/{repo}"),
+        };
+        return Ok(PluginSource::Github {
+            spec: normalized,
+            owner,
+            repo,
         });
     }
 
+    if !contains_unsafe_source_chars(spec) {
+        let (package_name, _version) = split_npm_spec(spec);
+        if market::is_valid_package_name(package_name) {
+            return Ok(PluginSource::Npm {
+                spec: spec.to_string(),
+                package_name: package_name.to_string(),
+            });
+        }
+    }
+
     Err(format!(
-        "'{spec}' is not an npm package name, github:owner/repo, or a local plugin path"
+        "'{spec}' is not an npm package name, npm:<pkg>, github:owner/repo, owner/repo, a git URL, or a local plugin path"
     ))
 }
 
-fn parse_github_spec(rest: &str) -> Result<(String, String), String> {
-    let rest = rest.split('#').next().unwrap_or("").trim_end_matches('/');
-    let (owner, repo) = rest
-        .split_once('/')
-        .ok_or_else(|| "github: sources must be github:owner/repo".to_string())?;
-    let valid = |value: &str| {
-        !value.is_empty()
-            && value.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-            })
+/// Characters that must never reach a package/git spec handed to Bun: shell
+/// metacharacters, whitespace and control characters. `#` is handled by the
+/// git-spec parsers because it separates a ref.
+fn contains_unsafe_source_chars(value: &str) -> bool {
+    value.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                ';' | '&' | '|' | '$' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '[' | ']'
+                    | '*' | '?' | '!' | '\'' | '"' | '~' | '^' | '%'
+            )
+    })
+}
+
+fn is_safe_git_ref(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.len() <= 256
+        && !reference.contains("..")
+        && !reference.contains("@{")
+        && !reference.contains(':')
+        && !reference.contains('\\')
+        && !contains_unsafe_source_chars(reference)
+}
+
+/// Parse the `owner/repo[#ref]` tail shared by `github:`, `gitlab:` and
+/// `bitbucket:` specs.
+fn parse_git_repo_spec(rest: &str) -> Result<(String, String), String> {
+    if contains_unsafe_source_chars(rest) {
+        return Err("Git sources contain unsafe characters".to_string());
+    }
+    let path = match rest.split_once('#') {
+        Some((path, reference)) => {
+            if !is_safe_git_ref(reference) {
+                return Err("Git source refs contain unsafe characters".to_string());
+            }
+            path
+        }
+        None => rest,
     };
-    if !valid(owner) || !valid(repo) {
-        return Err("github: sources must be github:owner/repo".to_string());
+    let path = path.trim_end_matches('/');
+    let (owner, repo) = path
+        .split_once('/')
+        .ok_or_else(|| "Git sources must be owner/repo".to_string())?;
+    if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
+        return Err("Git sources must be owner/repo".to_string());
     }
     Ok((owner.to_string(), repo.to_string()))
+}
+
+fn is_valid_git_repo_part(value: &str, require_leading_alnum: bool) -> bool {
+    if value.is_empty() || value == "." || value == ".." {
+        return false;
+    }
+    if require_leading_alnum
+        && !value.starts_with(|character: char| character.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+}
+
+/// GitHub's `owner/repo[#ref]` shorthand. A scoped npm name (`@scope/pkg`),
+/// paths, drive-rooted values and anything with unsafe characters are not
+/// shorthand.
+fn parse_github_shorthand(spec: &str) -> Result<(String, String, Option<String>), String> {
+    if spec.starts_with('@')
+        || spec.starts_with('.')
+        || spec.starts_with('/')
+        || spec.starts_with('\\')
+        || is_drive_path(spec)
+        || spec.contains(':')
+    {
+        return Err("not a GitHub shorthand".to_string());
+    }
+    let (path, reference) = match spec.split_once('#') {
+        Some((path, reference)) => {
+            if !is_safe_git_ref(reference) {
+                return Err("git ref contains unsafe characters".to_string());
+            }
+            (path, Some(reference.to_string()))
+        }
+        None => (spec, None),
+    };
+    if contains_unsafe_source_chars(path) {
+        return Err("git shorthand contains unsafe characters".to_string());
+    }
+    let mut parts = path.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("not a GitHub shorthand".to_string());
+    };
+    if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
+        return Err("not a GitHub shorthand".to_string());
+    }
+    Ok((owner.to_string(), repo.to_string(), reference))
+}
+
+/// Validate a `git+https://`, `git+ssh://` or `git://` URL. Only those
+/// schemes are accepted; `git+file://` and other disguised local schemes are
+/// refused instead of being handed to Bun.
+fn validate_git_url(spec: &str) -> Result<(), String> {
+    if contains_unsafe_source_chars(spec) || spec.contains('\\') {
+        return Err("Git URLs contain unsafe characters".to_string());
+    }
+    let rest = if let Some(rest) = spec.strip_prefix("git+https://") {
+        rest
+    } else if let Some(rest) = spec.strip_prefix("git+ssh://") {
+        rest
+    } else if let Some(rest) = spec.strip_prefix("git://") {
+        rest
+    } else {
+        return Err(
+            "Only git+https://, git+ssh:// and git:// URLs are supported for git sources"
+                .to_string(),
+        );
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('-') || rest.contains("file://") {
+        return Err("Git URLs must name a repository host".to_string());
+    }
+    // The authority (up to the first path separator or scp-style colon) must
+    // be non-empty, and the path after it must be non-empty too.
+    let authority_end = rest
+        .find(['/', ':'])
+        .ok_or_else(|| "Git URLs must include a repository path".to_string())?;
+    let authority = &rest[..authority_end];
+    let path = &rest[authority_end + 1..];
+    if authority.is_empty() || path.is_empty() {
+        return Err("Git URLs must include a repository host and path".to_string());
+    }
+    Ok(())
+}
+
+/// Accept hosted repository pages: GitHub URLs are normalized to
+/// `github:owner/repo[#ref]`; GitLab and Bitbucket URLs are validated and
+/// passed to Bun unchanged.
+fn parse_hosted_git_url(spec: &str) -> Result<PluginSource, String> {
+    if contains_unsafe_source_chars(spec) || spec.contains('\\') {
+        return Err("Git URLs contain unsafe characters".to_string());
+    }
+    let after_scheme = spec
+        .strip_prefix("https://")
+        .or_else(|| spec.strip_prefix("http://"))
+        .ok_or_else(|| "Unsupported URL scheme".to_string())?;
+    let (authority, rest) = after_scheme
+        .split_once('/')
+        .ok_or_else(|| "Git URLs must name a repository owner and repo".to_string())?;
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err("Git URLs must not carry credentials or ports".to_string());
+    }
+    let host = authority.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let (path, reference) = match rest.split_once('#') {
+        Some((path, reference)) => {
+            if !is_safe_git_ref(reference) {
+                return Err("Git URL refs contain unsafe characters".to_string());
+            }
+            (path, Some(reference))
+        }
+        None => (rest, None),
+    };
+    if path.contains('?') {
+        return Err("Git URLs must not carry a query string".to_string());
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() || path.split('/').any(|part| part.is_empty() || part == "..") {
+        return Err("Git URLs must include a repository path".to_string());
+    }
+    if host == "github.com" {
+        let (owner, repo) = path
+            .split_once('/')
+            .ok_or_else(|| "GitHub URLs must name an owner and repository".to_string())?;
+        if repo.contains('/') {
+            return Err("GitHub URLs must name an owner and repository".to_string());
+        }
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
+            return Err("GitHub URLs must name an owner and repository".to_string());
+        }
+        let normalized = match reference {
+            Some(reference) => format!("github:{owner}/{repo}#{reference}"),
+            None => format!("github:{owner}/{repo}"),
+        };
+        return Ok(PluginSource::Github {
+            spec: normalized,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        });
+    }
+    if host == "gitlab.com" || host == "bitbucket.org" {
+        return Ok(PluginSource::Git {
+            spec: spec.to_string(),
+        });
+    }
+    Err(format!(
+        "Unsupported git host '{host}'; use github.com, gitlab.com, bitbucket.org or a git+https:// / git+ssh:// URL"
+    ))
 }
 
 fn looks_like_local_path(spec: &str) -> bool {
@@ -266,6 +523,9 @@ struct PackageJson {
     main: String,
     #[serde(default)]
     exports: Value,
+    /// npm keywords, any shape: only an array of strings names a keyword.
+    #[serde(default)]
+    keywords: Value,
     #[serde(default)]
     magpie: Value,
     /// Host-extension namespace. Readers live here as `aiToolbox.readers`;
@@ -297,6 +557,7 @@ pub struct PackageInspection {
     pub net_allow_hosts: Vec<String>,
     pub permissions: Vec<String>,
     pub contributions: PluginContributions,
+    pub privacy_rules: Option<PluginPrivacyRulesManifest>,
     pub options: Value,
     pub summary: BTreeMap<String, String>,
     pub icon: String,
@@ -315,6 +576,7 @@ impl PackageInspection {
             || !self.readers.is_empty()
             || !self.tasks.is_empty()
             || self.contributions.has_privacy_models
+            || self.contributions.has_privacy_rules
             || self
                 .tray
                 .as_ref()
@@ -482,7 +744,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         );
     }
     let permissions = dedupe_strings(permissions);
-    let contributions = package_contributions(
+    let (contributions, privacy_rules) = package_contributions(
         &magpie,
         path,
         !readers.is_empty(),
@@ -493,34 +755,49 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
     );
     let has_hooks = contributions.has_hooks;
 
-    // A provider package with gateway hooks is `Both` (it serves a provider
-    // and runs async hooks in the same Bun host). Hooks without a provider
-    // are a middleware-kind package: the rquickjs engine ignores it because
-    // `middleware_entry` is empty, and the Bun host picks it up by capability.
-    let kind = match (has_provider_entry, has_middleware, has_hooks) {
-        (true, _, _) if has_middleware || has_hooks => PluginKind::Both,
-        (true, _, _) => PluginKind::Provider,
-        (false, _, true) => PluginKind::Middleware,
-        (false, true, false) => PluginKind::Middleware,
-        // Agent-only packages never need Bun; a package that also serves a
-        // provider or middleware keeps that kind and still exposes the agent.
-        (false, false, false) if contributions.has_agent => PluginKind::Agent,
-        // Tabs, readers, tray menus, scheduled tasks and privacy-model
-        // launchers are host extensions. A package that also declares a
-        // Magpie page or panel is still an Extension: the tab UI wins, and
-        // the page keeps working beside it.
-        (false, false, false)
-            if !tabs.is_empty()
-                || !gateway_widgets.is_empty()
-                || !readers.is_empty()
-                || has_tray
-                || !tasks.is_empty()
-                || contributions.has_privacy_models =>
-        {
-            PluginKind::Extension
-        }
-        (false, false, false) if !pages.is_empty() || !panels.is_empty() => PluginKind::Page,
-        (false, false, false) => PluginKind::Unknown,
+    // Classification follows Magpie's `npmkind.go` order:
+    //   1. `magpie.agent` wins even when the package also has `main`/`exports`;
+    //      that module is what keeps the agent working and stays flagged as
+    //      `has_provider_entry` so the Bun host still loads it.
+    //   2. Tabs, readers, tray, tasks and gateway widgets stay host extensions.
+    //   3. `magpie.page(s)` is a Page when the package has no host entry, or
+    //      says `magpie-page` in its keywords (Magpie `SaysPage`); a provider
+    //      with a settings page beside it and no keyword stays a provider.
+    //   4. Privacy launchers, gateway hooks and middleware alone are host
+    //      extensions/middleware; a host entry plus hooks/middleware is Both.
+    //   5. Everything else with a host entry is a provider.
+    let has_ui_extension = !tabs.is_empty()
+        || !gateway_widgets.is_empty()
+        || !readers.is_empty()
+        || has_tray
+        || !tasks.is_empty();
+    let has_privacy_launcher =
+        contributions.has_privacy_models || contributions.has_privacy_rules;
+    let says_page = !pages.is_empty()
+        && (!has_provider_entry || keyword_present(&package.keywords, "magpie-page"));
+    let kind = if contributions.has_agent {
+        PluginKind::Agent
+    } else if !has_provider_entry && (has_middleware || has_hooks) {
+        // Hooks/middleware without a host entry: the rquickjs engine ignores a
+        // hooks-only package because `middleware_entry` stays empty, and the
+        // Bun host picks it up by capability.
+        PluginKind::Middleware
+    } else if !has_provider_entry && has_ui_extension {
+        // A package that also declares a Magpie page or panel is still an
+        // Extension: the tab UI wins, and the page keeps working beside it.
+        PluginKind::Extension
+    } else if says_page {
+        PluginKind::Page
+    } else if !has_provider_entry && has_privacy_launcher {
+        PluginKind::Extension
+    } else if has_provider_entry && (has_middleware || has_hooks) {
+        PluginKind::Both
+    } else if has_provider_entry {
+        PluginKind::Provider
+    } else if !panels.is_empty() {
+        PluginKind::Page
+    } else {
+        PluginKind::Unknown
     };
 
     // A package whose only declared capability was an invalid reader or tab
@@ -604,6 +881,7 @@ pub fn inspect_installed_package(path: &Path) -> Result<PackageInspection, Strin
         net_allow_hosts,
         permissions,
         contributions,
+        privacy_rules,
         options: magpie
             .get("options")
             .filter(|options| options.is_object())
@@ -742,7 +1020,7 @@ fn package_contributions(
     has_gateway_widgets: bool,
     has_tray: bool,
     has_tasks: bool,
-) -> PluginContributions {
+) -> (PluginContributions, Option<PluginPrivacyRulesManifest>) {
     let hooks_marker = magpie_entry(magpie, "hooks");
     let hooks_entry = hooks_marker
         .clone()
@@ -755,39 +1033,171 @@ fn package_contributions(
     let has_actions = non_empty_array(magpie.get("actions"));
     let has_replaces = page_replaces_declared(magpie);
     let has_agent = agent_declared(magpie.get("agent"));
-    let privacy_models = privacy_models_launcher(magpie.get("privacyModels"));
+    // A package that declares a valid rule pack is a rule pack, not a model:
+    // Magpie does not list it in the model picker even when it also carries a
+    // `privacyModels` block.
+    let privacy_rules = privacy_rules_manifest(magpie.get("privacyRules"));
+    let has_privacy_rules = privacy_rules.is_some();
+    let privacy_models = if has_privacy_rules {
+        None
+    } else {
+        privacy_models_launcher(magpie.get("privacyModels"))
+    };
     let has_privacy_models = privacy_models.is_some();
     let privacy_models_declared = privacy_models_is_declared(magpie.get("privacyModels"));
+    let privacy_rules_declared = privacy_rules_is_declared(magpie.get("privacyRules"));
 
-    // `hooks`, `panels`, `actions` and a legal `privacyModels` launcher are
-    // consumed by this build. Only capabilities still not wired into the
-    // host, or a `privacyModels` declaration that did not parse into a
-    // launcher, stay in this list in a fixed order the frontend can render
-    // without sorting.
+    // `hooks`, `panels`, `actions`, a legal `privacyModels` launcher and a
+    // legal `privacyRules` pack are consumed by this build. Only capabilities
+    // still not wired into the host, or a privacy declaration that did not
+    // parse into a usable launcher, stay in this list in a fixed order the
+    // frontend can render without sorting.
     let mut unsupported_features = Vec::new();
     if has_replaces {
         unsupported_features.push("replaces".to_string());
     }
-    if privacy_models_declared && !has_privacy_models {
+    if privacy_models_declared && !has_privacy_models && !has_privacy_rules {
         unsupported_features.push("privacyModels".to_string());
     }
-
-    PluginContributions {
-        has_hooks,
-        hooks_entry,
-        has_panels,
-        has_actions,
-        has_replaces,
-        has_agent,
-        has_readers,
-        has_tabs,
-        has_gateway_widgets,
-        has_tray,
-        has_tasks,
-        has_privacy_models,
-        privacy_models,
-        unsupported_features,
+    if privacy_rules_declared && !has_privacy_rules {
+        unsupported_features.push("privacyRules".to_string());
     }
+
+    (
+        PluginContributions {
+            has_hooks,
+            hooks_entry,
+            has_panels,
+            has_actions,
+            has_replaces,
+            has_agent,
+            has_readers,
+            has_tabs,
+            has_gateway_widgets,
+            has_tray,
+            has_tasks,
+            has_privacy_models,
+            privacy_models,
+            has_privacy_rules,
+            unsupported_features,
+        },
+        privacy_rules,
+    )
+}
+
+/// A rule pack declared in `magpie.privacyRules`. The command must be a
+/// relative file path inside the plugin folder without shell metacharacters;
+/// categories need unique ids and placeholder-kind labels.
+fn privacy_rules_manifest(value: Option<&Value>) -> Option<PluginPrivacyRulesManifest> {
+    let value = value?;
+    if !value.is_object() {
+        return None;
+    }
+    let mut manifest: PluginPrivacyRulesManifest = serde_json::from_value(value.clone()).ok()?;
+    let command = manifest.command.trim();
+    if !is_safe_rule_pack_command(command) {
+        return None;
+    }
+    manifest.command = command.to_string();
+    if manifest.categories.is_empty() {
+        return None;
+    }
+    let mut seen_ids = HashSet::new();
+    let mut seen_labels = HashSet::new();
+    let mut categories = Vec::with_capacity(manifest.categories.len());
+    for raw in manifest.categories {
+        let id = raw.id.trim();
+        if !is_valid_privacy_category_id(id) || !seen_ids.insert(id.to_string()) {
+            return None;
+        }
+        let label = raw.label.trim();
+        if !is_valid_privacy_rule_label(label) || !seen_labels.insert(label.to_string()) {
+            return None;
+        }
+        let name = if raw.name.pick("en").is_empty() {
+            PluginLocalizedText::from_text(label)
+        } else {
+            raw.name
+        };
+        categories.push(PluginPrivacyRuleCategory {
+            id: id.to_string(),
+            name,
+            summary: raw.summary,
+            label: label.to_string(),
+            on: raw.on,
+        });
+    }
+    manifest.categories = categories;
+    Some(manifest)
+}
+
+fn privacy_rules_is_declared(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(object)) => !object.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_valid_privacy_category_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+    })
+}
+
+fn is_valid_privacy_rule_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 24 || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_')
+}
+
+/// Rule-pack commands are spawned without a shell and must stay inside the
+/// plugin folder: relative path only, no `..`, no drive/UNC root, no shell
+/// metacharacters or whitespace.
+fn is_safe_rule_pack_command(command: &str) -> bool {
+    if command.is_empty() || command.len() > 512 {
+        return false;
+    }
+    if command.starts_with('/') || command.starts_with('\\') || is_drive_path(command) {
+        return false;
+    }
+    if command.contains(':') {
+        return false;
+    }
+    if command.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                ';' | '&' | '|' | '$' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '[' | ']'
+                    | '*' | '?' | '!' | '\'' | '"' | '~' | '^' | '%' | '#'
+            )
+    }) {
+        return false;
+    }
+    !command
+        .split(['/', '\\'])
+        .any(|part| part.is_empty() || part == "..")
+}
+
+fn keyword_present(keywords: &Value, wanted: &str) -> bool {
+    keywords.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case(wanted))
+        })
+    })
 }
 
 /// A declaration as opposed to a usable launcher: non-empty arrays are the
@@ -3054,6 +3464,7 @@ fn record_from_inspection(
         net_allow_hosts: inspection.net_allow_hosts,
         permissions: inspection.permissions,
         contributions: inspection.contributions,
+        privacy_rules: inspection.privacy_rules,
         options: inspection.options,
         summary: inspection.summary,
         icon: inspection.icon,
@@ -3183,6 +3594,59 @@ fn finalize_workspace_package_install(
 
 /// Install one plugin and persist its record. Reinstalling the same package
 /// replaces the record in place, preserving `enabled` and user options.
+/// Resolve a community short or display name (`WorkBuddy`, `Qoder`) from the
+/// cached market listings. Only a value that is not a local path and did not
+/// parse as a real spec reaches this helper, so ordinary npm package names are
+/// never rewritten.
+fn resolve_community_short_name(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    spec: &str,
+) -> Result<Option<PluginSource>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || looks_like_local_path(trimmed) {
+        return Ok(None);
+    }
+    if parse_source(trimmed).is_ok() {
+        return Ok(None);
+    }
+    let listings = cached_market_listings_for_resolution(db, paths);
+    let Some(resolved) = market::resolve_community_listing_spec(&listings, trimmed)? else {
+        return Ok(None);
+    };
+    parse_source(&resolved).map(Some)
+}
+
+fn cached_market_listings_for_resolution(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+) -> Vec<market::MarketListing> {
+    let sources = store::list_market_sources(db).unwrap_or_default();
+    let builtin_enabled = sources
+        .iter()
+        .any(|source| source.id == market::BUILTIN_MARKET_ID && source.enabled);
+    let mut listings = Vec::new();
+    let mut seen_packages = HashSet::new();
+    for source in sources.iter().filter(|source| source.enabled) {
+        let Some(cached) = market::read_market_cache(paths, &source.id) else {
+            continue;
+        };
+        for listing in cached {
+            if seen_packages.insert(listing.package.clone()) {
+                listings.push(listing);
+            }
+        }
+    }
+    if builtin_enabled {
+        for listing in market::fallback_market_listings() {
+            if seen_packages.insert(listing.package.clone()) {
+                listings.push(listing);
+            }
+        }
+    }
+    listings
+}
+
 pub async fn install_plugin(
     db: &SqliteDbState,
     paths: &PluginPaths,
@@ -3191,7 +3655,13 @@ pub async fn install_plugin(
     spec: &str,
     market_id: Option<String>,
 ) -> Result<InstalledPluginRecord, String> {
-    let source = parse_source(spec)?;
+    let source = match parse_source(spec) {
+        Ok(source) => source,
+        Err(parse_error) => match resolve_community_short_name(db, paths, spec)? {
+            Some(source) => source,
+            None => return Err(parse_error),
+        },
+    };
     let market_id = market_id.filter(|value| !value.trim().is_empty());
     let mirror = dist::configured_github_mirror(db);
 
@@ -3209,7 +3679,7 @@ pub async fn install_plugin(
                 path.to_string_lossy().to_string(),
             )
         }
-        PluginSource::Npm { .. } | PluginSource::Github { .. } => {
+        PluginSource::Npm { .. } | PluginSource::Github { .. } | PluginSource::Git { .. } => {
             // Hold the pre-install workspace bytes until the package has
             // passed inspection: `bun add` can report success while leaving
             // nothing (platform mismatch) or a package this version rejects,
@@ -3403,6 +3873,7 @@ pub fn refresh_installed_plugins(
                     net_allow_hosts: inspection.net_allow_hosts,
                     permissions: inspection.permissions,
                     contributions: inspection.contributions,
+                    privacy_rules: inspection.privacy_rules,
                     summary: inspection.summary,
                     icon: inspection.icon,
                     last_error: None,
@@ -3992,8 +4463,11 @@ mod tests {
         );
 
         let inspection = inspect_installed_package(&dir).unwrap();
-        // A provider package that also declares asynchronous hooks is `Both`.
-        assert_eq!(inspection.kind, PluginKind::Both);
+        // A package that declares an agent is an Agent even when it also has
+        // `main`, hooks and a page; the host entry stays flagged so Bun still
+        // loads the module the agent needs.
+        assert_eq!(inspection.kind, PluginKind::Agent);
+        assert!(inspection.has_provider_entry);
         let contributions = &inspection.contributions;
         assert!(contributions.has_hooks);
         assert_eq!(contributions.hooks_entry, "index.hooks.ts");
@@ -4278,6 +4752,7 @@ mod tests {
                     "actions": [],
                     "agent": "",
                     "privacyModels": {},
+                    "privacyRules": {},
                     "page": { "file": "page/index.html" }
                 }
             }"#,
@@ -4363,6 +4838,511 @@ mod tests {
         assert!(parse_source("").is_err());
         assert!(parse_source("Not A Package").is_err());
         assert!(parse_source("github:only-owner").is_err());
+    }
+
+
+    #[test]
+    fn agent_packages_win_over_a_host_entry_and_keep_bun_loading_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("agent-with-main");
+        write_package(
+            &dir,
+            r#"{
+                "name": "agent-with-main",
+                "main": "index.js",
+                "magpie": { "agent": { "name": "demo" }, "providers": ["demo"] }
+            }"#,
+        );
+        fs::write(dir.join("index.js"), "export default {}").unwrap();
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Agent);
+        assert!(inspection.has_provider_entry);
+        assert!(inspection.contributions.has_agent);
+        assert!(!inspection.is_page_only());
+        assert_eq!(inspection.providers, vec!["demo"]);
+    }
+
+    #[test]
+    fn magpie_page_keyword_marks_a_host_package_as_a_page() {
+        let root = tempfile::tempdir().unwrap();
+
+        let keyword_page = root.path().join("keyword-page");
+        write_package(
+            &keyword_page,
+            r#"{
+                "name": "keyword-page",
+                "main": "index.js",
+                "keywords": ["usage", " Magpie-Page "],
+                "magpie": { "page": { "file": "page/index.html" } }
+            }"#,
+        );
+        write_page(&keyword_page, "page/index.html", "<html></html>");
+        fs::write(keyword_page.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&keyword_page).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Page);
+        assert!(inspection.has_provider_entry);
+        assert_eq!(inspection.pages.len(), 1);
+        assert!(!inspection.is_page_only());
+
+        // A provider with a settings page and no keyword stays a provider.
+        let provider_page = root.path().join("provider-page");
+        write_package(
+            &provider_page,
+            r#"{
+                "name": "provider-page",
+                "main": "index.js",
+                "keywords": ["some-other-keyword"],
+                "magpie": { "page": { "file": "page/index.html" } }
+            }"#,
+        );
+        write_page(&provider_page, "page/index.html", "<html></html>");
+        fs::write(provider_page.join("index.js"), "export default {}").unwrap();
+        assert_eq!(
+            inspect_installed_package(&provider_page).unwrap().kind,
+            PluginKind::Provider
+        );
+
+        // A string keywords field is not a keyword list (Magpie keyword()).
+        let string_keywords = root.path().join("string-keywords");
+        write_package(
+            &string_keywords,
+            r#"{
+                "name": "string-keywords",
+                "main": "index.js",
+                "keywords": "magpie-page",
+                "magpie": { "page": { "file": "page/index.html" } }
+            }"#,
+        );
+        write_page(&string_keywords, "page/index.html", "<html></html>");
+        fs::write(string_keywords.join("index.js"), "export default {}").unwrap();
+        assert_eq!(
+            inspect_installed_package(&string_keywords).unwrap().kind,
+            PluginKind::Provider
+        );
+    }
+
+    fn write_privacy_rules_package(dir: &Path, rules: &str) {
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"privacy-rules-demo","version":"1.0.0","magpie":{{"privacyRules":{rules}}}}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn privacy_rules_only_packages_are_extensions_and_preserve_categories() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("privacy-rules-demo");
+        write_privacy_rules_package(
+            &dir,
+            r#"{
+                "command": " bin/detect ",
+                "args": ["--quiet", "--rules"],
+                "name": "Silencer",
+                "summary": { "en": "CN PII", "zh": "中国个人信息" },
+                "categories": [
+                    {
+                        "id": "uscc",
+                        "name": { "en": "Social credit code", "zh": "统一社会信用代码" },
+                        "summary": "USCC numbers",
+                        "label": "USCC"
+                    },
+                    {
+                        "id": "idcard",
+                        "name": { "zh": "身份证" },
+                        "label": "ID_CARD"
+                    },
+                    {
+                        "id": "plate",
+                        "label": "PLATE",
+                        "on": true
+                    }
+                ]
+            }"#,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.is_page_only());
+        let contributions = &inspection.contributions;
+        assert!(contributions.has_privacy_rules);
+        assert!(!contributions.has_privacy_models);
+        assert!(contributions.privacy_models.is_none());
+        assert!(contributions.unsupported_features.is_empty());
+
+        let manifest = inspection.privacy_rules.clone().expect("rule pack manifest");
+        assert_eq!(manifest.command, "bin/detect");
+        assert_eq!(manifest.args, vec!["--quiet", "--rules"]);
+        assert_eq!(manifest.name.pick("en"), "Silencer");
+        assert_eq!(manifest.summary.pick("zh"), "中国个人信息");
+        assert_eq!(manifest.categories.len(), 3);
+        assert_eq!(manifest.categories[0].id, "uscc");
+        assert_eq!(manifest.categories[0].label, "USCC");
+        assert_eq!(manifest.categories[0].name.pick("zh"), "统一社会信用代码");
+        assert_eq!(manifest.categories[0].summary.pick("en"), "USCC numbers");
+        assert!(!manifest.categories[0].on);
+        // A name in another language is kept (Magpie Pick falls back to it).
+        assert_eq!(manifest.categories[1].name.pick("zh"), "身份证");
+        assert!(!manifest.categories[1].on);
+        // A missing name falls back to the label like Magpie; missing `on` is false.
+        assert_eq!(manifest.categories[2].name.pick("en"), "PLATE");
+        assert!(manifest.categories[2].on);
+
+        let record = record_from_inspection(
+            "privacy-rules-demo".to_string(),
+            dir.to_string_lossy().to_string(),
+            "local",
+            None,
+            dir.to_string_lossy().to_string(),
+            inspection,
+        );
+        assert_eq!(record.privacy_rules.as_ref().unwrap().categories.len(), 3);
+        assert!(record.is_page_only());
+    }
+
+    #[test]
+    fn privacy_rules_override_privacy_models_as_a_model_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("rules-and-models");
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        write_package(
+            &dir,
+            r#"{
+                "name": "rules-and-models",
+                "magpie": {
+                    "privacyModels": { "command": "bin/detect", "args": ["--quiet"] },
+                    "privacyRules": {
+                        "command": "bin/detect",
+                        "args": ["--quiet", "--rules"],
+                        "categories": [{ "id": "uscc", "label": "USCC" }]
+                    }
+                }
+            }"#,
+        );
+        let inspection = inspect_installed_package(&dir).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Extension);
+        assert!(inspection.contributions.has_privacy_rules);
+        assert!(!inspection.contributions.has_privacy_models);
+        assert!(inspection.contributions.privacy_models.is_none());
+        assert!(inspection.contributions.unsupported_features.is_empty());
+    }
+
+    #[test]
+    fn invalid_privacy_rules_shapes_are_marked_and_only_declarations_stay_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let valid_category = r#"{"id":"uscc","label":"USCC"}"#;
+        let cases = [
+            (
+                "missing-command",
+                r#"{"categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            ("empty-command", r#"{"command":"  ","categories":[{"id":"uscc","label":"USCC"}]}"#),
+            (
+                "absolute-command",
+                r#"{"command":"/bin/detect","categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "escaping-command",
+                r#"{"command":"../detect","categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "embedded-escape",
+                r#"{"command":"bin/../detect","categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "drive-command",
+                r#"{"command":"C:/detect","categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "shell-command",
+                r#"{"command":"bin/detect;rm","categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "no-categories",
+                r#"{"command":"bin/detect","categories":[]}"#,
+            ),
+            (
+                "non-string-args",
+                r#"{"command":"bin/detect","args":["--quiet",7],"categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "null-args",
+                r#"{"command":"bin/detect","args":null,"categories":[{"id":"uscc","label":"USCC"}]}"#,
+            ),
+            (
+                "bad-category-id",
+                r#"{"command":"bin/detect","categories":[{"id":"USCC","label":"USCC"}]}"#,
+            ),
+            (
+                "duplicate-category-id",
+                r#"{"command":"bin/detect","categories":[{"id":"uscc","label":"USCC"},{"id":"uscc","label":"OTHER"}]}"#,
+            ),
+            (
+                "lowercase-label",
+                r#"{"command":"bin/detect","categories":[{"id":"uscc","label":"uscc"}]}"#,
+            ),
+            (
+                "duplicate-label",
+                r#"{"command":"bin/detect","categories":[{"id":"one","label":"USCC"},{"id":"two","label":"USCC"}]}"#,
+            ),
+            ("array-shape", r#"["bin/detect"]"#),
+        ];
+        for (name, rules) in cases {
+            let dir = root.path().join(name);
+            write_package(
+                &dir,
+                &format!(r#"{{"name":"{name}","magpie":{{"privacyRules":{rules}}}}}"#),
+            );
+            let inspection = inspect_installed_package(&dir).unwrap();
+            assert_eq!(inspection.kind, PluginKind::Unknown, "{name}");
+            assert!(!inspection.contributions.has_privacy_rules, "{name}");
+            assert!(inspection.privacy_rules.is_none(), "{name}");
+            assert_eq!(
+                inspection.contributions.unsupported_features,
+                vec!["privacyRules"],
+                "{name}"
+            );
+            let error = unknown_plugin_error(name, &inspection);
+            assert!(error.contains("privacyRules"), "{name}: {error}");
+        }
+
+        // A valid category object form with an empty rules object is not a declaration.
+        let empty = root.path().join("empty-rules");
+        write_package(&empty, r#"{"name":"empty-rules","magpie":{"privacyRules":{}}}"#);
+        let inspection = inspect_installed_package(&empty).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Unknown);
+        assert!(inspection.contributions.unsupported_features.is_empty());
+
+        // Beside a host entry, an invalid rule pack keeps the package a Provider
+        // and still names the unsupported declaration.
+        let host = root.path().join("host-with-bad-rules");
+        write_package(
+            &host,
+            r#"{
+                "name": "host-with-bad-rules",
+                "main": "index.js",
+                "magpie": { "privacyRules": { "command": "../escape", "categories": [{"id":"uscc","label":"USCC"}] } }
+            }"#,
+        );
+        fs::write(host.join("index.js"), "export default {}").unwrap();
+        let inspection = inspect_installed_package(&host).unwrap();
+        assert_eq!(inspection.kind, PluginKind::Provider);
+        assert_eq!(
+            inspection.contributions.unsupported_features,
+            vec!["privacyRules"]
+        );
+        let _ = valid_category;
+    }
+
+    #[test]
+    fn parse_source_supports_npm_prefix_git_hosts_and_shorthand() {
+        assert_eq!(
+            parse_source("npm:@scope/demo@1.2.3").unwrap(),
+            PluginSource::Npm {
+                spec: "@scope/demo@1.2.3".to_string(),
+                package_name: "@scope/demo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source(" npm:plain-package ").unwrap(),
+            PluginSource::Npm {
+                spec: "plain-package".to_string(),
+                package_name: "plain-package".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("gitlab:owner/repo#main").unwrap(),
+            PluginSource::Git {
+                spec: "gitlab:owner/repo#main".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("bitbucket:owner/repo").unwrap(),
+            PluginSource::Git {
+                spec: "bitbucket:owner/repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://github.com/owner/repo").unwrap(),
+            PluginSource::Github {
+                spec: "github:owner/repo".to_string(),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://www.github.com/owner/repo.git#main").unwrap(),
+            PluginSource::Github {
+                spec: "github:owner/repo#main".to_string(),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("http://github.com/owner/repo/").unwrap(),
+            PluginSource::Github {
+                spec: "github:owner/repo".to_string(),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("owner/repo#v1.0.0").unwrap(),
+            PluginSource::Github {
+                spec: "github:owner/repo#v1.0.0".to_string(),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("owner/repo").unwrap(),
+            PluginSource::Github {
+                spec: "github:owner/repo".to_string(),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://gitlab.com/group/subgroup/repo.git#dev").unwrap(),
+            PluginSource::Git {
+                spec: "https://gitlab.com/group/subgroup/repo.git#dev".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://bitbucket.org/owner/repo").unwrap(),
+            PluginSource::Git {
+                spec: "https://bitbucket.org/owner/repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("git+https://github.com/owner/repo.git#main").unwrap(),
+            PluginSource::Git {
+                spec: "git+https://github.com/owner/repo.git#main".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("git+ssh://git@github.com/owner/repo.git").unwrap(),
+            PluginSource::Git {
+                spec: "git+ssh://git@github.com/owner/repo.git".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("git://github.com/owner/repo").unwrap(),
+            PluginSource::Git {
+                spec: "git://github.com/owner/repo".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_source_rejects_disguised_file_schemes_and_shell_metacharacters() {
+        for invalid in [
+            "npm:",
+            "npm:./plugin",
+            "npm:foo;rm",
+            "git+file:///etc/passwd",
+            "git+ftp://example.com/repo",
+            "file:./secret",
+            "github:owner/repo#main;rm",
+            "gitlab:owner/repo#a b",
+            "owner/repo#main;rm",
+            "https://github.com/owner/repo?x=1",
+            "https://github.com/owner/repo#a b",
+            "https://gitlab.com/owner/../../etc",
+            "https://evil.com/owner/repo",
+            "git+https://github.com/owner/repo;rm",
+            "git+ssh://-oProxyCommand=x",
+            "@scope/demo@1.2.3;rm",
+            "foo/bar/baz",
+            "foo/../bar",
+            "plain-package&calc",
+            "https://user:pass@github.com/owner/repo",
+        ] {
+            assert!(parse_source(invalid).is_err(), "{invalid} must be refused");
+        }
+        assert!(parse_source("github:owner/..").is_err());
+        assert!(parse_source("https://github.com/owner/../x").is_err());
+    }
+
+
+    #[test]
+    fn community_short_names_resolve_only_after_normal_source_parsing_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let paths = PluginPaths::new(root.path().join("appdata"));
+        let listings = vec![
+            market::MarketListing {
+                package: "@magpie-community/middleware-zeta-tool".to_string(),
+                name: "Zeta Tool".to_string(),
+                install_spec: Some("github:acme/zeta-tool".to_string()),
+                providers: vec!["zeta".to_string()],
+                ..market::MarketListing::default()
+            },
+            market::MarketListing {
+                package: "@magpie-community/middleware-quux".to_string(),
+                name: "Quux Plugin".to_string(),
+                ..market::MarketListing::default()
+            },
+        ];
+        market::write_market_cache(&paths, market::BUILTIN_MARKET_ID, &listings).unwrap();
+
+        // A display name that is not a valid package name resolves through the
+        // cached listing's install spec. The compiled fallback snapshot is
+        // still consulted when no cache matches.
+        let resolved = resolve_community_short_name(&db, &paths, "Zeta Tool")
+            .unwrap()
+            .expect("display name resolves");
+        assert_eq!(resolved.spec(), "github:acme/zeta-tool");
+        assert_eq!(resolved.source_type(), "github");
+
+        // A listing with no install spec falls back to its package name.
+        let resolved = resolve_community_short_name(&db, &paths, "Quux Plugin")
+            .unwrap()
+            .expect("shown name resolves");
+        assert_eq!(resolved.spec(), "@magpie-community/middleware-quux");
+
+        let resolved = resolve_community_short_name(&db, &paths, "WorkBuddy")
+            .unwrap()
+            .expect("fallback snapshot resolves");
+        assert_eq!(
+            resolved.spec(),
+            "@magpie-community/opencode-workbuddy-auth"
+        );
+
+        // Valid npm names, local paths and unknown names stay untouched.
+        assert!(resolve_community_short_name(&db, &paths, "zeta-tool")
+            .unwrap()
+            .is_none());
+        assert!(resolve_community_short_name(&db, &paths, "ordinary-package")
+            .unwrap()
+            .is_none());
+        assert!(resolve_community_short_name(&db, &paths, "./missing.middleware.js")
+            .unwrap()
+            .is_none());
+        assert!(resolve_community_short_name(&db, &paths, "No Such Plugin")
+            .unwrap()
+            .is_none());
+
+        // Two listings sharing a display name are reported as ambiguous.
+        let ambiguous_paths = PluginPaths::new(root.path().join("ambiguous"));
+        let ambiguous = vec![
+            market::MarketListing {
+                package: "alpha-work".to_string(),
+                name: "Alpha Work".to_string(),
+                ..market::MarketListing::default()
+            },
+            market::MarketListing {
+                package: "beta-work".to_string(),
+                name: "Alpha Work".to_string(),
+                ..market::MarketListing::default()
+            },
+        ];
+        market::write_market_cache(&ambiguous_paths, market::BUILTIN_MARKET_ID, &ambiguous).unwrap();
+        let error = resolve_community_short_name(&db, &ambiguous_paths, "Alpha Work")
+            .unwrap_err();
+        assert!(error.contains("alpha-work") && error.contains("beta-work"), "{error}");
     }
 
     fn write_page(dir: &Path, rel: &str, body: &str) {

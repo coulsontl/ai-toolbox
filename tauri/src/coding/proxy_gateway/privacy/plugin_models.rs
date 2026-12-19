@@ -7,7 +7,7 @@
 //! process and speaks the Magpie `pf-serve` binary protocol with it. The
 //! request chain reaches the manager through `PrivacyRuntime`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,9 +23,10 @@ use sha2::{Digest, Sha256};
 
 use crate::db::SqliteDbState;
 use crate::plugins::installer;
+use crate::plugins::market;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::store;
-use crate::plugins::types::InstalledPluginRecord;
+use crate::plugins::types::{InstalledPluginRecord, PluginLocalizedText};
 
 use super::model_cache::ModelCache;
 use super::models;
@@ -39,7 +40,7 @@ const WEIGHTS_MISSING: &str = "weights_missing";
 /// `minScore` 0 (or a missing value) selects this floor, matching Magpie's
 /// `externalModel` default; an explicit score must stay below 1.0 so a
 /// detector can still miss.
-const PLUGIN_MIN_SCORE_FLOOR: f64 = 0.5;
+pub(crate) const PLUGIN_MIN_SCORE_FLOOR: f64 = 0.5;
 
 /// Plugin launcher declarations change on install/update. A short cache keeps
 /// `scan` from reading SQLite on every text while still noticing reinstalls.
@@ -66,6 +67,9 @@ const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyModelCatalog {
     pub models: Vec<PrivacyModelEntry>,
+    /// Enabled plugins' `magpie.privacyRules` packs, with one switch per
+    /// declared category. Empty for older installations and plugin-less tests.
+    pub rule_packs: Vec<PrivacyRulePackEntry>,
     pub selected: Option<String>,
     /// Plugin- or option-level errors. Only the plugin display name and the
     /// `models` field are named; option text and weights paths never leak in.
@@ -91,6 +95,34 @@ pub struct PrivacyModelEntry {
     pub min_score: Option<f32>,
     pub path: Option<String>,
     pub error: Option<String>,
+}
+
+/// One switch a plugin's rule pack adds under privacy settings.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyRulePackCategoryEntry {
+    /// Full category id (`plugin:<package>:<category_id>`), the settings key.
+    pub id: String,
+    /// Localized name map; an empty name already carries its label fallback.
+    pub name: BTreeMap<String, String>,
+    pub summary: BTreeMap<String, String>,
+    /// Span label the launcher writes; also the placeholder kind.
+    pub label: String,
+    /// Default switch state when the settings map has no entry for `id`.
+    pub on: bool,
+}
+
+/// One installed plugin's privacy rule pack, as shown in the catalog.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyRulePackEntry {
+    /// Pack id (`plugin:<package>`).
+    pub id: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub name: BTreeMap<String, String>,
+    pub summary: BTreeMap<String, String>,
+    pub categories: Vec<PrivacyRulePackCategoryEntry>,
 }
 
 /// Whether `id` names a plugin-provided model. The dispatch layer asks this
@@ -135,7 +167,10 @@ pub fn load_catalog(
     let mut errors = Vec::new();
 
     for record in store::list_installed_plugins(db)? {
-        if !record.enabled || record.contributions.privacy_models.is_none() {
+        if !record.enabled
+            || record.contributions.privacy_models.is_none()
+            || record.privacy_rules.is_some()
+        {
             continue;
         }
         // Resolve the plugin directory for inventory only; the launcher is
@@ -187,8 +222,14 @@ pub fn load_catalog(
         }
     }
 
+    let rule_packs = load_rule_packs(db, paths)
+        .iter()
+        .map(RulePackInfo::catalog_entry)
+        .collect();
+
     Ok(PrivacyModelCatalog {
         models: entries,
+        rule_packs,
         selected: selected.map(str::to_string),
         errors,
     })
@@ -225,6 +266,185 @@ fn plugin_label(record: &InstalledPluginRecord) -> &str {
     } else {
         display
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RulePackCategoryInfo {
+    /// Full settings key and category id: `plugin:<package>:<category_id>`.
+    pub(crate) id: String,
+    pub(crate) name: BTreeMap<String, String>,
+    pub(crate) summary: BTreeMap<String, String>,
+    pub(crate) label: String,
+    pub(crate) default_on: bool,
+}
+
+/// Resolved metadata for one enabled plugin's `magpie.privacyRules` pack.
+#[derive(Debug, Clone)]
+pub(crate) struct RulePackInfo {
+    /// Pack id, `plugin:<package>`.
+    pub(crate) id: String,
+    /// Opaque manager detector id, `rules:<pack_id>`.
+    pub(crate) detector_id: String,
+    pub(crate) plugin_id: String,
+    pub(crate) plugin_name: String,
+    pub(crate) name: BTreeMap<String, String>,
+    pub(crate) summary: BTreeMap<String, String>,
+    pub(crate) categories: Vec<RulePackCategoryInfo>,
+    command: String,
+    args: Vec<String>,
+    plugin_dir: PathBuf,
+    /// More than one enabled plugin declares this pack id. The pack is still
+    /// listed so its switches exist, but its launcher fails closed.
+    conflict: bool,
+}
+
+impl RulePackInfo {
+    pub(crate) fn catalog_entry(&self) -> PrivacyRulePackEntry {
+        PrivacyRulePackEntry {
+            id: self.id.clone(),
+            plugin_id: self.plugin_id.clone(),
+            plugin_name: self.plugin_name.clone(),
+            name: self.name.clone(),
+            summary: self.summary.clone(),
+            categories: self
+                .categories
+                .iter()
+                .map(|category| PrivacyRulePackCategoryEntry {
+                    id: category.id.clone(),
+                    name: category.name.clone(),
+                    summary: category.summary.clone(),
+                    label: category.label.clone(),
+                    on: category.default_on,
+                })
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn rule_pack_detector_id(pack_id: &str) -> String {
+    format!("rules:{pack_id}")
+}
+
+fn localized_map(text: &PluginLocalizedText, fallback: &str) -> BTreeMap<String, String> {
+    let has_text = text.0.values().any(|value| !value.is_empty());
+    if has_text {
+        text.0.clone()
+    } else {
+        let mut map = BTreeMap::new();
+        map.insert("en".to_string(), fallback.to_string());
+        map
+    }
+}
+
+fn localized_without_fallback(text: &PluginLocalizedText) -> BTreeMap<String, String> {
+    text.0.clone()
+}
+
+fn is_valid_rule_category_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+    })
+}
+
+fn is_valid_rule_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 24 {
+        return false;
+    }
+    if !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_'
+    })
+}
+
+/// Package identity for a rule pack: the manifest's valid npm package name,
+/// otherwise a stable hash of the plugin target path.
+fn rule_package(record: &InstalledPluginRecord, plugin_dir: &Path) -> String {
+    let package_name = record.package_name.trim();
+    if market::is_valid_package_name(package_name) {
+        return package_name.to_string();
+    }
+    let digest = Sha256::digest(plugin_dir.to_string_lossy().as_bytes());
+    format!("path-{}", hex::encode(&digest[..8]))
+}
+
+fn rule_pack_info(record: &InstalledPluginRecord, plugin_dir: &Path) -> Option<RulePackInfo> {
+    let manifest = record.privacy_rules.as_ref()?;
+    let command = manifest.command.trim();
+    if command.is_empty() || manifest.categories.is_empty() {
+        return None;
+    }
+    let package = rule_package(record, plugin_dir);
+    let id = format!("plugin:{package}");
+    let detector_id = rule_pack_detector_id(&id);
+    let mut seen_ids = HashSet::new();
+    let mut seen_labels = HashSet::new();
+    let mut categories = Vec::with_capacity(manifest.categories.len());
+    for category in &manifest.categories {
+        let category_id = category.id.trim();
+        let label = category.label.trim();
+        if !is_valid_rule_category_id(category_id)
+            || !seen_ids.insert(category_id.to_string())
+            || !is_valid_rule_label(label)
+            || !seen_labels.insert(label.to_string())
+        {
+            return None;
+        }
+        categories.push(RulePackCategoryInfo {
+            id: format!("plugin:{package}:{category_id}"),
+            name: localized_map(&category.name, label),
+            summary: localized_without_fallback(&category.summary),
+            label: label.to_string(),
+            default_on: category.on,
+        });
+    }
+    Some(RulePackInfo {
+        id,
+        detector_id,
+        plugin_id: record.id.clone(),
+        plugin_name: plugin_label(record).to_string(),
+        name: localized_map(&manifest.name, &package),
+        summary: localized_without_fallback(&manifest.summary),
+        categories,
+        command: command.to_string(),
+        args: manifest.args.clone(),
+        plugin_dir: plugin_dir.to_path_buf(),
+        conflict: false,
+    })
+}
+
+/// Enabled plugins' declared rule packs in installation order. A duplicate
+/// pack id (two records sharing a package identity) stays listed once and is
+/// marked as a conflict so its launcher fails closed.
+fn load_rule_packs(db: &SqliteDbState, paths: &PluginPaths) -> Vec<RulePackInfo> {
+    let Ok(records) = store::list_installed_plugins(db) else {
+        return Vec::new();
+    };
+    let mut packs: Vec<RulePackInfo> = Vec::new();
+    for record in records {
+        if !record.enabled {
+            continue;
+        }
+        let plugin_dir = installer::plugin_target_path(paths, &record);
+        let Some(info) = rule_pack_info(&record, &plugin_dir) else {
+            continue;
+        };
+        if let Some(existing) = packs.iter_mut().find(|pack| pack.id == info.id) {
+            existing.conflict = true;
+        } else {
+            packs.push(info);
+        }
+    }
+    packs
 }
 
 struct PluginModelOption {
@@ -336,50 +556,82 @@ impl Default for PluginManagerConfig {
     }
 }
 
-/// One model a plugin declared, resolved from its install record. The launcher
-/// string is re-validated by `plan_launcher` at spawn time.
+/// One detector a plugin declared, resolved from its install record. Models
+/// carry a weights path appended at launch; rule packs are weightless and map
+/// their declared labels directly to placeholder kinds. The launcher string
+/// is re-validated by `plan_launcher` at spawn time.
 #[derive(Debug, Clone)]
 struct PluginModelSpec {
     model_id: String,
     command: String,
     args: Vec<String>,
     plugin_dir: PathBuf,
-    weights_path: PathBuf,
+    /// `Some` for privacy models; `None` for weightless rule packs.
+    weights_path: Option<PathBuf>,
     min_score: f32,
+    /// `Some` for rule packs: the only labels the launcher may emit, each
+    /// mapped to its placeholder kind (the label itself).
+    label_kinds: Option<HashMap<String, String>>,
+    rule_pack: Option<RulePackInfo>,
 }
 
-/// Resolve every enabled plugin's declared models. Missing weights are kept:
-/// `scan` reports `NotDownloaded` for them, matching the catalog's error state
-/// without hiding the model from the manager.
+/// Resolve every enabled plugin's declared models and rule packs. Missing
+/// weights are kept: `scan` reports `NotDownloaded` for them, matching the
+/// catalog's error state without hiding the model from the manager. A plugin
+/// declaring a valid rule pack is a rule pack, not a model, matching Magpie.
 fn load_plugin_specs(db: &SqliteDbState, paths: &PluginPaths) -> Vec<PluginModelSpec> {
-    let Ok(records) = store::list_installed_plugins(db) else {
-        return Vec::new();
-    };
     let mut specs = Vec::new();
-    for record in records {
-        if !record.enabled {
-            continue;
+    if let Ok(records) = store::list_installed_plugins(db) {
+        for record in records {
+            if !record.enabled || record.privacy_rules.is_some() {
+                continue;
+            }
+            let Some(launcher) = record.contributions.privacy_models.as_ref() else {
+                continue;
+            };
+            let Some(value) = record.options.get("models") else {
+                continue;
+            };
+            let Some(options) = parse_models(value) else {
+                continue;
+            };
+            let plugin_dir = installer::plugin_target_path(paths, &record);
+            for model in options {
+                specs.push(PluginModelSpec {
+                    model_id: format!("{PLUGIN_MODEL_PREFIX}{}:{}", record.id, model.id),
+                    command: launcher.command.clone(),
+                    args: launcher.args.clone(),
+                    plugin_dir: plugin_dir.clone(),
+                    weights_path: Some(PathBuf::from(model.path)),
+                    min_score: model.min_score,
+                    label_kinds: None,
+                    rule_pack: None,
+                });
+            }
         }
-        let Some(launcher) = record.contributions.privacy_models.as_ref() else {
-            continue;
+    }
+    for pack in load_rule_packs(db, paths) {
+        let label_kinds = pack
+            .categories
+            .iter()
+            .map(|category| (category.label.clone(), category.label.clone()))
+            .collect();
+        let command = if pack.conflict {
+            // Duplicate pack ids must fail closed if any category is on.
+            String::new()
+        } else {
+            pack.command.clone()
         };
-        let Some(value) = record.options.get("models") else {
-            continue;
-        };
-        let Some(options) = parse_models(value) else {
-            continue;
-        };
-        let plugin_dir = installer::plugin_target_path(paths, &record);
-        for model in options {
-            specs.push(PluginModelSpec {
-                model_id: format!("{PLUGIN_MODEL_PREFIX}{}:{}", record.id, model.id),
-                command: launcher.command.clone(),
-                args: launcher.args.clone(),
-                plugin_dir: plugin_dir.clone(),
-                weights_path: PathBuf::from(model.path),
-                min_score: model.min_score,
-            });
-        }
+        specs.push(PluginModelSpec {
+            model_id: pack.detector_id.clone(),
+            command,
+            args: pack.args.clone(),
+            plugin_dir: pack.plugin_dir.clone(),
+            weights_path: None,
+            min_score: PLUGIN_MIN_SCORE_FLOOR as f32,
+            label_kinds: Some(label_kinds),
+            rule_pack: Some(pack),
+        });
     }
     specs
 }
@@ -401,16 +653,41 @@ struct LauncherPlan {
 
 /// Resolve a declared launcher without starting it.
 ///
+/// Privacy models:
 /// * absolute `command`: used as-is;
 /// * relative `command` containing `/` or `\`: joined to the plugin directory,
 ///   canonicalized, and required to stay inside that directory;
-/// * bare `command`: left for `PATH` lookup.
+/// * bare `command`: left for `PATH` lookup;
+/// * the weights path is always the last argument.
 ///
-/// The weights path is always the last argument and no shell is involved.
+/// Rule packs are weightless and must resolve to a real file inside the
+/// plugin directory (relative path only); nothing is appended to their args.
+/// No shell is involved in either case.
 fn plan_launcher(spec: &PluginModelSpec) -> Result<LauncherPlan, ()> {
     let command = spec.command.trim();
     if command.is_empty() {
         return Err(());
+    }
+    if spec.label_kinds.is_some() || spec.weights_path.is_none() {
+        let relative = Path::new(command);
+        let first = relative.components().next().ok_or(())?;
+        if !matches!(first, std::path::Component::Normal(_)) {
+            return Err(());
+        }
+        let plugin_root = spec.plugin_dir.canonicalize().map_err(|_| ())?;
+        let resolved = spec
+            .plugin_dir
+            .join(relative)
+            .canonicalize()
+            .map_err(|_| ())?;
+        if !resolved.starts_with(&plugin_root) || !resolved.is_file() {
+            return Err(());
+        }
+        let args = spec.args.iter().map(OsString::from).collect::<Vec<OsString>>();
+        return Ok(LauncherPlan {
+            program: LauncherProgram::Path(resolved),
+            args,
+        });
     }
     let program = if Path::new(command).is_absolute() {
         LauncherProgram::Path(PathBuf::from(command))
@@ -433,7 +710,9 @@ fn plan_launcher(spec: &PluginModelSpec) -> Result<LauncherPlan, ()> {
         .iter()
         .map(OsString::from)
         .collect::<Vec<OsString>>();
-    args.push(spec.weights_path.clone().into_os_string());
+    if let Some(weights) = &spec.weights_path {
+        args.push(weights.clone().into_os_string());
+    }
     Ok(LauncherPlan { program, args })
 }
 
@@ -845,8 +1124,10 @@ impl PluginModelManager {
             });
         }
         let spec = self.spec_for(model_id).ok_or_else(unavailable_error)?;
-        if !spec.weights_path.is_file() {
-            return Err(models::PrivacyModelError::NotDownloaded);
+        if let Some(weights) = &spec.weights_path {
+            if !weights.is_file() {
+                return Err(models::PrivacyModelError::NotDownloaded);
+            }
         }
         let cache = self.model_cache(&spec);
         if let Some(spans) = cache.as_ref().and_then(|cache| cache.get(text)) {
@@ -884,7 +1165,7 @@ impl PluginModelManager {
         match reply_rx.recv_timeout(remaining) {
             Ok(Ok(mut groups)) => {
                 self.inner.mark_used(generation);
-                let raw = map_plugin_spans_raw(groups.pop().unwrap_or_default());
+                let raw = map_plugin_spans_raw(groups.pop().unwrap_or_default(), &spec);
                 if let Some(cache) = cache.as_ref() {
                     cache.remember(text, &raw);
                 }
@@ -918,8 +1199,10 @@ impl PluginModelManager {
         budget: Duration,
     ) -> Result<Vec<models::ModelScan>, models::PrivacyModelError> {
         let spec = self.spec_for(model_id).ok_or_else(unavailable_error)?;
-        if !spec.weights_path.is_file() {
-            return Err(models::PrivacyModelError::NotDownloaded);
+        if let Some(weights) = &spec.weights_path {
+            if !weights.is_file() {
+                return Err(models::PrivacyModelError::NotDownloaded);
+            }
         }
         let cache = self.model_cache(&spec);
         let mut results: Vec<Option<models::ModelScan>> = (0..texts.len()).map(|_| None).collect();
@@ -1008,7 +1291,7 @@ impl PluginModelManager {
                 }
                 self.inner.mark_used(generation);
                 for ((index, text), group) in pending.iter().zip(groups) {
-                    let raw = map_plugin_spans_raw(group);
+                    let raw = map_plugin_spans_raw(group, &spec);
                     if let Some(cache) = cache.as_ref() {
                         cache.remember(text, &raw);
                     }
@@ -1048,7 +1331,14 @@ impl PluginModelManager {
 
     fn model_cache(&self, spec: &PluginModelSpec) -> Option<Arc<ModelCache>> {
         let root = self.cache_root.as_ref()?;
-        let revision = weights_revision(&spec.weights_path);
+        // Rule packs are weightless and emit plugin-defined labels the fixed
+        // on-disk kind table cannot encode; the manager's process cache and
+        // the request cache still apply, only the disk snapshot is skipped.
+        if spec.rule_pack.is_some() {
+            return None;
+        }
+        let weights_path = spec.weights_path.as_ref()?;
+        let revision = weights_revision(weights_path);
         let key = format!("{}:{revision}", spec.model_id);
         let mut caches = self
             .caches
@@ -1100,7 +1390,7 @@ impl PluginModelManager {
         }
     }
 
-    fn spec_for(&self, model_id: &str) -> Option<PluginModelSpec> {
+    fn with_specs<R>(&self, read: impl FnOnce(&[PluginModelSpec]) -> R) -> R {
         let mut cache = self
             .specs
             .lock()
@@ -1112,11 +1402,23 @@ impl PluginModelManager {
             cache.specs = load_plugin_specs(&self.db, &self.paths);
             cache.loaded_at = Some(Instant::now());
         }
-        cache
-            .specs
-            .iter()
-            .find(|spec| spec.model_id == model_id)
-            .cloned()
+        read(&cache.specs)
+    }
+
+    fn spec_for(&self, model_id: &str) -> Option<PluginModelSpec> {
+        self.with_specs(|specs| specs.iter().find(|spec| spec.model_id == model_id).cloned())
+    }
+
+    /// Enabled plugins' declared rule packs, refreshed with the same short
+    /// cache as model specs. Callers filter categories through `CompiledPolicy`
+    /// and start only packs with at least one enabled category.
+    pub(crate) fn rule_packs(&self) -> Vec<RulePackInfo> {
+        self.with_specs(|specs| {
+            specs
+                .iter()
+                .filter_map(|spec| spec.rule_pack.as_ref().cloned())
+                .collect()
+        })
     }
 
     /// Wait for the process declared by `spec` to report ready, starting or
@@ -1227,11 +1529,21 @@ fn inference_error() -> models::PrivacyModelError {
     models::PrivacyModelError::Inference("plugin inference failed".into())
 }
 
-fn map_plugin_spans_raw(spans: Vec<WireSpan>) -> Vec<models::ModelSpan> {
+fn map_plugin_spans_raw(spans: Vec<WireSpan>, spec: &PluginModelSpec) -> Vec<models::ModelSpan> {
     spans
         .into_iter()
         .filter_map(|span| {
-            let kind = models::mapped_kind(&span.label)?;
+            let kind = match &spec.label_kinds {
+                // Rule packs may only emit the labels their categories declare;
+                // any other wire label is dropped. Declared labels are
+                // uppercase, so a launcher writing the same label in lowercase
+                // still maps to its declared kind.
+                Some(label_kinds) => label_kinds
+                    .get(&span.label)
+                    .or_else(|| label_kinds.get(&span.label.to_ascii_uppercase()))?
+                    .clone(),
+                None => models::mapped_kind(&span.label)?.to_string(),
+            };
             Some(models::ModelSpan {
                 start: span.start,
                 end: span.end,
@@ -1273,7 +1585,17 @@ fn weights_revision(path: &Path) -> String {
 
 #[cfg(test)]
 fn map_plugin_spans(spans: Vec<WireSpan>, min_score: f32) -> Vec<models::ModelSpan> {
-    threshold_plugin_spans(map_plugin_spans_raw(spans), min_score)
+    let spec = PluginModelSpec {
+        model_id: "plugin:demo:v1".to_string(),
+        command: "node".to_string(),
+        args: Vec::new(),
+        plugin_dir: PathBuf::new(),
+        weights_path: Some(PathBuf::new()),
+        min_score,
+        label_kinds: None,
+        rule_pack: None,
+    };
+    threshold_plugin_spans(map_plugin_spans_raw(spans, &spec), min_score)
 }
 
 fn spawn_running_process(
@@ -1541,7 +1863,10 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::types::{PluginContributions, PluginKind, PluginPrivacyModelsLauncher};
+    use crate::plugins::types::{
+        PluginContributions, PluginKind, PluginLocalizedText, PluginPrivacyModelsLauncher,
+        PluginPrivacyRuleCategory, PluginPrivacyRulesManifest,
+    };
     use serde_json::json;
 
     fn builtin_status(state: models::PrivacyModelState) -> models::PrivacyModelStatus {
@@ -2054,8 +2379,10 @@ mod tests {
             command: command.to_string(),
             args: vec!["serve".to_string()],
             plugin_dir: plugin_dir.to_path_buf(),
-            weights_path: plugin_dir.join("weights.bin"),
+            weights_path: Some(plugin_dir.join("weights.bin")),
             min_score: PLUGIN_MIN_SCORE_FLOOR as f32,
+            label_kinds: None,
+            rule_pack: None,
         }
     }
 
@@ -2106,7 +2433,7 @@ mod tests {
             plan.args,
             vec![
                 OsString::from("serve"),
-                OsString::from(&inside.weights_path)
+                OsString::from(inside.weights_path.as_ref().unwrap())
             ]
         );
 
@@ -2269,7 +2596,7 @@ mod tests {
             vec![models::ModelSpan {
                 start: 0,
                 end: 1,
-                kind: "EMAIL",
+                kind: "EMAIL".to_string(),
                 score: 0.9,
             }]
         );
@@ -2289,7 +2616,7 @@ mod tests {
         let spans = decode_scan_response(&mut Cursor::new(frame), text).unwrap();
         let mapped = map_plugin_spans(spans, 0.5);
         assert_eq!(
-            mapped.iter().map(|span| span.kind).collect::<Vec<_>>(),
+            mapped.iter().map(|span| span.kind.as_str()).collect::<Vec<_>>(),
             vec!["PHONE", "EMAIL", "ACCOUNT", "SECRET"]
         );
         assert_eq!(&text[mapped[0].start..mapped[0].end], "phone");
@@ -2600,4 +2927,326 @@ mod tests {
             .unwrap();
         assert!(manager.is_ready(&model));
     }
+
+    fn rule_category(id: &str, name: PluginLocalizedText, label: &str, on: bool) -> PluginPrivacyRuleCategory {
+        PluginPrivacyRuleCategory {
+            id: id.to_string(),
+            name,
+            summary: PluginLocalizedText::from_text(format!("Summary for {label}")),
+            label: label.to_string(),
+            on,
+        }
+    }
+
+    fn rule_manifest(command: &str) -> PluginPrivacyRulesManifest {
+        PluginPrivacyRulesManifest {
+            command: command.to_string(),
+            args: vec!["--quiet".to_string(), "--rules".to_string()],
+            name: PluginLocalizedText::from_text("Rules Pack"),
+            summary: PluginLocalizedText::from_text("Detects regulated ids"),
+            categories: vec![
+                rule_category(
+                    "uscc",
+                    PluginLocalizedText(BTreeMap::from([
+                        ("zh".to_string(), "统一社会信用代码".to_string()),
+                        ("en".to_string(), "USCC".to_string()),
+                    ])),
+                    "USCC",
+                    true,
+                ),
+                rule_category("plate", PluginLocalizedText(BTreeMap::new()), "PLATE", false),
+            ],
+        }
+    }
+
+    fn rule_record(
+        id: &str,
+        package_name: &str,
+        display_name: &str,
+        enabled: bool,
+        plugin_dir: &Path,
+        command: &str,
+    ) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: id.to_string(),
+            spec: format!("local:{id}"),
+            package_name: package_name.to_string(),
+            display_name: display_name.to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::Extension,
+            enabled,
+            source_type: "local".to_string(),
+            local_path: plugin_dir.to_string_lossy().to_string(),
+            contributions: PluginContributions {
+                has_privacy_rules: true,
+                ..PluginContributions::default()
+            },
+            privacy_rules: Some(rule_manifest(command)),
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    #[test]
+    fn catalog_lists_enabled_rule_packs_with_categories_and_keeps_them_out_of_models() {
+        let root = tempfile::tempdir().unwrap();
+        let (_weights_path, weights) = absolute_weights(root.path());
+        let rules_dir = root.path().join("rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        insert(
+            &db,
+            rule_record(
+                "rules",
+                "privacy-rules-demo",
+                "Rules Plugin",
+                true,
+                &rules_dir,
+                "bin/detect",
+            ),
+        );
+        insert(
+            &db,
+            rule_record(
+                "disabled-rules",
+                "disabled-rules",
+                "Disabled Rules",
+                false,
+                &rules_dir,
+                "bin/detect",
+            ),
+        );
+        insert(
+            &db,
+            rule_record(
+                "fallback-rules",
+                "Bad Package!",
+                "Fallback Rules",
+                true,
+                &rules_dir,
+                "bin/detect",
+            ),
+        );
+        // A record that still carries privacyModels next to privacyRules is a
+        // rule pack, not a model, matching Magpie.
+        let mut combined = plugin_record(
+            "combo",
+            "Combo Plugin",
+            true,
+            &rules_dir,
+            json!({"models": [{"id": "v1", "name": "Ignored", "path": weights}]}),
+        );
+        combined.package_name = "combo-pack".to_string();
+        combined.privacy_rules = Some(rule_manifest("bin/detect"));
+        combined.contributions.has_privacy_rules = true;
+        insert(&db, combined);
+        insert(
+            &db,
+            plugin_record(
+                "model",
+                "Model Plugin",
+                true,
+                &rules_dir,
+                json!({"models": [{"id": "v1", "name": "Model One", "path": weights}]}),
+            ),
+        );
+
+        let catalog = catalog(&db, root.path(), None);
+        assert_eq!(catalog.models.len(), 2, "{:?}", catalog.models);
+        assert_eq!(catalog.models[1].id, "plugin:model:v1");
+
+        let ids: Vec<&str> = catalog.rule_packs.iter().map(|pack| pack.id.as_str()).collect();
+        assert!(ids.contains(&"plugin:privacy-rules-demo"), "{ids:?}");
+        assert!(ids.contains(&"plugin:combo-pack"), "{ids:?}");
+        assert!(!ids.contains(&"plugin:disabled-rules"), "{ids:?}");
+        assert_eq!(catalog.rule_packs.len(), 3, "{ids:?}");
+        let fallback = catalog
+            .rule_packs
+            .iter()
+            .find(|pack| pack.id.starts_with("plugin:path-"))
+            .expect("package fallback identity");
+        assert_eq!(fallback.id.len(), "plugin:path-".len() + 16);
+
+        let pack = catalog
+            .rule_packs
+            .iter()
+            .find(|pack| pack.id == "plugin:privacy-rules-demo")
+            .expect("enabled pack");
+        assert_eq!(pack.plugin_id, "rules");
+        assert_eq!(pack.plugin_name, "Rules Plugin");
+        assert_eq!(pack.name.get("en").map(String::as_str), Some("Rules Pack"));
+        assert_eq!(pack.summary.get("en").map(String::as_str), Some("Detects regulated ids"));
+        assert_eq!(pack.categories.len(), 2);
+        assert_eq!(pack.categories[0].id, "plugin:privacy-rules-demo:uscc");
+        assert_eq!(pack.categories[0].label, "USCC");
+        assert!(pack.categories[0].on);
+        assert_eq!(
+            pack.categories[0].name.get("zh").map(String::as_str),
+            Some("统一社会信用代码")
+        );
+        assert_eq!(pack.categories[1].id, "plugin:privacy-rules-demo:plate");
+        // Missing localized category names fall back to the label on `en`.
+        assert_eq!(pack.categories[1].name.get("en").map(String::as_str), Some("PLATE"));
+        assert!(!pack.categories[1].on);
+
+        let value = serde_json::to_value(&catalog).unwrap();
+        assert_eq!(value["rulePacks"][0]["pluginId"], "rules");
+        assert_eq!(value["rulePacks"][0]["pluginName"], "Rules Plugin");
+        assert_eq!(
+            value["rulePacks"][0]["categories"][0]["id"],
+            "plugin:privacy-rules-demo:uscc"
+        );
+        assert_eq!(value["rulePacks"][0]["categories"][0]["on"], true);
+        assert_eq!(value["rulePacks"][0]["categories"][1]["on"], false);
+    }
+
+    #[test]
+    fn rule_pack_launcher_is_confined_to_the_plugin_directory_and_weightless() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin_dir = root.path().join("plugin");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+        std::fs::write(plugin_dir.join("bin").join("detect"), b"stub").unwrap();
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("detect");
+        std::fs::write(&outside, b"stub").unwrap();
+
+        let labels = HashMap::from([("USCC".to_string(), "USCC".to_string())]);
+        let mut spec = PluginModelSpec {
+            model_id: "rules:plugin:demo".to_string(),
+            command: "bin/detect".to_string(),
+            args: vec!["--quiet".to_string(), "--rules".to_string()],
+            plugin_dir: plugin_dir.clone(),
+            weights_path: None,
+            min_score: PLUGIN_MIN_SCORE_FLOOR as f32,
+            label_kinds: Some(labels),
+            rule_pack: None,
+        };
+        let plan = plan_launcher(&spec).unwrap();
+        assert_eq!(
+            plan.program,
+            LauncherProgram::Path(
+                plugin_dir.join("bin").join("detect").canonicalize().unwrap()
+            )
+        );
+        assert_eq!(
+            plan.args,
+            vec![OsString::from("--quiet"), OsString::from("--rules")]
+        );
+
+        for rejected in [
+            outside.to_string_lossy().to_string(),
+            "../outside/detect".to_string(),
+            "bin/missing".to_string(),
+            "node".to_string(),
+            "   ".to_string(),
+        ] {
+            spec.command = rejected.clone();
+            assert!(plan_launcher(&spec).is_err(), "command {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn rule_pack_span_mapping_keeps_only_declared_labels() {
+        let spec = PluginModelSpec {
+            model_id: "rules:plugin:demo".to_string(),
+            command: "bin/detect".to_string(),
+            args: Vec::new(),
+            plugin_dir: PathBuf::new(),
+            weights_path: None,
+            min_score: PLUGIN_MIN_SCORE_FLOOR as f32,
+            label_kinds: Some(HashMap::from([(
+                "PRIVATE_PERSON".to_string(),
+                "PRIVATE_PERSON".to_string(),
+            )])),
+            rule_pack: None,
+        };
+        let spans = map_plugin_spans_raw(
+            vec![
+                WireSpan {
+                    start: 0,
+                    end: 5,
+                    score: 0.9,
+                    label: "PRIVATE_PERSON".to_string(),
+                },
+                WireSpan {
+                    start: 6,
+                    end: 11,
+                    score: 0.8,
+                    label: "private_person".to_string(),
+                },
+                WireSpan {
+                    start: 12,
+                    end: 17,
+                    score: 0.9,
+                    label: "EMAIL".to_string(),
+                },
+                WireSpan {
+                    start: 18,
+                    end: 20,
+                    score: 0.9,
+                    label: "USCC".to_string(),
+                },
+            ],
+            &spec,
+        );
+        assert_eq!(
+            spans,
+            vec![
+                models::ModelSpan {
+                    start: 0,
+                    end: 5,
+                    kind: "PRIVATE_PERSON".to_string(),
+                    score: 0.9,
+                },
+                models::ModelSpan {
+                    start: 6,
+                    end: 11,
+                    kind: "PRIVATE_PERSON".to_string(),
+                    score: 0.8,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_rule_pack_ids_fail_closed_while_still_listed_once() {
+        let root = tempfile::tempdir().unwrap();
+        let rules_dir = root.path().join("rules");
+        std::fs::create_dir_all(rules_dir.join("bin")).unwrap();
+        std::fs::write(rules_dir.join("bin").join("detect"), b"stub").unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert(
+            &db,
+            rule_record("one", "same-pack", "One", true, &rules_dir, "bin/detect"),
+        );
+        insert(
+            &db,
+            rule_record("two", "same-pack", "Two", true, &rules_dir, "bin/detect"),
+        );
+
+        let catalog = catalog(&db, root.path(), None);
+        assert_eq!(catalog.rule_packs.len(), 1);
+        assert_eq!(catalog.rule_packs[0].id, "plugin:same-pack");
+        assert_eq!(catalog.rule_packs[0].categories.len(), 2);
+
+        let specs = load_plugin_specs(&db, &PluginPaths::new(root.path()));
+        let pack_spec = specs
+            .iter()
+            .find(|spec| spec.model_id == "rules:plugin:same-pack")
+            .expect("rule pack spec");
+        assert!(pack_spec.command.is_empty(), "conflict must fail closed");
+
+        let manager = PluginModelManager::new(db, PluginPaths::new(root.path()));
+        let error = manager
+            .scan(
+                "rules:plugin:same-pack",
+                "Alice",
+                PLUGIN_MIN_SCORE_FLOOR as f32,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(matches!(error, models::PrivacyModelError::RuntimeUnavailable(_)));
+    }
+
 }

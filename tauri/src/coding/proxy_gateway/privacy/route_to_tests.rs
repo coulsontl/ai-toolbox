@@ -29,7 +29,7 @@ impl ModelDetector for FakeDetector {
             spans.push(models::ModelSpan {
                 start,
                 end: start + "private".len(),
-                kind: "EMAIL",
+                kind: "EMAIL".to_string(),
                 score: 0.9,
             });
         }
@@ -93,6 +93,7 @@ fn empty_update(route_to: Option<Option<String>>) -> PrivacySettingsUpdate {
         route_to,
         model: None,
         model_scores: None,
+        plugin_rule_categories: None,
     }
 }
 

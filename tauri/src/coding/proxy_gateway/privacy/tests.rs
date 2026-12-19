@@ -419,6 +419,7 @@ fn independent_config_round_trip_and_invalid_save_leave_old_policy() {
         route_to: None,
         model: None,
         model_scores: None,
+        plugin_rule_categories: None,
     };
     let (saved, _) = update_settings(&db, update).unwrap();
     assert!(load_settings(&db).unwrap().enabled);
@@ -450,6 +451,7 @@ fn independent_config_round_trip_and_invalid_save_leave_old_policy() {
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         }
     )
     .is_err());
@@ -473,6 +475,7 @@ fn rule_updates_preserve_enabled_and_failed_writes_keep_saved_settings() {
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -492,6 +495,7 @@ fn rule_updates_preserve_enabled_and_failed_writes_keep_saved_settings() {
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         },
     )
     .unwrap();
@@ -518,6 +522,7 @@ fn rule_updates_preserve_enabled_and_failed_writes_keep_saved_settings() {
             route_to: None,
             model: None,
             model_scores: None,
+            plugin_rule_categories: None,
         }
     )
     .is_err());

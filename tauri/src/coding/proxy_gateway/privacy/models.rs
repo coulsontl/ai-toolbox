@@ -196,7 +196,9 @@ pub(crate) struct ModelSpan {
     /// UTF-8 byte offset into the scanned text.
     pub start: usize,
     pub end: usize,
-    pub kind: &'static str,
+    /// Placeholder kind. Built-in and model-plugin spans use the fixed
+    /// uppercase kinds; rule-pack spans carry their declared category label.
+    pub kind: String,
     pub score: f32,
 }
 
@@ -1016,7 +1018,7 @@ fn map_raw_span(span: &RawSpan) -> Option<ModelSpan> {
     mapped_kind(span.kind).map(|kind| ModelSpan {
         start: span.start,
         end: span.end,
-        kind,
+        kind: kind.to_string(),
         score: span.score,
     })
 }
@@ -1075,7 +1077,7 @@ mod tests {
         ModelSpan {
             start,
             end,
-            kind,
+            kind: kind.to_string(),
             score,
         }
     }

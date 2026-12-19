@@ -64,6 +64,9 @@ impl PluginKind {
             "page" => Self::Page,
             "agent" => Self::Agent,
             "extension" | "privacy" => Self::Extension,
+            // A tools package is a host module: it keeps a Bun entry and is
+            // listed with providers on the plugins page.
+            "tools" => Self::Provider,
             _ => Self::Unknown,
         }
     }
@@ -785,6 +788,102 @@ pub struct PluginPrivacyModelsLauncher {
     pub args: Vec<String>,
 }
 
+/// A name written once (`"Silencer"`, stored as `{"en": "Silencer"}`) or per
+/// language (`{"en": "...", "zh": "..."}`), matching Magpie's `Localized`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginLocalizedText(pub BTreeMap<String, String>);
+
+impl PluginLocalizedText {
+    pub fn from_text(text: impl Into<String>) -> Self {
+        let mut text_map = BTreeMap::new();
+        text_map.insert("en".to_string(), text.into());
+        Self(text_map)
+    }
+
+    pub fn pick(&self, language: &str) -> String {
+        if let Some(value) = self.0.get(language).filter(|value| !value.is_empty()) {
+            return value.clone();
+        }
+        if let Some((base, _)) = language.split_once('-') {
+            if let Some(value) = self.0.get(base).filter(|value| !value.is_empty()) {
+                return value.clone();
+            }
+        }
+        if let Some(value) = self.0.get("en").filter(|value| !value.is_empty()) {
+            return value.clone();
+        }
+        self.0
+            .values()
+            .find(|value| !value.is_empty())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.values().all(|value| value.is_empty())
+    }
+}
+
+impl Serialize for PluginLocalizedText {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginLocalizedText {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum LocalizedRaw {
+            Text(String),
+            Map(BTreeMap<String, String>),
+        }
+        match LocalizedRaw::deserialize(deserializer)? {
+            LocalizedRaw::Text(text) => Ok(Self::from_text(text)),
+            LocalizedRaw::Map(map) => Ok(Self(map)),
+        }
+    }
+}
+
+/// One switch a `magpie.privacyRules` package adds under privacy settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPrivacyRuleCategory {
+    /// Lower-case id unique inside the package (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+    pub id: String,
+    #[serde(default)]
+    pub name: PluginLocalizedText,
+    #[serde(default)]
+    pub summary: PluginLocalizedText,
+    /// Span label the launcher writes and the placeholder kind it becomes
+    /// (`^[A-Z][A-Z0-9_]{0,23}$`).
+    pub label: String,
+    #[serde(default)]
+    pub on: bool,
+}
+
+/// A rule pack declared in `magpie.privacyRules`. Its launcher speaks the
+/// same `pf-serve` protocol as plugin models but reads no model files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPrivacyRulesManifest {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub name: PluginLocalizedText,
+    #[serde(default)]
+    pub summary: PluginLocalizedText,
+    #[serde(default)]
+    pub categories: Vec<PluginPrivacyRuleCategory>,
+}
+
 /// What a plugin package declares beyond its provider entry.
 ///
 /// The installer resolves these from the package manifest. `unsupported`
@@ -826,6 +925,9 @@ pub struct PluginContributions {
     pub has_privacy_models: bool,
     #[serde(default)]
     pub privacy_models: Option<PluginPrivacyModelsLauncher>,
+    /// Whether the package declared a valid `magpie.privacyRules` rule pack.
+    #[serde(default)]
+    pub has_privacy_rules: bool,
     #[serde(default)]
     pub unsupported_features: Vec<String>,
 }
@@ -897,6 +999,10 @@ pub struct InstalledPluginRecord {
     /// Capability matrix resolved from the package manifest.
     #[serde(default)]
     pub contributions: PluginContributions,
+    /// Validated `magpie.privacyRules` declaration, when the package has one.
+    /// Absent on old records and on packages without a rule pack.
+    #[serde(default)]
+    pub privacy_rules: Option<PluginPrivacyRulesManifest>,
     #[serde(default = "empty_json_object")]
     pub options: Value,
     #[serde(default)]
@@ -939,6 +1045,7 @@ impl InstalledPluginRecord {
             || !self.readers.is_empty()
             || !self.tasks.is_empty()
             || self.contributions.has_privacy_models
+            || self.contributions.has_privacy_rules
             || self
                 .tray
                 .as_ref()
@@ -1489,6 +1596,14 @@ mod tests {
             PluginKind::Extension
         );
         assert_eq!(
+            PluginKind::from_listing_kind("tools"),
+            PluginKind::Provider
+        );
+        assert_eq!(
+            PluginKind::from_listing_kind(" TOOLS "),
+            PluginKind::Provider
+        );
+        assert_eq!(
             serde_json::from_value::<PluginKind>(json!("extension")).unwrap(),
             PluginKind::Extension
         );
@@ -1623,6 +1738,9 @@ mod tests {
         record.has_provider_entry = false;
         record.contributions.has_privacy_models = true;
         assert!(record.is_page_only());
+        record.contributions.has_privacy_models = false;
+        record.contributions.has_privacy_rules = true;
+        assert!(record.is_page_only());
         record.contributions.has_hooks = true;
         assert!(!record.is_page_only());
     }
@@ -1700,6 +1818,7 @@ mod tests {
                 command: "node".to_string(),
                 args: vec!["serve".to_string()],
             }),
+            has_privacy_rules: true,
             unsupported_features: vec![
                 "replaces".to_string(),
                 "agent".to_string(),
@@ -1717,6 +1836,7 @@ mod tests {
         assert_eq!(value["hasPrivacyModels"], true);
         assert_eq!(value["privacyModels"]["command"], "node");
         assert_eq!(value["privacyModels"]["args"][0], "serve");
+        assert_eq!(value["hasPrivacyRules"], true);
         assert_eq!(value["unsupportedFeatures"][2], "privacyModels");
         assert!(value.get("has_hooks").is_none());
     }
@@ -1836,6 +1956,7 @@ mod tests {
             net_allow_hosts: Vec::new(),
             permissions: Vec::new(),
             contributions: PluginContributions::default(),
+            privacy_rules: None,
             gateway_widgets: Vec::new(),
             sort_order: None,
             options: json!({ "region": "global" }),
@@ -2121,5 +2242,93 @@ mod tests {
         assert_eq!(value["owner"], "acme");
         assert_eq!(value["unverified"], true);
         assert!(value.get("install_spec").is_none());
+    }
+
+    #[test]
+    fn privacy_rules_manifest_accepts_localized_text_and_defaults_safely() {
+        let manifest: PluginPrivacyRulesManifest = serde_json::from_value(json!({
+            "command": " bin/detect ",
+            "args": ["--quiet", "--rules"],
+            "name": "Silencer",
+            "summary": { "en": "Silence CN PII", "zh": "脱敏中国个人信息" },
+            "categories": [
+                {
+                    "id": "uscc",
+                    "name": "Unified social credit code",
+                    "summary": { "zh": "统一社会信用代码" },
+                    "label": "USCC"
+                },
+                {
+                    "id": "idcard",
+                    "name": { "en": "ID card" },
+                    "label": "ID_CARD",
+                    "on": true
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            manifest.name,
+            PluginLocalizedText::from_text("Silencer")
+        );
+        assert_eq!(manifest.summary.pick("zh"), "脱敏中国个人信息");
+        assert_eq!(manifest.summary.pick("en"), "Silence CN PII");
+        assert_eq!(manifest.categories[0].name.pick("en"), "Unified social credit code");
+        assert_eq!(manifest.categories[0].summary.pick("zh"), "统一社会信用代码");
+        assert!(!manifest.categories[0].on);
+        assert!(manifest.categories[1].on);
+        assert_eq!(manifest.categories[1].name.pick("en"), "ID card");
+
+        let value = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(value["command"], " bin/detect ");
+        assert_eq!(value["args"][1], "--rules");
+        assert_eq!(value["name"]["en"], "Silencer");
+        assert_eq!(value["categories"][0]["label"], "USCC");
+        assert_eq!(value["categories"][0]["on"], false);
+        assert_eq!(value["categories"][1]["on"], true);
+
+        let legacy: InstalledPluginRecord = serde_json::from_value(json!({
+            "id": "old",
+            "spec": "old",
+            "packageName": "old",
+            "displayName": "Old",
+            "version": "1.0.0",
+            "kind": "extension",
+            "enabled": true,
+            "sourceType": "local"
+        }))
+        .unwrap();
+        assert!(legacy.privacy_rules.is_none());
+        assert!(!legacy.contributions.has_privacy_rules);
+
+        let contributions = PluginContributions {
+            has_privacy_rules: true,
+            ..PluginContributions::default()
+        };
+        let value = serde_json::to_value(&contributions).unwrap();
+        assert_eq!(value["hasPrivacyRules"], true);
+        assert!(value.get("has_privacy_rules").is_none());
+
+        let record = InstalledPluginRecord {
+            privacy_rules: Some(manifest),
+            ..InstalledPluginRecord::default()
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["privacyRules"]["categories"][0]["id"], "uscc");
+        assert_eq!(value["privacyRules"]["name"]["en"], "Silencer");
+        assert!(value.get("privacy_rules").is_none());
+    }
+
+    #[test]
+    fn localized_text_picks_language_fallbacks_like_magpie() {
+        let localized = PluginLocalizedText(BTreeMap::from([
+            ("en".to_string(), "English".to_string()),
+            ("zh".to_string(), "中文".to_string()),
+        ]));
+        assert_eq!(localized.pick("zh-CN"), "中文");
+        assert_eq!(localized.pick("en-US"), "English");
+        assert_eq!(localized.pick("ja"), "English");
+        assert_eq!(PluginLocalizedText::from_text("Only").pick("zh"), "Only");
+        assert!(PluginLocalizedText::default().pick("en").is_empty());
     }
 }

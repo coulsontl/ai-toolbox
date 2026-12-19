@@ -38,6 +38,7 @@ use super::bun_runtime::BunRuntime;
 use super::installer;
 use super::paths::PluginPaths;
 use super::store;
+use super::types::InstalledPluginRecord;
 
 use protocol::{
     encode_abort, encode_request, parse_host_line, CapturedWireRequest, FetchHead, HostEvent,
@@ -74,6 +75,12 @@ const HOST_PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 static MODELS_DEV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// File name the host's `modelsDevPath` points at under the plugin cache dir.
 const MODELS_DEV_SNAPSHOT_FILE_NAME: &str = "models-dev.json";
+/// Magpie's `library.json` empty skeleton: every collection plugins inspect
+/// (`instructions.agents`, `mcp`, `skills`) is an array, never `null`.
+const MAGPIE_COMPAT_LIBRARY_SKELETON: &str = "{\n  \"instructions\": {\n    \"agents\": []\n  },\n  \"mcp\": [],\n  \"skills\": []\n}\n";
+/// Last stderr lines kept with a crashed host's error message.
+const STDERR_TAIL_LINES: usize = 6;
+const STDERR_TAIL_LINE_CHARS: usize = 300;
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,6 +248,8 @@ struct HostProcess {
     stdin_tx: mpsc::UnboundedSender<String>,
     generation: u64,
     alive: Arc<AtomicBool>,
+    /// The last stderr lines seen from this process, redacted and bounded.
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     // The process is registered before its readers start, so a fast exit is
     // still attributed to this generation. Handles are filled in right after
     // the tasks are spawned.
@@ -354,8 +363,9 @@ impl HostInner {
     }
 }
 
-/// Atomically write the plugin host's models.dev snapshot into `path`.
-fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String> {
+/// Atomically replace `path` with `content` (write a sibling temp file, then
+/// rename), so a reader never sees a half-written JSON document.
+fn write_text_atomically(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
@@ -363,11 +373,9 @@ fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String>
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(MODELS_DEV_SNAPSHOT_FILE_NAME);
+        .unwrap_or("file");
     let unique = MODELS_DEV_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!("{file_name}.{}.{unique}.tmp", std::process::id()));
-    let content = serde_json::to_string(payload)
-        .map_err(|error| format!("Failed to serialize models.dev snapshot: {error}"))?;
     if let Err(error) = std::fs::write(&tmp_path, content) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Failed to write {}: {error}", tmp_path.display()));
@@ -377,6 +385,96 @@ fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String>
         return Err(format!("Failed to replace {}: {error}", path.display()));
     }
     Ok(())
+}
+
+/// Atomically write the plugin host's models.dev snapshot into `path`.
+fn write_models_dev_snapshot(path: &Path, payload: &Value) -> Result<(), String> {
+    let content = serde_json::to_string(payload)
+        .map_err(|error| format!("Failed to serialize models.dev snapshot: {error}"))?;
+    write_text_atomically(path, &content)
+}
+
+/// The `plugins.json` document Magpie's store would write for the installed
+/// records: one entry per plugin, `off` only while disabled, `options` only
+/// when non-empty. A local plugin's spec is its absolute path so plugins that
+/// compare `path.resolve(spec)` against their own folder match it.
+fn magpie_compat_plugins_document(records: &[InstalledPluginRecord]) -> Value {
+    let plugins: Vec<Value> = records
+        .iter()
+        .filter_map(|record| {
+            let spec = if record.source_type == "local" && !record.local_path.trim().is_empty() {
+                record.local_path.trim()
+            } else {
+                record.spec.trim()
+            };
+            if spec.is_empty() {
+                return None;
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("spec".to_string(), Value::String(spec.to_string()));
+            if !record.enabled {
+                entry.insert("off".to_string(), Value::Bool(true));
+            }
+            if let Value::Object(options) = &record.options {
+                if !options.is_empty() {
+                    entry.insert("options".to_string(), record.options.clone());
+                }
+            }
+            if !record.installed_at.trim().is_empty() {
+                entry.insert(
+                    "addedAt".to_string(),
+                    Value::String(record.installed_at.trim().to_string()),
+                );
+            }
+            Some(Value::Object(entry))
+        })
+        .collect();
+    json!({ "plugins": plugins })
+}
+
+/// Create Magpie's empty `library.json` skeleton when none exists yet; an
+/// existing file (written by a plugin) is left untouched.
+fn ensure_magpie_compat_library(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
+    }
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(MAGPIE_COMPAT_LIBRARY_SKELETON.as_bytes()) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(format!("Failed to write {}: {error}", path.display()));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(format!("Failed to create {}: {error}", path.display())),
+    }
+}
+
+fn push_stderr_tail(tail: &StdMutex<VecDeque<String>>, text: &str) {
+    let redacted = redact_secrets(text.trim());
+    if redacted.is_empty() {
+        return;
+    }
+    let mut line: String = redacted.chars().take(STDERR_TAIL_LINE_CHARS).collect();
+    if redacted.chars().count() > STDERR_TAIL_LINE_CHARS {
+        line.push('…');
+    }
+    let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while tail.len() >= STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
 }
 
 /// The plugin provider host.
@@ -455,6 +553,61 @@ impl BunHost {
                 })
                 .listen_port;
         format!("127.0.0.1:{port}")
+    }
+
+    /// Refresh the read-only Magpie-layout config view before the host starts:
+    /// `plugins.json` is derived from the installed plugin records, while
+    /// `library.json` is created only when missing so plugin edits survive.
+    fn materialize_magpie_compat_dir(&self) -> Result<(), String> {
+        let records = store::list_installed_plugins(&self.db)?;
+        let document = magpie_compat_plugins_document(&records);
+        let mut content = serde_json::to_string_pretty(&document)
+            .map_err(|error| format!("Failed to serialize plugins.json: {error}"))?;
+        content.push('\n');
+        let dir = self.paths.magpie_compat_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("Failed to create {}: {error}", dir.display()))?;
+        write_text_atomically(&self.paths.magpie_compat_plugins_path(), &content)?;
+        ensure_magpie_compat_library(&self.paths.magpie_compat_library_path())?;
+        Ok(())
+    }
+
+    /// The effective proxy URL for plugin fetches, or `None` for a direct
+    /// connection. Follows the per-plugin "follow app proxy" switch and the
+    /// app's Direct/System/Custom proxy settings, bridging SOCKS to HTTP the
+    /// same way the rest of the app does.
+    async fn resolve_plugin_host_proxy_url(&self) -> Option<String> {
+        match store::get_plugin_settings(&self.db) {
+            Ok(settings) if settings.follow_app_proxy => {}
+            Ok(_) => return None,
+            Err(error) => {
+                log::warn!("Failed to read plugin settings for the plugin host proxy: {error}");
+                return None;
+            }
+        }
+        let (proxy_mode, proxy_url) =
+            match crate::http_client::get_proxy_from_settings(&self.db).await {
+                Ok(found) => found,
+                Err(error) => {
+                    log::warn!("Failed to read proxy settings for the plugin host: {error}");
+                    return None;
+                }
+            };
+        match crate::http_client::resolve_bun_proxy_url(proxy_mode, &proxy_url).await {
+            Ok(resolved) => {
+                let trimmed = resolved.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Err(_) => {
+                // The error may echo a proxy URL that carries credentials.
+                log::warn!("Failed to resolve the proxy for the plugin host");
+                None
+            }
+        }
     }
 
     /// Restart a running host when the gateway moved and an enabled plugin
@@ -638,6 +791,7 @@ impl BunHost {
 
         let bun = self.bun.ensure().await?;
         self.paths.ensure_dirs()?;
+        self.materialize_magpie_compat_dir()?;
         let runtime_files = assets::materialize(&self.paths.runtime_host_dir())?;
         let host_paths = assets::RuntimeHostPaths::new(&self.paths.runtime_host_dir());
         log::info!(
@@ -653,6 +807,8 @@ impl BunHost {
         // A page service asks the gateway where it lives through this value;
         // it must be captured when the process starts, not read per call.
         let gateway_addr = self.effective_gateway_addr();
+        let proxy_url = self.resolve_plugin_host_proxy_url().await;
+        let gateway_host_token = super::gateway_host_token();
 
         let mut command = tokio::process::Command::new(&bun.path);
         command
@@ -660,13 +816,30 @@ impl BunHost {
             .arg("--preload")
             .arg(&host_paths.opens)
             .arg(&host_paths.host)
-            .current_dir(self.paths.packages_dir())
+            .current_dir(self.paths.magpie_compat_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env_remove("BUN_OPTIONS")
             .env_remove("NODE_OPTIONS")
+            // Bun reads plain *_PROXY once and applies it to every fetch; the
+            // host's per-fetch proxy selection reads MAGPIE_*_PROXY instead.
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env_remove("no_proxy")
+            .env_remove("MAGPIE_HTTP_PROXY")
+            .env_remove("MAGPIE_HTTPS_PROXY")
+            .env_remove("MAGPIE_ALL_PROXY")
+            .env_remove("MAGPIE_NO_PROXY")
+            .env_remove("MAGPIE_EXE")
+            .env_remove("MAGPIE_KEY")
+            .env_remove("MAGPIE_LOCAL_KEY")
             .env("DO_NOT_TRACK", "1")
             // Where a plugin's host code may keep persistent data.
             .env("AI_TOOLBOX_PLUGINS_DATA_DIR", self.paths.data_dir())
@@ -674,7 +847,27 @@ impl BunHost {
             .env("MAGPIE_ADDR", &gateway_addr)
             // A page service may reach it while plugin API key auth is on.
             // The host removes this from its environment before plugins load.
-            .env("AI_TOOLBOX_GATEWAY_HOST_TOKEN", super::gateway_host_token());
+            .env("AI_TOOLBOX_GATEWAY_HOST_TOKEN", gateway_host_token)
+            // Magpie-compatible names for plugins that read them; opens.js
+            // captures and removes them before any plugin code runs.
+            .env("MAGPIE_KEY", gateway_host_token)
+            .env("MAGPIE_LOCAL_KEY", gateway_host_token);
+        if let Ok(exe) = std::env::current_exe() {
+            command.env("MAGPIE_EXE", exe);
+        }
+        if let Some(proxy_url) = proxy_url.as_deref() {
+            command
+                .env("MAGPIE_HTTP_PROXY", proxy_url)
+                .env("MAGPIE_HTTPS_PROXY", proxy_url)
+                .env("MAGPIE_ALL_PROXY", proxy_url);
+        }
+        if let Some(no_proxy) = std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok())
+            .filter(|value| !value.trim().is_empty())
+        {
+            command.env("MAGPIE_NO_PROXY", no_proxy);
+        }
         apply_create_no_window_tokio(&mut command);
         // Own the whole process tree before the host starts: on Unix the host
         // leads its own process group, on Windows it is tied to a Job Object.
@@ -703,6 +896,7 @@ impl BunHost {
 
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
+        let stderr_tail = Arc::new(StdMutex::new(VecDeque::new()));
         let generation = {
             let inner = self.inner.lock().await;
             inner.generation
@@ -717,6 +911,7 @@ impl BunHost {
                 stdin_tx,
                 generation,
                 alive: alive.clone(),
+                stderr_tail: stderr_tail.clone(),
                 stdin_task: None,
                 stdout_task: None,
                 stderr_task: None,
@@ -739,7 +934,7 @@ impl BunHost {
             self.logs.clone(),
             generation,
         ));
-        let stderr_task = tokio::spawn(read_stderr(stderr, self.logs.clone()));
+        let stderr_task = tokio::spawn(read_stderr(stderr, self.logs.clone(), stderr_tail));
         {
             let mut inner = self.inner.lock().await;
             if let Some(process) = inner.process.as_mut() {
@@ -828,6 +1023,7 @@ impl BunHost {
                 "spec": record.spec,
                 "target": target.to_string_lossy(),
                 "options": record.options,
+                "path": record.source_type == "local",
             });
             let mut hooks_path_resolved: Option<String> = None;
             if record.contributions.has_hooks {
@@ -915,11 +1111,16 @@ impl BunHost {
             "authPath": self.paths.auth_path().to_string_lossy(),
             "modelsDevPath": self.resolve_models_dev_path(),
             "piPath": pi_path.to_string_lossy(),
-            "directory": self.paths.packages_dir().to_string_lossy(),
+            // Magpie plugins treat `directory` as the config root that holds
+            // plugins.json and library.json. The npm/GitHub package workspace
+            // is handed separately so module resolution stays on packages/.
+            "directory": self.paths.magpie_compat_dir().to_string_lossy(),
+            "packagesDir": self.paths.packages_dir().to_string_lossy(),
             "config": {},
             "prefer": {},
             "options": options,
             "plugins": items,
+            "lineMax": MAX_WIRE_LINE,
             "loadMillis": 15_000,
             "listMillis": 15_000,
             "heavy": {
@@ -1657,7 +1858,11 @@ async fn read_stdout(
     on_process_gone(&state, &logs, generation, "stdout closed").await;
 }
 
-async fn read_stderr(stderr: tokio::process::ChildStderr, logs: Arc<RuntimeLogRing>) {
+async fn read_stderr(
+    stderr: tokio::process::ChildStderr,
+    logs: Arc<RuntimeLogRing>,
+    tail: Arc<StdMutex<VecDeque<String>>>,
+) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     loop {
@@ -1667,6 +1872,7 @@ async fn read_stderr(stderr: tokio::process::ChildStderr, logs: Arc<RuntimeLogRi
                 let text = text.trim_end();
                 if !text.is_empty() {
                     logs.push("stderr", "info", text);
+                    push_stderr_tail(&tail, text);
                     log::debug!("plugin host stderr: {}", redact_secrets(text));
                 }
                 line.clear();
@@ -1674,6 +1880,7 @@ async fn read_stderr(stderr: tokio::process::ChildStderr, logs: Arc<RuntimeLogRi
             Ok(None) => break,
             Err(error) => {
                 logs.push("stderr", "error", &error);
+                push_stderr_tail(&tail, &error);
                 break;
             }
         }
@@ -1865,11 +2072,29 @@ async fn on_process_gone(
         .process
         .as_mut()
         .and_then(|process| process.child.try_wait().ok().flatten());
+    let stderr_tail = inner
+        .process
+        .as_ref()
+        .filter(|process| process.generation == generation)
+        .map(|process| {
+            process
+                .stderr_tail
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     inner.crashes = inner.crashes.saturating_add(1);
-    let message = match exit {
+    let mut message = match exit {
         Some(status) => format!("plugin host exited ({status})"),
         None => format!("plugin host stopped: {reason}"),
     };
+    if !stderr_tail.is_empty() {
+        message.push_str("; stderr: ");
+        message.push_str(&stderr_tail.join(" | "));
+    }
     logs.push("process", "error", &message);
     inner.last_error = Some(message.clone());
     inner.tools.clear();
@@ -2325,6 +2550,7 @@ mod tests {
             stdin_tx,
             generation,
             alive,
+            stderr_tail: Arc::new(StdMutex::new(VecDeque::new())),
             stdin_task: None,
             stdout_task: None,
             stderr_task: None,
@@ -2673,6 +2899,236 @@ mod tests {
         .unwrap();
         let (_, sig_edited) = host.desired_host_signature().unwrap();
         assert_ne!(sig_v2, sig_edited);
+    }
+
+    #[test]
+    fn compat_plugins_json_matches_magpie_store_shape() {
+        let local_dir = PathBuf::from("/plugins/local-demo");
+        let records = vec![
+            InstalledPluginRecord {
+                id: "local-demo".to_string(),
+                spec: "./local-demo".to_string(),
+                package_name: "local-demo".to_string(),
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: local_dir.to_string_lossy().to_string(),
+                options: json!({ "greeting": "hi" }),
+                installed_at: "2026-12-01T10:00:00+00:00".to_string(),
+                ..InstalledPluginRecord::default()
+            },
+            InstalledPluginRecord {
+                id: "npm-demo".to_string(),
+                spec: "magpie-github-sync-plugin".to_string(),
+                package_name: "magpie-github-sync-plugin".to_string(),
+                enabled: false,
+                source_type: "npm".to_string(),
+                options: json!({}),
+                ..InstalledPluginRecord::default()
+            },
+            InstalledPluginRecord {
+                id: "npm-enabled".to_string(),
+                spec: "magpie-claude-zh".to_string(),
+                package_name: "magpie-claude-zh".to_string(),
+                enabled: true,
+                source_type: "npm".to_string(),
+                options: json!({}),
+                ..InstalledPluginRecord::default()
+            },
+        ];
+
+        let document = magpie_compat_plugins_document(&records);
+        let plugins = document["plugins"].as_array().expect("plugins array");
+        assert_eq!(plugins.len(), 3);
+
+        let local = &plugins[0];
+        assert_eq!(local["spec"], local_dir.to_string_lossy().as_ref());
+        assert_eq!(local["options"], json!({ "greeting": "hi" }));
+        assert_eq!(local["addedAt"], "2026-12-01T10:00:00+00:00");
+        assert!(local.get("off").is_none(), "enabled entries omit off");
+        assert_eq!(local.as_object().unwrap().len(), 3);
+
+        let disabled = &plugins[1];
+        assert_eq!(disabled["spec"], "magpie-github-sync-plugin");
+        assert_eq!(disabled["off"], true);
+        assert!(disabled.get("options").is_none(), "empty options are omitted");
+        assert!(disabled.get("addedAt").is_none(), "empty addedAt is omitted");
+
+        let enabled = &plugins[2];
+        assert_eq!(enabled["spec"], "magpie-claude-zh");
+        assert!(enabled.get("off").is_none());
+        assert!(enabled.get("options").is_none());
+    }
+
+    #[test]
+    fn materialize_compat_dir_writes_plugins_and_preserves_existing_library() {
+        let (root, host) = test_host();
+        let local_dir = root.path().join("local-demo");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(
+            local_dir.join("index.js"),
+            "export default async function () { return {} }\n",
+        )
+        .unwrap();
+        store::upsert_installed_plugin(
+            &host.db,
+            &InstalledPluginRecord {
+                id: "local-demo".to_string(),
+                spec: local_dir.to_string_lossy().to_string(),
+                package_name: "local-demo".to_string(),
+                enabled: true,
+                source_type: "local".to_string(),
+                local_path: local_dir.to_string_lossy().to_string(),
+                options: json!({ "mode": "test" }),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        host.materialize_magpie_compat_dir().unwrap();
+
+        let compat_dir = host.paths.magpie_compat_dir();
+        assert!(compat_dir.is_dir());
+        let plugins_text =
+            std::fs::read_to_string(host.paths.magpie_compat_plugins_path()).unwrap();
+        let plugins_doc: Value = serde_json::from_str(&plugins_text).unwrap();
+        let entries = plugins_doc["plugins"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["spec"],
+            local_dir.to_string_lossy().as_ref()
+        );
+        assert_eq!(entries[0]["options"], json!({ "mode": "test" }));
+        assert!(entries[0].get("off").is_none());
+
+        let library_path = host.paths.magpie_compat_library_path();
+        let library: Value =
+            serde_json::from_str(&std::fs::read_to_string(&library_path).unwrap()).unwrap();
+        assert_eq!(library["instructions"]["agents"], json!([]));
+        assert_eq!(library["mcp"], json!([]));
+        assert_eq!(library["skills"], json!([]));
+
+        // A plugin edits library.json between starts; the next start keeps it.
+        let sentinel = r#"{"instructions":{"agents":[]},"mcp":[{"name":"demo"}],"skills":[]}"#;
+        std::fs::write(&library_path, sentinel).unwrap();
+        host.materialize_magpie_compat_dir().unwrap();
+        assert_eq!(std::fs::read_to_string(&library_path).unwrap(), sentinel);
+
+        // No temp files are left behind by the atomic write.
+        let names: Vec<String> = std::fs::read_dir(&compat_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        let mut names = names;
+        names.sort();
+        assert_eq!(names, vec!["library.json", "plugins.json"]);
+    }
+
+    #[test]
+    fn init_params_separates_compat_directory_from_packages_directory() {
+        let (_root, host) = test_host();
+        let params = host.init_params(&PathBuf::from("pi.js"), Vec::new(), json!({}));
+
+        assert_eq!(
+            PathBuf::from(params["directory"].as_str().unwrap()),
+            host.paths.magpie_compat_dir()
+        );
+        assert_eq!(
+            PathBuf::from(params["packagesDir"].as_str().unwrap()),
+            host.paths.packages_dir()
+        );
+        assert_eq!(
+            PathBuf::from(params["authPath"].as_str().unwrap()),
+            host.paths.auth_path()
+        );
+        assert_eq!(params["lineMax"].as_u64(), Some(MAX_WIRE_LINE as u64));
+        assert_ne!(
+            params["directory"].as_str().unwrap(),
+            params["packagesDir"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn stderr_tail_keeps_the_last_lines_redacted_and_bounded() {
+        let tail = StdMutex::new(VecDeque::new());
+        for index in 0..(STDERR_TAIL_LINES + 4) {
+            push_stderr_tail(&tail, &format!("line {index} authorization: Bearer supersecret"));
+        }
+        let lines: Vec<String> = tail
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), STDERR_TAIL_LINES);
+        assert!(lines.iter().all(|line| !line.contains("supersecret")));
+        assert!(lines.last().unwrap().contains(&format!(
+            "line {}",
+            STDERR_TAIL_LINES + 3
+        )));
+
+        let tail = StdMutex::new(VecDeque::new());
+        push_stderr_tail(&tail, &"x".repeat(STDERR_TAIL_LINE_CHARS + 50));
+        let line = tail.lock().unwrap().back().cloned().unwrap();
+        assert!(line.chars().count() <= STDERR_TAIL_LINE_CHARS + 1);
+        assert!(line.ends_with('…'));
+    }
+
+    #[test]
+    fn host_items_mark_local_path_plugins_for_with_files() {
+        let (root, host) = test_host();
+        store::upsert_installed_plugin(&host.db, &hooks_record(&root, "hooks-local")).unwrap();
+
+        let npm_target = host
+            .paths
+            .packages_dir()
+            .join("node_modules")
+            .join("npm-demo");
+        std::fs::create_dir_all(&npm_target).unwrap();
+        std::fs::write(npm_target.join("index.js"), "export default async function () {}\n")
+            .unwrap();
+        store::upsert_installed_plugin(
+            &host.db,
+            &InstalledPluginRecord {
+                id: "npm-demo".to_string(),
+                spec: "npm-demo".to_string(),
+                package_name: "npm-demo".to_string(),
+                enabled: true,
+                source_type: "npm".to_string(),
+                has_provider_entry: true,
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+
+        let items = host.host_plugin_items().unwrap();
+        let local = items.iter().find(|item| item["spec"] == "hooks-local").unwrap();
+        assert_eq!(local["path"], true);
+        let npm = items.iter().find(|item| item["spec"] == "npm-demo").unwrap();
+        assert_eq!(npm["path"], false);
+    }
+
+    #[test]
+    fn embedded_assets_carry_compatibility_and_robustness_guards() {
+        let host_js = assets::HOST_JS;
+        for marker in [
+            "x-magpie-parent-subagent",
+            "function lineFor",
+            "function reportUnhandled",
+            "function withFiles",
+            "wireLineMax",
+        ] {
+            assert!(host_js.contains(marker), "host.js missing {marker}");
+        }
+        let opens_js = assets::OPENS_JS;
+        for marker in [
+            "withPreload",
+            "keyedFetch",
+            "keyedRequest",
+            "x-ai-toolbox-host-token",
+            "MAGPIE_LOCAL_KEY",
+        ] {
+            assert!(opens_js.contains(marker), "opens.js missing {marker}");
+        }
     }
 
     #[test]

@@ -19,12 +19,23 @@
 // Bun.spawnSync (exec and execFile, their Sync forms and spawn), so these
 // two see them all.
 
+import http from "node:http"
+import https_ from "node:https"
 import path from "node:path"
 
 const self = import.meta.path
 
 // who names the plugin running, when the host can tell (host.js sets it)
 const WHO = Symbol.for("magpie.spawnedBy")
+
+// The process-local gateway token arrives as MAGPIE_LOCAL_KEY (and, in the
+// host, as AI_TOOLBOX_GATEWAY_HOST_TOKEN which host.js removes itself). Read
+// it here before any plugin code runs and remove the Magpie-compatible names
+// from the environment: plugins cannot read or forward it, and calls to the
+// local gateway get x-ai-toolbox-host-token added below instead.
+const gatewayHostToken = String(process.env.MAGPIE_LOCAL_KEY || process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN || "").trim()
+delete process.env.MAGPIE_LOCAL_KEY
+delete process.env.MAGPIE_KEY
 
 const base = (p) =>
   String(p ?? "")
@@ -180,16 +191,197 @@ function checked(argv) {
   return withPreload(argv)
 }
 
-// refused counts the commands turned away, and emptyOpen is there for a
-// test to ask, both under one symbol: {refused, emptyOpen}
+// ---- local gateway authentication --------------------------------------------
+//
+// Magpie's gateway key is local-<48 hex> and opens.js sends it as a Bearer
+// key. This app's gateway instead accepts the process-local host token only
+// in x-ai-toolbox-host-token, only from loopback, and only when the request
+// carries no explicit user key. Everything here matches that contract: only
+// requests to the loopback MAGPIE_ADDR port get the header; a request with a
+// real user key is left as it was; a bare placeholder key ("magpie" or
+// "magpie-<agent>") is replaced by the host token header; every other origin
+// and port is untouched, so the token can never leak to a vendor.
+
+const gatewayPort = (() => {
+  const raw = String(process.env.MAGPIE_ADDR ?? "").trim()
+  if (!raw) return ""
+  const direct = raw.match(/:(\d+)\/?$/)
+  if (direct) return direct[1]
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`)
+    return u.port || (u.protocol === "https:" ? "443" : "80")
+  } catch {
+    return ""
+  }
+})()
+
+const HOST_TOKEN_HEADER = "x-ai-toolbox-host-token"
+const USER_AUTH_HEADERS = ["authorization", "x-api-key", "api-key", "x-goog-api-key", "x-google-api-key"]
+const BARE_GATEWAY_TOKEN = /^magpie(-[\w.@:-]+)?$/
+
+function loopbackName(h) {
+  h = String(h ?? "").replace(/^\[|\]$/g, "").toLowerCase()
+  return h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h) || /^::ffff:127\./.test(h)
+}
+
+// toGateway says u, a URL, is the gateway's on this computer's loopback.
+function toGateway(u) {
+  if (!gatewayHostToken || !gatewayPort) return false
+  try {
+    u = u instanceof URL ? u : new URL(String(u))
+  } catch {
+    return false
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false
+  return (u.port || (u.protocol === "https:" ? "443" : "80")) === gatewayPort && loopbackName(u.hostname)
+}
+
+// keyedHeaders adds the local host token to a call to the gateway that names
+// no key of its own (get, set and remove operate on whatever holds headers).
+// A real user key stays untouched.
+function keyedHeaders(get, set, remove, query) {
+  if (query) return false
+  const present = USER_AUTH_HEADERS.map((name) => ({ name, value: String(get(name) ?? "").trim() })).filter((h) => h.value !== "")
+  if (present.length === 0) {
+    if (String(get(HOST_TOKEN_HEADER) ?? "").trim() === gatewayHostToken) return false
+    set(HOST_TOKEN_HEADER, gatewayHostToken)
+    return true
+  }
+  const bare = (h) => {
+    const value = h.value.replace(/^bearer\s+/i, "").trim()
+    return BARE_GATEWAY_TOKEN.test(value) || value === gatewayHostToken
+  }
+  if (!present.every(bare)) return false
+  for (const { name } of present) remove(name)
+  set(HOST_TOKEN_HEADER, gatewayHostToken)
+  return true
+}
+
+// keyedFetch is fetch's arguments with the local gateway token put on a call
+// to the gateway that needs it, or as they were.
+export function keyedFetch(input, init) {
+  const req = typeof Request !== "undefined" && input instanceof Request
+  let u
+  try {
+    u = new URL(req ? input.url : input instanceof URL ? input.href : String(input))
+  } catch {
+    return [input, init]
+  }
+  if (!toGateway(u)) return [input, init]
+  const h = new Headers(init?.headers !== undefined ? init.headers : req ? input.headers : undefined)
+  if (!keyedHeaders((k) => h.get(k), (k, v) => h.set(k, v), (k) => h.delete(k), u.searchParams.has("key"))) return [input, init]
+  return [input, { ...init, headers: h }]
+}
+
+// keyedRequest is node:http's request arguments (url, options, callback in
+// any of its forms) with the local gateway token put on a call that needs it,
+// or as they were.
+export function keyedRequest(args, https) {
+  const a = [...args]
+  const at = typeof a[0] === "string" || a[0] instanceof URL ? 0 : -1
+  const oi = at === 0 ? (a[1] && typeof a[1] === "object" ? 1 : -1) : a[0] && typeof a[0] === "object" ? 0 : -1
+  const o = oi >= 0 ? a[oi] : {}
+  let u
+  try {
+    if (at === 0) u = new URL(a[0] instanceof URL ? a[0].href : a[0])
+    else {
+      const host = o.hostname ?? String(o.host ?? "localhost").replace(/:\d+$/, "")
+      const proto = o.protocol ?? (https ? "https:" : "http:")
+      const port = o.port ?? o.defaultPort ?? (proto === "https:" ? 443 : 80)
+      u = new URL(`${proto}//${String(host).includes(":") && !String(host).startsWith("[") ? `[${host}]` : host}:${port}${o.path ?? "/"}`)
+    }
+    if (at === 0 && oi >= 0 && (o.port || o.hostname || o.host)) return args
+  } catch {
+    return args
+  }
+  if (!toGateway(u)) return args
+  // raw [name, value, …] headers are left as they are
+  if (Array.isArray(o.headers)) return args
+  const headers = { ...(o.headers ?? {}) }
+  const find = (k) => Object.keys(headers).find((n) => n.toLowerCase() === k)
+  const get = (k) => {
+    const n = find(k)
+    if (n === undefined) return ""
+    const v = headers[n]
+    return Array.isArray(v) ? v.join(", ") : String(v ?? "")
+  }
+  const set = (k, v) => {
+    const n = find(k)
+    if (n !== undefined) delete headers[n]
+    headers[k] = v
+  }
+  const remove = (k) => {
+    const n = find(k)
+    if (n !== undefined) delete headers[n]
+  }
+  if (!keyedHeaders(get, set, remove, u.searchParams.has("key"))) return args
+  const next = { ...o, headers }
+  if (oi >= 0) a[oi] = next
+  else if (at === 0) a.splice(1, 0, next)
+  else a.unshift(next)
+  return a
+}
+
+// withGatewayTokenEnv gives a Bun program that received this preload the
+// process-local token in its own environment; its opens.js captures and
+// removes it before the script runs. A program the plugin gave its own
+// --preload is left alone.
+function withGatewayTokenEnv(original, argv, options) {
+  if (argv === original || !gatewayHostToken || !Array.isArray(argv) || !argv.includes(self)) return options
+  if (Array.isArray(options?.env)) return options
+  const next = options && typeof options === "object" ? { ...options } : {}
+  next.env = { ...(options?.env && typeof options.env === "object" ? options.env : process.env), MAGPIE_LOCAL_KEY: gatewayHostToken }
+  return next
+}
+
+// refused counts the commands turned away, and emptyOpen, withPreload,
+// keyedFetch and keyedRequest are there for a test to ask, all under one
+// symbol.
 const refused = [0]
 if (!globalThis[Symbol.for("magpie.opens")]) {
-  globalThis[Symbol.for("magpie.opens")] = { refused: () => refused[0], emptyOpen }
+  globalThis[Symbol.for("magpie.opens")] = { refused: () => refused[0], emptyOpen, withPreload, keyedFetch, keyedRequest }
+  if (gatewayHostToken && gatewayPort) {
+    const originalFetch = globalThis.fetch
+    if (typeof originalFetch === "function") {
+      globalThis.fetch = Object.assign(function fetch(input, init) {
+        ;[input, init] = keyedFetch(input, init)
+        return originalFetch.call(this, input, init)
+      }, originalFetch)
+    }
+    for (const [mod, https] of [
+      [http, false],
+      [https_, true],
+    ]) {
+      // node:http is what some plugins' servers call with; a module that
+      // can't be changed keeps its own, fetch still keyed
+      try {
+        const request = mod.request
+        const get = mod.get
+        mod.request = function (...args) {
+          return request.apply(this, keyedRequest(args, https))
+        }
+        mod.get = function (...args) {
+          return get.apply(this, keyedRequest(args, https))
+        }
+      } catch {}
+    }
+  }
   for (const name of ["spawn", "spawnSync"]) {
     const run = Bun[name]
     Bun[name] = function (a, b) {
-      if (Array.isArray(a)) return run.call(this, checked(a), b)
-      if (a && typeof a === "object" && Array.isArray(a.cmd)) return run.call(this, { ...a, cmd: checked(a.cmd) }, b)
+      if (Array.isArray(a)) {
+        const argv = checked(a)
+        return run.call(this, argv, withGatewayTokenEnv(a, argv, b))
+      }
+      if (a && typeof a === "object" && Array.isArray(a.cmd)) {
+        const argv = checked(a.cmd)
+        const next = { ...a, cmd: argv }
+        // Bun.spawn({ cmd, env, … }) carries its environment on the object
+        if (argv !== a.cmd && gatewayHostToken && argv.includes(self) && !Array.isArray(next.env)) {
+          next.env = { ...(a.env && typeof a.env === "object" ? a.env : process.env), MAGPIE_LOCAL_KEY: gatewayHostToken }
+        }
+        return run.call(this, next, b)
+      }
       return run.call(this, a, b)
     }
   }

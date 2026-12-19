@@ -350,9 +350,119 @@ fn text_digest(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
-/// Per-request model budget and text cache. The lock is never held while the
-/// detector runs: scanning may block for the whole remaining budget. Texts are
-/// keyed by SHA-256 so long tool payloads never duplicate request text here.
+/// One detector span ready for `select_matches`: `kind` is the placeholder
+/// kind and `rule_id` is the provenance shown in hit details (a selected
+/// model's `model:<name>`, or a rule category's full `plugin:<pkg>:<category>`
+/// id).
+#[derive(Debug, Clone, PartialEq)]
+struct RequestSpan {
+    start: usize,
+    end: usize,
+    kind: String,
+    score: f32,
+    rule_id: String,
+}
+
+/// One detector consulted for a live request: the selected model (built-in or
+/// plugin) and each enabled rule pack with at least one category on.
+enum ScanSource {
+    Model(PrivacyModelDispatcher),
+    RulePack {
+        manager: Arc<plugin_models::PluginModelManager>,
+        detector_id: String,
+        /// Enabled category labels mapped to their full category id.
+        labels: HashMap<String, String>,
+    },
+}
+
+impl ScanSource {
+    fn scan(
+        &self,
+        text: &str,
+        budget: Duration,
+    ) -> Result<models::ModelScan, models::PrivacyModelError> {
+        match self {
+            Self::Model(dispatcher) => dispatcher.scan(text, budget),
+            Self::RulePack {
+                manager,
+                detector_id,
+                ..
+            } => manager.scan(
+                detector_id,
+                text,
+                plugin_models::PLUGIN_MIN_SCORE_FLOOR as f32,
+                budget,
+            ),
+        }
+    }
+
+    fn scan_batch(
+        &self,
+        texts: &[&str],
+        budget: Duration,
+    ) -> Result<Vec<models::ModelScan>, models::PrivacyModelError> {
+        match self {
+            Self::Model(dispatcher) => dispatcher.scan_batch(texts, budget),
+            Self::RulePack {
+                manager,
+                detector_id,
+                ..
+            } => manager.scan_batch(
+                detector_id,
+                texts,
+                plugin_models::PLUGIN_MIN_SCORE_FLOOR as f32,
+                budget,
+            ),
+        }
+    }
+
+    /// The selected model name recorded in `detail.model_used`; rule packs
+    /// are supplementary detectors and never claim the selected model slot.
+    fn used_name(&self) -> Option<&str> {
+        match self {
+            Self::Model(dispatcher) => Some(dispatcher.name()),
+            Self::RulePack { .. } => None,
+        }
+    }
+
+    fn tag_spans(&self, spans: Vec<models::ModelSpan>) -> Vec<RequestSpan> {
+        match self {
+            Self::Model(dispatcher) => {
+                let rule_id = format!("model:{}", dispatcher.name());
+                spans
+                    .into_iter()
+                    .map(|span| RequestSpan {
+                        start: span.start,
+                        end: span.end,
+                        kind: span.kind,
+                        score: span.score,
+                        rule_id: rule_id.clone(),
+                    })
+                    .collect()
+            }
+            Self::RulePack { labels, .. } => spans
+                .into_iter()
+                .filter_map(|span| {
+                    // Disabled categories and undeclared labels are dropped
+                    // even if the launcher reported them.
+                    let rule_id = labels.get(&span.kind)?.clone();
+                    Some(RequestSpan {
+                        start: span.start,
+                        end: span.end,
+                        kind: span.kind,
+                        score: span.score,
+                        rule_id,
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Per-request detector budget and text cache. The lock is never held while
+/// the detector runs: scanning may block for the whole remaining budget. Texts
+/// are keyed by SHA-256 so long tool payloads never duplicate request text
+/// here.
 struct ModelRequestCache {
     budget: Duration,
     started: Option<Instant>,
@@ -364,7 +474,7 @@ struct ModelRequestCache {
     broken: Option<String>,
     /// A busy outcome (timeout/truncated) that leaves the request usable.
     busy: Option<String>,
-    spans: HashMap<[u8; 32], Vec<models::ModelSpan>>,
+    spans: HashMap<[u8; 32], Vec<RequestSpan>>,
 }
 
 impl ModelRequestCache {
@@ -417,13 +527,23 @@ impl ModelRequestCache {
         Some(self.budget - elapsed)
     }
 
-    fn spans(&self, key: &[u8; 32]) -> Option<Vec<models::ModelSpan>> {
+    fn spans(&self, key: &[u8; 32]) -> Option<Vec<RequestSpan>> {
         self.spans.get(key).cloned()
     }
 
-    fn insert(&mut self, key: [u8; 32], spans: Vec<models::ModelSpan>) {
+    fn insert(&mut self, key: [u8; 32], spans: Vec<RequestSpan>) {
         if self.spans.len() < MAX_MODEL_CACHE_TEXTS || self.spans.contains_key(&key) {
             self.spans.insert(key, spans);
+        }
+    }
+
+    /// Add one detector's spans to a prefetched text, creating the entry even
+    /// when empty so later texts do not rescan a clean result.
+    fn append(&mut self, key: [u8; 32], spans: Vec<RequestSpan>) {
+        if let Some(existing) = self.spans.get_mut(&key) {
+            existing.extend(spans);
+        } else {
+            self.insert(key, spans);
         }
     }
 }
@@ -455,25 +575,27 @@ fn is_busy_model_failure(code: &str) -> bool {
     matches!(code, "timeout" | "truncated")
 }
 
-/// Store one scan result and record request-level pressure. Broken errors are
-/// recorded independently of busy outcomes so the request-mode caller always
-/// fails closed, even when a truncation or timeout was seen first.
-fn apply_model_scan(
+/// Store one detector scan result and record request-level pressure. Broken
+/// errors are recorded independently of busy outcomes so the request-mode
+/// caller always fails closed, even when a truncation or timeout was seen
+/// first. The returned bool stops further detectors for this text/pass.
+fn apply_scan_outcome(
     cache: &Mutex<ModelRequestCache>,
-    model_name: &str,
-    key: [u8; 32],
+    source: &ScanSource,
     result: Result<models::ModelScan, models::PrivacyModelError>,
-) -> Vec<models::ModelSpan> {
+) -> (Vec<RequestSpan>, bool) {
     match result {
         Ok(scan) => {
             let timed_out = scan.timed_out;
             let truncated = scan.truncated;
+            let tagged = source.tag_spans(scan.spans);
             {
                 let mut cache = cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                cache.used = Some(model_name.to_string());
-                cache.insert(key, scan.spans.clone());
+                if let Some(name) = source.used_name() {
+                    cache.used = Some(name.to_string());
+                }
                 if timed_out {
                     cache.record_busy("timeout");
                 } else if truncated {
@@ -485,34 +607,40 @@ fn apply_model_scan(
             } else if !truncated {
                 models::note_scan_success();
             }
-            scan.spans
+            (tagged, timed_out)
         }
         Err(error) => {
             let code = model_error_code(&error);
-            let mut cache = cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A timeout is busy, not broken: keep the spans collected so far
-            // and let the rules cover the remainder. Any other detector error
-            // is broken and unconditionally wins over a busy outcome.
-            if code == "timeout" {
-                cache.record_busy(code);
-                drop(cache);
-                models::note_scan_timeout();
-            } else {
-                cache.record_broken(code);
+            {
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // A timeout is busy, not broken: keep the spans collected so
+                // far and let the rules cover the remainder. Any other detector
+                // error is broken and unconditionally wins over a busy outcome.
+                if code == "timeout" {
+                    cache.record_busy(code);
+                } else {
+                    cache.record_broken(code);
+                }
             }
-            Vec::new()
+            if code == "timeout" {
+                models::note_scan_timeout();
+            }
+            (Vec::new(), true)
         }
     }
 }
 
-/// Scan once per text and share one time budget across the whole request.
+/// Scan one text through a single source and share one time budget across the
+/// whole request. Kept for focused budget tests; live requests walk all
+/// sources in `model_spans_for_text`.
+#[cfg(test)]
 fn scan_text_with_cache(
     cache: &Mutex<ModelRequestCache>,
-    dispatcher: &PrivacyModelDispatcher,
+    source: &ScanSource,
     text: &str,
-) -> Vec<models::ModelSpan> {
+) -> Vec<RequestSpan> {
     let key = text_digest(text);
     let remaining = {
         let mut cache = cache
@@ -532,8 +660,13 @@ fn scan_text_with_cache(
         };
         remaining
     };
-    let result = run_blocking(|| dispatcher.scan(text, remaining));
-    apply_model_scan(cache, dispatcher.name(), key, result)
+    let result = run_blocking(|| source.scan(text, remaining));
+    let (spans, _) = apply_scan_outcome(cache, source, result);
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, spans.clone());
+    spans
 }
 
 pub(crate) struct CompiledPolicy {
@@ -546,6 +679,8 @@ pub(crate) struct CompiledPolicy {
     notify_masked: bool,
     route_to: Option<String>,
     model: Option<CompiledModel>,
+    /// Saved per-category rule pack switches, keyed by full category id.
+    rule_categories: BTreeMap<String, bool>,
 }
 
 impl CompiledPolicy {
@@ -560,6 +695,7 @@ impl CompiledPolicy {
             notify_masked: false,
             route_to: None,
             model: None,
+            rule_categories: BTreeMap::new(),
         })
     }
 
@@ -571,6 +707,12 @@ impl CompiledPolicy {
 
     fn action_for(&self, kind: &str) -> PrivacyAction {
         self.actions.get(kind).copied().unwrap_or_default()
+    }
+
+    /// Whether a rule pack category is on. A category with no saved entry
+    /// follows its declared `on` default.
+    fn rule_category_enabled(&self, id: &str, default_on: bool) -> bool {
+        self.rule_categories.get(id).copied().unwrap_or(default_on)
     }
 
     fn has_block_actions(&self) -> bool {
@@ -826,6 +968,23 @@ impl CompiledPolicy {
                 actions.insert(kind, *action);
             }
         }
+        let mut rule_categories = BTreeMap::new();
+        for (id, on) in &settings.plugin_rule_categories {
+            let id = id.trim();
+            // Full category ids are `plugin:<package>:<category_id>`; stale
+            // entries for uninstalled plugins stay savable, but malformed keys
+            // are rejected instead of silently ignored.
+            if !id.starts_with(plugin_models::PLUGIN_MODEL_PREFIX)
+                || id.len() <= plugin_models::PLUGIN_MODEL_PREFIX.len()
+                || id.len() > 512
+                || id
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err("privacy_rule_category_invalid".into());
+            }
+            rule_categories.insert(id.to_string(), *on);
+        }
         Ok(Arc::new(Self {
             enabled: settings.enabled,
             rules,
@@ -836,6 +995,7 @@ impl CompiledPolicy {
             notify_masked: settings.notify_masked,
             route_to,
             model,
+            rule_categories,
         }))
     }
 
@@ -2503,13 +2663,43 @@ impl PrivacyRequest {
         payload::transform(value, &mut ops, restoring)
     }
 
-    fn model_dispatcher(&self, model: &CompiledModel) -> Result<PrivacyModelDispatcher, String> {
-        PrivacyModelDispatcher::new(model, self.model.clone(), self.plugin_models.clone())
-            .map_err(|error| self.record_model_failure(model_error_code(&error)))
+    /// Build every detector that must run for this request: the selected model
+    /// when enabled, plus each enabled rule pack with at least one category on.
+    /// Disabled categories never launch a pack.
+    fn scan_sources(&self) -> Result<Vec<ScanSource>, String> {
+        let mut sources = Vec::new();
+        if let Some(model) = self.policy.model.as_ref() {
+            let dispatcher =
+                PrivacyModelDispatcher::new(model, self.model.clone(), self.plugin_models.clone())
+                    .map_err(|error| self.record_model_failure(model_error_code(&error)))?;
+            sources.push(ScanSource::Model(dispatcher));
+        }
+        if let Some(manager) = self.plugin_models.as_ref() {
+            for pack in manager.rule_packs() {
+                let mut labels = HashMap::new();
+                for category in &pack.categories {
+                    if self
+                        .policy
+                        .rule_category_enabled(&category.id, category.default_on)
+                    {
+                        labels.insert(category.label.clone(), category.id.clone());
+                    }
+                }
+                if labels.is_empty() {
+                    continue;
+                }
+                sources.push(ScanSource::RulePack {
+                    manager: manager.clone(),
+                    detector_id: pack.detector_id,
+                    labels,
+                });
+            }
+        }
+        Ok(sources)
     }
 
-    /// Strict model scan for live requests. Preview and log copies are
-    /// deliberately rule-only: they return empty without touching the
+    /// Strict detector scan for live requests. Preview and log copies are
+    /// deliberately rule-only: they return empty without touching any
     /// detector or starting a plugin process.
     ///
     /// A missing detector or manager and broken runtime outcomes fail closed
@@ -2520,45 +2710,81 @@ impl PrivacyRequest {
         text: &str,
         credential: bool,
         mode: RedactMode,
-    ) -> Result<Vec<models::ModelSpan>, String> {
+    ) -> Result<Vec<RequestSpan>, String> {
         if mode != RedactMode::Request {
             return Ok(Vec::new());
         }
         if credential || text.chars().count() < 2 {
             return Ok(Vec::new());
         }
-        let Some(model) = self.policy.model.as_ref() else {
-            return Ok(Vec::new());
-        };
+        let key = text_digest(text);
         // Prefetch already filled the request cache for this body; a lookup is
         // O(1) and avoids another cross-thread/IPC round trip.
         if let Some(spans) = self
             .model_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .spans(&text_digest(text))
+            .spans(&key)
         {
             return Ok(spans);
         }
-        let dispatcher = self.model_dispatcher(model)?;
-        let spans = scan_text_with_cache(&self.model_cache, &dispatcher, text);
-        self.finish_model_scan(spans)
+        let sources = self.scan_sources()?;
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        {
+            let cache = self
+                .model_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.disabled {
+                return match cache.broken.clone() {
+                    Some(code) => Err(format!("privacy_model_failed: {code}")),
+                    None => Ok(Vec::new()),
+                };
+            }
+        }
+        let mut combined: Vec<RequestSpan> = Vec::new();
+        for source in &sources {
+            let remaining = {
+                let mut cache = self
+                    .model_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.disabled || cache.broken.is_some() {
+                    break;
+                }
+                cache.remaining()
+            };
+            let Some(remaining) = remaining else {
+                models::note_scan_timeout();
+                break;
+            };
+            let result = run_blocking(|| source.scan(text, remaining));
+            let (spans, stop) = apply_scan_outcome(&self.model_cache, source, result);
+            combined.extend(spans);
+            if stop {
+                break;
+            }
+        }
+        self.model_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, combined.clone());
+        self.finish_model_scan(combined)
     }
 
     /// One read-only body pass that batch-scans every business text before the
     /// real redaction starts. Rules still win overlaps; this only removes the
-    /// serial scan-per-text round trips.
+    /// serial scan-per-text round trips. Every active detector receives the
+    /// same texts, and their tagged spans are merged into one cache entry.
     fn prefetch_model_spans(&self, value: &mut Value) -> Result<(), String> {
-        if self.policy.model.is_none() {
+        if self.policy.model.is_none() && self.plugin_models.is_none() {
             return Ok(());
         }
         let mut collector = BusinessTextCollector::default();
         // The collector returns every text unchanged, so `value` is untouched.
         payload::transform(value, &mut collector, false)?;
-        let Some(model) = self.policy.model.as_ref() else {
-            return Ok(());
-        };
-        let dispatcher = self.model_dispatcher(model)?;
         let mut selected: Vec<&str> = Vec::new();
         {
             let cache = self
@@ -2580,86 +2806,107 @@ impl PrivacyRequest {
         if selected.is_empty() {
             return Ok(());
         }
+        let sources = self.scan_sources()?;
+        if sources.is_empty() {
+            return Ok(());
+        }
         // A pass that already failed must not scan again: broken errors keep
         // failing closed, and a timed-out pass keeps its partial results.
         // Truncation leaves the cache enabled so other texts can still scan.
-        let (previous_broken, previous_busy, disabled) = {
+        {
             let cache = self
                 .model_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cache.broken.clone(), cache.busy.clone(), cache.disabled)
-        };
-        if let Some(code) = previous_broken {
-            return Err(self.record_model_failure(&code));
-        }
-        if let Some(code) = previous_busy {
-            if is_busy_model_failure(&code) && disabled {
+            if let Some(code) = cache.broken.clone() {
+                drop(cache);
+                return Err(self.record_model_failure(&code));
+            }
+            if cache.disabled {
                 return Ok(());
             }
+            if let Some(code) = cache.busy.clone() {
+                if is_busy_model_failure(&code) && cache.disabled {
+                    return Ok(());
+                }
+            }
         }
-        let remaining = {
-            let mut cache = self
-                .model_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.remaining()
-        };
-        let Some(remaining) = remaining else {
-            models::note_scan_timeout();
-            return Ok(());
-        };
-        match run_blocking(|| dispatcher.scan_batch(&selected, remaining)) {
-            Ok(scans) => {
-                let mut timed_out = false;
-                let mut truncated = false;
-                let mut succeeded = false;
-                {
-                    let mut cache = self
-                        .model_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.used = Some(dispatcher.name().to_string());
-                    for (text, scan) in selected.iter().zip(scans) {
-                        if scan.timed_out {
-                            timed_out = true;
-                        } else if scan.truncated {
-                            truncated = true;
-                        } else {
-                            succeeded = true;
+        for source in &sources {
+            let remaining = {
+                let mut cache = self
+                    .model_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.disabled || cache.broken.is_some() {
+                    break;
+                }
+                cache.remaining()
+            };
+            let Some(remaining) = remaining else {
+                models::note_scan_timeout();
+                return Ok(());
+            };
+            match run_blocking(|| source.scan_batch(&selected, remaining)) {
+                Ok(scans) => {
+                    let mut timed_out = false;
+                    let mut truncated = false;
+                    let mut succeeded = false;
+                    {
+                        let mut cache = self
+                            .model_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(name) = source.used_name() {
+                            cache.used = Some(name.to_string());
                         }
-                        cache.insert(text_digest(text), scan.spans);
+                        for (text, scan) in selected.iter().zip(scans) {
+                            if scan.timed_out {
+                                timed_out = true;
+                            } else if scan.truncated {
+                                truncated = true;
+                            } else {
+                                succeeded = true;
+                            }
+                            let tagged = source.tag_spans(scan.spans);
+                            cache.append(text_digest(text), tagged);
+                        }
+                        if timed_out {
+                            cache.record_busy("timeout");
+                        } else if truncated {
+                            cache.record_busy("truncated");
+                        }
                     }
                     if timed_out {
-                        cache.record_busy("timeout");
-                    } else if truncated {
-                        cache.record_busy("truncated");
-                    }
-                }
-                if timed_out {
-                    models::note_scan_timeout();
-                } else if succeeded {
-                    models::note_scan_success();
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let code = model_error_code(&error);
-                if is_busy_model_failure(code) {
-                    if code == "timeout" {
                         models::note_scan_timeout();
+                    } else if succeeded {
+                        models::note_scan_success();
                     }
-                    let mut cache = self
-                        .model_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.record_busy(code);
-                    Ok(())
-                } else {
-                    Err(self.record_model_failure(code))
+                    if timed_out {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let code = model_error_code(&error);
+                    if is_busy_model_failure(code) {
+                        if code == "timeout" {
+                            models::note_scan_timeout();
+                        }
+                        let mut cache = self
+                            .model_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        cache.record_busy(code);
+                        drop(cache);
+                        if code == "timeout" {
+                            break;
+                        }
+                    } else {
+                        return Err(self.record_model_failure(code));
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Record `code` once and return the only error text the request path may
@@ -2688,8 +2935,8 @@ impl PrivacyRequest {
     /// reported through `detail.model_failed` while masking continues.
     fn finish_model_scan(
         &self,
-        spans: Vec<models::ModelSpan>,
-    ) -> Result<Vec<models::ModelSpan>, String> {
+        spans: Vec<RequestSpan>,
+    ) -> Result<Vec<RequestSpan>, String> {
         let broken = self
             .model_cache
             .lock()
@@ -2717,18 +2964,12 @@ impl PrivacyRequest {
         text: &str,
         credential: bool,
         mapping: &GlobalMappings,
-        model_spans: &[models::ModelSpan],
+        model_spans: &[RequestSpan],
     ) -> Result<Vec<SelectedMatch>, String> {
         let mut selected = self.policy.matches(text, credential)?;
         let mut occupied = placeholder_ranges(text);
         occupied.extend(selected.iter().map(|found| (found.start, found.end)));
         occupied.extend(self.policy.allowlist_ranges(text));
-        let model_name = self
-            .policy
-            .model
-            .as_ref()
-            .map(|model| model.name.as_str())
-            .unwrap_or(models::MODEL_NAME);
         let mut spans = model_spans.to_vec();
         spans.sort_by_key(|span| (span.start, span.end));
         for span in spans {
@@ -2752,8 +2993,8 @@ impl PrivacyRequest {
             selected.push(SelectedMatch {
                 start: span.start,
                 end: span.end,
-                rule_id: format!("model:{model_name}"),
-                kind: span.kind.to_string(),
+                rule_id: span.rule_id.clone(),
+                kind: span.kind.clone(),
                 by: "model",
             });
             occupied.push((span.start, span.end));
@@ -3298,7 +3539,8 @@ pub(crate) fn update_settings(
         || update.keep_key_shape.is_some()
         || update.route_to.is_some()
         || update.model.is_some()
-        || update.model_scores.is_some();
+        || update.model_scores.is_some()
+        || update.plugin_rule_categories.is_some();
     if let Some(enabled) = update.enabled {
         settings.enabled = enabled;
     }
@@ -3335,6 +3577,12 @@ pub(crate) fn update_settings(
     }
     if let Some(model_scores) = update.model_scores {
         settings.model_scores = model_scores;
+    }
+    if let Some(plugin_rule_categories) = update.plugin_rule_categories {
+        settings.plugin_rule_categories = plugin_rule_categories
+            .into_iter()
+            .map(|(id, on)| (id.trim().to_string(), on))
+            .collect();
     }
     let policy = if !settings.enabled && !validate_policy {
         CompiledPolicy::disabled()

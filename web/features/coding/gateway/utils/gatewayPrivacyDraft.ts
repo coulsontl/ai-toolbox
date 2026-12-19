@@ -17,6 +17,10 @@ export interface GatewayPrivacyPolicyDraft {
   model: GatewayPrivacyModelSettings;
   model_scores: Record<string, number>;
   route_to: string | null;
+  /** Per-category switches for plugin privacy rule packs. Optional for older
+   * tests that build a draft literal directly; settings-derived drafts always
+   * populate it. */
+  plugin_rule_categories?: Record<string, boolean>;
 }
 
 const RULE_KINDS = new Set<GatewayPrivacyCustomRule['kind']>(['literal', 'regex', 'prefix']);
@@ -69,6 +73,7 @@ export function privacyPolicyDraftFromSettings(
     model: { ...settings.model },
     model_scores: { ...settings.model_scores },
     route_to: settings.route_to ?? null,
+    plugin_rule_categories: { ...(settings.plugin_rule_categories ?? {}) },
   };
 }
 

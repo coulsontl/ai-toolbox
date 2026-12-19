@@ -864,9 +864,18 @@
       "restored": "还原结果",
       "validationFailed": "校验或测试失败：{{error}}",
       "historyHint": "映射仅暂存在内存。重启、切换开关或映射过期后，引用旧服务端历史的对话可能无法还原，请新建对话。签名绑定的敏感内容无法安全改写时会拒绝请求。",
+      "rulePacks": {
+        "title": "插件隐私规则包",
+        "description": "已启用的隐私插件提供的规则包；关闭某个分类后，该分类不再参与脱敏。",
+        "refresh": "刷新规则包",
+        "empty": "尚未安装声明 privacyRules 的已启用插件。",
+        "catalogFailed": "读取规则包失败：{{error}}",
+        "kind": "占位符类型：{{label}}"
+      },
       "tabs": {
         "builtins": "内置规则",
         "model": "本地模型",
+        "rulePacks": "插件规则",
         "custom": "自定义规则",
         "allowlist": "白名单",
         "test": "本地测试",

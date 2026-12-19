@@ -39,14 +39,14 @@ fn kind_code(kind: &str) -> Option<u8> {
     }
 }
 
-fn kind_name(code: u8) -> Option<&'static str> {
+fn kind_name(code: u8) -> Option<String> {
     match code {
-        1 => Some("PRIVATE_PERSON"),
-        2 => Some("PRIVATE_ADDRESS"),
-        3 => Some("PHONE"),
-        4 => Some("EMAIL"),
-        5 => Some("ACCOUNT"),
-        6 => Some("SECRET"),
+        1 => Some("PRIVATE_PERSON".to_string()),
+        2 => Some("PRIVATE_ADDRESS".to_string()),
+        3 => Some("PHONE".to_string()),
+        4 => Some("EMAIL".to_string()),
+        5 => Some("ACCOUNT".to_string()),
+        6 => Some("SECRET".to_string()),
         _ => None,
     }
 }
@@ -271,12 +271,12 @@ fn write_snapshot(
         for (key, spans) in entries {
             let spans = spans
                 .iter()
-                .filter(|span| kind_code(span.kind).is_some())
+                .filter(|span| kind_code(&span.kind).is_some())
                 .collect::<Vec<_>>();
             file.write_all(key)?;
             file.write_all(&(spans.len() as u32).to_le_bytes())?;
             for span in spans {
-                let code = kind_code(span.kind).expect("filtered to known kinds");
+                let code = kind_code(&span.kind).expect("filtered to known kinds");
                 file.write_all(&(span.start as u32).to_le_bytes())?;
                 file.write_all(&(span.end as u32).to_le_bytes())?;
                 file.write_all(&span.score.to_le_bytes())?;
@@ -372,7 +372,7 @@ mod tests {
         ModelSpan {
             start,
             end,
-            kind,
+            kind: kind.to_string(),
             score,
         }
     }

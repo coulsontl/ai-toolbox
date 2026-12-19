@@ -67,8 +67,34 @@ export interface GatewayPrivacyModelEntry {
   error: string | null;
 }
 
+/** One switch a plugin privacy rule pack adds under privacy settings. */
+export interface GatewayPrivacyRulePackCategory {
+  /** Full category id (`plugin:<package>:<category_id>`), the settings key. */
+  id: string;
+  /** Localized name map; the backend already supplies a label fallback. */
+  name: Record<string, string>;
+  summary: Record<string, string>;
+  /** Span label the launcher emits; also the placeholder kind. */
+  label: string;
+  /** Default switch state when `plugin_rule_categories[id]` is absent. */
+  on: boolean;
+}
+
+/** One enabled plugin's `magpie.privacyRules` rule pack. */
+export interface GatewayPrivacyRulePack {
+  /** Pack id (`plugin:<package>`). */
+  id: string;
+  pluginId: string;
+  pluginName: string;
+  name: Record<string, string>;
+  summary: Record<string, string>;
+  categories: GatewayPrivacyRulePackCategory[];
+}
+
 export interface GatewayPrivacyModelCatalog {
   models: GatewayPrivacyModelEntry[];
+  /** Enabled plugins' privacy rule packs and category switches. */
+  rulePacks?: GatewayPrivacyRulePack[];
   /** Current `model.name` setting. */
   selected: string | null;
   errors: string[];
@@ -88,6 +114,11 @@ export interface GatewayPrivacySettings {
   model_scores: Record<string, number>;
   /** Target model used instead of redaction when this request would mask values. */
   route_to: string | null;
+  /**
+   * Per-category switches for plugin privacy rule packs, keyed by full
+   * `plugin:<package>:<category_id>`. Missing keys use the category default.
+   */
+  plugin_rule_categories?: Record<string, boolean>;
 }
 
 export interface GatewayPrivacyHit {
@@ -134,6 +165,7 @@ export type GatewayPrivacySettingsUpdate = Partial<Pick<
   | 'model'
   | 'model_scores'
   | 'route_to'
+  | 'plugin_rule_categories'
 >>;
 
 export const DEFAULT_GATEWAY_PRIVACY_MODEL = 'astrlink-guard';

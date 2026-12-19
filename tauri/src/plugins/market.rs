@@ -6,7 +6,7 @@
 //! the user's proxy setting applies, cached under `plugins/cache/markets`, and
 //! the built-in source has a compiled-in snapshot for offline use.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -313,7 +313,7 @@ pub fn parse_tagged_catalog(bytes: &[u8]) -> Result<Vec<MarketListing>, String> 
         let normalized_kind = entry.kind.trim().to_ascii_lowercase();
         if !matches!(
             normalized_kind.as_str(),
-            "" | "provider" | "middleware" | "hooks" | "page" | "agent"
+            "" | "provider" | "middleware" | "hooks" | "page" | "agent" | "privacy" | "tools"
         ) {
             continue;
         }
@@ -844,6 +844,91 @@ pub fn merge_market_listings(
     }
 
     merged
+}
+
+/// Names a listing goes by, lower-cased, matching Magpie's `callNames`: its
+/// package, bare package name, short name, shown name with and without
+/// spaces, the subscription it replaces and the providers it serves.
+fn community_call_names(listing: &MarketListing) -> Vec<String> {
+    fn bare_name(package: &str) -> &str {
+        package.rsplit(['/', '\\']).next().unwrap_or(package)
+    }
+    fn short_name(package: &str) -> String {
+        let bare = bare_name(package);
+        let mut stripped = bare;
+        for prefix in ["middleware-", "opencode-", "tools-", "page-", "agent-"] {
+            if let Some(rest) = bare.strip_prefix(prefix) {
+                if !rest.is_empty() {
+                    stripped = rest;
+                    break;
+                }
+            }
+        }
+        stripped.strip_suffix("-auth").unwrap_or(stripped).to_string()
+    }
+    let shown = listing.name.trim().to_lowercase();
+    let mut names = vec![
+        listing.package.to_lowercase(),
+        bare_name(&listing.package).to_lowercase(),
+        short_name(&listing.package).to_lowercase(),
+        shown.clone(),
+        shown.replace(' ', ""),
+        shown.replace(' ', "-"),
+        listing.replaces.trim().to_lowercase(),
+    ];
+    names.extend(
+        listing
+            .providers
+            .iter()
+            .map(|provider| provider.trim().to_lowercase()),
+    );
+    names.retain(|name| !name.is_empty());
+    names
+}
+
+/// Resolve a community short or display name against cached market listings.
+/// Matching is exact and case-insensitive; a name shared by more than one
+/// package is reported as ambiguous instead of guessing.
+pub fn resolve_community_listing_spec(
+    listings: &[MarketListing],
+    name: &str,
+) -> Result<Option<String>, String> {
+    let key = name.trim().to_lowercase();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
+    for listing in listings {
+        if community_call_names(listing).iter().any(|candidate| candidate == &key)
+            && seen.insert(listing.package.clone())
+        {
+            matches.push(listing);
+        }
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [listing] => Ok(Some(
+            listing
+                .install_spec
+                .as_deref()
+                .map(str::trim)
+                .filter(|spec| !spec.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| listing.package.clone()),
+        )),
+        _ => {
+            let mut packages: Vec<&str> = matches
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect();
+            packages.sort_unstable();
+            Err(format!(
+                "'{name}' names more than one community plugin: {}; give the full package name",
+                packages.join(", ")
+            ))
+        }
+    }
 }
 
 /// Apply the discovery page's `search` and `kind` filters.
@@ -1655,6 +1740,153 @@ mod tests {
         assert_eq!(merged[0].installed_version.as_deref(), Some("2.0.0"));
         assert_eq!(merged[1].market_ids, vec!["market-a"]);
         assert!(!merged[1].installed);
+    }
+
+    #[test]
+    fn tagged_catalog_accepts_privacy_and_tools_kinds() {
+        let catalog = json!({
+            "version": 1,
+            "generated": "2026-12-19T00:00:00Z",
+            "plugins": [
+                {
+                    "spec": "github:acme/privacy-pack",
+                    "repo": "acme/privacy-pack",
+                    "package": "magpie-privacy-cn",
+                    "kind": "privacy",
+                    "name": "Privacy Pack",
+                    "stars": 20
+                },
+                {
+                    "spec": "github:acme/tools-pack",
+                    "repo": "acme/tools-pack",
+                    "package": "@magpie-community/tools-calc",
+                    "kind": "tools",
+                    "name": "Tools Calc",
+                    "stars": 10
+                },
+                {
+                    "spec": "github:acme/weird",
+                    "repo": "acme/weird",
+                    "package": "weird-kind",
+                    "kind": "extension",
+                    "name": "Weird Kind",
+                    "stars": 99
+                }
+            ]
+        });
+
+        let listings =
+            parse_tagged_catalog(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert_eq!(
+            listings
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["magpie-privacy-cn", "@magpie-community/tools-calc"]
+        );
+        assert_eq!(listings[0].kind, "privacy");
+        assert_eq!(listings[1].kind, "tools");
+
+        let merged: Vec<MarketPluginListing> = listings
+            .into_iter()
+            .map(|listing| MarketPluginListing {
+                kind: listing.kind,
+                package: listing.package,
+                name: listing.name,
+                ..MarketPluginListing::default()
+            })
+            .collect();
+        assert_eq!(
+            filter_market_listings(merged.clone(), None, Some("privacy"))
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["magpie-privacy-cn"]
+        );
+        assert_eq!(
+            filter_market_listings(merged.clone(), None, Some("extension"))
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["magpie-privacy-cn"]
+        );
+        assert_eq!(
+            filter_market_listings(merged.clone(), None, Some("tools"))
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@magpie-community/tools-calc"]
+        );
+        // A tools package is a host module, so the provider filter includes it.
+        assert_eq!(
+            filter_market_listings(merged, None, Some("provider"))
+                .iter()
+                .map(|listing| listing.package.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@magpie-community/tools-calc"]
+        );
+    }
+
+
+    #[test]
+    fn community_short_names_match_package_shown_replaces_and_providers() {
+        let listings = vec![
+            MarketListing {
+                package: "@magpie-community/middleware-think-tags".to_string(),
+                name: "Think Tags".to_string(),
+                install_spec: Some("github:acme/think-tags".to_string()),
+                providers: vec!["think".to_string()],
+                replaces: "think-sub".to_string(),
+                ..MarketListing::default()
+            },
+            MarketListing {
+                package: "@magpie-community/tools-calc".to_string(),
+                name: "Calc".to_string(),
+                ..MarketListing::default()
+            },
+        ];
+        for name in [
+            "think-tags",
+            "THINK-TAGS",
+            "middleware-think-tags",
+            "@magpie-community/middleware-think-tags",
+            "Think Tags",
+            "thinktags",
+            "think tags",
+            "think-sub",
+            "think",
+        ] {
+            assert_eq!(
+                resolve_community_listing_spec(&listings, name).unwrap().as_deref(),
+                Some("github:acme/think-tags"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            resolve_community_listing_spec(&listings, "calc").unwrap().as_deref(),
+            Some("@magpie-community/tools-calc")
+        );
+        assert!(resolve_community_listing_spec(&listings, "Calc").is_ok());
+        assert_eq!(
+            resolve_community_listing_spec(&listings, "ordinary-package").unwrap(),
+            None
+        );
+        assert_eq!(resolve_community_listing_spec(&listings, "  ").unwrap(), None);
+
+        let ambiguous = vec![
+            MarketListing {
+                package: "alpha-work".to_string(),
+                name: "Work Buddy".to_string(),
+                ..MarketListing::default()
+            },
+            MarketListing {
+                package: "beta-work".to_string(),
+                name: "Work Buddy".to_string(),
+                ..MarketListing::default()
+            },
+        ];
+        let error = resolve_community_listing_spec(&ambiguous, "work buddy").unwrap_err();
+        assert!(error.contains("alpha-work") && error.contains("beta-work"), "{error}");
     }
 
     #[test]

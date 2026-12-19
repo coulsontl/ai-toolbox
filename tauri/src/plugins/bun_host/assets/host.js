@@ -43,8 +43,12 @@ const rpcWrite = process.stdout.write.bind(process.stdout)
 // The gateway host token is captured once, before any plugin module runs, and
 // removed from the environment so plugin code can neither read it nor pass it
 // to a vendor. Only unsaid() may attach it, and only to the local gateway.
-const gatewayHostToken = String(process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN ?? "").trim()
+// opens.js (preloaded first) has already captured and removed MAGPIE_LOCAL_KEY
+// and MAGPIE_KEY; this reads the host-injected name and removes any leftovers.
+const gatewayHostToken = String(process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN || process.env.MAGPIE_LOCAL_KEY || "").trim()
 delete process.env.AI_TOOLBOX_GATEWAY_HOST_TOKEN
+delete process.env.MAGPIE_LOCAL_KEY
+delete process.env.MAGPIE_KEY
 
 // Windows has no process.getuid()/geteuid(); POSIX-style ownership checks in
 // plugins compare statSync().uid (always 0 on Windows) against them.
@@ -123,12 +127,41 @@ function queueLine(line) {
   }
 }
 
+// wireLineMax is the longest line the host reads from this process, its
+// newline included (MAX_WIRE_LINE in protocol.rs, told at init as lineMax). A
+// longer one makes the host stop reading and kills this process, taking every
+// plugin's provider down with it, so an oversized answer is cut here instead.
+let wireLineMax = 32 << 20
+
+// lineFor is msg's line, or, when that would be longer than wireLineMax, an
+// error for its call in its place (cut), so only that call fails and not this
+// process. An event with no call to fail is dropped (line null). Both are said
+// in the log, by size only.
+function lineFor(msg) {
+  const line = JSON.stringify(msg) + "\n"
+  // a UTF-16 unit is at most 3 bytes of UTF-8: count only a line that may pass
+  if (line.length * 3 <= wireLineMax) return { line, cut: false }
+  const size = Buffer.byteLength(line)
+  if (size <= wireLineMax) return { line, cut: false }
+  const what = msg.id == null ? `an event (${String(msg.event).slice(0, 40)})` : "an answer"
+  queueLine(JSON.stringify({ event: "log", level: "warn", message: `plugin host: ${what} of ${size} bytes is longer than the ${wireLineMax} bytes a line may carry; ${msg.id == null ? "dropped" : "that call failed"}` }) + "\n")
+  if (msg.id == null) return { line: null, cut: true }
+  return { line: JSON.stringify({ id: msg.id, error: { message: `the plugin's answer is ${size} bytes, longer than the ${wireLineMax} bytes the plugin host may send at once` } }) + "\n", cut: true }
+}
+
 // send queues one message, ignoring whether it was written.
-const send = (msg) => queueLine(JSON.stringify(msg) + "\n").promise
+const send = (msg) => {
+  const { line } = lineFor(msg)
+  return line == null ? Promise.resolve(null) : queueLine(line).promise
+}
 
 // sendCancelable is send, with a way to give the wait up. A string is a
-// line made already (chunkLine).
-const sendCancelable = (msg) => queueLine(typeof msg === "string" ? msg : JSON.stringify(msg) + "\n")
+// line made already (chunkLine), a frame's size.
+const sendCancelable = (msg) => {
+  if (typeof msg === "string") return queueLine(msg)
+  const { line } = lineFor(msg)
+  return line == null ? { promise: Promise.resolve(null), cancel: () => {} } : queueLine(line)
+}
 
 // chunkLine is JSON.stringify({id, event: "chunk", data}) + "\n", made by
 // joining: base64 has nothing JSON escapes, and stringify scanning every
@@ -236,6 +269,28 @@ const toErr = (...xs) => process.stderr.write(xs.map((x) => (typeof x === "strin
 console.log = console.info = console.debug = console.warn = toErr
 process.stdout.write = (chunk, enc, cb) => process.stderr.write(chunk, enc, cb)
 
+// loadScope tags async work started while one plugin loads, so an unawaited
+// rejection or callback throw names that plugin instead of taking the whole
+// host — and every other provider — down with exit status 1.
+const loadScope = new AsyncLocalStorage()
+
+function reportUnhandled(kind, err) {
+  if (outFail) return
+  let detail
+  try {
+    detail = err?.stack || err?.message || (typeof err === "string" ? err : Bun.inspect(err))
+  } catch {
+    detail = String(err)
+  }
+  const spec = loadScope.getStore()?.spec
+  const msg = spec ? `${spec}: ${kind}: ${detail}` : `plugin host: ${kind}: ${detail}`
+  try { toErr(msg) } catch {}
+  try { send({ event: "log", level: "error", message: msg }) } catch {}
+}
+
+process.on("unhandledRejection", (reason) => reportUnhandled("unhandledRejection", reason))
+process.on("uncaughtException", (err) => reportUnhandled("uncaughtException", err))
+
 // Nor may a program a plugin starts have them: one given the host's stdin
 // reads magpie's messages away (pi-devin-plus runs `devin auth login` with
 // stdio "inherit", which took the next requests as its answer and gave up,
@@ -324,6 +379,10 @@ let authPath = ""
 let modelsDevPath = ""
 let piPath = "" // pi.js, which loads pi's extensions
 let directory = process.cwd()
+// packagesDir is the npm/GitHub package workspace (plugins/packages); plugin
+// module imports always use each item's absolute target, and Magpie plugins
+// read `directory` as the config root holding plugins.json and library.json.
+let packagesDir = ""
 let userConfig = {}
 // prefer is the plugin the user picked for a provider id more than one
 // plugin signs in to: id → its spec (plugins.json's prefer)
@@ -754,7 +813,7 @@ function asked(input, init) {
 // the account a gateway request is pinned to (AccountHeader): for the plugin
 // to read, never for its vendor, so a plugin that sends on the headers it
 // was given sends them nowhere.
-const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-effort", "x-magpie-account", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via", "x-ai-toolbox-host-token"]
+const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-parent-subagent", "x-magpie-effort", "x-magpie-account", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via", "x-ai-toolbox-host-token"]
 
 // A request that names its own user key must keep it: the gateway validates
 // that explicit key and its channel scope instead of trusting the host token.
@@ -1715,7 +1774,7 @@ async function loadPlugins(list) {
   const results = await Promise.all(list.map((p) => {
     const isPi = pis.includes(p)
     if (isPi && !p.gateway) return null
-    return inTime(() => one(p, isPi), loadWait, "the plugin's load").then((r) => ({ p, isPi, ...r }), (e) => ({ p, isPi, e }))
+    return inTime(() => loadScope.run({ spec: p.spec }, () => one(p, isPi)), loadWait, "the plugin's load").then((r) => ({ p, isPi, ...r }), (e) => ({ p, isPi, e }))
   }))
   for (const r of results) {
     if (!r) continue
@@ -1973,6 +2032,41 @@ function withProviders(l) {
   const a = auths()
   const servedBy = Object.fromEntries(ids.filter((id) => a.get(id) && a.get(id).spec !== l.spec).map((id) => [id, a.get(id).spec]))
   return { ...l, provides: ids, ...(Object.keys(servedBy).length ? { servedBy } : {}) }
+}
+
+// withFiles is a plugin added by its path (target), loaded with no error,
+// with the relative paths of its folder Bun loaded as modules: its entry and
+// what that imports, its node_modules and dot folders (.git among them) left
+// out. The list is bounded in depth and count; an empty list leaves the
+// plugin as it was.
+const FILES_MAX = 512
+const FILES_MAX_DEPTH = 16
+function withFiles(l, target) {
+  if (!target || l.error) return l
+  const cache = typeof require === "undefined" ? undefined : require.cache
+  if (!cache || typeof cache !== "object") return l
+  const st = fs.statSync(target, { throwIfNoEntry: false })
+  if (!st) return l
+  // the folder as named and as it really is (a link to it), whichever Bun
+  // keyed its modules by
+  const dir = st.isDirectory() ? target : path.dirname(target)
+  const dirs = [dir]
+  try { dirs.push(fs.realpathSync(dir)) } catch {}
+  const files = new Set()
+  for (const f of Object.keys(cache)) {
+    if (files.size >= FILES_MAX) break
+    if (!path.isAbsolute(f)) continue
+    for (const d of dirs) {
+      const rel = path.relative(d, f)
+      if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue
+      const parts = rel.split(path.sep)
+      if (parts.length > FILES_MAX_DEPTH) continue
+      if (parts.some((s) => s === "node_modules" || s.startsWith("."))) continue
+      files.add(parts.join("/"))
+      break
+    }
+  }
+  return files.size ? { ...l, files: [...files].sort() } : l
 }
 
 // ---- tools ----------------------------------------------------------------
@@ -3966,15 +4060,18 @@ const handlers = {
     modelsDevPath = p.modelsDevPath ?? ""
     piPath = p.piPath ?? ""
     directory = p.directory ?? directory
+    packagesDir = p.packagesDir ?? packagesDir
     userConfig = p.config ?? {}
     prefer = p.prefer ?? {}
     chosen = p.options ?? {}
     if (p.loadMillis > 0) loadWait = p.loadMillis
     if (p.listMillis > 0) listWait = p.listMillis
+    if (Number.isSafeInteger(p.lineMax) && p.lineMax > 0) wireLineMax = p.lineMax
     await loadPlugins(p.plugins ?? [])
     // from here on, when magpie holds this host as the one calls go to
     watchHeavy(p.heavy)
-    return { plugins: loaded.map(withProviders) }
+    const paths = new Map((p.plugins ?? []).filter((x) => x.path).map((x) => [x.spec, x.target]))
+    return { plugins: loaded.map(withProviders).map((l) => withFiles(l, paths.get(l.spec))) }
   },
   providers: (p, signal) => providers(p ?? {}, signal),
   prompt: async (p) => ({ prompt: await nextPrompt(p.provider, p.method, p.inputs ?? {}) }),
@@ -4155,8 +4252,16 @@ rl.on("line", (line) => {
       .then(() => gatewayRequest(msg.params ?? {}, ctl.signal))
       .then(
         (result) => {
-          if (!ctl.signal.aborted) return send({ id: msg.id, result })
-          if (msg.params?.operation === "begin" && result?.id) closeGateway(gatewayRuns.get(result.id))
+          const begun = msg.params?.operation === "begin" && result?.id
+          if (ctl.signal.aborted) {
+            if (begun) closeGateway(gatewayRuns.get(result.id))
+            return
+          }
+          const { line, cut } = lineFor({ id: msg.id, result })
+          // a rewritten body too long to send back: the request goes as it
+          // came, so its run, which no one will finish, ends here
+          if (cut && begun) closeGateway(gatewayRuns.get(result.id))
+          return line == null ? undefined : queueLine(line).promise
         },
         () => { if (!ctl.signal.aborted) return send({ id: msg.id, result: null }) },
       )

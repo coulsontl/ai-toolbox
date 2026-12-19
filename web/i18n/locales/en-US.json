@@ -864,9 +864,18 @@
       "restored": "Restored text",
       "validationFailed": "Validation or test failed: {{error}}",
       "historyHint": "Mappings are held in memory only. After a restart, mode change or expiry, conversations referencing old server history may need a new conversation. Sensitive signed content is rejected when it cannot be changed safely.",
+      "rulePacks": {
+        "title": "Plugin privacy rule packs",
+        "description": "Rule packs provided by enabled privacy plugins. Turning a category off excludes it from redaction.",
+        "refresh": "Refresh rule packs",
+        "empty": "No enabled plugin declares a privacyRules rule pack yet.",
+        "catalogFailed": "Failed to load rule packs: {{error}}",
+        "kind": "Placeholder kind: {{label}}"
+      },
       "tabs": {
         "builtins": "Built-in rules",
         "model": "Local model",
+        "rulePacks": "Plugin rules",
         "custom": "Custom rules",
         "allowlist": "Allowlist",
         "test": "Local test",

@@ -351,12 +351,17 @@ export const getPluginKindCategory = (kind: string | null | undefined): PluginKi
   if (normalized === 'extension' || normalized === 'privacy') {
     return 'extension';
   }
+  // `tools` is the market's tools-section listing kind (installed as provider).
+  if (normalized === 'tools') {
+    return 'provider';
+  }
   if (normalized === 'unknown') {
     return 'unknown';
   }
   return 'provider';
 };
 
+/** Market listings in the `tools` section install as providers. */
 export const isProviderPluginKind = (kind: PluginKind): boolean =>
   kind === 'provider' || kind === 'both';
 

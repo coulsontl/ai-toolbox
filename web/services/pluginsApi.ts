@@ -76,6 +76,8 @@ export interface PluginContributions {
   hasReplaces?: boolean;
   hasAgent?: boolean;
   hasPrivacyModels?: boolean;
+  /** Whether the package declared a valid `magpie.privacyRules` rule pack. */
+  hasPrivacyRules?: boolean;
   /** Whether the package declared at least one valid source reader. */
   hasReaders?: boolean;
   /** Whether the package declared at least one valid custom top-bar tab. */
@@ -83,6 +85,27 @@ export interface PluginContributions {
   /** Whether the package declared a system-tray shortcut menu. */
   hasTray?: boolean;
   unsupportedFeatures?: string[];
+}
+
+/** A localized text map, or a single English string on older records. */
+export type PluginLocalizedText = Record<string, string> | string;
+
+/** One category switch a package's `magpie.privacyRules` rule pack declares. */
+export interface PluginPrivacyRuleCategory {
+  id: string;
+  name?: PluginLocalizedText;
+  summary?: PluginLocalizedText;
+  label: string;
+  on?: boolean;
+}
+
+/** The validated `magpie.privacyRules` declaration stored on a plugin record. */
+export interface PluginPrivacyRulesManifest {
+  command: string;
+  args?: string[];
+  name?: PluginLocalizedText;
+  summary?: PluginLocalizedText;
+  categories?: PluginPrivacyRuleCategory[];
 }
 
 /** One `(sourceKind, tools)` pair a reader supports. */
@@ -419,6 +442,8 @@ export interface InstalledPluginRecord {
   permissions?: string[];
   /** Declared capabilities and their support state; absent for older records. */
   contributions?: PluginContributions;
+  /** Validated `magpie.privacyRules` rule pack; absent for older records. */
+  privacyRules?: PluginPrivacyRulesManifest | null;
   /** Read-only source readers the package declares; absent for older records. */
   readers?: PluginReaderManifest[];
   /** Custom top-bar tabs the package declares; absent for older records. */
