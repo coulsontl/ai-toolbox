@@ -298,6 +298,8 @@ pub enum PluginEntityKind {
     TaskNotifySettings,
     /// One generated gateway API key that can authenticate plugin routes.
     ApiKey,
+    /// The singleton plugin check-in orchestration schedule record.
+    CheckinSchedule,
 }
 
 impl PluginEntityKind {
@@ -317,6 +319,7 @@ impl PluginEntityKind {
             Self::ScheduledTask => "scheduled_task",
             Self::TaskNotifySettings => "task_notify_settings",
             Self::ApiKey => "api_key",
+            Self::CheckinSchedule => "checkin_schedule",
         }
     }
 }
@@ -932,6 +935,7 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::TaskScript),
                     DbTable::PluginEntity(PluginEntityKind::ScheduledTask),
                     DbTable::PluginEntity(PluginEntityKind::TaskNotifySettings),
+                    DbTable::PluginEntity(PluginEntityKind::CheckinSchedule),
                 ],
             ),
         ];

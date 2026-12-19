@@ -1471,6 +1471,12 @@ pub fn run() {
                     .tasks()
                     .start(app_handle.clone(), tools_manager_for_startup.clone());
 
+                // Plugin auto check-in orchestration: 30-second loop with
+                // deterministic Beijing-day slots and per-account jitter.
+                tools_manager_for_startup
+                    .checkin()
+                    .start(app_handle.clone(), tools_manager_for_startup.clone());
+
                 // Local CLI usage is independent of gateway startup/takeover.
                 coding::proxy_gateway::session_import::start(app_handle.clone());
 

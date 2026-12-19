@@ -18,6 +18,7 @@ pub mod background_tasks;
 pub mod bun_host;
 pub mod bun_runtime;
 pub mod channel_usage;
+pub mod checkin;
 pub mod cli_integration;
 pub mod commands;
 pub mod credential_schedule;
@@ -101,6 +102,8 @@ pub struct PluginManager {
     readers: Arc<reader::ReaderManager>,
     /// Scheduled-task concurrency guard and dispatch loop.
     tasks: Arc<tasks::TaskScheduler>,
+    /// Check-in orchestration scheduler and its in-flight account claims.
+    checkin: Arc<checkin::CheckinScheduler>,
     page_server: Arc<PluginPageServer>,
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
@@ -219,6 +222,7 @@ impl PluginManager {
             search_hub: search_hub::SearchHubRuntime::new(),
             readers,
             tasks: Arc::new(tasks::TaskScheduler::new()),
+            checkin: Arc::new(checkin::CheckinScheduler::new()),
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
         })
@@ -284,6 +288,11 @@ impl PluginManager {
         &self.tasks
     }
 
+    /// Check-in orchestration scheduler and its in-flight account claims.
+    pub fn checkin(&self) -> &Arc<checkin::CheckinScheduler> {
+        &self.checkin
+    }
+
     /// Stop every plugin-owned runtime before a backup restore overwrites
     /// plugin files.
     ///
@@ -294,6 +303,7 @@ impl PluginManager {
     /// the restored records.
     pub async fn stop_runtimes_for_restore(&self) {
         self.tasks.stop_all();
+        self.checkin.stop_for_restore();
         self.readers.shutdown_all();
         self.search_hub.clear_cache();
         self.host.stop_for_restore().await;
@@ -492,6 +502,16 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_extension_tray_clear_items,
         commands::plugins_extension_tray_get_items,
         commands::plugins_extension_tray_trigger_item,
+        // Check-in orchestration: schedule, plans, retries and run history
+        checkin::commands::plugins_checkin_get_snapshot,
+        checkin::commands::plugins_checkin_set_enabled,
+        checkin::commands::plugins_checkin_upsert_plan,
+        checkin::commands::plugins_checkin_delete_plan,
+        checkin::commands::plugins_checkin_set_plan_enabled,
+        checkin::commands::plugins_checkin_save_retry_config,
+        checkin::commands::plugins_checkin_run_plan_now,
+        checkin::commands::plugins_checkin_list_runs,
+        checkin::commands::plugins_checkin_clear_runs,
         // Built-in model router: routes, policy and endpoint
         model_router::plugins_model_routes_list,
         // Gateway plugin API keys (DB v40, gateway authentication)

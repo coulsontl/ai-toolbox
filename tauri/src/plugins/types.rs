@@ -1441,7 +1441,9 @@ pub struct PluginAccountMetaRecord {
     pub quota_updated_at: Option<String>,
     #[serde(default = "empty_json_object")]
     pub checkin: Value,
-    /// Whether the background pass checks this account in once a day.
+    /// Legacy per-account auto check-in flag, kept for decoding older records
+    /// and first-run schedule bootstrap; check-in plans and channel switches
+    /// are authoritative after that.
     #[serde(default)]
     pub auto_checkin: bool,
     /// Beijing day (`YYYY-MM-DD`) of the last automatic or manual check-in.
@@ -1461,6 +1463,13 @@ pub struct PluginAccountMetaRecord {
     pub last_checkin_credit: Option<f64>,
     #[serde(default)]
     pub last_checkin_streak: Option<u64>,
+    /// Number of automatic retries already spent on the current Beijing day.
+    #[serde(default)]
+    pub last_checkin_retry_count: u32,
+    /// Marker of the last fixed retry slot executed on the current Beijing day
+    /// (`YYYY-MM-DD HH:mm`), so the 30-second tick never repeats the same slot.
+    #[serde(default)]
+    pub last_fixed_retry_slot: Option<String>,
     /// Account-level proxy selection override. Written by
     /// `store::set_account_proxy`; `None` inherits the channel/global proxy.
     #[serde(default)]
@@ -1489,6 +1498,8 @@ impl Default for PluginAccountMetaRecord {
             last_checkin_message: None,
             last_checkin_credit: None,
             last_checkin_streak: None,
+            last_checkin_retry_count: 0,
+            last_fixed_retry_slot: None,
             proxy: None,
             updated_at: String::new(),
         }

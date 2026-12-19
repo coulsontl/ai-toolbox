@@ -118,6 +118,14 @@ impl PluginPaths {
         self.root().join("test-runs")
     }
 
+    /// `<app_data>/plugins/checkin-runs` — daily JSONL traces of plugin
+    /// check-ins, named by Beijing calendar day (`YYYY-MM-DD.jsonl`). Like
+    /// `test-runs/`, this is disposable local diagnostics and stays out of
+    /// backups; the newest 30 days are retained.
+    pub fn checkin_runs_dir(&self) -> PathBuf {
+        self.root().join("checkin-runs")
+    }
+
     /// `<app_data>/plugins/extension-grants.json` — approved file/directory
     /// grants of host extensions.
     pub fn extension_grants_path(&self) -> PathBuf {
@@ -333,6 +341,7 @@ mod tests {
             root.join("task-secrets.key")
         );
         assert_eq!(paths.task_runs_dir(), root.join("task-runs"));
+        assert_eq!(paths.checkin_runs_dir(), root.join("checkin-runs"));
         assert_eq!(paths.task_storage_dir(), root.join("task-storage"));
         assert_eq!(
             paths.extension_grants_path(),

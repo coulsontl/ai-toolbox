@@ -353,10 +353,22 @@ const PluginIcon: React.FC<PluginIconProps> = ({
     monochrome ? styles.monochromeImage : '',
   ].filter(Boolean).join(' ');
 
+  const initials = getPluginInitials(name);
+  const initialsLength = Math.max(1, Array.from(initials).length);
+  const initialsFontSize = Math.max(
+    7,
+    Math.min(12, Math.floor((size - 2) / initialsLength)),
+  );
+
   return (
     <span
       className={containerClassName}
-      style={{ width: size, height: size, borderRadius: size >= 36 ? 8 : 7 }}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size >= 36 ? 8 : 7,
+        fontSize: initialsFontSize,
+      }}
       aria-hidden="true"
     >
       {remoteIcon && !imageFailed ? (
@@ -371,7 +383,7 @@ const PluginIcon: React.FC<PluginIconProps> = ({
           Math.round(size * 0.56),
         )
       ) : (
-        fallbackIcon ?? <span>{getPluginInitials(name)}</span>
+        fallbackIcon ?? <span>{initials}</span>
       )}
     </span>
   );

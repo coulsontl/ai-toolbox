@@ -63,6 +63,32 @@
   margin-left: auto;
 }
 
+.checkinStatusDot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pl-success) 68%, var(--pl-surface));
+  box-shadow: 0 0 0 2px var(--pl-success-bg);
+}
+
+.checkinTooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.checkinTooltipFailed {
+  font-weight: 500;
+  opacity: 0.95;
+}
+
+.checkinTooltipHint {
+  opacity: 0.72;
+}
+
 .filterBar {
   position: sticky;
   top: var(--plugins-header-height, 0px);
@@ -924,6 +950,46 @@
   white-space: nowrap;
 }
 
+.autoCheckinScheduleRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  margin-top: -2px;
+  padding: 0 2px;
+}
+
+.autoCheckinScheduleLink,
+.autoCheckinScheduleText {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  color: var(--pl-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.autoCheckinScheduleLink {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  transition: color 150ms var(--pl-ease);
+
+  &:hover {
+    color: var(--pl-accent-text);
+  }
+
+  &:focus-visible {
+    border-radius: 4px;
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
 .section {
   display: flex;
   min-width: 0;
@@ -1724,6 +1790,7 @@
   .resetFilterButton,
   .iconButton,
   .actionButton,
+  .autoCheckinScheduleLink,
   .textButton,
   .rowTextButton,
   .rowIconButton,

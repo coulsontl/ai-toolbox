@@ -11,6 +11,7 @@ import {
 } from 'antd';
 import {
   ArrowLeftRight,
+  CalendarCheck,
   Check,
   CircleAlert,
   KeyRound,
@@ -41,6 +42,7 @@ import {
 import {
   checkinPluginAccount,
   deleteCustomChannel,
+  getCheckinSnapshot,
   listCustomChannels,
   listCustomChannelQuotas,
   listPluginAccounts,
@@ -48,6 +50,9 @@ import {
   updateCustomChannel,
   type BulkManageChannelTagsResult,
   type ChannelQuotaRecord,
+  type CheckinAccountSlotView,
+  type CheckinChangedEventPayload,
+  type CheckinScheduleSnapshot,
   type CustomChannelView,
   type InstalledPluginRecord,
   type PluginAccountSummary,
@@ -89,6 +94,10 @@ import {
   pluginModelSupportsChat,
 } from '../utils/pluginFormatters';
 import {
+  resolvePlanProviderWindow,
+  summarizeCheckinHeaderBadge,
+} from '../utils/checkinHelpers';
+import {
   invalidatePluginProvidersCache,
   loadPluginProvidersShared,
   refreshPluginProvidersShared,
@@ -107,6 +116,7 @@ import ChannelColumnSettings, {
 } from './ChannelColumnSettings';
 import ChannelFacetedFilter, { type FacetedFilterOption } from './ChannelFacetedFilter';
 import facetedStyles from './ChannelFacetedFilter.module.less';
+import CheckinOrchestrationModal from './CheckinOrchestrationModal';
 import CustomChannelEditorModal from './CustomChannelEditorModal';
 import CustomChannelEndpointsModal from './CustomChannelEndpointsModal';
 import CustomChannelKeysModal from './CustomChannelKeysModal';
@@ -245,10 +255,18 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [togglingChannelId, setTogglingChannelId] = React.useState<string | null>(null);
   const [modelsRefreshing, setModelsRefreshing] = React.useState(false);
   const [checkinProviderId, setCheckinProviderId] = React.useState<string | null>(null);
+  const [checkinOpen, setCheckinOpen] = React.useState(false);
+  const [checkinSnapshot, setCheckinSnapshot] = React.useState<CheckinScheduleSnapshot | null>(
+    null,
+  );
+  const [checkinSnapshotLoading, setCheckinSnapshotLoading] = React.useState(false);
+  const [checkinSnapshotError, setCheckinSnapshotError] = React.useState<string | null>(null);
   const [usageRefreshNonce, setUsageRefreshNonce] = React.useState(0);
   const loadSeqRef = React.useRef(0);
   const providerRequestSeqRef = React.useRef(0);
   const pluginProvidersRef = React.useRef<PluginProviderRow[]>([]);
+  const checkinSnapshotRef = React.useRef<CheckinScheduleSnapshot | null>(null);
+  const checkinSnapshotSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     pluginProvidersRef.current = pluginProviders;
@@ -280,6 +298,62 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     profileMissing: t('plugins.accounts.proxy.badgeProfileMissing'),
   }), [t]);
 
+  const reloadCheckinSnapshot = React.useCallback(async () => {
+    const seq = checkinSnapshotSeqRef.current + 1;
+    checkinSnapshotSeqRef.current = seq;
+    if (!checkinSnapshotRef.current) {
+      setCheckinSnapshotLoading(true);
+    }
+    setCheckinSnapshotError(null);
+    try {
+      const next = await getCheckinSnapshot();
+      if (seq !== checkinSnapshotSeqRef.current) {
+        return;
+      }
+      checkinSnapshotRef.current = next;
+      setCheckinSnapshot(next);
+      setCheckinSnapshotError(null);
+      const enabledProviderIds = new Set<string>();
+      for (const overview of next.plans) {
+        if (!overview.plan.enabled) {
+          continue;
+        }
+        for (const planProvider of overview.plan.providers) {
+          const providerId = planProvider.providerId.trim();
+          if (providerId) {
+            enabledProviderIds.add(providerId);
+          }
+        }
+      }
+      // Plan edits are also reflected back onto provider rows; patch locally so
+      // the drawer and table stay in sync without a slow model probe.
+      setPluginProviders((current) => {
+        let changed = false;
+        const updated = current.map((provider) => {
+          if (!provider.checkin) {
+            return provider;
+          }
+          const shouldEnable = enabledProviderIds.has(provider.id);
+          if (Boolean(provider.autoCheckin) === shouldEnable) {
+            return provider;
+          }
+          changed = true;
+          return { ...provider, autoCheckin: shouldEnable };
+        });
+        return changed ? updated : current;
+      });
+    } catch (error) {
+      if (seq !== checkinSnapshotSeqRef.current) {
+        return;
+      }
+      setCheckinSnapshotError(formatPluginError(error));
+    } finally {
+      if (seq === checkinSnapshotSeqRef.current) {
+        setCheckinSnapshotLoading(false);
+      }
+    }
+  }, []);
+
   const loadAll = React.useCallback(async (manual: boolean) => {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
@@ -297,6 +371,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     // its own so local data never waits for the network.
     const providerSeq = providerRequestSeqRef.current + 1;
     providerRequestSeqRef.current = providerSeq;
+    void reloadCheckinSnapshot();
     const providersPromise = hasProviderPlugins
       ? loadPluginProvidersShared(manual)
       : Promise.resolve<PluginProviderRow[]>([]);
@@ -402,7 +477,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     // completion path sets `loading=false`; clear it here too so the page
     // spinner cannot stay stuck.
     setLoading(false);
-  }, [hasProviderPlugins, message, t]);
+  }, [hasProviderPlugins, message, reloadCheckinSnapshot, t]);
 
   React.useEffect(() => {
     if (!active) {
@@ -410,6 +485,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     }
     void loadAll(false);
   }, [active, loadAll, refreshKey]);
+
+  React.useEffect(() => {
+    if (!active || !checkinOpen) {
+      return;
+    }
+    void reloadCheckinSnapshot();
+  }, [active, checkinOpen, reloadCheckinSnapshot]);
 
   // Portal modals and the drawer must not float over another tab while this
   // keep-alive stage is hidden.
@@ -434,6 +516,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setBulkMode(false);
     setSelectedChannelIds(new Set());
     setBulkTagsOpen(false);
+    setCheckinOpen(false);
   }, [active]);
 
   const reloadAccounts = React.useCallback(async () => {
@@ -477,7 +560,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     // Slow lane (background): force-refresh providers without blocking or
     // showing a duplicate "refreshed" toast.
     void reloadPluginProviders();
-  }, [onDataChanged, reloadAccounts, reloadPluginProviders]);
+    void reloadCheckinSnapshot();
+  }, [onDataChanged, reloadAccounts, reloadCheckinSnapshot, reloadPluginProviders]);
+
+  const handleDrawerAccountsChanged = React.useCallback(async () => {
+    await reloadAccounts();
+    void reloadCheckinSnapshot();
+  }, [reloadAccounts, reloadCheckinSnapshot]);
 
   const reloadCustomChannelQuotas = React.useCallback(async () => {
     try {
@@ -516,6 +605,41 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       }
     };
   }, [active, reloadCustomChannelQuotas]);
+
+  React.useEffect(() => {
+    if (!active) {
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<CheckinChangedEventPayload>('plugin-checkin-changed', (event) => {
+      if (disposed) {
+        return;
+      }
+      void reloadCheckinSnapshot();
+      const change = event.payload?.change;
+      if (change === 'plan') {
+        invalidatePluginProvidersCache();
+      }
+      if (change === 'run' || change === 'plan-run' || change === 'plan') {
+        void reloadAccounts();
+      }
+    }).then((stop) => {
+      if (disposed) {
+        stop();
+      } else {
+        unlisten = stop;
+      }
+    }).catch(() => {
+      // Event bridge is unavailable in browser previews; manual refresh still works.
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [active, reloadAccounts, reloadCheckinSnapshot]);
 
   const handleChannelQuotaChanged = React.useCallback((record: ChannelQuotaRecord) => {
     setQuotaRecordsByChannelId((current) => {
@@ -877,6 +1001,43 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     }
     return pluginProviders.find((provider) => provider.id === requestedProviderId) ?? null;
   }, [pluginProviders, requestedChannelId, requestedProviderId]);
+
+  const checkinHeaderBadge = React.useMemo(
+    () => summarizeCheckinHeaderBadge(checkinSnapshot),
+    [checkinSnapshot],
+  );
+
+  const selectedProviderCheckin = React.useMemo<{
+    windowLabel: string | null;
+    slots: CheckinAccountSlotView[];
+  }>(() => {
+    if (!selectedPluginProvider || !checkinSnapshot) {
+      return { windowLabel: null, slots: [] };
+    }
+    let windowLabel: string | null = null;
+    const slots: CheckinAccountSlotView[] = [];
+    for (const overview of checkinSnapshot.plans) {
+      const planProvider = overview.plan.providers.find(
+        (entry) => entry.providerId.trim() === selectedPluginProvider.id,
+      );
+      if (!planProvider) {
+        continue;
+      }
+      if (!windowLabel) {
+        const window = resolvePlanProviderWindow(
+          overview.plan.startTime,
+          overview.plan.endTime,
+          planProvider.customStartTime,
+        );
+        windowLabel = `${window.start}–${window.end}`;
+      }
+      slots.push(
+        ...overview.slots.filter((slot) => slot.providerId === selectedPluginProvider.id),
+      );
+    }
+    slots.sort((left, right) => left.scheduledTime.localeCompare(right.scheduledTime));
+    return { windowLabel, slots };
+  }, [checkinSnapshot, selectedPluginProvider]);
 
   // `setSearchParams` and the local modal state can settle in different
   // renders; remember a link that was just dismissed so it cannot reopen the
@@ -2111,6 +2272,61 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     );
   };
 
+  let checkinEntryTooltip: React.ReactNode;
+  if (checkinHeaderBadge?.active) {
+    checkinEntryTooltip = (
+      <div className={styles.checkinTooltip}>
+        <div>
+          {t('plugins.checkin.entryTooltipProgress', {
+            completed: checkinHeaderBadge.todayCompleted,
+            total: checkinHeaderBadge.todayTotal,
+          })}
+        </div>
+        {checkinHeaderBadge.todayFailed > 0 ? (
+          <div className={styles.checkinTooltipFailed}>
+            {t('plugins.checkin.entryTooltipFailed', {
+              failed: checkinHeaderBadge.todayFailed,
+            })}
+          </div>
+        ) : null}
+        {checkinHeaderBadge.nextRunShort ? (
+          <div>
+            {t('plugins.checkin.entryTooltipNext', {
+              time: checkinHeaderBadge.nextRunShort,
+            })}
+          </div>
+        ) : null}
+        <div className={styles.checkinTooltipHint}>
+          {t('plugins.checkin.entryOpenHint')}
+        </div>
+      </div>
+    );
+  } else if (checkinHeaderBadge?.enabled) {
+    checkinEntryTooltip = (
+      <div className={styles.checkinTooltip}>
+        <div>{t('plugins.checkin.entryTooltipNoAccounts')}</div>
+        <div className={styles.checkinTooltipHint}>
+          {t('plugins.checkin.entryOpenHint')}
+        </div>
+      </div>
+    );
+  } else if (checkinHeaderBadge) {
+    checkinEntryTooltip = (
+      <div className={styles.checkinTooltip}>
+        <div>{t('plugins.checkin.entryTooltipPaused')}</div>
+        <div className={styles.checkinTooltipHint}>
+          {t('plugins.checkin.entryOpenHint')}
+        </div>
+      </div>
+    );
+  } else {
+    checkinEntryTooltip = (
+      <div className={styles.checkinTooltip}>
+        <div>{t('plugins.checkin.entryHint')}</div>
+      </div>
+    );
+  }
+
   return (
     <div className={styles.view}>
       <div className={styles.pageHeader}>
@@ -2119,6 +2335,20 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           <p className={styles.pageSubtitle}>{t('plugins.accounts.subtitle')}</p>
         </div>
         <div className={styles.headerActions}>
+          <Tooltip title={checkinEntryTooltip} placement="bottomRight">
+            <button
+              type="button"
+              className={styles.actionButton}
+              aria-label={t('plugins.accounts.autoCheckin')}
+              onClick={() => setCheckinOpen(true)}
+            >
+              <CalendarCheck size={15} aria-hidden="true" />
+              <span>{t('plugins.accounts.autoCheckin')}</span>
+              {checkinHeaderBadge?.active ? (
+                <span className={styles.checkinStatusDot} aria-hidden="true" />
+              ) : null}
+            </button>
+          </Tooltip>
           <button
             type="button"
             className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
@@ -2419,15 +2649,22 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         onPanelOptionsChanged={onPanelOptionsChanged}
         onOpenInstall={onOpenInstall}
         onDataChanged={onDataChanged}
-        onAccountsChanged={reloadAccounts}
+        onAccountsChanged={handleDrawerAccountsChanged}
         onAccountSignedIn={refreshAfterSignIn}
         onProvidersChanged={reloadPluginProviders}
+        checkinSlots={selectedProviderCheckin.slots}
+        checkinWindowLabel={selectedProviderCheckin.windowLabel}
+        onOpenCheckinOrchestration={() => {
+          setDetailProvider(null);
+          setCheckinOpen(true);
+        }}
         onProviderAutoCheckinChanged={(providerId, enabled) => {
           setPluginProviders((current) => current.map((provider) => (
             provider.id === providerId
               ? { ...provider, autoCheckin: enabled }
               : provider
           )));
+          void reloadCheckinSnapshot();
         }}
         onProviderAccountStrategyChanged={(providerId, strategy) => {
           setPluginProviders((current) => current.map((provider) => (
@@ -2466,6 +2703,17 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         onOpenModelTest={(provider) => setTestProvider(provider)}
         onClose={() => setDetailProvider(null)}
         usageRefreshNonce={usageRefreshNonce}
+      />
+
+      <CheckinOrchestrationModal
+        open={active && checkinOpen}
+        onClose={() => setCheckinOpen(false)}
+        snapshot={checkinSnapshot}
+        loading={checkinSnapshotLoading}
+        loadError={checkinSnapshotError}
+        onRefresh={reloadCheckinSnapshot}
+        providers={pluginProviders}
+        accounts={accounts}
       />
 
       <PluginProviderTestModal

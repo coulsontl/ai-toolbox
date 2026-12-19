@@ -1059,6 +1059,172 @@ export interface PluginAccountCheckResult {
   refused: string;
 }
 
+// ---- check-in orchestration ------------------------------------------------
+
+/** One provider enrolled in a check-in plan, with an optional custom start. */
+export interface CheckinPlanProvider {
+  providerId: string;
+  /** `HH:mm`; keeps the plan window duration and is clamped to 23:59. */
+  customStartTime?: string | null;
+}
+
+/** One persisted daily check-in plan. */
+export interface CheckinPlan {
+  id: string;
+  name: string;
+  enabled: boolean;
+  startTime: string;
+  endTime: string;
+  providers: CheckinPlanProvider[];
+  lastRunAt?: string | null;
+}
+
+/** Upsert payload for one plan; missing `id` creates a plan. */
+export interface CheckinPlanInput {
+  id?: string | null;
+  name: string;
+  enabled?: boolean | null;
+  startTime: string;
+  endTime: string;
+  providers: CheckinPlanProvider[];
+}
+
+/** Failure retry policy: delayed automatic retries and fixed daily slots. */
+export interface CheckinRetryConfig {
+  autoRetryEnabled: boolean;
+  retryDelayMinutes: number;
+  maxRetriesPerDay: number;
+  fixedRetryEnabled: boolean;
+  fixedRetryTimes: string[];
+}
+
+/** Singleton schedule configuration. */
+export interface CheckinScheduleConfig {
+  enabled: boolean;
+  randomSeed: string;
+  plans: CheckinPlan[];
+  retry: CheckinRetryConfig;
+  updatedAt: string;
+}
+
+export type CheckinSlotStatus = 'done' | 'settled' | 'failed' | 'waiting_until' | 'pending';
+
+/** One account slot in today's schedule snapshot. */
+export interface CheckinAccountSlotView {
+  providerId: string;
+  accountKey: string;
+  displayName: string;
+  planId: string;
+  planName: string;
+  windowStart: string;
+  windowEnd: string;
+  scheduledAt: string;
+  scheduledTime: string;
+  status: CheckinSlotStatus | string;
+  lastCheckinOutcome?: string | null;
+  lastCheckinAt?: string | null;
+  lastCheckinMessage?: string | null;
+  lastCheckinUntil?: string | null;
+  retryCountToday: number;
+  nextRetryAt?: string | null;
+}
+
+/** Accounts sharing one effective window inside a plan. */
+export interface CheckinWindowGroupView {
+  windowStart: string;
+  windowEnd: string;
+  providerIds: string[];
+  totalAccounts: number;
+  completedAccounts: number;
+  failedAccounts: number;
+}
+
+/** Plan-level overview in the schedule snapshot. */
+export interface CheckinPlanOverview {
+  plan: CheckinPlan;
+  totalAccounts: number;
+  completedAccounts: number;
+  failedAccounts: number;
+  windows: CheckinWindowGroupView[];
+  slots: CheckinAccountSlotView[];
+}
+
+/** Single source of truth for the check-in orchestration UI. */
+export interface CheckinScheduleSnapshot {
+  beijingDay: string;
+  serverTime: string;
+  config: CheckinScheduleConfig;
+  nextRunAt?: string | null;
+  todayTotalAccounts: number;
+  todayCompletedAccounts: number;
+  todayFailedAccounts: number;
+  plans: CheckinPlanOverview[];
+}
+
+/** One persisted check-in run record. */
+export interface CheckinRunRecord {
+  id: string;
+  timestamp: string;
+  beijingDay: string;
+  providerId: string;
+  providerName: string;
+  accountKey: string;
+  accountDisplayName: string;
+  /** `scheduled` | `retry` | `manual` | unknown future source. */
+  source: 'scheduled' | 'retry' | 'manual' | string;
+  planId: string;
+  planName: string;
+  windowLabel: string;
+  outcome: string;
+  credit?: number | null;
+  streak?: number | null;
+  message?: string | null;
+}
+
+/** Filter accepted by `plugins_checkin_list_runs`. */
+export interface CheckinRunsQuery {
+  range?: 'all' | 'today' | '7d' | '30d' | null;
+  providerId?: string | null;
+  source?: 'scheduled' | 'retry' | 'manual' | null;
+  outcome?: string | null;
+  search?: string | null;
+  limit?: number | null;
+}
+
+/** Filtered run list; `total` counts every match before `limit`. */
+export interface CheckinRunsResponse {
+  items: CheckinRunRecord[];
+  total: number;
+}
+
+/** Result of an immediate plan run. */
+export interface RunCheckinPlanResult {
+  planId: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  results: CheckinRunRecord[];
+}
+
+/** Payload emitted by the backend as `plugin-checkin-changed`. */
+export interface CheckinChangedEventPayload {
+  change?: 'schedule' | 'plan' | 'retry' | 'plan-run' | 'run' | 'runs-cleared' | string;
+  planId?: string;
+  planName?: string;
+  providerId?: string;
+  accountKey?: string;
+  source?: string;
+  outcome?: string;
+  enabled?: boolean;
+  deleted?: boolean;
+  removed?: number;
+  total?: number;
+  succeeded?: number;
+  failed?: number;
+  skipped?: number;
+}
+
 // ---- model router ----------------------------------------------------------
 
 /** Load-balancing strategy stored on one model route. */
@@ -1811,6 +1977,51 @@ export const setPluginProviderAutoCheckin = (
   enabled: boolean,
 ): Promise<boolean> =>
   invoke<boolean>('plugins_set_provider_auto_checkin', { providerId, enabled });
+
+// ---- check-in orchestration ------------------------------------------------
+
+/** Current schedule configuration, account slots and next-run estimate. */
+export const getCheckinSnapshot = (): Promise<CheckinScheduleSnapshot> =>
+  invoke<CheckinScheduleSnapshot>('plugins_checkin_get_snapshot');
+
+/** Turn the whole check-in schedule on or off. */
+export const setCheckinEnabled = (enabled: boolean): Promise<CheckinScheduleConfig> =>
+  invoke<CheckinScheduleConfig>('plugins_checkin_set_enabled', { enabled });
+
+/** Create or update one plan; providers are moved out of every other plan. */
+export const upsertCheckinPlan = (input: CheckinPlanInput): Promise<CheckinPlan> =>
+  invoke<CheckinPlan>('plugins_checkin_upsert_plan', { input });
+
+/** Delete one plan and resync its channels' auto check-in switches. */
+export const deleteCheckinPlan = (planId: string): Promise<void> =>
+  invoke<void>('plugins_checkin_delete_plan', { planId });
+
+/** Enable or disable one plan. */
+export const setCheckinPlanEnabled = (
+  planId: string,
+  enabled: boolean,
+): Promise<CheckinPlan> =>
+  invoke<CheckinPlan>('plugins_checkin_set_plan_enabled', { planId, enabled });
+
+/** Persist the normalized retry configuration. */
+export const saveCheckinRetryConfig = (
+  retry: CheckinRetryConfig,
+): Promise<CheckinRetryConfig> =>
+  invoke<CheckinRetryConfig>('plugins_checkin_save_retry_config', { retry });
+
+/** Run every eligible account of one plan immediately. */
+export const runCheckinPlanNow = (planId: string): Promise<RunCheckinPlanResult> =>
+  invoke<RunCheckinPlanResult>('plugins_checkin_run_plan_now', { planId });
+
+/** List persisted check-in run records, newest first. */
+export const listCheckinRuns = (
+  query?: CheckinRunsQuery | null,
+): Promise<CheckinRunsResponse> =>
+  invoke<CheckinRunsResponse>('plugins_checkin_list_runs', { query: query ?? null });
+
+/** Delete every persisted check-in run record and return the removed count. */
+export const clearCheckinRuns = (): Promise<number> =>
+  invoke<number>('plugins_checkin_clear_runs');
 
 /** Persist a provider's account priority order; answers the reordered accounts. */
 export const reorderPluginAccounts = (

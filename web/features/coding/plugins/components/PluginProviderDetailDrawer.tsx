@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Circle,
   CircleAlert,
+  Clock,
   Eye,
   Gauge,
   GripVertical,
@@ -58,6 +59,7 @@ import {
   setPluginProviderTags,
   signOutPluginAccount,
   type ChannelScheduleStrategy,
+  type CheckinAccountSlotView,
   type InstalledPluginRecord,
   type PluginAccountSummary,
   type PluginCardAction,
@@ -155,6 +157,12 @@ interface PluginProviderDetailDrawerProps {
   onProvidersChanged: () => void | Promise<void>;
   /** Patch the parent's provider row after a channel-level switch. */
   onProviderAutoCheckinChanged: (providerId: string, enabled: boolean) => void;
+  /** Today's scheduled slots for this channel from the check-in snapshot. */
+  checkinSlots?: CheckinAccountSlotView[];
+  /** Effective window label such as `07:00–07:30`. */
+  checkinWindowLabel?: string | null;
+  /** Open the orchestration modal focused on check-in scheduling. */
+  onOpenCheckinOrchestration?: (providerId: string) => void;
   /** Patch the parent's provider row after the account strategy changes. */
   onProviderAccountStrategyChanged?: (
     providerId: string,
@@ -254,6 +262,9 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   onAccountSignedIn,
   onProvidersChanged,
   onProviderAutoCheckinChanged,
+  checkinSlots,
+  checkinWindowLabel,
+  onOpenCheckinOrchestration,
   onProviderAccountStrategyChanged,
   onProviderTagsChanged,
   onProviderProxyChanged,
@@ -1065,6 +1076,34 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
   const providerName = provider?.name || provider?.id || '';
   const providerSpec = provider?.spec || provider?.npm || '';
 
+  const autoCheckinScheduleText = React.useMemo(() => {
+    if (!provider?.checkin || !provider.autoCheckin) {
+      return '';
+    }
+    const scheduleWindow = checkinWindowLabel
+      || (checkinSlots && checkinSlots.length > 0
+        ? `${checkinSlots[0].windowStart}–${checkinSlots[0].windowEnd}`
+        : null);
+    if (!scheduleWindow) {
+      return '';
+    }
+    const uniqueTimes = [...new Set(
+      (checkinSlots ?? [])
+        .map((slot) => slot.scheduledTime.trim())
+        .filter(Boolean),
+    )].sort();
+    if (uniqueTimes.length === 0) {
+      return t('plugins.checkin.drawerScheduleNoAccounts', { window: scheduleWindow });
+    }
+    const separator = t('plugins.checkin.listSeparator');
+    const shownTimes = uniqueTimes.slice(0, 3).join(separator)
+      + (uniqueTimes.length > 3 ? ` +${uniqueTimes.length - 3}` : '');
+    return t('plugins.checkin.drawerSchedule', {
+      window: scheduleWindow,
+      times: shownTimes,
+    });
+  }, [checkinSlots, checkinWindowLabel, provider?.autoCheckin, provider?.checkin, t]);
+
   return (
     <Drawer
       open={open && Boolean(provider)}
@@ -1236,6 +1275,27 @@ const PluginProviderDetailDrawer: React.FC<PluginProviderDetailDrawerProps> = ({
                 </Tooltip>
               ) : null}
             </div>
+            {provider.checkin && provider.autoCheckin && autoCheckinScheduleText ? (
+              <div className={styles.autoCheckinScheduleRow}>
+                {onOpenCheckinOrchestration ? (
+                  <Tooltip title={t('plugins.checkin.drawerOpen')}>
+                    <button
+                      type="button"
+                      className={styles.autoCheckinScheduleLink}
+                      onClick={() => onOpenCheckinOrchestration(provider.id)}
+                    >
+                      <Clock size={12} aria-hidden="true" />
+                      <span>{autoCheckinScheduleText}</span>
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <span className={styles.autoCheckinScheduleText}>
+                    <Clock size={12} aria-hidden="true" />
+                    <span>{autoCheckinScheduleText}</span>
+                  </span>
+                )}
+              </div>
+            ) : null}
           </div>
 
           <div className={styles.providerTagsRow}>

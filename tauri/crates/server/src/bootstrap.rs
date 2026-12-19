@@ -227,6 +227,9 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     plugin_manager
         .tasks()
         .start(app.clone(), plugin_manager.clone());
+    plugin_manager
+        .checkin()
+        .start(app.clone(), plugin_manager.clone());
     coding::skills::auto_update::start(app.clone());
     coding::skills::auto_discover::start(app.clone());
     coding::proxy_gateway::session_import::start(app.clone());

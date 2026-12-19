@@ -2351,6 +2351,73 @@ pub async fn plugins_run_account_action(
         .await
 }
 
+/// Record one manual single-account check-in through the unified recorder:
+/// account metadata, a `source = "manual"` run record and the plan's
+/// `last_run_at`, then notify listeners.
+///
+/// The `plugins_account_checkin` command signature stays unchanged for the
+/// control API caller; the event goes through the scheduler's captured handle.
+fn record_manual_checkin_outcome(
+    manager: &super::PluginManagerState,
+    provider: &str,
+    account_key: &str,
+    result: &Value,
+) {
+    let config = match super::checkin::store::load_config(manager.db()) {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!("loading the check-in schedule for a manual run failed: {error}");
+            super::checkin::types::CheckinScheduleConfig::default()
+        }
+    };
+    let (plan_id, plan_name, window_label) =
+        super::checkin::store::plan_context_for_provider(&config, provider);
+    let provider_name = super::checkin::store::provider_display_names(manager)
+        .get(provider)
+        .cloned()
+        .unwrap_or_else(|| provider.to_string());
+    let account_display_name = store::list_account_metas(manager.db())
+        .ok()
+        .and_then(|metas| {
+            metas
+                .into_iter()
+                .find(|meta| meta.id == account_key)
+                .map(|meta| meta.display_name)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| account_key.to_string());
+    let context = super::checkin::types::RecordCheckinContext {
+        plan_id,
+        plan_name,
+        provider_id: provider.to_string(),
+        provider_name,
+        account_key: account_key.to_string(),
+        account_display_name,
+        source: "manual".to_string(),
+        window_label,
+        fixed_retry_slot: None,
+    };
+    let now = super::checkin::planner::beijing_now();
+    match super::checkin::store::record_checkin_outcome(
+        manager.db(),
+        manager.paths(),
+        &context,
+        result,
+        now,
+    ) {
+        Ok(record) => manager.checkin().emit_changed(json!({
+            "change": "run",
+            "planId": record.plan_id,
+            "planName": record.plan_name,
+            "providerId": record.provider_id,
+            "accountKey": record.account_key,
+            "source": record.source,
+            "outcome": record.outcome,
+        })),
+        Err(error) => log::warn!("saving the check-in result of {provider} failed: {error}"),
+    }
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_account_checkin(
     manager: State<'_, PluginManagerState>,
@@ -2364,23 +2431,35 @@ pub async fn plugins_account_checkin(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(provider.as_str());
-    let proxy =
-        gateway_bridge::resolve_plugin_proxy(&manager, &provider, account_key, proxy.as_deref())
-            .await?;
-    let result = manager
+    let proxy = match gateway_bridge::resolve_plugin_proxy(
+        &manager,
+        &provider,
+        account_key,
+        proxy.as_deref(),
+    )
+    .await
+    {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            log::warn!("resolving the proxy for a manual check-in of {provider} failed: {error}");
+            return Err(error);
+        }
+    };
+    let result = match manager
         .host()
         .checkin(json!({ "provider": provider, "account": account, "proxy": proxy }))
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = json!({ "outcome": "failed", "message": &error });
+            record_manual_checkin_outcome(&manager, &provider, account_key, &failed);
+            return Err(error);
+        }
+    };
     // A manual press also updates the account's card and the daily automatic
     // pass's bookkeeping, so it never asks the vendor twice the same day.
-    if let Err(error) = super::background_tasks::record_checkin_result(
-        manager.db(),
-        &provider,
-        account.as_deref(),
-        &result,
-    ) {
-        log::warn!("saving the check-in result of {provider} failed: {error}");
-    }
+    record_manual_checkin_outcome(&manager, &provider, account_key, &result);
     Ok(result)
 }
 
@@ -2416,7 +2495,14 @@ pub fn plugins_set_provider_auto_checkin(
     provider_id: String,
     enabled: bool,
 ) -> Result<bool, String> {
-    store::set_provider_auto_checkin(manager.db(), &provider_id, enabled)
+    let saved = store::set_provider_auto_checkin(manager.db(), &provider_id, enabled)?;
+    // The channel-level switch edits the check-in schedule in reverse too, so
+    // notify the orchestration page to refresh its snapshot.
+    manager.checkin().emit_changed(json!({
+        "change": "plan",
+        "providerId": provider_id.trim(),
+    }));
+    Ok(saved)
 }
 
 /// Persist one channel-level account scheduling strategy and return its

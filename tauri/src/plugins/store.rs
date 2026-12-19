@@ -564,6 +564,12 @@ pub fn set_api_key_network_access(
 }
 
 /// Persist one channel-level auto check-in switch.
+///
+/// Writes are bidirectional with the check-in schedule: turning a channel on
+/// ensures it belongs to an enabled plan, turning it off removes it from every
+/// plan. The plan update runs first so its own settings sync (which calls
+/// [`update_provider_auto_checkin_switches`]) never deadlocks on the
+/// connection mutex.
 pub fn set_provider_auto_checkin(
     db: &SqliteDbState,
     provider_id: &str,
@@ -573,6 +579,7 @@ pub fn set_provider_auto_checkin(
     if provider_id.is_empty() {
         return Err("Provider id cannot be empty".to_string());
     }
+    super::checkin::store::apply_provider_switch_to_plans(db, provider_id, enabled)?;
     db.with_conn(|conn| {
         let mut settings = read_plugin_settings_from_conn(conn)?;
         settings
@@ -587,6 +594,41 @@ pub fn set_provider_auto_checkin(
         )
     })?;
     Ok(enabled)
+}
+
+/// Merge channel-level auto check-in switches written by schedule syncing
+/// into the stored settings record without touching any other field.
+pub fn update_provider_auto_checkin_switches(
+    db: &SqliteDbState,
+    updates: &std::collections::HashMap<String, bool>,
+) -> Result<(), String> {
+    let entries: Vec<(String, bool)> = updates
+        .iter()
+        .filter_map(|(provider_id, enabled)| {
+            let trimmed = provider_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((trimmed.to_string(), *enabled))
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        for (provider_id, enabled) in entries {
+            settings.provider_auto_checkin.insert(provider_id, enabled);
+        }
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )
+    })
 }
 
 /// Persist one channel-level account scheduling strategy.

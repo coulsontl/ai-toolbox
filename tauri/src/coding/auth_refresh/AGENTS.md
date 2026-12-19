@@ -2,7 +2,7 @@
 
 ## One-line role
 
-- Schedules **startup** and **interval** OAuth token freshness passes for official CLI accounts (Grok / Codex / Gemini CLI / Kimi) and for gateway plugin accounts (background OAuth renewal + optional daily check-in).
+- Schedules **startup** and **interval** OAuth token freshness passes for official CLI accounts (Grok / Codex / Gemini CLI / Kimi) and for gateway plugin accounts (background OAuth renewal only). Daily plugin check-ins are owned by the dedicated 30-second `plugins::checkin::CheckinScheduler`, not by this scheduler.
 - Does **not** own OAuth HTTP, auth file schemas, or quota/limits APIs.
 - Antigravity is intentionally absent: the host never refreshes Google tokens itself. `agy` owns renewal, and quota is read by running the official CLI in a sandbox (see `plugins::antigravity_accounts`).
 
@@ -32,7 +32,7 @@
 | Gemini CLI | yes | 15m | Lead 5m inside Gemini ensure_fresh |
 | Codex | yes | 12h | Lead 3d inside Codex ensure_fresh |
 | Kimi | yes | 15m | Lead inside Kimi ensure_fresh |
-| Plugins | yes | 15m | Delegates to `plugins::background_tasks::run_plugin_background_pass`: renews plugin OAuth tokens only when one is within 15 minutes of expiry (or expired with a refresh token), runs due daily check-ins, then runs due npm plugin auto-updates. Reads SQLite / `plugin-auth.json` first; never starts Bun without a candidate; auto-updates are skipped entirely when disabled, not due, or no candidate exists |
+| Plugins | yes | 15m | Delegates to `plugins::background_tasks::run_plugin_background_pass`: renews plugin OAuth tokens only when one is within 15 minutes of expiry (or expired with a refresh token), then runs due npm plugin auto-updates and custom-channel maintenance. It does **not** run daily check-ins: those now run in the independent 30-second `plugins::checkin::CheckinScheduler` (`PluginManager::checkin()`, started beside `tasks()` in desktop `lib.rs` and headless `crates/server/src/bootstrap.rs`). Reads SQLite / `plugin-auth.json` first; never starts Bun without a candidate; auto-updates are skipped entirely when disabled, not due, or no candidate exists |
 
 ## Gotchas
 
@@ -42,8 +42,8 @@
 - Startup is still `ensure_fresh(force=false)`: not near expiry ⇒ no HTTP refresh.
 - Failures are isolated per account / per tool (debug log only).
 - Plugin renewal goes through the Bun host's `keepSignedIn` RPC, which itself honours the plugin's `auth.keepAlive === false`; the shared scheduler never refreshes a plugin token directly.
-- Plugin check-in bookkeeping lives in `PluginAccountMetaRecord` (`auto_checkin`, `last_checkin_*`), not in this module; a `failed` outcome retries after 30 minutes, and `claimed` / `done` / `ineligible` / `inactive` / `captcha` settle the Beijing day.
-- The Plugins pass must not early-return when `plugin-auth.json` has no accounts: `maybe_auto_update_plugins` runs after the account work on every tick. Auto-update uses `try_lock` on the plugin manager's `update_lock`, so a long `bun add` never queues a second pass; because the pass is inline, one slow update can delay the next tick of other tools in this scheduler, but never the current tick's completed refreshes/check-ins.
+- Daily plugin check-ins are **not** part of this module or `run_plugin_background_pass` anymore. Plans, retry policy, deterministic Beijing-day slots, vendor-day `until` handling, run logs (`checkin-runs/`) and scheduler state live in `plugins::checkin` (`planner.rs`, `store.rs`, `runs.rs`, `scheduler.rs`); `tauri/src/plugins/AGENTS.md` is the source of truth for that design. Only `PluginAccountMetaRecord`'s check-in fields are shared state.
+- The Plugins pass must not early-return when `plugin-auth.json` has no accounts: `maybe_auto_update_plugins` runs after the account work on every tick. Auto-update uses `try_lock` on the plugin manager's `update_lock`, so a long `bun add` never queues a second pass; because the pass is inline, one slow update can delay the next tick of other tools in this scheduler, but never the current tick's completed refreshes or auto-updates.
 
 ## Minimal verification
 
