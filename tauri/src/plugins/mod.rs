@@ -49,6 +49,7 @@ pub mod paths;
 pub mod personas;
 pub mod provider_test;
 pub mod reader;
+pub mod search_hub;
 pub mod sqlite_read;
 pub mod store;
 pub mod tasks;
@@ -94,6 +95,8 @@ pub struct PluginManager {
     personas: PersonaRuntime,
     /// Generated API keys and the gateway authentication hot-path gate.
     api_keys: ApiKeyRuntime,
+    /// Web search aggregation query cache shared by RPC and the MCP server.
+    search_hub: search_hub::SearchHubRuntime,
     /// Read-only source reader workers and their runtime resolution.
     readers: Arc<reader::ReaderManager>,
     /// Scheduled-task concurrency guard and dispatch loop.
@@ -213,6 +216,7 @@ impl PluginManager {
             agents: agent_rt::AgentRegistry::default(),
             personas,
             api_keys,
+            search_hub: search_hub::SearchHubRuntime::new(),
             readers,
             tasks: Arc::new(tasks::TaskScheduler::new()),
             page_server: Arc::new(PluginPageServer::new()),
@@ -265,6 +269,11 @@ impl PluginManager {
         &self.api_keys
     }
 
+    /// In-process query cache for the plugin web search hub.
+    pub fn search_hub(&self) -> &search_hub::SearchHubRuntime {
+        &self.search_hub
+    }
+
     /// Read-only source reader workers and runtime resolution.
     pub fn readers(&self) -> &Arc<reader::ReaderManager> {
         &self.readers
@@ -286,6 +295,7 @@ impl PluginManager {
     pub async fn stop_runtimes_for_restore(&self) {
         self.tasks.stop_all();
         self.readers.shutdown_all();
+        self.search_hub.clear_cache();
         self.host.stop_for_restore().await;
     }
 
@@ -423,6 +433,13 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         // Plugin tools -> central MCP server
         commands::plugins_list_tools,
         commands::plugins_sync_tools_mcp_server,
+        // Magpie Search/Read aggregation (plugin `search` hooks)
+        commands::plugins_list_searches,
+        commands::plugins_get_search_config,
+        commands::plugins_save_search_config,
+        commands::plugins_clear_search_cache,
+        commands::plugins_run_web_search,
+        commands::plugins_run_web_fetch,
         // Custom pages, menus and panels (`magpie.page` / `magpie.pages` /
         // `magpie.actions` / `magpie.panels`)
         commands::plugins_list_pages,

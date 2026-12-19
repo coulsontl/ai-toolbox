@@ -1,0 +1,277 @@
+//! Magpie Search/Read aggregation engine for plugin web search APIs.
+//!
+//! Provider plugins may export a `search` hook
+//! (`{search: {<id>: {name, keysURL, keyOptional, url, execute, read?}}}`). The
+//! Bun host lists those definitions in its `init` reply (via `host.js`'s
+//! `searchList`) and runs one entry through its `search` / `read` RPCs. This
+//! module merges that discovery with the persisted `PluginSearchConfig` and
+//! implements the `search-x`-style router: three routing modes, RRF fusion with
+//! URL-based deduplication, a bounded in-process query cache, parallel page
+//! fetching with channel fallback, and the MCP output budget consumed by
+//! `tools_mcp`.
+
+pub mod budget;
+pub mod cache;
+pub mod router;
+pub mod types;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use super::bun_host::{PluginReadReply, PluginSearchReply};
+use super::gateway_bridge;
+use super::store;
+use super::types::InstalledPluginRecord;
+use super::PluginManagerState;
+
+pub use budget::{
+    cap_fetch_response, cap_search_response, dynamic_fetch_page_cap, serialized_chars,
+    truncate_chars,
+};
+pub use cache::QueryCache;
+pub use router::{
+    clean_url, execute_fetch, execute_search, normalize_url, rrf_merge, validate_fetch_url,
+    SearchBackend, SearchBackendFuture,
+};
+pub use types::*;
+
+/// Process-wide owner of the plugin web search query cache.
+#[derive(Default)]
+pub struct SearchHubRuntime {
+    cache: QueryCache,
+}
+
+impl SearchHubRuntime {
+    pub fn new() -> Self {
+        Self {
+            cache: QueryCache::new(),
+        }
+    }
+
+    pub fn cache(&self) -> &QueryCache {
+        &self.cache
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn clear_cache(&self) -> usize {
+        self.cache.clear()
+    }
+}
+
+fn plugin_display_name(record: &InstalledPluginRecord) -> String {
+    if record.display_name.trim().is_empty() {
+        record.package_name.clone()
+    } else {
+        record.display_name.clone()
+    }
+}
+
+/// Discover search sources from the Bun host's cached `init` reply and merge
+/// each with its persisted per-source override.
+///
+/// Sources the user never configured default to enabled, not fallback-only, a
+/// 15 second timeout and all three modes. Their `order` is appended after the
+/// highest saved order so a newly installed plugin never jumps ahead of an
+/// existing arrangement.
+pub async fn discover_sources(
+    manager: &PluginManagerState,
+    config: &PluginSearchConfig,
+) -> Result<Vec<SearchSource>, String> {
+    let sets = manager.host().list_searches().await?;
+    let records = store::list_installed_plugins(manager.db())?;
+    let by_spec: HashMap<&str, &InstalledPluginRecord> = records
+        .iter()
+        .map(|record| (record.spec.as_str(), record))
+        .collect();
+    let saved: HashMap<&str, &PluginSearchSourceConfig> = config
+        .sources
+        .iter()
+        .map(|source| (source.source_key.as_str(), source))
+        .collect();
+    let mut next_new_order = config
+        .sources
+        .iter()
+        .map(|source| source.order)
+        .max()
+        .map(|order| order.saturating_add(1))
+        .unwrap_or(0);
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut sources = Vec::new();
+
+    for set in &sets {
+        let record = by_spec.get(set.spec.as_str()).copied();
+        let plugin_id = record
+            .map(|record| record.id.clone())
+            .unwrap_or_else(|| set.spec.clone());
+        let plugin_name = record
+            .map(plugin_display_name)
+            .unwrap_or_else(|| set.spec.clone());
+        for search in &set.searches {
+            let source_key = format!("{plugin_id}:{}", search.id);
+            if !seen_keys.insert(source_key.clone()) {
+                continue;
+            }
+            let (enabled, fallback_only, order, timeout_secs, modes) =
+                match saved.get(source_key.as_str()) {
+                    Some(saved) => (
+                        saved.enabled,
+                        saved.fallback_only,
+                        saved.order,
+                        saved.timeout_secs,
+                        saved.modes.clone(),
+                    ),
+                    None => {
+                        let order = next_new_order;
+                        next_new_order = next_new_order.saturating_add(1);
+                        (
+                            true,
+                            false,
+                            order,
+                            DEFAULT_SOURCE_TIMEOUT_SECS,
+                            all_search_modes(),
+                        )
+                    }
+                };
+            sources.push(SearchSource {
+                plugin_spec: set.spec.clone(),
+                plugin_id: plugin_id.clone(),
+                plugin_name: plugin_name.clone(),
+                search_id: search.id.clone(),
+                name: search.name.clone(),
+                description: String::new(),
+                reads: search.reads,
+                key_optional: search.key_optional,
+                need_url: search.need_url,
+                keys_url: search.keys_url.clone(),
+                provider_id: search.auth.clone(),
+                source_key,
+                enabled,
+                fallback_only,
+                order,
+                timeout_secs,
+                modes,
+            });
+        }
+    }
+
+    // Display / routing order: ascending `order`, ties keep discovery order
+    // (stable sort).
+    sources.sort_by_key(|source| source.order);
+    Ok(sources)
+}
+
+fn format_refused(status: u16, error: &str) -> String {
+    let message = error.trim();
+    if message.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("{message} (HTTP {status})")
+    }
+}
+
+/// The production [`SearchBackend`]: forwards one source to the Bun host's
+/// `search` / `read` RPCs. Sources that sign in as a provider (`providerId`)
+/// run as the provider's first enabled account.
+pub struct HostSearchBackend {
+    manager: PluginManagerState,
+}
+
+impl HostSearchBackend {
+    pub fn new(manager: PluginManagerState) -> Self {
+        Self { manager }
+    }
+
+    fn account_for_source(&self, source: &SearchSource) -> Result<Option<String>, String> {
+        let provider_id = source.provider_id.trim();
+        if provider_id.is_empty() {
+            return Ok(None);
+        }
+        let accounts = gateway_bridge::enabled_accounts(&self.manager, provider_id)?;
+        accounts
+            .into_iter()
+            .next()
+            .map(Some)
+            .ok_or_else(|| format!("not signed in to {provider_id}"))
+    }
+}
+
+impl SearchBackend for HostSearchBackend {
+    fn search<'a>(
+        &'a self,
+        source: &'a SearchSource,
+        query: &'a str,
+        limit: usize,
+        timeout: Duration,
+    ) -> SearchBackendFuture<'a, Result<Vec<SearchPage>, String>> {
+        Box::pin(async move {
+            let account = self.account_for_source(source)?;
+            let timeout_ms = (timeout.as_millis() as u64).max(1);
+            let reply = self
+                .manager
+                .host()
+                .run_search(
+                    &source.plugin_spec,
+                    &source.search_id,
+                    query,
+                    limit,
+                    "",
+                    "",
+                    account.as_deref(),
+                    timeout_ms,
+                )
+                .await?;
+            match reply {
+                PluginSearchReply::Pages(pages) => Ok(pages
+                    .into_iter()
+                    .map(|page| SearchPage {
+                        title: page.title,
+                        url: page.url,
+                        content: page.text,
+                        published_at: Some(page.age).filter(|age| !age.trim().is_empty()),
+                    })
+                    .collect()),
+                PluginSearchReply::Refused { status, error } => {
+                    Err(format_refused(status, &error))
+                }
+            }
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        source: &'a SearchSource,
+        url: &'a str,
+        timeout: Duration,
+    ) -> SearchBackendFuture<'a, Result<ReadPage, String>> {
+        Box::pin(async move {
+            let account = self.account_for_source(source)?;
+            let timeout_ms = (timeout.as_millis() as u64).max(1);
+            let reply = self
+                .manager
+                .host()
+                .run_read(
+                    &source.plugin_spec,
+                    &source.search_id,
+                    url,
+                    "",
+                    "",
+                    account.as_deref(),
+                    timeout_ms,
+                )
+                .await?;
+            match reply {
+                PluginReadReply::Page(page) => Ok(ReadPage {
+                    title: page.title,
+                    url: page.url,
+                    content: page.text,
+                }),
+                PluginReadReply::Refused { status, error } => {
+                    Err(format_refused(status, &error))
+                }
+            }
+        })
+    }
+}

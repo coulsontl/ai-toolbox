@@ -7,23 +7,30 @@ import type { RegisteredPluginPage } from '../../../../../services/pluginsApi.ts
 import { buildPluginPageTabKey } from '../../../../../utils/codingTabOrder.ts';
 import {
   DEFAULT_PLUGINS_PATH,
+  DEFAULT_PLUGIN_TOOL_TAB,
   getLastPluginsPath,
   getPluginsButtonTargetPath,
   getPluginsCustomPagePath,
+  getPluginsPathForTab,
   getPluginsStandaloneAccountsPath,
   getPluginsStandalonePagePath,
   getPluginsStandalonePersonasPath,
   getPluginsStandaloneRoutesPath,
+  getPluginsToolTabPath,
+  getPluginsToolsPath,
   isPluginsPathPinnedToTopTab,
   isStandalonePluginsTabPath,
   PLUGIN_ACCOUNTS_TAB_KEY,
   PLUGINS_STANDALONE_TAB_PREFIX,
   PLUGIN_PERSONAS_TAB_KEY,
   PLUGIN_ROUTES_TAB_KEY,
+  PLUGIN_TABS,
   rememberLastPluginsPath,
   resetPluginsNavigationHistoryForTest,
   resolveMatchedPluginPage,
   resolvePluginsRoute,
+  resolvePluginsTabFromPath,
+  resolvePluginToolTabFromPath,
   resolvePluginTopTabKeyForPath,
 } from '../../../../../features/coding/plugins/utils/pluginNavigation.ts';
 
@@ -277,4 +284,62 @@ test('rememberLastPluginsPath remembers only plugin-center management routes wit
 
   assert.equal(getLastPluginsPath(), '/plugins/accounts?provider=demo');
   assert.equal(getPluginsButtonTargetPath(), '/plugins/accounts?provider=demo');
+});
+
+test('PLUGIN_TABS places the Tools Center after model routes and before API keys', () => {
+  const keys = PLUGIN_TABS.map((tab) => tab.key);
+  const routesIndex = keys.indexOf('routes');
+  const toolsIndex = keys.indexOf('tools');
+  const apiKeysIndex = keys.indexOf('api-keys');
+
+  assert.ok(routesIndex >= 0);
+  assert.equal(toolsIndex, routesIndex + 1);
+  assert.equal(apiKeysIndex, toolsIndex + 1);
+  assert.equal(getPluginsPathForTab('tools'), '/plugins/tools');
+  assert.equal(getPluginsToolsPath(), '/plugins/tools');
+});
+
+test('resolvePluginsRoute treats /plugins/tools and sub-paths as the tools tab', () => {
+  for (const pathname of [
+    '/plugins/tools',
+    '/plugins/tools/',
+    '/plugins/tools/search',
+    '/plugins/tools/mcp',
+    '/plugins/tools/mcp/extra',
+    '/plugins/tab/tools/mcp',
+  ]) {
+    assert.deepEqual(resolvePluginsRoute(pathname), { kind: 'tab', tab: 'tools' }, pathname);
+    assert.equal(resolvePluginsTabFromPath(pathname), 'tools', pathname);
+  }
+  assert.deepEqual(resolvePluginsRoute('/plugins/toolsets'), { kind: 'tab', tab: 'installed' });
+});
+
+test('resolvePluginToolTabFromPath defaults to search and resolves known sub-tabs', () => {
+  assert.equal(DEFAULT_PLUGIN_TOOL_TAB, 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools'), 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools/'), 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools/search'), 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools/mcp'), 'mcp');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools/mcp/extra'), 'mcp');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools/unknown'), 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tools?x=1'), 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/installed'), 'search');
+  assert.equal(resolvePluginToolTabFromPath('/plugins/tab/tools/mcp'), 'mcp');
+});
+
+test('Tools Center path helpers build concrete tab URLs', () => {
+  assert.equal(getPluginsToolTabPath('search'), '/plugins/tools/search');
+  assert.equal(getPluginsToolTabPath('mcp'), '/plugins/tools/mcp');
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tools/mcp'), null);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/tools/mcp'), null);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tools/search', ['plugins']), false);
+});
+
+test('rememberLastPluginsPath keeps the Tools Center sub-tab', () => {
+  resetPluginsNavigationHistoryForTest();
+
+  rememberLastPluginsPath('/plugins/tools/mcp');
+
+  assert.equal(getLastPluginsPath(), '/plugins/tools/mcp');
+  assert.equal(getPluginsButtonTargetPath(), '/plugins/tools/mcp');
 });

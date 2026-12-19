@@ -17,6 +17,7 @@ import {
   Terminal,
   UserCog,
   Users,
+  Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { BunRuntimeStatus, RegisteredPluginPage } from '@/services';
@@ -29,6 +30,7 @@ const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
   installed: <PackageCheck size={15} aria-hidden="true" />,
   accounts: <Users size={15} aria-hidden="true" />,
   routes: <Route size={15} aria-hidden="true" />,
+  tools: <Wrench size={15} aria-hidden="true" />,
   'api-keys': <KeyRound size={15} aria-hidden="true" />,
   personas: <UserCog size={15} aria-hidden="true" />,
   tasks: <Clock size={15} aria-hidden="true" />,

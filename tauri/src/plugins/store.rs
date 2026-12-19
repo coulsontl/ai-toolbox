@@ -24,6 +24,7 @@ use super::market::{
     GITHUB_DISCOVER_MARKET_ID, GITHUB_DISCOVER_MARKET_NAME, GITHUB_DISCOVER_MARKET_URL,
 };
 use super::paths::PluginPaths;
+use super::search_hub::types::{normalize_search_config, PluginSearchConfig};
 use super::types::{
     normalize_channel_tags, normalize_channel_tags_lenient, normalize_reader_idle_timeout_secs,
     normalize_reader_job_timeout_secs, normalize_reader_max_file_size_mb, InstalledPluginRecord,
@@ -392,6 +393,9 @@ pub fn save_plugin_settings(
         next.api_key_auth_enabled = existing.api_key_auth_enabled;
         next.api_key_allow_remote = existing.api_key_allow_remote;
         next.api_key_allowed_ips = existing.api_key_allowed_ips;
+        // The search hub config is owned by `save_search_config`; the generic
+        // settings form must never wipe it with a stale snapshot.
+        next.search_config = existing.search_config;
         next.auto_update_interval_hours = next.auto_update_interval_hours.clamp(1, 720);
         // Reader limits are part of the runtime settings form. Normalize them
         // here so every writer (desktop, Control API, import) persists the same
@@ -414,6 +418,37 @@ pub fn save_plugin_settings(
             &value,
         )?;
         Ok(next)
+    })
+}
+
+/// The persisted search hub config, or defaults when none was saved yet.
+pub fn get_search_config(db: &SqliteDbState) -> Result<PluginSearchConfig, String> {
+    Ok(get_plugin_settings(db)?
+        .search_config
+        .unwrap_or_default())
+}
+
+/// Persist the search hub config.
+///
+/// This is the only writer of `PluginSettings.search_config`; the generic
+/// settings save preserves whatever is stored here. The config is validated
+/// and normalized before it replaces the stored record.
+pub fn save_search_config(
+    db: &SqliteDbState,
+    config: &PluginSearchConfig,
+) -> Result<PluginSearchConfig, String> {
+    let normalized = normalize_search_config(config)?;
+    db.with_conn(|conn| {
+        let mut settings = read_plugin_settings_from_conn(conn)?;
+        settings.search_config = Some(normalized.clone());
+        let value = record_to_value(&settings)?;
+        db_put(
+            conn,
+            table(PluginEntityKind::Settings),
+            SETTINGS_RECORD_ID,
+            &value,
+        )?;
+        Ok(normalized)
     })
 }
 
@@ -1146,6 +1181,49 @@ mod tests {
             saved.last_auto_update_check_at.as_deref(),
             Some("2026-11-28T12:00:00Z")
         );
+    }
+
+    #[test]
+    fn search_config_round_trips_and_generic_settings_save_preserves_it() {
+        use crate::plugins::search_hub::types::PluginSearchSourceConfig;
+
+        let db = test_db();
+        assert_eq!(get_search_config(&db).unwrap(), PluginSearchConfig::default());
+
+        let config = PluginSearchConfig {
+            default_mode: "fast".to_string(),
+            default_limit: 12,
+            fast_timeout_secs: 3,
+            cache_ttl_secs: 120,
+            fetch_order: vec!["demo:web".to_string()],
+            sources: vec![PluginSearchSourceConfig {
+                source_key: "demo:web".to_string(),
+                enabled: true,
+                fallback_only: false,
+                order: 2,
+                timeout_secs: 30,
+                modes: vec!["fast".to_string(), "balanced".to_string()],
+            }],
+            ..PluginSearchConfig::default()
+        };
+        let saved = save_search_config(&db, &config).unwrap();
+        assert_eq!(saved, config);
+        assert_eq!(get_search_config(&db).unwrap(), config);
+
+        // A generic settings save carrying a stale/empty search config must
+        // leave the backend-owned record untouched.
+        let mut stale = PluginSettings::default();
+        stale.search_config = None;
+        save_plugin_settings(&db, &stale).unwrap();
+        assert_eq!(get_search_config(&db).unwrap(), config);
+
+        // Validation errors never overwrite the stored config.
+        let invalid = PluginSearchConfig {
+            default_mode: "turbo".to_string(),
+            ..config.clone()
+        };
+        assert!(save_search_config(&db, &invalid).is_err());
+        assert_eq!(get_search_config(&db).unwrap(), config);
     }
 
     #[test]

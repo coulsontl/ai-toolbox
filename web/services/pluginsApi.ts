@@ -1464,6 +1464,8 @@ export interface PluginToolDto {
   mcpName: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** Present when the plugin declared `skills:read`; older hosts omit it. */
+  readsSkills?: boolean;
 }
 
 /** The tools summary backing the installed page's MCP strip. */
@@ -3608,3 +3610,150 @@ export const queryPluginPageBridgeGatewayStats = (
     action,
     params: params ?? null,
   });
+
+// ---- web search & page fetch aggregation (Tools Center /plugins/tools) -----
+
+/** Search aggregation modes shared by the router and each source. */
+export type PluginSearchMode = 'fast' | 'balanced' | 'full';
+
+/** One search/read source discovered from an installed plugin's hooks. */
+export interface PluginSearchSourceView {
+  sourceKey: string;
+  pluginId: string;
+  pluginName: string;
+  searchId: string;
+  name: string;
+  description?: string | null;
+  reads: boolean;
+  keyOptional: boolean;
+  needUrl: boolean;
+  keysUrl?: string | null;
+  providerId?: string | null;
+  enabled: boolean;
+  fallbackOnly: boolean;
+  order: number;
+  timeoutSecs: number;
+  modes: PluginSearchMode[];
+}
+
+/** Live listing the Tools Center shows in the web search tab. */
+export interface PluginSearchListingView {
+  sources: PluginSearchSourceView[];
+  cacheEntries: number;
+  endpointUrl: string;
+  gatewayRunning: boolean;
+  mcpServerId: string;
+  mcpSynced: boolean;
+}
+
+/** Editable per-source section of the aggregation config. */
+export interface PluginSearchSourceConfig {
+  sourceKey: string;
+  enabled: boolean;
+  fallbackOnly: boolean;
+  order: number;
+  timeoutSecs: number;
+  modes: PluginSearchMode[];
+}
+
+/** Global aggregation, cache and MCP output budget settings. */
+export interface PluginSearchConfig {
+  defaultMode: PluginSearchMode;
+  defaultLimit: number;
+  fastLimit: number;
+  fastTimeoutSecs: number;
+  cacheEnabled: boolean;
+  cacheTtlSecs: number;
+  cacheMaxEntries: number;
+  mcpMaxResponseChars: number;
+  mcpMaxContentChars: number;
+  mcpMaxFetchContentChars: number;
+  mcpMaxQueries: number;
+  mcpDefaultLimit: number;
+  fetchOrder: string[];
+  sources: PluginSearchSourceConfig[];
+}
+
+export interface PluginWebSearchRequest {
+  queries: string[];
+  mode?: PluginSearchMode | null;
+  channels?: string[] | null;
+  limit?: number | null;
+  noCache?: boolean | null;
+}
+
+export interface PluginWebSearchResult {
+  title: string;
+  url: string;
+  content: string;
+  publishedAt?: string | null;
+  sources: string[];
+  score: number;
+}
+
+export interface PluginWebSearchChannelError {
+  channel: string;
+  error: string;
+}
+
+export interface PluginWebSearchQueryResult {
+  query: string;
+  results: PluginWebSearchResult[];
+  channels: string[];
+  channelElapsedMs: Record<string, number>;
+  cached: boolean;
+  elapsedMs: number;
+  errors: PluginWebSearchChannelError[];
+  truncated: boolean;
+  omittedResults: number;
+}
+
+export interface PluginWebSearchResponse {
+  mode: string;
+  queries: PluginWebSearchQueryResult[];
+  elapsedMs: number;
+}
+
+export interface PluginWebFetchRequest {
+  urls: string[];
+  channels?: string[] | null;
+}
+
+export interface PluginWebFetchPage {
+  url: string;
+  title?: string | null;
+  content: string;
+  channel?: string | null;
+  elapsedMs: number;
+  truncated: boolean;
+  error?: string | null;
+}
+
+export interface PluginWebFetchResponse {
+  pages: PluginWebFetchPage[];
+  elapsedMs: number;
+  truncated: boolean;
+  omittedPages: number;
+}
+
+export const listPluginSearches = (): Promise<PluginSearchListingView> =>
+  invoke<PluginSearchListingView>('plugins_list_searches');
+
+export const getPluginSearchConfig = (): Promise<PluginSearchConfig> =>
+  invoke<PluginSearchConfig>('plugins_get_search_config');
+
+export const savePluginSearchConfig = (config: PluginSearchConfig): Promise<PluginSearchConfig> =>
+  invoke<PluginSearchConfig>('plugins_save_search_config', { config });
+
+export const clearPluginSearchCache = (): Promise<{ cleared: number }> =>
+  invoke<{ cleared: number }>('plugins_clear_search_cache');
+
+export const runPluginWebSearch = (
+  request: PluginWebSearchRequest,
+): Promise<PluginWebSearchResponse> =>
+  invoke<PluginWebSearchResponse>('plugins_run_web_search', { request });
+
+export const runPluginWebFetch = (
+  request: PluginWebFetchRequest,
+): Promise<PluginWebFetchResponse> =>
+  invoke<PluginWebFetchResponse>('plugins_run_web_fetch', { request });

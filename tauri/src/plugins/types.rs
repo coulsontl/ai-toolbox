@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::plugins::custom_channels::CustomChannelView;
+use crate::plugins::search_hub::types::PluginSearchConfig;
 use crate::settings::proxy_pool::ProxySelection;
 use crate::plugins::tasks::types::{
     TaskActionDef, TaskFieldDef, TaskRunner, TaskSchedule, TaskStatusFieldDef,
@@ -1374,6 +1375,11 @@ pub struct PluginSettings {
     /// the generic settings save preserves the stored value.
     #[serde(default)]
     pub api_key_allowed_ips: Vec<String>,
+    /// Magpie search/read aggregation config (routing modes, query cache and
+    /// MCP output budget). Written only by `store::save_search_config`; the
+    /// generic settings save preserves the stored value. `None` means defaults.
+    #[serde(default)]
+    pub search_config: Option<PluginSearchConfig>,
 }
 
 impl Default for PluginSettings {
@@ -1399,6 +1405,7 @@ impl Default for PluginSettings {
             api_key_auth_enabled: false,
             api_key_allow_remote: false,
             api_key_allowed_ips: Vec::new(),
+            search_config: None,
         }
     }
 }

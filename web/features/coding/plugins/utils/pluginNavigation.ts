@@ -15,12 +15,20 @@ export type PluginsPageTab =
   | 'installed'
   | 'accounts'
   | 'routes'
+  | 'tools'
   | 'api-keys'
   | 'personas'
   | 'tasks'
   | 'market'
   | 'runtime'
   | 'logs';
+
+/** Sub-tabs inside the unified Tools Center (`/plugins/tools/:toolTab`). */
+export type PluginToolTabKey = 'search' | 'mcp';
+
+export const DEFAULT_PLUGIN_TOOL_TAB: PluginToolTabKey = 'search';
+
+const PLUGIN_TOOL_TAB_KEYS: readonly PluginToolTabKey[] = ['search', 'mcp'];
 
 /** The management tab or one plugin page the `/plugins` workspace shows. */
 export type PluginsRoute =
@@ -48,6 +56,11 @@ export const PLUGIN_TABS: PluginsTabConfig[] = [
     key: 'routes',
     labelKey: 'plugins.page.tabs.routes',
     path: '/plugins/routes',
+  },
+  {
+    key: 'tools',
+    labelKey: 'plugins.page.tabs.tools',
+    path: '/plugins/tools',
   },
   {
     key: 'api-keys',
@@ -131,8 +144,9 @@ export const resetPluginsNavigationHistoryForTest = () => {
 };
 
 export const resolvePluginsTabFromPath = (pathname: string): PluginsPageTab => {
+  const normalizedPathname = normalizePluginsRoutePathname(stripPathQuery(pathname));
   const matchedTab = PLUGIN_TABS.find(
-    (tab) => pathname === tab.path || pathname.startsWith(`${tab.path}/`),
+    (tab) => normalizedPathname === tab.path || normalizedPathname.startsWith(`${tab.path}/`),
   );
   return matchedTab?.key ?? 'installed';
 };
@@ -148,6 +162,31 @@ export const getPluginsAccountsPath = (providerId?: string) => {
 
 /** Deep-link to the model routes tab. */
 export const getPluginsRoutesPath = () => getPluginsPathForTab('routes');
+
+/** Deep-link to the unified Tools Center (`/plugins/tools`). */
+export const getPluginsToolsPath = () => getPluginsPathForTab('tools');
+
+/** Deep-link to one Tools Center tab (`/plugins/tools/search` or `/mcp`). */
+export const getPluginsToolTabPath = (toolTab: PluginToolTabKey) =>
+  `${getPluginsPathForTab('tools')}/${toolTab}`;
+
+/**
+ * Resolve the Tools Center sub-tab from a pathname. `/plugins/tools` and
+ * unknown sub-segments fall back to the default `search` tab; standalone
+ * `/plugins/tab/tools/...` paths normalize the same way.
+ */
+export const resolvePluginToolTabFromPath = (pathname: string): PluginToolTabKey => {
+  const normalizedPathname = normalizePluginsRoutePathname(stripPathQuery(pathname));
+  const toolsPath = getPluginsPathForTab('tools');
+  if (normalizedPathname !== toolsPath && !normalizedPathname.startsWith(`${toolsPath}/`)) {
+    return DEFAULT_PLUGIN_TOOL_TAB;
+  }
+  const remainder = normalizedPathname.slice(toolsPath.length).replace(/^\/+/, '');
+  const [rawToolTab = ''] = remainder.split('/');
+  return PLUGIN_TOOL_TAB_KEYS.includes(rawToolTab as PluginToolTabKey)
+    ? (rawToolTab as PluginToolTabKey)
+    : DEFAULT_PLUGIN_TOOL_TAB;
+};
 
 /** Deep-link to the plugin gateway API keys tab. */
 export const getPluginsApiKeysPath = () => getPluginsPathForTab('api-keys');

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -113,6 +113,69 @@ pub struct PluginToolSet {
     /// Whether the plugin's package.json asked for `skills:read`; only such
     /// tools are handed the central skills list and `ctx.readSkill`.
     pub reads_skills: bool,
+}
+
+/// One search API a plugin's `search` hook exports, as `host.js::searchList`
+/// reported it in the `init` reply:
+/// `{search: {<id>: {name, keysURL?, keyOptional?, url?, auth?, read?}}}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSearchDef {
+    pub id: String,
+    pub name: String,
+    pub keys_url: String,
+    pub key_optional: bool,
+    /// `url: true` in the hook: the user supplies the API's base address.
+    pub need_url: bool,
+    /// Provider id the API signs in as, empty when it takes a key instead.
+    pub auth: String,
+    /// Whether the entry also exports a `read` hook for fetching pages.
+    pub reads: bool,
+}
+
+/// Every search API one plugin gives, cached from the host's `init` reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSearchSet {
+    pub spec: String,
+    pub searches: Vec<PluginSearchDef>,
+}
+
+/// One page a plugin's `search` hook returned (`host.js::runSearch`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginSearchPage {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub age: String,
+}
+
+/// The page a plugin's `read` hook returned (`host.js::runRead`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginReadPage {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// Outcome of one `search` RPC: either pages or the API refusing the key /
+/// sign-in (a numeric status thrown by the hook).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PluginSearchReply {
+    Pages(Vec<PluginSearchPage>),
+    Refused { status: u16, error: String },
+}
+
+/// Outcome of one `read` RPC.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PluginReadReply {
+    Page(PluginReadPage),
+    Refused { status: u16, error: String },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -325,6 +388,8 @@ struct HostInner {
     pending: HashMap<u64, Pending>,
     /// Tools the host reported at `init`; empty until the first start.
     tools: Vec<PluginToolSet>,
+    /// Search APIs the host reported at `init`; empty until the first start.
+    searches: Vec<PluginSearchSet>,
     /// The `{ plugins, options }` payload that was actually handed to the
     /// running host at `init`. `None` whenever no process owns it.
     loaded_signature: Option<Value>,
@@ -350,6 +415,7 @@ impl HostInner {
             next_id: 1,
             pending: HashMap::new(),
             tools: Vec::new(),
+            searches: Vec::new(),
             loaded_signature: None,
             loaded_gateway_addr: None,
             model_tags: HashMap::new(),
@@ -1018,6 +1084,7 @@ impl BunHost {
         match self.send_call("init", init_params, INIT_TIMEOUT).await {
             Ok(result) => {
                 let mut tool_sets = Vec::new();
+                let mut search_sets = Vec::new();
                 if let Some(plugins) = result.get("plugins").and_then(Value::as_array) {
                     for plugin in plugins {
                         if let Some(error) = plugin.get("error").and_then(Value::as_str) {
@@ -1031,10 +1098,14 @@ impl BunHost {
                         if let Some(tool_set) = parse_plugin_tool_set(plugin) {
                             tool_sets.push(tool_set);
                         }
+                        if let Some(search_set) = parse_plugin_search_set(plugin) {
+                            search_sets.push(search_set);
+                        }
                     }
                 }
                 let mut inner = self.inner.lock().await;
                 inner.tools = tool_sets;
+                inner.searches = search_sets;
                 inner.loaded_signature = Some(signature);
                 inner.crashes = 0;
                 Ok(())
@@ -1196,6 +1267,7 @@ impl BunHost {
                 process.alive.store(false, Ordering::SeqCst);
             }
             inner.tools.clear();
+            inner.searches.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
@@ -1233,6 +1305,7 @@ impl BunHost {
                 pending.fail("The plugin host was restarted");
             }
             inner.tools.clear();
+            inner.searches.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
@@ -1319,6 +1392,7 @@ impl BunHost {
                 process.alive.store(false, Ordering::SeqCst);
             }
             inner.tools.clear();
+            inner.searches.clear();
             inner.loaded_signature = None;
             inner.loaded_gateway_addr = None;
             inner.model_tags.clear();
@@ -1645,6 +1719,106 @@ impl BunHost {
             rpc_timeout,
         )
         .await
+    }
+
+    // ---- plugin web search / page read --------------------------------------
+
+    /// Whether any enabled plugin contributes host code that `host.js` loads.
+    /// Listing search APIs must never start Bun when nothing can declare one.
+    fn has_enabled_host_plugin(&self) -> Result<bool, String> {
+        Ok(store::list_installed_plugins(&self.db)?
+            .into_iter()
+            .any(|record| {
+                record.enabled
+                    && (record.has_provider_entry
+                        || record.contributions.has_hooks
+                        || record.has_host_tasks())
+                    && !(record.is_page_only() && !record.has_host_tasks())
+            }))
+    }
+
+    /// The search APIs the enabled plugins' `search` hooks declare, as cached
+    /// from the host's `init` reply (where `host.js::searchList` reported
+    /// them). Returns an empty list without starting Bun when no enabled host
+    /// plugin exists.
+    pub async fn list_searches(&self) -> Result<Vec<PluginSearchSet>, String> {
+        if !self.has_enabled_host_plugin()? {
+            return Ok(Vec::new());
+        }
+        let running = {
+            let inner = self.inner.lock().await;
+            inner
+                .process
+                .as_ref()
+                .is_some_and(|process| process.alive.load(Ordering::SeqCst))
+        };
+        if !running {
+            self.ensure_running().await?;
+        }
+        Ok(self.inner.lock().await.searches.clone())
+    }
+
+    /// Run one plugin search entry through the host's `search` RPC
+    /// (`host.js::runSearch`). `timeout_ms` bounds the hook inside the host;
+    /// the RPC keeps a small slack beyond it so the host's own timeout wins.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_search(
+        &self,
+        spec: &str,
+        search_id: &str,
+        query: &str,
+        count: usize,
+        key: &str,
+        url: &str,
+        account: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<PluginSearchReply, String> {
+        let mut params = json!({
+            "spec": spec,
+            "id": search_id,
+            "query": query,
+            "count": count,
+            "key": key,
+            "url": url,
+            "ms": timeout_ms.max(1),
+        });
+        if let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) {
+            params["account"] = Value::String(account.to_string());
+        }
+        let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+        let value = self
+            .call_with_timeout("search", params, rpc_timeout)
+            .await?;
+        parse_search_reply(&value)
+    }
+
+    /// Run one plugin search entry's `read` hook through the host's `read` RPC
+    /// (`host.js::runRead`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_read(
+        &self,
+        spec: &str,
+        search_id: &str,
+        page_url: &str,
+        key: &str,
+        url: &str,
+        account: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<PluginReadReply, String> {
+        let mut params = json!({
+            "spec": spec,
+            "id": search_id,
+            "page": page_url,
+            "key": key,
+            "url": url,
+            "ms": timeout_ms.max(1),
+        });
+        if let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) {
+            params["account"] = Value::String(account.to_string());
+        }
+        let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+        let value = self.call_with_timeout("read", params, rpc_timeout).await?;
+        parse_read_reply(&value)
     }
 
     /// The central Skills library given to tools whose package asked for
@@ -2038,6 +2212,141 @@ fn parse_plugin_tool_set(plugin: &Value) -> Option<PluginToolSet> {
     })
 }
 
+/// One plugin's `init` entry as a search set: the `searches` array
+/// `host.js::searchList` attached (`id`, `name`, `keysURL`, `keyOptional`,
+/// `needURL`, `auth`, `reads`). Entries without an id are dropped.
+fn parse_plugin_search_set(plugin: &Value) -> Option<PluginSearchSet> {
+    let spec = plugin.get("spec").and_then(Value::as_str)?.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let searches = plugin
+        .get("searches")?
+        .as_array()?
+        .iter()
+        .filter_map(|search| {
+            let id = search.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = search
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            Some(PluginSearchDef {
+                id: id.to_string(),
+                name: name.to_string(),
+                keys_url: search
+                    .get("keysURL")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                key_optional: search
+                    .get("keyOptional")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                need_url: search
+                    .get("needURL")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                auth: search
+                    .get("auth")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                reads: search.get("reads").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect::<Vec<_>>();
+    if searches.is_empty() {
+        return None;
+    }
+    Some(PluginSearchSet {
+        spec: spec.to_string(),
+        searches,
+    })
+}
+
+/// Parse the host's answer to a `search` RPC: `{pages: [...]}` or the refusal
+/// `{status, error, retryAfter}` produced by `host.js::searchHook`.
+fn parse_search_refusal(value: &Value) -> Option<PluginSearchReply> {
+    let status = value.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status == 0 {
+        return None;
+    }
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let retry_after = value
+        .get("retryAfter")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let message = if retry_after.is_empty() {
+        error
+    } else if error.is_empty() {
+        format!("retry after {retry_after}")
+    } else {
+        format!("{error} (retry after {retry_after})")
+    };
+    Some(PluginSearchReply::Refused {
+        status: status.min(u16::MAX as u64) as u16,
+        error: message,
+    })
+}
+
+fn parse_search_reply(value: &Value) -> Result<PluginSearchReply, String> {
+    if let Some(refusal) = parse_search_refusal(value) {
+        return Ok(refusal);
+    }
+    let Some(pages) = value.get("pages").and_then(Value::as_array) else {
+        return Err("The plugin search reply has no pages".to_string());
+    };
+    let text_field = |page: &Value, field: &str| {
+        page.get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let pages = pages
+        .iter()
+        .map(|page| PluginSearchPage {
+            title: text_field(page, "title"),
+            url: text_field(page, "url"),
+            text: text_field(page, "text"),
+            age: text_field(page, "age"),
+        })
+        .collect();
+    Ok(PluginSearchReply::Pages(pages))
+}
+
+fn parse_read_reply(value: &Value) -> Result<PluginReadReply, String> {
+    if let Some(PluginSearchReply::Refused { status, error }) = parse_search_refusal(value) {
+        return Ok(PluginReadReply::Refused { status, error });
+    }
+    let Some(page) = value.get("page").filter(|page| page.is_object()) else {
+        return Err("The plugin read reply has no page".to_string());
+    };
+    let text_field = |field: &str| {
+        page.get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(PluginReadReply::Page(PluginReadPage {
+        title: text_field("title"),
+        url: text_field("url"),
+        text: text_field("text"),
+    }))
+}
+
 fn provider_options_map(db: &SqliteDbState) -> Value {
     let mut map = serde_json::Map::new();
     for option in store::list_provider_options(db).unwrap_or_default() {
@@ -2422,6 +2731,7 @@ async fn on_process_gone(
     logs.push("process", "error", &message);
     inner.last_error = Some(message.clone());
     inner.tools.clear();
+    inner.searches.clear();
     inner.loaded_signature = None;
     inner.model_tags.clear();
     match next_backoff(inner.crashes) {
@@ -3537,5 +3847,135 @@ mod tests {
             display_path(Path::new("/data/skills/demo/SKILL.md")),
             "/data/skills/demo/SKILL.md"
         );
+    }
+
+    #[test]
+    fn parse_plugin_search_set_reads_host_js_search_list_entries() {
+        let plugin = json!({
+            "spec": "@scope/demo",
+            "searches": [
+                {
+                    "id": "web",
+                    "name": "Demo Web",
+                    "keysURL": "https://example.com/keys",
+                    "keyOptional": true,
+                    "needURL": true,
+                    "auth": "demo-auth",
+                    "reads": true
+                },
+                { "id": "bare" },
+                { "name": "no id" }
+            ]
+        });
+        let set = parse_plugin_search_set(&plugin).unwrap();
+        assert_eq!(set.spec, "@scope/demo");
+        assert_eq!(set.searches.len(), 2);
+        assert_eq!(
+            set.searches[0],
+            PluginSearchDef {
+                id: "web".to_string(),
+                name: "Demo Web".to_string(),
+                keys_url: "https://example.com/keys".to_string(),
+                key_optional: true,
+                need_url: true,
+                auth: "demo-auth".to_string(),
+                reads: true,
+            }
+        );
+        assert_eq!(set.searches[1].id, "bare");
+        assert_eq!(set.searches[1].name, "bare");
+        assert!(set.searches[1].keys_url.is_empty());
+        assert!(!set.searches[1].key_optional);
+        assert!(!set.searches[1].need_url);
+        assert!(set.searches[1].auth.is_empty());
+        assert!(!set.searches[1].reads);
+
+        assert!(parse_plugin_search_set(&json!({ "spec": "demo", "searches": [] })).is_none());
+        assert!(parse_plugin_search_set(&json!({ "spec": "demo" })).is_none());
+        assert!(parse_plugin_search_set(&json!({ "searches": [{"id": "x"}] })).is_none());
+    }
+
+    #[test]
+    fn parse_search_reply_reads_pages_and_refusals() {
+        let pages = parse_search_reply(&json!({
+            "pages": [
+                { "title": "T", "url": "https://example.com/", "text": "body", "age": "2d" },
+                { "title": "U" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            pages,
+            PluginSearchReply::Pages(vec![
+                PluginSearchPage {
+                    title: "T".to_string(),
+                    url: "https://example.com/".to_string(),
+                    text: "body".to_string(),
+                    age: "2d".to_string(),
+                },
+                PluginSearchPage {
+                    title: "U".to_string(),
+                    url: String::new(),
+                    text: String::new(),
+                    age: String::new(),
+                },
+            ])
+        );
+
+        let refused = parse_search_reply(&json!({
+            "status": 429,
+            "error": "rate limited",
+            "retryAfter": "30"
+        }))
+        .unwrap();
+        assert_eq!(
+            refused,
+            PluginSearchReply::Refused {
+                status: 429,
+                error: "rate limited (retry after 30)".to_string(),
+            }
+        );
+        let bare_refused = parse_search_reply(&json!({ "status": 401, "error": "" })).unwrap();
+        assert_eq!(
+            bare_refused,
+            PluginSearchReply::Refused {
+                status: 401,
+                error: String::new(),
+            }
+        );
+        assert!(parse_search_reply(&json!({ "unexpected": true })).is_err());
+    }
+
+    #[test]
+    fn parse_read_reply_reads_pages_and_refusals() {
+        let page = parse_read_reply(&json!({
+            "page": { "title": "T", "url": "https://example.com/x", "text": "content" }
+        }))
+        .unwrap();
+        assert_eq!(
+            page,
+            PluginReadReply::Page(PluginReadPage {
+                title: "T".to_string(),
+                url: "https://example.com/x".to_string(),
+                text: "content".to_string(),
+            })
+        );
+        let refused = parse_read_reply(&json!({ "status": 403, "error": "denied" })).unwrap();
+        assert_eq!(
+            refused,
+            PluginReadReply::Refused {
+                status: 403,
+                error: "denied".to_string(),
+            }
+        );
+        assert!(parse_read_reply(&json!({ "page": "not an object" })).is_err());
+        assert!(parse_read_reply(&json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn listing_searches_never_starts_bun_without_a_host_plugin() {
+        let (_root, host) = test_host();
+        assert!(host.list_searches().await.unwrap().is_empty());
+        assert!(!host.status().await.running);
     }
 }

@@ -25,6 +25,12 @@ use super::middleware_rt::stats::MiddlewareStateView;
 use super::page_bridge;
 use super::page_storage;
 use super::reader;
+use super::search_hub;
+use super::search_hub::types::{
+    PluginSearchCacheClearResult, PluginSearchConfig, PluginSearchListingView,
+    PluginSearchSourceView, PluginWebFetchRequest, PluginWebFetchResponse,
+    PluginWebSearchRequest, PluginWebSearchResponse,
+};
 use super::store;
 use super::tasks;
 use super::tools_mcp;
@@ -185,6 +191,9 @@ async fn reload_runtimes_inner(
     // and enable toggles.
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(manager);
     manager.gateway().clear_provider_cache();
+    // Plugin search APIs may have been added, removed or disabled; cached
+    // queries would otherwise keep returning results from the old source set.
+    manager.search_hub().clear_cache();
     manager.middleware().reload().await;
     if let Err(error) = manager.page_server().sync_enabled_plugins(manager.db()) {
         log::warn!("revoking plugin page tokens after a plugin change failed: {error}");
@@ -2921,6 +2930,106 @@ pub async fn plugins_sync_tools_mcp_server(
     }
 
     Ok(server_id)
+}
+
+// ---- plugin web search / page read aggregation ------------------------------
+
+/// Every search / read source the enabled plugins declare, the current cache
+/// size and where `/mcp/plugins` currently serves the built-in tools.
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_list_searches(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+) -> Result<PluginSearchListingView, String> {
+    let manager = manager.inner().clone();
+    let (gateway_running, host, port) = gateway_listen_target(&app, manager.db());
+    let (endpoint_url, _alias_url) = plugin_tools_urls(&host, port);
+    let config = store::get_search_config(manager.db())?;
+    let sources = search_hub::discover_sources(&manager, &config).await?;
+    let mcp_server = find_plugin_tools_mcp_server(manager.db()).await;
+    let mcp_server_id = mcp_server
+        .as_ref()
+        .map(|server| server.id.clone())
+        .unwrap_or_default();
+    let mcp_synced = mcp_server.as_ref().is_some_and(|server| {
+        server
+            .server_config
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| {
+                url.trim().trim_end_matches('/') == endpoint_url.trim_end_matches('/')
+            })
+    });
+    Ok(PluginSearchListingView {
+        sources: sources.iter().map(PluginSearchSourceView::from).collect(),
+        cache_entries: manager.search_hub().cache_len(),
+        endpoint_url,
+        gateway_running,
+        mcp_server_id,
+        mcp_synced,
+    })
+}
+
+/// The persisted search hub config (defaults when none was saved yet).
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_get_search_config(
+    manager: State<'_, PluginManagerState>,
+) -> Result<PluginSearchConfig, String> {
+    store::get_search_config(manager.db())
+}
+
+/// Validate, normalize and persist the search hub config. Changing routing or
+/// cache settings clears the in-process query cache.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_save_search_config(
+    manager: State<'_, PluginManagerState>,
+    config: PluginSearchConfig,
+) -> Result<PluginSearchConfig, String> {
+    let saved = store::save_search_config(manager.db(), &config)?;
+    manager.search_hub().clear_cache();
+    Ok(saved)
+}
+
+/// Drop every cached search query and report how many entries were removed.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_clear_search_cache(
+    manager: State<'_, PluginManagerState>,
+) -> Result<PluginSearchCacheClearResult, String> {
+    let cleared = manager.search_hub().clear_cache();
+    Ok(PluginSearchCacheClearResult { cleared })
+}
+
+/// Run a web search across the enabled plugin search sources.
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_run_web_search(
+    manager: State<'_, PluginManagerState>,
+    request: PluginWebSearchRequest,
+) -> Result<PluginWebSearchResponse, String> {
+    let manager = manager.inner().clone();
+    let config = store::get_search_config(manager.db())?;
+    let sources = search_hub::discover_sources(&manager, &config).await?;
+    let backend = search_hub::HostSearchBackend::new(manager.clone());
+    search_hub::execute_search(
+        &config,
+        &sources,
+        &backend,
+        manager.search_hub().cache(),
+        request,
+    )
+    .await
+}
+
+/// Read pages through the enabled plugin sources that declare a `read` hook.
+#[ai_toolbox_rpc_macros::command]
+pub async fn plugins_run_web_fetch(
+    manager: State<'_, PluginManagerState>,
+    request: PluginWebFetchRequest,
+) -> Result<PluginWebFetchResponse, String> {
+    let manager = manager.inner().clone();
+    let config = store::get_search_config(manager.db())?;
+    let sources = search_hub::discover_sources(&manager, &config).await?;
+    let backend = search_hub::HostSearchBackend::new(manager.clone());
+    search_hub::execute_fetch(&config, &sources, &backend, request).await
 }
 
 #[cfg(test)]

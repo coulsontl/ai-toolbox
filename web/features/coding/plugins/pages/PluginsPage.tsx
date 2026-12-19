@@ -20,7 +20,9 @@ import {
   listPluginApiKeys,
   listPluginMarkets,
   listPluginModelRoutes,
+  listPluginSearches,
   listPluginTasks,
+  listPluginTools,
   listPersonas,
   listPluginPages,
   listPluginPanels,
@@ -54,6 +56,7 @@ import PluginPageFrame, {
 import PluginRuntimeView from '../components/PluginRuntimeView';
 import PluginSidebar from '../components/PluginSidebar';
 import PluginTasksView from '../components/PluginTasksView';
+import PluginToolsCenterView from '../components/PluginToolsCenterView';
 import {
   formatPluginError,
   NPM_REGISTRY_CHINA,
@@ -71,6 +74,7 @@ import {
   isStandalonePluginsTabPath,
   rememberLastPluginsPath,
   resolvePluginsRoute,
+  resolvePluginToolTabFromPath,
   type PluginsPageTab,
 } from '../utils/pluginNavigation';
 import styles from './PluginsPage.module.less';
@@ -119,6 +123,8 @@ const PluginsPage: React.FC = () => {
   const [personasCount, setPersonasCount] = React.useState(0);
   const [tasksCount, setTasksCount] = React.useState(0);
   const [tasksRefreshKey, setTasksRefreshKey] = React.useState(0);
+  const [searchSourceCount, setSearchSourceCount] = React.useState(0);
+  const [mcpToolCount, setMcpToolCount] = React.useState(0);
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
   const [bunStatus, setBunStatus] = React.useState<BunRuntimeStatus | null>(null);
@@ -216,6 +222,8 @@ const PluginsPage: React.FC = () => {
         listPersonas(),
         listPluginTasks(),
         listPluginApiKeys(),
+        listPluginSearches(),
+        listPluginTools(),
       ]),
     ]);
     const [
@@ -287,6 +295,14 @@ const PluginsPage: React.FC = () => {
     // the total key count and a missing backend only clears it.
     setApiKeysCount(
       slotResults[6].status === 'fulfilled' ? slotResults[6].value.items.length : 0,
+    );
+    // Tools Center badge = search sources + plugin MCP tools; both commands
+    // are optional and a missing/failing backend only clears the badge.
+    setSearchSourceCount(
+      slotResults[7].status === 'fulfilled' ? slotResults[7].value.sources.length : 0,
+    );
+    setMcpToolCount(
+      slotResults[8].status === 'fulfilled' ? slotResults[8].value.tools.length : 0,
     );
 
     const firstFailure = results.find(
@@ -628,6 +644,8 @@ const PluginsPage: React.FC = () => {
       listPersonas(),
       listPluginTasks(),
       listPluginApiKeys(),
+      listPluginSearches(),
+      listPluginTools(),
     ]);
     const [
       installedResult,
@@ -640,6 +658,8 @@ const PluginsPage: React.FC = () => {
       personasResult,
       tasksResult,
       apiKeysResult,
+      pluginSearchesResult,
+      pluginToolsResult,
     ] = results;
     if (installedResult.status === 'fulfilled') {
       setInstalledPlugins(installedResult.value);
@@ -673,6 +693,12 @@ const PluginsPage: React.FC = () => {
     }
     if (apiKeysResult.status === 'fulfilled') {
       setApiKeysCount(apiKeysResult.value.items.length);
+    }
+    if (pluginSearchesResult.status === 'fulfilled') {
+      setSearchSourceCount(pluginSearchesResult.value.sources.length);
+    }
+    if (pluginToolsResult.status === 'fulfilled') {
+      setMcpToolCount(pluginToolsResult.value.tools.length);
     }
     // Keep-alive views reload from this counter when they become visible.
     // Without it a provider installed or enabled elsewhere stays missing from
@@ -915,6 +941,7 @@ const PluginsPage: React.FC = () => {
     // channel table's "usable now" reading.
     accounts: accounts.length + enabledCustomChannelCount,
     routes: modelRoutesCount,
+    tools: searchSourceCount + mcpToolCount,
     'api-keys': apiKeysCount,
     personas: personasCount,
     tasks: tasksCount,
@@ -1119,6 +1146,17 @@ const PluginsPage: React.FC = () => {
                 )}
                 accounts={accounts}
                 onModelRoutesCountChange={setModelRoutesCount}
+              />
+            </div>
+          ) : null}
+          {visitedTabs.has('tools') ? (
+            <div style={{ display: activeTab === 'tools' ? undefined : 'none' }}>
+              <PluginToolsCenterView
+                active={keepAliveActive && !isPageRoute && activeTab === 'tools'}
+                toolTab={resolvePluginToolTabFromPath(location.pathname)}
+                refreshKey={refreshKey}
+                installedPlugins={installedPlugins}
+                onEditOptions={handleOpenPageOptions}
               />
             </div>
           ) : null}

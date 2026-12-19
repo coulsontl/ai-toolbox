@@ -84,7 +84,8 @@ aitoolbox cli list --json
 | 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录；插件 Agent（`agent:<id>`）通过 `magpie.agent` 的 `sessions` 提供只读浏览，动态 CLI 会出现在筛选列表 | 各 CLI Tab 的会话区或 `Session` 入口 |
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
-| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现）、可排序的 `rquickjs` 网关中间件与 `onAccount`、异步 `magpie.hooks`、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、网关首页自定义画布组件 `aiToolbox.gatewayWidgets` 与只读统计 Bridge `window.aiToolbox.gateway`（需 `gateway:stats:read`）、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器）、插件定时任务（`aiToolbox.tasks`、`.task.js` 单文件脚本与内置编辑器、多渠道通知），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
+| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、模型发现、模型标签 `magpie.tag`、账号卡片动作 `auth.action`、模型流式转发）、可排序的 `rquickjs` 网关中间件（含 `onProvider`/`onAccount`、路由策略 `strategies`、Web 全局对象与大整数保护）、异步 `magpie.hooks`、`search` 搜索/读页 hooks、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、网关首页自定义画布组件 `aiToolbox.gatewayWidgets` 与只读统计 Bridge `window.aiToolbox.gateway`（需 `gateway:stats:read`）、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器）、隐私规则包 `magpie.privacyRules`（pf-serve 规则包，按分类开关生效）、插件定时任务（`aiToolbox.tasks`、`.task.js` 单文件脚本与内置编辑器、多渠道通知），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
+| 插件工具中心 | 集中管理启用插件声明的网络搜索/读页源与插件 MCP 工具：搜索源能力（搜索/读页）、参与模式、仅兜底、优先级与超时；fast / balanced / full 路由、RRF 融合、查询缓存与 MCP 输出预算；`/mcp/plugins` 端点复制与同步到全部 CLI；插件工具的 `skills:read` 标记；右侧抽屉实时测试 `web_search` / `web_fetch` | 插件中心 → 工具中心（`/plugins/tools`） |
 | 插件 API 密钥 | 为网关 `/plugin/<provider>` 路由生成可停用的 `sk-atb-...` 密钥：全局验证开关（默认关闭）、可选非本机访问（监听 `0.0.0.0`，强绑定验证）、全局与单密钥两级来源 IP/CIDR 白名单、限定渠道、按密钥统计请求数/Token/费用、轮换与删除；完整明文只在桌面端显示 | 插件中心 → API 密钥，或 `aitoolbox plugin api-keys` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
 | 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
@@ -99,7 +100,7 @@ aitoolbox cli list --json
 插件扩展命令速览：
 
 ```bash
-aitoolbox plugin tools           # Provider 插件导出的工具 + 网关 MCP 端点（/mcp/plugins）
+aitoolbox plugin tools           # Provider 插件导出的工具 + 网关 MCP 端点（/mcp/plugins）；工具中心 `/plugins/tools` 提供同一列表与实时测试
 aitoolbox plugin sync-tools-mcp  # 创建/刷新中央 MCP server ai-toolbox-plugins（L1）
 aitoolbox plugin actions         # magpie.actions 菜单动作
 aitoolbox plugin panels          # magpie.panels 内嵌面板
@@ -172,7 +173,7 @@ aitoolbox mcp import --tool codex --target-tool claude_code  # 从工具配置�
 aitoolbox mcp delete <id>                         # 删除 MCP Server（L2）
 ```
 
-安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为 launcher 的** `privacyModels` 声明。合法的 `magpie.privacyModels` launcher 与 `magpie.agent` 已消费；只声明合法 `magpie.privacyModels` launcher（无 provider / middleware / hooks / agent 入口）的包归类为扩展插件（`PluginKind::Extension`），安装不启动 Bun。这是明确提示，不是静默失效。扩展插件的网关首页组件 `aiToolbox.gatewayWidgets[]` 已接入（记录在 `contributions.hasGatewayWidgets`），供网关首页自定义画布展示。开发细节见 `references/plugins.md`。
+安装插件时返回的 `contributions.unsupportedFeatures` 会列出本版本尚未消费的能力：目前只有 `replaces`，以及**无法解析为合法 launcher / rule pack 的非空** `privacyModels`、`privacyRules` 声明。合法的 `magpie.privacyModels` launcher、`magpie.privacyRules` 规则包（在数据脱敏设置中按分类开关控制，规则包插件归为 `PluginKind::Extension` 且安装不启动 Bun）与 `magpie.agent` 已消费；只声明合法 `magpie.privacyModels` launcher（无 provider / middleware / hooks / agent 入口）的包归类为扩展插件（`PluginKind::Extension`），安装不启动 Bun。这是明确提示，不是静默失效。市场 listing 的 `kind` 中 `privacy` 归为扩展、`tools` 归为 Provider。扩展插件的网关首页组件 `aiToolbox.gatewayWidgets[]` 已接入（记录在 `contributions.hasGatewayWidgets`），供网关首页自定义画布展示。开发细节见 `references/plugins.md`。
 
 ## 3. 常用操作
 
@@ -383,6 +384,17 @@ Arch Linux 上可用 `debtap` 把发布页提供的 `.deb` 转换为 Arch 可安
 
    `0.9.2` 对应 `sudo pacman -U ai-toolbox-0.9.2-1-x86_64.pkg.tar.zst`。若 `debtap` 输出的文件名与示例略有差异，以终端提示的实际文件名为准。
 
+### 3.14 插件工具中心（`/plugins/tools`）
+
+入口：插件中心 → 工具中心（侧栏 `Wrench` 图标，徽标 = 搜索源数 + 插件 MCP 工具数）。含两个声明式标签页，后续工具类型（识图 / 生图 / 语音 / 文档等）在 `PLUGIN_TOOL_TABS` 注册扩展：
+
+- **网络搜索**（`/plugins/tools/search`）：列出来自已启用插件的 `hooks.search` 源（`<pluginId>:<searchId>`），展示搜索/读页能力、参与模式（fast / balanced / full）、仅兜底、优先级、超时与启停；下方配置聚合路由默认模式与 limit、fast limit / timeout、查询缓存（TTL / 最大条目）、MCP 输出预算与读页源顺序（fetch order）。顶部状态条提供网关状态、`/mcp/plugins` 端点复制、「同步到 MCP」（创建/刷新中央 `ai-toolbox-plugins` server 并同步到全部 CLI）、「清空缓存」、「刷新」与「测试搜索」；测试抽屉可实时运行 `web_search`（多查询、模式、渠道覆盖、limit、no_cache）与 `web_fetch`（1–10 个 URL），展示每通道耗时、缓存命中、截断、融合结果与逐通道错误。保存配置会校验并规范化（非法值 clamp），并清空进程内查询缓存。
+- **MCP 工具**（`/plugins/tools/mcp`）：列出来自插件 `tool` 钩子的工具（MCP 名、来源插件、描述；对声明 `skills:read` 的插件显示标记），提供 `/mcp/plugins` 端点复制与「同步到全部 CLI」。同一端点在存在启用的搜索源 / 读页源时还会暴露内置 `web_search` / `web_fetch` 工具（插件工具同名时插件工具优先）。
+
+搜索源来自 Provider / 带宿主入口插件的 `search` hook：`{ search: { <id>: { name, keysURL?, keyOptional?, url?, auth?, execute, read? } } }`，`id` 匹配 `^[a-z0-9][a-z0-9-]{0,31}$`；`execute({query,count,key,url}, ctx)` 返回 `[{title,url,text?,age?}]` 或 `{results:[...]}`，`read({url,key,base}, ctx)` 返回页面文本或 `{title?,url?,text|content|markdown}`；抛出带数字 `status`（300–599）的异常表示上游拒绝对该 key / 账号的请求（`retryAfter` 透传）；`auth: "<provider id>"` 使用同一插件已登录的该渠道账号（`ctx.getAuth()`），搜索拒绝只让账号在搜索侧休息。默认超时 60 秒。路由与缓存口径与 `search-x` 对齐：`fast` 按顺序串行尝试主源、命中首个有效结果即停并受 `fastTimeoutSecs` / `fastLimit` 限制；`balanced` / `full` 并发查询所有参与模式的主源并用 RRF（k=60，URL 规范化后去重）融合；全部主源失败时按顺序尝试仅兜底源；显式 `channels` 覆盖模式与源集合。`web_fetch` 按 fetch 顺序依次尝试支持 `read` 的源，内容为空或短于 100 字符视为抽取失败换下一个源。完整字段与示例见 `references/plugins.md` §6.1。
+
+搜索/读页权限与边界：`web_fetch` 只接受带主机的 `http://` / `https://` URL（不限制内网地址，插件作者与用户需自行确认链接可信）；插件搜索源本身在 Bun 宿主中运行，拥有与 Provider 插件相同的 Node 能力；MCP 端点的输出预算会裁剪内容并从尾部丢弃结果，`web_search` / `web_fetch` 不会绕过预算把超长正文灌入模型上下文。搜索源与配置保存在 `PluginSettings.search_config`，只由 `plugins_save_search_config` 写入。
+
 ## 4. 常见问题排查
 
 ### 4.1 网关启动失败或端口占用
@@ -416,6 +428,11 @@ Arch Linux 上可用 `debtap` 把发布页提供的 `.deb` 转换为 Arch 可安
 - **状态摘要一直为空**：脚本/页面返回的对象里没有可用的 `status`（或兼容的 `statusPatch`），或返回的键不在 `statusFields` 中；值会转成字符串，`null` 被丢弃，最多保留 32 项。先在编辑器试跑里看 `outcome.statusPatch`。
 - **拿 `pluginTaskId` 调用 CLI/Bridge 报 `not_found`**：`plugin tasks get|runs|set|run|stop` 和 Bridge 都只接受 `plugin tasks list --json` 里的数据库 `id`（UUID）；`pluginTaskId` 只是清单/动态任务的逻辑标识。
 - **脚本保存/解析失败**：`.task.js` 必须以 `/* @ai-toolbox-task-plugin`（或 `@agent2api-task-plugin`）开头、JSON 头部以 `*/` 结束；`id` 要匹配 slug 规则，字段类型只能是 8 种，`select` / `segmented` / `multiselect` 必须有非空且不重复的 `options`。编辑器解析失败会保留原代码并提示，不要反复保存坏头部；可先用「从代码同步到可视化」定位错误。
+- **账号卡片动作 / 签到只提示不代操作**：`auth.usage` 返回的 `actions` 只在插件导出 `auth.action` 时保留（最多 4 个，去重、label ≤40、confirm ≤300），用户点击后宿主调用 `auth.action(getAuth, provider, { id, signal })` 并校验 `id` 来自该账号最近一次用量读取；返回的 `url` 只接受 `https`。签到 outcome 为 `action_required` 时表示有待用户到厂商页面完成的动作，宿主按北京时间次日零点（或插件给的 `until`）保持该状态直到用户手动「立即签到」；`captcha` 同样不会自动重试。`usage` 返回 `notRead: true` 表示宿主/插件暂时无法读取额度，不是错误，不会覆盖已持久化快照；`usageCmdOnly` 渠道自动读取不会调用会执行外部命令的用量逻辑。排查时先看账号卡片提示与 `aitoolbox plugin logs`，不要手工改 `plugin-auth.json`。
+- **插件工具调用失败 / 超时**：`tools/call` 在 Bun 宿主内运行，单次上限 10 分钟（600000 ms），结果以 MCP content 数组返回，支持 `text` / `image` / `audio` / `resource` / `resource_link` 多模态块（来自工具返回的 `content` 数组、`output` 或 OpenCode 的 `attachments` data URL）。声明 `skills:read` 的插件工具会在 `ctx.skills` 收到中央 Skills 仓库中已启用 skill 的只读列表（`name` / `description` / `source` / `manual`），并通过 `ctx.readSkill(name)` 读取该 skill 的 `SKILL.md`（≤1 MiB），不能读其它文件；列表读取失败时 `ctx.skillsError` 给出原因。工具报错通常是插件自身的 JS 异常或超时，检查插件日志与 `skills:read` 权限声明。
+- **搜索无结果 / 网页抓取为空**：确认有启用的插件声明了 `hooks.search` 与 `search` 元数据（`/plugins/tools/search` 列出源）；检查源是否启用、是否参与当前模式、是否被标为仅兜底（主源全部失败才会尝试）；`fast` 模式串行尝试且受 `fastTimeoutSecs` 与 `fastLimit` 限制；显式 `channels` 覆盖会绕开模式。抓取页失败时确认至少一个启用源声明了 `read`，且返回正文超过 100 字符（过短会被视为抽取失败继续尝试下一个源）。插件抛出的 `status` 300–599 被视为 key/账号被拒，检查插件账号与密钥；搜索源运行在 Bun 宿主，先 `aitoolbox plugin host-status` 确认宿主健康。
+- **中间件路由策略 `strategies` 全部回落到列表顺序**：策略函数返回 `undefined`、抛错、超时（5 秒）或没有返回 seats 的完整排列（索引或 key）都会 fail-open 回列表顺序并记入失败；确认模块导出 `strategies`（或 `default.strategies`）对象、名称只含字母数字与 `. _ -` 且以字母数字开头；模型路由策略 ID 必须是 `<插件短名>/<策略名>`，且对应插件已启用并加载。
+- **隐私规则包未生效**：确认 `magpie.privacyRules` 的 `command` 是插件目录内的安全相对路径（无 `..`、无 shell 元字符）、分类 `id` / `label` 合法且不重复；安装记录会显示 `contributions.hasPrivacyRules`。规则包只在数据脱敏设置中对应分类开启时启动（按 `pf-serve` 协议，权重为空；重复 pack id 会 fail-closed），关闭全部分类不会启动规则包进程。模型失败（`unavailable` / `load` / `inference` / `timeout` / `truncated`）仍按 §3.10 阻断实时请求。
 
 ### 4.3 控制面 / aitoolbox 不工作
 
@@ -461,5 +478,5 @@ Arch Linux 上可用 `debtap` 把发布页提供的 `.deb` 转换为 Arch 可安
 ## 6. 参考文档
 
 - `references/control-cli.md`：`aitoolbox` 完整命令树、`cliKey`/scope 枚举、授权风险等级、退出码与安全红线。
-- `references/plugins.md`：插件类型、清单、Bridge API、中间件沙箱、Provider 宿主、市场 `registry.json` 与本地热调试闭环。扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab、网关首页自定义画布组件 `aiToolbox.gatewayWidgets` 及 `window.aiToolbox.gateway` 统计 Bridge（§8.4.7）、系统托盘快捷菜单、文件 / SQLite / 网络 / 原生 Webview）见 §8；数据源读取器见 §7；`magpie.agent` CLI Agent（会话浏览、用量采集与 Reader 桥接）见 §7.5。
+- `references/plugins.md`：插件类型、清单、Bridge API、中间件沙箱、Provider 宿主、市场 `registry.json` 与本地热调试闭环。扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab、网关首页自定义画布组件 `aiToolbox.gatewayWidgets` 及 `window.aiToolbox.gateway` 统计 Bridge（§8.4.7）、系统托盘快捷菜单、文件 / SQLite / 网络 / 原生 Webview）见 §8；数据源读取器见 §7；`magpie.agent` CLI Agent（会话浏览、用量采集与 Reader 桥接）见 §7.5；插件工具与搜索/读页聚合（`hooks.search`、`web_search` / `web_fetch`、`skills:read`、多模态 MCP）见 §6；`magpie.privacyRules` 规则包见 §3.9；中间件路由策略 `strategies`、沙箱全局对象与大整数保护见 §4.8 / §4.9。
 - `references/docker.md`：Docker / Headless 部署（`ai-toolbox-server`）的镜像构成、单端口/分端口拓扑、15 个环境变量对照表、首次管理员与 Fail-Closed 鉴权、容器内 `aitoolbox` 操作、Docker 与桌面端差异、优雅停机、升级与常见排障。

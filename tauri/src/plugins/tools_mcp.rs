@@ -15,7 +15,16 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use super::bun_host::PluginToolSet;
-use super::PluginManagerState;
+use super::search_hub::budget::{cap_fetch_response, cap_search_response, serialized_chars};
+use super::search_hub::router::{
+    execute_fetch, execute_search, validate_fetch_url, SearchBackend, MAX_FETCH_URLS,
+};
+use super::search_hub::types::{
+    PluginSearchConfig, PluginWebFetchRequest, PluginWebFetchResponse, PluginWebSearchRequest,
+    PluginWebSearchResponse, SearchSource, MODE_FAST, SEARCH_MODES,
+};
+use super::search_hub::QueryCache;
+use super::{store, PluginManagerState};
 
 /// Where the plugin tools MCP server is served.
 pub const MCP_PATH: &str = "/mcp/plugins";
@@ -276,8 +285,11 @@ pub async fn handle_mcp_http_request(
             ),
         ),
         "ping" => json_response(200, jsonrpc_result(&id, json!({}))),
-        "tools/list" => match manager.host().list_tools().await {
-            Ok(sets) => json_response(200, jsonrpc_result(&id, tools_list_result(&sets))),
+        "tools/list" => match load_mcp_tools(manager).await {
+            Ok(tools) => json_response(
+                200,
+                jsonrpc_result(&id, json!({ "tools": tools })),
+            ),
             Err(error) => json_response(
                 200,
                 jsonrpc_error(
@@ -295,8 +307,23 @@ pub async fn handle_mcp_http_request(
     }
 }
 
-fn tools_list_result(sets: &[PluginToolSet]) -> Value {
-    let tools = named_tools(sets)
+/// Every tool `/mcp/plugins` currently exposes: the plugin `tool` hooks first,
+/// followed by the built-in `web_search` / `web_fetch` aggregation tools when
+/// at least one enabled plugin search source backs them.
+async fn load_mcp_tools(manager: &PluginManagerState) -> Result<Vec<Value>, String> {
+    let sets = manager.host().list_tools().await?;
+    let existing_names: HashSet<String> = named_tools(&sets)
+        .into_iter()
+        .map(|tool| tool.mcp_name)
+        .collect();
+    let config = store::get_search_config(manager.db())?;
+    let sources = super::search_hub::discover_sources(manager, &config).await?;
+    let builtin = build_builtin_search_tools(&config, &sources, &existing_names);
+    Ok(build_tools_list(&sets, builtin))
+}
+
+fn build_tools_list(sets: &[PluginToolSet], builtin: Vec<Value>) -> Vec<Value> {
+    let mut tools: Vec<Value> = named_tools(sets)
         .into_iter()
         .map(|tool| {
             json!({
@@ -305,8 +332,276 @@ fn tools_list_result(sets: &[PluginToolSet]) -> Value {
                 "inputSchema": tool.parameters,
             })
         })
-        .collect::<Vec<_>>();
-    json!({ "tools": tools })
+        .collect();
+    tools.extend(builtin);
+    tools
+}
+
+fn web_search_tool_definition(max_queries: usize) -> Value {
+    json!({
+        "name": "web_search",
+        "description": format!(
+            "Search the web through the enabled plugin search sources (1-{max_queries} queries per call; split larger searches into multiple calls). Modes: fast (serial fallback in source order, capped at the fast limit), balanced (default: enabled sources in parallel), full (every enabled source in parallel). Pass 'channels' (a source key like pluginId:searchId or a search id) to override the mode and use only the listed sources. Results are snippet-sized; use web_fetch for full page content."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": max_queries,
+                    "description": format!("1-{max_queries} search queries per call.")
+                },
+                "mode": { "type": "string", "enum": ["fast", "balanced", "full"] },
+                "channels": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional source override: a search source key (pluginId:searchId) or a search id."
+                },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "no_cache": {
+                    "type": "boolean",
+                    "description": "Skip the query cache and force a fresh search."
+                }
+            },
+            "required": ["queries"]
+        }
+    })
+}
+
+fn web_fetch_tool_definition() -> Value {
+    json!({
+        "name": "web_fetch",
+        "description": "Fetch and extract readable content from 1-10 http/https URLs in parallel through the enabled plugin sources that support reading pages. Sources are tried in the configured fetch order and the next source is tried when extraction fails or the content is too short.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10 },
+                "channels": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional source order: a search source key (pluginId:searchId) or search id."
+                }
+            },
+            "required": ["urls"]
+        }
+    })
+}
+
+/// Built-in tools appended after the plugin tools. A plugin tool that already
+/// holds the same MCP name wins, so the server never lists a duplicate name.
+fn build_builtin_search_tools(
+    config: &PluginSearchConfig,
+    sources: &[SearchSource],
+    existing_names: &HashSet<String>,
+) -> Vec<Value> {
+    let mut tools = Vec::new();
+    let has_search = sources.iter().any(|source| source.enabled);
+    let has_fetch = sources.iter().any(|source| source.enabled && source.reads);
+    let max_queries = config.mcp_max_queries.max(1);
+    if has_search && !existing_names.contains("web_search") {
+        tools.push(web_search_tool_definition(max_queries));
+    }
+    if has_fetch && !existing_names.contains("web_fetch") {
+        tools.push(web_fetch_tool_definition());
+    }
+    tools
+}
+
+fn parse_mcp_queries(arguments: &Value, max_queries: usize) -> Result<Vec<String>, String> {
+    let Some(raw_queries) = arguments.get("queries").and_then(Value::as_array) else {
+        return Err("queries is required and must be an array of strings".to_string());
+    };
+    let mut queries = Vec::with_capacity(raw_queries.len());
+    for item in raw_queries {
+        let Some(query) = item.as_str() else {
+            return Err("Every item in queries must be a string".to_string());
+        };
+        queries.push(query.to_string());
+    }
+    let max_queries = max_queries.max(1);
+    if queries.is_empty() || queries.len() > max_queries {
+        return Err(format!("queries must contain 1-{max_queries} items"));
+    }
+    if queries.iter().any(|query| query.trim().is_empty()) {
+        return Err("Queries must not be blank".to_string());
+    }
+    if queries.iter().any(|query| query.chars().count() > 4_000) {
+        return Err("A query must be at most 4000 characters".to_string());
+    }
+    Ok(queries)
+}
+
+fn parse_mcp_channels(arguments: &Value) -> Option<Vec<String>> {
+    let items = arguments.get("channels")?.as_array()?;
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+fn error_tool_result(id: &Value, message: &str) -> Value {
+    jsonrpc_result(id, tool_result(message, true))
+}
+
+async fn handle_search_tool_call(
+    manager: &PluginManagerState,
+    id: &Value,
+    name: &str,
+    arguments: &Value,
+) -> Value {
+    let config = match store::get_search_config(manager.db()) {
+        Ok(config) => config,
+        Err(error) => {
+            return error_tool_result(id, &format!("Couldn't load the web search config: {error}"))
+        }
+    };
+    let sources = match super::search_hub::discover_sources(manager, &config).await {
+        Ok(sources) => sources,
+        Err(error) => return error_tool_result(id, &error),
+    };
+    let backend = super::search_hub::HostSearchBackend::new(manager.clone());
+    let cache = manager.search_hub().cache();
+    let result: Result<String, String> = if name == "web_search" {
+        if !sources.iter().any(|source| source.enabled) {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "unknown tool web_search: no enabled plugin search source gives it",
+            );
+        }
+        run_web_search_tool(&config, &sources, &backend, cache, arguments)
+            .await
+            .map(|response| serde_json::to_string(&response).unwrap_or_default())
+    } else {
+        if !sources
+            .iter()
+            .any(|source| source.enabled && source.reads)
+        {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "unknown tool web_fetch: no enabled plugin search source reads pages",
+            );
+        }
+        run_web_fetch_tool(&config, &sources, &backend, arguments)
+            .await
+            .map(|response| serde_json::to_string(&response).unwrap_or_default())
+    };
+    match result {
+        Ok(payload) => jsonrpc_result(id, tool_result(&payload, false)),
+        Err(error) => error_tool_result(id, &error),
+    }
+}
+
+/// Validate `tools/call` arguments and run `web_search` with the MCP output
+/// budget applied. Shared by the HTTP handler and unit tests.
+async fn run_web_search_tool(
+    config: &PluginSearchConfig,
+    sources: &[SearchSource],
+    backend: &dyn SearchBackend,
+    cache: &QueryCache,
+    arguments: &Value,
+) -> Result<PluginWebSearchResponse, String> {
+    let queries = parse_mcp_queries(arguments, config.mcp_max_queries)?;
+    let requested_mode = match arguments.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let mode = raw.trim().to_ascii_lowercase();
+            if !SEARCH_MODES.contains(&mode.as_str()) {
+                return Err(format!(
+                    "Invalid mode '{raw}': expected fast, balanced or full"
+                ));
+            }
+            Some(mode)
+        }
+        Some(_) => return Err("mode must be a string".to_string()),
+    };
+    let effective_mode = requested_mode
+        .clone()
+        .unwrap_or_else(|| config.default_mode.trim().to_ascii_lowercase());
+    let channels = parse_mcp_channels(arguments);
+    let requested_limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|limit| limit as usize);
+    let fast_serial = effective_mode == MODE_FAST && channels.is_none();
+    let effective_limit = match requested_limit {
+        Some(limit) if fast_serial => limit.clamp(1, 100).min(config.fast_limit.max(1)),
+        Some(limit) => limit.clamp(1, 100),
+        None if fast_serial => config.fast_limit.max(1),
+        None => config.mcp_default_limit.clamp(1, 100),
+    };
+    let no_cache = arguments
+        .get("no_cache")
+        .and_then(Value::as_bool)
+        .or_else(|| arguments.get("noCache").and_then(Value::as_bool));
+    let request = PluginWebSearchRequest {
+        queries,
+        mode: requested_mode,
+        channels,
+        limit: Some(effective_limit),
+        no_cache,
+    };
+    let mut response = execute_search(config, sources, backend, cache, request).await?;
+    cap_search_response(
+        &mut response,
+        config.mcp_max_response_chars,
+        config.mcp_max_content_chars,
+    );
+    if serialized_chars(&response) > config.mcp_max_response_chars {
+        return Err(
+            "Search results exceed the MCP output budget; reduce queries or limit".to_string(),
+        );
+    }
+    Ok(response)
+}
+
+/// Validate `tools/call` arguments and run `web_fetch` with the MCP output
+/// budget applied. Shared by the HTTP handler and unit tests.
+async fn run_web_fetch_tool(
+    config: &PluginSearchConfig,
+    sources: &[SearchSource],
+    backend: &dyn SearchBackend,
+    arguments: &Value,
+) -> Result<PluginWebFetchResponse, String> {
+    let Some(raw_urls) = arguments.get("urls").and_then(Value::as_array) else {
+        return Err("urls is required and must be an array of strings".to_string());
+    };
+    let mut urls = Vec::with_capacity(raw_urls.len());
+    for item in raw_urls {
+        let Some(url) = item.as_str() else {
+            return Err("Every item in urls must be a string".to_string());
+        };
+        urls.push(url.trim().to_string());
+    }
+    if urls.is_empty() || urls.len() > MAX_FETCH_URLS {
+        return Err(format!("urls must contain 1-{MAX_FETCH_URLS} items"));
+    }
+    for url in &urls {
+        validate_fetch_url(url)?;
+    }
+    let channels = parse_mcp_channels(arguments);
+    let request = PluginWebFetchRequest { urls, channels };
+    let mut response = execute_fetch(config, sources, backend, request).await?;
+    cap_fetch_response(
+        &mut response,
+        config.mcp_max_response_chars,
+        config.mcp_max_fetch_content_chars,
+    );
+    if serialized_chars(&response) > config.mcp_max_response_chars {
+        return Err("Fetched pages exceed the MCP output budget; request fewer URLs".to_string());
+    }
+    Ok(response)
 }
 
 async fn handle_tools_call(
@@ -341,31 +636,33 @@ async fn handle_tools_call(
             )
         }
     };
-    let Some(tool) = named_tools(&sets)
+    if let Some(tool) = named_tools(&sets)
         .into_iter()
         .find(|tool| tool.mcp_name == name)
-    else {
-        return jsonrpc_error(
-            id,
-            -32602,
-            &format!("unknown tool {name}: no enabled plugin gives it"),
-        );
-    };
-
-    match manager
-        .host()
-        .run_tool(
-            &tool.spec,
-            &tool.tool_name,
-            arguments,
-            TOOL_TIMEOUT_MS,
-            caller_agent(headers),
-        )
-        .await
     {
-        Ok(value) => jsonrpc_result(id, tool_result_from_value(&value, false)),
-        Err(error) => jsonrpc_result(id, tool_result(&error, true)),
+        return match manager
+            .host()
+            .run_tool(
+                &tool.spec,
+                &tool.tool_name,
+                arguments,
+                TOOL_TIMEOUT_MS,
+                caller_agent(headers),
+            )
+            .await
+        {
+            Ok(value) => jsonrpc_result(id, tool_result_from_value(&value, false)),
+            Err(error) => jsonrpc_result(id, tool_result(&error, true)),
+        };
     }
+    if name == "web_search" || name == "web_fetch" {
+        return handle_search_tool_call(manager, id, name, &arguments).await;
+    }
+    jsonrpc_error(
+        id,
+        -32602,
+        &format!("unknown tool {name}: no enabled plugin gives it"),
+    )
 }
 
 /// `host.js::runTool` answers `{ text, content? }`: `content` carries the
@@ -681,5 +978,605 @@ mod tests {
         let (_root, manager) = test_manager();
         assert!(manager.host().list_tools().await.unwrap().is_empty());
         assert!(!manager.host().status().await.running);
+    }
+
+    // ---- built-in web_search / web_fetch MCP tools --------------------------
+
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::plugins::search_hub::budget::serialized_chars;
+    use crate::plugins::search_hub::types::{all_search_modes, ReadPage, SearchPage};
+
+    struct StubBackend {
+        pages: Vec<SearchPage>,
+        read_content: String,
+        search_calls: Mutex<Vec<(String, usize)>>,
+        read_calls: Mutex<Vec<String>>,
+    }
+
+    impl StubBackend {
+        fn search(pages: Vec<SearchPage>) -> Self {
+            Self {
+                pages,
+                read_content: "x".repeat(500),
+                search_calls: Mutex::new(Vec::new()),
+                read_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reader(content: &str) -> Self {
+            Self {
+                pages: Vec::new(),
+                read_content: content.to_string(),
+                search_calls: Mutex::new(Vec::new()),
+                read_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn search_calls(&self) -> Vec<(String, usize)> {
+            self.search_calls.lock().unwrap().clone()
+        }
+
+        fn read_calls(&self) -> Vec<String> {
+            self.read_calls.lock().unwrap().clone()
+        }
+    }
+
+    impl SearchBackend for StubBackend {
+        fn search<'a>(
+            &'a self,
+            _source: &'a SearchSource,
+            query: &'a str,
+            limit: usize,
+            _timeout: Duration,
+        ) -> crate::plugins::search_hub::SearchBackendFuture<
+            'a,
+            Result<Vec<SearchPage>, String>,
+        > {
+            Box::pin(async move {
+                self.search_calls
+                    .lock()
+                    .unwrap()
+                    .push((query.to_string(), limit));
+                Ok(self.pages.clone())
+            })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _source: &'a SearchSource,
+            url: &'a str,
+            _timeout: Duration,
+        ) -> crate::plugins::search_hub::SearchBackendFuture<
+            'a,
+            Result<ReadPage, String>,
+        > {
+            Box::pin(async move {
+                self.read_calls.lock().unwrap().push(url.to_string());
+                Ok(ReadPage {
+                    title: "Stub".to_string(),
+                    url: url.to_string(),
+                    content: self.read_content.clone(),
+                })
+            })
+        }
+    }
+
+    fn search_source(key: &str, reads: bool) -> SearchSource {
+        let (plugin_id, search_id) = key.split_once(':').unwrap();
+        SearchSource {
+            plugin_spec: format!("pkg-{plugin_id}"),
+            plugin_id: plugin_id.to_string(),
+            plugin_name: plugin_id.to_string(),
+            search_id: search_id.to_string(),
+            name: search_id.to_string(),
+            description: String::new(),
+            reads,
+            key_optional: false,
+            need_url: false,
+            keys_url: String::new(),
+            provider_id: String::new(),
+            source_key: key.to_string(),
+            enabled: true,
+            fallback_only: false,
+            order: 0,
+            timeout_secs: 15,
+            modes: all_search_modes(),
+        }
+    }
+
+    fn test_page(index: usize, content: String) -> SearchPage {
+        SearchPage {
+            title: format!("title {index}"),
+            url: format!("https://example.com/{index}"),
+            content,
+            published_at: None,
+        }
+    }
+
+    #[test]
+    fn builtin_search_tools_follow_enabled_sources_and_avoid_name_conflicts() {
+        let config = PluginSearchConfig {
+            mcp_max_queries: 5,
+            ..PluginSearchConfig::default()
+        };
+        let existing = HashSet::new();
+
+        let search_only = vec![search_source("demo:web", false)];
+        let tools = build_builtin_search_tools(&config, &search_only, &existing);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "web_search");
+        let description = tools[0]["description"].as_str().unwrap();
+        assert!(description.contains("1-5 queries per call"));
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["queries"]["maxItems"],
+            5
+        );
+        assert!(tools[0]["inputSchema"]["properties"]["queries"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("1-5"));
+
+        let search_and_reader = vec![search_source("demo:web", true)];
+        let tools = build_builtin_search_tools(&config, &search_and_reader, &existing);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["web_search", "web_fetch"]
+        );
+        assert_eq!(
+            tools[1]["inputSchema"]["properties"]["urls"]["maxItems"],
+            10
+        );
+
+        // A disabled source exposes neither tool.
+        let mut disabled = search_source("demo:web", true);
+        disabled.enabled = false;
+        assert!(build_builtin_search_tools(&config, &[disabled], &existing).is_empty());
+
+        // A plugin tool already named web_search wins; only web_fetch is added.
+        let mut existing = HashSet::new();
+        existing.insert("web_search".to_string());
+        let tools = build_builtin_search_tools(&config, &search_and_reader, &existing);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "web_fetch");
+
+        let mut existing = HashSet::new();
+        existing.insert("web_search".to_string());
+        existing.insert("web_fetch".to_string());
+        assert!(build_builtin_search_tools(&config, &search_and_reader, &existing).is_empty());
+    }
+
+    #[test]
+    fn tools_list_appends_builtin_tools_after_plugin_tools() {
+        let sets = vec![tool_set("demo", &["search"])];
+        let builtin = vec![json!({ "name": "web_search", "description": "d", "inputSchema": {} })];
+        let tools = build_tools_list(&sets, builtin);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["demo_search", "web_search"]);
+    }
+
+    #[tokio::test]
+    async fn web_search_tool_applies_mcp_defaults_and_fast_limits() {
+        let mut config = PluginSearchConfig {
+            mcp_max_queries: 2,
+            mcp_default_limit: 8,
+            fast_limit: 10,
+            default_mode: "balanced".to_string(),
+            ..PluginSearchConfig::default()
+        };
+        config.cache_enabled = false;
+        let sources = vec![search_source("demo:web", false)];
+        let backend = StubBackend::search(vec![test_page(0, "body".to_string())]);
+        let cache = QueryCache::new();
+
+        run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backend.search_calls()[0].1, 8, "balanced uses mcpDefaultLimit");
+
+        run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"], "mode": "fast" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            backend.search_calls()[1].1,
+            10,
+            "fast serial defaults to router fastLimit"
+        );
+
+        run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"], "mode": "fast", "limit": 50 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backend.search_calls()[2].1, 10, "fast serial caps limit");
+
+        run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({
+                "queries": ["rust"],
+                "mode": "fast",
+                "limit": 50,
+                "channels": ["demo:web"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            backend.search_calls()[3].1,
+            50,
+            "explicit channels override the fast serial cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_tool_rejects_bad_arguments() {
+        let config = PluginSearchConfig {
+            mcp_max_queries: 2,
+            ..PluginSearchConfig::default()
+        };
+        let sources = vec![search_source("demo:web", false)];
+        let backend = StubBackend::search(Vec::new());
+        let cache = QueryCache::new();
+
+        let missing = run_web_search_tool(&config, &sources, &backend, &cache, &json!({}))
+            .await
+            .unwrap_err();
+        assert!(missing.contains("queries is required"));
+
+        let non_string = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["ok", 123] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(non_string.contains("must be a string"));
+
+        let too_many = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["a", "b", "c"] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(too_many.contains("1-2"));
+
+        let empty = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": [] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(empty.contains("1-2"));
+
+        let blank = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["   "] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(blank.contains("blank"));
+
+        let too_long = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["q".repeat(4_001)] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(too_long.contains("4000"));
+
+        let bad_mode = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"], "mode": "turbo" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_mode.contains("Invalid mode"));
+
+        let non_string_mode = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"], "mode": 1 }),
+        )
+        .await
+        .unwrap_err();
+        assert!(non_string_mode.contains("mode must be a string"));
+
+        assert!(backend.search_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_search_tool_applies_budget_and_utf8_safe_truncation() {
+        let config = PluginSearchConfig {
+            mcp_max_response_chars: 1_000,
+            mcp_max_content_chars: 100,
+            ..PluginSearchConfig::default()
+        };
+        let sources = vec![search_source("demo:web", false)];
+        let pages: Vec<SearchPage> = (0..8)
+            .map(|index| test_page(index, "中".repeat(500)))
+            .collect();
+        let backend = StubBackend::search(pages);
+        let cache = QueryCache::new();
+
+        let response = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"] }),
+        )
+        .await
+        .unwrap();
+        let query = &response.queries[0];
+        assert!(query.truncated);
+        assert!(query.omitted_results > 0);
+        assert!(serialized_chars(&response) <= config.mcp_max_response_chars);
+        assert_eq!(query.results[0].content.chars().count(), 100);
+        assert!(query
+            .results
+            .iter()
+            .all(|hit| hit.content.chars().count() <= 100));
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["queries"][0]["truncated"], true);
+        assert!(value["queries"][0]["omittedResults"].as_u64().unwrap() >= 1);
+
+        // A budget smaller than the response skeleton cannot be satisfied.
+        let tiny = PluginSearchConfig {
+            mcp_max_response_chars: 10,
+            ..config.clone()
+        };
+        let error = run_web_search_tool(
+            &tiny,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("exceed the MCP output budget"));
+    }
+
+    #[tokio::test]
+    async fn web_search_tool_shares_the_query_cache_and_honors_no_cache() {
+        let config = PluginSearchConfig {
+            mcp_max_response_chars: 50_000,
+            ..PluginSearchConfig::default()
+        };
+        let sources = vec![search_source("demo:web", false)];
+        let backend = StubBackend::search(vec![test_page(0, "body".to_string())]);
+        let cache = QueryCache::new();
+        let arguments = json!({ "queries": ["rust"] });
+
+        let first = run_web_search_tool(&config, &sources, &backend, &cache, &arguments)
+            .await
+            .unwrap();
+        assert!(!first.queries[0].cached);
+        let second = run_web_search_tool(&config, &sources, &backend, &cache, &arguments)
+            .await
+            .unwrap();
+        assert!(second.queries[0].cached);
+        assert_eq!(backend.search_calls().len(), 1);
+
+        let forced = run_web_search_tool(
+            &config,
+            &sources,
+            &backend,
+            &cache,
+            &json!({ "queries": ["rust"], "no_cache": true }),
+        )
+        .await
+        .unwrap();
+        assert!(!forced.queries[0].cached);
+        assert_eq!(backend.search_calls().len(), 2);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_tool_validates_urls_and_applies_the_shared_budget() {
+        let config = PluginSearchConfig {
+            mcp_max_response_chars: 50_000,
+            mcp_max_fetch_content_chars: 10_000,
+            ..PluginSearchConfig::default()
+        };
+        let sources = vec![search_source("demo:reader", true)];
+
+        let backend = StubBackend::reader(&"页".repeat(20_000));
+        for bad in [
+            json!({}),
+            json!({ "urls": [] }),
+            json!({ "urls": ["ftp://example.com/a"] }),
+            json!({ "urls": ["https://ok.example.com", 5] }),
+            json!({ "urls": (0..11).map(|i| format!("https://example.com/{i}")).collect::<Vec<_>>() }),
+        ] {
+            assert!(run_web_fetch_tool(&config, &sources, &backend, &bad)
+                .await
+                .is_err());
+        }
+
+        // Two pages: each keeps the full 10_000 char per-page cap.
+        let response = run_web_fetch_tool(
+            &config,
+            &sources,
+            &backend,
+            &json!({ "urls": ["https://example.com/a", "https://example.com/b"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.pages.len(), 2);
+        assert!(response.truncated);
+        assert_eq!(response.omitted_pages, 0);
+        assert!(response.pages.iter().all(|page| {
+            page.truncated && page.content.chars().count() == 10_000 && page.error.is_none()
+        }));
+        assert!(serialized_chars(&response) <= config.mcp_max_response_chars);
+        assert_eq!(backend.read_calls().len(), 2);
+
+        // Ten pages split the budget fair-share style (4700 chars each); all
+        // ten still fit inside the 50K character total.
+        let ten_urls: Vec<String> = (0..10)
+            .map(|index| format!("https://example.com/{index}"))
+            .collect();
+        let response = run_web_fetch_tool(
+            &config,
+            &sources,
+            &backend,
+            &json!({ "urls": ten_urls }),
+        )
+        .await
+        .unwrap();
+        assert!(response.truncated);
+        assert_eq!(response.omitted_pages, 0);
+        assert_eq!(response.pages.len(), 10);
+        assert!(response
+            .pages
+            .iter()
+            .all(|page| page.content.chars().count() == 4_700 && page.truncated));
+        assert!(serialized_chars(&response) <= config.mcp_max_response_chars);
+
+        // A tighter total budget drops trailing pages and counts them.
+        let tight = PluginSearchConfig {
+            mcp_max_response_chars: 10_000,
+            mcp_max_fetch_content_chars: 10_000,
+            ..PluginSearchConfig::default()
+        };
+        let response = run_web_fetch_tool(
+            &tight,
+            &sources,
+            &backend,
+            &json!({ "urls": ten_urls }),
+        )
+        .await
+        .unwrap();
+        assert!(response.truncated);
+        assert!(response.omitted_pages > 0);
+        assert!(response.pages.len() < 10);
+        assert_eq!(response.pages.len() + response.omitted_pages, 10);
+        assert!(response
+            .pages
+            .iter()
+            .all(|page| page.content.chars().count() <= 2_000));
+        assert!(serialized_chars(&response) <= tight.mcp_max_response_chars);
+        let value = serde_json::to_value(&response).unwrap();
+        assert!(value["omittedPages"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_tool_returns_untruncated_pages_when_they_fit() {
+        let config = PluginSearchConfig {
+            mcp_max_response_chars: 50_000,
+            mcp_max_fetch_content_chars: 10_000,
+            ..PluginSearchConfig::default()
+        };
+        let sources = vec![search_source("demo:reader", true)];
+        let backend = StubBackend::reader(&"ok".repeat(200));
+        let response = run_web_fetch_tool(
+            &config,
+            &sources,
+            &backend,
+            &json!({ "urls": ["https://example.com/a"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.pages[0].channel, "demo:reader");
+        assert!(!response.pages[0].truncated);
+        assert!(response.pages[0].error.is_none());
+        assert!(!response.truncated);
+    }
+
+    #[tokio::test]
+    async fn web_search_is_unknown_without_enabled_search_sources() {
+        let (_root, manager) = test_manager();
+        let (status, _headers, body) = handle_mcp_http_request(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"web_search","arguments":{"queries":["rust"]}}}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web_search"));
+        assert!(manager.host().status().await.running == false);
+
+        let (status, _headers, body) = handle_mcp_http_request(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["tools"], json!([]));
+        assert!(!manager.host().status().await.running);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_tool_reads_through_reader_sources_and_uses_channels() {
+        let config = PluginSearchConfig::default();
+        let reader_source = search_source("demo:reader", true);
+        let search_only = search_source("demo:web", false);
+        let backend = StubBackend::reader(&"content ".repeat(50));
+        let response = run_web_fetch_tool(
+            &config,
+            &[search_only, reader_source],
+            &backend,
+            &json!({ "urls": ["https://example.com/a"], "channels": ["demo:reader"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.pages.len(), 1);
+        assert_eq!(response.pages[0].channel, "demo:reader");
+        assert_eq!(backend.read_calls(), vec!["https://example.com/a"]);
     }
 }
