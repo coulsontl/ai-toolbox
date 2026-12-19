@@ -25,7 +25,10 @@ use super::tool_adapters::{
     adapter_by_key, is_tool_installed_with_state_async,
     resolve_runtime_skills_path_with_state_async, runtime_adapter_by_key, RuntimeToolAdapter,
 };
-use super::types::{now_ms, GitSkillCandidate, InstallResult, Skill, UpdateResult};
+use super::types::{
+    now_ms, GitSkillCandidate, InstallResult, Skill, SkillTarget, UpdateResult,
+    UpdateTargetResultDto,
+};
 use crate::http_client;
 use crate::SqliteDbState;
 
@@ -761,6 +764,197 @@ pub async fn install_git_skill_from_selection(
     .await
 }
 
+/// Re-sync managed tool targets after a Skill update.
+///
+/// Returns the tools that were actually written to disk (`updated_targets`)
+/// together with one result row per recorded target. Target failures are
+/// recorded in `sync_details` and reported in the result instead of aborting
+/// the loop, so one broken tool directory never blocks the others.
+///
+/// `only_errored` is used when the central content did not change: healthy
+/// targets are reported as-is without touching disk (zero churn), while a
+/// target that was left in `status = "error"` by an earlier update is retried
+/// automatically.
+async fn resync_targets_after_update(
+    state: &SqliteDbState,
+    skill_id: &str,
+    record: &Skill,
+    central_path: &Path,
+    now: i64,
+    only_errored: bool,
+) -> (Vec<String>, Vec<UpdateTargetResultDto>) {
+    let targets = skill_store::get_skill_targets(state, skill_id)
+        .await
+        .unwrap_or_default();
+    let custom_tools = skill_store::get_custom_tools(state)
+        .await
+        .unwrap_or_default();
+    let mut updated_targets: Vec<String> = Vec::new();
+    let mut results: Vec<UpdateTargetResultDto> = Vec::new();
+
+    for t in targets {
+        if only_errored && t.status != "error" {
+            results.push(UpdateTargetResultDto {
+                tool: t.tool,
+                mode: t.mode,
+                status: t.status,
+                target_path: t.target_path,
+                synced_at: t.synced_at,
+                error: t.error_message,
+            });
+            continue;
+        }
+
+        let runtime_adapter = runtime_adapter_by_key(&t.tool, &custom_tools)
+            .or_else(|| adapter_by_key(&t.tool).map(|adapter| RuntimeToolAdapter::from(&adapter)));
+        let Some(runtime_adapter) = runtime_adapter else {
+            results.push(UpdateTargetResultDto {
+                tool: t.tool,
+                mode: t.mode,
+                status: "skipped".to_string(),
+                target_path: t.target_path,
+                synced_at: t.synced_at,
+                error: Some("unknown tool".to_string()),
+            });
+            continue;
+        };
+
+        if !runtime_adapter.is_custom
+            && !is_tool_installed_with_state_async(state, &runtime_adapter)
+                .await
+                .unwrap_or(false)
+        {
+            results.push(UpdateTargetResultDto {
+                tool: t.tool,
+                mode: t.mode,
+                status: "skipped".to_string(),
+                target_path: t.target_path,
+                synced_at: t.synced_at,
+                error: Some("tool is not installed".to_string()),
+            });
+            continue;
+        }
+
+        let tool_root =
+            match resolve_runtime_skills_path_with_state_async(state, &runtime_adapter).await {
+                Ok(path) => path,
+                Err(err) => {
+                    results.push(UpdateTargetResultDto {
+                        tool: t.tool,
+                        mode: t.mode,
+                        status: "skipped".to_string(),
+                        target_path: t.target_path,
+                        synced_at: t.synced_at,
+                        error: Some(format!("{:#}", err)),
+                    });
+                    continue;
+                }
+            };
+
+        let custom_tool_force_copy = custom_tools
+            .iter()
+            .find(|ct| ct.key == t.tool)
+            .map(|ct| ct.force_copy)
+            .unwrap_or(false);
+        let current_target = tool_root.join(&record.name);
+        let target_path_moved = target_path_changed(&t.target_path, &current_target);
+        let force_copy = t.mode == "copy"
+            || crate::coding::tools::builtin_tool_forces_skill_copy(&t.tool)
+            || custom_tool_force_copy;
+
+        let sync_result = if target_path_moved {
+            sync_skill_to_target(
+                &t.tool,
+                central_path,
+                &current_target,
+                true,
+                runtime_adapter.force_copy,
+            )
+            .map(|outcome| {
+                if let Err(err) = remove_skill_target_checked(central_path, &t.target_path) {
+                    log::warn!(
+                        "Failed to remove outdated skill target for '{}' ({}): {}",
+                        record.name,
+                        t.tool,
+                        err
+                    );
+                }
+                outcome
+            })
+        } else if force_copy {
+            sync_copy_target_path(central_path, &t.target_path)
+        } else if t.status == "error" {
+            sync_skill_to_target(
+                &t.tool,
+                central_path,
+                &current_target,
+                true,
+                runtime_adapter.force_copy,
+            )
+        } else {
+            // Healthy symlink / junction / overlap-skip target: the central
+            // directory swap already made the content visible, so keep the
+            // existing record untouched.
+            results.push(UpdateTargetResultDto {
+                tool: t.tool,
+                mode: t.mode,
+                status: "ok".to_string(),
+                target_path: t.target_path,
+                synced_at: t.synced_at,
+                error: None,
+            });
+            continue;
+        };
+
+        match sync_result {
+            Ok(outcome) => {
+                let target_record = SkillTarget {
+                    tool: t.tool.clone(),
+                    target_path: outcome.target_path.to_string_lossy().to_string(),
+                    mode: outcome.mode_used.as_str().to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(now),
+                    error_message: None,
+                };
+                let _ = skill_store::upsert_skill_target(state, skill_id, &target_record).await;
+                if !updated_targets.iter().any(|tool| tool == &t.tool) {
+                    updated_targets.push(t.tool.clone());
+                }
+                results.push(UpdateTargetResultDto {
+                    tool: target_record.tool,
+                    mode: target_record.mode,
+                    status: "ok".to_string(),
+                    target_path: target_record.target_path,
+                    synced_at: target_record.synced_at,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let error_text = format!("{:#}", err);
+                let target_record = SkillTarget {
+                    tool: t.tool.clone(),
+                    target_path: t.target_path.clone(),
+                    mode: t.mode.clone(),
+                    status: "error".to_string(),
+                    synced_at: t.synced_at,
+                    error_message: Some(error_text.clone()),
+                };
+                let _ = skill_store::upsert_skill_target(state, skill_id, &target_record).await;
+                results.push(UpdateTargetResultDto {
+                    tool: t.tool,
+                    mode: t.mode,
+                    status: "error".to_string(),
+                    target_path: t.target_path,
+                    synced_at: t.synced_at,
+                    error: Some(error_text),
+                });
+            }
+        }
+    }
+
+    (updated_targets, results)
+}
+
 /// Update a managed skill from its source
 pub async fn update_managed_skill_from_source(
     app: &crate::host::AppHandle<impl crate::host::Runtime>,
@@ -838,6 +1032,10 @@ pub async fn update_managed_skill_from_source(
 
     sync_skill_md_name_to_record(&staging_dir, &record.name)?;
 
+    let final_revision = new_revision
+        .clone()
+        .or_else(|| record.source_revision.clone());
+
     // Skip the swap when the staged content is identical to what is already in
     // the central repo: an update pass must not rewrite the directory (and
     // clobber mtimes / tool copy targets) for no change, and a scheduled
@@ -855,7 +1053,8 @@ pub async fn update_managed_skill_from_source(
         // updated_at, normalize the git revision onto the row, and assert status="ok".
         // This aligns the hash-identical path with the other three refresh entries
         // ("success writes the timestamp; failure writes nothing"). The filesystem
-        // swap and tool re-sync stay skipped — only the DB row is touched.
+        // swap stays skipped — only the DB row is touched, plus a retry of any
+        // target left in status="error" by an earlier update.
         let relative_central_path = to_relative_central_path(&central_path, &central_dir);
         let updated = Skill {
             tags: record.tags.clone(),
@@ -863,7 +1062,7 @@ pub async fn update_managed_skill_from_source(
             name: record.name.clone(),
             source_type: record.source_type.clone(),
             source_ref: record.source_ref.clone(),
-            source_revision: new_revision.clone().or(record.source_revision.clone()),
+            source_revision: final_revision.clone(),
             central_path: relative_central_path,
             content_hash: current_hash.clone(),
             created_at: record.created_at,
@@ -882,15 +1081,36 @@ pub async fn update_managed_skill_from_source(
         skill_store::upsert_skill(state, &updated)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
+        if !record.management_enabled {
+            return Ok(UpdateResult {
+                skill_id: record.id.clone(),
+                name: record.name.clone(),
+                central_path: central_path.clone(),
+                content_hash: current_hash,
+                source_revision: final_revision,
+                updated_targets: Vec::new(),
+                content_changed: false,
+                targets: Vec::new(),
+            });
+        }
+        let (updated_targets, targets) = resync_targets_after_update(
+            state,
+            skill_id,
+            &record,
+            &central_path,
+            now,
+            true,
+        )
+        .await;
         return Ok(UpdateResult {
             skill_id: record.id.clone(),
             name: record.name.clone(),
             central_path: central_path.clone(),
             content_hash: current_hash,
-            source_revision: new_revision
-                .clone()
-                .or_else(|| record.source_revision.clone()),
-            updated_targets: Vec::new(),
+            source_revision: final_revision,
+            updated_targets,
+            content_changed: false,
+            targets,
         });
     }
 
@@ -924,7 +1144,7 @@ pub async fn update_managed_skill_from_source(
         name: record.name.clone(),
         source_type: record.source_type.clone(),
         source_ref: record.source_ref.clone(),
-        source_revision: new_revision.clone().or(record.source_revision.clone()),
+        source_revision: final_revision.clone(),
         central_path: relative_central_path,
         content_hash: content_hash.clone(),
         created_at: record.created_at,
@@ -946,103 +1166,37 @@ pub async fn update_managed_skill_from_source(
 
     if !record.management_enabled {
         return Ok(UpdateResult {
-            skill_id: record.id,
-            name: record.name,
+            skill_id: record.id.clone(),
+            name: record.name.clone(),
             central_path,
             content_hash,
-            source_revision: new_revision,
+            source_revision: final_revision,
             updated_targets: Vec::new(),
+            content_changed: true,
+            targets: Vec::new(),
         });
     }
 
-    // Re-sync copy targets (symlinks update automatically)
-    let targets = skill_store::get_skill_targets(state, skill_id)
-        .await
-        .unwrap_or_default();
-    let custom_tools = skill_store::get_custom_tools(state)
-        .await
-        .unwrap_or_default();
-    let mut updated_targets: Vec<String> = Vec::new();
-    for t in targets {
-        // Check if custom tool has force_copy enabled
-        let custom_tool_force_copy = custom_tools
-            .iter()
-            .find(|ct| ct.key == t.tool)
-            .map(|ct| ct.force_copy)
-            .unwrap_or(false);
-        let runtime_adapter = if let Some(adapter) = runtime_adapter_by_key(&t.tool, &custom_tools)
-        {
-            adapter
-        } else if let Some(adapter) = adapter_by_key(&t.tool) {
-            RuntimeToolAdapter::from(&adapter)
-        } else {
-            continue;
-        };
-
-        if !runtime_adapter.is_custom
-            && !is_tool_installed_with_state_async(state, &runtime_adapter)
-                .await
-                .unwrap_or(false)
-        {
-            continue;
-        }
-
-        let tool_root =
-            match resolve_runtime_skills_path_with_state_async(state, &runtime_adapter).await {
-                Ok(path) => path,
-                Err(_) => continue,
-            };
-        let current_target = tool_root.join(&record.name);
-        let target_path_moved = target_path_changed(&t.target_path, &current_target);
-        let force_copy = t.mode == "copy"
-            || crate::coding::tools::builtin_tool_forces_skill_copy(&t.tool)
-            || custom_tool_force_copy;
-
-        let sync_result = if target_path_moved {
-            let sync_result = sync_skill_to_target(
-                &t.tool,
-                &central_path,
-                &current_target,
-                true,
-                runtime_adapter.force_copy,
-            )?;
-            if let Err(err) = remove_skill_target_checked(&central_path, &t.target_path) {
-                log::warn!(
-                    "Failed to remove outdated skill target for '{}' ({}): {}",
-                    record.name,
-                    t.tool,
-                    err
-                );
-            }
-            sync_result
-        } else if force_copy {
-            sync_copy_target_path(&central_path, &t.target_path)?
-        } else {
-            continue;
-        };
-
-        let target_record = super::types::SkillTarget {
-            tool: t.tool.clone(),
-            target_path: sync_result.target_path.to_string_lossy().to_string(),
-            mode: sync_result.mode_used.as_str().to_string(),
-            status: "ok".to_string(),
-            synced_at: Some(now),
-            error_message: None,
-        };
-        let _ = skill_store::upsert_skill_target(state, skill_id, &target_record).await;
-
-        if !updated_targets.iter().any(|tool| tool == &t.tool) {
-            updated_targets.push(t.tool.clone());
-        }
-    }
+    // Re-sync affected targets (symlinks already follow the swapped central dir)
+    let (updated_targets, targets) = resync_targets_after_update(
+        state,
+        skill_id,
+        &record,
+        &central_path,
+        now,
+        false,
+    )
+    .await;
 
     Ok(UpdateResult {
         skill_id: record.id,
         name: record.name,
         central_path,
         content_hash,
-        source_revision: new_revision,
+        source_revision: final_revision,
         updated_targets,
+        content_changed: true,
+        targets,
     })
 }
 

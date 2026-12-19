@@ -107,6 +107,12 @@ pub enum Command {
         #[command(subcommand)]
         command: CatalogCommand,
     },
+    /// Manage Skills (the singular alias `skill` is also accepted)
+    #[command(visible_alias = "skill")]
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -817,6 +823,17 @@ pub enum CatalogCommand {
     Status,
     /// Sync the latest model catalog from models.dev (refreshes backend indexes)
     Sync,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillsCommand {
+    /// List managed Skills
+    List,
+    /// Update one managed Skill from its source
+    Update {
+        /// Managed Skill ID (from `aitoolbox skills list`)
+        id: String,
+    },
 }
 
 /// Partial model-route fields. Every flag is optional; `--json-body` is the
@@ -2876,6 +2893,45 @@ mod tests {
             } if model_id == "gpt-5"
         ));
         assert!(Cli::try_parse_from(["aitoolbox", "pricing", "delete"]).is_err());
+    }
+
+    #[test]
+    fn parses_skills_list_update_and_singular_alias() {
+        let parsed = Cli::try_parse_from(["aitoolbox", "skills", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Skills {
+                command: SkillsCommand::List
+            }
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "skills", "update", "builtin:ai-toolbox"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Skills {
+                command: SkillsCommand::Update { ref id }
+            } if id == "builtin:ai-toolbox"
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "skill", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Skills {
+                command: SkillsCommand::List
+            }
+        ));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "skill", "update", "local:demo"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Skills {
+                command: SkillsCommand::Update { ref id }
+            } if id == "local:demo"
+        ));
+
+        assert!(Cli::try_parse_from(["aitoolbox", "skills"]).is_err());
+        assert!(Cli::try_parse_from(["aitoolbox", "skills", "update"]).is_err());
     }
 
     #[test]

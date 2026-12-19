@@ -10,7 +10,8 @@ use args::{
     PersonaCreateFields, PersonaImportFields, PersonaMode, PersonaScopeMode, PersonaSettingsFields,
     PersonaTargetKind, PersonaUpdateFields, PluginApiKeysCommand, PluginCommand,
     PluginSettingsFields, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
-    ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, TakeoverMode,
+    ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, SkillsCommand,
+    TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -30,15 +31,7 @@ fn main() {
         Err(failure) => {
             let code = failure.exit_code();
             if cli.json {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "error": {
-                            "code": failure.code(),
-                            "message": failure.message(),
-                        }
-                    })
-                );
+                eprintln!("{}", failure_json(&failure));
             } else {
                 eprintln!("aitoolbox: {}", failure.message());
             }
@@ -82,6 +75,26 @@ impl Failure {
             Failure::Denied(error) | Failure::Failed(error) => &error.message,
         }
     }
+
+    fn details(&self) -> Option<&Value> {
+        match self {
+            Failure::Usage(_) | Failure::Unavailable(_) => None,
+            Failure::Denied(error) | Failure::Failed(error) => error.details.as_ref(),
+        }
+    }
+}
+
+/// `--json` error envelope. `details` is included only when the server supplied
+/// structured context (for example a partially failed Skill update), so the
+/// existing two-key error shape stays unchanged for every other failure.
+fn failure_json(failure: &Failure) -> Value {
+    let mut error = Map::new();
+    error.insert("code".to_string(), json!(failure.code()));
+    error.insert("message".to_string(), json!(failure.message()));
+    if let Some(details) = failure.details() {
+        error.insert("details".to_string(), details.clone());
+    }
+    json!({ "error": error })
 }
 
 impl From<TransportError> for Failure {
@@ -115,6 +128,7 @@ fn run(cli: &Cli) -> Result<Value, Failure> {
         Command::Privacy { command } => run_privacy(cli, command),
         Command::Pricing { command } => run_pricing(cli, command),
         Command::Catalog { command } => run_catalog(cli, command),
+        Command::Skills { command } => run_skills(cli, command),
     }
 }
 
@@ -1385,6 +1399,40 @@ fn run_catalog(cli: &Cli, command: &CatalogCommand) -> Result<Value, Failure> {
         CatalogCommand::Sync => Ok(client
             .request(Method::Post, "/v1/catalog/sync", Some(&json!({})))?
             .body),
+    }
+}
+
+/// Updating a Skill can block on a git fetch (and on desktop approval), so the
+/// update subcommand keeps the same 600s floor as single plugin updates.
+fn skills_command_timeout(command: &SkillsCommand, base: u64) -> u64 {
+    match command {
+        SkillsCommand::Update { .. } => base.max(600),
+        SkillsCommand::List => base,
+    }
+}
+
+fn skill_update_path(id: &str) -> String {
+    format!("/v1/skills/{}/update", encode_segment(id))
+}
+
+fn run_skills(cli: &Cli, command: &SkillsCommand) -> Result<Value, Failure> {
+    match command {
+        SkillsCommand::List => {
+            let client = connect(cli)?;
+            Ok(client.request(Method::Get, "/v1/skills", None)?.body)
+        }
+        SkillsCommand::Update { id } => {
+            // Validate before touching the discovery file: an empty ID is a
+            // usage error even when the desktop app is not running.
+            if id.trim().is_empty() {
+                return Err(Failure::Usage("Skill ID cannot be empty".to_string()));
+            }
+            let client = connect_with_timeout(cli, skills_command_timeout(command, cli.timeout))?;
+            let path = skill_update_path(id);
+            Ok(client
+                .request(Method::Post, &path, Some(&json!({})))?
+                .body)
+        }
     }
 }
 
@@ -2854,6 +2902,15 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        if object.contains_key("skill_id")
+            && object.contains_key("content_changed")
+            && object.contains_key("targets")
+        {
+            for line in format_skill_update_result(object) {
+                println!("{line}");
+            }
+            return;
+        }
         for key in ["clis", "providers", "plugins", "prompts", "models", "items"] {
             if let Some(items) = object.get(key).and_then(Value::as_array) {
                 if items.is_empty() {
@@ -3249,6 +3306,12 @@ fn summarize_item(item: &Value) -> String {
     }
     if object.contains_key("channelId") && object.contains_key("entries") {
         return summarize_channel_quota(object);
+    }
+    if object.contains_key("central_path")
+        && object.contains_key("source_type")
+        && object.contains_key("enabled_tools")
+    {
+        return summarize_managed_skill(object);
     }
     let id = [
         "id",
@@ -4046,6 +4109,93 @@ fn text(value: Option<&Value>) -> String {
     }
 }
 
+/// `<id>  <name>  source=<type>  tools=<list|->` for `skills list`, with
+/// `[disabled]` and `health=<source_health>` suffixes when they carry signal.
+fn summarize_managed_skill(object: &Map<String, Value>) -> String {
+    let id = text(object.get("id"));
+    let name = text(object.get("name"));
+    let source_type = text(object.get("source_type"));
+    let tools = object
+        .get("enabled_tools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|tool| !tool.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|tools| !tools.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let mut line = format!("{id}  {name}  source={source_type}  tools={tools}");
+    if object.get("management_enabled").and_then(Value::as_bool) == Some(false) {
+        line.push_str("  [disabled]");
+    }
+    if let Some(health) = object
+        .get("source_health")
+        .and_then(Value::as_str)
+        .filter(|health| !health.is_empty() && *health != "ok")
+    {
+        line.push_str(&format!("  health={health}"));
+    }
+    line
+}
+
+/// Detailed human form of a single-Skill update result (`skill_id` +
+/// `content_changed` + `targets`): one labelled line per summary field plus a
+/// `targets:` section with `tool  mode  status  target_path  [error]`.
+fn format_skill_update_result(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("skill:          {}", text(object.get("skill_id"))),
+        format!("name:           {}", text(object.get("name"))),
+        format!("hash:           {}", text(object.get("content_hash"))),
+    ];
+    if let Some(revision) = object
+        .get("source_revision")
+        .and_then(Value::as_str)
+        .filter(|revision| !revision.trim().is_empty())
+    {
+        lines.push(format!("revision:       {revision}"));
+    }
+    lines.push(format!(
+        "changed:        {}",
+        bool_text(object.get("content_changed"))
+    ));
+    lines.push("targets:".to_string());
+    let targets = object
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if targets.is_empty() {
+        lines.push("  (none)".to_string());
+    }
+    for target in targets {
+        let Some(target) = target.as_object() else {
+            lines.push(format!("  {target}"));
+            continue;
+        };
+        let mut line = format!(
+            "  {}  {}  {}  {}",
+            text(target.get("tool")),
+            text(target.get("mode")),
+            text(target.get("status")),
+            text(target.get("target_path"))
+        );
+        if let Some(error) = target
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+        {
+            line.push_str(&format!("  {error}"));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 fn bool_text(value: Option<&Value>) -> &'static str {
     match value.and_then(Value::as_bool) {
         Some(true) => "yes",
@@ -4682,6 +4832,7 @@ mod tests {
             let failure = Failure::from(TransportError::Denied(RemoteError {
                 code: code.to_string(),
                 message: "no".to_string(),
+                details: None,
             }));
             assert_eq!(failure.exit_code(), 4, "{code} must exit 4");
             assert_eq!(failure.code(), code);
@@ -4689,9 +4840,189 @@ mod tests {
         let execution = Failure::from(TransportError::Failed(RemoteError {
             code: "bad_request".to_string(),
             message: "fix it".to_string(),
+            details: None,
         }));
         assert_eq!(execution.exit_code(), 5);
         assert_eq!(execution.code(), "bad_request");
+    }
+
+    #[test]
+    fn skills_update_path_percent_encodes_the_skill_id() {
+        assert_eq!(
+            skill_update_path("builtin:ai-toolbox"),
+            "/v1/skills/builtin%3Aai-toolbox/update"
+        );
+        assert_eq!(
+            skill_update_path("local:my skill"),
+            "/v1/skills/local%3Amy%20skill/update"
+        );
+    }
+
+    #[test]
+    fn skills_update_rejects_empty_id_before_connecting() {
+        let cli = Cli {
+            json: false,
+            timeout: 120,
+            control_file: Some(std::path::PathBuf::from("/nonexistent/control.json")),
+            command: Command::Skills {
+                command: SkillsCommand::List,
+            },
+        };
+        let error = run_skills(&cli, &SkillsCommand::Update { id: "  ".to_string() })
+            .expect_err("empty id must be rejected locally");
+        assert!(
+            matches!(error, Failure::Usage(ref message) if message.contains("Skill ID")),
+            "unexpected failure: {error:?}"
+        );
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.code(), "usage_error");
+    }
+
+    #[test]
+    fn skills_update_timeout_has_a_600_second_floor() {
+        assert_eq!(skills_command_timeout(&SkillsCommand::List, 120), 120);
+        assert_eq!(
+            skills_command_timeout(
+                &SkillsCommand::Update {
+                    id: "local:demo".to_string(),
+                },
+                120,
+            ),
+            600
+        );
+        assert_eq!(
+            skills_command_timeout(
+                &SkillsCommand::Update {
+                    id: "local:demo".to_string(),
+                },
+                900,
+            ),
+            900
+        );
+    }
+
+    #[test]
+    fn failure_json_includes_details_only_when_present() {
+        let plain = failure_json(&Failure::from(TransportError::Failed(RemoteError {
+            code: "bad_request".to_string(),
+            message: "fix it".to_string(),
+            details: None,
+        })));
+        let plain_error = plain["error"].as_object().unwrap();
+        assert_eq!(plain_error.len(), 2, "legacy two-key error shape: {plain}");
+        assert!(!plain_error.contains_key("details"));
+        assert_eq!(plain_error["code"], "bad_request");
+
+        let detailed = failure_json(&Failure::from(TransportError::Failed(RemoteError {
+            code: "skill_sync_failed".to_string(),
+            message: "partial failure".to_string(),
+            details: Some(json!({
+                "skill_id": "local:demo",
+                "targets": [{"tool": "a_fail", "status": "error"}]
+            })),
+        })));
+        assert_eq!(detailed["error"]["code"], "skill_sync_failed");
+        assert_eq!(detailed["error"]["message"], "partial failure");
+        assert_eq!(detailed["error"]["details"]["skill_id"], "local:demo");
+        assert_eq!(
+            detailed["error"]["details"]["targets"][0]["tool"],
+            "a_fail"
+        );
+
+        let usage = failure_json(&Failure::Usage("Skill ID cannot be empty".to_string()));
+        let usage_error = usage["error"].as_object().unwrap();
+        assert_eq!(usage_error.len(), 2);
+        assert_eq!(usage_error["code"], "usage_error");
+    }
+
+    #[test]
+    fn summarize_item_formats_managed_skills() {
+        let enabled = json!({
+            "id": "builtin:ai-toolbox",
+            "name": "ai-toolbox",
+            "source_type": "builtin",
+            "central_path": "/tmp/skills/ai-toolbox",
+            "enabled_tools": ["claude_code", "codex"],
+            "management_enabled": true,
+            "source_health": "ok"
+        });
+        assert_eq!(
+            summarize_item(&enabled),
+            "builtin:ai-toolbox  ai-toolbox  source=builtin  tools=claude_code,codex"
+        );
+
+        let disabled = json!({
+            "id": "local:demo",
+            "name": "demo",
+            "source_type": "local",
+            "central_path": "/tmp/skills/demo",
+            "enabled_tools": [],
+            "management_enabled": false,
+            "source_health": "warning"
+        });
+        let line = summarize_item(&disabled);
+        assert_eq!(
+            line,
+            "local:demo  demo  source=local  tools=-  [disabled]  health=warning"
+        );
+    }
+
+    #[test]
+    fn format_skill_update_result_lists_summary_and_targets() {
+        let update = json!({
+            "skill_id": "builtin:ai-toolbox",
+            "name": "ai-toolbox",
+            "content_hash": "abc123",
+            "source_revision": "1.2.3",
+            "content_changed": true,
+            "updated_targets": ["custom_a"],
+            "targets": [
+                {
+                    "tool": "custom_a",
+                    "mode": "copy",
+                    "status": "ok",
+                    "target_path": "/tmp/a/ai-toolbox",
+                    "synced_at": 1,
+                    "error": null
+                },
+                {
+                    "tool": "custom_b",
+                    "mode": "copy",
+                    "status": "error",
+                    "target_path": "/tmp/b/ai-toolbox",
+                    "synced_at": null,
+                    "error": "disk full"
+                }
+            ]
+        });
+        let lines = format_skill_update_result(update.as_object().unwrap());
+        assert_eq!(lines[0], "skill:          builtin:ai-toolbox");
+        assert_eq!(lines[1], "name:           ai-toolbox");
+        assert_eq!(lines[2], "hash:           abc123");
+        assert_eq!(lines[3], "revision:       1.2.3");
+        assert_eq!(lines[4], "changed:        yes");
+        assert_eq!(lines[5], "targets:");
+        assert_eq!(
+            lines[6],
+            "  custom_a  copy  ok  /tmp/a/ai-toolbox"
+        );
+        assert_eq!(
+            lines[7],
+            "  custom_b  copy  error  /tmp/b/ai-toolbox  disk full"
+        );
+
+        let without_revision = json!({
+            "skill_id": "local:demo",
+            "name": "demo",
+            "content_hash": null,
+            "content_revision": null,
+            "content_changed": false,
+            "targets": []
+        });
+        let lines = format_skill_update_result(without_revision.as_object().unwrap());
+        assert!(lines.iter().all(|line| !line.starts_with("revision:")));
+        assert_eq!(lines.last().unwrap(), "  (none)");
+        assert!(lines.iter().any(|line| line == "changed:        no"));
     }
 
     #[test]

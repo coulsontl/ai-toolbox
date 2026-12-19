@@ -400,6 +400,22 @@ pub struct SkillTargetDto {
     pub status: String,
     pub target_path: String,
     pub synced_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+/// Per-target outcome reported by a single-Skill update. Unlike
+/// `SkillTargetDto`, a target that could not be processed at all (for example a
+/// built-in tool that is not installed) is reported as `skipped` without
+/// touching its `sync_details` row.
+#[derive(Clone, Debug, Serialize)]
+pub struct UpdateTargetResultDto {
+    pub tool: String,
+    pub mode: String,   // symlink / junction / copy / skip
+    pub status: String, // ok / error / skipped
+    pub target_path: String,
+    pub synced_at: Option<i64>,
+    pub error: Option<String>, // failure reason; skip reason when skipped
 }
 
 /// DTO for install result
@@ -426,6 +442,8 @@ pub struct UpdateResultDto {
     pub content_hash: Option<String>,
     pub source_revision: Option<String>,
     pub updated_targets: Vec<String>,
+    pub content_changed: bool,
+    pub targets: Vec<UpdateTargetResultDto>,
 }
 
 /// DTO for a single failed skill during a bulk update
@@ -590,6 +608,8 @@ pub struct UpdateResult {
     pub content_hash: Option<String>,
     pub source_revision: Option<String>,
     pub updated_targets: Vec<String>,
+    pub content_changed: bool,
+    pub targets: Vec<UpdateTargetResultDto>,
 }
 
 /// Sync mode used for skill syncing

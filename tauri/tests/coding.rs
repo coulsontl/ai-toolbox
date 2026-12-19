@@ -33,6 +33,8 @@ mod skills_auto_discover;
 mod skills_sync_engine;
 #[path = "coding/skills/tool_adapters.rs"]
 mod skills_tool_adapters;
+#[path = "coding/skills/update_targets.rs"]
+mod skills_update_targets;
 #[path = "coding/tools/builtin.rs"]
 mod tools_builtin;
 #[path = "coding/tools/detection_paths.rs"]

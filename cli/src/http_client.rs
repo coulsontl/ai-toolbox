@@ -45,6 +45,7 @@ pub struct HttpResponse {
 pub struct RemoteError {
     pub code: String,
     pub message: String,
+    pub details: Option<Value>,
 }
 
 impl RemoteError {
@@ -52,6 +53,7 @@ impl RemoteError {
         Self {
             code: code.to_string(),
             message: message.into(),
+            details: None,
         }
     }
 }
@@ -219,14 +221,21 @@ struct ErrorEnvelope {
 struct ErrorBody {
     code: String,
     message: String,
+    #[serde(default)]
+    details: Option<Value>,
 }
 
 fn classify(response: HttpResponse) -> Result<HttpResponse, TransportError> {
     if (200..300).contains(&response.status) {
         return Ok(response);
     }
-    let (code, message) = match serde_json::from_value::<ErrorEnvelope>(response.body.clone()) {
-        Ok(envelope) => (envelope.error.code, envelope.error.message),
+    let (code, message, details) = match serde_json::from_value::<ErrorEnvelope>(response.body.clone())
+    {
+        Ok(envelope) => (
+            envelope.error.code,
+            envelope.error.message,
+            envelope.error.details,
+        ),
         Err(_) => (
             format!("http_{}", response.status),
             response
@@ -234,11 +243,13 @@ fn classify(response: HttpResponse) -> Result<HttpResponse, TransportError> {
                 .as_str()
                 .unwrap_or("The control API returned an error")
                 .to_string(),
+            None,
         ),
     };
     let error = RemoteError {
         code: code.clone(),
         message,
+        details,
     };
     match response.status {
         401 => Err(TransportError::Unavailable(format!(
@@ -418,5 +429,43 @@ mod tests {
     fn path_segments_are_percent_encoded() {
         assert_eq!(encode_segment("a b/c"), "a%20b%2Fc");
         assert_eq!(encode_segment("channel-123"), "channel-123");
+    }
+
+    #[test]
+    fn error_details_are_preserved_for_json_output() {
+        let with_details = HttpResponse {
+            status: 500,
+            body: serde_json::json!({
+                "error": {
+                    "code": "skill_sync_failed",
+                    "message": "partial failure",
+                    "details": {
+                        "skill_id": "local:demo",
+                        "targets": [{"tool": "a_fail", "status": "error"}]
+                    }
+                }
+            }),
+        };
+        match classify(with_details) {
+            Err(TransportError::Failed(error)) => {
+                assert_eq!(error.code, "skill_sync_failed");
+                assert_eq!(error.message, "partial failure");
+                let details = error.details.expect("details should be preserved");
+                assert_eq!(details["skill_id"], "local:demo");
+                assert_eq!(details["targets"][0]["tool"], "a_fail");
+            }
+            other => panic!("expected a failed error, got {other:?}"),
+        }
+
+        let without_details = HttpResponse {
+            status: 500,
+            body: serde_json::json!({
+                "error": {"code": "internal_error", "message": "boom"}
+            }),
+        };
+        match classify(without_details) {
+            Err(TransportError::Failed(error)) => assert!(error.details.is_none()),
+            other => panic!("expected a failed error, got {other:?}"),
+        }
     }
 }

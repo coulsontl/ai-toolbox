@@ -97,6 +97,20 @@
 | `channel test --model`（L0） | 记录模型与 `apiId` | 成功/失败都返回结果对象（`success`、`latencyMs`、`error`）；body 传 `baseUrl`/`apiKey` 400 | `--json`；渠道记录未变 | 无需 |
 | `channel` 写操作拒绝授权 | 弹窗出现 | 退出 4；`approval_denied`；无渠道写入 | 退出码/JSON；`channel list` 快照 | 无需 |
 
+## 3.3 Skills 域
+
+> 写测试只使用**临时目录里的自定义工具**（`custom_tool`，`force_copy=true`）承载目标，不写入宿主机任何真实工具目录（`~/.claude`、`~/.codex`、`~/.agents/skills` 等）。在项目外创建 `<TMP>/e2e-skills-<timestamp>/`（`source/`、`tool-a/`、`tool-b/`），在 Skills 设置里把一个自定义工具的 skills 目录分别指向 `tool-a` / `tool-b` 并开启强制复制；必要时用应用设置把中央仓库也指向隔离目录，避免污染现有 Skills。测试结束后删除临时 Skill、临时自定义工具与中央仓库里的小时备份 `<dataDir>/skills-backup/<skillId>-*`，并恢复 DB 备份。
+
+| 用例 / 操作 | 现状 | 预期 | 验证 | 回滚 |
+| --- | --- | --- | --- | --- |
+| `aitoolbox skills list --json`（L0） | 记录 Skills 数 N 与内置 Skill | 退出 0；返回 N 条 `ManagedSkillDto`（含 `id`/`name`/`source_type`/`central_path`/`enabled_tools`/`targets`）；不含 token 或凭据；无需授权 | 退出码/JSON；无弹窗；`skills list` 计数不变 | 无需 |
+| 准备：隔离自定义工具 + 本地 Skill | 记录 `<TMP>/e2e-skills-*` 与 `tool-a`/`tool-b` 的初始内容 | 两个自定义工具（`force_copy=true`）出现在 Skills 设置；安装本地 Skill 后只在隔离目录出现副本；宿主机工具目录无变化 | `skills list --json` 含该 Skill 与两个目标 `mode=copy`；记录 `content_hash` 与宿主机目录基线 | 删除测试 Skill 与临时自定义工具；删除 `<TMP>/e2e-skills-*`；恢复 DB |
+| `aitoolbox skills update <id> --json`（成功 + 内容变化） | 记录 `content_hash=H1`；修改 `<TMP>/source/SKILL.md` 为 V2 | 审批允许后退出 0；`content_changed=true`；`updated_targets` 包含两个自定义工具；`targets[]` 两个 `status="ok"`；两个隔离目录的 `SKILL.md` 都变为 V2；触发 `skills-changed` | `--json` 的 `content_changed`/`updated_targets`/`targets`；`skills list --json` 的 `content_hash` 与 `targets`；直接读两个隔离目录文件 | 把源文件改回 V1 再次 update（或删除 Skill 恢复 DB/目录备份） |
+| `aitoolbox skills update <id> --json`（内容未变） | 刚完成上一步，源内容不变 | 退出 0；`content_changed=false`；`updated_targets=[]`；`targets[]` 均为 `ok` 且 `synced_at` 不变；不弹窗（L0 读取无授权，L1 更新仍需授权但无写盘） | `--json` 三个字段；两个隔离目录文件 mtime 不变 | 无需 |
+| `aitoolbox skills update <id> --json`（单目标失败） | 把 `tool-a` 的隔离 skills 根目录替换为同名普通文件（阻断复制）；修改源为 V3 | 授权允许后退出 5；`error.code=skill_sync_failed`；`error.message` 含 Skill 名、`content_hash`、失败数与 `tool-a: ...`；`error.details.targets[]` 中 `tool-a` 为 `status="error"`、`tool-b` 为 `status="ok"`（未被阻断）；中央仓库已是 V3；`tool-b` 内容为 V3，`tool-a` 无新副本；失败目标写回 `sync_details`（保留原 `target_path`/`mode`/`synced_at`） | 退出码 + `--json` 的 `error.code`/`message`/`details`；`skills list --json` 中该目标 `status="error"` 且带 `error_message`；读 `tool-b` 与中央仓库 | 删除阻断文件并重建 `tool-a` 目录 |
+| `aitoolbox skills update <id> --json`（修复后重试恢复） | 删除阻断文件、重新创建 `tool-a` 目录；源内容保持 V3 不变 | 授权允许后退出 0；`content_changed=false`；`updated_targets` 仅含 `tool-a`；`targets[]` 中 `tool-a` 变回 `status="ok"`、`error=null`；`tool-a` 隔离目录出现 V3 副本；`sync_details` 错误清除；`tool-b` 不被重写 | `--json` 的 `content_changed`/`updated_targets`/`targets`；`skills list --json` 中两目标 `status="ok"`；读 `tool-a` 文件 | 删除测试 Skill/自定义工具与临时目录；清理测试备份 |
+| `aitoolbox skills update <id> --json`（拒绝授权 / 空 id / 只读） | 同上隔离环境 | 拒绝授权退出 4 `approval_denied` 且无写盘；`skills update "   "` 退出 2 `usage_error`（不连应用）；`read_only` 模式退出 4 `read_only`；对 `management_enabled=false` 的 Skill 更新只改中央仓库、`targets=[]` 且隔离工具副本不变 | 退出码/JSON；文件哈希；`skills list --json` 目标未变 | 无需（按需恢复授权模式） |
+
 ## 4. Provider 域
 
 | 用例 / 操作 | 现状 | 预期 | 验证 | 回滚 |

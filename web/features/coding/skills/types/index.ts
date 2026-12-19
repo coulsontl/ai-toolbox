@@ -39,6 +39,7 @@ export interface SkillTarget {
   status: string;
   target_path: string;
   synced_at: number | null;
+  error_message?: string | null;
 }
 
 export interface SkillRepo {
@@ -96,12 +97,26 @@ export interface SyncResult {
   target_path: string;
 }
 
+export interface UpdateTargetResult {
+  tool: string;
+  /** symlink / junction / copy / skip */
+  mode: string;
+  /** ok / error / skipped */
+  status: string;
+  target_path: string;
+  synced_at: number | null;
+  /** Failure reason; skip reason when skipped. */
+  error: string | null;
+}
+
 export interface UpdateResult {
   skill_id: string;
   name: string;
   content_hash: string | null;
   source_revision: string | null;
   updated_targets: string[];
+  content_changed: boolean;
+  targets: UpdateTargetResult[];
 }
 
 export interface UpdateAllError {

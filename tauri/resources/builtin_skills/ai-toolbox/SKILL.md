@@ -50,6 +50,7 @@ aitoolbox cli list --json
 - 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由）；`aitoolbox channel list|get|create|update|delete|fetch-models|detect-endpoints|test|usage-templates|quotas|usage-config|refresh-usage|detect-usage` 管理 OpenAI/Anthropic/Gemini 自定义上游及其用量/额度查询；`create` / `update` 支持 `--tag <tag>`（可重复）、`--clear-tags` 与 `--json-body` 的 `tags` 字符串数组，`--json-body` 还支持 `endpoints`（按协议覆盖 baseUrl/path）与 `modelProtocols`（按模型收窄可用协议），`detect-endpoints` 用已存凭据只读探测每种协议是否可用。用量查询：`usage-templates` / `quotas` / `refresh-usage` / `detect-usage` 是 L0（只读或仅刷新本机额度缓存，只用已存凭据，不写配置），`usage-config <id>` 是 L1 局部更新用量查询配置（`***` 不得回写）。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 模型目录：`aitoolbox catalog status|sync`。`status`（L0）查看当前 `models.dev` 动态目录的来源（`cache` / `bundled`）、更新时间与供应商/模型规模；`sync`（L1）同步最新 `models.dev` 动态目录并热刷新预设索引。该目录与全局 `model_pricing` 解耦，不会覆盖 L1 精校预设或价格表；导入供应商/拉取模型时仍自动按模型 ID 补齐能力预设。
+- Skills：`aitoolbox skills list`（L0）查看已托管 Skill、来源与各工具目标状态；`aitoolbox skills update <id>`（L1）从源更新单个 Skill 并同步受影响工具，返回 `content_changed` 与每目标 `targets[]`。部分目标失败时退出码 5、`error.code=skill_sync_failed`，完整结果在 `error.details`；按 `targets[].error` 修复后重跑同一条命令即可自动重试失败目标。
 - 人设：`aitoolbox persona list|get|create|update|delete|use|mode|enable|disable|settings|import|push|targets` 管理系统提示词。`persona use <id>` 切换激活人设并默认打开引擎（`--no-enable` 只切换）；`persona delete` 是 L2；`persona push <id> --cli <key>` 把正文写入各 CLI 的提示词方案。完整参数见 `references/control-cli.md` §2.10。
 - 设置：`aitoolbox settings` 读取/局部更新应用设置（GET 会把 WebDAV/S3 凭据与 URL userinfo 遮成 `***`），`aitoolbox privacy settings` 读取/局部更新网关数据脱敏配置；写操作均为 L1，未知顶层字段、类型错误或空对象返回 400。
 - Docker / Headless 部署中，以上命令在容器内执行：`docker exec ai-toolbox aitoolbox <command> ...`；审批策略由 `AI_TOOLBOX_CONTROL_API_MODE` 控制，默认 `read_only`（写操作返回 `read_only`、退出码 4），可设为 `web_approve`（写操作在面板审批）或 `auto_approve`（仅限可信环境）。
@@ -77,7 +78,7 @@ aitoolbox cli list --json
 | Coding CLI 配置管理 | 统一管理 16 个内置 Coding CLI 与动态插件 Agent 的供应商、模型、官方账号、全局提示词、插件和根目录 | 左侧对应 CLI 的 Tab，或 `aitoolbox` |
 | Proxy Gateway | 在本机启动多协议代理网关，接管 Claude Code / Claude Desktop / Codex / Grok / Kimi / Gemini CLI / OpenCode / WorkBuddy / CodeBuddy 等客户端，做协议转换、故障切换、请求日志和用量统计 | `Gateway` Tab，或 `aitoolbox gateway` |
 | 数据脱敏 | 在请求发往上游前把密钥、个人信息和自定义词替换为确定性占位符，响应再还原；支持内置规则、字面量/正则/前缀规则、脱敏词、本地模型、插件模型、Provider 跳过与 `route_to` | `Gateway` → 设置 → 数据脱敏，或 `aitoolbox privacy settings` |
-| Skills 中央仓库 | 从 Git 仓库或本地目录安装 Skill，保存在中央仓库，再按工具同步；支持 Universal 公共目录、自动发现、分组、标签和批量操作 | `Skills` Tab |
+| Skills 中央仓库 | 从 Git 仓库或本地目录安装 Skill，保存在中央仓库，再按工具同步；支持 Universal 公共目录、自动发现、分组、标签和批量操作；可用 `aitoolbox skills list` / `aitoolbox skills update <id>` 查询与单条更新 | `Skills` Tab，或 `aitoolbox skills` |
 | MCP 管理 | 集中维护 MCP Server，导入导出、分组、收藏，并同步到多个支持 MCP 的工具 | `MCP` Tab |
 | 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录；插件 Agent（`agent:<id>`）通过 `magpie.agent` 的 `sessions` 提供只读浏览，动态 CLI 会出现在筛选列表 | 各 CLI Tab 的会话区或 `Session` 入口 |
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
@@ -220,6 +221,14 @@ Anthropic 风格客户端使用 `http://127.0.0.1:37123/v1/messages`；OpenAI �
 - 分组、备注、标签是 AI Toolbox 内部元数据，不写入 `SKILL.md`，也不触发工具同步。
 - 内置技能 `ai-toolbox` 随应用发布，不可删除、不可编辑，但可以自由取消 Universal 或任意工具的同步。
 - Docker / Headless 构建或设置了 `AI_TOOLBOX_DATA_DIR` 的隔离数据目录不会自动把内置 Skill 写入宿主机 `~/.agents/skills`，它只落在数据目录内的 Skills 中央仓库（容器默认 `/data/skills/ai-toolbox`）；需要时可手动勾选同步目标或作为 SSH 同步源。
+- 用 `aitoolbox` 查看与更新单个 Skill：
+
+```bash
+aitoolbox skills list --json
+aitoolbox skills update <id> --json
+```
+
+- 部分失败排查：`skills update` 退出码 5 且 `--json` 的 `error.code` 为 `skill_sync_failed` 时，中央仓库内容已经刷新；`error.message` 列出失败的工具与原因，`error.details.targets[]` 给出每个目标的 `mode` / `status` / `target_path` / `error`。修复对应工具目录或权限后重跑同一条命令即可——即使 `content_changed=false`，之前 `status="error"` 的目标也会被重试并在成功后清除错误；`status="skipped"`（如工具未安装）不是失败。
 
 ### 3.5 MCP 管理
 
@@ -394,7 +403,7 @@ Arch Linux 上可用 `debtap` 把发布页提供的 `.deb` 转换为 Arch 可安
 - `command not found`：`aitoolbox` 未安装或 PATH 未刷新；`unknown subcommand` / 参数与文档不一致：旧二进制，重新安装后重跑 `aitoolbox status --json`。
 - `aitoolbox status` 退出码 `3`：应用未启动、控制面关闭或发现文件失效。先在设置里确认「启用本地控制 API」为开，再看 `url` 是否非空。
 - 退出码 `4` 按 `--json` 的 `error.code` 处理：`approval_denied` / `approval_timeout` 等待用户，`request_timeout` 把 `--timeout` 调到 `approvalTimeoutSecs` 以上再试，`read_only` 请用户改授权模式，`unsupported` 换能力；**统一不要重试轰炸**。
-- 退出码 `5`：看 `error.code`（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`），修正目标后重试一次。
+- 退出码 `5`：看 `error.code`（`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`），修正目标后重试一次；`skill_sync_failed` 看 `error.details.targets[]` 修复目标后重跑会只重试失败目标。
 - 出现 `Host` / `Origin` 403 是安全防护，不要尝试伪造请求头；用 `aitoolbox` 或本机工具访问。
 - 发现文件路径以设置页显示为准；不要 `cat` 它，也不要把内容粘到聊天里。只有 §3.9 的受限降级才在内存中读取 `url`/`token`，且不回显。
 - Docker / Headless 部署：宿主机上 `aitoolbox status` 退出码 `3` 时，改用 `docker exec ai-toolbox aitoolbox status --json`（容器内发现文件为 `/data/home/.ai-toolbox/control.json`）；写操作返回 `read_only`（退出码 4）是 `AI_TOOLBOX_CONTROL_API_MODE=read_only` 的预期行为，可改 `web_approve`（在面板审批）或 `auto_approve`（仅限可信环境）。容器启动、端口、健康检查与 Fail-Closed 401/403 排障见 `references/docker.md`。

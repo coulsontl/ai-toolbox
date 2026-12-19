@@ -10,7 +10,8 @@ use super::discovery;
 use super::error::{ApiError, ApiResult};
 use super::redact::{merge_patch_preserving_secrets, redact_value};
 use super::{
-    routes_catalog, routes_cli, routes_gateway, routes_plugins, routes_settings, ServerContext,
+    routes_catalog, routes_cli, routes_gateway, routes_plugins, routes_settings, routes_skills,
+    ServerContext,
 };
 
 pub async fn dispatch(
@@ -36,6 +37,7 @@ pub async fn dispatch(
             routes_settings::dispatch_privacy(context, method, &segments[1..], body).await
         }
         "catalog" => routes_catalog::dispatch(context, method, &segments[1..], body).await,
+        "skills" => routes_skills::dispatch(context, method, &segments[1..], body).await,
         _ => Err(ApiError::not_found(format!(
             "Unknown control API path '/{}'",
             segments.join("/")

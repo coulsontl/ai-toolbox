@@ -454,30 +454,46 @@ skills-git-cache/
    - 更新 source_revision（Git 类型）
    - 更新 updated_at 时间戳
 
-8. **重新同步 copy 类型的目标**
-   - 遍历 sync_details 中所有目标
-   - 跳过未安装的工具
-   - 对于 mode=copy 或 `builtin_tool_forces_skill_copy` 命中的目标：
-     - 重新执行 copy 操作
-     - 更新 synced_at 时间戳
-   - symlink/junction 自动指向新内容，无需处理
+8. **重新同步目标（共享 `resync_targets_after_update`）**
+   - 抽取共享 helper `resync_targets_after_update(state, skill_id, record, central_path, now, only_errored)`，返回 `(updated_targets, targets: Vec<UpdateTargetResultDto>)`。
+   - 遍历 `skill_store::get_skill_targets` 的每个目标：
+     - `only_errored=true`（仅用于中央内容未变分支）：`status != "error"` 的健康目标直接按库记录生成 DTO（不改盘、不改库、不写入 `updated_targets`）；仅 retry `status="error"` 目标。
+     - 未知工具 → `status="skipped"`，`error=Some("unknown tool")`（不改库）。
+     - 内置工具未安装 → `status="skipped"`，`error=Some("tool is not installed")`（不改库）。
+     - 解析工具 skills 路径失败 → `status="skipped"`，`error=Some(<原因>)`。
+     - 目标路径变化（`target_path_changed`）→ `sync_skill_to_target` 后 best-effort `remove_skill_target_checked` 清理旧路径（清理失败只 `log::warn`）。
+     - `force_copy`（`mode=="copy"` / `builtin_tool_forces_skill_copy` / 自定义工具 `force_copy`）→ `sync_copy_target_path` 重新复制。
+     - `status=="error"` → 重试 `sync_skill_to_target`。
+     - 其它健康 symlink / junction / overlap-skip 目标 → 不动磁盘，报 `status="ok"` 并保留原 `mode` / `target_path` / `synced_at`。
+     - 单目标失败不中断后续目标：写回 `sync_details` 的 `status="error"`（保留原 `target_path` / `mode` / 旧 `synced_at`，`error_message=Some(err)`），结果 `targets` 记录 `status="error"`，继续处理其余目标。
+     - 成功写回 `sync_details` 的 `status="ok"` / `synced_at=Some(now)` / `error_message=None`，tool 加入 `updated_targets`（去重）并在 `targets` 记录 `status="ok"`。
+   - `management_enabled=false` 时只刷新中央仓库内容，`targets` 与 `updated_targets` 均为空。
+   - 内容哈希一致（未 swap）时 `content_changed=false`：刷新 DB 行后，禁用则返回空 `targets`；启用则调用 helper 且 `only_errored=true`（健康目标不动，仅重试此前失败目标）。内容变化完成 swap 后 `content_changed=true`：禁用返回空 `targets`；启用调用 helper 且 `only_errored=false`。
 
 9. **返回 UpdateResult**
    - skill_id: 技能 ID
    - name: 技能名称
    - content_hash: 新哈希
-   - source_revision: 新版本号
-   - updated_targets: 重新同步的工具列表
+   - source_revision: 新版本号（所有分支统一为 `new_revision.or(record.source_revision)`）
+   - updated_targets: 本次实际写盘的工具列表
+   - content_changed: 中央仓库内容是否真正变化
+   - targets: `Vec<UpdateTargetResultDto>`（`tool` / `mode` / `status` / `target_path` / `synced_at` / `error`；`status` 为 `ok` / `error` / `skipped`）
+   - 对应 `UpdateResultDto` 字段一致；`SkillTargetDto` 新增可选 `error_message`（`skip_serializing_if = "Option::is_none"`）。
 
 ### 4.6.1 一键更新全部与定时自动更新
 
-为了复用单 skill 更新链路，`skills_update_managed` 的函数体被抽成内部函数 `update_managed_skill_internal(app, state, skill_id)`（含 `source_type=="central"` 分支），命令本身只做薄包装 + emit `skills-changed`。
+单 skill 更新链路拆成三层（含 `source_type=="central"` 与 `builtin` 分支）：
+
+- `update_managed_skill_detailed(app, state, skill_id) -> Result<UpdateResultDto, String>`：真正的更新实现。仅源拉取/中央替换等源侧失败返回 `Err`；目标局部失败作为 `Ok(UpdateResultDto)` 中的 `targets[].status="error"` 返回。`central` 来源刷新哈希得到 `content_changed`，逐个写入 `skill.enabled_tools`：`TOOL_NOT_INSTALLED|...` 记为 `skipped`（不写 `sync_details`），其它失败写 `sync_details` `status="error"` 并继续；`management_enabled=false` 直接返回空 `targets`。`builtin` 来源调用 `ensure_builtin_skills_detailed`：返回准确的 `content_changed`（`files_were_stale`）、`updated_targets` 与 `targets`；内嵌文件过期时全量重同步 enabled 工具；文件未变但任一 enabled 目标 `status=="error"` 时只重试 error 目标，健康目标按既有 `sync_details` 填入 `targets` 不重复写盘；成功/失败写回 `sync_details`（`TOOL_NOT_INSTALLED|...` 仅在 `targets` 中报 `status="skipped"`，不改写 `sync_details`；真实错误记 `status="error"` 并保留旧 target 字段），不吞错、不盲目把 `updated_targets` 设为整个 `enabled_tools`；首次安装 `shared_agents` 直接调用 `sync_skill_to_tool_record(..., overwrite=false, ...)`，遇到外部同名目录直接返回 `Err` 且不写 `sync_details`/`enabled_tools`。
+- `update_managed_skill_and_notify(app, state, skill_id)`：调用 detailed，只要得到 `Ok`（即使存在失败目标）就 emit `skills-changed`（WSL/SSH 同步消费），然后返回结果；控制面 `POST /v1/skills/:id/update` 走这条路径。
+- `update_managed_skill_internal(app, state, skill_id)`：调用 detailed；若 `targets` 中存在 `status=="error"` 则返回 `Err(format_skill_sync_failure_message(&result))`（消息包含 Skill 名、`content_hash`、失败数量和每个 `tool: error`），保持一键更新与自动发现对单 skill 失败的既有契约。`format_skill_sync_failure_message` 为 `pub(crate)`，控制面 500 `skill_sync_failed` 复用它。
+- `skills_update_managed` Tauri 命令：调用 `update_managed_skill_and_notify`，随后若存在 error 目标仍返回 `Err`（保持桌面端既有契约）。
 
 **一键更新全部：** `skills_update_all` / 内部共享 `update_all_skills_internal(app, state, emit_progress)`。
 
 - 遍历 `skill_store::get_managed_skills` 全部记录（含 `management_enabled=false`；禁用项 enabled_tools 为空，更新只刷新中央仓库内容、不重同步工具，安全）。
 - 逐个调用 `update_managed_skill_internal`，**顺序串行**执行（复用 git_fetcher 全局锁的串行语义，避免并发拉取同一 repo 缓存）。
-- 单个 skill 失败仅记入 `errors`，不中断其余；结束后 emit 一次 `skills-changed` 供 WSL/SSH 后续链路消费。
+- 单个 skill 因目标失败（`status=="error"`）返回 `Err` 时按失败记入 `errors`，不中断其余；结束后 emit 一次 `skills-changed` 供 WSL/SSH 后续链路消费。失败目标已写回 `sync_details`，下次更新（即使内容未变）会自动重试并在成功后恢复 `status="ok"`。
 - 返回 `UpdateAllResultDto { total, updated, errors }`。
 - **进度事件：** 手动触发（`skills_update_all` 命令）传 `emit_progress=true`，循环开始前及每个 skill 更新前 emit `skills-update-progress`（payload `SkillsUpdateProgress { current, total, skill_id, name, message }`），前端监听该事件在独立进度弹窗里展示「正在更新：xxx (3/10)」+ 进度条。定时任务传 `false`，不 emit，保持静默。
 

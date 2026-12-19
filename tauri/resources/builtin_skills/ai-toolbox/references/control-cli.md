@@ -485,6 +485,19 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 - 运行时路径：`aitoolbox plugin settings --node-path <PATH>` 设置 Node.js，`--clear-node-path` 清除并回退自动探测；保存前可先用 `reader runtime-probe node --path <PATH>` 验证可执行文件。`readerRuntimes` 还接受 `bun` / `binary` 键（为将来保留），但当前只有 `node` 参与 reader 运行时解析；`binary` reader 直接执行包内 entry。
 - Reader 限额与超时用 `plugin settings --reader-max-file-mb` / `--reader-job-timeout-secs` / `--reader-idle-timeout-secs` 设置（见 `plugin settings` 一节）。超过单文件上限时 `read` 返回 `resource_limit`；`0` 表示不限制，但 idle 超时始终保留。
 
+### 2.15 Skills（`skills`）
+
+```bash
+aitoolbox skills list
+aitoolbox skills update <id>
+```
+
+- `skills list`（L0 只读，`GET /v1/skills`）返回所有已托管 Skill 的元数据数组（`ManagedSkillDto`）：`id`、`name`、`source_type`、`source_ref`、`central_path`、`management_enabled`、`enabled_tools`、`source_health`、`content_hash` 与按工具列出的 `targets`（每项含 `tool`、`mode`、`status`、`target_path`、`synced_at`，失败或跳过时可能带 `error_message`）。人类输出每行 `<id>  <name>  source=<type>  tools=<list|->`，管理被禁用时追加 `[disabled]`，来源健康度非 `ok` 时追加 `health=<source_health>`。
+- `skills update <id>`（L1，`skill.update`，`POST /v1/skills/:id/update`）从源重新拉取并刷新中央仓库内容，并按工具重新同步受影响的目标；`local` / `git` / `central` / `builtin` 四类来源可更新，其它来源在授权前返回 400 `unsupported`。请求体必须是 `{}` 或空/`null`，出现任何顶层字段在授权前返回 400；`<id>` 为空或仅空白时在本地报用法错误（退出码 2）。`--timeout` 对 `update` 至少按 600 秒执行（覆盖 git 拉取与桌面授权等待）。
+- 返回 `UpdateResultDto`：`skill_id`、`name`、`content_hash`、`source_revision`、`updated_targets`、`content_changed`（中央仓库内容是否真正变化），以及 `targets[]`（每项 `{ tool, mode, status, target_path, synced_at, error }`，`status` 为 `ok` / `error` / `skipped`）。人类输出打印 `skill` / `name` / `hash`、存在时的 `revision`、`changed` 与逐行 `tool  mode  status  target_path  [error]`。
+- 单目标失败不会中止其余目标：中央内容已刷新但至少一个目标 `status="error"` 时，HTTP 返回 500 `skill_sync_failed`（CLI 退出码 5），`error.message` 汇总 Skill 名称、`content_hash`、失败数量与每个 `tool: error`，完整结果放在 `error.details`；失败目标已写回 `sync_details` 的 `status="error"` 并保留原 `target_path` / `mode` / `synced_at`。修复工具目录或权限后重跑同一条 `skills update <id>` 即可：即使中央内容未变，之前 `status="error"` 的目标也会自动重试并在成功后清除错误。内置工具未安装属于 `status="skipped"`（`error` 为 `tool is not installed`），不算失败、不会返回 500。`management_enabled=false` 的 Skill 只刷新中央仓库内容，不同步任何工具（`targets` 为空）。
+- 命令名也接受单数别名 `skill`；文档与脚本统一写 `skills`。
+
 ## 3. `cliKey`、来源类型与能力矩阵
 
 `aitoolbox cli list --json` 是能力的唯一权威来源；下表是 16 个内置 CLI 的当前矩阵，避免直接调用不支持的能力。
@@ -535,13 +548,13 @@ aitoolbox reader runtime-probe <node|bun> [--path <PATH>]
 | `read_only` | 控制面处于只读模式 | 停止写操作；请用户在设置里切换授权模式 |
 | `unsupported` | 该 CLI/能力不存在（如 WorkBuddy 的 `config`） | 换 CLI 或换能力；不要重试、不要尝试改数据库 |
 
-退出码 `5` 的常见 code：`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`。这些可以修正参数/目标后重试一次。
+退出码 `5` 的常见 code：`bad_request`、`not_found`、`conflict`、`method_not_allowed`、`internal_error`、`skill_sync_failed`。`skill_sync_failed` 表示 Skill 内容已刷新但部分工具目标同步失败：按 `error.message` / `error.details.targets[]` 修复对应工具目录或权限后重试一次（重跑会只重试失败目标）。其它 code 可以修正参数/目标后重试一次。
 
 授权请求会显示在桌面模态框：
 
-- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表。
+- L1（可逆写法）：新增/修改供应商、模型、配置、提示词、应用配置、切换网关主 Provider、调整插件/中间件执行顺序、刷新插件 Provider 模型列表、同步插件工具 MCP server、创建/更新/启停/导入模型路由、设置模型路由 target 条件、修改模型路由全局策略、创建/更新自定义渠道、修改自定义渠道用量查询配置（`channel usage-config`）、修改插件渠道标签、创建/更新/导入/重排人设、推送人设到 CLI、保存人设设置、探测数据源读取器、修改插件定时任务的启用状态/排期/超时、立即运行或停止插件任务、切换插件 API 密钥验证开关、修改插件网关非本机访问与来源 IP 白名单（全局或单密钥）、创建/更新/启停插件 API 密钥、修改应用设置、修改网关设置、修改数据脱敏设置、新增/修改全局模型定价、同步官方定价列表、更新单个已托管 Skill（`skill.update`）。
 - L2（高风险）：删除供应商、停止网关、接管/恢复 CLI、卸载插件、远程安装插件、插件更新（会下载并执行新版本插件代码）、删除模型路由、删除自定义渠道、删除人设、轮换插件 API 密钥、删除插件 API 密钥、删除全局模型定价。
-- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`POST /v1/plugins/personas/preview`。
+- L0（只读）：所有 `list` / `get`、插件诊断、`plugin tasks list` / `plugin tasks get` / `plugin tasks runs`、`plugin api-keys list` / `plugin api-keys get` / `plugin api-keys usage`、`reader list` / `reader runtime-probe`、`route settings` 不带修改参数、`channel fetch-models` / `channel detect-endpoints` / `channel test` / `channel usage-templates` / `channel quotas` / `channel refresh-usage` / `channel detect-usage`（只使用已存凭据发起网络探测并更新本机额度缓存，不写配置）、`persona targets`、`persona settings` 不带修改参数、`pricing list` / `pricing resolve`、`skills list`、`POST /v1/plugins/personas/preview`。
 - `read_only` 模式下所有写操作直接返回 403；停止控制面或切到 `read_only` 时挂起弹窗会立即过期，CLI 得到退出码 4。
 - 不要尝试通过直接改 SQLite、CLI 配置文件或调用内部 IPC 来绕过授权。`control.json` 只在 §1.1 的降级场景中于内存内读取 `url`/`token`，不写回、不回显。授权是用户对信任边界的决定。
 
@@ -585,6 +598,8 @@ GET    /v1/privacy/settings
 PUT    /v1/privacy/settings
 GET    /v1/catalog/status
 POST   /v1/catalog/sync
+GET    /v1/skills
+POST   /v1/skills/:id/update
 GET    /v1/plugins/providers
 GET    /v1/plugins/test-runs?kind=...&target=...&model=...&success=...&limit=...
 GET    /v1/plugins/providers/:provider/options

@@ -7,8 +7,8 @@ use crate::host::{AppHandle, Emitter, Runtime, State};
 
 use super::adapter::parse_sync_details;
 use super::builtin::{
-    ensure_builtin_skills, guard_builtin_delete, guard_builtin_disable,
-    guard_builtin_metadata_edit, is_builtin_skill,
+    ensure_builtin_skills, ensure_builtin_skills_detailed, guard_builtin_delete,
+    guard_builtin_disable, guard_builtin_metadata_edit, is_builtin_skill,
 };
 use super::cache_cleanup::{
     cleanup_git_cache_dirs, get_git_cache_cleanup_days, get_git_cache_ttl_secs,
@@ -50,7 +50,7 @@ use super::types::{
     SkillGroupRecord, SkillInventoryGroupJson, SkillInventoryJson, SkillInventoryPreviewDto,
     SkillInventorySkillJson, SkillRepo, SkillRepoDto, SkillTarget, SkillTargetDto,
     SkillsUpdateProgress, SyncResultDto, ToolInfoDto, ToolStatusDto, UpdateAllErrorDto,
-    UpdateAllResultDto, UpdateResultDto,
+    UpdateAllResultDto, UpdateResultDto, UpdateTargetResultDto,
 };
 use crate::coding::runtime_location;
 use crate::http_client;
@@ -716,16 +716,17 @@ async fn refresh_central_skill_hash_if_needed(
     state: &SqliteDbState,
     skill: &mut Skill,
     source_path: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if skill.source_type != "central" {
-        return Ok(());
+        return Ok(false);
     }
     let hash = hash_dir(source_path).map_err(|e| format_error(e))?;
     if skill.content_hash.as_deref() != Some(hash.as_str()) {
         skill_store::update_skill_content_hash(state, &skill.id, Some(hash.clone())).await?;
         skill.content_hash = Some(hash);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn safe_source_delete_allowed(source_path: &Path, central_dir: &Path) -> bool {
@@ -1169,6 +1170,7 @@ pub async fn skills_get_managed_skills(
                 status: t.status,
                 target_path: t.target_path,
                 synced_at: t.synced_at,
+                error_message: t.error_message,
             })
             .collect();
 
@@ -1956,26 +1958,45 @@ pub async fn skills_unsync_from_tool<R: Runtime>(
 
 // --- Update/Delete Skills ---
 
-/// Update a single managed skill from its source (shared by single update,
-/// bulk update and the auto-discover pass).
-pub(crate) async fn update_managed_skill_internal(
+/// Build the human-readable failure message for a single-Skill update that
+/// refreshed the Skill content but failed on one or more tool targets.
+pub(crate) fn format_skill_sync_failure_message(result: &UpdateResultDto) -> String {
+    let failures: Vec<String> = result
+        .targets
+        .iter()
+        .filter(|target| target.status == "error")
+        .map(|target| {
+            format!(
+                "{}: {}",
+                target.tool,
+                target.error.as_deref().unwrap_or("unknown error")
+            )
+        })
+        .collect();
+    format!(
+        "Skill '{}' was updated (content_hash: {}), but {} target(s) failed to sync:\n- {}",
+        result.name,
+        result.content_hash.as_deref().unwrap_or("none"),
+        failures.len(),
+        failures.join("\n- ")
+    )
+}
+
+/// Update a single managed skill from its source, reporting per-target
+/// outcomes without turning partial target failures into an `Err`.
+///
+/// Only source-side failures (fetch, central replace, source path missing)
+/// return `Err`. A target that could not be synced is reported in
+/// `targets` with `status = "error"` (and written back to `sync_details`),
+/// while the remaining targets still get processed.
+pub(crate) async fn update_managed_skill_detailed(
     app: &crate::host::AppHandle<impl Runtime>,
     state: &SqliteDbState,
     skill_id: &str,
 ) -> Result<UpdateResultDto, String> {
     if let Some(mut skill) = skill_store::get_skill_by_id(state, skill_id).await? {
         if is_builtin_skill(&skill) {
-            ensure_builtin_skills(state).await?;
-            let refreshed = skill_store::get_skill_by_id(state, skill_id)
-                .await?
-                .ok_or_else(|| format!("Skill not found: {}", skill_id))?;
-            return Ok(UpdateResultDto {
-                skill_id: refreshed.id,
-                name: refreshed.name,
-                content_hash: refreshed.content_hash,
-                source_revision: refreshed.source_revision,
-                updated_targets: refreshed.enabled_tools,
-            });
+            return ensure_builtin_skills_detailed(state).await;
         }
         if skill.source_type == "central" {
             let source_path = resolve_skill_source_path(app, state, &skill).await?;
@@ -1985,13 +2006,26 @@ pub(crate) async fn update_managed_skill_internal(
                     source_path.display()
                 ));
             }
-            refresh_central_skill_hash_if_needed(state, &mut skill, &source_path).await?;
+            let content_changed =
+                refresh_central_skill_hash_if_needed(state, &mut skill, &source_path).await?;
+
+            if !skill.management_enabled {
+                return Ok(UpdateResultDto {
+                    skill_id: skill.id,
+                    name: skill.name,
+                    content_hash: skill.content_hash,
+                    source_revision: skill.source_revision,
+                    updated_targets: Vec::new(),
+                    content_changed,
+                    targets: Vec::new(),
+                });
+            }
 
             let custom_tools = skill_store::get_custom_tools(state)
                 .await
                 .unwrap_or_default();
             let mut updated_targets = Vec::new();
-            let mut sync_errors = Vec::new();
+            let mut targets = Vec::new();
             for tool in skill.enabled_tools.clone() {
                 match sync_skill_to_tool_record(
                     state,
@@ -2003,15 +2037,75 @@ pub(crate) async fn update_managed_skill_internal(
                 )
                 .await
                 {
-                    Ok(_) => updated_targets.push(tool),
-                    Err(error) => sync_errors.push(format!("{}: {}", tool, error)),
+                    Ok(result) => {
+                        let persisted = skill_store::get_skill_target(state, &skill.id, &tool)
+                            .await
+                            .ok()
+                            .flatten();
+                        let (mode, target_path, synced_at) = match persisted {
+                            Some(target) => (target.mode, target.target_path, target.synced_at),
+                            None => (result.mode_used, result.target_path, Some(now_ms())),
+                        };
+                        if !updated_targets.iter().any(|existing| existing == &tool) {
+                            updated_targets.push(tool.clone());
+                        }
+                        targets.push(UpdateTargetResultDto {
+                            tool,
+                            mode,
+                            status: "ok".to_string(),
+                            target_path,
+                            synced_at,
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        let existing = skill_store::get_skill_target(state, &skill.id, &tool)
+                            .await
+                            .ok()
+                            .flatten();
+                        if error.starts_with("TOOL_NOT_INSTALLED|") {
+                            let (mode, target_path, synced_at) = match existing {
+                                Some(target) => {
+                                    (target.mode, target.target_path, target.synced_at)
+                                }
+                                None => ("symlink".to_string(), String::new(), None),
+                            };
+                            targets.push(UpdateTargetResultDto {
+                                tool,
+                                mode,
+                                status: "skipped".to_string(),
+                                target_path,
+                                synced_at,
+                                // Report the user-facing reason, not the internal
+                                // `TOOL_NOT_INSTALLED|key|path` sentinel.
+                                error: Some("tool is not installed".to_string()),
+                            });
+                            continue;
+                        }
+
+                        let (mode, target_path, synced_at) = match existing {
+                            Some(target) => (target.mode, target.target_path, target.synced_at),
+                            None => ("symlink".to_string(), String::new(), None),
+                        };
+                        let record = SkillTarget {
+                            tool: tool.clone(),
+                            target_path: target_path.clone(),
+                            mode: mode.clone(),
+                            status: "error".to_string(),
+                            synced_at,
+                            error_message: Some(error.clone()),
+                        };
+                        let _ = skill_store::upsert_skill_target(state, &skill.id, &record).await;
+                        targets.push(UpdateTargetResultDto {
+                            tool,
+                            mode,
+                            status: "error".to_string(),
+                            target_path,
+                            synced_at,
+                            error: Some(error),
+                        });
+                    }
                 }
-            }
-            if !sync_errors.is_empty() {
-                return Err(format!(
-                    "Central Skill content was refreshed, but some tool targets failed to sync:\n- {}",
-                    sync_errors.join("\n- ")
-                ));
             }
 
             return Ok(UpdateResultDto {
@@ -2020,6 +2114,8 @@ pub(crate) async fn update_managed_skill_internal(
                 content_hash: skill.content_hash,
                 source_revision: skill.source_revision,
                 updated_targets,
+                content_changed,
+                targets,
             });
         }
     }
@@ -2034,7 +2130,37 @@ pub(crate) async fn update_managed_skill_internal(
         content_hash: res.content_hash,
         source_revision: res.source_revision,
         updated_targets: res.updated_targets,
+        content_changed: res.content_changed,
+        targets: res.targets,
     })
+}
+
+/// Single-Skill update entry for the control plane / CLI: always emit
+/// `skills-changed` after a successful update (even when some targets failed,
+/// because the Skill content and the remaining targets did change).
+pub(crate) async fn update_managed_skill_and_notify(
+    app: &crate::host::AppHandle<impl Runtime>,
+    state: &SqliteDbState,
+    skill_id: &str,
+) -> Result<UpdateResultDto, String> {
+    let result = update_managed_skill_detailed(app, state, skill_id).await?;
+    let _ = app.emit("skills-changed", "window");
+    Ok(result)
+}
+
+/// Update a single managed skill from its source (shared by single update,
+/// bulk update and the auto-discover pass). Keeps the desktop contract where
+/// any failed target turns the call into an `Err`.
+pub(crate) async fn update_managed_skill_internal(
+    app: &crate::host::AppHandle<impl Runtime>,
+    state: &SqliteDbState,
+    skill_id: &str,
+) -> Result<UpdateResultDto, String> {
+    let result = update_managed_skill_detailed(app, state, skill_id).await?;
+    if result.targets.iter().any(|target| target.status == "error") {
+        return Err(format_skill_sync_failure_message(&result));
+    }
+    Ok(result)
 }
 
 #[ai_toolbox_rpc_macros::command]
@@ -2044,11 +2170,10 @@ pub async fn skills_update_managed(
     state: State<'_, SqliteDbState>,
     skillId: String,
 ) -> Result<UpdateResultDto, String> {
-    let res = update_managed_skill_internal(&app, state.inner(), &skillId).await?;
-
-    // Emit skills-changed for WSL sync
-    let _ = app.emit("skills-changed", "window");
-
+    let res = update_managed_skill_and_notify(&app, state.inner(), &skillId).await?;
+    if res.targets.iter().any(|target| target.status == "error") {
+        return Err(format_skill_sync_failure_message(&res));
+    }
     Ok(res)
 }
 

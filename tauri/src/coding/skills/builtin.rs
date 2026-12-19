@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::adapter::{get_sync_detail, parse_sync_details};
 use super::central_repo::{
     ensure_central_repo, resolve_central_repo_path_without_app, to_relative_central_path,
 };
@@ -10,7 +11,9 @@ use super::commands::sync_skill_to_tool_record;
 use super::skill_store;
 use super::sync_engine::remove_path;
 use super::tool_adapters::{resolve_runtime_skills_path_with_state_async, runtime_adapter_by_key};
-use super::types::{now_ms, Skill};
+use super::types::{
+    now_ms, CustomTool, Skill, SkillTarget, UpdateResultDto, UpdateTargetResultDto,
+};
 use crate::SqliteDbState;
 
 pub const BUILTIN_AI_TOOLBOX_SKILL_ID: &str = "builtin:ai-toolbox";
@@ -242,37 +245,210 @@ fn new_builtin_skill(central_path: String, content_hash: String) -> Skill {
     }
 }
 
-async fn resync_enabled_builtin_tools(db: &SqliteDbState, skill: &Skill, source_path: &Path) {
-    if skill.enabled_tools.is_empty() {
-        return;
+/// Outcome of one `ensure_builtin_skills_internal` pass. Carries enough detail
+/// for the single-Skill update path without turning the routine startup call
+/// into an error source: target failures are reported in `targets` (and written
+/// back to `sync_details`) instead of aborting the pass.
+#[derive(Debug, Default)]
+struct BuiltinEnsureOutcome {
+    content_changed: bool,
+    updated_targets: Vec<String>,
+    targets: Vec<UpdateTargetResultDto>,
+}
+
+/// Extract the candidate target path from a `TOOL_NOT_INSTALLED|key|skills_dir`
+/// error. Used only to give the recorded skipped target a useful path.
+fn target_path_from_not_installed_error(error: &str, skill_name: &str) -> String {
+    let mut parts = error.splitn(3, '|');
+    let _prefix = parts.next();
+    let _tool = parts.next();
+    match parts.next() {
+        Some(skills_dir) if !skills_dir.is_empty() => {
+            Path::new(skills_dir).join(skill_name).to_string_lossy().to_string()
+        }
+        _ => String::new(),
     }
-    let custom_tools = skill_store::get_custom_tools(db).await.unwrap_or_default();
-    for tool in &skill.enabled_tools {
-        if let Err(error) =
-            sync_skill_to_tool_record(db, skill, tool, source_path, true, &custom_tools).await
-        {
+}
+
+/// Sync one built-in Skill target and record the outcome in `sync_details`.
+///
+/// Success is already persisted by `sync_skill_to_tool_record`. Real failures
+/// are written back as `status = "error"`, preserving the previous target
+/// path/mode and `synced_at` so a later pass can retry and recover.
+/// `TOOL_NOT_INSTALLED|...` is only reported as `skipped` in the returned DTO
+/// and never modifies `sync_details`, matching the update paths in
+/// `installer.rs` and `commands.rs`.
+async fn sync_builtin_tool_detailed(
+    db: &SqliteDbState,
+    skill: &Skill,
+    tool: &str,
+    source_path: &Path,
+    overwrite: bool,
+    custom_tools: &[CustomTool],
+) -> (bool, UpdateTargetResultDto) {
+    match sync_skill_to_tool_record(db, skill, tool, source_path, overwrite, custom_tools).await {
+        Ok(_) => {
+            let persisted = skill_store::get_skill_target(db, &skill.id, tool)
+                .await
+                .ok()
+                .flatten();
+            let (mode, target_path, synced_at) = match persisted {
+                Some(target) => (target.mode, target.target_path, target.synced_at),
+                None => ("symlink".to_string(), String::new(), None),
+            };
+            (
+                true,
+                UpdateTargetResultDto {
+                    tool: tool.to_string(),
+                    mode,
+                    status: "ok".to_string(),
+                    target_path,
+                    synced_at,
+                    error: None,
+                },
+            )
+        }
+        Err(error) => {
+            let skipped = error.starts_with("TOOL_NOT_INSTALLED|");
+            let status = if skipped { "skipped" } else { "error" };
             log::warn!(
                 "Failed to refresh built-in Skill '{}' on tool '{}': {}",
                 skill.name,
                 tool,
                 error
             );
+            let existing = skill_store::get_skill_target(db, &skill.id, tool)
+                .await
+                .ok()
+                .flatten();
+            let (mode, target_path, synced_at) = match existing {
+                Some(target) => (target.mode, target.target_path, target.synced_at),
+                None => (
+                    "symlink".to_string(),
+                    target_path_from_not_installed_error(&error, &skill.name),
+                    None,
+                ),
+            };
+            if !skipped {
+                let record = SkillTarget {
+                    tool: tool.to_string(),
+                    target_path: target_path.clone(),
+                    mode: mode.clone(),
+                    status: "error".to_string(),
+                    synced_at,
+                    error_message: Some(error.clone()),
+                };
+                if let Err(write_error) =
+                    skill_store::upsert_skill_target(db, &skill.id, &record).await
+                {
+                    log::warn!(
+                        "Failed to record built-in Skill '{}' target failure on tool '{}': {}",
+                        skill.name,
+                        tool,
+                        write_error
+                    );
+                }
+            }
+            (
+                false,
+                UpdateTargetResultDto {
+                    tool: tool.to_string(),
+                    mode,
+                    status: status.to_string(),
+                    target_path,
+                    synced_at,
+                    // Report the user-facing reason, not the internal
+                    // `TOOL_NOT_INSTALLED|key|path` sentinel.
+                    error: Some(if skipped {
+                        "tool is not installed".to_string()
+                    } else {
+                        error
+                    }),
+                },
+            )
         }
     }
+}
+
+fn update_target_result_from_record(target: SkillTarget) -> UpdateTargetResultDto {
+    UpdateTargetResultDto {
+        tool: target.tool,
+        mode: target.mode,
+        status: target.status,
+        target_path: target.target_path,
+        synced_at: target.synced_at,
+        error: target.error_message,
+    }
+}
+
+async fn resync_enabled_builtin_tools_detailed(
+    db: &SqliteDbState,
+    skill: &Skill,
+    source_path: &Path,
+    only_errored: bool,
+) -> (Vec<String>, Vec<UpdateTargetResultDto>) {
+    let mut updated_targets = Vec::new();
+    let mut targets = Vec::new();
+    if skill.enabled_tools.is_empty() {
+        return (updated_targets, targets);
+    }
+    let custom_tools = skill_store::get_custom_tools(db).await.unwrap_or_default();
+    for tool in &skill.enabled_tools {
+        if only_errored {
+            if let Some(existing) = get_sync_detail(&skill.sync_details, tool) {
+                if existing.status != "error" {
+                    targets.push(update_target_result_from_record(existing));
+                    continue;
+                }
+            }
+        }
+        let (updated, result) =
+            sync_builtin_tool_detailed(db, skill, tool, source_path, true, &custom_tools).await;
+        if updated && !updated_targets.iter().any(|existing| existing == tool) {
+            updated_targets.push(tool.clone());
+        }
+        targets.push(result);
+    }
+    (updated_targets, targets)
+}
+
+fn existing_builtin_targets(skill: &Skill) -> Vec<UpdateTargetResultDto> {
+    parse_sync_details(skill)
+        .into_iter()
+        .map(update_target_result_from_record)
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override so a test can exercise the default install path
+    /// against an isolated custom tool instead of the host's `~/.agents/skills`.
+    static TEST_DEFAULT_BUILTIN_TOOL_OVERRIDE: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Install the built-in Skill into the Universal (`shared_agents`) directory
 /// the first time it is created. Creating the tool directory is deliberate:
 /// Universal is the cross-tool public directory, and a first-run machine does
 /// not necessarily have `~/.agents` yet. A pre-existing foreign directory is
-/// never overwritten; the Skill simply stays unsynced for the user to decide.
+/// never overwritten; the sync fails with `TARGET_EXISTS|...`, the caller only
+/// logs a warning, and the Skill stays unsynced in the database for the user
+/// to decide.
 async fn install_default_builtin_tool(
     db: &SqliteDbState,
     skill: &Skill,
     source_path: &Path,
-) -> Result<(), String> {
-    let adapter = runtime_adapter_by_key(DEFAULT_BUILTIN_TOOL, &[])
-        .ok_or_else(|| format!("Unknown built-in tool: {}", DEFAULT_BUILTIN_TOOL))?;
+) -> Result<UpdateTargetResultDto, String> {
+    #[cfg(test)]
+    let tool_key = TEST_DEFAULT_BUILTIN_TOOL_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or(DEFAULT_BUILTIN_TOOL);
+    #[cfg(not(test))]
+    let tool_key = DEFAULT_BUILTIN_TOOL;
+
+    let custom_tools = skill_store::get_custom_tools(db).await.unwrap_or_default();
+    let adapter = runtime_adapter_by_key(tool_key, &custom_tools)
+        .ok_or_else(|| format!("Unknown built-in tool: {}", tool_key))?;
     let skills_dir = resolve_runtime_skills_path_with_state_async(db, &adapter)
         .await
         .map_err(|error| error.to_string())?;
@@ -284,24 +460,44 @@ async fn install_default_builtin_tool(
         )
     })?;
 
-    let custom_tools = skill_store::get_custom_tools(db).await.unwrap_or_default();
-    sync_skill_to_tool_record(
+    // Never go through `sync_builtin_tool_detailed` here: a failed first
+    // install (for example an external directory with the same name) must not
+    // write a target row, otherwise `shared_agents` would be added to
+    // `enabled_tools` and a later upgrade would overwrite the external
+    // directory.
+    let synced = sync_skill_to_tool_record(
         db,
         skill,
-        DEFAULT_BUILTIN_TOOL,
+        tool_key,
         source_path,
         false,
         &custom_tools,
     )
-    .await
-    .map(|_| ())
+    .await?;
+
+    let persisted = skill_store::get_skill_target(db, &skill.id, tool_key)
+        .await
+        .ok()
+        .flatten();
+    let (mode, target_path, synced_at) = match persisted {
+        Some(target) => (target.mode, target.target_path, target.synced_at),
+        None => (synced.mode_used, synced.target_path, Some(now_ms())),
+    };
+    Ok(UpdateTargetResultDto {
+        tool: tool_key.to_string(),
+        mode,
+        status: "ok".to_string(),
+        target_path,
+        synced_at,
+        error: None,
+    })
 }
 
 async fn ensure_builtin_skills_internal(
     db: &SqliteDbState,
     install_default_tool: bool,
     resync_tools: bool,
-) -> Result<(), String> {
+) -> Result<BuiltinEnsureOutcome, String> {
     let central_dir = resolve_central_repo_path_without_app(db)?;
     ensure_central_repo(&central_dir).map_err(|error| error.to_string())?;
 
@@ -354,10 +550,35 @@ async fn ensure_builtin_skills_internal(
             skill_store::upsert_skill(db, &skill).await?;
         }
 
-        if files_were_stale && resync_tools {
-            resync_enabled_builtin_tools(db, &skill, &skill_dir).await;
+        let has_errored_target = skill.enabled_tools.iter().any(|tool| {
+            get_sync_detail(&skill.sync_details, tool)
+                .is_some_and(|target| target.status == "error")
+        });
+
+        if resync_tools && (files_were_stale || has_errored_target) {
+            // Stale central files need a full resync; when the content did not
+            // change, only retry targets left in `status = "error"` and report
+            // healthy targets from their recorded `sync_details` without
+            // touching disk again.
+            let only_errored = !files_were_stale;
+            let (updated_targets, targets) =
+                resync_enabled_builtin_tools_detailed(db, &skill, &skill_dir, only_errored)
+                    .await;
+            return Ok(BuiltinEnsureOutcome {
+                content_changed: files_were_stale,
+                updated_targets,
+                targets,
+            });
         }
-        return Ok(());
+        return Ok(BuiltinEnsureOutcome {
+            content_changed: files_were_stale,
+            updated_targets: Vec::new(),
+            targets: if resync_tools {
+                existing_builtin_targets(&skill)
+            } else {
+                Vec::new()
+            },
+        });
     }
 
     // A user-managed Skill with the same name owns the directory name. Never
@@ -370,7 +591,7 @@ async fn ensure_builtin_skills_internal(
             "Skipped creating built-in Skill '{}' because another managed Skill already uses that name",
             BUILTIN_AI_TOOLBOX_SKILL_NAME
         );
-        return Ok(());
+        return Ok(BuiltinEnsureOutcome::default());
     }
 
     if skill_dir.exists() && !builtin_dir_matches(&skill_dir) {
@@ -379,28 +600,51 @@ async fn ensure_builtin_skills_internal(
             BUILTIN_AI_TOOLBOX_SKILL_NAME,
             skill_dir.display()
         );
-        return Ok(());
+        return Ok(BuiltinEnsureOutcome::default());
     }
 
     write_builtin_skill_dir(&skill_dir)?;
     let skill = new_builtin_skill(relative_central_path, embedded_hash);
     skill_store::upsert_skill(db, &skill).await?;
 
+    let mut outcome = BuiltinEnsureOutcome {
+        content_changed: true,
+        updated_targets: Vec::new(),
+        targets: Vec::new(),
+    };
     if install_default_tool {
         if should_skip_default_builtin_tool_install() {
             log::debug!(
                 "Skipping built-in Skill sync to Universal: headless build or isolated data directory"
             );
-        } else if let Err(error) = install_default_builtin_tool(db, &skill, &skill_dir).await {
-            log::warn!(
-                "Built-in Skill '{}' was created but could not be synced to Universal: {}",
-                skill.name,
-                error
-            );
+        } else {
+            match install_default_builtin_tool(db, &skill, &skill_dir).await {
+                Ok(result) => {
+                    if result.status == "ok" {
+                        outcome.updated_targets.push(DEFAULT_BUILTIN_TOOL.to_string());
+                    }
+                    outcome.targets.push(result);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Built-in Skill '{}' was created but could not be synced to Universal: {}",
+                        skill.name,
+                        error
+                    );
+                    outcome.targets.push(UpdateTargetResultDto {
+                        tool: DEFAULT_BUILTIN_TOOL.to_string(),
+                        mode: "symlink".to_string(),
+                        status: "error".to_string(),
+                        target_path: String::new(),
+                        synced_at: None,
+                        error: Some(error),
+                    });
+                }
+            }
         }
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
 /// Ensure the versioned built-in `ai-toolbox` Skill exists in the central repo
@@ -408,7 +652,31 @@ async fn ensure_builtin_skills_internal(
 ///
 /// Idempotent: it is safe to call at startup and from the managed-skills query.
 pub async fn ensure_builtin_skills(db: &SqliteDbState) -> Result<(), String> {
-    ensure_builtin_skills_internal(db, true, true).await
+    ensure_builtin_skills_internal(db, true, true)
+        .await
+        .map(|_| ())
+}
+
+/// Same as [`ensure_builtin_skills`], but reports the detailed update outcome
+/// (`content_changed`, `updated_targets` and per-target results) for the single
+/// Skill update path. Resyncs when embedded files changed OR when an enabled
+/// tool target was left in `status = "error"` by an earlier update.
+pub(crate) async fn ensure_builtin_skills_detailed(
+    db: &SqliteDbState,
+) -> Result<UpdateResultDto, String> {
+    let outcome = ensure_builtin_skills_internal(db, true, true).await?;
+    let refreshed = skill_store::get_skill_by_id(db, BUILTIN_AI_TOOLBOX_SKILL_ID)
+        .await?
+        .ok_or_else(|| format!("Skill not found: {}", BUILTIN_AI_TOOLBOX_SKILL_ID))?;
+    Ok(UpdateResultDto {
+        skill_id: refreshed.id,
+        name: refreshed.name,
+        content_hash: refreshed.content_hash,
+        source_revision: refreshed.source_revision,
+        updated_targets: outcome.updated_targets,
+        content_changed: outcome.content_changed,
+        targets: outcome.targets,
+    })
 }
 
 #[cfg(test)]
@@ -707,5 +975,332 @@ mod tests {
         assert!(guard_builtin_metadata_edit(&normal).is_ok());
         assert!(guard_builtin_disable(&normal).is_ok());
         assert!(guard_builtin_overwrite(&normal).is_ok());
+    }
+
+    async fn save_custom_builtin_test_tool(
+        state: &SqliteDbState,
+        key: &str,
+        dir: &Path,
+        force_copy: bool,
+    ) {
+        skill_store::save_custom_tool(
+            state,
+            &CustomTool {
+                key: key.to_string(),
+                display_name: key.to_string(),
+                relative_skills_dir: dir.to_string_lossy().to_string(),
+                relative_detect_dir: dir.to_string_lossy().to_string(),
+                created_at: 0,
+                force_copy,
+                icon_url: None,
+            },
+        )
+        .await
+        .expect("save custom builtin test tool");
+    }
+
+    #[tokio::test]
+    async fn detailed_resync_reports_stale_content_writes_back_failures_and_recovers() {
+        let (temp_dir, state, central_dir) = create_test_env().await;
+        ensure_builtin_skills_internal(&state, false, false)
+            .await
+            .expect("create built-in skill");
+
+        let tool_a_root = temp_dir.path().join("builtin-a-skills");
+        let tool_b_root = temp_dir.path().join("builtin-b-skills");
+        save_custom_builtin_test_tool(&state, "builtin_a", &tool_a_root, true).await;
+        save_custom_builtin_test_tool(&state, "builtin_b", &tool_b_root, true).await;
+
+        let mut skill = skill_store::get_skill_by_id(&state, BUILTIN_AI_TOOLBOX_SKILL_ID)
+            .await
+            .expect("query built-in skill")
+            .expect("built-in skill record");
+        skill.enabled_tools = vec!["builtin_a".to_string(), "builtin_b".to_string()];
+        skill_store::upsert_skill(&state, &skill)
+            .await
+            .expect("bind built-in tools");
+
+        // Block the second tool's skills root with a regular file so its copy
+        // fails while the first tool succeeds.
+        fs::write(&tool_b_root, "blocker").expect("create blocker file");
+
+        // Tamper the embedded files so the pass considers them stale.
+        let skill_dir = central_dir.join(BUILTIN_AI_TOOLBOX_SKILL_NAME);
+        fs::write(skill_dir.join("SKILL.md"), "tampered").expect("tamper embedded file");
+
+        let first = ensure_builtin_skills_internal(&state, false, true)
+            .await
+            .expect("first detailed resync");
+
+        assert!(first.content_changed, "stale files must report content_changed");
+        assert_eq!(first.updated_targets, vec!["builtin_a".to_string()]);
+        let a_result = first
+            .targets
+            .iter()
+            .find(|target| target.tool == "builtin_a")
+            .expect("builtin_a result");
+        assert_eq!(a_result.status, "ok");
+        let b_result = first
+            .targets
+            .iter()
+            .find(|target| target.tool == "builtin_b")
+            .expect("builtin_b result");
+        assert_eq!(b_result.status, "error");
+        assert!(
+            b_result
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty()),
+            "failure must carry an error message"
+        );
+        assert!(tool_a_root
+            .join(BUILTIN_AI_TOOLBOX_SKILL_NAME)
+            .join("SKILL.md")
+            .is_file());
+
+        let b_record =
+            skill_store::get_skill_target(&state, BUILTIN_AI_TOOLBOX_SKILL_ID, "builtin_b")
+                .await
+                .expect("load builtin_b target")
+                .expect("builtin_b target recorded");
+        assert_eq!(b_record.status, "error");
+        assert!(b_record.error_message.is_some());
+        let a_record =
+            skill_store::get_skill_target(&state, BUILTIN_AI_TOOLBOX_SKILL_ID, "builtin_a")
+                .await
+                .expect("load builtin_a target")
+                .expect("builtin_a target recorded");
+        assert_eq!(a_record.status, "ok");
+        assert!(a_record.error_message.is_none());
+
+        // Backdate the healthy target so the recovery pass can prove it was
+        // reported from `sync_details` without rewriting it.
+        skill_store::upsert_skill_target(
+            &state,
+            BUILTIN_AI_TOOLBOX_SKILL_ID,
+            &SkillTarget {
+                synced_at: Some(1),
+                ..a_record
+            },
+        )
+        .await
+        .expect("backdate healthy builtin_a target");
+
+        // Repair the blocker and call again with matching central files: only
+        // the errored target is retried and recovers, while the healthy target
+        // stays untouched.
+        fs::remove_file(&tool_b_root).expect("remove blocker file");
+        fs::create_dir_all(&tool_b_root).expect("recreate builtin_b root");
+        let second = ensure_builtin_skills_internal(&state, false, true)
+            .await
+            .expect("recovery resync");
+        assert!(!second.content_changed);
+        assert_eq!(
+            second.updated_targets,
+            vec!["builtin_b".to_string()],
+            "only the errored target may be rewritten"
+        );
+        assert!(second.targets.iter().all(|target| target.status == "ok"));
+        let a_reported = second
+            .targets
+            .iter()
+            .find(|target| target.tool == "builtin_a")
+            .expect("builtin_a reported from sync_details");
+        assert_eq!(
+            a_reported.synced_at,
+            Some(1),
+            "healthy target must be reported with its recorded sync_details"
+        );
+        let a_after = skill_store::get_skill_target(
+            &state,
+            BUILTIN_AI_TOOLBOX_SKILL_ID,
+            "builtin_a",
+        )
+        .await
+        .expect("reload builtin_a target")
+        .expect("builtin_a target recorded");
+        assert_eq!(
+            a_after.synced_at,
+            Some(1),
+            "healthy target must not be rewritten"
+        );
+        assert!(tool_b_root
+            .join(BUILTIN_AI_TOOLBOX_SKILL_NAME)
+            .join("SKILL.md")
+            .is_file());
+        let recovered =
+            skill_store::get_skill_target(&state, BUILTIN_AI_TOOLBOX_SKILL_ID, "builtin_b")
+                .await
+                .expect("reload builtin_b target")
+                .expect("builtin_b target recorded");
+        assert_eq!(recovered.status, "ok");
+        assert!(recovered.error_message.is_none());
+
+        // A third pass with healthy targets and matching files does no work.
+        let third = ensure_builtin_skills_internal(&state, false, true)
+            .await
+            .expect("steady-state resync");
+        assert!(!third.content_changed);
+        assert!(third.updated_targets.is_empty());
+        assert_eq!(third.targets.len(), 2);
+        assert!(third.targets.iter().all(|target| target.status == "ok"));
+    }
+
+    #[tokio::test]
+    async fn detailed_resync_records_uninstalled_builtin_tool_as_skipped() {
+        use super::super::tool_adapters::{
+            default_tool_adapters, is_tool_installed_with_state_async, RuntimeToolAdapter,
+        };
+
+        let (_temp_dir, state, central_dir) = create_test_env().await;
+        ensure_builtin_skills_internal(&state, false, false)
+            .await
+            .expect("create built-in skill");
+
+        let mut uninstalled_tool = None;
+        for adapter in default_tool_adapters() {
+            let runtime_adapter = RuntimeToolAdapter::from(&adapter);
+            let installed =
+                is_tool_installed_with_state_async(&state, &runtime_adapter)
+                    .await
+                    .unwrap_or(false);
+            if !installed {
+                uninstalled_tool = Some(adapter.key.to_string());
+                break;
+            }
+        }
+        let tool = uninstalled_tool.expect("at least one built-in tool should be uninstalled");
+
+        let mut skill = skill_store::get_skill_by_id(&state, BUILTIN_AI_TOOLBOX_SKILL_ID)
+            .await
+            .expect("query built-in skill")
+            .expect("built-in skill record");
+        skill.enabled_tools = vec![tool.clone()];
+        skill_store::upsert_skill(&state, &skill)
+            .await
+            .expect("bind uninstalled built-in tool");
+
+        let skill_dir = central_dir.join(BUILTIN_AI_TOOLBOX_SKILL_NAME);
+        fs::write(skill_dir.join("SKILL.md"), "tampered").expect("tamper embedded file");
+
+        let outcome = ensure_builtin_skills_internal(&state, false, true)
+            .await
+            .expect("detailed resync with uninstalled tool");
+        assert!(outcome.content_changed);
+        assert!(
+            outcome.updated_targets.is_empty(),
+            "an uninstalled tool must not be counted as updated"
+        );
+        let result = outcome
+            .targets
+            .iter()
+            .find(|target| target.tool == tool)
+            .expect("uninstalled tool target result");
+        assert_eq!(result.status, "skipped");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("tool is not installed"),
+            "skipped targets must report the user-facing reason, not the internal sentinel"
+        );
+
+        assert!(
+            skill_store::get_skill_target(&state, BUILTIN_AI_TOOLBOX_SKILL_ID, &tool)
+                .await
+                .expect("load skipped target")
+                .is_none(),
+            "skipped target must not be written to sync_details"
+        );
+        let stored = skill_store::get_skill_by_id(&state, BUILTIN_AI_TOOLBOX_SKILL_ID)
+            .await
+            .expect("reload built-in skill")
+            .expect("built-in skill record");
+        assert!(
+            get_sync_detail(&stored.sync_details, &tool).is_none(),
+            "skipped target must leave sync_details unchanged"
+        );
+        assert_eq!(stored.enabled_tools, vec![tool.clone()]);
+
+        // `skipped` is not persisted, so a second pass without stale files
+        // does not resync anything and has no target rows to report.
+        let next = ensure_builtin_skills_internal(&state, false, true)
+            .await
+            .expect("steady-state resync");
+        assert!(!next.content_changed);
+        assert!(next.updated_targets.is_empty());
+        assert!(next.targets.is_empty());
+    }
+
+    #[cfg(test)]
+    struct DefaultBuiltinToolOverrideGuard;
+
+    #[cfg(test)]
+    impl DefaultBuiltinToolOverrideGuard {
+        fn set(tool_key: &'static str) -> Self {
+            TEST_DEFAULT_BUILTIN_TOOL_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = Some(tool_key);
+            });
+            Self
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for DefaultBuiltinToolOverrideGuard {
+        fn drop(&mut self) {
+            TEST_DEFAULT_BUILTIN_TOOL_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn install_default_builtin_tool_keeps_db_unsynced_on_external_target() {
+        let (temp_dir, state, central_dir) = create_test_env().await;
+        ensure_builtin_skills_internal(&state, false, false)
+            .await
+            .expect("create built-in skill");
+
+        let tool_key = "external_builtin_target_tool";
+        let tool_root = temp_dir.path().join("external-tool-skills");
+        fs::create_dir_all(&tool_root).expect("create isolated tool root");
+        save_custom_builtin_test_tool(&state, tool_key, &tool_root, true).await;
+
+        let external_target = tool_root.join(BUILTIN_AI_TOOLBOX_SKILL_NAME);
+        fs::create_dir_all(&external_target).expect("create external same-name directory");
+        fs::write(external_target.join("SKILL.md"), "user-owned content")
+            .expect("seed external target");
+
+        let skill = skill_store::get_skill_by_id(&state, BUILTIN_AI_TOOLBOX_SKILL_ID)
+            .await
+            .expect("query built-in skill")
+            .expect("built-in skill record");
+        let skill_dir = central_dir.join(BUILTIN_AI_TOOLBOX_SKILL_NAME);
+
+        let _guard = DefaultBuiltinToolOverrideGuard::set(tool_key);
+        let error = install_default_builtin_tool(&state, &skill, &skill_dir)
+            .await
+            .expect_err("external same-name directory must not be overwritten");
+        assert!(
+            error.starts_with("TARGET_EXISTS|"),
+            "unexpected error: {error}"
+        );
+
+        let persisted = skill_store::get_skill_by_id(&state, BUILTIN_AI_TOOLBOX_SKILL_ID)
+            .await
+            .expect("reload built-in skill")
+            .expect("built-in skill record");
+        assert!(
+            persisted.enabled_tools.is_empty(),
+            "failed default install must not enable the tool"
+        );
+        assert!(
+            parse_sync_details(&persisted).is_empty(),
+            "failed default install must not write sync_details"
+        );
+        assert_eq!(
+            fs::read_to_string(external_target.join("SKILL.md"))
+                .expect("read external target"),
+            "user-owned content",
+            "external target content must stay untouched"
+        );
     }
 }
