@@ -200,6 +200,9 @@ pub struct CreatePluginApiKeyInput {
     pub name: String,
     #[serde(default)]
     pub remark: Option<String>,
+    /// Optional custom secret. Omitted/`None` generates a random `sk-atb-` key.
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(default)]
     pub channel_scope: Option<ApiKeyAccessScope>,
     #[serde(default)]
@@ -222,6 +225,9 @@ pub struct UpdatePluginApiKeyInput {
     pub name: Option<String>,
     #[serde(default)]
     pub remark: Option<String>,
+    /// Optional new custom secret. Omitted/`None` keeps the stored key.
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(default)]
     pub channel_scope: Option<ApiKeyAccessScope>,
     #[serde(default)]
@@ -256,9 +262,48 @@ pub fn api_key_last4(key: &str) -> String {
     chars.into_iter().collect()
 }
 
-/// `sk-atb-••••••••abcd`: the prefix plus the final four characters.
+/// Non-secret prefix shown in masked previews.
+///
+/// Generated `sk-atb-` keys always keep the standard prefix. Custom keys show
+/// their first four characters when long enough to have a meaningful prefix;
+/// shorter keys expose no prefix at all.
+pub fn api_key_prefix(key: &str) -> String {
+    if key.starts_with(API_KEY_PREFIX) {
+        return API_KEY_PREFIX.to_string();
+    }
+    if key.chars().count() > 8 {
+        return key.chars().take(4).collect();
+    }
+    String::new()
+}
+
+/// Mask everything but a short recognisable prefix and the final four
+/// characters: `sk-atb-••••••••abcd` for generated keys and
+/// `<first4>••••••••abcd` (or `••••••••abcd` when short) for custom keys.
 pub fn format_api_key_preview(key: &str) -> String {
-    format!("{API_KEY_PREFIX}••••••••{}", api_key_last4(key))
+    format!("{}••••••••{}", api_key_prefix(key), api_key_last4(key))
+}
+
+/// Normalize and validate a user-supplied API key secret.
+///
+/// Keys are trimmed, must be 8..=256 characters long and may only contain
+/// visible ASCII characters (`0x21..=0x7E`). Rejecting spaces, newlines,
+/// control characters and non-ASCII keeps the secret safe to echo back in HTTP
+/// authorization headers.
+pub fn normalize_custom_api_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("API key cannot be empty".to_string());
+    }
+    if key.len() < 8 || key.len() > 256 {
+        return Err("API key must be between 8 and 256 characters long".to_string());
+    }
+    if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(
+            "API key may only contain visible ASCII characters without spaces".to_string(),
+        );
+    }
+    Ok(key.to_string())
 }
 
 /// Trim, drop empty entries and de-duplicate while keeping the first order.
@@ -290,7 +335,56 @@ mod tests {
             format_api_key_preview("sk-atb-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"),
             "sk-atb-••••••••abcd"
         );
-        assert_eq!(format_api_key_preview("short"), "sk-atb-••••••••hort");
+        assert_eq!(
+            format_api_key_preview("my-custom-secret-key-abcd"),
+            "my-c••••••••abcd"
+        );
+        // Short custom keys (<= 8 characters) expose no prefix at all.
+        assert_eq!(format_api_key_preview("short"), "••••••••hort");
+        // An sk-atb- key keeps its standard prefix even when short.
+        assert_eq!(format_api_key_preview("sk-atb-1234"), "sk-atb-••••••••1234");
+    }
+
+    #[test]
+    fn api_key_prefix_recognizes_generated_and_custom_keys() {
+        assert_eq!(api_key_prefix("sk-atb-12345678"), "sk-atb-");
+        assert_eq!(api_key_prefix("my-custom-key"), "my-c");
+        assert_eq!(api_key_prefix("abcd"), "");
+        assert_eq!(api_key_prefix("12345678"), "");
+        assert_eq!(api_key_prefix("123456789"), "1234");
+    }
+
+    #[test]
+    fn custom_api_keys_are_trimmed_and_restricted_to_visible_ascii() {
+        assert_eq!(
+            normalize_custom_api_key("  my-key_123!  ").unwrap(),
+            "my-key_123!"
+        );
+        assert_eq!(normalize_custom_api_key(&"a".repeat(8)).unwrap().len(), 8);
+        assert_eq!(
+            normalize_custom_api_key(&"a".repeat(256)).unwrap().len(),
+            256
+        );
+
+        let too_short = "a".repeat(7);
+        let too_long = "a".repeat(257);
+        for invalid in [
+            "",
+            "   ",
+            "short",
+            too_short.as_str(),
+            too_long.as_str(),
+            "has space",
+            "line\nbreak",
+            "tab\tchar1",
+            "carriage\rreturn",
+            "密钥密钥密钥密钥",
+        ] {
+            assert!(
+                normalize_custom_api_key(invalid).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
     }
 
     #[test]

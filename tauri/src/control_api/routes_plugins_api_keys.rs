@@ -322,6 +322,9 @@ fn parse_create_input(body: &Value) -> ApiResult<CreatePluginApiKeyInput> {
     Ok(CreatePluginApiKeyInput {
         name: required_name(object)?,
         remark: optional_string_field(object, "remark")?,
+        // Custom hidden secrets are desktop-only; Control API keeps the
+        // documented field set and always lets the backend generate the key.
+        key: None,
         channel_scope: parse_optional_access_scope(object, "channelScope")?,
         allowed_channel_ids: parse_optional_string_list(object, "allowedChannelIds")?,
         tool_scope: parse_optional_access_scope(object, "toolScope")?,
@@ -343,6 +346,7 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
         id: id.to_string(),
         name: optional_name(object)?,
         remark: optional_string_field(object, "remark")?,
+        key: None,
         channel_scope: parse_optional_access_scope(object, "channelScope")?,
         allowed_channel_ids: parse_optional_string_list(object, "allowedChannelIds")?,
         tool_scope: parse_optional_access_scope(object, "toolScope")?,

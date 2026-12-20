@@ -15,10 +15,10 @@ use crate::db::SqliteDbState;
 use super::ip_filter::{detect_local_lan_ips, normalize_and_validate_allowed_ips};
 use super::store;
 use super::types::{
-    api_key_last4, format_api_key_preview, ApiKeyAccessScope, CreatePluginApiKeyInput,
-    PluginApiKeyCreatedView, PluginApiKeyListResponse, PluginApiKeyUsageDetail,
-    PluginApiKeyView, SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
-    API_KEY_PREFIX,
+    api_key_last4, api_key_prefix, format_api_key_preview, ApiKeyAccessScope,
+    CreatePluginApiKeyInput, PluginApiKeyCreatedView, PluginApiKeyListResponse,
+    PluginApiKeyUsageDetail, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
+    UpdatePluginApiKeyInput,
 };
 use super::usage;
 use crate::plugins::{store as plugin_store, PluginManagerState};
@@ -105,7 +105,7 @@ fn view_for(
         id: record.id.clone(),
         name: record.name.clone(),
         remark: record.remark.clone(),
-        key_prefix: API_KEY_PREFIX.to_string(),
+        key_prefix: api_key_prefix(&record.key),
         key_last4: api_key_last4(&record.key),
         key_preview: format_api_key_preview(&record.key),
         enabled: record.enabled,

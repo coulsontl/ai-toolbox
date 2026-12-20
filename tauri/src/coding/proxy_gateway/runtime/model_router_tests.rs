@@ -197,6 +197,7 @@ fn create_test_plugin_key_with_ips(
         CreatePluginApiKeyInput {
             name: name.to_string(),
             remark: None,
+            key: None,
             channel_scope: None,
             allowed_channel_ids: Some(
                 allowed_channels

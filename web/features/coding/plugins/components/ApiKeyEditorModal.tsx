@@ -1,32 +1,44 @@
 import React from 'react';
-import { Input, Modal, Select } from 'antd';
+import { App, Input, Modal, Select, Tooltip } from 'antd';
 import {
   Ban,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  EyeOff,
   Layers,
+  RefreshCw,
   Save,
   Search,
   Server,
+  Shield,
   Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
   createPluginApiKey,
+  revealPluginApiKey,
   updatePluginApiKey,
   type PluginApiKeyAccessScope,
   type PluginApiKeyView,
 } from '@/services';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
   BUILTIN_SEARCH_MCP_TOOLS,
   applyApiKeyPermissionPreset,
   detectApiKeyPermissionPreset,
   formatAllowedIpsInput,
+  generateRandomApiKeySecret,
   parseAllowedIpsInput,
   resolveEffectiveChannelScope,
   resolveEffectiveToolScope,
+  validateCustomApiKeyInput,
   type ApiKeyPermissionPreset,
   type ApiKeyToolOption,
+  type CustomApiKeyValidationError,
 } from '../utils/apiKeyHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import modalStyles from './PluginModals.module.less';
@@ -128,23 +140,63 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   onSaved,
 }) => {
   const { t } = useTranslation();
+  const { message } = App.useApp();
 
   const [name, setName] = React.useState('');
   const [remark, setRemark] = React.useState('');
+  const [secretInput, setSecretInput] = React.useState('');
+  const [originalSecret, setOriginalSecret] = React.useState<string | null>(null);
+  const [secretVisible, setSecretVisible] = React.useState(false);
+  const [secretLoading, setSecretLoading] = React.useState(false);
+  const [secretLoadError, setSecretLoadError] = React.useState<string | null>(null);
   const [channelScope, setChannelScope] = React.useState<PluginApiKeyAccessScope>('all');
   const [selectedChannels, setSelectedChannels] = React.useState<string[]>([]);
   const [toolScope, setToolScope] = React.useState<PluginApiKeyAccessScope>('all');
   const [selectedTools, setSelectedTools] = React.useState<string[]>([]);
   const [allowedIpsText, setAllowedIpsText] = React.useState('');
+  const [ipExpanded, setIpExpanded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
+  const secretRequestSeqRef = React.useRef(0);
+
+  const loadOriginalSecret = React.useCallback(async (keyId: string) => {
+    secretRequestSeqRef.current += 1;
+    const requestSeq = secretRequestSeqRef.current;
+    setSecretLoading(true);
+    setSecretLoadError(null);
+    try {
+      const secret = await revealPluginApiKey(keyId);
+      if (secretRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      const normalizedSecret = secret.trim();
+      setOriginalSecret(normalizedSecret);
+      setSecretInput(normalizedSecret);
+    } catch (error) {
+      if (secretRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      setOriginalSecret(null);
+      setSecretLoadError(formatPluginError(error));
+    } finally {
+      if (secretRequestSeqRef.current === requestSeq) {
+        setSecretLoading(false);
+      }
+    }
+  }, []);
 
   React.useEffect(() => {
+    secretRequestSeqRef.current += 1;
     if (!open) {
       return;
     }
     setName(apiKey?.name ?? '');
     setRemark(apiKey?.remark ?? '');
+    setSecretInput('');
+    setOriginalSecret(null);
+    setSecretVisible(!apiKey);
+    setSecretLoading(false);
+    setSecretLoadError(null);
     const initialChannelScope = apiKey ? resolveEffectiveChannelScope(apiKey) : 'all';
     const initialToolScope = apiKey ? resolveEffectiveToolScope(apiKey) : 'all';
     setChannelScope(initialChannelScope);
@@ -156,9 +208,13 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
       initialToolScope === 'selected' ? (apiKey?.allowedToolNames ?? []) : [],
     );
     setAllowedIpsText(formatAllowedIpsInput(apiKey?.allowedIps ?? []));
+    setIpExpanded(false);
     setSaving(false);
     setFormError(null);
-  }, [apiKey, open]);
+    if (apiKey) {
+      void loadOriginalSecret(apiKey.id);
+    }
+  }, [apiKey, loadOriginalSecret, open]);
 
   const channelById = React.useMemo(
     () => new Map(channels.map((channel) => [channel.id, channel])),
@@ -326,25 +382,25 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
   }> = [
     {
       id: 'search_only',
-      icon: <Search size={15} aria-hidden="true" />,
+      icon: <Search size={13} aria-hidden="true" />,
       title: t('plugins.apiKeys.editor.presets.searchOnly'),
       description: t('plugins.apiKeys.editor.presets.searchOnlyDesc'),
     },
     {
       id: 'full',
-      icon: <Layers size={15} aria-hidden="true" />,
+      icon: <Layers size={13} aria-hidden="true" />,
       title: t('plugins.apiKeys.editor.presets.full'),
       description: t('plugins.apiKeys.editor.presets.fullDesc'),
     },
     {
       id: 'channels_only',
-      icon: <Server size={15} aria-hidden="true" />,
+      icon: <Server size={13} aria-hidden="true" />,
       title: t('plugins.apiKeys.editor.presets.channelsOnly'),
       description: t('plugins.apiKeys.editor.presets.channelsOnlyDesc'),
     },
     {
       id: 'tools_only',
-      icon: <Wrench size={15} aria-hidden="true" />,
+      icon: <Wrench size={13} aria-hidden="true" />,
       title: t('plugins.apiKeys.editor.presets.toolsOnly'),
       description: t('plugins.apiKeys.editor.presets.toolsOnlyDesc'),
     },
@@ -424,10 +480,59 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     return `${selectedTools.slice(0, 3).join(', ')} +${selectedTools.length - 3}`;
   }, [selectedTools, t, toolScope]);
 
+  const handleRetryLoadSecret = () => {
+    if (apiKey) {
+      void loadOriginalSecret(apiKey.id);
+    }
+  };
+
+  const handleToggleSecretVisible = () => {
+    setSecretVisible((current) => !current);
+  };
+
+  const handleCopySecret = async () => {
+    const valueToCopy = secretInput.trim();
+    if (!valueToCopy) {
+      return;
+    }
+    try {
+      await copyTextToClipboard(valueToCopy);
+      message.success(t('plugins.apiKeys.copySuccess'));
+    } catch (error) {
+      message.error(
+        t('plugins.apiKeys.copyFailed', { error: formatPluginError(error) }),
+      );
+    }
+  };
+
+  const handleRegenerateSecret = () => {
+    setSecretInput(generateRandomApiKeySecret());
+    setSecretVisible(true);
+    setFormError(null);
+  };
+
+  const customKeyErrorMessage = (errorCode: CustomApiKeyValidationError): string => {
+    if (errorCode === 'empty') {
+      return t('plugins.apiKeys.editor.apiKeyRequired');
+    }
+    if (errorCode === 'too_short') {
+      return t('plugins.apiKeys.editor.apiKeyTooShort');
+    }
+    if (errorCode === 'too_long') {
+      return t('plugins.apiKeys.editor.apiKeyTooLong');
+    }
+    return t('plugins.apiKeys.editor.apiKeyInvalidChars');
+  };
+
+  const allowedIpEntryCount = parseAllowedIpsInput(allowedIpsText).length;
+
   const handleSave = async () => {
     const trimmedName = name.trim();
     if (!trimmedName) {
       setFormError(t('plugins.apiKeys.editor.nameRequired'));
+      return;
+    }
+    if (apiKey && secretLoading) {
       return;
     }
     if (channelScope === 'selected' && selectedChannels.length === 0) {
@@ -437,6 +542,30 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     if (toolScope === 'selected' && selectedTools.length === 0) {
       setFormError(t('plugins.apiKeys.editor.toolsSelectionRequired'));
       return;
+    }
+    const trimmedSecret = secretInput.trim();
+    let customKeyToSubmit: string | undefined;
+    if (apiKey) {
+      // When reveal failed `originalSecret` is null: an empty input keeps the
+      // stored key untouched, while any typed value is validated and saved.
+      const secretChanged = originalSecret !== null
+        ? trimmedSecret !== originalSecret
+        : trimmedSecret.length > 0;
+      if (secretChanged) {
+        const validationError = validateCustomApiKeyInput(trimmedSecret);
+        if (validationError) {
+          setFormError(customKeyErrorMessage(validationError));
+          return;
+        }
+        customKeyToSubmit = trimmedSecret;
+      }
+    } else if (trimmedSecret.length > 0) {
+      const validationError = validateCustomApiKeyInput(trimmedSecret);
+      if (validationError) {
+        setFormError(customKeyErrorMessage(validationError));
+        return;
+      }
+      customKeyToSubmit = trimmedSecret;
     }
     setSaving(true);
     setFormError(null);
@@ -454,6 +583,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           toolScope,
           allowedToolNames,
           allowedIps,
+          ...(customKeyToSubmit !== undefined ? { key: customKeyToSubmit } : {}),
         });
         onSaved({ item });
       } else {
@@ -465,6 +595,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
           toolScope,
           allowedToolNames,
           allowedIps,
+          ...(customKeyToSubmit !== undefined ? { key: customKeyToSubmit } : {}),
         });
         onSaved({ item: created.item, secretKey: created.secretKey });
       }
@@ -491,32 +622,33 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
     >
       <div className={modalStyles.content}>
         <div
-          className={styles.presetGrid}
+          className={styles.presetBar}
           role="group"
           aria-label={t('plugins.apiKeys.editor.presetsLabel')}
         >
+          <span className={styles.presetBarLabel}>
+            {t('plugins.apiKeys.editor.presetBarLabel')}
+          </span>
           {presetEntries.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              className={`${styles.presetCard} ${
-                activePreset === entry.id ? styles.presetCardActive : ''
-              }`}
-              aria-pressed={activePreset === entry.id}
-              onClick={() => handleApplyPreset(entry.id)}
-            >
-              <span className={styles.presetIcon}>{entry.icon}</span>
-              <span className={styles.presetBody}>
-                <span className={styles.presetTitle}>{entry.title}</span>
-                <span className={styles.presetDesc}>{entry.description}</span>
-              </span>
-            </button>
+            <Tooltip key={entry.id} title={entry.description}>
+              <button
+                type="button"
+                className={`${styles.presetButton} ${
+                  activePreset === entry.id ? styles.presetButtonActive : ''
+                }`}
+                aria-pressed={activePreset === entry.id}
+                onClick={() => handleApplyPreset(entry.id)}
+              >
+                {entry.icon}
+                <span>{entry.title}</span>
+              </button>
+            </Tooltip>
           ))}
         </div>
 
-        <div className={styles.basicGrid}>
-          <label className={styles.fieldGroup}>
-            <span className={styles.fieldLabel}>
+        <div className={styles.basicFields}>
+          <label className={styles.formRow}>
+            <span className={styles.formRowLabel}>
               {t('plugins.apiKeys.editor.name')}
               <span className={styles.requiredMark} aria-hidden="true">*</span>
             </span>
@@ -532,8 +664,96 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
               }}
             />
           </label>
-          <label className={styles.fieldGroup}>
-            <span className={styles.fieldLabel}>
+
+          <div className={styles.secretSection}>
+            <div className={styles.formRow}>
+              <span className={styles.formRowLabel}>
+                <span>{t('plugins.apiKeys.editor.apiKey')}</span>
+                {apiKey ? (
+                  <span className={styles.requiredMark} aria-hidden="true">*</span>
+                ) : null}
+              </span>
+              <div className={styles.secretControls}>
+                <div className={styles.secretInputWrap}>
+                  <Input
+                    className={`${styles.textInput} ${styles.secretInput}`}
+                    type={secretVisible ? 'text' : 'password'}
+                    value={secretInput}
+                    disabled={Boolean(apiKey) && secretLoading}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={
+                      apiKey
+                        ? (secretLoading
+                          ? t('plugins.apiKeys.editor.apiKeyLoading')
+                          : t('plugins.apiKeys.editor.apiKeyEditPlaceholder'))
+                        : t('plugins.apiKeys.editor.apiKeyCreatePlaceholder')
+                    }
+                    aria-label={t('plugins.apiKeys.editor.apiKey')}
+                    onChange={(event) => {
+                      setSecretInput(event.target.value);
+                      setFormError(null);
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className={styles.secretIconButton}
+                  title={secretVisible
+                    ? t('plugins.apiKeys.editor.apiKeyHide')
+                    : t('plugins.apiKeys.editor.apiKeyShow')}
+                  aria-label={secretVisible
+                    ? t('plugins.apiKeys.editor.apiKeyHide')
+                    : t('plugins.apiKeys.editor.apiKeyShow')}
+                  onClick={handleToggleSecretVisible}
+                >
+                  {secretVisible
+                    ? <EyeOff size={14} aria-hidden="true" />
+                    : <Eye size={14} aria-hidden="true" />}
+                </button>
+                <button
+                  type="button"
+                  className={styles.secretIconButton}
+                  disabled={secretLoading || !secretInput.trim()}
+                  title={t('plugins.apiKeys.editor.apiKeyCopy')}
+                  aria-label={t('plugins.apiKeys.editor.apiKeyCopy')}
+                  onClick={() => void handleCopySecret()}
+                >
+                  <Copy size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className={styles.secretIconButton}
+                  disabled={Boolean(apiKey) && secretLoading}
+                  title={t('plugins.apiKeys.editor.apiKeyRegenerate')}
+                  aria-label={t('plugins.apiKeys.editor.apiKeyRegenerate')}
+                  onClick={handleRegenerateSecret}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+            {secretLoadError ? (
+              <InlineNotice
+                type="error"
+                title={t('plugins.apiKeys.editor.apiKeyLoadFailed', {
+                  error: secretLoadError,
+                })}
+                action={(
+                  <button
+                    type="button"
+                    className={modalStyles.textButton}
+                    onClick={handleRetryLoadSecret}
+                  >
+                    {t('common.retry')}
+                  </button>
+                )}
+              />
+            ) : null}
+          </div>
+
+          <label className={styles.formRow}>
+            <span className={styles.formRowLabel}>
               {t('plugins.apiKeys.editor.remark')}
             </span>
             <Input
@@ -741,22 +961,46 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
         </div>
 
         <div className={styles.ipPanel}>
-          <label className={styles.fieldGroup}>
-            <span className={styles.fieldLabel}>
-              {t('plugins.apiKeys.editor.allowedIpsTitle')}
+          <button
+            type="button"
+            className={styles.ipHeader}
+            aria-expanded={ipExpanded}
+            onClick={() => setIpExpanded((current) => !current)}
+          >
+            <span className={styles.ipHeaderTitle}>
+              {ipExpanded
+                ? <ChevronDown size={14} aria-hidden="true" />
+                : <ChevronRight size={14} aria-hidden="true" />}
+              <Shield size={13} aria-hidden="true" />
+              <span>{t('plugins.apiKeys.editor.allowedIpsTitle')}</span>
             </span>
-            <Input.TextArea
-              className={styles.textInput}
-              value={allowedIpsText}
-              autoSize={{ minRows: 2, maxRows: 4 }}
-              placeholder={t('plugins.apiKeys.editor.allowedIpsPlaceholder')}
-              aria-label={t('plugins.apiKeys.editor.allowedIps')}
-              onChange={(event) => setAllowedIpsText(event.target.value)}
-            />
-          </label>
-          <span className={modalStyles.sectionHint}>
-            {t('plugins.apiKeys.editor.allowedIpsHint')}
-          </span>
+            <span
+              className={`${styles.ipStatusTag} ${
+                allowedIpEntryCount > 0 ? styles.ipStatusTagActive : ''
+              }`}
+            >
+              {allowedIpEntryCount > 0
+                ? t('plugins.apiKeys.editor.allowedIpsConfigured', {
+                  count: allowedIpEntryCount,
+                })
+                : t('plugins.apiKeys.editor.allowedIpsUnlimited')}
+            </span>
+          </button>
+          {ipExpanded ? (
+            <div className={styles.ipBody}>
+              <Input.TextArea
+                className={styles.textInput}
+                value={allowedIpsText}
+                autoSize={{ minRows: 2, maxRows: 4 }}
+                placeholder={t('plugins.apiKeys.editor.allowedIpsPlaceholder')}
+                aria-label={t('plugins.apiKeys.editor.allowedIps')}
+                onChange={(event) => setAllowedIpsText(event.target.value)}
+              />
+              <span className={modalStyles.sectionHint}>
+                {t('plugins.apiKeys.editor.allowedIpsHint')}
+              </span>
+            </div>
+          ) : null}
         </div>
 
         {formError ? <InlineNotice type="error" title={formError} /> : null}
@@ -792,7 +1036,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
             <button
               type="button"
               className={`${modalStyles.actionButton} ${modalStyles.actionButtonPrimary}`}
-              disabled={saving}
+              disabled={saving || (Boolean(apiKey) && secretLoading)}
               onClick={() => void handleSave()}
             >
               <Save size={15} aria-hidden="true" />

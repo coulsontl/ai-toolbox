@@ -19,12 +19,14 @@ import {
   formatSuccessRate,
   formatUsagePercent,
   formatUsdCost,
+  generateRandomApiKeySecret,
   parseAllowedIpsInput,
   resolveApiKeyChannelLabels,
   resolveApiKeyLastUsedText,
   resolveApiKeyToolLabels,
   resolveEffectiveChannelScope,
   resolveEffectiveToolScope,
+  validateCustomApiKeyInput,
   type ApiKeyToolOption,
 } from '../../../../../features/coding/plugins/utils/apiKeyHelpers.ts';
 
@@ -475,4 +477,30 @@ test('resolveApiKeyLastUsedText falls back for empty or invalid timestamps', () 
   const formatted = resolveApiKeyLastUsedText('2026-05-06T07:08:09Z', 'en-US', 'Never');
   assert.notEqual(formatted, 'Never');
   assert.match(formatted, /2026/);
+});
+
+test('generateRandomApiKeySecret matches the backend sk-atb-<48 alnum> format', () => {
+  const first = generateRandomApiKeySecret();
+  const second = generateRandomApiKeySecret();
+  assert.equal(first.length, 'sk-atb-'.length + 48);
+  assert.ok(first.startsWith('sk-atb-'));
+  assert.match(first.slice('sk-atb-'.length), /^[A-Za-z0-9]{48}$/);
+  assert.match(second.slice('sk-atb-'.length), /^[A-Za-z0-9]{48}$/);
+  assert.notEqual(first, second);
+});
+
+test('validateCustomApiKeyInput mirrors the backend length and charset rules', () => {
+  assert.equal(validateCustomApiKeyInput(''), 'empty');
+  assert.equal(validateCustomApiKeyInput('   \n\t '), 'empty');
+  assert.equal(validateCustomApiKeyInput('short'), 'too_short');
+  assert.equal(validateCustomApiKeyInput('1234567'), 'too_short');
+  assert.equal(validateCustomApiKeyInput('a'.repeat(257)), 'too_long');
+  assert.equal(validateCustomApiKeyInput('has space'), 'invalid_chars');
+  assert.equal(validateCustomApiKeyInput('line\nbreak'), 'invalid_chars');
+  assert.equal(validateCustomApiKeyInput('tab\tchar1'), 'invalid_chars');
+  assert.equal(validateCustomApiKeyInput('密钥密钥密钥密钥'), 'invalid_chars');
+  assert.equal(validateCustomApiKeyInput('valid-key_123!'), null);
+  assert.equal(validateCustomApiKeyInput('  my-key_123  '), null);
+  assert.equal(validateCustomApiKeyInput('a'.repeat(8)), null);
+  assert.equal(validateCustomApiKeyInput('a'.repeat(256)), null);
 });

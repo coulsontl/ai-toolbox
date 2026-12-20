@@ -1531,6 +1531,8 @@ export interface PluginApiKeyUsageDetail {
 export interface CreatePluginApiKeyInput {
   name: string;
   remark?: string;
+  /** Optional custom secret; omitted lets the backend generate a random key. */
+  key?: string;
   channelScope?: PluginApiKeyAccessScope;
   allowedChannelIds?: string[];
   toolScope?: PluginApiKeyAccessScope;
@@ -1544,6 +1546,8 @@ export interface UpdatePluginApiKeyInput {
   id: string;
   name?: string;
   remark?: string;
+  /** Optional new custom secret; omitted keeps the stored key. */
+  key?: string;
   channelScope?: PluginApiKeyAccessScope;
   allowedChannelIds?: string[];
   toolScope?: PluginApiKeyAccessScope;

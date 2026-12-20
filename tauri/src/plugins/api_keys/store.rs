@@ -11,8 +11,8 @@ use crate::db::SqliteDbState;
 use super::ip_filter::normalize_and_validate_allowed_ips;
 use super::runtime::generate_api_key_secret;
 use super::types::{
-    normalize_allowed_channel_ids, normalize_allowed_tool_names, ApiKeyAccessScope,
-    CreatePluginApiKeyInput, PluginApiKeyRecord, UpdatePluginApiKeyInput,
+    normalize_allowed_channel_ids, normalize_allowed_tool_names, normalize_custom_api_key,
+    ApiKeyAccessScope, CreatePluginApiKeyInput, PluginApiKeyRecord, UpdatePluginApiKeyInput,
 };
 
 fn table() -> DbTable {
@@ -64,6 +64,29 @@ fn normalize_key_name(name: &str) -> Result<String, String> {
         return Err("API key name cannot be empty".to_string());
     }
     Ok(name.to_string())
+}
+
+/// Reject a secret that already belongs to another stored key.
+///
+/// `exclude_id` lets updates keep their own current secret without tripping the
+/// check. Must be called inside `with_conn` so the row list and the following
+/// write observe the same connection lock.
+fn ensure_unique_api_key_secret(
+    conn: &rusqlite::Connection,
+    exclude_id: Option<&str>,
+    candidate: &str,
+) -> Result<(), String> {
+    let values = db_list(conn, table(), None)?;
+    for value in values {
+        let record = record_from_value(value)?;
+        if exclude_id.is_some_and(|id| record.id == id) {
+            continue;
+        }
+        if record.key.trim() == candidate {
+            return Err("An API key with this secret already exists".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the channel scope of a new key. Shared by the store and the Control
@@ -276,6 +299,7 @@ pub fn create_api_key(
 ) -> Result<(PluginApiKeyRecord, String), String> {
     let name = normalize_key_name(&input.name)?;
     let remark = input.remark.unwrap_or_default().trim().to_string();
+    let requested_key = input.key;
     let (channel_scope, allowed_channel_ids) = resolve_create_channel_scope(
         input.channel_scope,
         input.allowed_channel_ids.as_deref(),
@@ -289,7 +313,10 @@ pub fn create_api_key(
         input.allowed_ips.as_deref().unwrap_or_default(),
     )?;
     let enabled = input.enabled.unwrap_or(true);
-    let secret = generate_api_key_secret()?;
+    let secret = match requested_key {
+        Some(raw) => normalize_custom_api_key(&raw)?,
+        None => generate_api_key_secret()?,
+    };
     let now = now_rfc3339();
     let record = PluginApiKeyRecord {
         id: db_new_id(),
@@ -306,7 +333,10 @@ pub fn create_api_key(
         updated_at: now,
     };
     let value = record_to_value(&record)?;
-    db.with_conn(|conn| db_put(conn, table(), &record.id, &value))?;
+    db.with_conn(|conn| {
+        ensure_unique_api_key_secret(conn, None, &record.key)?;
+        db_put(conn, table(), &record.id, &value)
+    })?;
     let saved = get_api_key(db, &record.id)?
         .ok_or_else(|| format!("API key '{}' disappeared after write", record.id))?;
     Ok((saved, secret))
@@ -330,6 +360,13 @@ pub fn update_api_key(
         }
         if let Some(remark) = input.remark.as_deref() {
             record.remark = remark.trim().to_string();
+        }
+        if let Some(raw) = input.key.as_deref() {
+            let candidate = normalize_custom_api_key(raw)?;
+            if record.key.trim() != candidate {
+                ensure_unique_api_key_secret(conn, Some(&record.id), &candidate)?;
+                record.key = candidate;
+            }
         }
         let (channel_scope, allowed_channel_ids) = resolve_update_channel_scope(
             record.effective_channel_scope(),
@@ -425,6 +462,7 @@ mod tests {
             CreatePluginApiKeyInput {
                 name: name.to_string(),
                 remark: Some(" note ".to_string()),
+                key: None,
                 channel_scope: None,
                 allowed_channel_ids: Some(channels.iter().map(|id| id.to_string()).collect()),
                 tool_scope: None,
@@ -435,6 +473,159 @@ mod tests {
         )
         .expect("create API key");
         (db, record, secret)
+    }
+
+    #[test]
+    fn create_and_update_support_custom_api_keys() {
+        let db = test_db();
+        let (record, secret) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Custom".to_string(),
+                key: Some("  my-custom-secret-key  ".to_string()),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .expect("create custom API key");
+        assert_eq!(secret, "my-custom-secret-key");
+        assert_eq!(record.key, "my-custom-secret-key");
+
+        let updated = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                key: Some("another-custom-key".to_string()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .expect("update custom API key");
+        assert_eq!(updated.id, record.id);
+        assert_eq!(updated.key, "another-custom-key");
+        assert_eq!(
+            get_api_key(&db, &record.id).unwrap().unwrap().key,
+            "another-custom-key"
+        );
+    }
+
+    #[test]
+    fn update_without_key_preserves_the_stored_secret() {
+        let (db, record, secret) = create("Keep secret", &[]);
+        let updated = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                name: Some("Renamed".to_string()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .expect("update name only");
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.key, secret);
+        assert_eq!(get_api_key(&db, &record.id).unwrap().unwrap().key, secret);
+    }
+
+    #[test]
+    fn invalid_custom_api_keys_are_rejected() {
+        let db = test_db();
+        let too_long = "a".repeat(257);
+        for invalid in [
+            "",
+            "   ",
+            "short",
+            "has space",
+            "line\nbreak",
+            "密钥密钥密钥密钥",
+            too_long.as_str(),
+        ] {
+            let error = create_api_key(
+                &db,
+                CreatePluginApiKeyInput {
+                    name: "Bad key".to_string(),
+                    key: Some(invalid.to_string()),
+                    ..CreatePluginApiKeyInput::default()
+                },
+            )
+            .expect_err("invalid custom key must be rejected");
+            assert!(!error.is_empty());
+        }
+        assert!(list_api_keys(&db).unwrap().is_empty());
+
+        let (db, record, secret) = create("Valid key", &[]);
+        for invalid in ["short", "has space", "", "   "] {
+            assert!(
+                update_api_key(
+                    &db,
+                    UpdatePluginApiKeyInput {
+                        id: record.id.clone(),
+                        key: Some(invalid.to_string()),
+                        ..UpdatePluginApiKeyInput::default()
+                    },
+                )
+                .is_err(),
+                "invalid update key {invalid:?} must be rejected"
+            );
+        }
+        assert_eq!(get_api_key(&db, &record.id).unwrap().unwrap().key, secret);
+    }
+
+    #[test]
+    fn duplicate_custom_api_keys_are_rejected() {
+        let db = test_db();
+        let (first, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "First".to_string(),
+                key: Some("shared-custom-key".to_string()),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .expect("create first custom key");
+        let error = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Second".to_string(),
+                key: Some(" shared-custom-key ".to_string()),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .expect_err("duplicate secret must be rejected");
+        assert_eq!(error, "An API key with this secret already exists");
+        assert_eq!(list_api_keys(&db).unwrap().len(), 1);
+
+        let (second, second_secret) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Third".to_string(),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .expect("create generated key");
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: second.id.clone(),
+                key: Some("shared-custom-key".to_string()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .expect_err("update to another key's secret must be rejected");
+        assert_eq!(error, "An API key with this secret already exists");
+        assert_eq!(
+            get_api_key(&db, &second.id).unwrap().unwrap().key,
+            second_secret
+        );
+
+        // Re-submitting a key's own secret is allowed (self is excluded).
+        let same = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: first.id.clone(),
+                key: Some("shared-custom-key".to_string()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .expect("keeping the same secret must succeed");
+        assert_eq!(same.key, "shared-custom-key");
     }
 
     #[test]
@@ -463,6 +654,7 @@ mod tests {
                 id: record.id.clone(),
                 name: Some(" Renamed ".to_string()),
                 remark: Some(String::new()),
+                key: None,
                 channel_scope: None,
                 allowed_channel_ids: Some(vec!["channel-c".to_string()]),
                 tool_scope: None,

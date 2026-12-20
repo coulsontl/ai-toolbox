@@ -471,6 +471,70 @@ export const resolveApiKeyToolLabels = (
   return labels;
 };
 
+/** Prefix shared by backend-generated API keys. */
+const API_KEY_PREFIX = 'sk-atb-';
+/** Number of random alphabet characters after the prefix. */
+const API_KEY_RANDOM_LENGTH = 48;
+const API_KEY_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const API_KEY_MIN_LENGTH = 8;
+const API_KEY_MAX_LENGTH = 256;
+
+/**
+ * Generate a `sk-atb-<48 characters>` secret matching the Rust generator.
+ *
+ * Uses `crypto.getRandomValues` with rejection sampling: bytes at or above 248
+ * are dropped so every symbol of the 62-character alphabet stays uniform.
+ */
+export const generateRandomApiKeySecret = (): string => {
+  const randomBytes = new Uint8Array(64);
+  let suffix = '';
+  while (suffix.length < API_KEY_RANDOM_LENGTH) {
+    crypto.getRandomValues(randomBytes);
+    for (const randomByte of randomBytes) {
+      if (suffix.length >= API_KEY_RANDOM_LENGTH) {
+        break;
+      }
+      if (randomByte >= 248) {
+        continue;
+      }
+      suffix += API_KEY_ALPHABET[randomByte % API_KEY_ALPHABET.length];
+    }
+  }
+  return `${API_KEY_PREFIX}${suffix}`;
+};
+
+/** Validation failure codes for a manually entered API key secret. */
+export type CustomApiKeyValidationError =
+  | 'empty'
+  | 'too_short'
+  | 'too_long'
+  | 'invalid_chars';
+
+/**
+ * Validate a manually entered API key before submitting it.
+ *
+ * Mirrors the backend contract: trimmed, 8..=256 characters, visible ASCII only
+ * (no spaces, newlines, control characters or non-ASCII).
+ */
+export const validateCustomApiKeyInput = (
+  raw: string,
+): CustomApiKeyValidationError | null => {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'empty';
+  }
+  if (trimmed.length < API_KEY_MIN_LENGTH) {
+    return 'too_short';
+  }
+  if (trimmed.length > API_KEY_MAX_LENGTH) {
+    return 'too_long';
+  }
+  if (!/^[\x21-\x7E]+$/.test(trimmed)) {
+    return 'invalid_chars';
+  }
+  return null;
+};
+
 /** Locale-formatted last-used timestamp, or the caller's "never used" copy. */
 export const resolveApiKeyLastUsedText = (
   lastUsedAt: string | null | undefined,

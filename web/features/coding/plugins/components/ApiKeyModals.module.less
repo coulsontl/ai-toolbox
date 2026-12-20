@@ -31,32 +31,49 @@
 
 // ---- API key editor (second-generation multi-section layout) ---------------
 
-.presetGrid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.presetCard {
+.presetBar {
   display: flex;
   min-width: 0;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px 11px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.presetBarLabel {
+  margin-right: 2px;
+  color: var(--pl-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.presetButton {
+  display: inline-flex;
+  min-height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px;
   border: 1px solid var(--pl-border);
-  border-radius: 10px;
+  border-radius: 6px;
   background: var(--pl-surface);
-  color: var(--pl-text-primary);
+  color: var(--pl-text-secondary);
   cursor: pointer;
   font: inherit;
-  text-align: left;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   transition:
     border-color 150ms var(--pl-ease),
-    background-color 150ms var(--pl-ease);
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
 
   &:hover {
     border-color: var(--pl-border-strong);
     background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
   }
 
   &:focus-visible {
@@ -65,70 +82,100 @@
   }
 }
 
-.presetCardActive {
+.presetButtonActive {
   border-color: var(--pl-accent-border);
   background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
 
   &:hover {
     border-color: var(--pl-accent-border);
     background: var(--pl-accent-bg-hover);
+    color: var(--pl-accent-text);
   }
 }
 
-.presetIcon {
-  display: inline-flex;
-  flex: 0 0 auto;
-  margin-top: 1px;
-  color: var(--pl-text-secondary);
-}
-
-.presetCardActive .presetIcon {
-  color: var(--pl-accent-text);
-}
-
-.presetBody {
+.basicFields {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 2px;
+  gap: 10px;
 }
 
-.presetTitle {
-  color: inherit;
+.formRow {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.formRowLabel {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+  color: var(--pl-text-secondary);
   font-size: 12px;
-  font-weight: 600;
-  line-height: 1.35;
+  font-weight: 500;
+  line-height: 1.4;
   white-space: nowrap;
 }
 
-.presetCardActive .presetTitle {
-  color: var(--pl-accent-text);
-}
-
-.presetDesc {
-  color: var(--pl-text-muted);
-  font-size: 10px;
-  line-height: 1.35;
-}
-
-.basicGrid {
-  display: grid;
-  grid-template-columns: 1fr 1.25fr;
-  gap: 12px;
-}
-
-.fieldGroup {
+.secretSection {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
 }
 
-.fieldLabel {
+.secretControls {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.secretInputWrap {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.secretInput {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.secretIconButton {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--pl-border);
+  border-radius: 6px;
+  background: var(--pl-surface-raised);
   color: var(--pl-text-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    border-color 150ms var(--pl-ease),
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover:not(:disabled) {
+    border-color: var(--pl-border-strong);
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
 }
 
 .requiredMark {
@@ -373,14 +420,78 @@
 }
 
 .ipPanel {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--pl-border);
+  border-radius: 10px;
+  background: var(--pl-surface);
+}
+
+.ipHeader {
+  display: flex;
+  width: 100%;
+  min-height: 40px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 14px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--pl-text-primary);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  transition: background-color 150ms var(--pl-ease);
+
+  &:hover {
+    background: var(--pl-surface-hover);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: -2px;
+  }
+}
+
+.ipHeaderTitle {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--pl-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ipStatusTag {
+  display: inline-flex;
+  min-height: 20px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid var(--pl-border);
+  border-radius: 999px;
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ipStatusTagActive {
+  border-color: var(--pl-accent-border);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+}
+
+.ipBody {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 6px;
-  padding: 12px 14px;
-  border: 1px solid var(--pl-border);
-  border-radius: 10px;
-  background: var(--pl-surface);
+  padding: 0 14px 12px;
 }
 
 .editorFooter {
@@ -811,15 +922,10 @@
   }
 }
 
-@media (max-width: 640px) {
-  .presetGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (max-width: 600px) {
-  .basicGrid {
+  .formRow {
     grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
   }
 }
 
@@ -827,7 +933,9 @@
   .rangeButton,
   .rowIconButton,
   .breakdownRow,
-  .presetCard,
+  .presetButton,
+  .secretIconButton,
+  .ipHeader,
   .scopeSegmentButton,
   .toolQuickAction {
     transition: none;
