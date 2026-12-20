@@ -1,6 +1,6 @@
 [package]
 name = "ai-toolbox-server"
-version = "1.2.6"
+version = "1.2.7"
 edition = "2021"
 description = "AI Toolbox headless server binary for Docker and remote deployments"
 license = "AGPL-3.0-or-later"
