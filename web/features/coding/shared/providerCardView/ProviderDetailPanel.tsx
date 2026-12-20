@@ -3,6 +3,7 @@ import { Button, Space, Typography, message } from 'antd';
 import { CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { middleEllipsis } from '@/utils/middleEllipsis';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import styles from './ProviderDetailPanel.module.less';
 
 const { Text, Title } = Typography;
@@ -91,7 +92,7 @@ const FieldCopyButton: React.FC<{ field: string; value: string }> = ({ field, va
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
+      await copyTextToClipboard(value);
       message.success(t('common.copied'));
     } catch {
       // The clipboard can be unavailable (no permission, no secure context).

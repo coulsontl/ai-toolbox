@@ -21,6 +21,7 @@ import {
 import { restrictToVerticalAxis, restrictToParentElement } from '@dnd-kit/modifiers';
 import { CSS } from '@dnd-kit/utilities';
 import * as mcpApi from '../../services/mcpApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { CreateMcpServerInput, UpdateMcpServerInput, McpTool, McpServer, StdioConfig, HttpConfig } from '../../types';
 import { MCP_SERVER_NAME_PATTERN } from '../../utils/mcpServerName';
 import {
@@ -597,7 +598,7 @@ export const AddMcpModal: React.FC<AddMcpModalProps> = ({
 
     const jsonStr = JSON.stringify(json, null, 2);
     try {
-      await navigator.clipboard.writeText(jsonStr);
+      await copyTextToClipboard(jsonStr);
       message.success(t('mcp.exportCopied'));
     } catch {
       // Fallback: show in a modal or alert

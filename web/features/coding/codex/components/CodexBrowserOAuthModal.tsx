@@ -8,6 +8,7 @@ import {
   cancelCodexOfficialAccountOauth,
   type CodexBrowserOAuthStartResult,
 } from '@/services/codexApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import OAuthCallbackPasteHelper from '@/features/auth/OAuthCallbackPasteHelper';
 import styles from './CodexBrowserOAuthModal.module.less';
 
@@ -130,7 +131,7 @@ const CodexBrowserOAuthModal: React.FC<CodexBrowserOAuthModalProps> = ({
   const handleCopyLink = async () => {
     if (!authSession) return;
     try {
-      await navigator.clipboard.writeText(authSession.authorizeUrl);
+      await copyTextToClipboard(authSession.authorizeUrl);
       message.success(t('common.copied'));
     } catch {
       message.error(t('common.copyFailed'));

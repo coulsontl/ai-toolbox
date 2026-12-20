@@ -12,6 +12,7 @@ import {
   type PluginPageSession,
   type RegisteredPluginPage,
 } from '@/services';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
   isPluginBridgeRecord,
   readPluginBridgeImagePayload,
@@ -752,10 +753,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
               return { ok: false, error: validated.error };
             }
             try {
-              if (!navigator.clipboard?.writeText) {
-                return { ok: false, error: 'Clipboard is unavailable in this window' };
-              }
-              await navigator.clipboard.writeText(validated.text);
+              await copyTextToClipboard(validated.text);
             } catch (error) {
               const detail = error instanceof Error && error.message
                 ? `: ${error.message}`

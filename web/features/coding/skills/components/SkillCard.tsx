@@ -32,6 +32,7 @@ import { flattenDescription } from '../utils/skillDescription';
 import { isBuiltinSkill } from '../utils/builtinSkill';
 import { hashTagColorIndex, normalizeTagList } from '../utils/skillTags';
 import { GitHubSourceIcon, ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import styles from './SkillCard.module.less';
 
 // Tag pill color classes, kept in sync with .tagColor0..7 below and with
@@ -174,7 +175,7 @@ const SkillCardContent = React.memo(function SkillCardContent({
   const handleCopy = async () => {
     if (!copyValue) return;
     try {
-      await navigator.clipboard.writeText(copyValue);
+      await copyTextToClipboard(copyValue);
       message.success(t('skills.copied'));
     } catch {
       message.error(t('skills.copyFailed'));

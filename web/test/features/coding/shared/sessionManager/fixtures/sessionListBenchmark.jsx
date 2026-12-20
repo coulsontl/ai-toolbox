@@ -110,6 +110,10 @@ window.__TAURI_INTERNALS__ = {
       return args.cleanup ? { sourcePath: args.sourcePath, cleanup: { removedWorkspaces: ['fixture-workspace'], removedTrustKeys: ['fixture-workspace'], removedDateDirs: [], skipped: [], failures: [] } } : { sourcePath: args.sourcePath };
     }
     if (command === 'plugin:dialog|open') return null;
+    if (command === 'copy_text_to_clipboard') {
+      window.fixtureCopiedText = args.text;
+      return null;
+    }
     throw new Error('Unexpected fixture command: ' + command);
   },
 };

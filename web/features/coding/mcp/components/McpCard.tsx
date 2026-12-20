@@ -37,6 +37,7 @@ import {
   normalizeTagList,
 } from '../utils/mcpTags';
 import { formatMcpServerExportJson } from '../utils/mcpServerExportJson';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import styles from './McpCard.module.less';
 
 const TAG_COLOR_CLASS_NAMES: readonly string[] = [
@@ -183,7 +184,7 @@ const McpCardContent = React.memo(function McpCardContent({
       return;
     }
     try {
-      await navigator.clipboard.writeText(configSummary);
+      await copyTextToClipboard(configSummary);
       message.success(t('mcp.copiedConfig'));
     } catch {
       message.error(t('mcp.copyFailed'));
@@ -294,7 +295,7 @@ const McpCardContent = React.memo(function McpCardContent({
 
   const handleCopyJson = React.useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(formatMcpServerExportJson(server));
+      await copyTextToClipboard(formatMcpServerExportJson(server));
       message.success(t('mcp.exportCopied'));
     } catch {
       message.error(t('mcp.copyFailed'));

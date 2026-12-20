@@ -13,6 +13,7 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { save } from '@tauri-apps/plugin-dialog';
 
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import SecondaryPageShell from '@/components/layout/SecondaryPageShell';
 import {
   deleteToolSession,
@@ -220,7 +221,7 @@ const SessionDetailPage: React.FC<SessionDetailPageProps> = ({
 
   const handleCopyText = async (text: string, successText: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextToClipboard(text);
       message.success(successText);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);

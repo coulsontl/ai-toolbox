@@ -11,23 +11,43 @@ import { isWebRuntime } from '../platform/runtimeCapabilities';
  * with the permission granted. The Tauri backend (arboard) talks to the OS
  * clipboard directly; the Web API remains the fallback for plain-browser dev.
  */
+// Plain HTTP on a LAN IP has no async clipboard API; write the payload through
+// a `copy` event listener and let execCommand('copy') only trigger the event.
+// Do not use a temporary textarea: antd 6 modals lock focus inside the dialog
+// (@rc-component/util `useLockFocus`), which steals focus back from
+// `textarea.select()` and drops the selection, so execCommand copies empty
+// text while still returning true.
+// The handler stops propagation (like antd's copy util) so other copy listeners
+// further down the event path (e.g. Monaco's textarea) cannot overwrite the
+// payload after we set it.
 const copyViaExecCommand = (text: string): boolean => {
-  if (typeof document === 'undefined' || !document.body) {
+  if (
+    typeof document === 'undefined'
+    || typeof document.addEventListener !== 'function'
+    || typeof document.removeEventListener !== 'function'
+  ) {
     return false;
   }
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
+  let copied = false;
+  const handleCopy = (event: ClipboardEvent) => {
+    if (!event.clipboardData) {
+      return;
+    }
+    event.stopPropagation();
+    event.preventDefault();
+    event.clipboardData.clearData();
+    event.clipboardData.setData('text/plain', text);
+    copied = true;
+  };
+  document.addEventListener('copy', handleCopy, true);
   try {
-    textarea.select();
-    return typeof document.execCommand === 'function' && document.execCommand('copy');
+    return typeof document.execCommand === 'function'
+      && document.execCommand('copy')
+      && copied;
   } catch {
     return false;
   } finally {
-    document.body.removeChild(textarea);
+    document.removeEventListener('copy', handleCopy, true);
   }
 };
 
@@ -42,8 +62,8 @@ export const copyTextToClipboard = async (text: string): Promise<void> => {
     } catch (error) {
       webError = error;
     }
-    // Plain HTTP on a LAN IP has no async clipboard API; fall back to
-    // execCommand('copy') so copy buttons keep working.
+    // Plain HTTP on a LAN IP has no async clipboard API; fall back to the copy
+    // event + execCommand('copy') so copy buttons keep working.
     if (copyViaExecCommand(text)) {
       return;
     }

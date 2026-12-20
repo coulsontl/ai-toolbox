@@ -8,6 +8,7 @@ import {
   cancelKimiOfficialAccountDeviceAuth,
   getKimiOfficialAccountAuthStatus,
 } from '@/services/kimiApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { KimiDeviceAuthStartResult, KimiAuthStatusEvent } from '@/types/kimi';
 import {
   createKimiDeviceAuthStatusClassifier,
@@ -143,8 +144,9 @@ export const KimiDeviceAuthModal: React.FC<KimiDeviceAuthModalProps> = ({
             </Button>
             <Button
               icon={<CopyOutlined />}
-              onClick={() => void navigator.clipboard.writeText(authSession.userCode).then(
+              onClick={() => void copyTextToClipboard(authSession.userCode).then(
                 () => message.success(t('common.copied')),
+                () => message.error(t('common.copyFailed')),
               )}
             >
               {t('common.copy')}

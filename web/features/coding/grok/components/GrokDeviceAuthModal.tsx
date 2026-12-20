@@ -8,6 +8,7 @@ import {
   cancelGrokOfficialAccountDeviceAuth,
   type GrokDeviceAuthStartResult,
 } from '@/services/grokApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 
 const { Text } = Typography;
 
@@ -120,8 +121,9 @@ const GrokDeviceAuthModal: React.FC<GrokDeviceAuthModalProps> = ({
             </Button>
             <Button
               icon={<CopyOutlined />}
-              onClick={() => void navigator.clipboard.writeText(authSession.userCode).then(
+              onClick={() => void copyTextToClipboard(authSession.userCode).then(
                 () => message.success(t('common.copied')),
+                () => message.error(t('common.copyFailed')),
               )}
             >
               {t('common.copy')}

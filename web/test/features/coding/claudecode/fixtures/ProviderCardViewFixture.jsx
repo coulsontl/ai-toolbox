@@ -194,6 +194,12 @@ window.__TAURI_INTERNALS__ = {
       // --- app shell --------------------------------------------------------
       case 'refresh_tray_menu': return null;
       case 'get_settings': return null;
+      // Copy buttons go through copyTextToClipboard, which routes to the Tauri
+      // backend in this desktop-shaped fixture.
+      case 'copy_text_to_clipboard': {
+        clipboardWrites.push(args.text);
+        return null;
+      }
       case 'plugin:event|listen': return 1;
       case 'plugin:event|unlisten': return null;
       case 'plugin:opener|reveal_item_in_dir': return null;

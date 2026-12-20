@@ -4,6 +4,7 @@ import { Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { previewDeepLinkImport, type DeepLinkImportPreview, type DeepLinkImportRequest, type ImportConflictPolicy } from '@/services/deeplinkApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import { buildProviderShareUrl } from './providerShareUrl';
 import { importDeepLinkRequest } from './deeplinkImportAction';
 import { PROVIDER_SHARE_TOOLS, type SharedApiFormat, type SharedModel } from './providerTransfer';
@@ -102,7 +103,7 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
   };
 
   const handleCopy = async () => {
-    try { await navigator.clipboard.writeText(shareUrl); message.success(t('common.copied')); }
+    try { await copyTextToClipboard(shareUrl); message.success(t('common.copied')); }
     catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
   };
 

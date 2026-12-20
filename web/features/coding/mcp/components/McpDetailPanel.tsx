@@ -17,6 +17,7 @@ import { useRuntimeStore } from '@/stores/runtimeStore';
 import { applyPublicUrl } from '@/utils/publicUrl';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import { formatRelativeTime } from '@/features/coding/shared/sessionManager/utils';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { McpServer, McpTool } from '../types';
 import {
   getMcpCommandPackageVersion,
@@ -116,7 +117,7 @@ export const McpDetailPanel = React.memo(function McpDetailPanel({
 
   const handleCopyValue = React.useCallback(async (value: string) => {
     try {
-      await navigator.clipboard.writeText(value);
+      await copyTextToClipboard(value);
       message.success(t('mcp.copiedConfig'));
     } catch {
       message.error(t('mcp.copyFailed'));

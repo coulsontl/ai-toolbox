@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import { triggerFileDownload } from '@/platform/web-shim/download';
 import * as api from '../../services/skillsApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { SkillInventoryPreview } from '../../types';
 import styles from './SkillInventoryModal.module.less';
 
@@ -60,7 +61,7 @@ export const SkillInventoryModal: React.FC<SkillInventoryModalProps> = ({ open, 
         }
       }
       const prompt = t('skills.inventory.agentPromptText', { path: currentExportPath });
-      await navigator.clipboard.writeText(prompt);
+      await copyTextToClipboard(prompt);
       message.success(t('skills.inventory.copyPromptSuccess'));
     } catch (error) {
       message.error(String(error));

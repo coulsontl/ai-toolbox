@@ -27,6 +27,7 @@ import { parseFrontmatterLines, splitSkillFrontmatter } from '../utils/skillFron
 import { toGitWebUrl } from '../utils/gitUrl';
 import { getSkillManifestPath } from '../utils/skillPath';
 import { GitHubSourceIcon, ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import cardStyles from './SkillCard.module.less';
 import styles from './SkillDetailPanel.module.less';
 
@@ -182,7 +183,7 @@ export const SkillDetailPanel: React.FC<SkillDetailPanelProps> = ({
 
   const handleCopyCentralPath = React.useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(skill.central_path);
+      await copyTextToClipboard(skill.central_path);
       message.success(t('skills.copied'));
     } catch {
       message.error(t('skills.copyFailed'));

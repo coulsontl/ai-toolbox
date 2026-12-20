@@ -85,6 +85,7 @@ import {
   type GatewayRequestTableRow,
 } from '../utils/gatewayLiveRequests';
 import { formatContextTierThreshold } from '../utils/modelPricing';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import GatewayRequestPrivacyBlock from './GatewayRequestPrivacyBlock';
 import styles from './GatewayRequestsView.module.less';
 
@@ -309,7 +310,7 @@ const CollapsiblePre: React.FC<CollapsiblePreProps> = ({ content, fallback }) =>
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(content);
+      await copyTextToClipboard(content);
     } catch {
       return;
     }

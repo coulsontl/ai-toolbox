@@ -216,6 +216,12 @@ const pendingAccountLists = [];
 let deferAccountList = false;
 const baseInvoke = createCodexPageInvoke(state);
 const invoke = async (command, args) => {
+  // Copy buttons go through copyTextToClipboard, which routes to the Tauri
+  // backend in this desktop-shaped fixture.
+  if (command === 'copy_text_to_clipboard') {
+    clipboardWrites.push(args.text);
+    return null;
+  }
   if (parameters.has('credits') && command === 'list_codex_official_accounts' && deferAccountList) {
     deferAccountList = false;
     const snapshot = await baseInvoke(command, args);

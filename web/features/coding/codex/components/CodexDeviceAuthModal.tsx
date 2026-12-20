@@ -8,6 +8,7 @@ import {
   cancelCodexOfficialAccountDeviceAuth,
   type CodexDeviceAuthStartResult,
 } from '@/services/codexApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 
 const { Text } = Typography;
 
@@ -100,8 +101,9 @@ const CodexDeviceAuthModal: React.FC<CodexDeviceAuthModalProps> = ({
             </Button>
             <Button
               icon={<CopyOutlined />}
-              onClick={() => void navigator.clipboard.writeText(authSession.userCode).then(
+              onClick={() => void copyTextToClipboard(authSession.userCode).then(
                 () => message.success(t('common.copied')),
+                () => message.error(t('common.copyFailed')),
               )}
             >
               {t('common.copy')}

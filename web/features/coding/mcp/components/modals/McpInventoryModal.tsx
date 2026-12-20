@@ -4,6 +4,7 @@ import { CheckOutlined, DownloadOutlined, FileSearchOutlined, FolderOpenOutlined
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import * as api from '../../services/mcpApi';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { McpGroupInventoryPreview } from '../../types';
 import styles from './McpInventoryModal.module.less';
 
@@ -67,7 +68,7 @@ export const McpInventoryModal: React.FC<McpInventoryModalProps> = ({ open, onCl
         currentExportPath = exported;
       }
       const prompt = t('mcp.inventory.agentPromptText', { path: currentExportPath });
-      await navigator.clipboard.writeText(prompt);
+      await copyTextToClipboard(prompt);
       message.success(t('mcp.inventory.copyPromptSuccess'));
     } catch (error) {
       message.error(String(error));

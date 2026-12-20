@@ -29,6 +29,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { open } from '@tauri-apps/plugin-dialog';
 
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 
 import {
   deleteToolSessions,
@@ -844,7 +845,7 @@ const SessionManagerContent: React.FC<SessionManagerContentProps> = ({
   const handleCopyResumeCommand = React.useCallback(async (command: string) => {
     const visibleContextId = captureVisibleContextId();
     try {
-      await navigator.clipboard.writeText(command);
+      await copyTextToClipboard(command);
       if (shouldShowVisibleFeedback(visibleContextId)) {
         message.success(t('sessionManager.copyResumeSuccess'));
       }
