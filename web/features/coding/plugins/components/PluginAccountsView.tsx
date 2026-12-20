@@ -134,6 +134,10 @@ import {
   refreshPluginProvidersShared,
 } from '../utils/providerCache';
 import {
+  countActivePluginAccounts,
+  pruneDisabledPluginProviders,
+} from '../utils/pluginProviderSync';
+import {
   DEFAULT_PLUGIN_TABLE_PAGE_SIZE,
   normalizePluginTablePageSize,
   paginateItems,
@@ -169,6 +173,12 @@ interface PluginAccountsViewProps {
   active: boolean;
   refreshKey: number;
   installedPlugins: InstalledPluginRecord[];
+  /** True once the parent resolved the installed list at least once. */
+  installedPluginsLoaded?: boolean;
+  /** Bumped after the parent's debounced provider prefetch warmed the cache. */
+  providersPrefetchedSeq?: number;
+  /** Report the active plugin account count for the sidebar badge. */
+  onActivePluginAccountCountChange?: (count: number | null) => void;
   /** Only query the Bun host when at least one provider plugin is enabled. */
   hasProviderPlugins: boolean;
   /** Actions available from a plugin channel's header menu. */
@@ -182,6 +192,8 @@ interface PluginAccountsViewProps {
   onPanelOptionsChanged?: (pluginId: string, options: Record<string, unknown>) => void;
   onOpenInstall?: (packageName: string) => void;
   onDataChanged: () => Promise<void>;
+  /** Custom-channel-only mutations; must not invalidate plugin provider cache. */
+  onCustomChannelsChanged?: () => Promise<void>;
   onBrowseMarket: () => void;
   onOpenRuntime: () => void;
   /** Persisted channel sort mode; defaults to `'default'` when omitted. */
@@ -306,6 +318,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   active,
   refreshKey,
   installedPlugins,
+  installedPluginsLoaded = false,
+  providersPrefetchedSeq,
+  onActivePluginAccountCountChange,
   hasProviderPlugins,
   providerActions,
   onTriggerAction,
@@ -313,6 +328,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   onPanelOptionsChanged,
   onOpenInstall,
   onDataChanged,
+  onCustomChannelsChanged,
   onBrowseMarket,
   onOpenRuntime,
   channelSortMode,
@@ -328,6 +344,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [accounts, setAccounts] = React.useState<PluginAccountSummary[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [providersSyncing, setProvidersSyncing] = React.useState(false);
+  const [providersLoaded, setProvidersLoaded] = React.useState(false);
   const [pluginLoadError, setPluginLoadError] = React.useState<string | null>(null);
   const [customLoadError, setCustomLoadError] = React.useState<string | null>(null);
   const [accountsLoadFailed, setAccountsLoadFailed] = React.useState(false);
@@ -392,12 +410,25 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const loadSeqRef = React.useRef(0);
   const providerRequestSeqRef = React.useRef(0);
   const pluginProvidersRef = React.useRef<PluginProviderRow[]>([]);
+  const installedPluginsRef = React.useRef<InstalledPluginRecord[]>(installedPlugins);
+  const installedPluginsLoadedRef = React.useRef(installedPluginsLoaded);
+  const activeRef = React.useRef(active);
+  const lastAdoptedPrefetchSeqRef = React.useRef(0);
   const checkinSnapshotRef = React.useRef<CheckinScheduleSnapshot | null>(null);
   const checkinSnapshotSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     pluginProvidersRef.current = pluginProviders;
   }, [pluginProviders]);
+
+  React.useLayoutEffect(() => {
+    installedPluginsRef.current = installedPlugins;
+    installedPluginsLoadedRef.current = installedPluginsLoaded;
+  }, [installedPlugins, installedPluginsLoaded]);
+
+  React.useLayoutEffect(() => {
+    activeRef.current = active;
+  }, [active]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), SEARCH_DEBOUNCE_MS);
@@ -518,19 +549,33 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     const providersPromise = hasProviderPlugins
       ? loadPluginProvidersShared(manual)
       : Promise.resolve<PluginProviderRow[]>([]);
+    setProvidersSyncing(hasProviderPlugins);
     const slowLane = providersPromise.then(
       (rows) => {
+        if (providerSeq === providerRequestSeqRef.current) {
+          setProvidersSyncing(false);
+        }
         if (seq !== loadSeqRef.current || providerSeq !== providerRequestSeqRef.current) {
           return { error: null as string | null };
         }
-        setPluginProviders(rows);
+        setPluginProviders(pruneDisabledPluginProviders(
+          rows,
+          installedPluginsRef.current,
+          installedPluginsLoadedRef.current,
+        ));
         setPluginLoadError(null);
+        if (hasProviderPlugins) {
+          setProvidersLoaded(true);
+        }
         if (!manual) {
           setLoading(false);
         }
         return { error: null as string | null };
       },
       (error) => {
+        if (providerSeq === providerRequestSeqRef.current) {
+          setProvidersSyncing(false);
+        }
         if (seq !== loadSeqRef.current || providerSeq !== providerRequestSeqRef.current) {
           return { error: null as string | null };
         }
@@ -538,6 +583,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         if (hasProviderPlugins) {
           nextPluginError = formatPluginError(error);
           setPluginLoadError(nextPluginError);
+          // Never keep rows of a disabled or uninstalled plugin on screen just
+          // because the slow probe failed.
+          setPluginProviders((current) => pruneDisabledPluginProviders(
+            current,
+            installedPluginsRef.current,
+            installedPluginsLoadedRef.current,
+          ));
         } else {
           setPluginProviders([]);
           setPluginLoadError(null);
@@ -629,6 +681,144 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     void loadAll(false);
   }, [active, loadAll, refreshKey]);
 
+  // Drop plugin channels the moment the installed list says their plugin was
+  // disabled or uninstalled, even while this keep-alive stage is hidden.
+  React.useEffect(() => {
+    if (!installedPluginsLoaded) {
+      return;
+    }
+    setPluginProviders((current) => pruneDisabledPluginProviders(
+      current,
+      installedPlugins,
+      true,
+    ));
+    if (!hasProviderPlugins) {
+      setPluginLoadError(null);
+    }
+    const isStillActive = (provider: PluginProviderRow | null): boolean => (
+      provider === null
+      || pruneDisabledPluginProviders([provider], installedPlugins, true).length > 0
+    );
+    setTestProvider((current) => (isStillActive(current) ? current : null));
+    setDirectLoginProvider((current) => (isStillActive(current) ? current : null));
+    setAddToCliProvider((current) => (isStillActive(current) ? current : null));
+  }, [hasProviderPlugins, installedPlugins, installedPluginsLoaded]);
+
+  // The parent's debounced prefetch warms the shared provider cache while this
+  // tab is hidden. Adopt those rows without starting another host probe. Only
+  // an actually new prefetch sequence triggers adoption; switching away from
+  // the tab must never cancel an in-flight request or start a probe.
+  React.useEffect(() => {
+    if (!providersPrefetchedSeq) {
+      return;
+    }
+    if (providersPrefetchedSeq === lastAdoptedPrefetchSeqRef.current) {
+      return;
+    }
+    lastAdoptedPrefetchSeqRef.current = providersPrefetchedSeq;
+    if (activeRef.current || !hasProviderPlugins) {
+      return;
+    }
+    let disposed = false;
+    const providerSeq = providerRequestSeqRef.current + 1;
+    providerRequestSeqRef.current = providerSeq;
+    void loadPluginProvidersShared(false)
+      .then((rows) => {
+        if (disposed || providerSeq !== providerRequestSeqRef.current) {
+          return;
+        }
+        setPluginProviders(pruneDisabledPluginProviders(
+          rows,
+          installedPluginsRef.current,
+          installedPluginsLoadedRef.current,
+        ));
+        setPluginLoadError(null);
+        setProvidersLoaded(true);
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
+  }, [hasProviderPlugins, providersPrefetchedSeq]);
+
+  React.useEffect(() => {
+    if (!onActivePluginAccountCountChange) {
+      return;
+    }
+    if (!hasProviderPlugins) {
+      onActivePluginAccountCountChange(0);
+      return;
+    }
+    if (!providersLoaded && pluginProviders.length === 0) {
+      return;
+    }
+    onActivePluginAccountCountChange(
+      countActivePluginAccounts(accounts, pluginProviders),
+    );
+  }, [
+    accounts,
+    hasProviderPlugins,
+    onActivePluginAccountCountChange,
+    pluginProviders,
+    providersLoaded,
+  ]);
+
+  // A provider-plugin transition invalidates the previously reported exact
+  // count. When plugins become enabled again, hand the badge back to the
+  // parent's installed-manifest fallback until fresh provider rows land.
+  const previousHasProviderPluginsRef = React.useRef(hasProviderPlugins);
+  React.useEffect(() => {
+    const previous = previousHasProviderPluginsRef.current;
+    if (previous === hasProviderPlugins) {
+      return;
+    }
+    previousHasProviderPluginsRef.current = hasProviderPlugins;
+    setProvidersLoaded(false);
+    if (!previous && hasProviderPlugins) {
+      onActivePluginAccountCountChange?.(null);
+    }
+  }, [hasProviderPlugins, onActivePluginAccountCountChange]);
+
+  // Installing, replacing or removing one provider plugin while others remain
+  // enabled keeps `hasProviderPlugins` true but changes the provider set, so
+  // track the enabled spec fingerprint and fall back to the parent count until
+  // the refreshed provider rows arrive.
+  const enabledProviderSpecsKey = React.useMemo(() => {
+    const specs = new Set<string>();
+    for (const plugin of installedPlugins) {
+      if (!plugin.enabled || !plugin.hasProviderEntry) {
+        continue;
+      }
+      const spec = plugin.spec?.trim();
+      if (spec) {
+        specs.add(spec);
+      }
+    }
+    return Array.from(specs).sort().join('\n');
+  }, [installedPlugins]);
+  const lastEnabledProviderSpecsKeyRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!installedPluginsLoaded) {
+      return;
+    }
+    const previous = lastEnabledProviderSpecsKeyRef.current;
+    lastEnabledProviderSpecsKeyRef.current = enabledProviderSpecsKey;
+    if (enabledProviderSpecsKey === '' || enabledProviderSpecsKey === previous) {
+      return;
+    }
+    setProvidersLoaded(false);
+    if (hasProviderPlugins) {
+      onActivePluginAccountCountChange?.(null);
+    } else {
+      onActivePluginAccountCountChange?.(0);
+    }
+  }, [
+    enabledProviderSpecsKey,
+    hasProviderPlugins,
+    installedPluginsLoaded,
+    onActivePluginAccountCountChange,
+  ]);
+
   React.useEffect(() => {
     if (!active || !checkinOpen) {
       return;
@@ -661,6 +851,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setSelectedChannelIds(new Set());
     setBulkTagsOpen(false);
     setCheckinOpen(false);
+    setProvidersSyncing(false);
   }, [active]);
 
   const reloadAccounts = React.useCallback(async () => {
@@ -674,24 +865,40 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
 
   const reloadPluginProviders = React.useCallback(async () => {
     if (!hasProviderPlugins) {
+      setProvidersSyncing(false);
       return;
     }
     // Bump the provider generation so an older slow `loadAll` response cannot
     // overwrite this fresher probe when it settles later.
     const providerSeq = providerRequestSeqRef.current + 1;
     providerRequestSeqRef.current = providerSeq;
+    setProvidersSyncing(true);
     try {
       const rows = await loadPluginProvidersShared(true);
       if (providerSeq !== providerRequestSeqRef.current) {
         return;
       }
-      setPluginProviders(rows);
+      setPluginProviders(pruneDisabledPluginProviders(
+        rows,
+        installedPluginsRef.current,
+        installedPluginsLoadedRef.current,
+      ));
       setPluginLoadError(null);
+      setProvidersLoaded(true);
     } catch (error) {
       if (providerSeq !== providerRequestSeqRef.current) {
         return;
       }
       setPluginLoadError(formatPluginError(error));
+      setPluginProviders((current) => pruneDisabledPluginProviders(
+        current,
+        installedPluginsRef.current,
+        installedPluginsLoadedRef.current,
+      ));
+    } finally {
+      if (providerSeq === providerRequestSeqRef.current) {
+        setProvidersSyncing(false);
+      }
     }
   }, [hasProviderPlugins]);
 
@@ -706,6 +913,10 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     void reloadPluginProviders();
     void reloadCheckinSnapshot();
   }, [onDataChanged, reloadAccounts, reloadCheckinSnapshot, reloadPluginProviders]);
+
+  const notifyCustomChannelsChanged = React.useCallback(() => (
+    (onCustomChannelsChanged ?? onDataChanged)()
+  ), [onCustomChannelsChanged, onDataChanged]);
 
   const handleDrawerAccountsChanged = React.useCallback(async () => {
     await reloadAccounts();
@@ -1530,14 +1741,14 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setEditorChannel(null);
     clearCustomChannelParams(saved.id);
     message.success(t('plugins.accounts.custom.saved'));
-    void onDataChanged();
+    void notifyCustomChannelsChanged();
   };
 
   const handleModelsSaved = (saved: CustomChannelView) => {
     replaceCustomChannel(saved);
     setModelsChannel(null);
     message.success(t('plugins.accounts.custom.modelsSaved'));
-    void onDataChanged();
+    void notifyCustomChannelsChanged();
   };
 
   // The new channel dialogs stay open across their own mutations, so both the
@@ -1553,7 +1764,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setEndpointsChannel(keepSavedChannel);
     setKeysChannel(keepSavedChannel);
     setUsageChannel(keepSavedChannel);
-    void onDataChanged();
+    void notifyCustomChannelsChanged();
   };
 
   const handleCustomChannelMenu = (
@@ -1652,7 +1863,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       const saved = await updateCustomChannel({ id: channel.id, enabled });
       replaceCustomChannel(saved);
       message.success(t('plugins.accounts.custom.toggleSuccess'));
-      void onDataChanged();
+      void notifyCustomChannelsChanged();
     } catch (error) {
       message.error(
         t('plugins.accounts.custom.toggleFailed', { error: formatPluginError(error) }),
@@ -1720,7 +1931,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
           });
           clearCustomChannelParams(channel.id);
           message.success(t('plugins.accounts.custom.deleteSuccess'));
-          void onDataChanged();
+          void notifyCustomChannelsChanged();
         } catch (error) {
           message.error(
             t('plugins.accounts.custom.deleteFailed', {
@@ -1804,16 +2015,34 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   };
 
   const handleRefreshModels = async () => {
+    const providerSeq = providerRequestSeqRef.current + 1;
+    providerRequestSeqRef.current = providerSeq;
     setModelsRefreshing(true);
+    setProvidersSyncing(true);
     try {
-      setPluginProviders(await refreshPluginProvidersShared());
+      const rows = await refreshPluginProvidersShared();
+      if (providerSeq !== providerRequestSeqRef.current) {
+        return;
+      }
+      setPluginProviders(pruneDisabledPluginProviders(
+        rows,
+        installedPluginsRef.current,
+        installedPluginsLoadedRef.current,
+      ));
       setPluginLoadError(null);
+      setProvidersLoaded(true);
       message.success(t('plugins.accounts.modelsRefreshed'));
     } catch (error) {
+      if (providerSeq !== providerRequestSeqRef.current) {
+        return;
+      }
       message.error(
         t('plugins.accounts.modelsRefreshFailed', { error: formatPluginError(error) }),
       );
     } finally {
+      if (providerSeq === providerRequestSeqRef.current) {
+        setProvidersSyncing(false);
+      }
       setModelsRefreshing(false);
     }
   };
@@ -2746,7 +2975,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             >
               <RefreshCw
                 size={15}
-                className={refreshing ? styles.spin : undefined}
+                className={refreshing || providersSyncing ? styles.spin : undefined}
                 aria-hidden="true"
               />
             </button>

@@ -38,6 +38,7 @@ import {
   setPluginApiKeyEnabled,
   setPluginApiKeyNetworkAccess,
   type CustomChannelView,
+  type InstalledPluginRecord,
   type PluginApiKeyAccessScope,
   type PluginApiKeyListResponse,
   type PluginApiKeyView,
@@ -59,6 +60,7 @@ import {
   type ApiKeyToolOption,
 } from '../utils/apiKeyHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
+import { pruneDisabledApiKeyChannelOptions } from '../utils/pluginProviderSync';
 import { loadPluginProvidersShared } from '../utils/providerCache';
 import ApiKeyEditorModal, { type ApiKeyChannelOption } from './ApiKeyEditorModal';
 import ApiKeyNetworkAllowlistModal from './ApiKeyNetworkAllowlistModal';
@@ -73,6 +75,10 @@ interface PluginApiKeysViewProps {
   refreshKey: number;
   /** Only query the Bun host for channel lists when a provider plugin is enabled. */
   hasProviderPlugins: boolean;
+  /** Latest installed plugin records, used to drop channels of removed plugins. */
+  installedPlugins?: InstalledPluginRecord[];
+  /** True once the installed plugin list has loaded at least once. */
+  installedPluginsLoaded?: boolean;
   /** Sidebar badge = total number of keys (no search/filter applied). */
   onApiKeysCountChange: (count: number) => void;
 }
@@ -92,6 +98,8 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   active,
   refreshKey,
   hasProviderPlugins,
+  installedPlugins,
+  installedPluginsLoaded = false,
   onApiKeysCountChange,
 }) => {
   const { t, i18n } = useTranslation();
@@ -128,6 +136,13 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const keysRequestSeqRef = React.useRef(0);
   const channelsRequestSeqRef = React.useRef(0);
   const loadSeqRef = React.useRef(0);
+  const installedPluginsRef = React.useRef<InstalledPluginRecord[]>(installedPlugins ?? []);
+  const installedPluginsLoadedRef = React.useRef(installedPluginsLoaded);
+
+  React.useLayoutEffect(() => {
+    installedPluginsRef.current = installedPlugins ?? [];
+    installedPluginsLoadedRef.current = installedPluginsLoaded;
+  }, [installedPlugins, installedPluginsLoaded]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), SEARCH_DEBOUNCE_MS);
@@ -225,16 +240,21 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
 
   /** Rebuild the option list from the shared provider cache, keeping customs. */
   const mergeProviderChannelOptions = React.useCallback((providerRows: PluginProviderRow[]) => {
-    setChannelOptions((current) => [
-      ...providerRows.map((provider) => ({
-        id: provider.id,
-        name: provider.name || provider.id,
-        source: 'plugin' as const,
-        enabled: true,
-        tags: provider.tags ?? [],
-      })),
-      ...current.filter((option) => option.source === 'custom'),
-    ]);
+    setChannelOptions((current) => pruneDisabledApiKeyChannelOptions(
+      [
+        ...providerRows.map((provider) => ({
+          id: provider.id,
+          name: provider.name || provider.id,
+          source: 'plugin' as const,
+          enabled: true,
+          tags: provider.tags ?? [],
+          pluginSpec: provider.spec,
+        })),
+        ...current.filter((option) => option.source === 'custom'),
+      ],
+      installedPluginsRef.current,
+      installedPluginsLoadedRef.current,
+    ));
   }, []);
 
   /**
@@ -422,6 +442,19 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     }
     void loadAll(false);
   }, [active, loadAll, refreshKey]);
+
+  // Drop channel options whose owning plugin was just removed or disabled,
+  // without waiting for a provider reload.
+  React.useEffect(() => {
+    if (!installedPluginsLoaded || !installedPlugins) {
+      return;
+    }
+    setChannelOptions((current) => pruneDisabledApiKeyChannelOptions(
+      current,
+      installedPlugins,
+      true,
+    ));
+  }, [installedPlugins, installedPluginsLoaded]);
 
   // Portal modals would stay on screen while this keep-alive stage is hidden.
   React.useEffect(() => {

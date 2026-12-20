@@ -51,6 +51,8 @@ export interface ApiKeyChannelOption {
   source: 'plugin' | 'custom';
   enabled: boolean;
   tags?: string[];
+  /** Owning plugin spec for `source: 'plugin'` options; used to drop stale entries. */
+  pluginSpec?: string;
 }
 
 export interface ApiKeyEditorSavedResult {

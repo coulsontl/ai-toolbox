@@ -717,6 +717,10 @@ pub fn plugins_agents_set_enabled(
     store::set_agent_enabled(manager.db(), &agent.id, enabled)?;
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
+    let _ = app.emit(
+        "plugins-changed",
+        serde_json::json!({ "id": format!("agent:{}", agent.id) }),
+    );
     let index =
         store::official_account_index_for_scope(manager.db(), &agent.provider_scope())?;
     Ok(AgentCliInfo::from_manifest(&agent, enabled).with_official_account_index(index))
@@ -741,6 +745,10 @@ pub fn plugins_agents_install(
     store::set_agent_enabled(manager.db(), &agent.id, true)?;
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
+    let _ = app.emit(
+        "plugins-changed",
+        serde_json::json!({ "id": format!("agent:{}", agent.id) }),
+    );
     let index =
         store::official_account_index_for_scope(manager.db(), &agent.provider_scope())?;
     Ok(AgentCliInfo::from_manifest(&agent, true).with_official_account_index(index))
@@ -769,6 +777,10 @@ pub fn plugins_agents_uninstall(
     store::set_agent_enabled(manager.db(), &agent.id, false)?;
     crate::coding::tools::plugin_registry::sync_plugin_runtime_tools_for_manager(&manager);
     let _ = app.emit("config-changed", "window");
+    let _ = app.emit(
+        "plugins-changed",
+        serde_json::json!({ "id": format!("agent:{}", agent.id) }),
+    );
     Ok(())
 }
 

@@ -32,6 +32,7 @@ import {
   MODEL_ROUTER_PROVIDER_ID,
   setPluginModelRouteEnabled,
   type CustomChannelView,
+  type InstalledPluginRecord,
   type ModelRouteLoadBalancerStrategy,
   type ModelRouteStickyMode,
   type PluginAccountSummary,
@@ -43,6 +44,7 @@ import {
 import { customChannelToProviderRow, isCustomChannelProvider } from '../utils/customChannelHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { loadPluginProvidersShared } from '../utils/providerCache';
+import { pruneDisabledPluginProviders } from '../utils/pluginProviderSync';
 import {
   buildModelRouteProviderModelIds,
   buildModelRouteTableGridLayout,
@@ -83,6 +85,12 @@ interface PluginModelRoutesViewProps {
   refreshKey: number;
   /** Only query the Bun host for channel lists when a provider plugin is enabled. */
   hasProviderPlugins: boolean;
+  /** Installed plugin records used to prune disabled/uninstalled channels immediately. */
+  installedPlugins?: InstalledPluginRecord[];
+  /** True once the parent resolved the installed plugin list. */
+  installedPluginsLoaded?: boolean;
+  /** Bumped after the parent's debounced provider prefetch warmed the cache. */
+  providersPrefetchedSeq?: number;
   /** Signed-in accounts, used to flag channels no one has signed in to. */
   accounts: PluginAccountSummary[];
   onModelRoutesCountChange: (count: number) => void;
@@ -114,6 +122,9 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   active,
   refreshKey,
   hasProviderPlugins,
+  installedPlugins,
+  installedPluginsLoaded = false,
+  providersPrefetchedSeq,
   accounts: initialAccounts,
   onModelRoutesCountChange,
 }) => {
@@ -127,9 +138,18 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [settings, setSettings] = React.useState<PluginModelRouterSettings | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [providersSyncing, setProvidersSyncing] = React.useState(false);
   // Guards route and channel state against slow earlier loads overwriting newer ones.
   const routesRequestSeqRef = React.useRef(0);
   const providersRequestSeqRef = React.useRef(0);
+  const providersReloadSeqRef = React.useRef(0);
+  const customChannelsRef = React.useRef<CustomChannelView[]>([]);
+  const installedPluginsRef = React.useRef<InstalledPluginRecord[]>(installedPlugins ?? []);
+  const installedPluginsLoadedRef = React.useRef(installedPluginsLoaded);
+  const pluginProvidersErrorTextRef = React.useRef<string | null>(null);
+  const customChannelsErrorTextRef = React.useRef<string | null>(null);
+  const activeRef = React.useRef(active);
+  const lastAdoptedPrefetchSeqRef = React.useRef(0);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [providersLoadError, setProvidersLoadError] = React.useState<string | null>(null);
   const [providersReloading, setProvidersReloading] = React.useState(false);
@@ -160,6 +180,19 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   React.useEffect(() => {
     setAccounts(initialAccounts);
   }, [initialAccounts]);
+
+  React.useLayoutEffect(() => {
+    customChannelsRef.current = customChannels;
+  }, [customChannels]);
+
+  React.useLayoutEffect(() => {
+    installedPluginsRef.current = installedPlugins ?? [];
+    installedPluginsLoadedRef.current = installedPluginsLoaded;
+  }, [installedPlugins, installedPluginsLoaded]);
+
+  React.useLayoutEffect(() => {
+    activeRef.current = active;
+  }, [active]);
 
   // One source of truth for the sidebar badge: every local mutation and every
   // reload lands in `routes`, so the count never drifts from the visible list.
@@ -249,101 +282,184 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     providerModelIdsByProvider,
   ]);
 
+  const updateProvidersLoadError = React.useCallback(() => {
+    const parts = [pluginProvidersErrorTextRef.current, customChannelsErrorTextRef.current]
+      .filter((value): value is string => Boolean(value));
+    setProvidersLoadError(parts.length > 0 ? parts.join(' · ') : null);
+  }, []);
+
   const loadAll = React.useCallback(async (manual: boolean) => {
     if (manual) {
       setRefreshing(true);
     } else {
+      setRefreshing(false);
       setLoading(true);
     }
     const routesSeq = routesRequestSeqRef.current + 1;
     routesRequestSeqRef.current = routesSeq;
     const providersSeq = providersRequestSeqRef.current + 1;
     providersRequestSeqRef.current = providersSeq;
-    // Apply routes as soon as SQLite responds so slow provider host queries
-    // never delay or hide a freshly saved route list.
-    const routesPromise = listPluginModelRoutes().then(
-      (value) => {
-        if (routesSeq === routesRequestSeqRef.current) {
-          setRoutes(value);
-          setLoadError(null);
+    // `loadAll` takes over the provider lane: detach any in-flight
+    // `reloadProviders` spinner so it cannot stay stuck when that call bails out.
+    providersReloadSeqRef.current += 1;
+    setProvidersReloading(false);
+
+    // Slow lane: the Bun provider probe. It updates channels on its own once
+    // it settles, without ever blocking routes, settings or custom channels.
+    setProvidersSyncing(hasProviderPlugins);
+    const pluginRowsPromise = hasProviderPlugins
+      ? loadPluginProvidersShared(manual)
+      : Promise.resolve<PluginProviderRow[]>([]);
+    const providersLane = pluginRowsPromise.then(
+      (pluginRows) => {
+        if (providersSeq !== providersRequestSeqRef.current) {
+          return { pluginError: null as string | null };
         }
-        return value;
+        setProvidersSyncing(false);
+        pluginProvidersErrorTextRef.current = null;
+        const prunedPluginRows = pruneDisabledPluginProviders(
+          pluginRows,
+          installedPluginsRef.current,
+          installedPluginsLoadedRef.current,
+        );
+        setProviders([
+          ...prunedPluginRows,
+          ...customChannelsRef.current.map(customChannelToProviderRow),
+        ]);
+        updateProvidersLoadError();
+        return { pluginError: null as string | null };
       },
-      (reason) => {
-        if (routesSeq === routesRequestSeqRef.current) {
-          setLoadError(formatPluginError(reason));
+      (error) => {
+        if (providersSeq !== providersRequestSeqRef.current) {
+          return { pluginError: null as string | null };
         }
-        throw reason;
+        setProvidersSyncing(false);
+        const pluginError = hasProviderPlugins ? formatPluginError(error) : null;
+        pluginProvidersErrorTextRef.current = pluginError;
+        // Keep the last known plugin channels (pruned against the latest
+        // installed list) and re-merge custom channels so a failed probe never
+        // leaves removed plugins behind or drops custom channels.
+        setProviders((current) => {
+          const existingPluginRows = pruneDisabledPluginProviders(
+            current.filter((row) => !isCustomChannelProvider(row)),
+            installedPluginsRef.current,
+            installedPluginsLoadedRef.current,
+          );
+          return [
+            ...existingPluginRows,
+            ...customChannelsRef.current.map(customChannelToProviderRow),
+          ];
+        });
+        updateProvidersLoadError();
+        return { pluginError };
       },
     );
-    const [
-      routesResult,
-      settingsResult,
-      providersResult,
-      customResult,
-      accountsResult,
-    ] = await Promise.allSettled([
-      routesPromise,
-      getPluginModelRouterSettings(),
-      hasProviderPlugins ? loadPluginProvidersShared(manual) : Promise.resolve<PluginProviderRow[]>([]),
-      listCustomChannels(),
-      listPluginAccounts(),
-    ]);
 
-    const routesError = routesResult.status === 'rejected'
-      ? formatPluginError(routesResult.reason)
-      : null;
-    if (settingsResult.status === 'fulfilled') {
+    // Fast lane: local SQLite reads. Apply them immediately so the page never
+    // waits for the provider host to probe every plugin's models hook.
+    const [routesResult, settingsResult, customResult, accountsResult] =
+      await Promise.allSettled([
+        listPluginModelRoutes(),
+        getPluginModelRouterSettings(),
+        listCustomChannels(),
+        listPluginAccounts(),
+      ]);
+
+    const routesAreLatest = routesSeq === routesRequestSeqRef.current;
+    const providersAreLatest = providersSeq === providersRequestSeqRef.current;
+
+    let routesError: string | null = null;
+    if (routesResult.status === 'fulfilled') {
+      if (routesAreLatest) {
+        setRoutes(routesResult.value);
+        setLoadError(null);
+      }
+    } else {
+      routesError = formatPluginError(routesResult.reason);
+      if (routesAreLatest) {
+        setLoadError(routesError);
+      }
+    }
+    if (settingsResult.status === 'fulfilled' && routesAreLatest) {
       setSettings(settingsResult.value);
     }
-
-    const providersAreLatest = providersSeq === providersRequestSeqRef.current;
-    const mergedProviders: PluginProviderRow[] = [];
-    const providerErrors: string[] = [];
-    if (providersResult.status === 'fulfilled') {
-      mergedProviders.push(...providersResult.value);
-    } else if (hasProviderPlugins) {
-      providerErrors.push(formatPluginError(providersResult.reason));
-    }
-    if (customResult.status === 'fulfilled') {
-      if (providersAreLatest) {
-        setCustomChannels(customResult.value);
-      }
-      mergedProviders.push(...customResult.value.map(customChannelToProviderRow));
-    } else {
-      providerErrors.push(formatPluginError(customResult.reason));
-    }
-    if (providersAreLatest) {
-      setProviders(mergedProviders);
-      setProvidersLoadError(
-        providerErrors.length > 0 ? providerErrors.join(' · ') : null,
-      );
-    }
-
-    if (accountsResult.status === 'fulfilled') {
+    if (accountsResult.status === 'fulfilled' && routesAreLatest) {
       setAccounts(accountsResult.value);
     }
-
-    if (manual) {
-      if (routesError) {
-        message.error(t('plugins.routes.loadFailed', { error: routesError }));
-      } else if (providerErrors.length > 0) {
-        message.warning(t('plugins.routes.providersLoadFailed', {
-          error: providerErrors.join(' · '),
-        }));
+    if (providersAreLatest) {
+      if (customResult.status === 'fulfilled') {
+        customChannelsRef.current = customResult.value;
+        setCustomChannels(customResult.value);
+        customChannelsErrorTextRef.current = null;
+        setProviders((current) => {
+          const pluginRows = pruneDisabledPluginProviders(
+            current.filter((row) => !isCustomChannelProvider(row)),
+            installedPluginsRef.current,
+            installedPluginsLoadedRef.current,
+          );
+          return [
+            ...pluginRows,
+            ...customResult.value.map(customChannelToProviderRow),
+          ];
+        });
       } else {
-        message.success(t('plugins.page.notice.refreshed'));
+        customChannelsErrorTextRef.current = formatPluginError(customResult.reason);
       }
-      setRefreshing(false);
-    } else {
-      setLoading(false);
+      updateProvidersLoadError();
     }
-  }, [hasProviderPlugins, message, t]);
+
+    if (!manual && routesAreLatest) {
+      // Reveal the page as soon as local routes exist (or the provider host is
+      // not needed); a cold start with no routes keeps the spinner until the
+      // slow lane settles so the empty state does not flash.
+      const hasRoutes = routesResult.status === 'fulfilled'
+        && routesResult.value.length > 0;
+      if (!hasProviderPlugins || hasRoutes) {
+        setLoading(false);
+      }
+    }
+
+    const slowResult = await providersLane;
+    const routesStillLatest = routesSeq === routesRequestSeqRef.current;
+    const providersStillLatest = providersSeq === providersRequestSeqRef.current;
+    if (!manual) {
+      if (routesStillLatest && providersStillLatest) {
+        setLoading(false);
+      }
+      return;
+    }
+    // A newer manual refresh owns `refreshing` and must not be reset by a stale
+    // earlier one; stale background loads must not clear `loading` either.
+    if (!routesStillLatest || !providersStillLatest) {
+      return;
+    }
+    const providerErrors: string[] = [];
+    if (slowResult.pluginError) {
+      providerErrors.push(slowResult.pluginError);
+    }
+    if (customChannelsErrorTextRef.current) {
+      providerErrors.push(customChannelsErrorTextRef.current);
+    }
+    if (routesError) {
+      message.error(t('plugins.routes.loadFailed', { error: routesError }));
+    } else if (providerErrors.length > 0) {
+      message.warning(t('plugins.routes.providersLoadFailed', {
+        error: providerErrors.join(' · '),
+      }));
+    } else {
+      message.success(t('plugins.page.notice.refreshed'));
+    }
+    setRefreshing(false);
+    setLoading(false);
+  }, [hasProviderPlugins, message, t, updateProvidersLoadError]);
 
   const reloadProviders = React.useCallback(async () => {
     const providersSeq = providersRequestSeqRef.current + 1;
     providersRequestSeqRef.current = providersSeq;
+    const reloadSeq = providersReloadSeqRef.current + 1;
+    providersReloadSeqRef.current = reloadSeq;
     setProvidersReloading(true);
+    setProvidersSyncing(hasProviderPlugins);
     try {
       const [pluginRows, customRows, accountRows] = await Promise.allSettled([
         hasProviderPlugins ? loadPluginProvidersShared() : Promise.resolve<PluginProviderRow[]>([]),
@@ -353,30 +469,52 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
       if (providersSeq !== providersRequestSeqRef.current) {
         return;
       }
-      const mergedProviders: PluginProviderRow[] = [];
-      const providerErrors: string[] = [];
-      if (pluginRows.status === 'fulfilled') {
-        mergedProviders.push(...pluginRows.value);
-      } else {
-        providerErrors.push(formatPluginError(pluginRows.reason));
-      }
+      const latestCustomChannels = customRows.status === 'fulfilled'
+        ? customRows.value
+        : customChannelsRef.current;
       if (customRows.status === 'fulfilled') {
+        customChannelsRef.current = customRows.value;
         setCustomChannels(customRows.value);
-        mergedProviders.push(...customRows.value.map(customChannelToProviderRow));
+        customChannelsErrorTextRef.current = null;
       } else {
-        providerErrors.push(formatPluginError(customRows.reason));
+        customChannelsErrorTextRef.current = formatPluginError(customRows.reason);
+      }
+      if (pluginRows.status === 'fulfilled') {
+        pluginProvidersErrorTextRef.current = null;
+        setProviders([
+          ...pruneDisabledPluginProviders(
+            pluginRows.value,
+            installedPluginsRef.current,
+            installedPluginsLoadedRef.current,
+          ),
+          ...latestCustomChannels.map(customChannelToProviderRow),
+        ]);
+      } else {
+        pluginProvidersErrorTextRef.current = hasProviderPlugins
+          ? formatPluginError(pluginRows.reason)
+          : null;
+        setProviders((current) => [
+          ...pruneDisabledPluginProviders(
+            current.filter((row) => !isCustomChannelProvider(row)),
+            installedPluginsRef.current,
+            installedPluginsLoadedRef.current,
+          ),
+          ...latestCustomChannels.map(customChannelToProviderRow),
+        ]);
       }
       if (accountRows.status === 'fulfilled') {
         setAccounts(accountRows.value);
       }
-      setProviders(mergedProviders);
-      setProvidersLoadError(
-        providerErrors.length > 0 ? providerErrors.join(' · ') : null,
-      );
+      updateProvidersLoadError();
     } finally {
-      setProvidersReloading(false);
+      if (providersSeq === providersRequestSeqRef.current) {
+        setProvidersSyncing(false);
+      }
+      if (reloadSeq === providersReloadSeqRef.current) {
+        setProvidersReloading(false);
+      }
     }
-  }, [hasProviderPlugins]);
+  }, [hasProviderPlugins, updateProvidersLoadError]);
 
   React.useEffect(() => {
     if (!active) {
@@ -384,6 +522,62 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     }
     void loadAll(false);
   }, [active, loadAll, refreshKey]);
+
+  // Installed plugins are the authority for which channels still exist: prune
+  // removed/disabled providers immediately instead of waiting for the slow host
+  // probe to settle.
+  React.useEffect(() => {
+    if (!installedPluginsLoaded || !installedPlugins) {
+      return;
+    }
+    setProviders((current) => pruneDisabledPluginProviders(
+      current,
+      installedPlugins,
+      true,
+    ));
+    if (!hasProviderPlugins) {
+      pluginProvidersErrorTextRef.current = null;
+      updateProvidersLoadError();
+    }
+  }, [hasProviderPlugins, installedPlugins, installedPluginsLoaded, updateProvidersLoadError]);
+
+  // The shared provider cache was prefetched in the background: consume it
+  // into state while hidden so switching back to this tab shows fresh rows.
+  // Only a genuinely new prefetch sequence triggers adoption; switching away
+  // from the tab must never cancel an in-flight request or start a probe.
+  React.useEffect(() => {
+    if (!providersPrefetchedSeq) {
+      return;
+    }
+    if (providersPrefetchedSeq === lastAdoptedPrefetchSeqRef.current) {
+      return;
+    }
+    lastAdoptedPrefetchSeqRef.current = providersPrefetchedSeq;
+    if (activeRef.current || !hasProviderPlugins) {
+      return;
+    }
+    let disposed = false;
+    const providerSeq = providersRequestSeqRef.current + 1;
+    providersRequestSeqRef.current = providerSeq;
+    void loadPluginProvidersShared(false).then((pluginRows) => {
+      if (disposed || providerSeq !== providersRequestSeqRef.current) {
+        return;
+      }
+      pluginProvidersErrorTextRef.current = null;
+      setProviders([
+        ...pruneDisabledPluginProviders(
+          pluginRows,
+          installedPluginsRef.current,
+          installedPluginsLoadedRef.current,
+        ),
+        ...customChannelsRef.current.map(customChannelToProviderRow),
+      ]);
+      updateProvidersLoadError();
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
+  }, [hasProviderPlugins, providersPrefetchedSeq, updateProvidersLoadError]);
 
   // Portal modals would stay on screen while this keep-alive stage is hidden.
   React.useEffect(() => {
@@ -395,7 +589,17 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     setImportOpen(false);
     setSettingsOpen(false);
     setAddToCliOpen(false);
+    setProvidersSyncing(false);
+    providersReloadSeqRef.current += 1;
+    setProvidersReloading(false);
   }, [active]);
+
+  const openImportModal = React.useCallback(() => {
+    setImportOpen(true);
+    if (hasProviderPlugins && !providersSyncing) {
+      void reloadProviders();
+    }
+  }, [hasProviderPlugins, providersSyncing, reloadProviders]);
 
   // A route that disappeared (deleted here or in a plugin update) must not
   // keep a stale selected flag around.
@@ -1113,7 +1317,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
           <button
             type="button"
             className={styles.actionButton}
-            onClick={() => setImportOpen(true)}
+            onClick={openImportModal}
           >
             <Upload size={15} aria-hidden="true" />
             <span>{t('plugins.routes.importAction')}</span>
@@ -1136,7 +1340,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             >
               <RefreshCw
                 size={15}
-                className={refreshing ? styles.spin : undefined}
+                className={refreshing || providersSyncing ? styles.spin : undefined}
                 aria-hidden="true"
               />
             </button>
@@ -1303,7 +1507,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             <button
               type="button"
               className={styles.actionButton}
-              onClick={() => setImportOpen(true)}
+              onClick={openImportModal}
             >
               <Upload size={15} aria-hidden="true" />
               <span>{t('plugins.routes.emptyImport')}</span>

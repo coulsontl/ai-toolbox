@@ -65,7 +65,11 @@ import {
   NPM_REGISTRY_CHINA,
   NPM_REGISTRY_OFFICIAL,
 } from '../utils/pluginFormatters';
-import { invalidatePluginProvidersCache } from '../utils/providerCache';
+import { invalidatePluginProvidersCache, loadPluginProvidersShared } from '../utils/providerCache';
+import {
+  countFallbackPluginAccountsFromInstalled,
+  createCoalescedAsyncRunner,
+} from '../utils/pluginProviderSync';
 import {
   normalizePluginListSortMode,
   normalizePluginOrderIds,
@@ -89,6 +93,28 @@ import styles from './PluginsPage.module.less';
 const SIDEBAR_COLLAPSED_KEY = 'ai-toolbox:plugins-sidebar-collapsed';
 const NARROW_BREAKPOINT = 860;
 const PAGE_RECYCLE_MS = 10 * 60 * 1000;
+// Let the plugin mutation settle before warming the provider listing cache for
+// keep-alive tabs the reader has already visited.
+const PROVIDER_PREFETCH_DEBOUNCE_MS = 250;
+
+interface SharedRefreshOptions {
+  silent: boolean;
+  bumpRefreshKey: boolean;
+  prefetchProviders: boolean;
+  invalidateProviders: boolean;
+}
+
+function mergeSharedRefreshOptions(
+  pending: SharedRefreshOptions,
+  incoming: SharedRefreshOptions,
+): SharedRefreshOptions {
+  return {
+    silent: pending.silent && incoming.silent,
+    bumpRefreshKey: pending.bumpRefreshKey || incoming.bumpRefreshKey,
+    prefetchProviders: pending.prefetchProviders || incoming.prefetchProviders,
+    invalidateProviders: pending.invalidateProviders || incoming.invalidateProviders,
+  };
+}
 
 interface MountedPageEntry {
   key: string;
@@ -157,6 +183,11 @@ const PluginsPage: React.FC = () => {
   const [bunBusy, setBunBusy] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [refreshKey, setRefreshKey] = React.useState(0);
+  const [installedPluginsLoaded, setInstalledPluginsLoaded] = React.useState(false);
+  const [activePluginAccountCount, setActivePluginAccountCount] = React.useState<number | null>(
+    null,
+  );
+  const [providersPrefetchedSeq, setProvidersPrefetchedSeq] = React.useState(0);
   const [installOpen, setInstallOpen] = React.useState(false);
   const [installPrefill, setInstallPrefill] = React.useState('');
   const [optionsTarget, setOptionsTarget] = React.useState<InstalledPluginRecord | null>(null);
@@ -178,12 +209,19 @@ const PluginsPage: React.FC = () => {
   const recycleTimersRef = React.useRef(new Map<string, number>());
   const actionSeqRef = React.useRef(0);
   const pageSortRequestSeqRef = React.useRef(0);
+  const toolBadgeSeqRef = React.useRef(0);
+  const prefetchTimerRef = React.useRef<number | null>(null);
+  const providerMutationGenRef = React.useRef(0);
+  const visitedTabsRef = React.useRef<Set<PluginsPageTab>>(visitedTabs);
   // Event listeners outlive a render; they read mounted pages through this ref
   // so a `plugins-changed` callback never sees a stale list.
   const mountedPagesRef = React.useRef<MountedPageEntry[]>(mountedPages);
   React.useLayoutEffect(() => {
     mountedPagesRef.current = mountedPages;
   }, [mountedPages]);
+  React.useLayoutEffect(() => {
+    visitedTabsRef.current = visitedTabs;
+  }, [visitedTabs]);
 
   React.useEffect(() => {
     window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
@@ -202,16 +240,89 @@ const PluginsPage: React.FC = () => {
     return () => media.removeEventListener('change', syncNarrow);
   }, []);
 
-  const loadSharedData = React.useCallback(async (): Promise<boolean> => {
-    // Sign-in and sign-out change which providers list accounts, and plugin
-    // installs change the provider set itself; either invalidates the shared
-    // provider listing the workspace tabs cache.
-    invalidatePluginProvidersCache();
-    // Actions, panels and the model-route/persona/task counts are a separate,
-    // silent group: a backend that does not answer those commands yet must not
-    // raise the page-level load error. Provider rows stay lazy inside the
-    // accounts and model-routes views so opening the installed tab never
-    // starts Bun.
+  const clearProviderPrefetchTimer = React.useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
+  // Tool Center counts live behind `listPluginSearches` / `listPluginTools`,
+  // which may start the Bun host. They are deliberately detached from the main
+  // shared refresh so a slow host never blocks the installed list, provider
+  // cache invalidation or `refreshKey`.
+  const refreshToolBadgeCounts = React.useCallback(async (
+    pluginsSnapshot: InstalledPluginRecord[],
+  ): Promise<void> => {
+    const seq = toolBadgeSeqRef.current + 1;
+    toolBadgeSeqRef.current = seq;
+    const hasEnabledHostPlugin = pluginsSnapshot.some((plugin) => (
+      plugin.enabled
+      && (
+        plugin.hasProviderEntry
+        || Boolean(plugin.contributions?.hasHooks)
+        || (plugin.tasks ?? []).some((task) => task.runner === 'host')
+      )
+    ));
+    if (!hasEnabledHostPlugin) {
+      setSearchSourceCount(0);
+      setMcpToolCount(0);
+      return;
+    }
+    const [searchesResult, toolsResult] = await Promise.allSettled([
+      listPluginSearches(),
+      listPluginTools(),
+    ]);
+    if (seq !== toolBadgeSeqRef.current) {
+      return;
+    }
+    setSearchSourceCount(
+      searchesResult.status === 'fulfilled' ? searchesResult.value.sources.length : 0,
+    );
+    setMcpToolCount(
+      toolsResult.status === 'fulfilled' ? toolsResult.value.tools.length : 0,
+    );
+  }, []);
+
+  const scheduleProviderPrefetch = React.useCallback((pluginsSnapshot: InstalledPluginRecord[]) => {
+    clearProviderPrefetchTimer();
+    const hasProviderPlugins = pluginsSnapshot.some(
+      (plugin) => plugin.enabled && plugin.hasProviderEntry,
+    );
+    if (!hasProviderPlugins) {
+      return;
+    }
+    const visited = visitedTabsRef.current;
+    if (!visited.has('accounts') && !visited.has('routes') && !visited.has('api-keys')) {
+      return;
+    }
+    const mutationGeneration = providerMutationGenRef.current;
+    const timer = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+      // Reuse an in-flight probe when an active tab already started one, or
+      // prime the 30s cache for keep-alive tabs so the next activation is
+      // instant. Never bump `refreshKey` here: that would re-trigger active
+      // consumer loads and could oscillate with this timer.
+      void loadPluginProvidersShared(false)
+        .then(() => {
+          if (providerMutationGenRef.current !== mutationGeneration) {
+            return;
+          }
+          setProvidersPrefetchedSeq((current) => current + 1);
+        })
+        .catch(() => undefined);
+    }, PROVIDER_PREFETCH_DEBOUNCE_MS);
+    prefetchTimerRef.current = timer;
+  }, [clearProviderPrefetchTimer]);
+
+  const executeSharedRefresh = React.useCallback(async (options: SharedRefreshOptions): Promise<boolean> => {
+    // Cache invalidation happens synchronously at `refreshSharedData` entry so
+    // queued trailing runs never clear a fresh provider cache written by a
+    // caller such as `refreshAfterSignIn()` in the meantime.
+    // Actions, panels and the sidebar counts are a separate, silent group: a
+    // backend that does not answer those commands yet must not raise the
+    // page-level load error. Provider rows stay lazy inside the accounts and
+    // model-routes views so opening the installed tab never starts Bun.
     const [results, slotResults] = await Promise.all([
       Promise.allSettled([
         listInstalledPlugins(),
@@ -230,8 +341,6 @@ const PluginsPage: React.FC = () => {
         listPersonas(),
         listPluginTasks(),
         listPluginApiKeys(),
-        listPluginSearches(),
-        listPluginTools(),
       ]),
     ]);
     const [
@@ -244,8 +353,11 @@ const PluginsPage: React.FC = () => {
       pagesResult,
     ] = results;
 
+    let nextInstalledPlugins: InstalledPluginRecord[] | null = null;
     if (installedResult.status === 'fulfilled') {
-      setInstalledPlugins(installedResult.value);
+      nextInstalledPlugins = installedResult.value;
+      setInstalledPlugins(nextInstalledPlugins);
+      setInstalledPluginsLoaded(true);
     }
     if (accountsResult.status === 'fulfilled') {
       setAccounts(accountsResult.value);
@@ -265,7 +377,7 @@ const PluginsPage: React.FC = () => {
     if (pagesResult.status === 'fulfilled') {
       setRegisteredPages(pagesResult.value);
       setPagesError(null);
-    } else {
+    } else if (!options.silent) {
       // Keep the last known pages so a transient failure doesn't tear down
       // frames the reader still has open.
       setPagesError(formatPluginError(pagesResult.reason));
@@ -278,58 +390,142 @@ const PluginsPage: React.FC = () => {
     }
     // The routes and custom-channel commands may not exist on an older
     // backend; a failure only clears the sidebar badge instead of raising the
-    // page-level error.
-    setModelRoutesCount(
-      slotResults[2].status === 'fulfilled' ? slotResults[2].value.length : 0,
-    );
-    setEnabledCustomChannelCount(
-      slotResults[3].status === 'fulfilled'
-        ? slotResults[3].value.filter((channel) => channel.enabled).length
-        : 0,
-    );
+    // page-level error. Silent refreshes keep the last known count on failure.
+    if (slotResults[2].status === 'fulfilled') {
+      setModelRoutesCount(slotResults[2].value.length);
+    } else if (!options.silent) {
+      setModelRoutesCount(0);
+    }
+    if (slotResults[3].status === 'fulfilled') {
+      setEnabledCustomChannelCount(
+        slotResults[3].value.filter((channel) => channel.enabled).length,
+      );
+    } else if (!options.silent) {
+      setEnabledCustomChannelCount(0);
+    }
     // Personas also live behind a newer command; a missing backend only
     // clears the sidebar badge.
-    setPersonasCount(
-      slotResults[4].status === 'fulfilled' ? slotResults[4].value.length : 0,
-    );
+    if (slotResults[4].status === 'fulfilled') {
+      setPersonasCount(slotResults[4].value.length);
+    } else if (!options.silent) {
+      setPersonasCount(0);
+    }
     // Scheduled tasks live behind a newer command group too; only the enabled
     // instance count feeds the sidebar badge.
-    setTasksCount(
-      slotResults[5].status === 'fulfilled'
-        ? slotResults[5].value.filter((task) => task.enabled).length
-        : 0,
-    );
+    if (slotResults[5].status === 'fulfilled') {
+      setTasksCount(slotResults[5].value.filter((task) => task.enabled).length);
+    } else if (!options.silent) {
+      setTasksCount(0);
+    }
     // API keys live behind a newer command group too; the sidebar badge shows
     // the total key count and a missing backend only clears it.
-    setApiKeysCount(
-      slotResults[6].status === 'fulfilled' ? slotResults[6].value.items.length : 0,
-    );
-    // Tools Center badge = search sources + plugin MCP tools; both commands
-    // are optional and a missing/failing backend only clears the badge.
-    setSearchSourceCount(
-      slotResults[7].status === 'fulfilled' ? slotResults[7].value.sources.length : 0,
-    );
-    setMcpToolCount(
-      slotResults[8].status === 'fulfilled' ? slotResults[8].value.tools.length : 0,
-    );
+    if (slotResults[6].status === 'fulfilled') {
+      setApiKeysCount(slotResults[6].value.items.length);
+    } else if (!options.silent) {
+      setApiKeysCount(0);
+    }
 
-    const firstFailure = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    setLoadError(firstFailure ? formatPluginError(firstFailure.reason) : null);
+    if (!options.silent) {
+      const firstFailure = results.find(
+        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      );
+      setLoadError(firstFailure ? formatPluginError(firstFailure.reason) : null);
+    }
     setPagesLoaded(true);
-    return !firstFailure;
-  }, []);
+    if (nextInstalledPlugins) {
+      void refreshToolBadgeCounts(nextInstalledPlugins);
+    }
+    if (options.bumpRefreshKey) {
+      // Keep-alive views reload from this counter when they become visible.
+      // Without it a provider installed or enabled elsewhere stays missing
+      // from the channel and model-route tabs until a manual refresh.
+      setRefreshKey((current) => current + 1);
+    }
+    if (options.prefetchProviders && nextInstalledPlugins) {
+      scheduleProviderPrefetch(nextInstalledPlugins);
+    }
+    return !results.some((result) => result.status === 'rejected');
+  }, [refreshToolBadgeCounts, scheduleProviderPrefetch]);
+
+  const runSharedRefresh = React.useMemo(
+    () => createCoalescedAsyncRunner<SharedRefreshOptions, boolean>(
+      executeSharedRefresh,
+      mergeSharedRefreshOptions,
+    ),
+    [executeSharedRefresh],
+  );
+
+  const refreshSharedData = React.useCallback((
+    options?: Partial<SharedRefreshOptions>,
+  ): Promise<boolean> => {
+    const resolved: SharedRefreshOptions = {
+      silent: options?.silent ?? false,
+      bumpRefreshKey: options?.bumpRefreshKey ?? true,
+      prefetchProviders: options?.prefetchProviders ?? false,
+      invalidateProviders: options?.invalidateProviders ?? false,
+    };
+    // Invalidate synchronously before entering the serialized runner so a
+    // caller such as `refreshAfterSignIn()` can immediately start its own
+    // forced provider probe without hitting a stale cache entry.
+    if (resolved.invalidateProviders) {
+      providerMutationGenRef.current += 1;
+      invalidatePluginProvidersCache();
+    }
+    return runSharedRefresh(resolved);
+  }, [runSharedRefresh]);
 
   // Child views only need completion semantics when they reload shared data
   // after their own mutations, so hide the success flag they would ignore.
+  // Their local reload already updated their own state; bumping refreshKey here
+  // would immediately re-trigger a full loadAll and cancel in-flight reloads.
   const reloadSharedData = React.useCallback(async (): Promise<void> => {
-    await loadSharedData();
-  }, [loadSharedData]);
+    await refreshSharedData({
+      silent: false,
+      bumpRefreshKey: false,
+      prefetchProviders: false,
+      invalidateProviders: true,
+    });
+  }, [refreshSharedData]);
+
+  // Installed-list and market mutations change the plugin set itself, so they
+  // also warm the provider cache for the keep-alive consumer tabs.
+  const reloadSharedDataAfterPluginChange = React.useCallback(async (): Promise<void> => {
+    await refreshSharedData({
+      silent: false,
+      bumpRefreshKey: true,
+      prefetchProviders: true,
+      invalidateProviders: true,
+    });
+  }, [refreshSharedData]);
+
+  const refreshAfterPluginUpdate = React.useCallback(async (): Promise<void> => {
+    await refreshSharedData({
+      silent: true,
+      bumpRefreshKey: true,
+      prefetchProviders: true,
+      invalidateProviders: true,
+    });
+  }, [refreshSharedData]);
+
+  // Custom-channel-only mutations update shared counts/rows without touching
+  // the plugin provider cache or forcing consumer tabs to fully reload.
+  const handleCustomChannelsChanged = React.useCallback(async (): Promise<void> => {
+    await refreshSharedData({
+      silent: true,
+      bumpRefreshKey: false,
+      prefetchProviders: false,
+      invalidateProviders: false,
+    });
+  }, [refreshSharedData]);
 
   React.useEffect(() => {
     let disposed = false;
-    void loadSharedData().finally(() => {
+    void refreshSharedData({
+      silent: false,
+      bumpRefreshKey: false,
+      prefetchProviders: false,
+      invalidateProviders: true,
+    }).finally(() => {
       if (!disposed) {
         setLoading(false);
       }
@@ -337,7 +533,7 @@ const PluginsPage: React.FC = () => {
     return () => {
       disposed = true;
     };
-  }, [loadSharedData]);
+  }, [refreshSharedData]);
 
   React.useEffect(() => {
     if (location.pathname === '/plugins') {
@@ -537,13 +733,18 @@ const PluginsPage: React.FC = () => {
       window.clearTimeout(timer);
     }
     recycleTimersRef.current.clear();
-  }, []);
+    clearProviderPrefetchTimer();
+  }, [clearProviderPrefetchTimer]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      const succeeded = await loadSharedData();
-      setRefreshKey((current) => current + 1);
+      const succeeded = await refreshSharedData({
+        silent: false,
+        bumpRefreshKey: true,
+        prefetchProviders: true,
+        invalidateProviders: true,
+      });
       if (succeeded) {
         message.success(t('plugins.page.notice.refreshed'));
       }
@@ -674,11 +875,15 @@ const PluginsPage: React.FC = () => {
   const handleRefreshInstalled = async () => {
     setInstalledRefreshing(true);
     try {
-      const succeeded = await loadSharedData();
+      const succeeded = await refreshSharedData({
+        silent: false,
+        bumpRefreshKey: true,
+        prefetchProviders: true,
+        invalidateProviders: true,
+      });
       if (succeeded) {
-        // Also re-reads the installed view's market index, so names and detail
-        // cards pick up a just-refreshed market source without remounting.
-        setRefreshKey((current) => current + 1);
+        // `refreshKey` also re-reads the installed view's market index, so
+        // names and detail cards pick up a just-refreshed source.
         message.success(t('plugins.page.notice.refreshed'));
       }
     } finally {
@@ -725,82 +930,6 @@ const PluginsPage: React.FC = () => {
       return next;
     });
   };
-
-  const refreshAfterPluginUpdate = React.useCallback(async () => {
-    // Installing, enabling or updating a plugin changes the provider set.
-    invalidatePluginProvidersCache();
-    const results = await Promise.allSettled([
-      listInstalledPlugins(),
-      getPluginSettings(),
-      listPluginPages(),
-      listPluginActions(),
-      listPluginPanels(),
-      listPluginModelRoutes(),
-      listCustomChannels(),
-      listPersonas(),
-      listPluginTasks(),
-      listPluginApiKeys(),
-      listPluginSearches(),
-      listPluginTools(),
-    ]);
-    const [
-      installedResult,
-      settingsResult,
-      pagesResult,
-      actionsResult,
-      panelsResult,
-      modelRoutesResult,
-      customChannelsResult,
-      personasResult,
-      tasksResult,
-      apiKeysResult,
-      pluginSearchesResult,
-      pluginToolsResult,
-    ] = results;
-    if (installedResult.status === 'fulfilled') {
-      setInstalledPlugins(installedResult.value);
-    }
-    if (settingsResult.status === 'fulfilled') {
-      setPluginSettings(settingsResult.value);
-    }
-    if (pagesResult.status === 'fulfilled') {
-      setRegisteredPages(pagesResult.value);
-      setPagesError(null);
-    }
-    if (actionsResult.status === 'fulfilled') {
-      setPluginActions(actionsResult.value);
-    }
-    if (panelsResult.status === 'fulfilled') {
-      setPluginPanels(panelsResult.value);
-    }
-    if (modelRoutesResult.status === 'fulfilled') {
-      setModelRoutesCount(modelRoutesResult.value.length);
-    }
-    if (customChannelsResult.status === 'fulfilled') {
-      setEnabledCustomChannelCount(
-        customChannelsResult.value.filter((channel) => channel.enabled).length,
-      );
-    }
-    if (personasResult.status === 'fulfilled') {
-      setPersonasCount(personasResult.value.length);
-    }
-    if (tasksResult.status === 'fulfilled') {
-      setTasksCount(tasksResult.value.filter((task) => task.enabled).length);
-    }
-    if (apiKeysResult.status === 'fulfilled') {
-      setApiKeysCount(apiKeysResult.value.items.length);
-    }
-    if (pluginSearchesResult.status === 'fulfilled') {
-      setSearchSourceCount(pluginSearchesResult.value.sources.length);
-    }
-    if (pluginToolsResult.status === 'fulfilled') {
-      setMcpToolCount(pluginToolsResult.value.tools.length);
-    }
-    // Keep-alive views reload from this counter when they become visible.
-    // Without it a provider installed or enabled elsewhere stays missing from
-    // the model-route channel picker until the page-level refresh button.
-    setRefreshKey((current) => current + 1);
-  }, []);
 
   // Task runs and edits emit `plugin-tasks-changed` very often; refresh only
   // the badge and the tasks view's local signal, never the whole workspace.
@@ -889,9 +1018,14 @@ const PluginsPage: React.FC = () => {
         void refreshAfterPluginUpdate();
       } else if (event.payload === 'custom-channels') {
         // Channel metadata changed without an installed-plugin change; the
-        // model-route picker still needs the new provider row.
-        void reloadSharedData();
-        setRefreshKey((current) => current + 1);
+        // model-route picker and API keys view still need to re-read, but the
+        // plugin provider cache stays valid.
+        void refreshSharedData({
+          silent: true,
+          bumpRefreshKey: true,
+          prefetchProviders: false,
+          invalidateProviders: false,
+        });
       }
     }));
     return () => {
@@ -904,6 +1038,7 @@ const PluginsPage: React.FC = () => {
     refreshAfterPluginUpdate,
     refreshApiKeysCount,
     refreshServicePageSessions,
+    refreshSharedData,
     refreshTaskCount,
   ]);
 
@@ -946,8 +1081,12 @@ const PluginsPage: React.FC = () => {
   const handleInstalled = async (record: InstalledPluginRecord) => {
     setInstallOpen(false);
     setInstallPrefill('');
-    await loadSharedData();
-    setRefreshKey((current) => current + 1);
+    await refreshSharedData({
+      silent: false,
+      bumpRefreshKey: true,
+      prefetchProviders: true,
+      invalidateProviders: true,
+    });
     navigate(getPluginsPathForTab('installed'));
     message.success(
       t('plugins.installModal.success', {
@@ -1031,11 +1170,27 @@ const PluginsPage: React.FC = () => {
     return isRecord(rawOptions) ? rawOptions : null;
   };
 
+  const hasProviderPlugins = React.useMemo(
+    () => installedPlugins.some((plugin) => plugin.enabled && plugin.hasProviderEntry),
+    [installedPlugins],
+  );
+  // With no enabled provider plugin, accounts left in plugin-auth.json by
+  // disabled or uninstalled plugins must not inflate the sidebar badge. Before
+  // the accounts view reports its exact provider rows, fall back to the
+  // installed manifests to exclude accounts known to belong to disabled plugins.
+  const pluginAccountCount = hasProviderPlugins
+    ? (activePluginAccountCount ?? countFallbackPluginAccountsFromInstalled(
+      accounts,
+      installedPlugins,
+      installedPluginsLoaded,
+    ))
+    : 0;
+
   const tabCounts: Partial<Record<PluginsPageTab, number>> = {
     installed: installedPlugins.length,
-    // Signed-in plugin accounts plus enabled custom channels, matching the
+    // Active plugin accounts plus enabled custom channels, matching the
     // channel table's "usable now" reading.
-    accounts: accounts.length + enabledCustomChannelCount,
+    accounts: pluginAccountCount + enabledCustomChannelCount,
     routes: modelRoutesCount,
     tools: searchSourceCount + mcpToolCount,
     'api-keys': apiKeysCount,
@@ -1204,7 +1359,7 @@ const PluginsPage: React.FC = () => {
                 onRefresh={() => void handleRefreshInstalled()}
                 onCheckUpdates={handleCheckUpdates}
                 onUpdateSummary={handleUpdateSummary}
-                onDataChanged={reloadSharedData}
+                onDataChanged={reloadSharedDataAfterPluginChange}
                 onOpenInstall={() => openInstallModal()}
                 onBrowseMarket={() => handleSelectTab('market')}
                 onOpenRuntime={() => handleSelectTab('runtime')}
@@ -1221,9 +1376,10 @@ const PluginsPage: React.FC = () => {
                 active={keepAliveActive && !isPageRoute && activeTab === 'accounts'}
                 refreshKey={refreshKey}
                 installedPlugins={installedPlugins}
-                hasProviderPlugins={installedPlugins.some(
-                  (plugin) => plugin.enabled && plugin.hasProviderEntry,
-                )}
+                installedPluginsLoaded={installedPluginsLoaded}
+                providersPrefetchedSeq={providersPrefetchedSeq}
+                onActivePluginAccountCountChange={setActivePluginAccountCount}
+                hasProviderPlugins={hasProviderPlugins}
                 providerActions={providerActions}
                 onTriggerAction={(action, provider) =>
                   handleTriggerPluginAction(action, { provider })}
@@ -1231,6 +1387,7 @@ const PluginsPage: React.FC = () => {
                 onPanelOptionsChanged={handlePageOptionsChanged}
                 onOpenInstall={(packageName) => openInstallModal(packageName)}
                 onDataChanged={reloadSharedData}
+                onCustomChannelsChanged={handleCustomChannelsChanged}
                 onBrowseMarket={() => handleSelectTab('market')}
                 onOpenRuntime={() => handleSelectTab('runtime')}
                 channelSortMode={pluginSettings?.channelSortMode}
@@ -1244,9 +1401,10 @@ const PluginsPage: React.FC = () => {
               <PluginModelRoutesView
                 active={keepAliveActive && !isPageRoute && activeTab === 'routes'}
                 refreshKey={refreshKey}
-                hasProviderPlugins={installedPlugins.some(
-                  (plugin) => plugin.enabled && plugin.hasProviderEntry,
-                )}
+                hasProviderPlugins={hasProviderPlugins}
+                installedPlugins={installedPlugins}
+                installedPluginsLoaded={installedPluginsLoaded}
+                providersPrefetchedSeq={providersPrefetchedSeq}
                 accounts={accounts}
                 onModelRoutesCountChange={setModelRoutesCount}
               />
@@ -1269,9 +1427,9 @@ const PluginsPage: React.FC = () => {
               <PluginApiKeysView
                 active={keepAliveActive && !isPageRoute && activeTab === 'api-keys'}
                 refreshKey={refreshKey}
-                hasProviderPlugins={installedPlugins.some(
-                  (plugin) => plugin.enabled && plugin.hasProviderEntry,
-                )}
+                hasProviderPlugins={hasProviderPlugins}
+                installedPlugins={installedPlugins}
+                installedPluginsLoaded={installedPluginsLoaded}
                 onApiKeysCountChange={setApiKeysCount}
               />
             </div>
@@ -1302,7 +1460,7 @@ const PluginsPage: React.FC = () => {
                 pluginSettings={pluginSettings}
                 chinaMirrorBusy={chinaMirrorBusy}
                 onToggleChinaMirror={(enabled) => void handleToggleChinaMirror(enabled)}
-                onDataChanged={reloadSharedData}
+                onDataChanged={reloadSharedDataAfterPluginChange}
                 onListingCountChange={setMarketCount}
               />
             </div>
