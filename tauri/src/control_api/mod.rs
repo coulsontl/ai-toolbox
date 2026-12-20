@@ -22,6 +22,7 @@ pub mod routes_plugins_checkin;
 pub mod routes_plugins_personas;
 pub mod routes_plugins_readers;
 pub mod routes_plugins_routing;
+pub mod routes_plugins_search;
 pub mod routes_plugins_tasks;
 pub mod routes_settings;
 pub mod routes_skills;

@@ -222,6 +222,105 @@ pub enum PluginCommand {
         #[arg(long, conflicts_with = "tags")]
         clear: bool,
     },
+    /// Set the account selection strategy for one plugin provider
+    ProviderAccountStrategy {
+        provider: String,
+        /// Account strategy: sticky, random, round_robin, round_robin_on_success, priority or fixed
+        #[arg(long, value_name = "STRATEGY")]
+        strategy: String,
+    },
+    /// Set the proxy selection for one plugin provider
+    ProviderProxy {
+        provider: String,
+        /// Proxy mode: inherit, system, direct or profile
+        #[arg(long, value_name = "MODE")]
+        mode: String,
+        /// Proxy profile id (required by profile mode)
+        #[arg(long)]
+        proxy_id: Option<String>,
+    },
+    /// Set the proxy override for one plugin account
+    AccountProxy {
+        provider: String,
+        #[arg(long)]
+        account: String,
+        /// Proxy mode: inherit, system, direct or profile
+        #[arg(long, value_name = "MODE")]
+        mode: String,
+        /// Proxy profile id (required by profile mode)
+        #[arg(long)]
+        proxy_id: Option<String>,
+    },
+    /// Enable one plugin account
+    AccountEnable {
+        account: String,
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        display_name: Option<String>,
+    },
+    /// Disable one plugin account
+    AccountDisable {
+        account: String,
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        display_name: Option<String>,
+    },
+    /// Reorder the accounts of one plugin provider
+    AccountReorder {
+        provider: String,
+        #[arg(long)]
+        plugin_id: String,
+        /// Account keys in the new order (first first)
+        #[arg(required = true, num_args = 1..)]
+        account_keys: Vec<String>,
+    },
+    /// Update the plugin channel list sort mode and/or custom order
+    #[command(group(
+        ArgGroup::new("channel_sort_change")
+            .required(true)
+            .multiple(true)
+            .args(["mode", "order", "clear_order"])
+    ))]
+    ChannelSort {
+        /// Sort mode: default, custom, name_asc or name_desc
+        #[arg(long, value_name = "default|custom|name_asc|name_desc")]
+        mode: Option<String>,
+        /// Explicit sort order key (repeatable)
+        #[arg(long = "order", value_name = "ID")]
+        order: Vec<String>,
+        /// Clear the explicit custom order
+        #[arg(long, conflicts_with = "order")]
+        clear_order: bool,
+    },
+    /// Update the plugin page list sort mode and/or custom order
+    #[command(group(
+        ArgGroup::new("page_sort_change")
+            .required(true)
+            .multiple(true)
+            .args(["mode", "order", "clear_order"])
+    ))]
+    PageSort {
+        /// Sort mode: default, custom, name_asc or name_desc
+        #[arg(long, value_name = "default|custom|name_asc|name_desc")]
+        mode: Option<String>,
+        /// Explicit sort order key (repeatable)
+        #[arg(long = "order", value_name = "ID")]
+        order: Vec<String>,
+        /// Clear the explicit custom order
+        #[arg(long, conflicts_with = "order")]
+        clear_order: bool,
+    },
+    /// Inspect and configure plugin search aggregation
+    Search {
+        #[command(subcommand)]
+        command: PluginSearchCommand,
+    },
     /// Read the global plugin settings, or update them with flags / --json-body
     Settings {
         #[command(flatten)]
@@ -301,6 +400,172 @@ pub enum PluginCommand {
         #[command(subcommand)]
         command: PluginCheckinCommand,
     },
+}
+
+/// Subcommands of `aitoolbox plugin search`.
+#[derive(Debug, Subcommand)]
+pub enum PluginSearchCommand {
+    /// List search sources, cache entries, endpoint and MCP sync status
+    List,
+    /// Read the search aggregation config, or update it with flags / --json-body
+    Config {
+        #[command(flatten)]
+        fields: PluginSearchConfigFields,
+    },
+    /// Update one search source's participation settings
+    #[command(group(
+        ArgGroup::new("source_change")
+            .required(true)
+            .multiple(true)
+            .args([
+                "enabled",
+                "fallback_only",
+                "order",
+                "timeout_secs",
+                "modes",
+                "clear_modes",
+                "json_body",
+            ])
+    ))]
+    Source {
+        /// Source key, for example `builtin:search-x:firecrawl`
+        source_key: String,
+        /// Enable or disable this search source
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        /// Mark this source as fallback-only
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        fallback_only: Option<bool>,
+        /// Source ordering priority
+        #[arg(long, value_name = "N")]
+        order: Option<usize>,
+        /// Per-source timeout in seconds
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u64>,
+        /// Participation mode: fast, balanced or full (repeatable)
+        #[arg(
+            long = "mode",
+            value_name = "fast|balanced|full",
+            conflicts_with = "clear_modes"
+        )]
+        modes: Vec<String>,
+        /// Clear the source's participation modes
+        #[arg(long, conflicts_with = "modes")]
+        clear_modes: bool,
+        /// Source patch JSON (file path or - for stdin); mutually exclusive with the flags above
+        #[arg(
+            long,
+            value_name = "PATH|-",
+            conflicts_with_all = [
+                "enabled",
+                "fallback_only",
+                "order",
+                "timeout_secs",
+                "modes",
+                "clear_modes",
+            ]
+        )]
+        json_body: Option<String>,
+    },
+    /// Clear the plugin search query cache
+    ClearCache,
+    /// Run queries through the search aggregation router (read-only)
+    Query {
+        /// Queries to run (at least one)
+        #[arg(required = true, num_args = 1..)]
+        queries: Vec<String>,
+        /// Routing mode: fast, balanced or full
+        #[arg(long, value_name = "fast|balanced|full")]
+        mode: Option<String>,
+        /// Restrict to these source keys (repeatable)
+        #[arg(long = "channel", value_name = "SOURCE")]
+        channels: Vec<String>,
+        /// Maximum results per query
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Bypass the query cache
+        #[arg(long)]
+        no_cache: bool,
+    },
+    /// Fetch pages through the enabled search/read sources (read-only)
+    Fetch {
+        /// URLs to fetch (at least one)
+        #[arg(required = true, num_args = 1..)]
+        urls: Vec<String>,
+        /// Restrict to these source keys (repeatable)
+        #[arg(long = "channel", value_name = "SOURCE")]
+        channels: Vec<String>,
+    },
+}
+
+/// Partial update flags for `plugin search config`. No flag (and no
+/// `--json-body`) reads the current config instead of writing.
+#[derive(Debug, Args, Clone, Default)]
+pub struct PluginSearchConfigFields {
+    /// Default routing mode: fast, balanced or full
+    #[arg(long, value_name = "fast|balanced|full")]
+    pub default_mode: Option<String>,
+    /// Default maximum results per query
+    #[arg(long, value_name = "N")]
+    pub default_limit: Option<usize>,
+    /// Result limit in fast mode
+    #[arg(long, value_name = "N")]
+    pub fast_limit: Option<usize>,
+    /// Fast mode timeout in seconds
+    #[arg(long, value_name = "SECS")]
+    pub fast_timeout_secs: Option<u64>,
+    /// Enable or disable the query cache
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub cache_enabled: Option<bool>,
+    /// Query cache TTL in seconds
+    #[arg(long, value_name = "SECS")]
+    pub cache_ttl_secs: Option<u64>,
+    /// Maximum query cache entries
+    #[arg(long, value_name = "N")]
+    pub cache_max_entries: Option<usize>,
+    /// MCP web_search response character budget
+    #[arg(long, value_name = "N")]
+    pub mcp_max_response_chars: Option<usize>,
+    /// MCP per-result content character budget
+    #[arg(long, value_name = "N")]
+    pub mcp_max_content_chars: Option<usize>,
+    /// MCP web_fetch page content character budget
+    #[arg(long, value_name = "N")]
+    pub mcp_max_fetch_content_chars: Option<usize>,
+    /// Maximum queries accepted by one MCP web_search call
+    #[arg(long, value_name = "N")]
+    pub mcp_max_queries: Option<usize>,
+    /// Default result limit for MCP web_search
+    #[arg(long, value_name = "N")]
+    pub mcp_default_limit: Option<usize>,
+    /// Ordered source keys for page fetches (repeatable)
+    #[arg(long = "fetch-order", value_name = "SOURCE", conflicts_with = "clear_fetch_order")]
+    pub fetch_order: Vec<String>,
+    /// Clear the explicit fetch order
+    #[arg(long, conflicts_with = "fetch_order")]
+    pub clear_fetch_order: bool,
+    /// Full config patch JSON (file path or - for stdin); mutually exclusive with the flags above
+    #[arg(
+        long,
+        value_name = "PATH|-",
+        conflicts_with_all = [
+            "default_mode",
+            "default_limit",
+            "fast_limit",
+            "fast_timeout_secs",
+            "cache_enabled",
+            "cache_ttl_secs",
+            "cache_max_entries",
+            "mcp_max_response_chars",
+            "mcp_max_content_chars",
+            "mcp_max_fetch_content_chars",
+            "mcp_max_queries",
+            "mcp_default_limit",
+            "fetch_order",
+            "clear_fetch_order",
+        ]
+    )]
+    pub json_body: Option<String>,
 }
 
 /// Subcommands of `aitoolbox plugin tasks`.
@@ -4304,5 +4569,414 @@ mod tests {
         assert_eq!(tool, "codex");
         assert_eq!(target_tool, vec!["claude_code", "codex"]);
         assert!(no_follow_cc_switch_marks);
+    }
+
+    fn parse_plugin(args: &[&str]) -> PluginCommand {
+        let parsed = Cli::try_parse_from(
+            std::iter::once("aitoolbox")
+                .chain(["plugin"].iter().copied())
+                .chain(args.iter().copied()),
+        )
+        .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+        match parsed.command {
+            Command::Plugin { command } => command,
+            other => panic!("expected `plugin`, got {other:?}"),
+        }
+    }
+
+    fn try_parse_plugin(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(
+            std::iter::once("aitoolbox")
+                .chain(["plugin"].iter().copied())
+                .chain(args.iter().copied()),
+        )
+    }
+
+    #[test]
+    fn parses_plugin_search_list_and_clear_cache() {
+        assert!(matches!(
+            parse_plugin(&["search", "list"]),
+            PluginCommand::Search {
+                command: PluginSearchCommand::List
+            }
+        ));
+        assert!(matches!(
+            parse_plugin(&["search", "clear-cache"]),
+            PluginCommand::Search {
+                command: PluginSearchCommand::ClearCache
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_plugin_search_config_flags_and_conflicts() {
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Config { fields },
+        } = parse_plugin(&["search", "config"])
+        else {
+            panic!("expected `plugin search config`");
+        };
+        assert!(fields.default_mode.is_none());
+        assert!(fields.default_limit.is_none());
+        assert!(fields.fast_limit.is_none());
+        assert!(fields.fast_timeout_secs.is_none());
+        assert!(fields.cache_enabled.is_none());
+        assert!(fields.cache_ttl_secs.is_none());
+        assert!(fields.cache_max_entries.is_none());
+        assert!(fields.mcp_max_response_chars.is_none());
+        assert!(fields.mcp_max_content_chars.is_none());
+        assert!(fields.mcp_max_fetch_content_chars.is_none());
+        assert!(fields.mcp_max_queries.is_none());
+        assert!(fields.mcp_default_limit.is_none());
+        assert!(fields.fetch_order.is_empty());
+        assert!(!fields.clear_fetch_order);
+        assert!(fields.json_body.is_none());
+
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Config { fields },
+        } = parse_plugin(&[
+            "search",
+            "config",
+            "--default-mode",
+            "full",
+            "--default-limit",
+            "15",
+            "--fast-limit",
+            "5",
+            "--fast-timeout-secs",
+            "8",
+            "--cache-enabled",
+            "false",
+            "--cache-ttl-secs",
+            "120",
+            "--cache-max-entries",
+            "250",
+            "--mcp-max-response-chars",
+            "40000",
+            "--mcp-max-content-chars",
+            "1200",
+            "--mcp-max-fetch-content-chars",
+            "8000",
+            "--mcp-max-queries",
+            "4",
+            "--mcp-default-limit",
+            "6",
+            "--fetch-order",
+            "a:one",
+            "--fetch-order",
+            "b:two",
+        ])
+        else {
+            panic!("expected `plugin search config`");
+        };
+        assert_eq!(fields.default_mode.as_deref(), Some("full"));
+        assert_eq!(fields.default_limit, Some(15));
+        assert_eq!(fields.fast_limit, Some(5));
+        assert_eq!(fields.fast_timeout_secs, Some(8));
+        assert_eq!(fields.cache_enabled, Some(false));
+        assert_eq!(fields.cache_ttl_secs, Some(120));
+        assert_eq!(fields.cache_max_entries, Some(250));
+        assert_eq!(fields.mcp_max_response_chars, Some(40_000));
+        assert_eq!(fields.mcp_max_content_chars, Some(1200));
+        assert_eq!(fields.mcp_max_fetch_content_chars, Some(8000));
+        assert_eq!(fields.mcp_max_queries, Some(4));
+        assert_eq!(fields.mcp_default_limit, Some(6));
+        assert_eq!(fields.fetch_order, vec!["a:one", "b:two"]);
+        assert!(!fields.clear_fetch_order);
+        assert!(fields.json_body.is_none());
+
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Config { fields },
+        } = parse_plugin(&["search", "config", "--clear-fetch-order"])
+        else {
+            panic!("expected `plugin search config`");
+        };
+        assert!(fields.clear_fetch_order);
+        assert!(fields.fetch_order.is_empty());
+
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Config { fields },
+        } = parse_plugin(&["search", "config", "--json-body", "-"])
+        else {
+            panic!("expected `plugin search config`");
+        };
+        assert_eq!(fields.json_body.as_deref(), Some("-"));
+
+        // --cache-enabled takes an explicit boolean value.
+        assert!(try_parse_plugin(&["search", "config", "--cache-enabled"]).is_err());
+        for conflicting in [
+            vec!["search", "config", "--fetch-order", "a:one", "--clear-fetch-order"],
+            vec!["search", "config", "--json-body", "cfg.json", "--default-mode", "fast"],
+            vec!["search", "config", "--json-body", "cfg.json", "--default-limit", "5"],
+            vec!["search", "config", "--json-body", "cfg.json", "--cache-enabled", "true"],
+            vec!["search", "config", "--json-body", "cfg.json", "--fetch-order", "a:one"],
+            vec!["search", "config", "--json-body", "cfg.json", "--clear-fetch-order"],
+        ] {
+            assert!(try_parse_plugin(&conflicting).is_err(), "{conflicting:?}");
+        }
+    }
+
+    #[test]
+    fn parses_plugin_search_source_flags_and_conflicts() {
+        let PluginCommand::Search {
+            command:
+                PluginSearchCommand::Source {
+                    source_key,
+                    enabled,
+                    fallback_only,
+                    order,
+                    timeout_secs,
+                    modes,
+                    clear_modes,
+                    json_body,
+                },
+        } = parse_plugin(&[
+            "search",
+            "source",
+            "builtin:search-x:firecrawl",
+            "--enabled",
+            "false",
+            "--fallback-only",
+            "true",
+            "--order",
+            "2",
+            "--timeout-secs",
+            "30",
+            "--mode",
+            "fast",
+            "--mode",
+            "balanced",
+        ])
+        else {
+            panic!("expected `plugin search source`");
+        };
+        assert_eq!(source_key, "builtin:search-x:firecrawl");
+        assert_eq!(enabled, Some(false));
+        assert_eq!(fallback_only, Some(true));
+        assert_eq!(order, Some(2));
+        assert_eq!(timeout_secs, Some(30));
+        assert_eq!(modes, vec!["fast", "balanced"]);
+        assert!(!clear_modes);
+        assert!(json_body.is_none());
+
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Source { clear_modes, .. },
+        } = parse_plugin(&["search", "source", "demo:search", "--clear-modes"])
+        else {
+            panic!("expected `plugin search source`");
+        };
+        assert!(clear_modes);
+
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Source { json_body, .. },
+        } = parse_plugin(&["search", "source", "demo:search", "--json-body", "source.json"])
+        else {
+            panic!("expected `plugin search source`");
+        };
+        assert_eq!(json_body.as_deref(), Some("source.json"));
+
+        // At least one change flag or --json-body is required.
+        assert!(try_parse_plugin(&["search", "source", "demo:search"]).is_err());
+        assert!(try_parse_plugin(&["search", "source", "--enabled", "true"]).is_err());
+        assert!(try_parse_plugin(&["search", "source", "demo:search", "--enabled", "true"]).is_ok());
+        assert!(try_parse_plugin(&["search", "source", "demo:search", "--enabled"]).is_err());
+        for conflicting in [
+            vec!["search", "source", "demo:search", "--mode", "fast", "--clear-modes"],
+            vec!["search", "source", "demo:search", "--json-body", "s.json", "--enabled", "true"],
+            vec!["search", "source", "demo:search", "--json-body", "s.json", "--order", "1"],
+            vec!["search", "source", "demo:search", "--json-body", "s.json", "--mode", "fast"],
+            vec!["search", "source", "demo:search", "--json-body", "s.json", "--clear-modes"],
+        ] {
+            assert!(try_parse_plugin(&conflicting).is_err(), "{conflicting:?}");
+        }
+    }
+
+    #[test]
+    fn parses_plugin_search_query_and_fetch() {
+        let PluginCommand::Search {
+            command:
+                PluginSearchCommand::Query {
+                    queries,
+                    mode,
+                    channels,
+                    limit,
+                    no_cache,
+                },
+        } = parse_plugin(&[
+            "search",
+            "query",
+            "rust",
+            "tauri",
+            "--mode",
+            "fast",
+            "--channel",
+            "firecrawl",
+            "--channel",
+            "tavily",
+            "--limit",
+            "5",
+            "--no-cache",
+        ])
+        else {
+            panic!("expected `plugin search query`");
+        };
+        assert_eq!(queries, vec!["rust", "tauri"]);
+        assert_eq!(mode.as_deref(), Some("fast"));
+        assert_eq!(channels, vec!["firecrawl", "tavily"]);
+        assert_eq!(limit, Some(5));
+        assert!(no_cache);
+        assert!(try_parse_plugin(&["search", "query"]).is_err());
+
+        let PluginCommand::Search {
+            command: PluginSearchCommand::Fetch { urls, channels },
+        } = parse_plugin(&[
+            "search",
+            "fetch",
+            "https://a.test",
+            "https://b.test",
+            "--channel",
+            "firecrawl",
+        ])
+        else {
+            panic!("expected `plugin search fetch`");
+        };
+        assert_eq!(urls, vec!["https://a.test", "https://b.test"]);
+        assert_eq!(channels, vec!["firecrawl"]);
+        assert!(try_parse_plugin(&["search", "fetch"]).is_err());
+        assert!(try_parse_plugin(&["search", "fetch", "https://a.test", "--channel"]).is_err());
+    }
+
+    #[test]
+    fn parses_plugin_provider_account_and_sort_commands() {
+        let PluginCommand::ProviderAccountStrategy { provider, strategy } =
+            parse_plugin(&["provider-account-strategy", "demo", "--strategy", "sticky"])
+        else {
+            panic!("expected `plugin provider-account-strategy`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(strategy, "sticky");
+        assert!(try_parse_plugin(&["provider-account-strategy", "demo"]).is_err());
+
+        let PluginCommand::ProviderProxy {
+            provider,
+            mode,
+            proxy_id,
+        } = parse_plugin(&["provider-proxy", "demo", "--mode", "profile", "--proxy-id", "corp"])
+        else {
+            panic!("expected `plugin provider-proxy`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(mode, "profile");
+        assert_eq!(proxy_id.as_deref(), Some("corp"));
+        assert!(try_parse_plugin(&["provider-proxy", "demo"]).is_err());
+
+        let PluginCommand::AccountProxy {
+            provider,
+            account,
+            mode,
+            proxy_id,
+        } = parse_plugin(&[
+            "account-proxy",
+            "demo",
+            "--account",
+            "alice",
+            "--mode",
+            "direct",
+        ])
+        else {
+            panic!("expected `plugin account-proxy`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(account, "alice");
+        assert_eq!(mode, "direct");
+        assert!(proxy_id.is_none());
+        assert!(try_parse_plugin(&["account-proxy", "demo", "--mode", "direct"]).is_err());
+
+        let PluginCommand::AccountEnable {
+            account,
+            plugin_id,
+            provider,
+            display_name,
+        } = parse_plugin(&[
+            "account-enable",
+            "acct-1",
+            "--plugin-id",
+            "demo",
+            "--provider",
+            "demo-provider",
+            "--display-name",
+            "Alice",
+        ])
+        else {
+            panic!("expected `plugin account-enable`");
+        };
+        assert_eq!(account, "acct-1");
+        assert_eq!(plugin_id, "demo");
+        assert_eq!(provider.as_deref(), Some("demo-provider"));
+        assert_eq!(display_name.as_deref(), Some("Alice"));
+
+        let PluginCommand::AccountDisable {
+            account,
+            plugin_id,
+            provider,
+            display_name,
+        } = parse_plugin(&["account-disable", "acct-1", "--plugin-id", "demo"])
+        else {
+            panic!("expected `plugin account-disable`");
+        };
+        assert_eq!(account, "acct-1");
+        assert_eq!(plugin_id, "demo");
+        assert!(provider.is_none());
+        assert!(display_name.is_none());
+        assert!(try_parse_plugin(&["account-enable", "acct-1"]).is_err());
+
+        let PluginCommand::AccountReorder {
+            provider,
+            plugin_id,
+            account_keys,
+        } = parse_plugin(&[
+            "account-reorder",
+            "demo",
+            "--plugin-id",
+            "demo",
+            "alice",
+            "bob",
+        ])
+        else {
+            panic!("expected `plugin account-reorder`");
+        };
+        assert_eq!(provider, "demo");
+        assert_eq!(plugin_id, "demo");
+        assert_eq!(account_keys, vec!["alice", "bob"]);
+        assert!(try_parse_plugin(&["account-reorder", "demo", "--plugin-id", "demo"]).is_err());
+
+        let PluginCommand::ChannelSort {
+            mode,
+            order,
+            clear_order,
+        } = parse_plugin(&["channel-sort", "--mode", "custom", "--order", "b", "--order", "a"])
+        else {
+            panic!("expected `plugin channel-sort`");
+        };
+        assert_eq!(mode.as_deref(), Some("custom"));
+        assert_eq!(order, vec!["b", "a"]);
+        assert!(!clear_order);
+
+        let PluginCommand::PageSort {
+            mode,
+            order,
+            clear_order,
+        } = parse_plugin(&["page-sort", "--clear-order"])
+        else {
+            panic!("expected `plugin page-sort`");
+        };
+        assert!(mode.is_none());
+        assert!(order.is_empty());
+        assert!(clear_order);
+
+        assert!(try_parse_plugin(&["channel-sort"]).is_err());
+        assert!(try_parse_plugin(&["page-sort"]).is_err());
+        assert!(try_parse_plugin(&["channel-sort", "--order", "a", "--clear-order"]).is_err());
+        assert!(try_parse_plugin(&["page-sort", "--order", "a", "--clear-order"]).is_err());
     }
 }

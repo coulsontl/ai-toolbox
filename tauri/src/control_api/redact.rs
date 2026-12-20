@@ -169,6 +169,9 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
         || normalized == "keycount"
         || normalized == "disabledkeycount"
         || normalized == "keystrategy"
+        // Search source identifiers (`<pluginId>:<searchId>`) can exceed the
+        // generic `*key` length heuristic; they are names, not credentials.
+        || normalized == "sourcekey"
     {
         return false;
     }
@@ -1091,6 +1094,45 @@ mod tests {
             "apiKey": "sk-real"
         });
         assert!(has_secret_value(&with_secret));
+    }
+
+    #[test]
+    fn source_key_identifiers_survive_redaction_while_other_long_keys_stay_masked() {
+        let source_key = "builtin:search-x:firecrawl";
+        let mut value = json!({
+            "searchConfig": {
+                "sources": [
+                    { "sourceKey": source_key, "enabled": true }
+                ]
+            },
+            "sourceKey": source_key,
+            "secretKey": "sk-atb-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+            "customKey": "custom-abcdefghijklmnopqrstuvwxyz0123456789",
+            "longKey": "abcdefghijklmnopqrstuvwxyz0123456789",
+        });
+
+        redact_value(&mut value);
+
+        assert_eq!(value["sourceKey"], source_key);
+        assert_eq!(
+            value["searchConfig"]["sources"][0]["sourceKey"],
+            source_key,
+            "nested search config source identifiers must stay readable"
+        );
+        assert_eq!(value["secretKey"], REDACTED);
+        assert_eq!(value["customKey"], REDACTED);
+        assert_eq!(value["longKey"], REDACTED);
+        let text = value.to_string();
+        for secret in [
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "custom-abcdefghijklmnopqrstuvwxyz0123456789",
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+        // HTTP headers keep their generic `*key` credential rule.
+        assert!(is_secret_header_name("X-Source-Key"));
+        assert!(is_secret_header_name("source-key"));
     }
 
     #[test]

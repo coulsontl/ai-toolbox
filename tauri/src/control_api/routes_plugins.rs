@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use hyper::Method;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use crate::host::Manager;
 
 use super::approval::RiskLevel;
@@ -13,8 +13,10 @@ use super::error::{ApiError, ApiResult};
 use super::redact::redact_value;
 use super::routes::{approve_write, body_bool, body_optional_string, body_string};
 use super::ServerContext;
+use crate::plugins::credential_schedule::normalize_schedule_strategy;
 use crate::plugins::installer;
 use crate::plugins::store;
+use crate::settings::proxy_pool::{normalize_proxy_selection, ProxySelection};
 use crate::plugins::test_runs::{self, ListTestRunsFilter};
 use crate::plugins::types::{
     PluginSettings, READER_IDLE_TIMEOUT_SECS_MAX, READER_IDLE_TIMEOUT_SECS_MIN,
@@ -74,8 +76,8 @@ pub async fn dispatch(
 ) -> ApiResult<Value> {
     // Reserved namespaces (`personas`, `persona-settings`, `model-routes`,
     // `model-router`, `custom-channels`, `readers`, `tasks`, `api-keys`,
-    // `checkin`) must be dispatched before every plugin `:id` arm; otherwise
-    // `GET /v1/plugins/api-keys` would be read as a plugin id.
+    // `checkin`, `search`) must be dispatched before every plugin `:id` arm;
+    // otherwise `GET /v1/plugins/api-keys` would be read as a plugin id.
     if super::routes_plugins_personas::is_persona_route(segments) {
         return super::routes_plugins_personas::dispatch(context, method, segments, &body).await;
     }
@@ -97,6 +99,21 @@ pub async fn dispatch(
     if super::routes_plugins_checkin::is_checkin_route(segments) {
         return super::routes_plugins_checkin::dispatch(context, method, segments, query, &body)
             .await;
+    }
+    if super::routes_plugins_search::is_search_route(segments) {
+        return super::routes_plugins_search::dispatch(context, method, segments, &body).await;
+    }
+    // `channel-sort` / `page-sort` are fixed collection routes: they must be
+    // intercepted before the plugin `:id` arms so `DELETE` is a 405 instead of
+    // falling into the uninstall branch.
+    if let Some(route) = sort_route(segments) {
+        if method != &Method::PUT {
+            return Err(sort_route_method_error(method, segments));
+        }
+        return match route {
+            PluginSortRoute::Channel => set_channel_sort(context, &body).await,
+            PluginSortRoute::Page => set_page_sort(context, &body).await,
+        };
     }
     if let Some(route) = collection_route(method, segments) {
         return list_collection(context, route).await;
@@ -153,6 +170,12 @@ pub async fn dispatch(
                 .await
                 .map_err(ApiError::from)?;
             Ok(redacted(serde_json::to_value(accounts)?))
+        }
+        (&Method::PUT, "accounts") if is_accounts_action_route(segments, "proxy") => {
+            set_account_proxy(context, &body).await
+        }
+        (&Method::PUT, "accounts") if is_accounts_action_route(segments, "enabled") => {
+            set_account_enabled(context, &body).await
         }
         (&Method::GET, "logs") => {
             let limit = query
@@ -403,6 +426,24 @@ async fn dispatch_nested(
             )
             .map_err(ApiError::from)?;
             Ok(json!({ "provider": provider, "tags": saved }))
+        }
+        // /plugins/providers/:provider/account-strategy
+        (&Method::PUT, "providers", provider, "account-strategy")
+            if is_provider_action_route(segments, "account-strategy") =>
+        {
+            set_provider_account_strategy(context, provider, &body).await
+        }
+        // /plugins/providers/:provider/proxy
+        (&Method::PUT, "providers", provider, "proxy")
+            if is_provider_action_route(segments, "proxy") =>
+        {
+            set_provider_proxy(context, provider, &body).await
+        }
+        // /plugins/providers/:provider/accounts/order
+        (&Method::PUT, "providers", provider, "accounts")
+            if is_provider_accounts_order_route(segments) =>
+        {
+            reorder_provider_accounts(context, provider, &body).await
         }
         // /plugins/providers/:provider/refresh-models
         (&Method::POST, "providers", provider, "refresh-models") => {
@@ -1077,6 +1118,474 @@ async fn account_call(context: &ServerContext, body: Value, call: AccountCall) -
     Ok(redacted(value))
 }
 
+// ---- Provider / account / list-sort routes ---------------------------------
+
+const LIST_SORT_FIELDS: [&str; 2] = ["sortMode", "order"];
+const LIST_SORT_MODES: [&str; 4] = ["default", "custom", "name_asc", "name_desc"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginSortRoute {
+    Channel,
+    Page,
+}
+
+/// `PUT /v1/plugins/{channel-sort,page-sort}` exactly; multi-segment paths
+/// fall through to the normal 404 handling.
+fn sort_route(segments: &[String]) -> Option<PluginSortRoute> {
+    if segments.len() != 2 {
+        return None;
+    }
+    match segments.get(1).map(String::as_str) {
+        Some("channel-sort") => Some(PluginSortRoute::Channel),
+        Some("page-sort") => Some(PluginSortRoute::Page),
+        _ => None,
+    }
+}
+
+fn sort_route_method_error(method: &Method, segments: &[String]) -> ApiError {
+    ApiError::new(
+        405,
+        "method_not_allowed",
+        format!(
+            "Method {method} is not allowed on '/{}'",
+            segments.join("/")
+        ),
+    )
+}
+
+fn is_accounts_action_route(segments: &[String], action: &str) -> bool {
+    segments.len() == 3
+        && segments.get(1).map(String::as_str) == Some("accounts")
+        && segments.get(2).map(String::as_str) == Some(action)
+}
+
+fn is_provider_action_route(segments: &[String], action: &str) -> bool {
+    segments.len() == 4
+        && segments.get(1).map(String::as_str) == Some("providers")
+        && segments.get(3).map(String::as_str) == Some(action)
+}
+
+fn is_provider_accounts_order_route(segments: &[String]) -> bool {
+    segments.len() == 5
+        && segments.get(1).map(String::as_str) == Some("providers")
+        && segments.get(3).map(String::as_str) == Some("accounts")
+        && segments.get(4).map(String::as_str) == Some("order")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ListSortPatch {
+    sort_mode: Option<String>,
+    order: Option<Vec<String>>,
+}
+
+fn parse_list_sort_body(body: &Value) -> ApiResult<ListSortPatch> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &LIST_SORT_FIELDS, "list sort")?;
+    let sort_mode = match object.get("sortMode") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let mode = raw.trim().to_ascii_lowercase();
+            if !LIST_SORT_MODES.contains(&mode.as_str()) {
+                return Err(ApiError::bad_request(format!(
+                    "Invalid 'sortMode' value '{raw}': expected default, custom, name_asc or name_desc"
+                )));
+            }
+            Some(mode)
+        }
+        Some(_) => return Err(ApiError::bad_request("'sortMode' must be a string")),
+    };
+    let order = match object.get("order") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut order = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    ApiError::bad_request("'order' entries must be non-empty strings")
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ApiError::bad_request("'order' entries must not be empty"));
+                }
+                order.push(trimmed.to_string());
+            }
+            Some(order)
+        }
+        Some(_) => return Err(ApiError::bad_request("'order' must be an array of strings")),
+    };
+    if sort_mode.is_none() && order.is_none() {
+        return Err(ApiError::bad_request(
+            "Provide at least one of 'sortMode' or 'order'",
+        ));
+    }
+    Ok(ListSortPatch { sort_mode, order })
+}
+
+async fn set_channel_sort(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let patch = parse_list_sort_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.channel_sort",
+        "Update plugin channel list sort settings",
+        None,
+        false,
+    )
+    .await?;
+    let saved = plugin_commands::plugins_set_channel_sort(
+        manager_state(context),
+        patch.sort_mode,
+        patch.order,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(saved)?))
+}
+
+async fn set_page_sort(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let patch = parse_list_sort_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.page_sort",
+        "Update plugin page list sort settings",
+        None,
+        false,
+    )
+    .await?;
+    let saved = plugin_commands::plugins_set_page_sort(
+        context.app.clone(),
+        manager_state(context),
+        patch.sort_mode,
+        patch.order,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(saved)?))
+}
+
+fn parse_account_strategy_body(body: &Value) -> ApiResult<String> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &["strategy"], "account strategy")?;
+    let raw = match object.get("strategy") {
+        Some(Value::String(value)) => value,
+        _ => return Err(ApiError::bad_request("'strategy' must be a string")),
+    };
+    normalize_schedule_strategy(raw).map_err(ApiError::bad_request)
+}
+
+async fn set_provider_account_strategy(
+    context: &ServerContext,
+    raw_provider: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let provider = require_path_id(raw_provider, "provider")?;
+    let strategy = parse_account_strategy_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.provider.account_strategy",
+        format!("Set plugin provider '{provider}' account scheduling strategy to '{strategy}'"),
+        Some(provider.to_string()),
+        false,
+    )
+    .await?;
+    let saved = plugin_commands::plugins_set_provider_account_strategy(
+        manager_state(context),
+        provider.to_string(),
+        strategy,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(json!({ "provider": provider, "strategy": saved })))
+}
+
+/// Parse `{ mode, proxyId? }` shared by the provider and account proxy routes.
+fn parse_proxy_selection_fields(
+    object: &Map<String, Value>,
+) -> ApiResult<Option<ProxySelection>> {
+    let raw_mode = match object.get("mode") {
+        Some(Value::String(value)) => value,
+        _ => {
+            return Err(ApiError::bad_request(
+                "'mode' must be a string: inherit, system, direct or profile",
+            ))
+        }
+    };
+    let mode = raw_mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "inherit" | "system" | "direct" | "profile") {
+        return Err(ApiError::bad_request(format!(
+            "Invalid proxy selection mode '{raw_mode}': expected inherit, system, direct or profile"
+        )));
+    }
+    let proxy_id = match object.get("proxyId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.trim().to_string()),
+        Some(_) => return Err(ApiError::bad_request("'proxyId' must be a string or null")),
+    };
+    if mode == "profile" {
+        if proxy_id.as_deref().map(str::is_empty).unwrap_or(true) {
+            return Err(ApiError::bad_request(
+                "Proxy selection mode 'profile' requires a non-empty 'proxyId'",
+            ));
+        }
+    } else if proxy_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        return Err(ApiError::bad_request(format!(
+            "'proxyId' is only allowed when 'mode' is 'profile', got '{mode}'"
+        )));
+    }
+    let selection = ProxySelection {
+        mode,
+        proxy_id: proxy_id.filter(|id| !id.is_empty()),
+    };
+    normalize_proxy_selection(Some(selection)).map_err(ApiError::bad_request)
+}
+
+fn parse_provider_proxy_body(body: &Value) -> ApiResult<Option<ProxySelection>> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &["mode", "proxyId"], "proxy selection")?;
+    parse_proxy_selection_fields(object)
+}
+
+async fn set_provider_proxy(
+    context: &ServerContext,
+    raw_provider: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let provider = require_path_id(raw_provider, "provider")?;
+    let normalized = parse_provider_proxy_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.provider.proxy",
+        format!("Update plugin provider '{provider}' proxy selection"),
+        Some(provider.to_string()),
+        false,
+    )
+    .await?;
+    plugin_commands::plugins_set_provider_proxy(
+        manager_state(context),
+        provider.to_string(),
+        normalized.clone(),
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(json!({ "provider": provider, "proxy": normalized })))
+}
+
+fn parse_account_proxy_body(
+    body: &Value,
+) -> ApiResult<(String, String, Option<ProxySelection>)> {
+    let object = require_object(body)?;
+    reject_unknown_fields(
+        object,
+        &["provider", "account", "mode", "proxyId"],
+        "account proxy",
+    )?;
+    let provider = required_trimmed_string(object, "provider")?;
+    let account = required_trimmed_string(object, "account")?;
+    let normalized = parse_proxy_selection_fields(object)?;
+    Ok((provider, account, normalized))
+}
+
+async fn set_account_proxy(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let (provider, account, normalized) = parse_account_proxy_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.account.proxy",
+        format!("Update plugin account '{provider} / {account}' proxy selection"),
+        Some(provider.clone()),
+        false,
+    )
+    .await?;
+    plugin_commands::plugins_set_account_proxy(
+        manager_state(context),
+        provider.clone(),
+        account.clone(),
+        normalized.clone(),
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(json!({
+        "provider": provider,
+        "account": account,
+        "proxy": normalized,
+    })))
+}
+
+fn parse_account_order_body(body: &Value) -> ApiResult<(String, Vec<String>)> {
+    let object = require_object(body)?;
+    reject_unknown_fields(object, &["pluginId", "accountKeys"], "account order")?;
+    let plugin_id = required_trimmed_string(object, "pluginId")?;
+    let items = match object.get("accountKeys") {
+        Some(Value::Array(items)) => items,
+        _ => {
+            return Err(ApiError::bad_request(
+                "'accountKeys' must be a non-empty array of strings",
+            ))
+        }
+    };
+    if items.is_empty() {
+        return Err(ApiError::bad_request(
+            "'accountKeys' must be a non-empty array of strings",
+        ));
+    }
+    let mut account_keys = Vec::with_capacity(items.len());
+    for item in items {
+        let raw = item.as_str().ok_or_else(|| {
+            ApiError::bad_request("'accountKeys' entries must be non-empty strings")
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::bad_request(
+                "'accountKeys' entries must not be empty",
+            ));
+        }
+        account_keys.push(trimmed.to_string());
+    }
+    Ok((plugin_id, account_keys))
+}
+
+async fn reorder_provider_accounts(
+    context: &ServerContext,
+    raw_provider: &str,
+    body: &Value,
+) -> ApiResult<Value> {
+    let provider = require_path_id(raw_provider, "provider")?;
+    let (plugin_id, account_keys) = parse_account_order_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.account.reorder",
+        format!("Reorder accounts for plugin provider '{provider}'"),
+        Some(provider.to_string()),
+        false,
+    )
+    .await?;
+    let accounts = plugin_commands::plugins_reorder_accounts(
+        manager_state(context),
+        provider.to_string(),
+        plugin_id,
+        account_keys,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(accounts)?))
+}
+
+#[derive(Debug)]
+struct AccountEnabledPatch {
+    account: String,
+    plugin_id: String,
+    enabled: bool,
+    provider: Option<String>,
+    display_name: Option<String>,
+}
+
+fn parse_account_enabled_body(body: &Value) -> ApiResult<AccountEnabledPatch> {
+    let object = require_object(body)?;
+    reject_unknown_fields(
+        object,
+        &["account", "pluginId", "enabled", "provider", "displayName"],
+        "account enabled",
+    )?;
+    let account = required_trimmed_string(object, "account")?;
+    let plugin_id = required_trimmed_string(object, "pluginId")?;
+    let enabled = match object.get("enabled") {
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(ApiError::bad_request("'enabled' must be a boolean")),
+    };
+    let provider = optional_nullable_string(object, "provider")?;
+    let display_name = optional_nullable_string(object, "displayName")?;
+    Ok(AccountEnabledPatch {
+        account,
+        plugin_id,
+        enabled,
+        provider,
+        display_name,
+    })
+}
+
+async fn set_account_enabled(context: &ServerContext, body: &Value) -> ApiResult<Value> {
+    let patch = parse_account_enabled_body(body)?;
+    approve_write(
+        context,
+        RiskLevel::L1,
+        "plugin.account.enabled",
+        format!(
+            "{} plugin account '{}'",
+            if patch.enabled { "Enable" } else { "Disable" },
+            patch.account
+        ),
+        Some(patch.account.clone()),
+        false,
+    )
+    .await?;
+    let record = plugin_commands::plugins_account_set_enabled(
+        manager_state(context),
+        patch.account,
+        patch.plugin_id,
+        patch.provider,
+        patch.display_name,
+        patch.enabled,
+    )
+    .map_err(ApiError::from)?;
+    Ok(redacted(serde_json::to_value(record)?))
+}
+
+fn require_path_id<'a>(raw: &'a str, label: &str) -> ApiResult<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "'{label}' must not be empty"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn require_object(body: &Value) -> ApiResult<&Map<String, Value>> {
+    body.as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))
+}
+
+fn reject_unknown_fields(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    what: &str,
+) -> ApiResult<()> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "Unknown {what} field '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn required_trimmed_string(object: &Map<String, Value>, key: &str) -> ApiResult<String> {
+    match object.get(key) {
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Err(ApiError::bad_request(format!(
+                    "'{key}' must not be empty"
+                )))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{key}' must be a non-empty string"
+        ))),
+        None => Err(ApiError::bad_request(format!("'{key}' is required"))),
+    }
+}
+
+fn optional_nullable_string(object: &Map<String, Value>, key: &str) -> ApiResult<Option<String>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{key}' must be a string or null"
+        ))),
+    }
+}
+
 fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
 }
@@ -1089,8 +1598,10 @@ fn redacted(mut value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::SqliteDbState;
     use crate::plugins::cli_integration::AddPluginProviderToCliInput;
     use crate::plugins::gateway_bridge::PluginAccountStrategy;
+    use crate::plugins::PluginManager;
 
     fn link_input(provider_id: &str, plugin_spec: &str) -> AddPluginProviderToCliInput {
         AddPluginProviderToCliInput {
@@ -1641,5 +2152,577 @@ mod tests {
             let error = parse_plugin_order(&body).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
         }
+    }
+
+    // ---- Provider / account / list-sort routes -----------------------------
+
+    fn test_plugin_app() -> (tempfile::TempDir, SqliteDbState, PluginManagerState) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = PluginManager::new(db.clone(), dir.path().join("app-data"));
+        (dir, db, manager)
+    }
+
+    #[test]
+    fn account_strategy_body_accepts_documented_strategies_only() {
+        for raw in [
+            "sticky",
+            "RANDOM",
+            " round_robin ",
+            "round_robin_on_success",
+            "priority",
+            "fixed",
+        ] {
+            let parsed = parse_account_strategy_body(&json!({ "strategy": raw })).unwrap();
+            assert!(
+                crate::plugins::credential_schedule::SCHEDULE_STRATEGIES
+                    .contains(&parsed.as_str()),
+                "{raw} -> {parsed}"
+            );
+        }
+        assert_eq!(
+            parse_account_strategy_body(&json!({ "strategy": " Sticky " })).unwrap(),
+            "sticky"
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({ "strategy": 1 }),
+            json!({ "strategy": null }),
+            json!({ "strategy": "random-ish" }),
+            json!({ "strategy": "sticky", "extra": true }),
+            json!({ "extra": true }),
+        ] {
+            let error = parse_account_strategy_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_account_strategy_command_persists_the_canonical_value() {
+        let (_dir, db, manager) = test_plugin_app();
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let strategy = parse_account_strategy_body(&json!({ "strategy": " Priority " })).unwrap();
+        let saved = plugin_commands::plugins_set_provider_account_strategy(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            strategy,
+        )
+        .unwrap();
+        assert_eq!(saved, "priority");
+        assert_eq!(
+            store::get_plugin_settings(&db)
+                .unwrap()
+                .provider_account_strategy
+                .get("demo")
+                .map(String::as_str),
+            Some("priority")
+        );
+        let value = redacted(json!({ "provider": "demo", "strategy": saved }));
+        assert_eq!(value["provider"], "demo");
+        assert_eq!(value["strategy"], "priority");
+    }
+
+    #[test]
+    fn proxy_selection_bodies_are_validated_and_normalized() {
+        assert_eq!(
+            parse_provider_proxy_body(&json!({"mode": " Profile ", "proxyId": " p1 "})).unwrap(),
+            Some(ProxySelection {
+                mode: "profile".to_string(),
+                proxy_id: Some("p1".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_provider_proxy_body(&json!({"mode": " INHERIT "})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_provider_proxy_body(&json!({"mode": "system", "proxyId": null})).unwrap(),
+            Some(ProxySelection::system())
+        );
+        assert_eq!(
+            parse_provider_proxy_body(&json!({"mode": "direct", "proxyId": " "})).unwrap(),
+            Some(ProxySelection::direct())
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"mode": 1}),
+            json!({"mode": null}),
+            json!({"mode": "bogus"}),
+            json!({"mode": "profile"}),
+            json!({"mode": "profile", "proxyId": null}),
+            json!({"mode": "profile", "proxyId": "  "}),
+            json!({"mode": "profile", "proxyId": 1}),
+            json!({"mode": "system", "proxyId": "p1"}),
+            json!({"mode": "inherit", "proxyId": "p1"}),
+            json!({"mode": "profile", "proxyId": "p1", "extra": true}),
+        ] {
+            let error = parse_provider_proxy_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn account_proxy_body_requires_provider_account_and_valid_selection() {
+        let (provider, account, selection) = parse_account_proxy_body(&json!({
+            "provider": " demo ",
+            "account": " demo#2 ",
+            "mode": "profile",
+            "proxyId": "p1"
+        }))
+        .unwrap();
+        assert_eq!(provider, "demo");
+        assert_eq!(account, "demo#2");
+        assert_eq!(selection, Some(ProxySelection::profile("p1")));
+
+        for body in [
+            json!([]),
+            json!({"account": "demo#2", "mode": "inherit"}),
+            json!({"provider": "demo", "mode": "inherit"}),
+            json!({"provider": " ", "account": "demo#2", "mode": "inherit"}),
+            json!({"provider": "demo", "account": "  ", "mode": "inherit"}),
+            json!({"provider": 1, "account": "demo#2", "mode": "inherit"}),
+            json!({"provider": "demo", "account": "demo#2", "mode": "bogus"}),
+            json!({"provider": "demo", "account": "demo#2", "mode": "inherit", "extra": true}),
+        ] {
+            let error = parse_account_proxy_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_and_account_proxy_commands_persist_and_clear() {
+        let (_dir, db, manager) = test_plugin_app();
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let selection =
+            parse_provider_proxy_body(&json!({"mode": "profile", "proxyId": "p1"})).unwrap();
+        plugin_commands::plugins_set_provider_proxy(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            selection.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            store::get_plugin_settings(&db)
+                .unwrap()
+                .provider_proxies
+                .get("demo")
+                .cloned(),
+            selection
+        );
+
+        let cleared = parse_provider_proxy_body(&json!({"mode": "inherit"})).unwrap();
+        assert_eq!(cleared, None);
+        plugin_commands::plugins_set_provider_proxy(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            cleared,
+        )
+        .unwrap();
+        assert!(!store::get_plugin_settings(&db)
+            .unwrap()
+            .provider_proxies
+            .contains_key("demo"));
+
+        plugin_commands::plugins_set_account_proxy(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            "demo#2".to_string(),
+            selection.clone(),
+        )
+        .unwrap();
+        let meta = store::list_account_metas(&db)
+            .unwrap()
+            .into_iter()
+            .find(|meta| meta.id == "demo#2")
+            .unwrap();
+        assert_eq!(meta.provider_id, "demo");
+        assert_eq!(meta.proxy, selection);
+
+        plugin_commands::plugins_set_account_proxy(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            "demo#2".to_string(),
+            None,
+        )
+        .unwrap();
+        let meta = store::list_account_metas(&db)
+            .unwrap()
+            .into_iter()
+            .find(|meta| meta.id == "demo#2")
+            .unwrap();
+        assert_eq!(meta.proxy, None);
+    }
+
+    #[test]
+    fn account_order_body_requires_plugin_id_and_non_empty_keys() {
+        assert_eq!(
+            parse_account_order_body(
+                &json!({"pluginId": " demo-plugin ", "accountKeys": [" b ", "a"]})
+            )
+            .unwrap(),
+            (
+                "demo-plugin".to_string(),
+                vec!["b".to_string(), "a".to_string()]
+            )
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"pluginId": "demo"}),
+            json!({"accountKeys": ["a"]}),
+            json!({"pluginId": "  ", "accountKeys": ["a"]}),
+            json!({"pluginId": 1, "accountKeys": ["a"]}),
+            json!({"pluginId": "demo", "accountKeys": "a"}),
+            json!({"pluginId": "demo", "accountKeys": []}),
+            json!({"pluginId": "demo", "accountKeys": [1]}),
+            json!({"pluginId": "demo", "accountKeys": ["a", ""]}),
+            json!({"pluginId": "demo", "accountKeys": ["a"], "extra": true}),
+        ] {
+            let error = parse_account_order_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reordering_accounts_persists_sort_indexes_and_returns_summaries() {
+        let (_dir, db, manager) = test_plugin_app();
+        manager.paths().ensure_dirs().unwrap();
+        {
+            use std::io::Write as _;
+            let mut auth_file = tempfile::NamedTempFile::new_in(manager.paths().root()).unwrap();
+            auth_file
+                .write_all(
+                    serde_json::to_string(&json!({
+                        "demo": {"type": "api", "key": "secret-a"},
+                        "demo#2": {"type": "api", "key": "secret-b"}
+                    }))
+                    .unwrap()
+                    .as_bytes(),
+                )
+                .unwrap();
+            auth_file.persist(manager.paths().auth_path()).unwrap();
+        }
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let (plugin_id, account_keys) = parse_account_order_body(&json!({
+            "pluginId": "demo-plugin",
+            "accountKeys": [" demo#2 ", "demo"]
+        }))
+        .unwrap();
+        let accounts = plugin_commands::plugins_reorder_accounts(
+            app.state::<PluginManagerState>(),
+            "demo".to_string(),
+            plugin_id,
+            account_keys,
+        )
+        .unwrap();
+        let order: Vec<&str> = accounts.iter().map(|account| account.account.as_str()).collect();
+        assert_eq!(order, vec!["demo#2", "demo"]);
+
+        let metas = store::list_account_metas(&db).unwrap();
+        let meta = |id: &str| metas.iter().find(|meta| meta.id == id).unwrap();
+        assert_eq!(meta("demo#2").sort_index, 0);
+        assert_eq!(meta("demo").sort_index, 1);
+
+        let value = redacted(serde_json::to_value(accounts).unwrap());
+        assert_eq!(value[0]["account"], "demo#2");
+        assert!(!value.to_string().contains("secret-"));
+    }
+
+    #[test]
+    fn account_enabled_body_requires_fields_and_nullable_optionals() {
+        let patch = parse_account_enabled_body(&json!({
+            "account": " demo#2 ",
+            "pluginId": " demo-plugin ",
+            "enabled": false,
+            "provider": null,
+            "displayName": " Primary "
+        }))
+        .unwrap();
+        assert_eq!(patch.account, "demo#2");
+        assert_eq!(patch.plugin_id, "demo-plugin");
+        assert!(!patch.enabled);
+        assert!(patch.provider.is_none());
+        assert_eq!(patch.display_name.as_deref(), Some(" Primary "));
+
+        let patch = parse_account_enabled_body(&json!({
+            "account": "demo",
+            "pluginId": "demo-plugin",
+            "enabled": true,
+            "provider": " demo "
+        }))
+        .unwrap();
+        assert_eq!(patch.provider.as_deref(), Some(" demo "));
+        assert!(patch.display_name.is_none());
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"pluginId": "p", "enabled": true}),
+            json!({"account": "a", "enabled": true}),
+            json!({"account": "a", "pluginId": "p"}),
+            json!({"account": " ", "pluginId": "p", "enabled": true}),
+            json!({"account": "a", "pluginId": " ", "enabled": true}),
+            json!({"account": "a", "pluginId": "p", "enabled": "yes"}),
+            json!({"account": "a", "pluginId": "p", "enabled": true, "provider": 1}),
+            json!({"account": "a", "pluginId": "p", "enabled": true, "displayName": 1}),
+            json!({"account": "a", "pluginId": "p", "enabled": true, "extra": true}),
+        ] {
+            let error = parse_account_enabled_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn account_enabled_command_persists_the_metadata_record() {
+        let (_dir, db, manager) = test_plugin_app();
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let patch = parse_account_enabled_body(&json!({
+            "account": " demo#2 ",
+            "pluginId": " demo-plugin ",
+            "enabled": false,
+            "provider": "demo",
+            "displayName": " Secondary "
+        }))
+        .unwrap();
+        let record = plugin_commands::plugins_account_set_enabled(
+            app.state::<PluginManagerState>(),
+            patch.account,
+            patch.plugin_id,
+            patch.provider,
+            patch.display_name,
+            patch.enabled,
+        )
+        .unwrap();
+        assert_eq!(record.id, "demo#2");
+        assert_eq!(record.plugin_id, "demo-plugin");
+        assert_eq!(record.provider_id, "demo");
+        assert_eq!(record.display_name, " Secondary ");
+        assert!(!record.enabled);
+
+        let stored = store::list_account_metas(&db)
+            .unwrap()
+            .into_iter()
+            .find(|meta| meta.id == "demo#2")
+            .unwrap();
+        assert_eq!(stored, record);
+        let value = redacted(serde_json::to_value(record).unwrap());
+        assert_eq!(value["enabled"], false);
+        assert_eq!(value["displayName"], " Secondary ");
+    }
+
+    #[test]
+    fn list_sort_route_is_exact_and_intercepts_before_plugin_ids() {
+        assert_eq!(
+            sort_route(&segments(&["plugins", "channel-sort"])),
+            Some(PluginSortRoute::Channel)
+        );
+        assert_eq!(
+            sort_route(&segments(&["plugins", "page-sort"])),
+            Some(PluginSortRoute::Page)
+        );
+        for parts in [
+            vec!["plugins", "channel-sort", "extra"],
+            vec!["plugins", "page-sort", "extra"],
+            vec!["plugins", "channel-sorting"],
+            vec!["plugins", "page-sorts"],
+            vec!["plugins"],
+        ] {
+            assert_eq!(sort_route(&segments(&parts)), None, "{parts:?}");
+        }
+
+        // Wrong methods get 405 instead of reaching the plugin `:id` uninstall
+        // branch, which would otherwise trigger a risk dialog for "channel-sort".
+        for method in [Method::GET, Method::POST, Method::PATCH, Method::DELETE] {
+            let error = sort_route_method_error(&method, &segments(&["plugins", "channel-sort"]));
+            assert_eq!(error.status, 405);
+            assert_eq!(error.code, "method_not_allowed");
+        }
+        for parts in [
+            vec!["plugins", "channel-sort"],
+            vec!["plugins", "page-sort"],
+            vec!["plugins", "test-runs"],
+            vec!["plugins", "search"],
+        ] {
+            assert_eq!(collection_route(&Method::GET, &segments(&parts)), None);
+        }
+    }
+
+    #[test]
+    fn account_and_provider_route_predicates_require_exact_depths() {
+        assert!(is_accounts_action_route(
+            &segments(&["plugins", "accounts", "proxy"]),
+            "proxy"
+        ));
+        assert!(is_accounts_action_route(
+            &segments(&["plugins", "accounts", "enabled"]),
+            "enabled"
+        ));
+        assert!(!is_accounts_action_route(
+            &segments(&["plugins", "accounts", "proxy", "extra"]),
+            "proxy"
+        ));
+        assert!(!is_accounts_action_route(
+            &segments(&["plugins", "accounts"]),
+            "proxy"
+        ));
+        assert!(!is_accounts_action_route(
+            &segments(&["plugins", "accounts", "other"]),
+            "proxy"
+        ));
+
+        assert!(is_provider_action_route(
+            &segments(&["plugins", "providers", "demo", "account-strategy"]),
+            "account-strategy"
+        ));
+        assert!(is_provider_action_route(
+            &segments(&["plugins", "providers", "demo", "proxy"]),
+            "proxy"
+        ));
+        assert!(!is_provider_action_route(
+            &segments(&["plugins", "providers", "demo", "proxy", "extra"]),
+            "proxy"
+        ));
+        assert!(!is_provider_action_route(
+            &segments(&["plugins", "providers", "demo"]),
+            "proxy"
+        ));
+        assert!(!is_provider_action_route(
+            &segments(&["plugins", "providers", "demo", "options"]),
+            "proxy"
+        ));
+
+        assert!(is_provider_accounts_order_route(&segments(&[
+            "plugins",
+            "providers",
+            "demo",
+            "accounts",
+            "order"
+        ])));
+        for parts in [
+            vec!["plugins", "providers", "demo", "accounts"],
+            vec!["plugins", "providers", "demo", "accounts", "order", "extra"],
+            vec!["plugins", "providers", "demo", "accounts", "other"],
+            vec!["plugins", "accounts", "order"],
+        ] {
+            assert!(
+                !is_provider_accounts_order_route(&segments(&parts)),
+                "{parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_sort_body_accepts_strict_modes_orders_and_rejects_invalid_shapes() {
+        assert_eq!(
+            parse_list_sort_body(&json!({"sortMode": " Name_ASC "})).unwrap(),
+            ListSortPatch {
+                sort_mode: Some("name_asc".to_string()),
+                order: None,
+            }
+        );
+        for mode in ["default", "custom", "name_asc", "name_desc"] {
+            assert_eq!(
+                parse_list_sort_body(&json!({"sortMode": mode.to_ascii_uppercase()}))
+                    .unwrap()
+                    .sort_mode
+                    .as_deref(),
+                Some(mode)
+            );
+        }
+        assert_eq!(
+            parse_list_sort_body(&json!({"order": [" b ", "a", "b"]})).unwrap(),
+            ListSortPatch {
+                sort_mode: None,
+                order: Some(vec![
+                    "b".to_string(),
+                    "a".to_string(),
+                    "b".to_string()
+                ]),
+            }
+        );
+        assert_eq!(
+            parse_list_sort_body(&json!({"order": []})).unwrap(),
+            ListSortPatch {
+                sort_mode: None,
+                order: Some(Vec::new()),
+            }
+        );
+        assert_eq!(
+            parse_list_sort_body(&json!({"sortMode": "default", "order": ["a"]})).unwrap(),
+            ListSortPatch {
+                sort_mode: Some("default".to_string()),
+                order: Some(vec!["a".to_string()]),
+            }
+        );
+
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"unknown": true}),
+            json!({"sortMode": "bogus"}),
+            json!({"sortMode": ""}),
+            json!({"sortMode": "   "}),
+            json!({"sortMode": null}),
+            json!({"sortMode": 1}),
+            json!({"order": "a"}),
+            json!({"order": null}),
+            json!({"order": [1]}),
+            json!({"order": [""]}),
+            json!({"order": ["   "]}),
+            json!({"sortMode": "name_asc", "extra": true}),
+        ] {
+            let error = parse_list_sort_body(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_and_page_sort_writers_persist_and_return_the_saved_state() {
+        let (_dir, db, manager) = test_plugin_app();
+        let app = tauri::test::mock_app();
+        app.manage(manager);
+
+        let patch =
+            parse_list_sort_body(&json!({"sortMode": " NAME_DESC ", "order": [" b ", "a"]}))
+                .unwrap();
+        let saved = plugin_commands::plugins_set_channel_sort(
+            app.state::<PluginManagerState>(),
+            patch.sort_mode,
+            patch.order,
+        )
+        .unwrap();
+        assert_eq!(saved.sort_mode, "name_desc");
+        assert_eq!(saved.order, vec!["b".to_string(), "a".to_string()]);
+        let settings = store::get_plugin_settings(&db).unwrap();
+        assert_eq!(settings.channel_sort_mode, "name_desc");
+        assert_eq!(settings.channel_order, vec!["b".to_string(), "a".to_string()]);
+        let value = redacted(serde_json::to_value(&saved).unwrap());
+        assert_eq!(value["sortMode"], "name_desc");
+        assert_eq!(value["order"][0], "b");
+
+        // `store::set_page_sort` is the persistence layer called by
+        // `plugins_set_page_sort`; the channel state stays untouched.
+        let patch = parse_list_sort_body(&json!({"sortMode": "custom", "order": []})).unwrap();
+        let page_saved =
+            store::set_page_sort(&db, patch.sort_mode.as_deref(), patch.order.as_deref()).unwrap();
+        assert_eq!(page_saved.sort_mode, "custom");
+        assert!(page_saved.order.is_empty());
+        let settings = store::get_plugin_settings(&db).unwrap();
+        assert_eq!(settings.page_sort_mode, "custom");
+        assert!(settings.page_order.is_empty());
+        assert_eq!(settings.channel_sort_mode, "name_desc");
     }
 }

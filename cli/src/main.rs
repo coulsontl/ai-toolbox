@@ -9,8 +9,8 @@ use args::{
     ConfigMode, GatewayCommand, McpCommand, McpCreateFields, McpUpdateFields, ModelCommand,
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
-    PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginSettingsFields,
-    PluginTasksCommand, PricingCommand,
+    PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginSearchCommand,
+    PluginSearchConfigFields, PluginSettingsFields, PluginTasksCommand, PricingCommand,
     PrivacyCommand, PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand,
     RouteFields, SkillsCommand, TakeoverMode,
 };
@@ -18,6 +18,27 @@ use http_client::{encode_query, encode_segment, Client, Method, RemoteError, Tra
 use serde_json::{json, Map, Value};
 
 fn main() {
+    // Clap's generated parser for the full command tree overflows the 1 MiB
+    // Windows main-thread stack in debug builds, so run the CLI on a roomier
+    // worker thread (panic payloads and exit codes propagate unchanged).
+    match std::thread::Builder::new()
+        .name("aitoolbox".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_cli)
+    {
+        Ok(worker) => {
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(error) => {
+            eprintln!("aitoolbox: failed to start worker thread: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_cli() {
     let cli = match <Cli as clap::Parser>::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -169,11 +190,116 @@ fn plugin_command_timeout(command: &PluginCommand, base: u64) -> u64 {
             command: PluginCheckinCommand::PlanRun { .. },
         } => base.max(330),
         PluginCommand::AccountCheckin { .. } => base.max(330),
+        // Search queries and page fetches fan out to plugin sources with their
+        // own per-source timeouts; keep the local socket alive long enough.
+        PluginCommand::Search {
+            command: PluginSearchCommand::Query { .. } | PluginSearchCommand::Fetch { .. },
+        } => base.max(180),
         _ => base,
     }
 }
 
+fn require_non_empty<'a>(value: &'a str, label: &str) -> Result<&'a str, Failure> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(Failure::Usage(format!("{label} cannot be empty")))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+fn normalized_non_empty_list(values: &[String], label: &str) -> Result<Vec<String>, Failure> {
+    values
+        .iter()
+        .map(|value| require_non_empty(value, label).map(str::to_string))
+        .collect()
+}
+
+/// Validates the new plugin search/ops commands before reading the discovery
+/// file so blank positional arguments fail locally with exit code 2 even when
+/// the desktop app is not running.
+fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
+    match command {
+        PluginCommand::Search { command } => match command {
+            PluginSearchCommand::Source { source_key, .. } => {
+                require_non_empty(source_key, "source key")?;
+            }
+            PluginSearchCommand::Query {
+                queries,
+                mode,
+                channels,
+                ..
+            } => {
+                for query in queries {
+                    require_non_empty(query, "search query")?;
+                }
+                if let Some(mode) = mode {
+                    require_non_empty(mode, "mode")?;
+                }
+                for channel in channels {
+                    require_non_empty(channel, "channel")?;
+                }
+            }
+            PluginSearchCommand::Fetch { urls, channels } => {
+                for url in urls {
+                    require_non_empty(url, "URL")?;
+                }
+                for channel in channels {
+                    require_non_empty(channel, "channel")?;
+                }
+            }
+            _ => {}
+        },
+        PluginCommand::ProviderAccountStrategy { provider, strategy } => {
+            require_non_empty(provider, "provider")?;
+            require_non_empty(strategy, "strategy")?;
+        }
+        PluginCommand::ProviderProxy { provider, mode, .. } => {
+            require_non_empty(provider, "provider")?;
+            require_non_empty(mode, "proxy mode")?;
+        }
+        PluginCommand::AccountProxy {
+            provider,
+            account,
+            mode,
+            ..
+        } => {
+            require_non_empty(provider, "provider")?;
+            require_non_empty(account, "account")?;
+            require_non_empty(mode, "proxy mode")?;
+        }
+        PluginCommand::AccountEnable {
+            account, plugin_id, ..
+        }
+        | PluginCommand::AccountDisable {
+            account, plugin_id, ..
+        } => {
+            require_non_empty(account, "account")?;
+            require_non_empty(plugin_id, "plugin id")?;
+        }
+        PluginCommand::AccountReorder {
+            provider,
+            plugin_id,
+            account_keys,
+        } => {
+            require_non_empty(provider, "provider")?;
+            require_non_empty(plugin_id, "plugin id")?;
+            for account_key in account_keys {
+                require_non_empty(account_key, "account key")?;
+            }
+        }
+        PluginCommand::ChannelSort { mode, .. } | PluginCommand::PageSort { mode, .. } => {
+            if let Some(mode) = mode {
+                require_non_empty(mode, "sort mode")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
+    validate_plugin_command(command)?;
     let client = connect_with_timeout(cli, plugin_command_timeout(command, cli.timeout))?;
     match command {
         PluginCommand::List => Ok(client.request(Method::Get, "/v1/plugins", None)?.body),
@@ -352,6 +478,128 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 )?
                 .body)
         }
+        PluginCommand::ProviderAccountStrategy { provider, strategy } => {
+            let provider = require_non_empty(provider, "provider")?;
+            let strategy = require_non_empty(strategy, "strategy")?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!(
+                        "/v1/plugins/providers/{}/account-strategy",
+                        encode_segment(provider)
+                    ),
+                    Some(&json!({ "strategy": strategy })),
+                )?
+                .body)
+        }
+        PluginCommand::ProviderProxy {
+            provider,
+            mode,
+            proxy_id,
+        } => {
+            let provider = require_non_empty(provider, "provider")?;
+            let body = plugin_proxy_body(mode, proxy_id.as_deref())?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!("/v1/plugins/providers/{}/proxy", encode_segment(provider)),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginCommand::AccountProxy {
+            provider,
+            account,
+            mode,
+            proxy_id,
+        } => {
+            let provider = require_non_empty(provider, "provider")?;
+            let account = require_non_empty(account, "account")?;
+            let mut body = plugin_proxy_body(mode, proxy_id.as_deref())?;
+            body["provider"] = json!(provider);
+            body["account"] = json!(account);
+            Ok(client
+                .request(Method::Put, "/v1/plugins/accounts/proxy", Some(&body))?
+                .body)
+        }
+        PluginCommand::AccountEnable {
+            account,
+            plugin_id,
+            provider,
+            display_name,
+        } => {
+            let body = plugin_account_enabled_body(
+                account,
+                plugin_id,
+                true,
+                provider.as_deref(),
+                display_name.as_deref(),
+            )?;
+            Ok(client
+                .request(Method::Put, "/v1/plugins/accounts/enabled", Some(&body))?
+                .body)
+        }
+        PluginCommand::AccountDisable {
+            account,
+            plugin_id,
+            provider,
+            display_name,
+        } => {
+            let body = plugin_account_enabled_body(
+                account,
+                plugin_id,
+                false,
+                provider.as_deref(),
+                display_name.as_deref(),
+            )?;
+            Ok(client
+                .request(Method::Put, "/v1/plugins/accounts/enabled", Some(&body))?
+                .body)
+        }
+        PluginCommand::AccountReorder {
+            provider,
+            plugin_id,
+            account_keys,
+        } => {
+            let provider = require_non_empty(provider, "provider")?;
+            let plugin_id = require_non_empty(plugin_id, "plugin id")?;
+            let account_keys = normalized_non_empty_list(account_keys, "account key")?;
+            let body = json!({
+                "pluginId": plugin_id,
+                "accountKeys": account_keys,
+            });
+            Ok(client
+                .request(
+                    Method::Put,
+                    &format!(
+                        "/v1/plugins/providers/{}/accounts/order",
+                        encode_segment(provider)
+                    ),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginCommand::ChannelSort {
+            mode,
+            order,
+            clear_order,
+        } => {
+            let body = plugin_sort_body(mode.as_deref(), order, *clear_order, "channel-sort")?;
+            Ok(client
+                .request(Method::Put, "/v1/plugins/channel-sort", Some(&body))?
+                .body)
+        }
+        PluginCommand::PageSort {
+            mode,
+            order,
+            clear_order,
+        } => {
+            let body = plugin_sort_body(mode.as_deref(), order, *clear_order, "page-sort")?;
+            Ok(client
+                .request(Method::Put, "/v1/plugins/page-sort", Some(&body))?
+                .body)
+        }
+        PluginCommand::Search { command } => run_plugin_search(&client, command),
         PluginCommand::Settings { fields } => {
             let patch = settings_patch(fields)?;
             if patch.as_object().is_some_and(|object| object.is_empty()) {
@@ -555,6 +803,290 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
         PluginCommand::ApiKeys { command } => run_plugin_api_keys(cli, &client, command),
         PluginCommand::Checkin { command } => run_plugin_checkin(&client, command),
     }
+}
+
+/// Builds `{ "mode": "...", "proxyId"?: "..." }` for the provider/account
+/// proxy routes. `proxyId` is only sent when the caller passed `--proxy-id`.
+fn plugin_proxy_body(mode: &str, proxy_id: Option<&str>) -> Result<Value, Failure> {
+    let mode = require_non_empty(mode, "proxy mode")?;
+    let mut body = Map::new();
+    body.insert("mode".to_string(), json!(mode));
+    if let Some(proxy_id) = proxy_id {
+        body.insert("proxyId".to_string(), json!(proxy_id));
+    }
+    Ok(Value::Object(body))
+}
+
+fn plugin_account_enabled_body(
+    account: &str,
+    plugin_id: &str,
+    enabled: bool,
+    provider: Option<&str>,
+    display_name: Option<&str>,
+) -> Result<Value, Failure> {
+    let account = require_non_empty(account, "account")?;
+    let plugin_id = require_non_empty(plugin_id, "plugin id")?;
+    let mut body = Map::new();
+    body.insert("account".to_string(), json!(account));
+    body.insert("pluginId".to_string(), json!(plugin_id));
+    body.insert("enabled".to_string(), json!(enabled));
+    if let Some(provider) = provider {
+        body.insert("provider".to_string(), json!(provider));
+    }
+    if let Some(display_name) = display_name {
+        body.insert("displayName".to_string(), json!(display_name));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Builds the partial update body for `plugin channel-sort` / `page-sort`.
+/// `--clear-order` sends an empty array so the server clears the custom order.
+fn plugin_sort_body(
+    mode: Option<&str>,
+    order: &[String],
+    clear_order: bool,
+    command: &str,
+) -> Result<Value, Failure> {
+    let mut body = Map::new();
+    if let Some(mode) = mode {
+        let mode = require_non_empty(mode, "sort mode")?;
+        body.insert("sortMode".to_string(), json!(mode));
+    }
+    if clear_order {
+        body.insert("order".to_string(), json!([]));
+    } else if !order.is_empty() {
+        body.insert("order".to_string(), json!(order));
+    }
+    if body.is_empty() {
+        return Err(Failure::Usage(format!(
+            "plugin {command} needs --mode, --order or --clear-order"
+        )));
+    }
+    Ok(Value::Object(body))
+}
+
+/// `aitoolbox plugin search ...`: search aggregation configuration, cache and
+/// read-only query/fetch probes. Writes go through the control API approval
+/// gate; query/fetch are L0 and never touch persisted config.
+fn run_plugin_search(client: &Client, command: &PluginSearchCommand) -> Result<Value, Failure> {
+    match command {
+        PluginSearchCommand::List => Ok(client
+            .request(Method::Get, "/v1/plugins/search", None)?
+            .body),
+        PluginSearchCommand::Config { fields } => match search_config_patch(fields)? {
+            Some(body) => Ok(client
+                .request(Method::Put, "/v1/plugins/search/config", Some(&body))?
+                .body),
+            None => Ok(client
+                .request(Method::Get, "/v1/plugins/search/config", None)?
+                .body),
+        },
+        PluginSearchCommand::Source {
+            source_key,
+            enabled,
+            fallback_only,
+            order,
+            timeout_secs,
+            modes,
+            clear_modes,
+            json_body,
+        } => {
+            let source_key = require_non_empty(source_key, "source key")?;
+            let body = search_source_patch(
+                *enabled,
+                *fallback_only,
+                *order,
+                *timeout_secs,
+                modes,
+                *clear_modes,
+                json_body.as_deref(),
+            )?;
+            Ok(client
+                .request(
+                    Method::Put,
+                    &search_source_path(source_key),
+                    Some(&body),
+                )?
+                .body)
+        }
+        PluginSearchCommand::ClearCache => Ok(client
+            .request(Method::Delete, "/v1/plugins/search/cache", Some(&json!({})))?
+            .body),
+        PluginSearchCommand::Query {
+            queries,
+            mode,
+            channels,
+            limit,
+            no_cache,
+        } => {
+            let body = search_query_body(
+                queries,
+                mode.as_deref(),
+                channels,
+                *limit,
+                *no_cache,
+            )?;
+            Ok(client
+                .request(Method::Post, "/v1/plugins/search/query", Some(&body))?
+                .body)
+        }
+        PluginSearchCommand::Fetch { urls, channels } => {
+            let body = search_fetch_body(urls, channels)?;
+            Ok(client
+                .request(Method::Post, "/v1/plugins/search/fetch", Some(&body))?
+                .body)
+        }
+    }
+}
+
+fn search_source_path(source_key: &str) -> String {
+    format!(
+        "/v1/plugins/search/sources/{}",
+        encode_segment(source_key)
+    )
+}
+
+/// Builds the partial `PluginSearchConfig` patch. `None` means no flag and no
+/// `--json-body`: the caller reads the config instead of writing.
+fn search_config_patch(fields: &PluginSearchConfigFields) -> Result<Option<Value>, Failure> {
+    if let Some(source) = &fields.json_body {
+        let text = read_source(source)?;
+        return Ok(Some(parse_json_object(&text, "--json-body")?));
+    }
+    let mut patch = Map::new();
+    if let Some(mode) = &fields.default_mode {
+        patch.insert("defaultMode".to_string(), json!(mode));
+    }
+    if let Some(limit) = fields.default_limit {
+        patch.insert("defaultLimit".to_string(), json!(limit));
+    }
+    if let Some(limit) = fields.fast_limit {
+        patch.insert("fastLimit".to_string(), json!(limit));
+    }
+    if let Some(secs) = fields.fast_timeout_secs {
+        patch.insert("fastTimeoutSecs".to_string(), json!(secs));
+    }
+    if let Some(enabled) = fields.cache_enabled {
+        patch.insert("cacheEnabled".to_string(), json!(enabled));
+    }
+    if let Some(secs) = fields.cache_ttl_secs {
+        patch.insert("cacheTtlSecs".to_string(), json!(secs));
+    }
+    if let Some(entries) = fields.cache_max_entries {
+        patch.insert("cacheMaxEntries".to_string(), json!(entries));
+    }
+    if let Some(chars) = fields.mcp_max_response_chars {
+        patch.insert("mcpMaxResponseChars".to_string(), json!(chars));
+    }
+    if let Some(chars) = fields.mcp_max_content_chars {
+        patch.insert("mcpMaxContentChars".to_string(), json!(chars));
+    }
+    if let Some(chars) = fields.mcp_max_fetch_content_chars {
+        patch.insert("mcpMaxFetchContentChars".to_string(), json!(chars));
+    }
+    if let Some(queries) = fields.mcp_max_queries {
+        patch.insert("mcpMaxQueries".to_string(), json!(queries));
+    }
+    if let Some(limit) = fields.mcp_default_limit {
+        patch.insert("mcpDefaultLimit".to_string(), json!(limit));
+    }
+    if fields.clear_fetch_order {
+        patch.insert("fetchOrder".to_string(), json!([]));
+    } else if !fields.fetch_order.is_empty() {
+        patch.insert("fetchOrder".to_string(), json!(fields.fetch_order));
+    }
+    if patch.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(patch)))
+    }
+}
+
+fn search_source_patch(
+    enabled: Option<bool>,
+    fallback_only: Option<bool>,
+    order: Option<usize>,
+    timeout_secs: Option<u64>,
+    modes: &[String],
+    clear_modes: bool,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if let Some(source) = json_body {
+        let text = read_source(source)?;
+        return parse_json_object(&text, "--json-body");
+    }
+    let mut patch = Map::new();
+    if let Some(enabled) = enabled {
+        patch.insert("enabled".to_string(), json!(enabled));
+    }
+    if let Some(fallback_only) = fallback_only {
+        patch.insert("fallbackOnly".to_string(), json!(fallback_only));
+    }
+    if let Some(order) = order {
+        patch.insert("order".to_string(), json!(order));
+    }
+    if let Some(secs) = timeout_secs {
+        patch.insert("timeoutSecs".to_string(), json!(secs));
+    }
+    if clear_modes {
+        patch.insert("modes".to_string(), json!([]));
+    } else if !modes.is_empty() {
+        patch.insert("modes".to_string(), json!(modes));
+    }
+    if patch.is_empty() {
+        return Err(Failure::Usage(
+            "plugin search source needs at least one change flag or --json-body".to_string(),
+        ));
+    }
+    Ok(Value::Object(patch))
+}
+
+fn search_query_body(
+    queries: &[String],
+    mode: Option<&str>,
+    channels: &[String],
+    limit: Option<usize>,
+    no_cache: bool,
+) -> Result<Value, Failure> {
+    let queries = normalized_non_empty_list(queries, "search query")?;
+    if queries.is_empty() {
+        return Err(Failure::Usage(
+            "plugin search query requires at least one query".to_string(),
+        ));
+    }
+    let mut body = Map::new();
+    body.insert("queries".to_string(), json!(queries));
+    if let Some(mode) = mode {
+        let mode = require_non_empty(mode, "mode")?;
+        body.insert("mode".to_string(), json!(mode));
+    }
+    if !channels.is_empty() {
+        let channels = normalized_non_empty_list(channels, "channel")?;
+        body.insert("channels".to_string(), json!(channels));
+    }
+    if let Some(limit) = limit {
+        body.insert("limit".to_string(), json!(limit));
+    }
+    if no_cache {
+        body.insert("noCache".to_string(), json!(true));
+    }
+    Ok(Value::Object(body))
+}
+
+fn search_fetch_body(urls: &[String], channels: &[String]) -> Result<Value, Failure> {
+    let urls = normalized_non_empty_list(urls, "URL")?;
+    if urls.is_empty() {
+        return Err(Failure::Usage(
+            "plugin search fetch requires at least one URL".to_string(),
+        ));
+    }
+    let mut body = Map::new();
+    body.insert("urls".to_string(), json!(urls));
+    if !channels.is_empty() {
+        let channels = normalized_non_empty_list(channels, "channel")?;
+        body.insert("channels".to_string(), json!(channels));
+    }
+    Ok(Value::Object(body))
 }
 
 /// `aitoolbox plugin api-keys ...`: gateway API key CRUD, the auth switch and
@@ -3697,6 +4229,14 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        // Plugin search aggregation, provider/account strategy and proxy,
+        // account enable/reorder and list-sort responses.
+        if let Some(lines) = format_plugin_ops_human(object) {
+            for line in lines {
+                println!("{line}");
+            }
+            return;
+        }
         // Check-in orchestration responses. The plan and snapshot shapes are
         // checked before the generic collection loop so nested arrays do not
         // collapse into `(none)`.
@@ -4023,6 +4563,490 @@ fn print_human(value: &Value) {
     );
 }
 
+/// Dispatches human output for plugin search aggregation and the provider /
+/// account / sort control routes. Returns `None` for other shapes so
+/// `print_human` can keep its existing fallbacks.
+fn format_plugin_ops_human(object: &Map<String, Value>) -> Option<Vec<String>> {
+    if object.contains_key("sources")
+        && object.contains_key("cacheEntries")
+        && object.contains_key("endpointUrl")
+    {
+        return Some(format_search_listing(object));
+    }
+    if object.contains_key("defaultMode")
+        && object.contains_key("defaultLimit")
+        && object.contains_key("fastLimit")
+    {
+        return Some(format_search_config(object));
+    }
+    if object.contains_key("sourceKey")
+        && object.contains_key("modes")
+        && !object.contains_key("pluginId")
+    {
+        return Some(vec![summarize_search_source_config(object)]);
+    }
+    if object.contains_key("mode") && object.get("queries").is_some_and(Value::is_array) {
+        return Some(format_search_query(object));
+    }
+    if object.get("pages").is_some_and(Value::is_array) && object.contains_key("omittedPages") {
+        return Some(format_search_fetch(object));
+    }
+    if object.len() == 1 && object.get("cleared").is_some_and(Value::is_number) {
+        return Some(vec![format!(
+            "cleared:        {} cache entries",
+            object.get("cleared").and_then(Value::as_u64).unwrap_or(0)
+        )]);
+    }
+    if object.contains_key("provider")
+        && object.contains_key("account")
+        && object.contains_key("proxy")
+    {
+        return Some(format_proxy_result(object, true));
+    }
+    if object.contains_key("provider") && object.contains_key("proxy") {
+        return Some(format_proxy_result(object, false));
+    }
+    if object.len() == 2
+        && object.contains_key("provider")
+        && object.contains_key("strategy")
+    {
+        return Some(vec![
+            format!("provider:       {}", text(object.get("provider"))),
+            format!("strategy:       {}", text(object.get("strategy"))),
+        ]);
+    }
+    if object.contains_key("id")
+        && object.contains_key("pluginId")
+        && object.contains_key("providerId")
+        && object.contains_key("enabled")
+        && object.contains_key("sortIndex")
+    {
+        return Some(format_plugin_account_meta(object));
+    }
+    if object.contains_key("sortMode") && object.get("order").is_some_and(Value::is_array) {
+        return Some(format_plugin_sort_state(object));
+    }
+    None
+}
+
+fn format_search_listing(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("endpoint:       {}", text(object.get("endpointUrl"))),
+        format!("gateway:        {}", bool_text(object.get("gatewayRunning"))),
+        format!("mcp server:     {}", text(object.get("mcpServerId"))),
+        format!("mcp synced:     {}", bool_text(object.get("mcpSynced"))),
+        format!("cache entries:  {}", text(object.get("cacheEntries"))),
+    ];
+    let sources = object
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if sources.is_empty() {
+        lines.push("(no search sources)".to_string());
+        return lines;
+    }
+    lines.push(format!("sources:        {}", sources.len()));
+    for source in sources {
+        if let Some(source) = source.as_object() {
+            lines.push(format!("  {}", summarize_search_source_view(source)));
+        }
+    }
+    lines
+}
+
+fn summarize_search_source_view(object: &Map<String, Value>) -> String {
+    let source_key = text(object.get("sourceKey"));
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let plugin = object
+        .get("pluginName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            object
+                .get("pluginId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        });
+    let mut line = source_key;
+    if let Some(name) = name {
+        line.push_str(&format!("  {name}"));
+    }
+    if let Some(plugin) = plugin {
+        line.push_str(&format!("  plugin={plugin}"));
+    }
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    if object.get("fallbackOnly").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  [fallback-only]");
+    }
+    if object.get("readPriority").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  [read-priority]");
+    }
+    line.push_str(&format!(
+        "  modes={}",
+        joined_or_dash(&string_list(object.get("modes")))
+    ));
+    line.push_str(&format!(
+        "  order={}  timeout={}s",
+        text(object.get("order")),
+        text(object.get("timeoutSecs"))
+    ));
+    line.push_str(&format!(
+        "  reads={} searches={}",
+        bool_text(object.get("reads")),
+        bool_text(object.get("searches"))
+    ));
+    line
+}
+
+fn summarize_search_source_config(object: &Map<String, Value>) -> String {
+    let mut line = text(object.get("sourceKey"));
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    if object.get("fallbackOnly").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  [fallback-only]");
+    }
+    line.push_str(&format!(
+        "  modes={}",
+        joined_or_dash(&string_list(object.get("modes")))
+    ));
+    line.push_str(&format!(
+        "  order={}  timeout={}s",
+        text(object.get("order")),
+        text(object.get("timeoutSecs"))
+    ));
+    line
+}
+
+fn format_search_config(object: &Map<String, Value>) -> Vec<String> {
+    let fetch_order = string_list(object.get("fetchOrder"));
+    let mut lines = vec![
+        format!("mode:           {}", text(object.get("defaultMode"))),
+        format!("default limit:  {}", text(object.get("defaultLimit"))),
+        format!("fast limit:     {}", text(object.get("fastLimit"))),
+        format!("fast timeout:   {}s", text(object.get("fastTimeoutSecs"))),
+        format!(
+            "cache:          {} (ttl={}s, max={})",
+            bool_text(object.get("cacheEnabled")),
+            text(object.get("cacheTtlSecs")),
+            text(object.get("cacheMaxEntries"))
+        ),
+        format!(
+            "mcp response:   {} chars",
+            text(object.get("mcpMaxResponseChars"))
+        ),
+        format!(
+            "mcp content:    {} chars",
+            text(object.get("mcpMaxContentChars"))
+        ),
+        format!(
+            "mcp fetch:      {} chars",
+            text(object.get("mcpMaxFetchContentChars"))
+        ),
+        format!(
+            "mcp queries:    max={} default-limit={}",
+            text(object.get("mcpMaxQueries")),
+            text(object.get("mcpDefaultLimit"))
+        ),
+        format!(
+            "fetch order:    {}",
+            if fetch_order.is_empty() {
+                "(auto)".to_string()
+            } else {
+                fetch_order.join(", ")
+            }
+        ),
+    ];
+    let sources = object
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    lines.push(format!("sources:        {}", sources.len()));
+    for source in sources {
+        if let Some(source) = source.as_object() {
+            lines.push(format!("  {}", summarize_search_source_config(source)));
+        }
+    }
+    lines
+}
+
+fn joined_or_dash(items: &[&str]) -> String {
+    if items.is_empty() {
+        "-".to_string()
+    } else {
+        items.join(",")
+    }
+}
+
+fn compress_search_snippet(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut truncated: String = collapsed.chars().take(max_chars).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn search_channels_text(query: &Map<String, Value>) -> String {
+    let mut entries: Vec<(String, String)> = query
+        .get("channelElapsedMs")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(channel, elapsed)| {
+                    elapsed
+                        .as_u64()
+                        .map(|ms| (channel.clone(), format!("{channel}={ms}ms")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !entries.is_empty() {
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        return entries
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    let channels = string_list(query.get("channels"));
+    if channels.is_empty() {
+        "-".to_string()
+    } else {
+        channels.join(", ")
+    }
+}
+
+fn format_search_query(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("mode:           {}", text(object.get("mode"))),
+        format!("elapsed:        {}ms", text(object.get("elapsedMs"))),
+    ];
+    let queries = object
+        .get("queries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if queries.is_empty() {
+        lines.push("(no queries)".to_string());
+        return lines;
+    }
+    for query in queries {
+        let Some(query) = query.as_object() else {
+            continue;
+        };
+        let results = query
+            .get("results")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut meta = format!(
+            "  results={}  cached={}  elapsed={}ms  channels={}",
+            results.len(),
+            bool_text(query.get("cached")),
+            text(query.get("elapsedMs")),
+            search_channels_text(query)
+        );
+        if query.get("truncated").and_then(Value::as_bool) == Some(true) {
+            meta.push_str("  [truncated]");
+        }
+        if let Some(omitted) = query
+            .get("omittedResults")
+            .and_then(Value::as_u64)
+            .filter(|omitted| *omitted > 0)
+        {
+            meta.push_str(&format!("  omitted={omitted}"));
+        }
+        lines.push(format!("query:          {}", text(query.get("query"))));
+        lines.push(meta);
+        if results.is_empty() {
+            lines.push("  (no results)".to_string());
+        }
+        for (index, result) in results.iter().enumerate() {
+            let Some(result) = result.as_object() else {
+                continue;
+            };
+            lines.push(format!("  #{} {}", index + 1, text(result.get("title"))));
+            lines.push(format!("     {}", text(result.get("url"))));
+            let mut detail = format!("     score={}", text(result.get("score")));
+            let sources = string_list(result.get("sources"));
+            if !sources.is_empty() {
+                detail.push_str(&format!("  sources={}", sources.join(", ")));
+            }
+            if let Some(published) = result
+                .get("publishedAt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|published| !published.is_empty())
+            {
+                detail.push_str(&format!("  published={published}"));
+            }
+            lines.push(detail);
+            let content = result
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let snippet = compress_search_snippet(content, 160);
+            if !snippet.is_empty() {
+                lines.push(format!("     {snippet}"));
+            }
+        }
+        for error in query
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(error) = error.as_object() else {
+                continue;
+            };
+            lines.push(format!(
+                "  error: {}: {}",
+                text(error.get("channel")),
+                text(error.get("error"))
+            ));
+        }
+    }
+    lines
+}
+
+fn format_search_fetch(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![
+        format!("elapsed:        {}ms", text(object.get("elapsedMs"))),
+        format!("truncated:      {}", bool_text(object.get("truncated"))),
+        format!("omitted pages:  {}", text(object.get("omittedPages"))),
+    ];
+    let pages = object
+        .get("pages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if pages.is_empty() {
+        lines.push("(no pages)".to_string());
+        return lines;
+    }
+    for page in pages {
+        let Some(page) = page.as_object() else {
+            continue;
+        };
+        let mut header = format!(
+            "{}  channel={}  elapsed={}ms",
+            text(page.get("url")),
+            text(page.get("channel")),
+            text(page.get("elapsedMs"))
+        );
+        if let Some(title) = page
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            header.push_str(&format!("  {title}"));
+        }
+        if page.get("truncated").and_then(Value::as_bool) == Some(true) {
+            header.push_str("  [truncated]");
+        }
+        if let Some(error) = page
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+        {
+            header.push_str(&format!("  error={error}"));
+            lines.push(header);
+            continue;
+        }
+        lines.push(header);
+        let content = page
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let snippet = compress_search_snippet(content, 200);
+        if !snippet.is_empty() {
+            lines.push(format!("  {snippet}"));
+        }
+    }
+    lines
+}
+
+fn format_proxy_result(object: &Map<String, Value>, include_account: bool) -> Vec<String> {
+    let mut lines = vec![format!("provider:       {}", text(object.get("provider")))];
+    if include_account {
+        lines.push(format!("account:        {}", text(object.get("account"))));
+    }
+    let proxy = match object.get("proxy") {
+        Some(Value::Object(proxy)) => {
+            let mode = text(proxy.get("mode"));
+            match proxy
+                .get("proxyId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|proxy_id| !proxy_id.is_empty())
+            {
+                Some(proxy_id) => format!("{mode}  proxyId={proxy_id}"),
+                None => mode,
+            }
+        }
+        _ => "none".to_string(),
+    };
+    lines.push(format!("proxy:          {proxy}"));
+    lines
+}
+
+fn format_plugin_account_meta(object: &Map<String, Value>) -> Vec<String> {
+    let id = text(object.get("id"));
+    let account = match object
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != id)
+    {
+        Some(name) => format!("{id}  {name}"),
+        None => id,
+    };
+    let mut lines = vec![
+        format!("account:        {account}"),
+        format!("plugin:         {}", text(object.get("pluginId"))),
+    ];
+    if object
+        .get("providerId")
+        .and_then(Value::as_str)
+        .is_some_and(|provider| !provider.trim().is_empty())
+    {
+        lines.push(format!("provider:       {}", text(object.get("providerId"))));
+    }
+    lines.push(format!("enabled:        {}", bool_text(object.get("enabled"))));
+    lines
+}
+
+fn format_plugin_sort_state(object: &Map<String, Value>) -> Vec<String> {
+    let order = string_list(object.get("order"));
+    vec![
+        format!("sort mode:      {}", text(object.get("sortMode"))),
+        format!(
+            "order:          {}",
+            if order.is_empty() {
+                "(none)".to_string()
+            } else {
+                order.join(", ")
+            }
+        ),
+    ]
+}
+
 /// Human output for `plugin settings` (GET and PUT share the same shape).
 ///
 /// `0` is the documented "unlimited" value for the file-size and job budgets,
@@ -4343,6 +5367,32 @@ fn format_routing_object_human(value: &Value, object: &Map<String, Value>) -> Op
     None
 }
 
+/// `<account>  [<displayName>]  provider=<id>  auth=<type>  [enabled|disabled]  sort=<n>`
+/// for `plugin accounts` and `plugin account-reorder` rows.
+fn summarize_plugin_account_summary(object: &Map<String, Value>) -> String {
+    let account = text(object.get("account"));
+    let mut line = account.clone();
+    if let Some(display_name) = object
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != account)
+    {
+        line.push_str(&format!("  {display_name}"));
+    }
+    line.push_str(&format!(
+        "  provider={}  auth={}",
+        text(object.get("provider")),
+        text(object.get("authType"))
+    ));
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    line.push_str(&format!("  sort={}", text(object.get("sortIndex"))));
+    line
+}
+
 fn summarize_item(item: &Value) -> String {
     let object = match item.as_object() {
         Some(object) => object,
@@ -4411,6 +5461,12 @@ fn summarize_item(item: &Value) -> String {
         && object.contains_key("enabled_tools")
     {
         return summarize_managed_skill(object);
+    }
+    if object.contains_key("account")
+        && object.contains_key("provider")
+        && object.contains_key("authType")
+    {
+        return summarize_plugin_account_summary(object);
     }
     let id = [
         "id",
@@ -8547,6 +9603,1242 @@ mod tests {
                 "duplicated:     -",
                 "errors:         -",
             ]
+        );
+    }
+
+    fn spawn_mock_control_api(response: Value) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = response.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if header_end.is_none() {
+                    if let Some(index) =
+                        raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        header_end = Some(index + 4);
+                        let head = String::from_utf8_lossy(&raw[..index]);
+                        for line in head.lines() {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_length {
+                        break;
+                    }
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        (port, handle)
+    }
+
+    fn write_mock_discovery(port: u16) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "aitoolbox-plugin-mock-{}-{}.json",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let discovery = json!({
+            "version": 1,
+            "pid": 1,
+            "url": format!("http://127.0.0.1:{port}"),
+            "token": "test-token",
+        });
+        std::fs::write(&path, discovery.to_string()).unwrap();
+        path
+    }
+
+    fn run_plugin_mock(args: &[&str], response: Value) -> (Value, String) {
+        let (port, handle) = spawn_mock_control_api(response);
+        let path = write_mock_discovery(port);
+        let mut cli = Cli::try_parse_from(
+            std::iter::once("aitoolbox")
+                .chain(["plugin"].iter().copied())
+                .chain(args.iter().copied()),
+        )
+        .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+        cli.control_file = Some(path.clone());
+        let Command::Plugin { command } = &cli.command else {
+            panic!("expected plugin command");
+        };
+        let result = run_plugin(&cli, command);
+        let request = handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        (result.unwrap_or_else(|error| panic!("{args:?} failed: {error:?}")), request)
+    }
+
+    fn parse_mock_request(request: &str) -> (&str, String, Value) {
+        let request_line = request.split("\r\n").next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default().to_string();
+        let body = request
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("");
+        let body = if body.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(body)
+                .unwrap_or_else(|error| panic!("invalid request body {body:?}: {error}"))
+        };
+        (method, path, body)
+    }
+
+    fn write_temp_json(label: &str, value: &Value) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aitoolbox-cli-{label}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn plugin_search_read_requests_use_expected_methods_paths_and_bodies() {
+        let list_response = json!({
+            "sources": [],
+            "cacheEntries": 0,
+            "endpointUrl": "http://127.0.0.1:37123/mcp/plugins",
+            "gatewayRunning": true,
+            "mcpServerId": "mcp-1",
+            "mcpSynced": true,
+        });
+        let (value, request) = run_plugin_mock(&["search", "list"], list_response.clone());
+        assert_eq!(value, list_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/search");
+        assert_eq!(body, Value::Null);
+
+        let config_response = json!({
+            "defaultMode": "balanced",
+            "defaultLimit": 20,
+            "fastLimit": 10,
+            "fastTimeoutSecs": 5,
+            "cacheEnabled": true,
+            "cacheTtlSecs": 300,
+            "cacheMaxEntries": 500,
+            "mcpMaxResponseChars": 50000,
+            "mcpMaxContentChars": 1500,
+            "mcpMaxFetchContentChars": 10000,
+            "mcpMaxQueries": 3,
+            "mcpDefaultLimit": 8,
+            "fetchOrder": [],
+            "sources": [],
+        });
+        let (value, request) = run_plugin_mock(&["search", "config"], config_response.clone());
+        assert_eq!(value, config_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/search/config");
+        assert_eq!(body, Value::Null);
+
+        let (value, request) =
+            run_plugin_mock(&["search", "clear-cache"], json!({ "cleared": 3 }));
+        assert_eq!(value, json!({ "cleared": 3 }));
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/search/cache");
+        assert_eq!(body, json!({}));
+
+        let query_response = json!({ "mode": "fast", "queries": [], "elapsedMs": 12 });
+        let (value, request) = run_plugin_mock(
+            &[
+                "search",
+                "query",
+                "rust",
+                "tauri",
+                "--mode",
+                "fast",
+                "--channel",
+                "firecrawl",
+                "--channel",
+                "tavily",
+                "--limit",
+                "5",
+                "--no-cache",
+            ],
+            query_response.clone(),
+        );
+        assert_eq!(value, query_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/search/query");
+        assert_eq!(
+            body,
+            json!({
+                "queries": ["rust", "tauri"],
+                "mode": "fast",
+                "channels": ["firecrawl", "tavily"],
+                "limit": 5,
+                "noCache": true,
+            })
+        );
+
+        let (_, request) = run_plugin_mock(&["search", "query", "rust"], json!({}));
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({ "queries": ["rust"] }));
+
+        let fetch_response = json!({
+            "pages": [],
+            "elapsedMs": 15,
+            "truncated": false,
+            "omittedPages": 0,
+        });
+        let (value, request) = run_plugin_mock(
+            &[
+                "search",
+                "fetch",
+                "https://a.test",
+                "https://b.test",
+                "--channel",
+                "firecrawl",
+            ],
+            fetch_response.clone(),
+        );
+        assert_eq!(value, fetch_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/search/fetch");
+        assert_eq!(
+            body,
+            json!({
+                "urls": ["https://a.test", "https://b.test"],
+                "channels": ["firecrawl"],
+            })
+        );
+
+        let (_, request) = run_plugin_mock(&["search", "fetch", "https://a.test"], json!({}));
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({ "urls": ["https://a.test"] }));
+    }
+
+    #[test]
+    fn plugin_search_config_and_source_requests_build_partial_camel_case_bodies() {
+        let (_, request) = run_plugin_mock(
+            &[
+                "search",
+                "config",
+                "--default-mode",
+                "full",
+                "--default-limit",
+                "15",
+                "--fast-limit",
+                "5",
+                "--fast-timeout-secs",
+                "8",
+                "--cache-enabled",
+                "false",
+                "--cache-ttl-secs",
+                "120",
+                "--cache-max-entries",
+                "250",
+                "--mcp-max-response-chars",
+                "40000",
+                "--mcp-max-content-chars",
+                "1200",
+                "--mcp-max-fetch-content-chars",
+                "8000",
+                "--mcp-max-queries",
+                "4",
+                "--mcp-default-limit",
+                "6",
+                "--fetch-order",
+                "a:one",
+                "--fetch-order",
+                "b:two",
+            ],
+            json!({ "defaultMode": "full" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/search/config");
+        assert_eq!(
+            body,
+            json!({
+                "defaultMode": "full",
+                "defaultLimit": 15,
+                "fastLimit": 5,
+                "fastTimeoutSecs": 8,
+                "cacheEnabled": false,
+                "cacheTtlSecs": 120,
+                "cacheMaxEntries": 250,
+                "mcpMaxResponseChars": 40000,
+                "mcpMaxContentChars": 1200,
+                "mcpMaxFetchContentChars": 8000,
+                "mcpMaxQueries": 4,
+                "mcpDefaultLimit": 6,
+                "fetchOrder": ["a:one", "b:two"],
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["search", "config", "--clear-fetch-order"],
+            json!({ "defaultMode": "balanced" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/search/config");
+        assert_eq!(body, json!({ "fetchOrder": [] }));
+
+        let config_path = write_temp_json("search-config-body", &json!({ "defaultLimit": 9 }));
+        let (_, request) = run_plugin_mock(
+            &[
+                "search",
+                "config",
+                "--json-body",
+                config_path.to_str().unwrap(),
+            ],
+            json!({ "defaultLimit": 9 }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/search/config");
+        assert_eq!(body, json!({ "defaultLimit": 9 }));
+        std::fs::remove_file(&config_path).ok();
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "search",
+                "source",
+                "builtin:search-x:firecrawl",
+                "--enabled",
+                "false",
+                "--fallback-only",
+                "true",
+                "--order",
+                "2",
+                "--timeout-secs",
+                "30",
+                "--mode",
+                "fast",
+                "--mode",
+                "full",
+            ],
+            json!({ "sourceKey": "builtin:search-x:firecrawl" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(
+            path,
+            "/v1/plugins/search/sources/builtin%3Asearch-x%3Afirecrawl"
+        );
+        assert_eq!(
+            body,
+            json!({
+                "enabled": false,
+                "fallbackOnly": true,
+                "order": 2,
+                "timeoutSecs": 30,
+                "modes": ["fast", "full"],
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["search", "source", "demo:search", "--clear-modes"],
+            json!({ "sourceKey": "demo:search" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/search/sources/demo%3Asearch");
+        assert_eq!(body, json!({ "modes": [] }));
+
+        let source_path = write_temp_json("search-source-body", &json!({ "enabled": true }));
+        let (_, request) = run_plugin_mock(
+            &[
+                "search",
+                "source",
+                "demo:search",
+                "--json-body",
+                source_path.to_str().unwrap(),
+            ],
+            json!({ "sourceKey": "demo:search" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/search/sources/demo%3Asearch");
+        assert_eq!(body, json!({ "enabled": true }));
+        std::fs::remove_file(&source_path).ok();
+    }
+
+    #[test]
+    fn plugin_provider_account_and_sort_requests_use_expected_routes() {
+        let (_, request) = run_plugin_mock(
+            &[
+                "provider-account-strategy",
+                "demo id",
+                "--strategy",
+                "round_robin_on_success",
+            ],
+            json!({ "provider": "demo id", "strategy": "round_robin_on_success" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo%20id/account-strategy");
+        assert_eq!(body, json!({ "strategy": "round_robin_on_success" }));
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "provider-proxy",
+                "demo",
+                "--mode",
+                "profile",
+                "--proxy-id",
+                "corp",
+            ],
+            json!({ "provider": "demo", "proxy": { "mode": "profile", "proxyId": "corp" } }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo/proxy");
+        assert_eq!(body, json!({ "mode": "profile", "proxyId": "corp" }));
+
+        let (_, request) = run_plugin_mock(
+            &["provider-proxy", "demo", "--mode", "direct"],
+            json!({ "provider": "demo", "proxy": null }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo/proxy");
+        assert_eq!(body, json!({ "mode": "direct" }));
+        assert!(body.get("proxyId").is_none());
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "account-proxy",
+                "demo",
+                "--account",
+                "alice",
+                "--mode",
+                "profile",
+                "--proxy-id",
+                "corp",
+            ],
+            json!({ "provider": "demo", "account": "alice", "proxy": { "mode": "profile", "proxyId": "corp" } }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/accounts/proxy");
+        assert_eq!(
+            body,
+            json!({
+                "provider": "demo",
+                "account": "alice",
+                "mode": "profile",
+                "proxyId": "corp",
+            })
+        );
+
+        let account_meta = json!({
+            "id": "alice",
+            "pluginId": "demo",
+            "providerId": "demo",
+            "displayName": "Alice",
+            "enabled": true,
+            "sortIndex": 0,
+        });
+        let (value, request) = run_plugin_mock(
+            &[
+                "account-enable",
+                "alice",
+                "--plugin-id",
+                "demo",
+                "--provider",
+                "demo",
+                "--display-name",
+                "Alice",
+            ],
+            account_meta.clone(),
+        );
+        assert_eq!(value, account_meta);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/accounts/enabled");
+        assert_eq!(
+            body,
+            json!({
+                "account": "alice",
+                "pluginId": "demo",
+                "enabled": true,
+                "provider": "demo",
+                "displayName": "Alice",
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["account-disable", "alice", "--plugin-id", "demo"],
+            json!({ "id": "alice" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/accounts/enabled");
+        assert_eq!(
+            body,
+            json!({ "account": "alice", "pluginId": "demo", "enabled": false })
+        );
+        assert!(body.get("provider").is_none());
+        assert!(body.get("displayName").is_none());
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "account-reorder",
+                "demo",
+                "--plugin-id",
+                "demo",
+                " alice ",
+                "bob",
+            ],
+            json!([]),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/providers/demo/accounts/order");
+        assert_eq!(
+            body,
+            json!({ "pluginId": "demo", "accountKeys": ["alice", "bob"] })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "channel-sort",
+                "--mode",
+                "custom",
+                "--order",
+                "b",
+                "--order",
+                "a",
+            ],
+            json!({ "sortMode": "custom", "order": ["b", "a"] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/channel-sort");
+        assert_eq!(body, json!({ "sortMode": "custom", "order": ["b", "a"] }));
+
+        let (_, request) = run_plugin_mock(
+            &["channel-sort", "--clear-order"],
+            json!({ "sortMode": "custom", "order": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/channel-sort");
+        assert_eq!(body, json!({ "order": [] }));
+
+        let (_, request) = run_plugin_mock(
+            &["page-sort", "--mode", "name_asc"],
+            json!({ "sortMode": "name_asc", "order": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/page-sort");
+        assert_eq!(body, json!({ "sortMode": "name_asc" }));
+
+        let (_, request) = run_plugin_mock(
+            &["page-sort", "--order", "pages/home", "--order", "pages/tools"],
+            json!({ "sortMode": "custom", "order": ["pages/home", "pages/tools"] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/page-sort");
+        assert_eq!(
+            body,
+            json!({ "order": ["pages/home", "pages/tools"] })
+        );
+    }
+
+    #[test]
+    fn plugin_search_and_ops_body_builders_validate_locally() {
+        assert_eq!(
+            search_config_patch(&PluginSearchConfigFields::default()).unwrap(),
+            None
+        );
+
+        let fields = PluginSearchConfigFields {
+            default_mode: Some("full".to_string()),
+            default_limit: Some(15),
+            fast_limit: Some(5),
+            fast_timeout_secs: Some(8),
+            cache_enabled: Some(false),
+            cache_ttl_secs: Some(120),
+            cache_max_entries: Some(250),
+            mcp_max_response_chars: Some(40_000),
+            mcp_max_content_chars: Some(1200),
+            mcp_max_fetch_content_chars: Some(8000),
+            mcp_max_queries: Some(4),
+            mcp_default_limit: Some(6),
+            fetch_order: vec!["a:one".to_string(), "b:two".to_string()],
+            clear_fetch_order: false,
+            json_body: None,
+        };
+        assert_eq!(
+            search_config_patch(&fields).unwrap().unwrap(),
+            json!({
+                "defaultMode": "full",
+                "defaultLimit": 15,
+                "fastLimit": 5,
+                "fastTimeoutSecs": 8,
+                "cacheEnabled": false,
+                "cacheTtlSecs": 120,
+                "cacheMaxEntries": 250,
+                "mcpMaxResponseChars": 40000,
+                "mcpMaxContentChars": 1200,
+                "mcpMaxFetchContentChars": 8000,
+                "mcpMaxQueries": 4,
+                "mcpDefaultLimit": 6,
+                "fetchOrder": ["a:one", "b:two"],
+            })
+        );
+
+        let clear_fields = PluginSearchConfigFields {
+            clear_fetch_order: true,
+            ..PluginSearchConfigFields::default()
+        };
+        assert_eq!(
+            search_config_patch(&clear_fields).unwrap().unwrap(),
+            json!({ "fetchOrder": [] })
+        );
+
+        let bad_path = write_temp_json("bad-search-body", &json!([]));
+        let json_body = bad_path.to_str().unwrap().to_string();
+        let error = search_config_patch(&PluginSearchConfigFields {
+            json_body: Some(json_body.clone()),
+            ..PluginSearchConfigFields::default()
+        })
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let error = search_config_patch(&PluginSearchConfigFields {
+            json_body: Some("aitoolbox-missing-search-body.json".to_string()),
+            ..PluginSearchConfigFields::default()
+        })
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        std::fs::remove_file(&bad_path).ok();
+
+        assert_eq!(
+            search_source_patch(
+                Some(false),
+                Some(true),
+                Some(2),
+                Some(30),
+                &["fast".to_string(), "full".to_string()],
+                false,
+                None,
+            )
+            .unwrap(),
+            json!({
+                "enabled": false,
+                "fallbackOnly": true,
+                "order": 2,
+                "timeoutSecs": 30,
+                "modes": ["fast", "full"],
+            })
+        );
+        assert_eq!(
+            search_source_patch(None, None, None, None, &[], true, None).unwrap(),
+            json!({ "modes": [] })
+        );
+        assert!(matches!(
+            search_source_patch(None, None, None, None, &[], false, None),
+            Err(Failure::Usage(_))
+        ));
+
+        assert_eq!(
+            search_query_body(
+                &[" rust ".to_string(), "tauri".to_string()],
+                Some("fast"),
+                &[" firecrawl ".to_string()],
+                Some(5),
+                true,
+            )
+            .unwrap(),
+            json!({
+                "queries": ["rust", "tauri"],
+                "mode": "fast",
+                "channels": ["firecrawl"],
+                "limit": 5,
+                "noCache": true,
+            })
+        );
+        assert_eq!(
+            search_query_body(&["rust".to_string()], None, &[], None, false).unwrap(),
+            json!({ "queries": ["rust"] })
+        );
+        for (queries, mode, channels) in [
+            (vec!["  ".to_string()], None, vec![]),
+            (vec!["rust".to_string()], Some(" "), vec![]),
+            (vec!["rust".to_string()], None, vec![" ".to_string()]),
+        ] {
+            assert!(matches!(
+                search_query_body(&queries, mode, &channels, None, false),
+                Err(Failure::Usage(_))
+            ));
+        }
+
+        assert_eq!(
+            search_fetch_body(&[" https://a.test ".to_string()], &["firecrawl".to_string()])
+                .unwrap(),
+            json!({ "urls": ["https://a.test"], "channels": ["firecrawl"] })
+        );
+        assert_eq!(
+            search_fetch_body(&["https://a.test".to_string()], &[]).unwrap(),
+            json!({ "urls": ["https://a.test"] })
+        );
+        assert!(matches!(
+            search_fetch_body(&[" ".to_string()], &[]),
+            Err(Failure::Usage(_))
+        ));
+        assert!(matches!(
+            search_fetch_body(&["https://a.test".to_string()], &[" ".to_string()]),
+            Err(Failure::Usage(_))
+        ));
+
+        assert_eq!(
+            plugin_proxy_body("profile", Some("corp")).unwrap(),
+            json!({ "mode": "profile", "proxyId": "corp" })
+        );
+        assert_eq!(
+            plugin_proxy_body("direct", None).unwrap(),
+            json!({ "mode": "direct" })
+        );
+        assert!(matches!(
+            plugin_proxy_body("  ", None),
+            Err(Failure::Usage(_))
+        ));
+
+        assert_eq!(
+            plugin_account_enabled_body(" alice ", " demo ", true, Some("demo"), Some("Alice"))
+                .unwrap(),
+            json!({
+                "account": "alice",
+                "pluginId": "demo",
+                "enabled": true,
+                "provider": "demo",
+                "displayName": "Alice",
+            })
+        );
+        assert_eq!(
+            plugin_account_enabled_body("alice", "demo", false, None, None).unwrap(),
+            json!({ "account": "alice", "pluginId": "demo", "enabled": false })
+        );
+        assert!(matches!(
+            plugin_account_enabled_body(" ", "demo", true, None, None),
+            Err(Failure::Usage(_))
+        ));
+        assert!(matches!(
+            plugin_account_enabled_body("alice", " ", true, None, None),
+            Err(Failure::Usage(_))
+        ));
+
+        assert_eq!(
+            plugin_sort_body(
+                Some("custom"),
+                &["b".to_string(), "a".to_string()],
+                false,
+                "channel-sort"
+            )
+            .unwrap(),
+            json!({ "sortMode": "custom", "order": ["b", "a"] })
+        );
+        assert_eq!(
+            plugin_sort_body(None, &[], true, "page-sort").unwrap(),
+            json!({ "order": [] })
+        );
+        assert!(matches!(
+            plugin_sort_body(None, &[], false, "page-sort"),
+            Err(Failure::Usage(_))
+        ));
+        assert!(matches!(
+            plugin_sort_body(Some(" "), &[], false, "page-sort"),
+            Err(Failure::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn plugin_search_and_ops_reject_blank_positionals_before_connecting() {
+        for args in [
+            vec!["search", "source", "   ", "--enabled", "true"],
+            vec!["search", "query", "   "],
+            vec!["search", "fetch", "   "],
+            vec![
+                "provider-account-strategy",
+                "  ",
+                "--strategy",
+                "sticky",
+            ],
+            vec!["provider-proxy", " ", "--mode", "direct"],
+            vec![
+                "account-proxy",
+                "demo",
+                "--account",
+                " ",
+                "--mode",
+                "direct",
+            ],
+            vec!["account-enable", "  ", "--plugin-id", "demo"],
+            vec!["account-disable", "acct", "--plugin-id", "  "],
+            vec!["account-reorder", "  ", "--plugin-id", "demo", "a"],
+            vec!["account-reorder", "demo", "--plugin-id", "demo", " "],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file =
+                Some(std::path::PathBuf::from("/nonexistent/aitoolbox-control.json"));
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error = run_plugin(&cli, command)
+                .expect_err("blank positional argument must fail locally");
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error:?}");
+            assert!(matches!(error, Failure::Usage(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_search_query_and_fetch_get_a_180_second_socket_timeout() {
+        let base = 120;
+        let query = PluginCommand::Search {
+            command: PluginSearchCommand::Query {
+                queries: vec!["rust".to_string()],
+                mode: None,
+                channels: Vec::new(),
+                limit: None,
+                no_cache: false,
+            },
+        };
+        let fetch = PluginCommand::Search {
+            command: PluginSearchCommand::Fetch {
+                urls: vec!["https://a.test".to_string()],
+                channels: Vec::new(),
+            },
+        };
+        assert_eq!(plugin_command_timeout(&query, base), 180);
+        assert_eq!(plugin_command_timeout(&fetch, base), 180);
+        assert_eq!(plugin_command_timeout(&query, 300), 300);
+        assert_eq!(
+            plugin_command_timeout(
+                &PluginCommand::Search {
+                    command: PluginSearchCommand::List,
+                },
+                base,
+            ),
+            base
+        );
+    }
+
+    #[test]
+    fn plugin_search_human_output_formats_listing_config_and_sources() {
+        let listing = json!({
+            "sources": [
+                {
+                    "sourceKey": "builtin:search-x:firecrawl",
+                    "pluginId": "builtin:search-x",
+                    "pluginName": "SearchX",
+                    "searchId": "firecrawl",
+                    "name": "Firecrawl",
+                    "description": "Web search",
+                    "reads": true,
+                    "searches": true,
+                    "readPriority": true,
+                    "keyOptional": false,
+                    "needUrl": false,
+                    "keysUrl": "https://firecrawl.dev",
+                    "providerId": "firecrawl",
+                    "enabled": true,
+                    "fallbackOnly": false,
+                    "order": 1,
+                    "timeoutSecs": 30,
+                    "modes": ["fast", "balanced", "full"]
+                },
+                {
+                    "sourceKey": "builtin:search-x:github",
+                    "pluginId": "builtin:search-x",
+                    "pluginName": "SearchX",
+                    "searchId": "github",
+                    "name": "GitHub",
+                    "description": "",
+                    "reads": true,
+                    "searches": false,
+                    "readPriority": false,
+                    "keyOptional": true,
+                    "needUrl": true,
+                    "keysUrl": "",
+                    "providerId": "",
+                    "enabled": false,
+                    "fallbackOnly": true,
+                    "order": 2,
+                    "timeoutSecs": 20,
+                    "modes": []
+                }
+            ],
+            "cacheEntries": 7,
+            "endpointUrl": "http://127.0.0.1:37123/mcp/plugins",
+            "gatewayRunning": true,
+            "mcpServerId": "mcp-1",
+            "mcpSynced": true
+        });
+        let lines = format_plugin_ops_human(listing.as_object().unwrap()).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "endpoint:       http://127.0.0.1:37123/mcp/plugins",
+                "gateway:        yes",
+                "mcp server:     mcp-1",
+                "mcp synced:     yes",
+                "cache entries:  7",
+                "sources:        2",
+                "  builtin:search-x:firecrawl  Firecrawl  plugin=SearchX  [enabled]  [read-priority]  modes=fast,balanced,full  order=1  timeout=30s  reads=yes searches=yes",
+                "  builtin:search-x:github  GitHub  plugin=SearchX  [disabled]  [fallback-only]  modes=-  order=2  timeout=20s  reads=yes searches=no",
+            ]
+        );
+
+        let empty_listing = json!({
+            "sources": [],
+            "cacheEntries": 0,
+            "endpointUrl": "http://127.0.0.1:37123/mcp/plugins",
+            "gatewayRunning": false,
+            "mcpServerId": null,
+            "mcpSynced": false,
+        });
+        let lines = format_plugin_ops_human(empty_listing.as_object().unwrap()).unwrap();
+        assert_eq!(lines[5], "(no search sources)");
+
+        let config = json!({
+            "defaultMode": "balanced",
+            "defaultLimit": 20,
+            "fastLimit": 10,
+            "fastTimeoutSecs": 5,
+            "cacheEnabled": true,
+            "cacheTtlSecs": 300,
+            "cacheMaxEntries": 500,
+            "mcpMaxResponseChars": 50000,
+            "mcpMaxContentChars": 1500,
+            "mcpMaxFetchContentChars": 10000,
+            "mcpMaxQueries": 3,
+            "mcpDefaultLimit": 8,
+            "fetchOrder": ["builtin:search-x:firecrawl", "builtin:search-x:tavily"],
+            "sources": [{
+                "sourceKey": "builtin:search-x:firecrawl",
+                "enabled": true,
+                "fallbackOnly": false,
+                "order": 0,
+                "timeoutSecs": 30,
+                "modes": ["fast"]
+            }]
+        });
+        let lines = format_plugin_ops_human(config.as_object().unwrap()).unwrap();
+        assert_eq!(lines[0], "mode:           balanced");
+        assert_eq!(lines[1], "default limit:  20");
+        assert_eq!(lines[2], "fast limit:     10");
+        assert_eq!(lines[3], "fast timeout:   5s");
+        assert_eq!(lines[4], "cache:          yes (ttl=300s, max=500)");
+        assert_eq!(lines[5], "mcp response:   50000 chars");
+        assert_eq!(lines[6], "mcp content:    1500 chars");
+        assert_eq!(lines[7], "mcp fetch:      10000 chars");
+        assert_eq!(lines[8], "mcp queries:    max=3 default-limit=8");
+        assert_eq!(
+            lines[9],
+            "fetch order:    builtin:search-x:firecrawl, builtin:search-x:tavily"
+        );
+        assert_eq!(lines[10], "sources:        1");
+        assert_eq!(
+            lines[11],
+            "  builtin:search-x:firecrawl  [enabled]  modes=fast  order=0  timeout=30s"
+        );
+
+        let auto_fetch = json!({
+            "defaultMode": "balanced",
+            "defaultLimit": 20,
+            "fastLimit": 10,
+            "fastTimeoutSecs": 5,
+            "cacheEnabled": false,
+            "cacheTtlSecs": 0,
+            "cacheMaxEntries": 1,
+            "mcpMaxResponseChars": 1000,
+            "mcpMaxContentChars": 100,
+            "mcpMaxFetchContentChars": 100,
+            "mcpMaxQueries": 1,
+            "mcpDefaultLimit": 1,
+            "fetchOrder": [],
+            "sources": []
+        });
+        let lines = format_plugin_ops_human(auto_fetch.as_object().unwrap()).unwrap();
+        assert_eq!(lines[9], "fetch order:    (auto)");
+
+        let source = json!({
+            "sourceKey": "builtin:search-x:firecrawl",
+            "enabled": false,
+            "fallbackOnly": true,
+            "order": 2,
+            "timeoutSecs": 30,
+            "modes": ["fast"]
+        });
+        assert_eq!(
+            format_plugin_ops_human(source.as_object().unwrap()).unwrap(),
+            vec![
+                "builtin:search-x:firecrawl  [disabled]  [fallback-only]  modes=fast  order=2  timeout=30s"
+            ]
+        );
+
+        assert_eq!(
+            format_plugin_ops_human(json!({ "cleared": 4 }).as_object().unwrap()).unwrap(),
+            vec!["cleared:        4 cache entries"]
+        );
+    }
+
+    #[test]
+    fn plugin_search_human_output_formats_query_and_fetch_results() {
+        let query = json!({
+            "mode": "balanced",
+            "queries": [{
+                "query": "rust",
+                "results": [{
+                    "title": "Rust",
+                    "url": "https://rust.test",
+                    "content": "Rust   is\na systems language",
+                    "publishedAt": "2026-01-01",
+                    "sources": ["firecrawl", "tavily"],
+                    "score": 0.9
+                }],
+                "channels": ["firecrawl", "tavily"],
+                "channelElapsedMs": { "tavily": 80, "firecrawl": 70 },
+                "cached": false,
+                "elapsedMs": 90,
+                "errors": [{ "channel": "searxng", "error": "boom" }],
+                "truncated": true,
+                "omittedResults": 2
+            }],
+            "elapsedMs": 120
+        });
+        let lines = format_plugin_ops_human(query.as_object().unwrap()).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "mode:           balanced",
+                "elapsed:        120ms",
+                "query:          rust",
+                "  results=1  cached=no  elapsed=90ms  channels=firecrawl=70ms, tavily=80ms  [truncated]  omitted=2",
+                "  #1 Rust",
+                "     https://rust.test",
+                "     score=0.9  sources=firecrawl, tavily  published=2026-01-01",
+                "     Rust is a systems language",
+                "  error: searxng: boom",
+            ]
+        );
+
+        let empty_query = json!({
+            "mode": "fast",
+            "queries": [{
+                "query": "nothing",
+                "results": [],
+                "channels": ["firecrawl"],
+                "channelElapsedMs": {},
+                "cached": true,
+                "elapsedMs": 1,
+                "errors": [],
+                "truncated": false,
+                "omittedResults": 0
+            }],
+            "elapsedMs": 2
+        });
+        let lines = format_plugin_ops_human(empty_query.as_object().unwrap()).unwrap();
+        assert_eq!(
+            lines[3],
+            "  results=0  cached=yes  elapsed=1ms  channels=firecrawl"
+        );
+        assert_eq!(lines[4], "  (no results)");
+
+        let fetch = json!({
+            "pages": [
+                {
+                    "url": "https://a.test",
+                    "title": "Page A",
+                    "content": "Hello\n world",
+                    "channel": "firecrawl",
+                    "elapsedMs": 40,
+                    "truncated": true,
+                    "error": null
+                },
+                {
+                    "url": "https://b.test",
+                    "title": "",
+                    "content": "ignored",
+                    "channel": "tavily",
+                    "elapsedMs": 10,
+                    "truncated": false,
+                    "error": "timeout"
+                }
+            ],
+            "elapsedMs": 60,
+            "truncated": true,
+            "omittedPages": 1
+        });
+        let lines = format_plugin_ops_human(fetch.as_object().unwrap()).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "elapsed:        60ms",
+                "truncated:      yes",
+                "omitted pages:  1",
+                "https://a.test  channel=firecrawl  elapsed=40ms  Page A  [truncated]",
+                "  Hello world",
+                "https://b.test  channel=tavily  elapsed=10ms  error=timeout",
+            ]
+        );
+
+        let empty_fetch = json!({
+            "pages": [],
+            "elapsedMs": 0,
+            "truncated": false,
+            "omittedPages": 0
+        });
+        let lines = format_plugin_ops_human(empty_fetch.as_object().unwrap()).unwrap();
+        assert_eq!(lines[3], "(no pages)");
+    }
+
+    #[test]
+    fn plugin_ops_human_output_formats_provider_account_and_sort_results() {
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({ "provider": "demo", "strategy": "sticky" })
+                    .as_object()
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["provider:       demo", "strategy:       sticky"]
+        );
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({ "provider": "demo", "proxy": { "mode": "profile", "proxyId": "corp" } })
+                    .as_object()
+                    .unwrap()
+            )
+            .unwrap(),
+            vec![
+                "provider:       demo",
+                "proxy:          profile  proxyId=corp",
+            ]
+        );
+        assert_eq!(
+            format_plugin_ops_human(json!({ "provider": "demo", "proxy": null }).as_object().unwrap())
+                .unwrap(),
+            vec!["provider:       demo", "proxy:          none"]
+        );
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({
+                    "provider": "demo",
+                    "account": "alice",
+                    "proxy": { "mode": "direct" }
+                })
+                .as_object()
+                .unwrap()
+            )
+            .unwrap(),
+            vec![
+                "provider:       demo",
+                "account:        alice",
+                "proxy:          direct",
+            ]
+        );
+
+        let meta = json!({
+            "id": "acct-1",
+            "pluginId": "demo",
+            "providerId": "demo-provider",
+            "displayName": "Alice",
+            "enabled": true,
+            "sortIndex": 2
+        });
+        assert_eq!(
+            format_plugin_ops_human(meta.as_object().unwrap()).unwrap(),
+            vec![
+                "account:        acct-1  Alice",
+                "plugin:         demo",
+                "provider:       demo-provider",
+                "enabled:        yes",
+            ]
+        );
+        let meta_no_provider = json!({
+            "id": "acct-1",
+            "pluginId": "demo",
+            "providerId": "",
+            "displayName": "acct-1",
+            "enabled": false,
+            "sortIndex": 0
+        });
+        assert_eq!(
+            format_plugin_ops_human(meta_no_provider.as_object().unwrap()).unwrap(),
+            vec![
+                "account:        acct-1",
+                "plugin:         demo",
+                "enabled:        no",
+            ]
+        );
+
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({ "sortMode": "custom", "order": ["b", "a"] })
+                    .as_object()
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["sort mode:      custom", "order:          b, a"]
+        );
+        assert_eq!(
+            format_plugin_ops_human(
+                json!({ "sortMode": "default", "order": [] })
+                    .as_object()
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["sort mode:      default", "order:          (none)"]
+        );
+
+        let summary = json!({
+            "account": "alice",
+            "provider": "demo",
+            "authType": "oauth",
+            "displayName": "Alice A",
+            "enabled": false,
+            "sortIndex": 3
+        });
+        assert_eq!(
+            summarize_item(&summary),
+            "alice  Alice A  provider=demo  auth=oauth  [disabled]  sort=3"
         );
     }
 }
