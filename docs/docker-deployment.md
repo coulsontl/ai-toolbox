@@ -15,7 +15,9 @@
 | `web-builder` | `node:22-bookworm-slim` | 启用 corepack 按 `package.json#packageManager` 使用 pnpm，`pnpm install --frozen-lockfile` 后由 `scripts/build-web.mjs --out-dir dist-web` 构建浏览器面板静态资源。 |
 | `rust-builder` | `rust:1-bookworm` | 在构建机原生架构（`$BUILDPLATFORM`）编译 `ai-toolbox-server`（`tauri/` 工作区）与 `aitoolbox` CLI（`cli/` 独立 crate）。构建 `amd64 → arm64` 时安装 `aarch64-unknown-linux-gnu` target 与 `gcc-aarch64-linux-gnu` 工具链交叉编译，不经过 QEMU。先以空桩源码（含 `tauri/crates/server/src/lib.rs` 与 `tauri/build.rs` 空桩）编译整棵依赖树作为缓存层，再 COPY 真实源码 `tauri/src/`、`tauri/crates/rpc-macros/src/`、`tauri/crates/server/src/`、`tauri/build.rs`、`tauri/resources/`、`tauri/tauri.conf.json`、`tauri/icons/`、`cli/src/` 并用 `touch` 刷新时间戳后重编。 |
 | `bun-fetcher` | `debian:13-slim` | 按目标架构下载与 `tauri/src/plugins/bun_runtime.rs` 一致的固定版本 Bun（`1.4.2`），强制 `sha256sum -c` 校验后解压出 `bun` 二进制。 |
-| `runtime` | `debian:13-slim`（glibc 2.41） | 安装 `ca-certificates curl tzdata tini`，创建非 root 用户 `nonroot`（uid=65532, gid=65532，home `/data/home`），放入 `ai-toolbox-server`、`aitoolbox`、`bun`、`/app/ui`、`/app/LICENSE`、`/app/NOTICE`、`/app/licenses`。 |
+| `node-runtime` | `node:24-trixie-slim` | 提供与运行时同代 glibc（Trixie）的 Node.js 24 素材（`node` 与 `/usr/local/lib/node_modules/npm`）；不加 `--platform=$BUILDPLATFORM`，由 `runtime` 阶段按目标架构（`amd64`/`arm64`）COPY 原生二进制。 |
+| `uv-runtime` | `ghcr.io/astral-sh/uv:0.13.7` | 提供固定版本的 `uv`/`uvx` 二进制，按目标架构叠加进 `runtime` 阶段。 |
+| `runtime` | `debian:13-slim`（glibc 2.41） | 安装 `ca-certificates curl tzdata tini python3 python3-venv`，创建非 root 用户 `nonroot`（uid=65532, gid=65532，home `/data/home`），放入 `ai-toolbox-server`、`aitoolbox`、`bun`、`/app/ui`、`/app/LICENSE`、`/app/NOTICE`、`/app/licenses`；并通过 `COPY --link` 叠加 `node`/`npm`/`npx`（来自 `node-runtime`）、`uv`/`uvx`（来自 `uv-runtime`），同时建立 `/usr/local/bin/python` → `/usr/bin/python3` 符号链接。 |
 
 关键设计点：
 
@@ -26,6 +28,7 @@
   - 默认单端口：管理面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板内部把 `/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/gemini`、`/mcp` 等网关路径反向代理到只监听 `127.0.0.1` 的随机内部端口。
   - 可选分端口：设置 `AI_TOOLBOX_PANEL_PORT`（如 `37124`）后，管理面板（界面、`/api/*`、`/_rpc/*`、`/_plugin/*`）监听该端口，`AI_TOOLBOX_GATEWAY_PORT` 只承载网关。`AI_TOOLBOX_PANEL_PORT` 不能等于网关端口，否则启动失败。
 - **预装 Bun**：`/usr/local/bin/bun` 为固定版本 `1.4.2`，插件宿主探测到系统 Bun 版本 ≥ 要求版本后直接使用，不联网下载；无需额外挂载或手动安装 Bun。
+- **内置 Python / Node / uv 运行时**：`runtime` 阶段除 Bun 外还内置 `python3`/`python`/`python3-venv`（系统 apt 包，含 `venv` 与 `ensurepip`）、`node`/`npm`/`npx`（来自 `node:24-trixie-slim`）与 `uv`/`uvx`（来自 `ghcr.io/astral-sh/uv:0.13.7`）；npm 缓存（`NPM_CONFIG_CACHE=/data/cache/npm`，并关闭更新提示）与 uv 缓存（复用 `XDG_CACHE_HOME=/data/cache`、`XDG_DATA_HOME=/data/xdg-data`）以及 Python 虚拟环境均落在 `/data` 持久卷内，社区插件（如需要 Python `venv` 安装 `curl_cffi`）与 MCP 服务器开箱即用，无需首次运行时联网下载解释器。
 
 ---
 

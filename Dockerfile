@@ -7,7 +7,11 @@
 #                 build host architecture without QEMU (amd64 -> arm64 uses the
 #                 aarch64 GNU C toolchain).
 #   bun-fetcher   Downloads the pinned Bun release and verifies its SHA-256.
-#   runtime       debian:13-slim, non-root uid/gid 65532, tini as PID 1.
+#   node-runtime  Target-arch Node.js 24 (Trixie) binaries for MCP servers and
+#                 community plugins.
+#   uv-runtime    Target-arch uv/uvx binaries for Python tooling.
+#   runtime       debian:13-slim, non-root uid/gid 65532, tini as PID 1, with
+#                 bundled Bun, Python 3 (+ venv), Node.js/npm/npx and uv/uvx.
 #
 # Optional build args:
 #   HTTP_PROXY / HTTPS_PROXY   Build-time network proxy (empty by default).
@@ -183,19 +187,34 @@ RUN set -eu; \
     chmod 755 /out/bun; \
     rm -rf /tmp/bun
 
+# ── Stage 3b: runtime Node.js & uv (for MCP servers & community plugins) ───
+# Match debian:13-slim (Trixie) so Node links against the same glibc, and
+# omit --platform=$BUILDPLATFORM so amd64/arm64 images receive native binaries.
+FROM node:24-trixie-slim AS node-runtime
+FROM ghcr.io/astral-sh/uv:0.13.7 AS uv-runtime
+
 # ── Stage 4: runtime ───────────────────────────────────────────────────────
 FROM debian:13-slim AS runtime
 
 # ca-certificates: outbound HTTPS; curl: diagnostics; tzdata: TZ support;
-# tini: PID 1 reaper that forwards SIGTERM to ai-toolbox-server.
+# tini: PID 1 reaper that forwards SIGTERM to ai-toolbox-server;
+# python3 + python3-venv: real system Python with venv/ensurepip for plugins
+# and MCP servers (avoids slow first-run interpreter downloads).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl tzdata tini \
+        ca-certificates curl tzdata tini python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 65532 nonroot \
     && useradd -u 65532 -g 65532 -d /data/home -M -s /bin/sh nonroot \
     && mkdir -p /data /data/home /data/config /data/cache /data/xdg-data /data/state \
     && chown -R 65532:65532 /data
+
+COPY --link --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --link --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+COPY --link --from=uv-runtime /uv /uvx /usr/local/bin/
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -s /usr/bin/python3 /usr/local/bin/python
 
 COPY --from=rust-builder /build/out/ai-toolbox-server /usr/local/bin/ai-toolbox-server
 COPY --from=rust-builder /build/out/aitoolbox /usr/local/bin/aitoolbox
@@ -216,6 +235,8 @@ ENV AI_TOOLBOX_DATA_DIR=/data \
     AI_TOOLBOX_GATEWAY_PORT=37123 \
     AI_TOOLBOX_UI_DIR=/app/ui \
     AI_TOOLBOX_IS_DOCKER=1 \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_CACHE=/data/cache/npm \
     TZ=Asia/Shanghai
 
 VOLUME ["/data"]

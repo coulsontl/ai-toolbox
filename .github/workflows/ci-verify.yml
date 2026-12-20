@@ -218,6 +218,19 @@ jobs:
             exit 1
           fi
 
+      - name: Verify bundled plugin runtimes in container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec ai-toolbox-ci python3 --version
+          docker exec ai-toolbox-ci python --version
+          docker exec ai-toolbox-ci sh -c 'python3 -m venv /tmp/smoke-venv && /tmp/smoke-venv/bin/python -m pip --version && rm -rf /tmp/smoke-venv'
+          docker exec ai-toolbox-ci node --version
+          docker exec ai-toolbox-ci npm --version
+          docker exec ai-toolbox-ci npx --version
+          docker exec ai-toolbox-ci uv --version
+          docker exec ai-toolbox-ci uvx --version
+
       - name: Verify aitoolbox CLI status command in container
         shell: bash
         run: |
