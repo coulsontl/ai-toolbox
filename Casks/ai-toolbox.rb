@@ -1,14 +1,14 @@
 cask "ai-toolbox" do
-  version "1.2.6"
+  version "1.2.7"
 
   on_arm do
-    sha256 "06192919a3c0138425616f074c89551149e7c0b61bdc9e877fabae43968acfbe"
-    url "https://github.com/coulsontl/ai-toolbox/releases/download/v#{version}/AI.Toolbox_1.2.6_aarch64.dmg"
+    sha256 "aaf629b875fe64037c820ee20b112ecbe334201954eb78f22ce458fdf3051fdc"
+    url "https://github.com/coulsontl/ai-toolbox/releases/download/v#{version}/AI.Toolbox_1.2.7_aarch64.dmg"
   end
 
   on_intel do
-    sha256 "5d050334f9f33d5f59bc7e8d7a06a54fa1b8f54611fce50c9a574c5c8f6e5c90"
-    url "https://github.com/coulsontl/ai-toolbox/releases/download/v#{version}/AI.Toolbox_1.2.6_x64.dmg"
+    sha256 "7055afa88f427242ce4097a0a996f7d79d628b57796a44cc1469ea47cc4ad73f"
+    url "https://github.com/coulsontl/ai-toolbox/releases/download/v#{version}/AI.Toolbox_1.2.7_x64.dmg"
   end
 
   name "AI Toolbox"
