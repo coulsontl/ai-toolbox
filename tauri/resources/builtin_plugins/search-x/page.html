@@ -6,249 +6,380 @@
 <script src="_magpie/bridge.js"></script>
 <style>
   :root {
-    --sx-bg: var(--magpie-bg, Canvas);
-    --sx-card: var(--magpie-card, Canvas);
-    --sx-pane: var(--magpie-pane, Canvas);
-    --sx-fg: var(--magpie-fg, CanvasText);
-    --sx-fg-2: var(--magpie-fg-2, CanvasText);
-    --sx-muted: var(--magpie-muted, GrayText);
-    --sx-faint: var(--magpie-faint, GrayText);
-    --sx-line: var(--magpie-line, ButtonBorder);
-    --sx-accent: var(--magpie-accent, #0958d9);
-    --sx-accent-soft: var(--magpie-accent-soft, transparent);
-    --sx-accent-fg: var(--magpie-accent-fg, #ffffff);
-    --sx-green: var(--magpie-green, #1a7f37);
-    --sx-red: var(--magpie-red, #cf222e);
-    --sx-amber: var(--magpie-amber, #9a6700);
-    --sx-code: var(--magpie-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    color-scheme: light;
+
+    --sx-bg: #f6f7fa;
+    --sx-surface: #ffffff;
+    --sx-raised: #f2f4f8;
+    --sx-hover: #eceff5;
+    --sx-border: rgba(15, 23, 42, 0.08);
+    --sx-border-strong: rgba(15, 23, 42, 0.15);
+    --sx-divider: rgba(15, 23, 42, 0.06);
+
+    --sx-fg: #111827;
+    --sx-fg-2: #4b5563;
+    --sx-muted: #6b7280;
+
+    --sx-success: #15803d;
+    --sx-success-bg: #ecfdf5;
+    --sx-success-border: rgba(21, 128, 61, 0.20);
+    --sx-warn: #b45309;
+    --sx-warn-bg: #fffbeb;
+    --sx-warn-border: rgba(180, 83, 9, 0.22);
+    --sx-error: #dc2626;
+    --sx-error-bg: #fef2f2;
+    --sx-error-border: rgba(220, 38, 38, 0.22);
+
+    --sx-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+
+    --sx-accent: var(--magpie-accent, #1677ff);
+    --sx-accent-soft: color-mix(in srgb, var(--sx-accent) 12%, transparent);
+    --sx-accent-border: color-mix(in srgb, var(--sx-accent) 30%, transparent);
+    --sx-accent-fg: #ffffff;
+
+    --sx-blue: #2563eb;
+    --sx-blue-bg: rgba(37, 99, 235, 0.08);
+    --sx-blue-border: rgba(37, 99, 235, 0.18);
+    --sx-green: #15803d;
+    --sx-green-bg: rgba(21, 128, 61, 0.08);
+    --sx-green-border: rgba(21, 128, 61, 0.20);
+    --sx-amber: #b45309;
+    --sx-amber-bg: rgba(180, 83, 9, 0.08);
+    --sx-amber-border: rgba(180, 83, 9, 0.22);
+    --sx-neutral-tag-bg: rgba(15, 23, 42, 0.05);
+    --sx-neutral-tag-fg: #4b5563;
+    --sx-neutral-tag-border: rgba(15, 23, 42, 0.08);
+
+    --sx-switch-off: rgba(15, 23, 42, 0.20);
+    --sx-switch-thumb: #ffffff;
+
+    --sx-code: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sx-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+    --sx-radius-card: 12px;
+    --sx-radius-control: 8px;
+  }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
+
+    --sx-bg: #0f1117;
+    --sx-surface: #171923;
+    --sx-raised: #1f2230;
+    --sx-hover: #272b3b;
+    --sx-border: rgba(255, 255, 255, 0.08);
+    --sx-border-strong: rgba(255, 255, 255, 0.16);
+    --sx-divider: rgba(255, 255, 255, 0.06);
+
+    --sx-fg: #f1f5f9;
+    --sx-fg-2: #94a3b8;
+    --sx-muted: #64748b;
+
+    --sx-success: #4ade80;
+    --sx-success-bg: rgba(34, 197, 94, 0.14);
+    --sx-success-border: rgba(74, 222, 128, 0.24);
+    --sx-warn: #fbbf24;
+    --sx-warn-bg: rgba(245, 158, 11, 0.14);
+    --sx-warn-border: rgba(251, 191, 36, 0.24);
+    --sx-error: #f87171;
+    --sx-error-bg: rgba(248, 113, 113, 0.14);
+    --sx-error-border: rgba(248, 113, 113, 0.26);
+
+    --sx-shadow: none;
+
+    --sx-blue: #93c5fd;
+    --sx-blue-bg: rgba(96, 165, 250, 0.14);
+    --sx-blue-border: rgba(96, 165, 250, 0.24);
+    --sx-green: #86efac;
+    --sx-green-bg: rgba(74, 222, 128, 0.12);
+    --sx-green-border: rgba(74, 222, 128, 0.22);
+    --sx-amber: #fbbf24;
+    --sx-amber-bg: rgba(251, 191, 36, 0.14);
+    --sx-amber-border: rgba(251, 191, 36, 0.24);
+    --sx-neutral-tag-bg: rgba(255, 255, 255, 0.07);
+    --sx-neutral-tag-fg: #94a3b8;
+    --sx-neutral-tag-border: rgba(255, 255, 255, 0.10);
+
+    --sx-switch-off: rgba(255, 255, 255, 0.18);
+    --sx-switch-thumb: #f8fafc;
   }
 
   *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
 
-  html, body {
-    background: transparent;
-  }
+  html { height: 100%; }
 
   body {
     margin: 0;
-    padding: 16px 24px 28px;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 12px 16px 14px;
     background: var(--sx-bg);
     color: var(--sx-fg);
-    font-family: var(--magpie-font, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+    font-family: var(--sx-font);
     font-size: 13px;
     line-height: 1.45;
+    font-style: normal;
+    font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
   }
 
   html[data-magpie-wall] > body { background: transparent; }
 
-  .page {
-    max-width: 1040px;
-    margin: 0 auto;
-  }
-
-  /* ---- sticky toolbar ---- */
-  .toolbar {
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    background: var(--sx-bg);
-    padding: 4px 0 8px;
-    margin: 0 0 12px;
-    border-bottom: 1px solid var(--sx-line);
-  }
-
-  .toolbar-row {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-
-  .toolbar-title { min-width: 0; flex: 1 1 280px; }
-
-  .toolbar-title h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 600;
-    line-height: 28px;
-    letter-spacing: -0.01em;
-  }
-
-  .subtitle {
-    margin: 2px 0 0;
-    font-size: 12px;
-    color: var(--sx-fg-2);
-  }
-
-  .toolbar-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    flex: 0 0 auto;
-  }
-
-  .count-pill {
-    display: inline-flex;
-    align-items: center;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--sx-line);
-    color: var(--sx-fg-2);
-    font-size: 11px;
-    white-space: nowrap;
-  }
-
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 32px;
-    padding: 5px 12px;
-    border-radius: 6px;
-    border: 1px solid var(--sx-line);
-    background: transparent;
-    color: var(--sx-fg);
-    font: inherit;
-    font-size: 12px;
-    line-height: 20px;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .btn:hover:not(:disabled) { border-color: var(--sx-muted); }
-
-  .btn.primary {
-    background: var(--sx-accent);
-    border-color: var(--sx-accent);
-    color: var(--sx-accent-fg);
-    font-weight: 500;
-  }
-
-  .btn.primary:hover:not(:disabled) {
-    border-color: var(--sx-accent);
-    opacity: 0.92;
-  }
-
-  .btn:disabled { opacity: 0.55; cursor: default; }
+  ::selection { background: var(--sx-accent-soft); }
 
   :focus-visible {
     outline: 2px solid var(--sx-accent);
     outline-offset: 1px;
   }
 
-  .feedback-row { min-height: 18px; margin-top: 4px; }
-
-  .feedback {
-    font-size: 11px;
-    color: var(--sx-muted);
-    word-break: break-word;
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--sx-border-strong);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
   }
 
-  .feedback[data-kind="ok"] { color: var(--sx-green); }
-  .feedback[data-kind="error"] { color: var(--sx-red); }
-  .feedback[data-kind="muted"] { color: var(--sx-muted); }
-
-  /* ---- channel sections ---- */
-  .channels { display: flex; flex-direction: column; gap: 10px; }
-
-  .channel {
-    border: 1px solid var(--sx-line);
-    border-radius: 8px;
-    background: var(--sx-card);
-    padding: 12px 14px 14px;
+  .app {
+    width: 100%;
+    max-width: 1320px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
+    min-height: 0;
   }
 
-  .channel-head {
+  /* ---- top control bar ---- */
+  .topbar {
+    height: 44px;
+    flex: none;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 12px;
-    flex-wrap: wrap;
+    padding: 0 14px;
+    background: var(--sx-surface);
+    border: 1px solid var(--sx-border);
+    border-radius: 10px;
+    box-shadow: var(--sx-shadow);
   }
 
-  .channel-title {
+  .topbar-left {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .summary {
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: wrap;
     min-width: 0;
-  }
-
-  .channel-title h2 {
-    margin: 0 4px 0 0;
-    font-size: 14px;
-    font-weight: 600;
-    line-height: 20px;
-  }
-
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    height: 18px;
-    padding: 0 6px;
-    border-radius: 4px;
-    border: 1px solid var(--sx-line);
-    color: var(--sx-fg-2);
-    font-size: 10px;
-    line-height: 1;
     white-space: nowrap;
-  }
-
-  .channel-desc {
-    margin: 4px 0 10px;
-    font-size: 11px;
-    color: var(--sx-muted);
-  }
-
-  .channel-warn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    color: var(--sx-amber);
-  }
-
-  .channel-warn[hidden] { display: none; }
-
-  .channel-warn::before {
-    content: "";
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--sx-amber);
     flex: none;
   }
 
-  /* ---- switch ---- */
+  .summary-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sx-muted);
+    opacity: 0.55;
+    flex: none;
+  }
+
+  .summary-dot.is-ready { background: var(--sx-success); opacity: 1; }
+
+  .summary-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .summary-label { color: var(--sx-fg-2); font-size: 12px; }
+  .summary-num { color: var(--sx-fg); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .summary-suffix { color: var(--sx-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+
+  .summary-sub { margin-left: 2px; }
+  .summary-sub .summary-label,
+  .summary-sub .summary-num { color: var(--sx-muted); font-size: 11px; font-weight: 500; }
+
+  .summary-divider {
+    width: 1px;
+    height: 12px;
+    background: var(--sx-border-strong);
+    flex: none;
+    margin: 0 2px;
+  }
+
+  .summary-stat .summary-label { color: var(--sx-muted); }
+  .summary-stat .summary-num { color: var(--sx-fg-2); font-weight: 600; }
+
+  .topbar-status {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    overflow: hidden;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .dirty-flag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--sx-warn);
+    font-size: 12px;
+    flex: none;
+  }
+
+  .dirty-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--sx-warn);
+    flex: none;
+  }
+
+  .feedback {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--sx-muted);
+    overflow: hidden;
+  }
+
+  .feedback-icon { display: inline-flex; flex: none; }
+  .feedback-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .feedback[data-kind="ok"] { color: var(--sx-success); }
+  .feedback[data-kind="error"] { color: var(--sx-error); }
+  .feedback[data-kind="warn"] { color: var(--sx-warn); }
+  .feedback[data-kind="muted"] { color: var(--sx-muted); }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+
+  /* ---- buttons ---- */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--sx-radius-control);
+    border: 1px solid var(--sx-border-strong);
+    background: var(--sx-surface);
+    color: var(--sx-fg);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .btn:hover:not(:disabled) { background: var(--sx-hover); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn svg { flex: none; }
+
+  .btn.primary {
+    background: var(--sx-accent);
+    border-color: var(--sx-accent);
+    color: var(--sx-accent-fg);
+  }
+
+  .btn.primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--sx-accent) 88%, #000000);
+    border-color: color-mix(in srgb, var(--sx-accent) 88%, #000000);
+  }
+
+  .btn-sm {
+    height: 28px;
+    padding: 0 10px;
+    gap: 5px;
+    font-size: 12px;
+  }
+
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--sx-muted);
+    cursor: pointer;
+    flex: none;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .icon-btn:hover:not(:disabled) { background: var(--sx-hover); color: var(--sx-fg); }
+  .icon-btn:disabled { opacity: 0.35; cursor: default; }
+  .icon-btn svg { flex: none; }
+
+  .icon-btn.danger:hover:not(:disabled) {
+    background: var(--sx-error-bg);
+    color: var(--sx-error);
+    border-color: var(--sx-error-border);
+  }
+
+  .ic-main, .ic-alt { display: inline-flex; align-items: center; justify-content: center; }
+  .icon-btn .ic-alt { display: none; }
+  .icon-btn.is-on .ic-main { display: none; }
+  .icon-btn.is-on .ic-alt { display: inline-flex; }
+  .icon-btn .ic-check { display: none; }
+  .icon-btn .ic-check svg { color: var(--sx-success); }
+  .icon-btn.is-copied .ic-copy { display: none; }
+  .icon-btn.is-copied .ic-check { display: inline-flex; }
+  .icon-btn.is-copied { color: var(--sx-success); }
+
+  /* ---- switches ---- */
   .switch {
     position: relative;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    flex: none;
     cursor: pointer;
     user-select: none;
-    flex: none;
   }
 
   .switch input {
     position: absolute;
     width: 1px;
     height: 1px;
+    margin: 0;
     opacity: 0;
     pointer-events: none;
   }
 
   .switch-track {
     position: relative;
-    width: 34px;
+    width: 36px;
     height: 20px;
     border-radius: 999px;
-    border: 1px solid var(--sx-line);
-    background: transparent;
+    background: var(--sx-switch-off);
+    border: 1px solid transparent;
     transition: background-color 0.15s ease, border-color 0.15s ease;
     flex: none;
   }
@@ -260,17 +391,16 @@
     width: 14px;
     height: 14px;
     border-radius: 50%;
-    background: var(--sx-muted);
+    background: var(--sx-switch-thumb);
     transition: transform 0.15s ease, background-color 0.15s ease;
   }
 
   .switch input:checked + .switch-track {
     background: var(--sx-accent);
-    border-color: var(--sx-accent);
   }
 
   .switch input:checked + .switch-track .switch-thumb {
-    transform: translateX(14px);
+    transform: translateX(16px);
     background: var(--sx-accent-fg);
   }
 
@@ -279,177 +409,1100 @@
     outline-offset: 2px;
   }
 
+  .mini-switch .switch-track {
+    width: 30px;
+    height: 17px;
+  }
+
+  .mini-switch .switch-thumb {
+    width: 11px;
+    height: 11px;
+    top: 2px;
+    left: 2px;
+  }
+
+  .mini-switch input:checked + .switch-track .switch-thumb {
+    transform: translateX(13px);
+  }
+
   .switch-text {
     font-size: 12px;
     color: var(--sx-fg-2);
-    min-width: 42px;
+    white-space: nowrap;
   }
 
-  /* ---- form fields ---- */
-  .channel-body { display: flex; flex-direction: column; gap: 10px; }
-
-  .field {
+  /* ---- workbench layout ---- */
+  .workbench {
+    flex: 1;
+    min-height: 0;
     display: grid;
-    grid-template-columns: 132px minmax(0, 1fr);
+    grid-template-columns: 248px minmax(0, 1fr);
     gap: 12px;
-    align-items: start;
   }
 
-  .field-label {
+  .sidebar, .detail {
+    min-height: 0;
+    background: var(--sx-surface);
+    border: 1px solid var(--sx-border);
+    border-radius: var(--sx-radius-card);
+    box-shadow: var(--sx-shadow);
+  }
+
+  .sidebar {
+    overflow-y: auto;
+    padding: 10px 8px;
+    scrollbar-width: thin;
+  }
+
+  /* ---- sidebar channel directory ---- */
+  .nav-group + .nav-group { margin-top: 6px; }
+
+  .group-title {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding-top: 6px;
-    min-width: 0;
-  }
-
-  .field-label .label {
-    font-size: 12px;
-    color: var(--sx-fg-2);
-    line-height: 20px;
-  }
-
-  .field-label .hint {
-    font-size: 10px;
+    align-items: baseline;
+    gap: 6px;
+    padding: 6px 10px 4px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 16px;
     color: var(--sx-muted);
-    line-height: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .field-control { min-width: 0; }
-
-  .input {
-    width: 100%;
-    min-height: 32px;
-    padding: 5px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--sx-line);
-    background: var(--sx-bg);
-    color: var(--sx-fg);
-    font: inherit;
-    font-size: 13px;
-    line-height: 20px;
+  .group-title-en {
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--sx-muted);
+    opacity: 0.72;
   }
 
-  .input::placeholder { color: var(--sx-faint); opacity: 1; }
+  .group-rows { display: flex; flex-direction: column; }
+  .channel-row + .channel-row { margin-top: 2px; }
 
-  .input:hover:not(:focus) { border-color: var(--sx-muted); }
-
-  .input:focus { border-color: var(--sx-accent); }
-
-  .input.code {
-    font-family: var(--sx-code);
-    font-size: 12px;
+  .channel-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 46px;
+    padding: 0 8px 0 0;
+    border-radius: 8px;
+    transition: background-color 0.12s ease;
   }
 
-  textarea.input {
-    display: block;
-    resize: vertical;
-    min-height: 54px;
-    line-height: 18px;
+  .channel-row:hover { background: var(--sx-hover); }
+  .channel-row.is-active { background: var(--sx-accent-soft); }
+
+  .channel-row.is-active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 12px;
+    bottom: 12px;
+    width: 2.5px;
+    border-radius: 2px;
+    background: var(--sx-accent);
   }
 
-  textarea.keys.masked {
-    -webkit-text-security: disc;
-    text-security: disc;
-  }
-
-  select.select {
-    width: auto;
-    min-width: 248px;
-    max-width: 100%;
-    padding-right: 24px;
+  .row-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 4px 0 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
     cursor: pointer;
   }
 
-  .field-foot {
+  .row-select:focus-visible { outline: 2px solid var(--sx-accent); outline-offset: -2px; }
+
+  .row-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--sx-raised);
+    color: var(--sx-fg-2);
+    flex: none;
+  }
+
+  .row-icon svg { width: 16px; height: 16px; }
+
+  .channel-row.is-active .row-icon {
+    background: color-mix(in srgb, var(--sx-accent) 14%, transparent);
+    color: var(--sx-accent);
+  }
+
+  .row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .row-name {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 17px;
+    color: var(--sx-fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-summary {
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--sx-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .row-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--sx-muted);
+    opacity: 0.5;
+  }
+
+  .row-dot.is-ready { background: var(--sx-success); opacity: 1; }
+  .row-dot.is-warn { background: var(--sx-warn); opacity: 1; }
+  .row-dot.is-off { background: var(--sx-muted); opacity: 0.5; }
+
+  /* ---- detail workspace ---- */
+  .detail {
+    overflow-y: auto;
+    padding: 18px 22px 20px;
+    scrollbar-width: thin;
+  }
+
+  .detail-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px 16px;
+    flex-wrap: wrap;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--sx-divider);
+  }
+
+  .detail-identity {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .detail-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--sx-raised);
+    border: 1px solid var(--sx-border);
+    color: var(--sx-fg-2);
+    flex: none;
+  }
+
+  .detail-icon svg { width: 20px; height: 20px; }
+
+  .detail-title-block { min-width: 0; }
+
+  .detail-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-height: 22px;
+  }
+
+  .detail-name {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+    letter-spacing: -0.01em;
+    color: var(--sx-fg);
+  }
+
+  .tags { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid var(--sx-neutral-tag-border);
+    background: var(--sx-neutral-tag-bg);
+    color: var(--sx-neutral-tag-fg);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .tag.is-blue { background: var(--sx-blue-bg); border-color: var(--sx-blue-border); color: var(--sx-blue); }
+  .tag.is-green { background: var(--sx-green-bg); border-color: var(--sx-green-border); color: var(--sx-green); }
+  .tag.is-amber { background: var(--sx-amber-bg); border-color: var(--sx-amber-border); color: var(--sx-amber); }
+
+  .detail-desc {
+    margin: 4px 0 0;
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--sx-fg-2);
+  }
+
+  .detail-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    padding-top: 1px;
+  }
+
+  .detail-toggle .switch-text { min-width: 56px; }
+
+  .detail-warn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--sx-warn-bg);
+    border: 1px solid var(--sx-warn-border);
+    color: var(--sx-warn);
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .detail-warn .notice-icon { display: inline-flex; flex: none; }
+
+  .detail-section { margin-top: 16px; }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+
+  .section-title-group {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .section-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 20px;
+    color: var(--sx-fg);
+  }
+
+  .section-sub {
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--sx-muted);
+  }
+
+  /* ---- segmented control ---- */
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--sx-raised);
+    border: 1px solid var(--sx-border);
+  }
+
+  .segmented-item {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--sx-fg-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .segmented-item:hover:not(.is-active) { color: var(--sx-fg); }
+
+  .segmented-item.is-active {
+    background: var(--sx-surface);
+    border-color: var(--sx-border);
+    color: var(--sx-fg);
+    box-shadow: var(--sx-shadow);
+  }
+
+  .segmented-item:focus-visible { outline: 2px solid var(--sx-accent); outline-offset: 1px; }
+
+  /* ---- inputs ---- */
+  .input {
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--sx-border-strong);
+    background: var(--sx-surface);
+    color: var(--sx-fg);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 20px;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .input::placeholder { color: var(--sx-muted); opacity: 0.8; }
+
+  .input:hover { border-color: color-mix(in srgb, var(--sx-accent) 40%, var(--sx-border-strong)); }
+
+  .input:focus {
+    outline: none;
+    border-color: var(--sx-accent);
+    box-shadow: 0 0 0 3px var(--sx-accent-soft);
+  }
+
+  .input.code { font-family: var(--sx-code); font-size: 12px; }
+
+  /* ---- key management ---- */
+  .key-add-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .key-add-row .input { flex: 1 1 auto; min-width: 0; height: 32px; }
+  .key-add-row .btn { height: 32px; }
+
+  .import-btn { margin-left: auto; flex: none; }
+
+  .key-table {
+    margin-top: 10px;
+    border: 1px solid var(--sx-border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--sx-surface);
+  }
+
+  .key-toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-top: 4px;
-    min-height: 24px;
+    height: 36px;
+    padding: 0 12px;
+    background: var(--sx-raised);
+    border-bottom: 1px solid var(--sx-divider);
   }
 
-  .key-count {
-    font-size: 10px;
-    color: var(--sx-muted);
-  }
-
-  .text-btn {
-    display: inline-flex;
-    align-items: center;
-    min-height: 24px;
-    padding: 2px 6px;
-    margin-right: -6px;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--sx-accent);
-    font: inherit;
-    font-size: 11px;
-    line-height: 18px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .text-btn:hover { background: var(--sx-accent-soft); }
-
-  .inline-control {
+  .key-toolbar-left {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
   }
 
-  .inline-control .input { flex: 1 1 auto; min-width: 0; }
-  .inline-control .text-btn { flex: none; margin-right: 0; min-height: 30px; padding: 4px 8px; }
+  .key-count-total {
+    font-size: 12px;
+    color: var(--sx-fg-2);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
 
-  .check {
+  .btn-batch-delete {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    min-height: 30px;
-    font-size: 12px;
-    color: var(--sx-fg);
+    gap: 5px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--sx-border-strong);
+    background: transparent;
+    color: var(--sx-fg-2);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
     cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
 
-  .check input {
-    width: 14px;
-    height: 14px;
+  .btn-batch-delete:hover:not(:disabled) { background: var(--sx-hover); color: var(--sx-fg); }
+  .btn-batch-delete:disabled { opacity: 0.45; cursor: default; }
+
+  .btn-batch-delete.is-danger {
+    border-color: var(--sx-error-border);
+    background: var(--sx-error-bg);
+    color: var(--sx-error);
+  }
+
+  .btn-batch-delete.is-danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--sx-error) 18%, transparent);
+    color: var(--sx-error);
+  }
+
+  .btn-icon { display: inline-flex; flex: none; }
+
+  .key-list {
+    max-height: 230px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .key-head, .key-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 108px;
+    align-items: center;
+    column-gap: 8px;
+    padding: 0 12px;
+  }
+
+  .key-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    height: 30px;
+    background: var(--sx-surface);
+    border-bottom: 1px solid var(--sx-divider);
+    font-size: 11px;
+    color: var(--sx-muted);
+  }
+
+  .key-head .col-actions { text-align: right; }
+
+  .key-row {
+    height: 42px;
+    border-bottom: 1px solid var(--sx-divider);
+    transition: background-color 0.12s ease;
+  }
+
+  .key-row:last-child { border-bottom: 0; }
+  .key-row:hover { background: var(--sx-raised); }
+
+  .key-cell {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .key-index {
+    flex: none;
+    min-width: 22px;
+    font-family: var(--sx-code);
+    font-size: 11px;
+    color: var(--sx-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .key-pill {
+    display: inline-block;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--sx-border);
+    background: var(--sx-raised);
+    color: var(--sx-fg);
+    font-family: var(--sx-code);
+    font-size: 12px;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .key-pill::-webkit-scrollbar { display: none; }
+  .key-pill.is-revealed {
+    border-color: var(--sx-accent-border);
+    background: var(--sx-accent-soft);
+  }
+
+  .key-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .key-empty {
+    min-height: 68px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 10px 12px;
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--sx-muted);
+    text-align: center;
+  }
+
+  .key-empty .empty-icon { display: inline-flex; flex: none; }
+
+  /* ---- custom checkbox ---- */
+  .cb {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    width: 16px;
+    height: 16px;
     margin: 0;
-    accent-color: var(--sx-accent);
+    padding: 0;
+    border: 1.5px solid var(--sx-border-strong);
+    border-radius: 4px;
+    background: var(--sx-surface);
+    flex: none;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .cb:hover:not(:disabled) { border-color: var(--sx-accent); }
+  .cb:disabled { opacity: 0.45; cursor: default; }
+
+  .cb:checked, .cb:indeterminate {
+    background: var(--sx-accent);
+    border-color: var(--sx-accent);
+  }
+
+  .cb:checked::after {
+    content: "";
+    position: absolute;
+    left: 4.5px;
+    top: 1.5px;
+    width: 5px;
+    height: 9px;
+    border: solid var(--sx-accent-fg);
+    border-width: 0 1.75px 1.75px 0;
+    transform: rotate(45deg);
+  }
+
+  .cb:indeterminate::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 6px;
+    width: 8px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--sx-accent-fg);
+  }
+
+  .cb:focus-visible { outline: 2px solid var(--sx-accent); outline-offset: 2px; }
+
+  /* ---- endpoint / token fields ---- */
+  .field-grid { display: grid; gap: 12px; }
+  .field-grid.cols-2 { grid-template-columns: 1fr 1fr; }
+  .field-grid.cols-grok { grid-template-columns: 1.5fr 1fr; }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .field-label {
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 16px;
+    color: var(--sx-fg-2);
+  }
+
+  .field-hint {
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--sx-muted);
+  }
+
+  .section-hint { margin-top: 8px; }
+
+  .input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .input-wrap .input.has-adorn { padding-right: 118px; }
+  .input-wrap .token-input { padding-right: 90px; }
+
+  .input-adorn-btn {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--sx-border);
+    background: var(--sx-raised);
+    color: var(--sx-fg-2);
+    font-family: inherit;
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .input-adorn-btn:hover { background: var(--sx-hover); color: var(--sx-fg); }
+
+  .input-actions {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .input-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--sx-muted);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .input-icon-btn:hover:not(:disabled) { background: var(--sx-hover); color: var(--sx-fg); }
+  .input-icon-btn:disabled { opacity: 0.35; cursor: default; }
+  .input-icon-btn svg { flex: none; }
+  .input-icon-btn .ic-alt { display: none; }
+  .input-icon-btn.is-on .ic-main { display: none; }
+  .input-icon-btn.is-on .ic-alt { display: inline-flex; }
+  .input-icon-btn .ic-check { display: none; }
+  .input-icon-btn.is-copied .ic-copy { display: none; }
+  .input-icon-btn.is-copied .ic-check { display: inline-flex; }
+  .input-icon-btn.is-copied { color: var(--sx-success); }
+
+  /* ---- channel options ---- */
+  .option-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 42px;
+    padding: 8px 10px 8px 12px;
+    border-radius: 8px;
+    background: var(--sx-raised);
+    border: 1px solid var(--sx-divider);
+  }
+
+  .option-text {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--sx-fg);
+  }
+
+  .code-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid var(--sx-border);
+    background: var(--sx-surface);
+    color: var(--sx-fg-2);
+    font-family: var(--sx-code);
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .detail-meta {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 18px;
+    padding-top: 12px;
+    border-top: 1px solid var(--sx-divider);
+    font-size: 11px;
+    line-height: 17px;
+    color: var(--sx-muted);
+  }
+
+  .detail-meta .meta-icon { display: inline-flex; flex: none; margin-top: 2px; }
+
+  /* ---- batch import modal ---- */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(15, 23, 42, 0.48);
+  }
+
+  html[data-theme="dark"] .modal-backdrop { background: rgba(0, 0, 0, 0.62); }
+
+  .modal {
+    width: 100%;
+    max-width: 520px;
+    background: var(--sx-surface);
+    border: 1px solid var(--sx-border);
+    border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(15, 23, 42, 0.18);
+    overflow: hidden;
+  }
+
+  html[data-theme="dark"] .modal { box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45); }
+
+  .modal-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 18px 12px;
+  }
+
+  .modal-head-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .modal-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--sx-accent-soft);
+    border: 1px solid var(--sx-accent-border);
+    color: var(--sx-accent);
     flex: none;
   }
 
-  @media (max-width: 720px) {
-    body { padding: 12px 14px 24px; }
-    .field { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-    .field-label { padding-top: 0; }
-    select.select { width: 100%; min-width: 0; }
-    .toolbar-title h1 { font-size: 18px; }
+  .modal-heading { min-width: 0; }
+
+  .modal-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .modal-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 20px;
+    color: var(--sx-fg);
+  }
+
+  .channel-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--sx-raised);
+    border: 1px solid var(--sx-border);
+    color: var(--sx-fg-2);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .modal-sub {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--sx-fg-2);
+  }
+
+  .modal-close { margin: -4px -6px 0 0; }
+
+  .modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 0 18px;
+  }
+
+  .import-textarea {
+    display: block;
+    width: 100%;
+    height: 118px;
+    padding: 8px 10px;
+    resize: none;
+    border-radius: 8px;
+    border: 1px solid var(--sx-border-strong);
+    background: var(--sx-surface);
+    color: var(--sx-fg);
+    font-family: var(--sx-code);
+    font-size: 12px;
+    line-height: 20px;
+    white-space: pre;
+    overflow: auto;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .import-textarea::placeholder { color: var(--sx-muted); opacity: 0.75; }
+  .import-textarea:hover { border-color: color-mix(in srgb, var(--sx-accent) 40%, var(--sx-border-strong)); }
+
+  .import-textarea:focus {
+    outline: none;
+    border-color: var(--sx-accent);
+    box-shadow: 0 0 0 3px var(--sx-accent-soft);
+  }
+
+  .import-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 28px;
+  }
+
+  .import-summary {
+    min-width: 0;
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--sx-fg-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .import-summary.is-error { color: var(--sx-error); }
+
+  .import-file-btn { flex: none; }
+
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 14px 18px 16px;
+  }
+
+  .modal-foot .btn { height: 32px; }
+
+  /* ---- narrow viewport ---- */
+  @media (max-width: 780px) {
+    body {
+      height: auto;
+      min-height: 100vh;
+      overflow: auto;
+      padding: 10px 12px 16px;
+    }
+
+    .app { min-height: 0; }
+
+    .topbar {
+      height: auto;
+      min-height: 44px;
+      padding: 8px 10px;
+      flex-wrap: wrap;
+      row-gap: 8px;
+    }
+
+    .topbar-left {
+      flex: 1 1 100%;
+      flex-wrap: wrap;
+      row-gap: 6px;
+    }
+
+    .summary { flex-wrap: wrap; white-space: normal; row-gap: 4px; }
+
+    .topbar-actions { margin-left: auto; }
+
+    .workbench {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+    }
+
+    .sidebar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      max-width: 100%;
+      scrollbar-width: thin;
+    }
+
+    .nav-group {
+      display: flex;
+      align-items: center;
+      flex: none;
+    }
+
+    .nav-group + .nav-group { margin-top: 0; }
+
+    .group-title { display: none; }
+    .group-rows { flex-direction: row; gap: 4px; }
+    .channel-row + .channel-row { margin-top: 0; }
+
+    .channel-row {
+      flex: none;
+      height: 40px;
+      padding: 0 6px 0 0;
+    }
+
+    .row-select { height: 40px; padding: 0 4px 0 8px; gap: 7px; }
+    .row-icon { width: 26px; height: 26px; }
+    .row-summary { max-width: 104px; }
+
+    .detail { overflow: visible; padding: 14px 14px 16px; }
+
+    .field-grid.cols-2,
+    .field-grid.cols-grok { grid-template-columns: 1fr; }
+
+    .key-add-row { flex-wrap: wrap; }
+    .key-add-row .input { flex: 1 1 100%; }
+    .import-btn { margin-left: auto; }
+
+    .modal-backdrop { padding: 12px; }
+    .modal { max-width: 100%; }
   }
 </style>
 </head>
 <body>
-<div class="page">
-  <header class="toolbar">
-    <div class="toolbar-row">
-      <div class="toolbar-title">
-        <h1 id="page-title"></h1>
-        <p class="subtitle" id="page-subtitle"></p>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="summary">
+        <span class="summary-dot" id="summary-dot" aria-hidden="true"></span>
+        <span class="summary-item" id="summary-ready"></span>
+        <span class="summary-item summary-sub" id="summary-enabled"></span>
+        <span class="summary-divider" aria-hidden="true"></span>
+        <span class="summary-item summary-stat" id="summary-search"></span>
+        <span class="summary-item summary-stat" id="summary-fetch"></span>
       </div>
-      <div class="toolbar-actions">
-        <span class="count-pill" id="enabled-count"></span>
-        <button type="button" class="btn" id="reset-btn"></button>
-        <button type="button" class="btn primary" id="save-btn"></button>
+      <div class="topbar-status" role="status" aria-live="polite">
+        <span class="dirty-flag" id="dirty-flag" hidden>
+          <span class="dirty-dot" aria-hidden="true"></span>
+          <span id="dirty-text"></span>
+        </span>
+        <span class="feedback" id="feedback" data-kind="muted"></span>
       </div>
     </div>
-    <div class="feedback-row">
-      <span id="feedback" class="feedback" role="status" aria-live="polite"></span>
+    <div class="topbar-actions">
+      <button type="button" class="btn" id="reset-btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+          <path d="M3 3v5h5"/>
+        </svg>
+        <span id="reset-label"></span>
+      </button>
+      <button type="button" class="btn primary" id="save-btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/>
+          <path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/>
+          <path d="M7 3v4a1 1 0 0 0 1 1h7"/>
+        </svg>
+        <span id="save-label"></span>
+      </button>
     </div>
   </header>
-  <main id="channels" class="channels"></main>
+
+  <main class="workbench">
+    <nav class="sidebar" id="channel-nav"></nav>
+    <section class="detail" id="detail-panel"></section>
+  </main>
 </div>
+
+<div class="modal-backdrop" id="import-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="import-title" aria-describedby="import-sub">
+    <div class="modal-head">
+      <div class="modal-head-main">
+        <span class="modal-icon" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <path d="M12 3v12"/>
+            <path d="m7.5 10.5 4.5 4.5 4.5-4.5"/>
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+          </svg>
+        </span>
+        <div class="modal-heading">
+          <div class="modal-title-row">
+            <h2 class="modal-title" id="import-title"></h2>
+            <span class="channel-pill" id="import-channel-pill"></span>
+          </div>
+          <p class="modal-sub" id="import-sub"></p>
+        </div>
+      </div>
+      <button type="button" class="icon-btn modal-close" id="import-close">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M6 6l12 12M18 6 6 18"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <textarea id="import-textarea" class="import-textarea" rows="5" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      <div class="import-summary-row">
+        <span class="import-summary" id="import-summary"></span>
+        <button type="button" class="btn btn-sm import-file-btn" id="import-file-btn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>
+            <path d="M14 3v5h5"/>
+          </svg>
+          <span id="import-file-label"></span>
+        </button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" id="import-cancel"></button>
+      <button type="button" class="btn primary" id="import-confirm" disabled></button>
+    </div>
+  </div>
+</div>
+<input type="file" id="import-file" accept=".txt,.env,.csv,text/plain" hidden>
+
 <script>
 (() => {
   "use strict";
@@ -463,50 +1516,137 @@
     searxng: "http://127.0.0.1:8080",
   };
   const DEFAULT_MODEL = "grok-4.20-fast";
+  const MAX_IMPORT_FILE_BYTES = 1024 * 1024;
   const STRATEGIES = ["round_robin", "random", "failover"];
-  const KEY_SPLIT_RE = /[,\n\r，]+/;
+  const KEY_CHANNELS = new Set(["exa", "tavily", "firecrawl", "tinyfish", "grok"]);
+
+  const ICONS = {
+    exa: '<circle cx="10.5" cy="11.5" r="6.5"/><path d="m20 21-4.6-4.6"/><path d="M18.5 2.5v4M16.5 4.5h4"/>',
+    tavily: '<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>',
+    firecrawl: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+    tinyfish: '<path d="M20 12c-2.2-3.4-5.6-5.5-9.6-5.5C6.4 6.5 3.4 9 2 12c1.4 3 4.4 5.5 8.4 5.5 4 0 7.4-2.1 9.6-5.5Z"/><path d="M20 12l2.5-2.8M20 12l2.5 2.8"/><circle cx="7.2" cy="10.8" r="1" fill="currentColor" stroke="none"/>',
+    searxng: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+    grok: '<path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8Z"/>',
+    github: '<path d="M6 3v12.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M18 8.5a9.5 9.5 0 0 1-9.5 9.5"/>',
+    alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+    check: '<path d="m4.5 12.5 5 5 10-11"/>',
+    eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M9.9 5.8A10.6 10.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17.2 17.2 0 0 1-2.6 3.5"/><path d="M14.1 14.1a3 3 0 0 1-4.2-4.2"/><path d="M6.5 7C3.9 8.8 2.5 12 2.5 12S6 18.5 12 18.5c1.5 0 2.9-.4 4.1-1"/><path d="m3.5 3.5 17 17"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    trash: '<path d="M4 7h16"/><path d="M9 7V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V7"/><path d="M6.5 7 7.4 19a2 2 0 0 0 2 1.8h5.2a2 2 0 0 0 2-1.8L17.5 7"/><path d="M10 11v5M14 11v5"/>',
+    import: '<path d="M12 3v12"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
+    x: '<path d="M6 6l12 12M18 6 6 18"/>',
+    key: '<circle cx="7.5" cy="15.5" r="4"/><path d="m10.5 12.5 8-8"/><path d="m16 7 2.5 2.5"/><path d="m13.5 9.5 2 2"/>',
+  };
+
+  function svgIcon(name, size = 16) {
+    const body = ICONS[name] || "";
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
+  }
 
   const I18N = {
     zh: {
       title: "SearchX 配置",
-      subtitle: "配置内置聚合搜索渠道与 API Key；只有已启用且配置完整的渠道才会注册到搜索聚合与 MCP。",
+      dirty: "有未保存更改",
       reset: "重置",
       save: "保存配置",
       saving: "保存中…",
       saved: "已保存，SearchX 运行时已重新加载。",
       saveFailed: "保存失败：",
       resetNote: "已恢复默认配置，点击「保存配置」后生效。",
-      enabledCount: "已启用 {n} / {total} 渠道",
       enabled: "已启用",
       disabled: "已停用",
-      apiKey: "API Key",
-      keysHint: "每行或中英文逗号分隔，可填多个 Key",
-      keysPlaceholder: "粘贴 API Key，多个 Key 换行分隔",
-      showKeys: "显示明文",
-      hideKeys: "隐藏明文",
-      keyCount: "已填 {n} 个 Key",
-      strategy: "Key 策略",
-      strategyRoundRobin: "轮询 · round_robin",
-      strategyRandom: "随机 · random",
-      strategyFailover: "故障转移 · failover",
-      baseUrl: "Base URL",
-      searchUrl: "Search URL",
-      fetchUrl: "Fetch URL",
-      model: "模型",
-      modelPlaceholder: "grok-4.20-fast",
-      grokUrlPlaceholder: "https://api.x.ai/v1 或自建兼容网关地址",
-      includeRawContent: "搜索时附带原始正文（includeRawContent）",
-      scrapeContent: "搜索时抓取正文 Markdown（scrapeContent）",
-      githubToken: "Token（可选）",
-      githubTokenPlaceholder: "ghp_…（不填则匿名访问，约 60 次/小时）",
-      showToken: "显示",
-      hideToken: "隐藏",
+      navLabel: "渠道目录",
+      detailLabel: "渠道配置",
+      toggleChannelAria: "启用 {name}",
+
+      summaryReadyLabel: "已就绪",
+      summaryEnabledLabel: "已启用",
+      summarySearchLabel: "搜索",
+      summaryFetchLabel: "抓取",
+
+      groupCore: "综合搜索与抓取",
+      groupFree: "免费与兜底",
+      groupSpecial: "专项抓取",
+
       badgeSearch: "搜索",
       badgeFetch: "抓取",
       badgeFallback: "兜底",
       badgeFullOnly: "仅 full",
-      badgeFree: "免费",
+      badgeFree: "免 Key",
       badgeGithub: "GitHub 专项",
+
+      summaryDisabled: "已停用",
+      summaryMissingKey: "缺 API Key",
+      summaryMissingBaseUrl: "缺 Base URL",
+      summaryMissingGrokBoth: "缺地址与 Key",
+      summaryAnonymous: "匿名可用",
+      summaryTokenConfigured: "Token 已配置",
+      summarySearxng: "匿名可用 · 仅 full",
+
+      keysSectionTitle: "API 密钥",
+      keysSectionSub: "多密钥自动轮询与故障冷却",
+      strategyLabel: "Key 策略",
+      strategyRoundRobin: "轮询",
+      strategyRandom: "随机",
+      strategyFailover: "故障转移",
+      addKeyPlaceholder: "输入或粘贴单个 API Key，按回车添加…",
+      addKeyAria: "添加 API 密钥",
+      addKeyBtn: "添加",
+      batchImportBtn: "批量导入",
+      keyCountTotal: "共 {n} 个密钥",
+      deleteSelected: "删除选中 ({n})",
+      selectAllAria: "全选密钥",
+      selectRowAria: "选择密钥 #{n}",
+      colKey: "API 密钥",
+      colActions: "操作",
+      revealKey: "显示明文",
+      hideKey: "隐藏明文",
+      copyKey: "复制密钥",
+      copied: "已复制",
+      deleteKey: "删除密钥",
+      keysEmpty: "暂未添加 API 密钥，可在上方输入或点击「批量导入」",
+      keysEmptyInput: "请输入或粘贴 API Key",
+      keysAllDuplicate: "未添加：密钥已存在",
+      keysAdded: "已添加 {n} 个密钥",
+      keysAddedSkipped: "已添加 {n} 个密钥（跳过 {skipped} 个重复）",
+      copyFailed: "复制失败，请手动复制",
+
+      sectionEndpoint: "端点配置",
+      sectionEndpointModel: "端点与模型配置",
+      sectionGithubToken: "访问令牌",
+      sectionOptions: "渠道专属选项",
+      baseUrl: "Base URL",
+      searchUrl: "Search URL",
+      fetchUrl: "Fetch URL",
+      model: "模型",
+      grokUrlPlaceholder: "https://api.x.ai/v1 或自建兼容网关地址",
+      restoreDefault: "恢复默认",
+      restoreDefaultTitle: "恢复默认地址：{url}",
+      searxngHint: "默认地址：{url}，留空自动使用默认值。",
+      githubTokenLabel: "Token（可选）",
+      githubTokenPlaceholder: "ghp_…（不填则匿名访问，约 60 次/小时）",
+      githubTokenHint: "留空使用匿名访问，约 60 次/小时；填写 Token 可提升限额并支持私有仓库。",
+      showToken: "显示 Token",
+      hideToken: "隐藏 Token",
+      copyToken: "复制 Token",
+      clearToken: "清空 Token",
+      optIncludeRawContent: "搜索时附带原始正文",
+      optScrapeContent: "搜索时抓取正文 Markdown",
+
+      importTitle: "批量导入密钥",
+      importSub: "每行或中英文逗号分隔，自动去重后追加到现有密钥",
+      importPlaceholder: "sk-...\nsk-...\nsk-...",
+      importSummary: "识别到 {x} 个有效密钥（新增 {y} 个，已存在跳过 {z} 个）",
+      importFileBtn: "从文件读取",
+      importCancel: "取消",
+      importConfirm: "导入 {n} 个密钥",
+      close: "关闭",
+      importFileError: "文件读取失败，请重试",
+      importFileTooLarge: "文件过大（上限 1 MB），请选择更小的密钥文件",
+      importedNotice: "已导入 {n} 个密钥（跳过 {skipped} 个重复）",
+
       warnKeys: "已启用但未填写 API Key，保存后不会注册该渠道",
       warnBaseUrl: "已启用但未填写 Base URL，保存后将使用默认地址",
       warnGrokBoth: "已启用但缺少 Base URL 与 API Key，保存后不会注册该渠道",
@@ -515,44 +1655,105 @@
     },
     en: {
       title: "SearchX Config",
-      subtitle: "Configure the built-in search channels and API keys. Only enabled channels with complete settings are registered with search aggregation and MCP.",
+      dirty: "Unsaved changes",
       reset: "Reset",
       save: "Save config",
       saving: "Saving…",
       saved: "Saved. The SearchX runtime has reloaded.",
       saveFailed: "Save failed: ",
       resetNote: "Defaults restored. Click “Save config” to apply them.",
-      enabledCount: "Enabled {n} / {total} channels",
       enabled: "Enabled",
       disabled: "Disabled",
-      apiKey: "API Key",
-      keysHint: "One per line or comma separated; multiple keys allowed",
-      keysPlaceholder: "Paste API keys, one per line",
-      showKeys: "Show keys",
-      hideKeys: "Hide keys",
-      keyCount: "{n} key(s) entered",
-      strategy: "Key strategy",
-      strategyRoundRobin: "Round robin · round_robin",
-      strategyRandom: "Random · random",
-      strategyFailover: "Failover · failover",
-      baseUrl: "Base URL",
-      searchUrl: "Search URL",
-      fetchUrl: "Fetch URL",
-      model: "Model",
-      modelPlaceholder: "grok-4.20-fast",
-      grokUrlPlaceholder: "https://api.x.ai/v1 or a compatible gateway",
-      includeRawContent: "Include raw content in results (includeRawContent)",
-      scrapeContent: "Scrape page markdown with results (scrapeContent)",
-      githubToken: "Token (optional)",
-      githubTokenPlaceholder: "ghp_… (blank uses anonymous access, ~60 req/h)",
-      showToken: "Show",
-      hideToken: "Hide",
+      navLabel: "Channels",
+      detailLabel: "Channel settings",
+      toggleChannelAria: "Enable {name}",
+
+      summaryReadyLabel: "Ready",
+      summaryEnabledLabel: "Enabled",
+      summarySearchLabel: "Search",
+      summaryFetchLabel: "Fetch",
+
+      groupCore: "Search & Fetch",
+      groupFree: "Free & Fallback",
+      groupSpecial: "Specialized Fetch",
+
       badgeSearch: "Search",
       badgeFetch: "Fetch",
       badgeFallback: "Fallback",
       badgeFullOnly: "Full only",
-      badgeFree: "Free",
+      badgeFree: "No key",
       badgeGithub: "GitHub",
+
+      summaryDisabled: "Disabled",
+      summaryMissingKey: "Missing API key",
+      summaryMissingBaseUrl: "Missing base URL",
+      summaryMissingGrokBoth: "Missing URL & key",
+      summaryAnonymous: "Anonymous access",
+      summaryTokenConfigured: "Token configured",
+      summarySearxng: "Anonymous · full only",
+
+      keysSectionTitle: "API keys",
+      keysSectionSub: "Multiple keys with rotation and cooldown",
+      strategyLabel: "Key strategy",
+      strategyRoundRobin: "Round robin",
+      strategyRandom: "Random",
+      strategyFailover: "Failover",
+      addKeyPlaceholder: "Type or paste an API key, press Enter to add…",
+      addKeyAria: "Add API key",
+      addKeyBtn: "Add",
+      batchImportBtn: "Batch import",
+      keyCountTotal: "{n} {n:key|keys} total",
+      deleteSelected: "Delete selected ({n})",
+      selectAllAria: "Select all keys",
+      selectRowAria: "Select key #{n}",
+      colKey: "API key",
+      colActions: "Actions",
+      revealKey: "Show key",
+      hideKey: "Hide key",
+      copyKey: "Copy key",
+      copied: "Copied",
+      deleteKey: "Delete key",
+      keysEmpty: "No API keys yet. Type above or use “Batch import”.",
+      keysEmptyInput: "Enter or paste an API key first",
+      keysAllDuplicate: "Not added: key already exists",
+      keysAdded: "Added {n:key|keys}",
+      keysAddedSkipped: "Added {n:key|keys} (skipped {skipped:duplicate|duplicates})",
+      copyFailed: "Copy failed — copy the key manually",
+
+      sectionEndpoint: "Endpoint",
+      sectionEndpointModel: "Endpoint & model",
+      sectionGithubToken: "Access token",
+      sectionOptions: "Channel options",
+      baseUrl: "Base URL",
+      searchUrl: "Search URL",
+      fetchUrl: "Fetch URL",
+      model: "Model",
+      grokUrlPlaceholder: "https://api.x.ai/v1 or a compatible gateway",
+      restoreDefault: "Restore default",
+      restoreDefaultTitle: "Restore default: {url}",
+      searxngHint: "Default: {url}. Leave blank to use it.",
+      githubTokenLabel: "Token (optional)",
+      githubTokenPlaceholder: "ghp_… (blank = anonymous, ~60 req/h)",
+      githubTokenHint: "Leave blank for anonymous access (~60 req/h); a token raises limits and unlocks private repositories.",
+      showToken: "Show token",
+      hideToken: "Hide token",
+      copyToken: "Copy token",
+      clearToken: "Clear token",
+      optIncludeRawContent: "Include raw content with results",
+      optScrapeContent: "Scrape page Markdown with results",
+
+      importTitle: "Batch import keys",
+      importSub: "One per line or comma separated; duplicates are skipped and new keys are appended",
+      importPlaceholder: "sk-...\nsk-...\nsk-...",
+      importSummary: "{x} valid {x:key|keys} found ({y} new, {z} duplicate skipped)",
+      importFileBtn: "Read from file",
+      importCancel: "Cancel",
+      importConfirm: "Import {n:key|keys}",
+      close: "Close",
+      importFileError: "Could not read the file, please retry",
+      importFileTooLarge: "File is too large (max 1 MB); choose a smaller key file",
+      importedNotice: "Imported {n:key|keys} (skipped {skipped:duplicate|duplicates})",
+
       warnKeys: "Enabled without an API key; the channel stays inactive after saving",
       warnBaseUrl: "Enabled without a Base URL; the default address will be used after saving",
       warnGrokBoth: "Enabled without a Base URL and API key; the channel stays inactive after saving",
@@ -560,6 +1761,12 @@
       warnGrokKey: "Enabled without an API key; the channel stays inactive after saving",
     },
   };
+
+  const GROUPS = [
+    { id: "core", titleKey: "groupCore", titleEn: "Search & Fetch", channels: ["exa", "tavily", "firecrawl", "tinyfish"] },
+    { id: "free", titleKey: "groupFree", titleEn: "Free & Fallback", channels: ["searxng", "grok"] },
+    { id: "special", titleKey: "groupSpecial", titleEn: "Specialized Fetch", channels: ["github"] },
+  ];
 
   const BADGE_KEYS = {
     search: "badgeSearch",
@@ -570,87 +1777,199 @@
     github: "badgeGithub",
   };
 
+  const BADGE_CLASS = {
+    search: "is-blue",
+    fetch: "is-green",
+    fallback: "is-amber",
+    fullOnly: "is-amber",
+    free: "",
+    github: "",
+  };
+
   const CHANNELS = [
     {
       id: "exa",
       name: "Exa",
+      icon: "exa",
       badges: ["search", "fetch"],
       desc: {
         zh: "Exa 搜索与 /contents 网页正文提取。",
-        en: "Exa search and /contents page text extraction.",
+        en: "Exa search with /contents page text extraction.",
       },
+      note: {
+        zh: "默认参与 search 与 fetch 聚合；密钥故障后进入冷却并自动切换。",
+        en: "Included in search and fetch aggregation; failed keys cool down and rotate automatically.",
+      },
+      endpointTitleKey: "sectionEndpoint",
+      endpoints: [
+        { key: "baseUrl", labelKey: "baseUrl", placeholder: DEFAULT_URLS.exa, defaultUrl: DEFAULT_URLS.exa },
+      ],
     },
     {
       id: "tavily",
       name: "Tavily",
+      icon: "tavily",
       badges: ["search", "fetch"],
       desc: {
         zh: "Tavily 搜索与 /extract 网页正文提取。",
-        en: "Tavily search and /extract page text extraction.",
+        en: "Tavily search with /extract page text extraction.",
       },
+      note: {
+        zh: "默认参与 search 与 fetch 聚合；开启 includeRawContent 会增加响应体积。",
+        en: "Included in search and fetch aggregation; includeRawContent increases response size.",
+      },
+      endpointTitleKey: "sectionEndpoint",
+      endpoints: [
+        { key: "baseUrl", labelKey: "baseUrl", placeholder: DEFAULT_URLS.tavily, defaultUrl: DEFAULT_URLS.tavily },
+      ],
+      option: { key: "includeRawContent", labelKey: "optIncludeRawContent", code: "includeRawContent" },
     },
     {
       id: "firecrawl",
       name: "Firecrawl",
+      icon: "firecrawl",
       badges: ["search", "fetch"],
       desc: {
         zh: "Firecrawl v2 搜索与 /v2/scrape 正文提取；403 不会停用 Key。",
-        en: "Firecrawl v2 search and /v2/scrape extraction; a 403 never disables the key.",
+        en: "Firecrawl v2 search and /v2/scrape extraction; a 403 never disables a key.",
       },
+      note: {
+        zh: "默认参与 search 与 fetch 聚合；403 响应不会停用密钥。",
+        en: "Included in search and fetch aggregation; HTTP 403 never disables a key.",
+      },
+      endpointTitleKey: "sectionEndpoint",
+      endpoints: [
+        { key: "baseUrl", labelKey: "baseUrl", placeholder: DEFAULT_URLS.firecrawl, defaultUrl: DEFAULT_URLS.firecrawl },
+      ],
+      option: { key: "scrapeContent", labelKey: "optScrapeContent", code: "scrapeContent" },
     },
     {
       id: "tinyfish",
       name: "TinyFish",
+      icon: "tinyfish",
       badges: ["search", "fetch"],
       desc: {
         zh: "TinyFish Search 与 Fetch API。",
         en: "TinyFish Search and Fetch APIs.",
       },
+      note: {
+        zh: "默认参与 search 与 fetch 聚合；Search 与 Fetch 使用独立端点。",
+        en: "Included in search and fetch aggregation; Search and Fetch use separate endpoints.",
+      },
+      endpointTitleKey: "sectionEndpoint",
+      endpointLayout: "cols-2",
+      endpoints: [
+        { key: "searchUrl", labelKey: "searchUrl", placeholder: DEFAULT_URLS.tinyfishSearch, defaultUrl: DEFAULT_URLS.tinyfishSearch },
+        { key: "fetchUrl", labelKey: "fetchUrl", placeholder: DEFAULT_URLS.tinyfishFetch, defaultUrl: DEFAULT_URLS.tinyfishFetch },
+      ],
     },
     {
       id: "searxng",
       name: "SearXNG",
+      icon: "searxng",
       badges: ["search", "fullOnly", "free"],
       desc: {
         zh: "自建 SearXNG JSON API，无需 API Key，默认仅参与 full 模式。",
-        en: "Self-hosted SearXNG JSON API without a key; defaults to full mode only.",
+        en: "Self-hosted SearXNG JSON API without a key; full mode only by default.",
       },
+      note: {
+        zh: "默认仅参与 full 模式；无需 API Key，地址留空时使用本地默认端口。",
+        en: "Full mode only by default; no API key, blank URL falls back to the local default.",
+      },
+      endpointTitleKey: "sectionEndpoint",
+      endpointHintKey: "searxngHint",
+      endpoints: [
+        { key: "baseUrl", labelKey: "baseUrl", placeholder: DEFAULT_URLS.searxng, defaultUrl: DEFAULT_URLS.searxng },
+      ],
     },
     {
       id: "grok",
       name: "Grok",
+      icon: "grok",
       badges: ["search", "fallback"],
       desc: {
         zh: "OpenAI Responses 兼容端点 + web_search 工具，默认作为兜底搜索源。",
-        en: "OpenAI Responses compatible endpoint with web_search; defaults to fallback-only.",
+        en: "OpenAI Responses compatible endpoint with web_search; fallback source by default.",
       },
+      note: {
+        zh: "默认作为兜底搜索源；仅在主搜索渠道不可用时参与聚合。",
+        en: "Fallback search source by default; used only when primary channels are unavailable.",
+      },
+      endpointTitleKey: "sectionEndpointModel",
+      endpointLayout: "cols-grok",
+      endpoints: [
+        { key: "baseUrl", labelKey: "baseUrl", placeholderKey: "grokUrlPlaceholder" },
+        { key: "model", labelKey: "model", placeholder: DEFAULT_MODEL },
+      ],
     },
     {
       id: "github",
       name: "GitHub",
+      icon: "github",
       badges: ["fetch", "github", "free"],
       desc: {
-        zh: "专项抓取 GitHub issue / PR / release 链接并合并评论；非此类链接自动跳过。Token 可选。",
-        en: "Reads GitHub issue / PR / release links with merged comments; other URLs are skipped. Token optional.",
+        zh: "专项抓取 GitHub issue / PR / release 链接并合并评论；其他链接自动跳过，Token 可选。",
+        en: "Extracts GitHub issue / PR / release links with comments; other URLs are skipped. Token optional.",
+      },
+      note: {
+        zh: "仅处理 GitHub issue / PR / release 链接，其他链接自动跳过；匿名访问约 60 次/小时。",
+        en: "Handles GitHub issue / PR / release links only; anonymous access is ~60 req/h.",
       },
     },
   ];
 
+  const CHANNEL_BY_ID = {};
+  for (const meta of CHANNELS) CHANNEL_BY_ID[meta.id] = meta;
+
   const state = {
     lang: "zh",
     saving: false,
+    initialized: false,
+    modalOpen: false,
+    selected: "exa",
     channels: {},
+    savedSnapshot: "",
+    feedback: null,
+    checkedKeys: new Set(),
+    revealedKeys: new Set(),
   };
 
-  const elements = {
-    title: document.getElementById("page-title"),
-    subtitle: document.getElementById("page-subtitle"),
-    enabledCount: document.getElementById("enabled-count"),
-    resetBtn: document.getElementById("reset-btn"),
-    saveBtn: document.getElementById("save-btn"),
-    feedback: document.getElementById("feedback"),
-    channels: document.getElementById("channels"),
+  const modalState = {
+    channelId: null,
+    lastFocus: null,
+    session: 0,
   };
+
+  const el = {
+    summaryDot: document.getElementById("summary-dot"),
+    summaryReady: document.getElementById("summary-ready"),
+    summaryEnabled: document.getElementById("summary-enabled"),
+    summarySearch: document.getElementById("summary-search"),
+    summaryFetch: document.getElementById("summary-fetch"),
+    dirtyFlag: document.getElementById("dirty-flag"),
+    dirtyText: document.getElementById("dirty-text"),
+    feedback: document.getElementById("feedback"),
+    resetBtn: document.getElementById("reset-btn"),
+    resetLabel: document.getElementById("reset-label"),
+    saveBtn: document.getElementById("save-btn"),
+    saveLabel: document.getElementById("save-label"),
+    nav: document.getElementById("channel-nav"),
+    detail: document.getElementById("detail-panel"),
+    importModal: document.getElementById("import-modal"),
+    importTitle: document.getElementById("import-title"),
+    importChannelPill: document.getElementById("import-channel-pill"),
+    importSub: document.getElementById("import-sub"),
+    importClose: document.getElementById("import-close"),
+    importTextarea: document.getElementById("import-textarea"),
+    importSummary: document.getElementById("import-summary"),
+    importFileBtn: document.getElementById("import-file-btn"),
+    importFileLabel: document.getElementById("import-file-label"),
+    importFile: document.getElementById("import-file"),
+    importCancel: document.getElementById("import-cancel"),
+    importConfirm: document.getElementById("import-confirm"),
+  };
+
+  // ---- helpers ---------------------------------------------------------------
 
   function normalizeLang(value) {
     return String(value || "").toLowerCase().startsWith("zh") ? "zh" : "en";
@@ -668,21 +1987,77 @@
   }
 
   function format(template, values) {
-    let text = template;
-    for (const [name, value] of Object.entries(values)) {
+    let text = String(template);
+    for (const [name, value] of Object.entries(values || {})) {
+      const pluralPattern = new RegExp(`\\{${name}:([^|}]+)\\|([^}]+)\\}`, "g");
+      text = text.replace(pluralPattern, (_, one, many) => (Number(value) === 1 ? one : many));
       text = text.replaceAll(`{${name}}`, String(value));
     }
     return text;
   }
 
-  function parseKeyText(text) {
+  function getMeta(channelId) {
+    return CHANNEL_BY_ID[channelId] || CHANNELS[0];
+  }
+
+  function extractKeys(rawText) {
     const keys = [];
-    for (const part of String(text || "").split(KEY_SPLIT_RE)) {
-      const key = part.trim();
-      if (key && !keys.includes(key)) keys.push(key);
+    const seen = new Set();
+    const pushKey = (value) => {
+      const token = String(value).trim().replace(/^["']|["']$/g, "").trim();
+      if (!token || seen.has(token)) return;
+      seen.add(token);
+      keys.push(token);
+    };
+    const lines = String(rawText || "").split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      for (const part of line.split(/[,，]+/)) {
+        const token = part.trim();
+        if (!token) continue;
+        const assignment = token.match(/^(?:export\s+)?[A-Z][A-Z0-9_]*\s*=(.*)$/);
+        pushKey(assignment ? assignment[1] : token);
+      }
     }
     return keys;
   }
+
+  function maskKey(key) {
+    const text = String(key);
+    if (text.length > 10) return `${text.slice(0, 4)}••••${text.slice(-4)}`;
+    if (text.length >= 5) return `${text.slice(0, 2)}••••${text.slice(-2)}`;
+    return "••••";
+  }
+
+  function strategyLabel(strategy) {
+    if (strategy === "random") return tr("strategyRandom");
+    if (strategy === "failover") return tr("strategyFailover");
+    return tr("strategyRoundRobin");
+  }
+
+  async function copyText(text) {
+    if (!text) return false;
+    try {
+      if (window.magpie && typeof window.magpie.copy === "function") {
+        await window.magpie.copy(text);
+        return true;
+      }
+    } catch {
+      /* fall through to the Web Clipboard API */
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* clipboard unavailable */
+    }
+    return false;
+  }
+
+  // ---- data model ------------------------------------------------------------
 
   function loadState(raw) {
     const channels =
@@ -693,14 +2068,22 @@
       channels[id] && typeof channels[id] === "object" ? channels[id] : {};
     const bool = (value, fallback) => (typeof value === "boolean" ? value : fallback);
     const text = (value) => (typeof value === "string" ? value : "");
-    const keysText = (value) =>
-      Array.isArray(value)
-        ? value
-            .filter((item) => typeof item === "string")
-            .map((item) => item.trim())
-            .filter(Boolean)
-            .join("\n")
-        : "";
+    const keysList = (value) => {
+      const list = [];
+      const seen = new Set();
+      if (!Array.isArray(value)) return list;
+      for (const item of value) {
+        if (typeof item !== "string") continue;
+        for (const part of item.split(/[,\n\r，]+/)) {
+          const key = part.trim();
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            list.push(key);
+          }
+        }
+      }
+      return list;
+    };
     const strategy = (value) => (STRATEGIES.includes(value) ? value : "round_robin");
 
     const exa = pick("exa");
@@ -715,33 +2098,29 @@
       exa: {
         enabled: bool(exa.enabled, false),
         baseUrl: text(exa.baseUrl),
-        keysText: keysText(exa.keys),
+        keys: keysList(exa.keys),
         strategy: strategy(exa.strategy),
-        keysVisible: false,
       },
       tavily: {
         enabled: bool(tavily.enabled, false),
         baseUrl: text(tavily.baseUrl),
-        keysText: keysText(tavily.keys),
+        keys: keysList(tavily.keys),
         strategy: strategy(tavily.strategy),
         includeRawContent: bool(tavily.includeRawContent, false),
-        keysVisible: false,
       },
       firecrawl: {
         enabled: bool(firecrawl.enabled, false),
         baseUrl: text(firecrawl.baseUrl),
-        keysText: keysText(firecrawl.keys),
+        keys: keysList(firecrawl.keys),
         strategy: strategy(firecrawl.strategy),
         scrapeContent: bool(firecrawl.scrapeContent, true),
-        keysVisible: false,
       },
       tinyfish: {
         enabled: bool(tinyfish.enabled, false),
         searchUrl: text(tinyfish.searchUrl),
         fetchUrl: text(tinyfish.fetchUrl),
-        keysText: keysText(tinyfish.keys),
+        keys: keysList(tinyfish.keys),
         strategy: strategy(tinyfish.strategy),
-        keysVisible: false,
       },
       searxng: {
         enabled: bool(searxng.enabled, false),
@@ -751,9 +2130,8 @@
         enabled: bool(grok.enabled, false),
         baseUrl: text(grok.baseUrl),
         model: text(grok.model).trim() || DEFAULT_MODEL,
-        keysText: keysText(grok.keys),
+        keys: keysList(grok.keys),
         strategy: strategy(grok.strategy),
-        keysVisible: false,
       },
       github: {
         enabled: bool(github.enabled, true),
@@ -761,30 +2139,41 @@
         tokenVisible: false,
       },
     };
+
+    state.checkedKeys = new Set();
+    state.revealedKeys = new Set();
   }
 
   function buildPayload() {
     const ch = state.channels;
     const url = (value, fallback) => value.trim() || fallback;
+    const keys = (list) => {
+      const result = [];
+      for (const raw of list) {
+        const key = String(raw).trim();
+        if (key && !result.includes(key)) result.push(key);
+      }
+      return result;
+    };
     return {
       channels: {
         exa: {
           enabled: Boolean(ch.exa.enabled),
           baseUrl: url(ch.exa.baseUrl, DEFAULT_URLS.exa),
-          keys: parseKeyText(ch.exa.keysText),
+          keys: keys(ch.exa.keys),
           strategy: ch.exa.strategy,
         },
         tavily: {
           enabled: Boolean(ch.tavily.enabled),
           baseUrl: url(ch.tavily.baseUrl, DEFAULT_URLS.tavily),
-          keys: parseKeyText(ch.tavily.keysText),
+          keys: keys(ch.tavily.keys),
           strategy: ch.tavily.strategy,
           includeRawContent: Boolean(ch.tavily.includeRawContent),
         },
         firecrawl: {
           enabled: Boolean(ch.firecrawl.enabled),
           baseUrl: url(ch.firecrawl.baseUrl, DEFAULT_URLS.firecrawl),
-          keys: parseKeyText(ch.firecrawl.keysText),
+          keys: keys(ch.firecrawl.keys),
           strategy: ch.firecrawl.strategy,
           scrapeContent: Boolean(ch.firecrawl.scrapeContent),
         },
@@ -792,7 +2181,7 @@
           enabled: Boolean(ch.tinyfish.enabled),
           searchUrl: url(ch.tinyfish.searchUrl, DEFAULT_URLS.tinyfishSearch),
           fetchUrl: url(ch.tinyfish.fetchUrl, DEFAULT_URLS.tinyfishFetch),
-          keys: parseKeyText(ch.tinyfish.keysText),
+          keys: keys(ch.tinyfish.keys),
           strategy: ch.tinyfish.strategy,
         },
         searxng: {
@@ -803,7 +2192,7 @@
           enabled: Boolean(ch.grok.enabled),
           baseUrl: ch.grok.baseUrl.trim(),
           model: ch.grok.model.trim() || DEFAULT_MODEL,
-          keys: parseKeyText(ch.grok.keysText),
+          keys: keys(ch.grok.keys),
           strategy: ch.grok.strategy,
         },
         github: {
@@ -814,325 +2203,13 @@
     };
   }
 
-  function setFeedback(text, kind) {
-    elements.feedback.textContent = text || "";
-    elements.feedback.dataset.kind = kind || "muted";
-  }
-
-  function onEdited() {
-    if (elements.feedback.textContent) setFeedback("", "muted");
-  }
-
-  function applyToolbarState() {
-    elements.resetBtn.disabled = state.saving;
-    elements.saveBtn.disabled = state.saving;
-    elements.saveBtn.textContent = state.saving ? tr("saving") : tr("save");
-    elements.resetBtn.textContent = tr("reset");
-  }
-
-  function applyStaticText() {
-    document.documentElement.lang = state.lang;
-    document.title = tr("title");
-    elements.title.textContent = tr("title");
-    elements.subtitle.textContent = tr("subtitle");
-    applyToolbarState();
-  }
-
-  // ---- field builders --------------------------------------------------------
-
-  function fieldRow(labelText, control, options = {}) {
-    const row = document.createElement("div");
-    row.className = "field";
-    const labelCell = document.createElement("div");
-    labelCell.className = "field-label";
-    if (labelText) {
-      const label = document.createElement("label");
-      label.className = "label";
-      if (options.htmlFor) label.htmlFor = options.htmlFor;
-      label.textContent = labelText;
-      labelCell.appendChild(label);
-    }
-    if (options.hint) {
-      const hint = document.createElement("span");
-      hint.className = "hint";
-      hint.textContent = options.hint;
-      labelCell.appendChild(hint);
-    }
-    const controlCell = document.createElement("div");
-    controlCell.className = "field-control";
-    controlCell.appendChild(control);
-    if (options.foot) controlCell.appendChild(options.foot);
-    row.append(labelCell, controlCell);
-    return row;
-  }
-
-  function renderSwitch(meta, channelState) {
-    const label = document.createElement("label");
-    label.className = "switch";
-    const input = document.createElement("input");
-    input.type = "checkbox";
-    input.checked = Boolean(channelState.enabled);
-    input.dataset.toggle = meta.id;
-    input.setAttribute("aria-label", `${meta.name} ${tr("enabled")}`);
-    const track = document.createElement("span");
-    track.className = "switch-track";
-    track.setAttribute("aria-hidden", "true");
-    const thumb = document.createElement("span");
-    thumb.className = "switch-thumb";
-    track.appendChild(thumb);
-    const text = document.createElement("span");
-    text.className = "switch-text";
-    text.textContent = channelState.enabled ? tr("enabled") : tr("disabled");
-    input.addEventListener("change", () => {
-      channelState.enabled = input.checked;
-      text.textContent = input.checked ? tr("enabled") : tr("disabled");
-      onEdited();
-      updateDerivedUi();
-    });
-    label.append(input, track, text);
-    return label;
-  }
-
-  function renderKeysField(meta, channelState) {
-    const inputId = `${meta.id}-keys`;
-    const textarea = document.createElement("textarea");
-    textarea.id = inputId;
-    textarea.className = "input code keys" + (channelState.keysVisible ? "" : " masked");
-    textarea.rows = 2;
-    textarea.spellcheck = false;
-    textarea.autocomplete = "off";
-    textarea.autocapitalize = "off";
-    textarea.placeholder = tr("keysPlaceholder");
-    textarea.value = channelState.keysText;
-    textarea.addEventListener("input", () => {
-      channelState.keysText = textarea.value;
-      onEdited();
-      updateDerivedUi();
-    });
-
-    const foot = document.createElement("div");
-    foot.className = "field-foot";
-    const count = document.createElement("span");
-    count.className = "key-count";
-    count.dataset.keyCount = meta.id;
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "text-btn";
-    toggle.dataset.toggleKeys = meta.id;
-    toggle.setAttribute("aria-pressed", String(Boolean(channelState.keysVisible)));
-    toggle.textContent = channelState.keysVisible ? tr("hideKeys") : tr("showKeys");
-    toggle.addEventListener("click", () => {
-      channelState.keysVisible = !channelState.keysVisible;
-      textarea.classList.toggle("masked", !channelState.keysVisible);
-      toggle.setAttribute("aria-pressed", String(channelState.keysVisible));
-      toggle.textContent = channelState.keysVisible ? tr("hideKeys") : tr("showKeys");
-    });
-    foot.append(count, toggle);
-
-    return fieldRow(tr("apiKey"), textarea, {
-      htmlFor: inputId,
-      hint: tr("keysHint"),
-      foot,
-    });
-  }
-
-  function renderStrategyField(meta, channelState) {
-    const select = document.createElement("select");
-    select.id = `${meta.id}-strategy`;
-    select.className = "input select";
-    for (const [value, key] of [
-      ["round_robin", "strategyRoundRobin"],
-      ["random", "strategyRandom"],
-      ["failover", "strategyFailover"],
-    ]) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = tr(key);
-      if (channelState.strategy === value) option.selected = true;
-      select.appendChild(option);
-    }
-    select.addEventListener("change", () => {
-      channelState.strategy = select.value;
-      onEdited();
-    });
-    return fieldRow(tr("strategy"), select, { htmlFor: select.id });
-  }
-
-  function renderUrlField(meta, channelState, stateField, labelText, placeholder) {
-    const input = document.createElement("input");
-    input.type = "url";
-    input.id = `${meta.id}-${stateField}`;
-    input.className = "input";
-    input.spellcheck = false;
-    input.autocomplete = "off";
-    input.placeholder = placeholder;
-    input.value = channelState[stateField] || "";
-    input.addEventListener("input", () => {
-      channelState[stateField] = input.value;
-      onEdited();
-      updateDerivedUi();
-    });
-    return fieldRow(labelText, input, { htmlFor: input.id });
-  }
-
-  function renderTextField(meta, channelState, stateField, labelText, placeholder) {
-    const input = document.createElement("input");
-    input.type = "text";
-    input.id = `${meta.id}-${stateField}`;
-    input.className = "input code";
-    input.spellcheck = false;
-    input.autocomplete = "off";
-    input.placeholder = placeholder;
-    input.value = channelState[stateField] || "";
-    input.addEventListener("input", () => {
-      channelState[stateField] = input.value;
-      onEdited();
-    });
-    return fieldRow(labelText, input, { htmlFor: input.id });
-  }
-
-  function renderCheckboxField(meta, channelState, stateField, labelText) {
-    const label = document.createElement("label");
-    label.className = "check";
-    const input = document.createElement("input");
-    input.type = "checkbox";
-    input.id = `${meta.id}-${stateField}`;
-    input.checked = Boolean(channelState[stateField]);
-    input.addEventListener("change", () => {
-      channelState[stateField] = input.checked;
-      onEdited();
-    });
-    const text = document.createElement("span");
-    text.textContent = labelText;
-    label.append(input, text);
-    return fieldRow("", label);
-  }
-
-  function renderTokenField(meta, channelState) {
-    const input = document.createElement("input");
-    input.type = channelState.tokenVisible ? "text" : "password";
-    input.id = `${meta.id}-token`;
-    input.className = "input code";
-    input.spellcheck = false;
-    input.autocomplete = "off";
-    input.placeholder = tr("githubTokenPlaceholder");
-    input.value = channelState.token;
-    input.addEventListener("input", () => {
-      channelState.token = input.value;
-      onEdited();
-    });
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "text-btn";
-    toggle.setAttribute("aria-pressed", String(Boolean(channelState.tokenVisible)));
-    toggle.textContent = channelState.tokenVisible ? tr("hideToken") : tr("showToken");
-    toggle.addEventListener("click", () => {
-      channelState.tokenVisible = !channelState.tokenVisible;
-      input.type = channelState.tokenVisible ? "text" : "password";
-      toggle.setAttribute("aria-pressed", String(channelState.tokenVisible));
-      toggle.textContent = channelState.tokenVisible ? tr("hideToken") : tr("showToken");
-    });
-    const wrapper = document.createElement("div");
-    wrapper.className = "inline-control";
-    wrapper.append(input, toggle);
-    return fieldRow(tr("githubToken"), wrapper, { htmlFor: input.id });
-  }
-
-  function renderChannel(meta) {
-    const channelState = state.channels[meta.id];
-    const section = document.createElement("section");
-    section.className = "channel";
-    section.dataset.channel = meta.id;
-
-    const head = document.createElement("div");
-    head.className = "channel-head";
-    const titleRow = document.createElement("div");
-    titleRow.className = "channel-title";
-    const heading = document.createElement("h2");
-    heading.textContent = meta.name;
-    titleRow.appendChild(heading);
-    for (const badge of meta.badges) {
-      const pill = document.createElement("span");
-      pill.className = "badge";
-      pill.textContent = tr(BADGE_KEYS[badge]);
-      titleRow.appendChild(pill);
-    }
-    const warn = document.createElement("span");
-    warn.className = "channel-warn";
-    warn.dataset.warn = meta.id;
-    warn.hidden = true;
-    titleRow.appendChild(warn);
-    head.append(titleRow, renderSwitch(meta, channelState));
-    section.appendChild(head);
-
-    const description = document.createElement("p");
-    description.className = "channel-desc";
-    description.textContent = meta.desc[state.lang] || meta.desc.zh;
-    section.appendChild(description);
-
-    const body = document.createElement("div");
-    body.className = "channel-body";
-
-    switch (meta.id) {
-      case "exa":
-        body.append(
-          renderKeysField(meta, channelState),
-          renderStrategyField(meta, channelState),
-          renderUrlField(meta, channelState, "baseUrl", tr("baseUrl"), DEFAULT_URLS.exa),
-        );
-        break;
-      case "tavily":
-        body.append(
-          renderKeysField(meta, channelState),
-          renderStrategyField(meta, channelState),
-          renderUrlField(meta, channelState, "baseUrl", tr("baseUrl"), DEFAULT_URLS.tavily),
-          renderCheckboxField(meta, channelState, "includeRawContent", tr("includeRawContent")),
-        );
-        break;
-      case "firecrawl":
-        body.append(
-          renderKeysField(meta, channelState),
-          renderStrategyField(meta, channelState),
-          renderUrlField(meta, channelState, "baseUrl", tr("baseUrl"), DEFAULT_URLS.firecrawl),
-          renderCheckboxField(meta, channelState, "scrapeContent", tr("scrapeContent")),
-        );
-        break;
-      case "tinyfish":
-        body.append(
-          renderKeysField(meta, channelState),
-          renderStrategyField(meta, channelState),
-          renderUrlField(meta, channelState, "searchUrl", tr("searchUrl"), DEFAULT_URLS.tinyfishSearch),
-          renderUrlField(meta, channelState, "fetchUrl", tr("fetchUrl"), DEFAULT_URLS.tinyfishFetch),
-        );
-        break;
-      case "searxng":
-        body.append(
-          renderUrlField(meta, channelState, "baseUrl", tr("baseUrl"), DEFAULT_URLS.searxng),
-        );
-        break;
-      case "grok":
-        body.append(
-          renderUrlField(meta, channelState, "baseUrl", tr("baseUrl"), tr("grokUrlPlaceholder")),
-          renderTextField(meta, channelState, "model", tr("model"), tr("modelPlaceholder")),
-          renderKeysField(meta, channelState),
-          renderStrategyField(meta, channelState),
-        );
-        break;
-      case "github":
-        body.append(renderTokenField(meta, channelState));
-        break;
-      default:
-        break;
-    }
-
-    section.appendChild(body);
-    return section;
+  function isDirty() {
+    return JSON.stringify(buildPayload()) !== state.savedSnapshot;
   }
 
   function channelWarning(meta, channelState) {
     if (!channelState.enabled) return "";
-    const keyed = ["exa", "tavily", "firecrawl", "tinyfish", "grok"].includes(meta.id);
-    const keyCount = keyed ? parseKeyText(channelState.keysText).length : 0;
+    const keyCount = KEY_CHANNELS.has(meta.id) ? channelState.keys.length : 0;
     if (meta.id === "grok") {
       const missingUrl = !channelState.baseUrl.trim();
       const missingKey = keyCount === 0;
@@ -1141,51 +2218,1091 @@
       if (missingKey) return tr("warnGrokKey");
       return "";
     }
-    if (keyed && keyCount === 0) return tr("warnKeys");
+    if (KEY_CHANNELS.has(meta.id) && keyCount === 0) return tr("warnKeys");
     if (meta.id === "searxng" && !channelState.baseUrl.trim()) return tr("warnBaseUrl");
     return "";
   }
 
+  function rowSummary(meta, channelState, warning) {
+    if (!channelState.enabled) return tr("summaryDisabled");
+    if (warning) {
+      if (meta.id === "searxng") return tr("summaryMissingBaseUrl");
+      if (meta.id === "grok") {
+        const missingUrl = !channelState.baseUrl.trim();
+        const missingKey = channelState.keys.length === 0;
+        if (missingUrl && missingKey) return tr("summaryMissingGrokBoth");
+        if (missingUrl) return tr("summaryMissingBaseUrl");
+        return tr("summaryMissingKey");
+      }
+      return tr("summaryMissingKey");
+    }
+    if (meta.id === "github") {
+      return channelState.token.trim() ? tr("summaryTokenConfigured") : tr("summaryAnonymous");
+    }
+    if (meta.id === "searxng") return tr("summarySearxng");
+    const keyCount = channelState.keys.length;
+    return `${keyCount} ${keyCount === 1 ? "Key" : "Keys"} · ${strategyLabel(channelState.strategy)}`;
+  }
+
+  // ---- feedback / toolbar ----------------------------------------------------
+
+  const FEEDBACK_ICON = { ok: "check", error: "alert", warn: "alert", muted: "info" };
+
+  function paintFeedback() {
+    const fb = state.feedback;
+    el.feedback.textContent = "";
+    el.feedback.dataset.kind = fb ? fb.kind : "muted";
+    if (!fb) {
+      el.feedback.removeAttribute("title");
+      return;
+    }
+    const text = fb.key ? format(tr(fb.key), fb.values || {}) : fb.rawText || "";
+    const icon = document.createElement("span");
+    icon.className = "feedback-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = svgIcon(FEEDBACK_ICON[fb.kind] || "info", 14);
+    const label = document.createElement("span");
+    label.className = "feedback-text";
+    label.textContent = text;
+    el.feedback.append(icon, label);
+    el.feedback.title = text;
+  }
+
+  function showFeedback(kind, key, values) {
+    state.feedback = { kind, key, values: values || null };
+    paintFeedback();
+  }
+
+  function clearFeedback() {
+    if (!state.feedback) return;
+    state.feedback = null;
+    paintFeedback();
+  }
+
+  function applyToolbarState() {
+    el.resetBtn.disabled = state.saving;
+    el.saveBtn.disabled = state.saving;
+    el.resetLabel.textContent = tr("reset");
+    el.saveLabel.textContent = state.saving ? tr("saving") : tr("save");
+  }
+
+  function applyStaticText() {
+    document.documentElement.lang = state.lang;
+    document.title = tr("title");
+    el.dirtyText.textContent = tr("dirty");
+    el.nav.setAttribute("aria-label", tr("navLabel"));
+    el.detail.setAttribute("aria-label", tr("detailLabel"));
+    el.importTitle.textContent = tr("importTitle");
+    el.importSub.textContent = tr("importSub");
+    el.importTextarea.placeholder = tr("importPlaceholder");
+    el.importTextarea.setAttribute("aria-label", tr("importTitle"));
+    el.importFileLabel.textContent = tr("importFileBtn");
+    el.importCancel.textContent = tr("importCancel");
+    el.importClose.setAttribute("aria-label", tr("close"));
+    el.importClose.title = tr("close");
+    applyToolbarState();
+  }
+
+  // ---- derived UI ------------------------------------------------------------
+
+  function setSummaryItem(element, label, value, suffix) {
+    element.textContent = "";
+    const labelEl = document.createElement("span");
+    labelEl.className = "summary-label";
+    labelEl.textContent = label;
+    const numEl = document.createElement("span");
+    numEl.className = "summary-num";
+    numEl.textContent = String(value);
+    element.append(labelEl, numEl);
+    if (suffix) {
+      const suffixEl = document.createElement("span");
+      suffixEl.className = "summary-suffix";
+      suffixEl.textContent = suffix;
+      element.appendChild(suffixEl);
+    }
+  }
+
   function updateDerivedUi() {
     let enabledCount = 0;
+    let readyCount = 0;
+    let readySearch = 0;
+    let readyFetch = 0;
+
     for (const meta of CHANNELS) {
       const channelState = state.channels[meta.id];
+      if (!channelState) continue;
+      const warning = channelWarning(meta, channelState);
+      const ready = channelState.enabled && !warning;
       if (channelState.enabled) enabledCount += 1;
-
-      if (channelState.keysText !== undefined) {
-        const count = parseKeyText(channelState.keysText).length;
-        const badge = elements.channels.querySelector(`[data-key-count="${meta.id}"]`);
-        if (badge) badge.textContent = format(tr("keyCount"), { n: count });
+      if (ready) {
+        readyCount += 1;
+        if (meta.badges.includes("search")) readySearch += 1;
+        if (meta.badges.includes("fetch")) readyFetch += 1;
       }
 
-      const warn = elements.channels.querySelector(`[data-warn="${meta.id}"]`);
-      if (warn) {
-        const message = channelWarning(meta, channelState);
-        warn.textContent = message;
-        warn.hidden = !message;
+      const summaryEl = el.nav.querySelector(`[data-row-summary="${meta.id}"]`);
+      if (summaryEl) summaryEl.textContent = rowSummary(meta, channelState, warning);
+
+      const dotEl = el.nav.querySelector(`[data-row-dot="${meta.id}"]`);
+      if (dotEl) {
+        dotEl.classList.toggle("is-ready", ready);
+        dotEl.classList.toggle("is-warn", channelState.enabled && !ready);
+        dotEl.classList.toggle("is-off", !channelState.enabled);
+      }
+
+      for (const input of document.querySelectorAll(`[data-toggle="${meta.id}"]`)) {
+        const checked = Boolean(channelState.enabled);
+        if (input.checked !== checked) input.checked = checked;
+      }
+      for (const textEl of document.querySelectorAll(`[data-switch-text="${meta.id}"]`)) {
+        textEl.textContent = channelState.enabled ? tr("enabled") : tr("disabled");
       }
     }
-    elements.enabledCount.textContent = format(tr("enabledCount"), {
-      n: enabledCount,
-      total: CHANNELS.length,
-    });
+
+    el.summaryDot.classList.toggle("is-ready", readyCount > 0);
+    setSummaryItem(
+      el.summaryReady,
+      tr("summaryReadyLabel"),
+      readyCount,
+      ` / ${CHANNELS.length}`
+    );
+    setSummaryItem(el.summaryEnabled, tr("summaryEnabledLabel"), enabledCount);
+    setSummaryItem(el.summarySearch, tr("summarySearchLabel"), readySearch);
+    setSummaryItem(el.summaryFetch, tr("summaryFetchLabel"), readyFetch);
+
+    const detailWarn = document.getElementById("detail-warn");
+    if (detailWarn) {
+      const meta = getMeta(state.selected);
+      const channelState = state.channels[state.selected];
+      const message = channelState ? channelWarning(meta, channelState) : "";
+      detailWarn.hidden = !message;
+      detailWarn.textContent = "";
+      if (message) {
+        const icon = document.createElement("span");
+        icon.className = "notice-icon";
+        icon.setAttribute("aria-hidden", "true");
+        icon.innerHTML = svgIcon("alert", 14);
+        const text = document.createElement("span");
+        text.textContent = message;
+        detailWarn.append(icon, text);
+      }
+    }
+
+    el.dirtyFlag.hidden = !isDirty();
   }
+
+  function onEdited() {
+    clearFeedback();
+    updateDerivedUi();
+  }
+
+  // ---- switches --------------------------------------------------------------
+
+  function createSwitch(options) {
+    const label = document.createElement("label");
+    label.className = "switch" + (options.className ? ` ${options.className}` : "");
+
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = Boolean(options.checked);
+    if (options.ariaLabel) input.setAttribute("aria-label", options.ariaLabel);
+    if (options.dataset) {
+      for (const [key, value] of Object.entries(options.dataset)) input.dataset[key] = value;
+    }
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("change", () => options.onChange(input.checked));
+
+    const track = document.createElement("span");
+    track.className = "switch-track";
+    track.setAttribute("aria-hidden", "true");
+    const thumb = document.createElement("span");
+    thumb.className = "switch-thumb";
+    track.appendChild(thumb);
+    label.append(input, track);
+
+    if (options.text) {
+      const text = document.createElement("span");
+      text.className = "switch-text";
+      text.textContent = options.text;
+      if (options.textDataset) {
+        for (const [key, value] of Object.entries(options.textDataset)) text.dataset[key] = value;
+      }
+      label.appendChild(text);
+    }
+
+    label.addEventListener("click", (event) => event.stopPropagation());
+    return label;
+  }
+
+  function setChannelEnabled(channelId, enabled) {
+    const channelState = state.channels[channelId];
+    if (!channelState || Boolean(channelState.enabled) === Boolean(enabled)) return;
+    channelState.enabled = Boolean(enabled);
+    onEdited();
+  }
+
+  // ---- sidebar ---------------------------------------------------------------
+
+  function renderSidebar() {
+    el.nav.textContent = "";
+    for (const group of GROUPS) {
+      const groupEl = document.createElement("div");
+      groupEl.className = "nav-group";
+
+      const title = document.createElement("div");
+      title.className = "group-title";
+      const main = document.createElement("span");
+      main.textContent = tr(group.titleKey);
+      title.appendChild(main);
+      if (state.lang === "zh") {
+        const en = document.createElement("span");
+        en.className = "group-title-en";
+        en.textContent = group.titleEn;
+        title.appendChild(en);
+      }
+
+      const rows = document.createElement("div");
+      rows.className = "group-rows";
+      for (const channelId of group.channels) {
+        rows.appendChild(renderChannelRow(getMeta(channelId)));
+      }
+
+      groupEl.append(title, rows);
+      el.nav.appendChild(groupEl);
+    }
+  }
+
+  function renderChannelRow(meta) {
+    const channelState = state.channels[meta.id];
+    const row = document.createElement("div");
+    row.className = "channel-row";
+    row.dataset.channel = meta.id;
+
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "row-select";
+    selectBtn.dataset.select = meta.id;
+    selectBtn.addEventListener("click", () => selectChannel(meta.id));
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "row-icon";
+    iconWrap.setAttribute("aria-hidden", "true");
+    iconWrap.innerHTML = svgIcon(meta.icon, 16);
+
+    const main = document.createElement("span");
+    main.className = "row-main";
+    const name = document.createElement("span");
+    name.className = "row-name";
+    name.textContent = meta.name;
+    const summary = document.createElement("span");
+    summary.className = "row-summary";
+    summary.dataset.rowSummary = meta.id;
+    main.append(name, summary);
+    selectBtn.append(iconWrap, main);
+
+    const dot = document.createElement("span");
+    dot.className = "row-dot";
+    dot.dataset.rowDot = meta.id;
+    dot.setAttribute("aria-hidden", "true");
+
+    const sw = createSwitch({
+      className: "mini-switch",
+      checked: Boolean(channelState.enabled),
+      ariaLabel: format(tr("toggleChannelAria"), { name: meta.name }),
+      dataset: { toggle: meta.id },
+      onChange: (checked) => setChannelEnabled(meta.id, checked),
+    });
+
+    row.append(selectBtn, dot, sw);
+    return row;
+  }
+
+  function updateActiveRow() {
+    for (const btn of el.nav.querySelectorAll("[data-select]")) {
+      const active = btn.dataset.select === state.selected;
+      const row = btn.closest(".channel-row");
+      if (row) row.classList.toggle("is-active", active);
+      if (active) btn.setAttribute("aria-current", "true");
+      else btn.removeAttribute("aria-current");
+    }
+  }
+
+  function selectChannel(channelId) {
+    if (!state.channels[channelId] || state.selected === channelId) return;
+    state.selected = channelId;
+    state.checkedKeys = new Set();
+    state.revealedKeys = new Set();
+    updateActiveRow();
+    renderDetail();
+    updateDerivedUi();
+  }
+
+  // ---- detail workspace ------------------------------------------------------
+
+  function renderDetail() {
+    el.detail.textContent = "";
+    const meta = getMeta(state.selected);
+    const channelState = state.channels[meta.id];
+
+    const head = document.createElement("div");
+    head.className = "detail-head";
+
+    const identity = document.createElement("div");
+    identity.className = "detail-identity";
+    const icon = document.createElement("span");
+    icon.className = "detail-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = svgIcon(meta.icon, 20);
+
+    const titleBlock = document.createElement("div");
+    titleBlock.className = "detail-title-block";
+    const titleRow = document.createElement("div");
+    titleRow.className = "detail-title-row";
+    const name = document.createElement("h2");
+    name.className = "detail-name";
+    name.textContent = meta.name;
+    const tags = document.createElement("span");
+    tags.className = "tags";
+    for (const badge of meta.badges) {
+      const tag = document.createElement("span");
+      tag.className = "tag" + (BADGE_CLASS[badge] ? ` ${BADGE_CLASS[badge]}` : "");
+      tag.textContent = tr(BADGE_KEYS[badge]);
+      tags.appendChild(tag);
+    }
+    titleRow.append(name, tags);
+    const desc = document.createElement("p");
+    desc.className = "detail-desc";
+    desc.textContent = meta.desc[state.lang] || meta.desc.zh;
+    titleBlock.append(titleRow, desc);
+    identity.append(icon, titleBlock);
+
+    const toggle = document.createElement("div");
+    toggle.className = "detail-toggle";
+    toggle.appendChild(
+      createSwitch({
+        checked: Boolean(channelState.enabled),
+        ariaLabel: format(tr("toggleChannelAria"), { name: meta.name }),
+        dataset: { toggle: meta.id },
+        text: channelState.enabled ? tr("enabled") : tr("disabled"),
+        textDataset: { switchText: meta.id },
+        onChange: (checked) => setChannelEnabled(meta.id, checked),
+      })
+    );
+
+    head.append(identity, toggle);
+    el.detail.appendChild(head);
+
+    const warn = document.createElement("div");
+    warn.className = "detail-warn";
+    warn.id = "detail-warn";
+    warn.setAttribute("role", "note");
+    warn.hidden = true;
+    el.detail.appendChild(warn);
+
+    if (KEY_CHANNELS.has(meta.id)) {
+      el.detail.appendChild(renderKeysSection(meta, channelState));
+    }
+    if (meta.endpoints && meta.endpoints.length) {
+      el.detail.appendChild(renderEndpointSection(meta, channelState));
+    }
+    if (meta.id === "github") {
+      el.detail.appendChild(renderGithubSection(meta, channelState));
+    }
+    if (meta.option) {
+      el.detail.appendChild(renderOptionSection(meta, channelState));
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "detail-meta";
+    const footerIcon = document.createElement("span");
+    footerIcon.className = "meta-icon";
+    footerIcon.setAttribute("aria-hidden", "true");
+    footerIcon.innerHTML = svgIcon("info", 13);
+    const footerText = document.createElement("span");
+    footerText.textContent = meta.note[state.lang] || meta.note.zh;
+    footer.append(footerIcon, footerText);
+    el.detail.appendChild(footer);
+  }
+
+  function renderKeysSection(meta, channelState) {
+    const section = document.createElement("section");
+    section.className = "detail-section";
+    section.dataset.section = "keys";
+
+    const head = document.createElement("div");
+    head.className = "section-head";
+    const titleGroup = document.createElement("div");
+    titleGroup.className = "section-title-group";
+    const title = document.createElement("h3");
+    title.className = "section-title";
+    title.textContent = tr("keysSectionTitle");
+    const sub = document.createElement("span");
+    sub.className = "section-sub";
+    sub.textContent = tr("keysSectionSub");
+    titleGroup.append(title, sub);
+
+    const seg = document.createElement("div");
+    seg.className = "segmented";
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", tr("strategyLabel"));
+    const strategyOptions = [
+      ["round_robin", "strategyRoundRobin"],
+      ["random", "strategyRandom"],
+      ["failover", "strategyFailover"],
+    ];
+    for (const [value, key] of strategyOptions) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "segmented-item" + (channelState.strategy === value ? " is-active" : "");
+      btn.dataset.strategy = value;
+      btn.textContent = tr(key);
+      btn.setAttribute("aria-pressed", String(channelState.strategy === value));
+      btn.addEventListener("click", () => {
+        if (channelState.strategy === value) return;
+        channelState.strategy = value;
+        for (const item of seg.querySelectorAll(".segmented-item")) {
+          const active = item.dataset.strategy === value;
+          item.classList.toggle("is-active", active);
+          item.setAttribute("aria-pressed", String(active));
+        }
+        onEdited();
+      });
+      seg.appendChild(btn);
+    }
+    head.append(titleGroup, seg);
+
+    const addRow = document.createElement("div");
+    addRow.className = "key-add-row";
+    const addInput = document.createElement("input");
+    addInput.type = "text";
+    addInput.className = "input code";
+    addInput.id = `${meta.id}-key-add`;
+    addInput.spellcheck = false;
+    addInput.autocomplete = "off";
+    addInput.autocapitalize = "off";
+    addInput.placeholder = tr("addKeyPlaceholder");
+    addInput.setAttribute("aria-label", tr("addKeyAria"));
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn";
+    addBtn.textContent = tr("addKeyBtn");
+
+    const importBtn = document.createElement("button");
+    importBtn.type = "button";
+    importBtn.className = "btn import-btn";
+    const importIcon = document.createElement("span");
+    importIcon.className = "btn-icon";
+    importIcon.setAttribute("aria-hidden", "true");
+    importIcon.innerHTML = svgIcon("import", 14);
+    const importLabel = document.createElement("span");
+    importLabel.textContent = tr("batchImportBtn");
+    importBtn.append(importIcon, importLabel);
+    importBtn.addEventListener("click", () => openImportModal(meta.id));
+
+    const performAdd = () =>
+      addKeysFromText(meta.id, addInput.value, () => {
+        addInput.value = "";
+      });
+    addBtn.addEventListener("click", performAdd);
+    addInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        performAdd();
+      }
+    });
+    addInput.addEventListener("paste", (event) => {
+      const clipboard = event.clipboardData || window.clipboardData;
+      const text = clipboard ? clipboard.getData("text") : "";
+      if (!/[\r\n,，]/.test(text)) return;
+      event.preventDefault();
+      addKeysFromText(meta.id, text);
+    });
+
+    addRow.append(addInput, addBtn, importBtn);
+
+    const mount = document.createElement("div");
+    mount.id = "key-table-mount";
+    renderKeyTable(meta.id, channelState, mount);
+
+    section.append(head, addRow, mount);
+    return section;
+  }
+
+  function refreshKeyTable(channelId) {
+    if (state.selected !== channelId) return;
+    const mount = document.getElementById("key-table-mount");
+    const channelState = state.channels[channelId];
+    if (mount && channelState) renderKeyTable(channelId, channelState, mount);
+  }
+
+  function buildKeyRow(channelId, channelState, key, index, onSelectionChange) {
+    const row = document.createElement("div");
+    row.className = "key-row";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "cb key-row-cb";
+    cb.setAttribute("aria-label", format(tr("selectRowAria"), { n: index + 1 }));
+    cb.dataset.key = key;
+    cb.checked = state.checkedKeys.has(key);
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.checkedKeys.add(key);
+      else state.checkedKeys.delete(key);
+      onSelectionChange();
+    });
+
+    const cell = document.createElement("div");
+    cell.className = "key-cell";
+    const indexEl = document.createElement("span");
+    indexEl.className = "key-index";
+    indexEl.textContent = `#${index + 1}`;
+    const pill = document.createElement("code");
+    pill.className = "key-pill";
+    const revealed = state.revealedKeys.has(key);
+    pill.textContent = revealed ? key : maskKey(key);
+    pill.classList.toggle("is-revealed", revealed);
+    cell.append(indexEl, pill);
+
+    const actions = document.createElement("div");
+    actions.className = "key-actions";
+
+    const revealBtn = document.createElement("button");
+    revealBtn.type = "button";
+    revealBtn.className = "icon-btn" + (revealed ? " is-on" : "");
+    revealBtn.dataset.action = "reveal";
+    revealBtn.setAttribute("aria-pressed", String(revealed));
+    revealBtn.title = revealed ? tr("hideKey") : tr("revealKey");
+    revealBtn.setAttribute("aria-label", revealBtn.title);
+    revealBtn.innerHTML = `<span class="ic-main">${svgIcon("eye", 15)}</span><span class="ic-alt">${svgIcon("eyeOff", 15)}</span>`;
+    revealBtn.addEventListener("click", () => {
+      const next = !state.revealedKeys.has(key);
+      if (next) state.revealedKeys.add(key);
+      else state.revealedKeys.delete(key);
+      revealBtn.classList.toggle("is-on", next);
+      revealBtn.setAttribute("aria-pressed", String(next));
+      const label = next ? tr("hideKey") : tr("revealKey");
+      revealBtn.title = label;
+      revealBtn.setAttribute("aria-label", label);
+      pill.textContent = next ? key : maskKey(key);
+      pill.classList.toggle("is-revealed", next);
+    });
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "icon-btn";
+    copyBtn.dataset.action = "copy";
+    copyBtn.title = tr("copyKey");
+    copyBtn.setAttribute("aria-label", tr("copyKey"));
+    copyBtn.innerHTML = `<span class="ic-copy">${svgIcon("copy", 15)}</span><span class="ic-check">${svgIcon("check", 15)}</span>`;
+    let copyResetTimer = 0;
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copyText(key);
+      if (!ok) {
+        showFeedback("error", "copyFailed");
+        return;
+      }
+      copyBtn.classList.add("is-copied");
+      copyBtn.title = tr("copied");
+      window.clearTimeout(copyResetTimer);
+      copyResetTimer = window.setTimeout(() => {
+        copyBtn.classList.remove("is-copied");
+        copyBtn.title = tr("copyKey");
+      }, 1400);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "icon-btn danger";
+    delBtn.dataset.action = "delete";
+    delBtn.title = tr("deleteKey");
+    delBtn.setAttribute("aria-label", tr("deleteKey"));
+    delBtn.innerHTML = svgIcon("trash", 15);
+    delBtn.addEventListener("click", () => deleteKeys(channelId, new Set([key])));
+
+    actions.append(revealBtn, copyBtn, delBtn);
+    row.append(cb, cell, actions);
+    return row;
+  }
+
+  function renderKeyTable(channelId, channelState, mount) {
+    const keySet = new Set(channelState.keys);
+    for (const key of Array.from(state.checkedKeys)) {
+      if (!keySet.has(key)) state.checkedKeys.delete(key);
+    }
+    for (const key of Array.from(state.revealedKeys)) {
+      if (!keySet.has(key)) state.revealedKeys.delete(key);
+    }
+
+    mount.textContent = "";
+    const table = document.createElement("div");
+    table.className = "key-table";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "key-toolbar";
+    const toolbarLeft = document.createElement("div");
+    toolbarLeft.className = "key-toolbar-left";
+
+    const selectAll = document.createElement("input");
+    selectAll.type = "checkbox";
+    selectAll.className = "cb";
+    selectAll.id = `${channelId}-select-all`;
+    selectAll.setAttribute("aria-label", tr("selectAllAria"));
+    const countTotal = document.createElement("span");
+    countTotal.className = "key-count-total";
+    countTotal.textContent = format(tr("keyCountTotal"), { n: channelState.keys.length });
+    toolbarLeft.append(selectAll, countTotal);
+
+    const batchBtn = document.createElement("button");
+    batchBtn.type = "button";
+    batchBtn.className = "btn-batch-delete";
+    const batchIcon = document.createElement("span");
+    batchIcon.className = "btn-icon";
+    batchIcon.setAttribute("aria-hidden", "true");
+    batchIcon.innerHTML = svgIcon("trash", 13);
+    const batchLabel = document.createElement("span");
+    batchBtn.append(batchIcon, batchLabel);
+
+    toolbar.append(toolbarLeft, batchBtn);
+
+    const listBody = document.createElement("div");
+    listBody.className = "key-list";
+
+    const hasKeys = channelState.keys.length > 0;
+    let headRow = null;
+    if (hasKeys) {
+      headRow = document.createElement("div");
+      headRow.className = "key-head";
+      const blank = document.createElement("span");
+      blank.setAttribute("aria-hidden", "true");
+      const colKey = document.createElement("span");
+      colKey.textContent = tr("colKey");
+      const colActions = document.createElement("span");
+      colActions.className = "col-actions";
+      colActions.textContent = tr("colActions");
+      headRow.append(blank, colKey, colActions);
+      listBody.appendChild(headRow);
+
+      const syncToolbar = () => {
+        const total = channelState.keys.length;
+        const selectedCount = state.checkedKeys.size;
+        selectAll.checked = total > 0 && selectedCount === total;
+        selectAll.indeterminate = selectedCount > 0 && selectedCount < total;
+        selectAll.disabled = total === 0;
+        batchBtn.disabled = selectedCount === 0;
+        batchBtn.classList.toggle("is-danger", selectedCount > 0);
+        const label = format(tr("deleteSelected"), { n: selectedCount });
+        batchLabel.textContent = label;
+        batchBtn.title = label;
+        batchBtn.setAttribute("aria-label", label);
+      };
+
+      channelState.keys.forEach((key, index) => {
+        listBody.appendChild(buildKeyRow(channelId, channelState, key, index, syncToolbar));
+      });
+
+      const syncRows = () => {
+        for (const input of listBody.querySelectorAll(".key-row-cb")) {
+          input.checked = state.checkedKeys.has(input.dataset.key);
+        }
+      };
+
+      selectAll.addEventListener("change", () => {
+        state.checkedKeys = selectAll.checked ? new Set(channelState.keys) : new Set();
+        syncRows();
+        syncToolbar();
+      });
+
+      batchBtn.addEventListener("click", () => {
+        if (state.checkedKeys.size === 0) return;
+        deleteKeys(channelId, new Set(state.checkedKeys));
+      });
+
+      syncToolbar();
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "key-empty";
+      const emptyIcon = document.createElement("span");
+      emptyIcon.className = "empty-icon";
+      emptyIcon.setAttribute("aria-hidden", "true");
+      emptyIcon.innerHTML = svgIcon("key", 15);
+      const emptyText = document.createElement("span");
+      emptyText.textContent = tr("keysEmpty");
+      empty.append(emptyIcon, emptyText);
+      listBody.appendChild(empty);
+      selectAll.disabled = true;
+      batchBtn.disabled = true;
+      batchLabel.textContent = format(tr("deleteSelected"), { n: 0 });
+    }
+
+    table.append(toolbar, listBody);
+    mount.appendChild(table);
+  }
+
+  function addKeysFromText(channelId, text, onSuccess) {
+    const channelState = state.channels[channelId];
+    if (!channelState) return { added: 0, skipped: 0 };
+    const extracted = extractKeys(text);
+    if (extracted.length === 0) {
+      showFeedback("muted", "keysEmptyInput");
+      return { added: 0, skipped: 0 };
+    }
+    const existing = new Set(channelState.keys);
+    const fresh = extracted.filter((key) => !existing.has(key));
+    const skipped = extracted.length - fresh.length;
+    if (fresh.length === 0) {
+      showFeedback("muted", "keysAllDuplicate");
+      return { added: 0, skipped };
+    }
+    channelState.keys.push(...fresh);
+    if (typeof onSuccess === "function") onSuccess();
+    onEdited();
+    refreshKeyTable(channelId);
+    if (skipped > 0) showFeedback("ok", "keysAddedSkipped", { n: fresh.length, skipped });
+    else showFeedback("ok", "keysAdded", { n: fresh.length });
+    return { added: fresh.length, skipped };
+  }
+
+  function deleteKeys(channelId, keysToRemove) {
+    const channelState = state.channels[channelId];
+    if (!channelState) return;
+    const remaining = channelState.keys.filter((key) => !keysToRemove.has(key));
+    if (remaining.length === channelState.keys.length) return;
+    channelState.keys = remaining;
+    for (const key of keysToRemove) {
+      state.checkedKeys.delete(key);
+      state.revealedKeys.delete(key);
+    }
+    onEdited();
+    refreshKeyTable(channelId);
+  }
+
+  function renderEndpointSection(meta, channelState) {
+    const section = document.createElement("section");
+    section.className = "detail-section";
+    const head = document.createElement("div");
+    head.className = "section-head";
+    const title = document.createElement("h3");
+    title.className = "section-title";
+    title.textContent = tr(meta.endpointTitleKey || "sectionEndpoint");
+    head.appendChild(title);
+    section.appendChild(head);
+
+    const grid = document.createElement("div");
+    grid.className = "field-grid" + (meta.endpointLayout ? ` ${meta.endpointLayout}` : "");
+
+    for (const field of meta.endpoints) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "field";
+      const inputId = `${meta.id}-${field.key}`;
+      const label = document.createElement("label");
+      label.className = "field-label";
+      label.htmlFor = inputId;
+      label.textContent = tr(field.labelKey);
+      wrapper.appendChild(label);
+
+      const wrap = document.createElement("div");
+      wrap.className = "input-wrap";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.id = inputId;
+      input.className = "input code";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.autocapitalize = "off";
+      input.placeholder = field.placeholderKey ? tr(field.placeholderKey) : field.placeholder || "";
+      input.value = channelState[field.key] || "";
+
+      let restoreBtn = null;
+      const syncRestore = () => {
+        if (!restoreBtn) return;
+        const value = input.value.trim();
+        restoreBtn.hidden = !value || value === field.defaultUrl;
+      };
+      if (field.defaultUrl) {
+        input.classList.add("has-adorn");
+        restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "input-adorn-btn";
+        restoreBtn.textContent = tr("restoreDefault");
+        restoreBtn.title = format(tr("restoreDefaultTitle"), { url: field.defaultUrl });
+        restoreBtn.addEventListener("click", () => {
+          input.value = "";
+          channelState[field.key] = "";
+          syncRestore();
+          onEdited();
+          input.focus();
+        });
+        wrap.appendChild(restoreBtn);
+      }
+
+      input.addEventListener("input", () => {
+        channelState[field.key] = input.value;
+        syncRestore();
+        onEdited();
+      });
+
+      syncRestore();
+      wrap.insertBefore(input, wrap.firstChild);
+      wrapper.appendChild(wrap);
+      grid.appendChild(wrapper);
+    }
+
+    section.appendChild(grid);
+
+    if (meta.endpointHintKey === "searxngHint") {
+      const hint = document.createElement("div");
+      hint.className = "field-hint section-hint";
+      hint.textContent = format(tr("searxngHint"), { url: DEFAULT_URLS.searxng });
+      section.appendChild(hint);
+    }
+
+    return section;
+  }
+
+  function renderGithubSection(meta, channelState) {
+    const section = document.createElement("section");
+    section.className = "detail-section";
+    const head = document.createElement("div");
+    head.className = "section-head";
+    const title = document.createElement("h3");
+    title.className = "section-title";
+    title.textContent = tr("sectionGithubToken");
+    head.appendChild(title);
+    section.appendChild(head);
+
+    const field = document.createElement("div");
+    field.className = "field";
+    const label = document.createElement("label");
+    label.className = "field-label";
+    label.htmlFor = `${meta.id}-token`;
+    label.textContent = tr("githubTokenLabel");
+    field.appendChild(label);
+
+    const wrap = document.createElement("div");
+    wrap.className = "input-wrap";
+    const input = document.createElement("input");
+    input.type = channelState.tokenVisible ? "text" : "password";
+    input.id = `${meta.id}-token`;
+    input.className = "input code token-input";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.autocapitalize = "off";
+    input.placeholder = tr("githubTokenPlaceholder");
+    input.value = channelState.token;
+    wrap.appendChild(input);
+
+    const actions = document.createElement("div");
+    actions.className = "input-actions";
+
+    const revealBtn = document.createElement("button");
+    revealBtn.type = "button";
+    revealBtn.className = "input-icon-btn" + (channelState.tokenVisible ? " is-on" : "");
+    revealBtn.innerHTML = `<span class="ic-main">${svgIcon("eye", 14)}</span><span class="ic-alt">${svgIcon("eyeOff", 14)}</span>`;
+    const syncReveal = () => {
+      const text = channelState.tokenVisible ? tr("hideToken") : tr("showToken");
+      revealBtn.title = text;
+      revealBtn.setAttribute("aria-label", text);
+      revealBtn.setAttribute("aria-pressed", String(Boolean(channelState.tokenVisible)));
+      revealBtn.classList.toggle("is-on", Boolean(channelState.tokenVisible));
+      input.type = channelState.tokenVisible ? "text" : "password";
+    };
+    revealBtn.addEventListener("click", () => {
+      channelState.tokenVisible = !channelState.tokenVisible;
+      syncReveal();
+    });
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "input-icon-btn";
+    copyBtn.innerHTML = `<span class="ic-copy">${svgIcon("copy", 14)}</span><span class="ic-check">${svgIcon("check", 14)}</span>`;
+    let copyResetTimer = 0;
+    copyBtn.addEventListener("click", async () => {
+      const token = channelState.token.trim();
+      if (!token) return;
+      const ok = await copyText(token);
+      if (!ok) {
+        showFeedback("error", "copyFailed");
+        return;
+      }
+      copyBtn.classList.add("is-copied");
+      window.clearTimeout(copyResetTimer);
+      copyResetTimer = window.setTimeout(() => copyBtn.classList.remove("is-copied"), 1400);
+    });
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "input-icon-btn";
+    clearBtn.innerHTML = svgIcon("x", 14);
+
+    const syncTokenActions = () => {
+      const hasValue = Boolean(channelState.token.trim());
+      clearBtn.hidden = !hasValue;
+      copyBtn.disabled = !hasValue;
+      const copyLabel = tr("copyToken");
+      copyBtn.title = copyLabel;
+      copyBtn.setAttribute("aria-label", copyLabel);
+      const clearLabel = tr("clearToken");
+      clearBtn.title = clearLabel;
+      clearBtn.setAttribute("aria-label", clearLabel);
+    };
+
+    clearBtn.addEventListener("click", () => {
+      channelState.token = "";
+      input.value = "";
+      copyBtn.classList.remove("is-copied");
+      syncTokenActions();
+      onEdited();
+      input.focus();
+    });
+    input.addEventListener("input", () => {
+      channelState.token = input.value;
+      copyBtn.classList.remove("is-copied");
+      syncTokenActions();
+      onEdited();
+    });
+
+    syncReveal();
+    syncTokenActions();
+
+    actions.append(revealBtn, copyBtn, clearBtn);
+    wrap.appendChild(actions);
+
+    const hint = document.createElement("div");
+    hint.className = "field-hint";
+    hint.textContent = tr("githubTokenHint");
+
+    field.append(wrap, hint);
+    section.appendChild(field);
+    return section;
+  }
+
+  function renderOptionSection(meta, channelState) {
+    const section = document.createElement("section");
+    section.className = "detail-section";
+    const head = document.createElement("div");
+    head.className = "section-head";
+    const title = document.createElement("h3");
+    title.className = "section-title";
+    title.textContent = tr("sectionOptions");
+    head.appendChild(title);
+    section.appendChild(head);
+
+    const option = meta.option;
+    const row = document.createElement("div");
+    row.className = "option-row";
+    const textWrap = document.createElement("div");
+    textWrap.className = "option-text";
+    const text = document.createElement("span");
+    text.textContent = tr(option.labelKey);
+    const chip = document.createElement("code");
+    chip.className = "code-chip";
+    chip.textContent = option.code;
+    textWrap.append(text, chip);
+
+    const sw = createSwitch({
+      checked: Boolean(channelState[option.key]),
+      ariaLabel: tr(option.labelKey),
+      dataset: { optionToggle: option.key },
+      onChange: (checked) => {
+        channelState[option.key] = checked;
+        onEdited();
+      },
+    });
+
+    row.append(textWrap, sw);
+    section.appendChild(row);
+    return section;
+  }
+
+  // ---- batch import modal ----------------------------------------------------
+
+  function getModalFocusableElements() {
+    return Array.from(
+      el.importModal.querySelectorAll(
+        'button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((node) => !node.hidden);
+  }
+
+  function getImportPreview() {
+    const channelState = state.channels[modalState.channelId];
+    if (!channelState) return { parsed: [], fresh: [], skipped: 0 };
+    const parsed = extractKeys(el.importTextarea.value);
+    const existing = new Set(channelState.keys);
+    const fresh = parsed.filter((key) => !existing.has(key));
+    return { parsed, fresh, skipped: parsed.length - fresh.length };
+  }
+
+  function updateImportModal() {
+    const { parsed, fresh, skipped } = getImportPreview();
+    el.importSummary.classList.remove("is-error");
+    el.importSummary.textContent = format(tr("importSummary"), {
+      x: parsed.length,
+      y: fresh.length,
+      z: skipped,
+    });
+    el.importConfirm.disabled = fresh.length === 0;
+    el.importConfirm.textContent = format(tr("importConfirm"), { n: fresh.length });
+  }
+
+  function openImportModal(channelId) {
+    const meta = getMeta(channelId);
+    modalState.session += 1;
+    modalState.channelId = channelId;
+    modalState.lastFocus = document.activeElement;
+    el.importChannelPill.textContent = meta.name;
+    el.importTextarea.value = "";
+    el.importFile.value = "";
+    state.modalOpen = true;
+    el.importModal.hidden = false;
+    updateImportModal();
+    el.importTextarea.focus();
+  }
+
+  function closeImportModal(restoreFocus = true) {
+    if (!state.modalOpen) return;
+    state.modalOpen = false;
+    modalState.session += 1;
+    el.importModal.hidden = true;
+    modalState.channelId = null;
+    if (restoreFocus && modalState.lastFocus && typeof modalState.lastFocus.focus === "function") {
+      modalState.lastFocus.focus();
+    }
+    modalState.lastFocus = null;
+  }
+
+  function confirmImport() {
+    const channelId = modalState.channelId;
+    const preview = getImportPreview();
+    if (!channelId || preview.fresh.length === 0) return;
+    const channelState = state.channels[channelId];
+    if (!channelState) return;
+    channelState.keys.push(...preview.fresh);
+    closeImportModal();
+    onEdited();
+    refreshKeyTable(channelId);
+    showFeedback("ok", "importedNotice", { n: preview.fresh.length, skipped: preview.skipped });
+  }
+
+  // ---- render all ------------------------------------------------------------
 
   function renderAll() {
     applyStaticText();
-    elements.channels.textContent = "";
-    for (const meta of CHANNELS) {
-      elements.channels.appendChild(renderChannel(meta));
-    }
+    renderSidebar();
+    updateActiveRow();
+    renderDetail();
     updateDerivedUi();
+    paintFeedback();
+    if (state.modalOpen) updateImportModal();
   }
 
   // ---- actions ---------------------------------------------------------------
 
   async function handleSave() {
-    if (state.saving) return;
+    if (!state.initialized || state.saving || state.modalOpen) return;
     state.saving = true;
-    setFeedback("", "muted");
+    clearFeedback();
     applyToolbarState();
     try {
       if (!window.magpie || !window.magpie.options || typeof window.magpie.options.set !== "function") {
@@ -1194,22 +3311,33 @@
       const payload = buildPayload();
       const saved = await window.magpie.options.set(payload);
       loadState(saved && typeof saved === "object" ? saved : payload);
+      state.savedSnapshot = JSON.stringify(buildPayload());
       state.saving = false;
       renderAll();
-      setFeedback(tr("saved"), "ok");
+      showFeedback("ok", "saved");
     } catch (error) {
       state.saving = false;
       applyToolbarState();
       const message = error && error.message ? error.message : String(error);
-      setFeedback(`${tr("saveFailed")}${message}`, "error");
+      state.feedback = { kind: "error", rawText: `${tr("saveFailed")}${message}` };
+      paintFeedback();
+      el.dirtyFlag.hidden = !isDirty();
     }
   }
 
   function handleReset() {
-    if (state.saving) return;
+    if (!state.initialized || state.saving || state.modalOpen) return;
     loadState({ channels: {} });
     renderAll();
-    setFeedback(tr("resetNote"), "muted");
+    showFeedback("muted", "resetNote");
+  }
+
+  function handleTheme(theme) {
+    if (!theme || !theme.lang) return;
+    const nextLang = normalizeLang(theme.lang);
+    if (nextLang === state.lang) return;
+    state.lang = nextLang;
+    if (state.initialized) renderAll();
   }
 
   async function init() {
@@ -1223,13 +3351,7 @@
       /* keep the detected language */
     }
     if (window.magpie && typeof window.magpie.onTheme === "function") {
-      window.magpie.onTheme((theme) => {
-        const nextLang = normalizeLang(theme && theme.lang);
-        if (nextLang !== state.lang) {
-          state.lang = nextLang;
-          renderAll();
-        }
-      });
+      window.magpie.onTheme(handleTheme);
     }
 
     let saved = {};
@@ -1241,8 +3363,81 @@
       saved = {};
     }
     loadState(saved);
-    elements.resetBtn.addEventListener("click", handleReset);
-    elements.saveBtn.addEventListener("click", handleSave);
+    state.savedSnapshot = JSON.stringify(buildPayload());
+
+    el.resetBtn.addEventListener("click", handleReset);
+    el.saveBtn.addEventListener("click", handleSave);
+    el.importClose.addEventListener("click", () => closeImportModal());
+    el.importCancel.addEventListener("click", () => closeImportModal());
+    el.importConfirm.addEventListener("click", confirmImport);
+    el.importTextarea.addEventListener("input", updateImportModal);
+    el.importFileBtn.addEventListener("click", () => el.importFile.click());
+    el.importFile.addEventListener("change", () => {
+      const file = el.importFile.files && el.importFile.files[0];
+      if (!file) return;
+      const session = modalState.session;
+      el.importFile.value = "";
+      if (file.size > MAX_IMPORT_FILE_BYTES) {
+        el.importSummary.classList.add("is-error");
+        el.importSummary.textContent = tr("importFileTooLarge");
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (session !== modalState.session || !state.modalOpen) return;
+        const content = typeof reader.result === "string" ? reader.result : "";
+        const current = el.importTextarea.value;
+        const separator = current && !current.endsWith("\n") && content && !content.startsWith("\n") ? "\n" : "";
+        el.importTextarea.value = current + separator + content;
+        updateImportModal();
+        el.importTextarea.focus();
+      };
+      reader.onerror = () => {
+        if (session !== modalState.session || !state.modalOpen) return;
+        el.importSummary.classList.add("is-error");
+        el.importSummary.textContent = tr("importFileError");
+      };
+      reader.readAsText(file);
+    });
+    el.importModal.addEventListener("mousedown", (event) => {
+      if (event.target === el.importModal) closeImportModal();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.modalOpen) {
+        event.preventDefault();
+        closeImportModal();
+        return;
+      }
+      if (event.key === "Tab" && state.modalOpen) {
+        const focusable = getModalFocusableElements();
+        if (focusable.length === 0) {
+          event.preventDefault();
+        } else {
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          const active = document.activeElement;
+          const inside = el.importModal.contains(active);
+          if (event.shiftKey && (!inside || active === first)) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && (!inside || active === last)) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        String(event.key).toLowerCase() === "s"
+      ) {
+        event.preventDefault();
+        if (!state.modalOpen) handleSave();
+      }
+    });
+
+    state.initialized = true;
     renderAll();
   }
 
