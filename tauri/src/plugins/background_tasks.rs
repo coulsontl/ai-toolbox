@@ -59,26 +59,20 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
     if !accounts.is_empty() {
         let records = store::list_installed_plugins(manager.db()).unwrap_or_default();
         let metas = store::list_account_metas(manager.db()).unwrap_or_default();
-        let enabled_plugins: HashSet<String> = records
-            .iter()
-            .filter(|record| record.enabled)
-            .map(|record| record.id.clone())
-            .collect();
-        let provider_plugins = provider_plugin_ids(&records);
         let meta_by_account: HashMap<&str, &PluginAccountMetaRecord> =
             metas.iter().map(|meta| (meta.id.as_str(), meta)).collect();
         let now = beijing_now();
-        // Renewal leads come from the last provider listing when one is
-        // cached. Never ask the host for a listing here: that would start Bun
-        // before any account is due.
+        // Renewal leads and dynamic provider ownership come from the last
+        // provider listing when one is cached. Never ask the host for a
+        // listing here: that would start Bun before any account is due.
         let provider_rows = manager.gateway().cached_provider_rows();
+        let plugin_resolution = PluginResolutionContext::from_records(&records, &provider_rows);
 
         refresh_due_accounts(
             manager,
             &accounts,
             &meta_by_account,
-            &provider_plugins,
-            &enabled_plugins,
+            &plugin_resolution,
             &provider_rows,
             now,
         )
@@ -358,8 +352,7 @@ async fn refresh_due_accounts(
     manager: &PluginManagerState,
     accounts: &[PluginAccountSummary],
     meta_by_account: &HashMap<&str, &PluginAccountMetaRecord>,
-    provider_plugins: &HashMap<String, String>,
-    enabled_plugins: &HashSet<String>,
+    plugin_resolution: &PluginResolutionContext,
     provider_rows: &[PluginProviderRow],
     now: DateTime<FixedOffset>,
 ) {
@@ -370,7 +363,7 @@ async fn refresh_due_accounts(
             continue;
         }
         let meta = meta_by_account.get(account.account.as_str()).copied();
-        if !account_plugin_enabled(meta, &account.provider, provider_plugins, enabled_plugins) {
+        if !account_plugin_enabled(meta, &account.provider, plugin_resolution) {
             continue;
         }
         let proxy = match gateway_bridge::resolve_plugin_proxy(
@@ -414,14 +407,96 @@ async fn refresh_due_accounts(
     }
 }
 
-/// Whether an account's plugin is installed and enabled. Accounts whose
-/// provider cannot be tied to an installed plugin are left alone: no host
-/// could serve them.
+/// What account-plugin resolution needs to know about the installed plugins.
+///
+/// Built once per background pass or check-in snapshot so every account is
+/// judged against the same installed/enabled sets and provider ownership map.
+#[derive(Clone, Debug, Default)]
+pub struct PluginResolutionContext {
+    /// Every installed plugin id, enabled or not.
+    pub installed_plugin_ids: HashSet<String>,
+    /// Every enabled plugin id.
+    pub enabled_plugins: HashSet<String>,
+    /// Provider id -> owning plugin id, from static `providers` declarations
+    /// augmented by the cached runtime provider listing.
+    pub provider_plugins: HashMap<String, String>,
+    /// Whether at least one enabled provider plugin has a provider entry but
+    /// no static `providers` list (a dynamic plugin such as an OpenCode auth
+    /// plugin). Its provider ids only exist at runtime, so accounts whose
+    /// provider has no known owner are allowed while one is enabled.
+    pub has_enabled_dynamic_provider_plugin: bool,
+}
+
+impl PluginResolutionContext {
+    /// Build the resolution context from installed plugin records plus the
+    /// already-cached provider listing. Passing an empty listing is fine; this
+    /// never probes the Bun host.
+    pub fn from_records(
+        records: &[InstalledPluginRecord],
+        provider_rows: &[PluginProviderRow],
+    ) -> Self {
+        let installed_plugin_ids = records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        let enabled_plugins = records
+            .iter()
+            .filter(|record| record.enabled)
+            .map(|record| record.id.clone())
+            .collect();
+        let has_enabled_dynamic_provider_plugin = records.iter().any(|record| {
+            record.enabled && record.has_provider_entry && record.providers.is_empty()
+        });
+        let mut provider_plugins = provider_plugin_ids(records);
+        for row in provider_rows {
+            let provider_id = row.id.trim();
+            if provider_id.is_empty() || provider_plugins.contains_key(provider_id) {
+                continue;
+            }
+            if let Some(record) = records
+                .iter()
+                .find(|record| provider_row_belongs_to_record(row, record))
+            {
+                provider_plugins.insert(provider_id.to_string(), record.id.clone());
+            }
+        }
+        Self {
+            installed_plugin_ids,
+            enabled_plugins,
+            provider_plugins,
+            has_enabled_dynamic_provider_plugin,
+        }
+    }
+}
+
+/// Whether a cached provider row originated from an installed plugin record,
+/// matched by its runtime `spec` against the record's spec, package name or
+/// id.
+fn provider_row_belongs_to_record(
+    row: &PluginProviderRow,
+    record: &InstalledPluginRecord,
+) -> bool {
+    let spec = row.spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    record.spec.trim() == spec
+        || record.package_name.trim() == spec
+        || record.id.trim() == spec
+}
+
+/// Whether an account's plugin is installed and enabled.
+///
+/// A meta row that explicitly names an installed plugin is authoritative even
+/// when that plugin is disabled. Legacy rows that stored the provider id as
+/// `plugin_id` (for example `"anyrouter"`) are ignored because that value is
+/// not an installed plugin id, falling back to provider ownership. Accounts
+/// whose provider cannot be tied to a specific plugin are allowed only while
+/// some enabled dynamic provider plugin exists.
 pub(super) fn account_plugin_enabled(
     meta: Option<&PluginAccountMetaRecord>,
     provider: &str,
-    provider_plugins: &HashMap<String, String>,
-    enabled_plugins: &HashSet<String>,
+    plugin_resolution: &PluginResolutionContext,
 ) -> bool {
     if meta.is_some_and(|meta| !meta.enabled) {
         return false;
@@ -429,9 +504,13 @@ pub(super) fn account_plugin_enabled(
     let plugin_id = meta
         .map(|meta| meta.plugin_id.trim())
         .filter(|plugin_id| !plugin_id.is_empty())
+        .filter(|plugin_id| plugin_resolution.installed_plugin_ids.contains(*plugin_id))
         .map(str::to_string)
-        .or_else(|| provider_plugins.get(provider).cloned());
-    plugin_id.is_some_and(|plugin_id| enabled_plugins.contains(&plugin_id))
+        .or_else(|| plugin_resolution.provider_plugins.get(provider).cloned());
+    match plugin_id {
+        Some(plugin_id) => plugin_resolution.enabled_plugins.contains(&plugin_id),
+        None => plugin_resolution.has_enabled_dynamic_provider_plugin,
+    }
 }
 
 /// Map every provider one installed plugin exposes to that plugin's id. The
@@ -648,6 +727,7 @@ mod tests {
             },
             InstalledPluginRecord {
                 id: "second".to_string(),
+                package_name: "second-package".to_string(),
                 providers: vec!["demo".to_string(), "other".to_string()],
                 ..InstalledPluginRecord::default()
             },
@@ -655,6 +735,46 @@ mod tests {
         let map = provider_plugin_ids(&records);
         assert_eq!(map.get("demo").map(String::as_str), Some("first"));
         assert_eq!(map.get("other").map(String::as_str), Some("second"));
+
+        // Cached runtime rows only fill providers with no static declaration,
+        // matching the row spec against spec, package name or plugin id.
+        let rows = vec![
+            PluginProviderRow {
+                id: "demo".to_string(),
+                spec: "second-package".to_string(),
+                ..PluginProviderRow::default()
+            },
+            PluginProviderRow {
+                id: "runtime-by-spec".to_string(),
+                spec: "second-package".to_string(),
+                ..PluginProviderRow::default()
+            },
+            PluginProviderRow {
+                id: "runtime-by-id".to_string(),
+                spec: "first".to_string(),
+                ..PluginProviderRow::default()
+            },
+        ];
+        let context = PluginResolutionContext::from_records(&records, &rows);
+        assert_eq!(
+            context.provider_plugins.get("demo").map(String::as_str),
+            Some("first"),
+            "a static declaration must win over a cached row"
+        );
+        assert_eq!(
+            context
+                .provider_plugins
+                .get("runtime-by-spec")
+                .map(String::as_str),
+            Some("second")
+        );
+        assert_eq!(
+            context
+                .provider_plugins
+                .get("runtime-by-id")
+                .map(String::as_str),
+            Some("first")
+        );
     }
 
     #[test]
@@ -713,39 +833,148 @@ mod tests {
         assert_eq!(listed[0].last_checkin_outcome.as_deref(), Some("failed"));
     }
 
+    fn provider_plugin_record(id: &str, providers: &[&str], enabled: bool) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: id.to_string(),
+            package_name: id.to_string(),
+            kind: PluginKind::Provider,
+            enabled,
+            has_provider_entry: true,
+            providers: providers.iter().map(|provider| provider.to_string()).collect(),
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    fn dynamic_open_code_plugin(enabled: bool) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: "opencode-anyrouter-auth".to_string(),
+            spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+            package_name: "opencode-anyrouter-auth".to_string(),
+            kind: PluginKind::Provider,
+            enabled,
+            has_provider_entry: true,
+            providers: Vec::new(),
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    fn legacy_anyrouter_meta() -> PluginAccountMetaRecord {
+        PluginAccountMetaRecord {
+            id: "anyrouter".to_string(),
+            plugin_id: "anyrouter".to_string(),
+            provider_id: "anyrouter".to_string(),
+            enabled: true,
+            ..PluginAccountMetaRecord::default()
+        }
+    }
+
     #[test]
     fn accounts_need_an_enabled_plugin() {
-        let mut provider_plugins = HashMap::new();
-        provider_plugins.insert("demo".to_string(), "demo-plugin".to_string());
-        let enabled: HashSet<String> = ["demo-plugin".to_string()].into_iter().collect();
+        let records = vec![provider_plugin_record("demo-plugin", &["demo"], true)];
+        let context = PluginResolutionContext::from_records(&records, &[]);
         let mut record = meta();
-        assert!(account_plugin_enabled(
-            Some(&record),
-            "demo",
-            &provider_plugins,
-            &enabled
-        ));
+        assert!(account_plugin_enabled(Some(&record), "demo", &context));
 
         record.enabled = false;
-        assert!(!account_plugin_enabled(
-            Some(&record),
-            "demo",
-            &provider_plugins,
-            &enabled
-        ));
+        assert!(!account_plugin_enabled(Some(&record), "demo", &context));
 
-        let disabled_plugins: HashSet<String> = HashSet::new();
+        let disabled_records = vec![provider_plugin_record("demo-plugin", &["demo"], false)];
+        let disabled_context = PluginResolutionContext::from_records(&disabled_records, &[]);
         assert!(!account_plugin_enabled(
             Some(&meta()),
             "demo",
-            &provider_plugins,
-            &disabled_plugins
+            &disabled_context
         ));
+        assert!(!account_plugin_enabled(None, "unknown", &context));
+    }
+
+    #[test]
+    fn dynamic_provider_plugin_allows_accounts_with_a_legacy_provider_plugin_id() {
+        let records = vec![dynamic_open_code_plugin(true)];
+        let context = PluginResolutionContext::from_records(&records, &[]);
+        assert!(context.has_enabled_dynamic_provider_plugin);
+        assert!(!context.provider_plugins.contains_key("anyrouter"));
+        assert!(account_plugin_enabled(
+            Some(&legacy_anyrouter_meta()),
+            "anyrouter",
+            &context
+        ));
+
+        // A cached runtime row maps the dynamic provider id back to its
+        // plugin; the explicit owner still resolves as enabled.
+        let rows = vec![PluginProviderRow {
+            id: "anyrouter".to_string(),
+            spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+            ..PluginProviderRow::default()
+        }];
+        let cached_context = PluginResolutionContext::from_records(&records, &rows);
+        assert_eq!(
+            cached_context
+                .provider_plugins
+                .get("anyrouter")
+                .map(String::as_str),
+            Some("opencode-anyrouter-auth")
+        );
+        assert!(account_plugin_enabled(
+            Some(&legacy_anyrouter_meta()),
+            "anyrouter",
+            &cached_context
+        ));
+    }
+
+    #[test]
+    fn disabled_dynamic_provider_plugin_blocks_its_accounts() {
+        let records = vec![dynamic_open_code_plugin(false)];
+        let context = PluginResolutionContext::from_records(&records, &[]);
+        assert!(!context.has_enabled_dynamic_provider_plugin);
         assert!(!account_plugin_enabled(
-            None,
-            "unknown",
-            &provider_plugins,
-            &enabled
+            Some(&legacy_anyrouter_meta()),
+            "anyrouter",
+            &context
+        ));
+
+        let rows = vec![PluginProviderRow {
+            id: "anyrouter".to_string(),
+            spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+            ..PluginProviderRow::default()
+        }];
+        let cached_context = PluginResolutionContext::from_records(&records, &rows);
+        assert!(!account_plugin_enabled(
+            Some(&legacy_anyrouter_meta()),
+            "anyrouter",
+            &cached_context
+        ));
+    }
+
+    #[test]
+    fn disabled_static_provider_plugin_is_not_rescued_by_an_enabled_dynamic_plugin() {
+        let records = vec![
+            provider_plugin_record("qoder-plugin", &["qoder"], false),
+            dynamic_open_code_plugin(true),
+        ];
+        let context = PluginResolutionContext::from_records(&records, &[]);
+        assert!(context.has_enabled_dynamic_provider_plugin);
+        assert_eq!(
+            context.provider_plugins.get("qoder").map(String::as_str),
+            Some("qoder-plugin")
+        );
+
+        let mut qoder_meta = meta();
+        qoder_meta.id = "qoder".to_string();
+        qoder_meta.plugin_id = "qoder-plugin".to_string();
+        qoder_meta.provider_id = "qoder".to_string();
+        assert!(!account_plugin_enabled(Some(&qoder_meta), "qoder", &context));
+
+        // Even a legacy meta row storing the provider id as `plugin_id` must
+        // still resolve to the disabled static plugin.
+        qoder_meta.plugin_id = "qoder".to_string();
+        assert!(!account_plugin_enabled(Some(&qoder_meta), "qoder", &context));
+
+        // The enabled dynamic plugin's own accounts still work.
+        assert!(account_plugin_enabled(
+            Some(&legacy_anyrouter_meta()),
+            "anyrouter",
+            &context
         ));
     }
 

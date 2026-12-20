@@ -298,7 +298,7 @@ fn parse_until(meta: &PluginAccountMetaRecord) -> Option<DateTime<FixedOffset>> 
 fn is_terminal_outcome(outcome: Option<&str>) -> bool {
     matches!(
         outcome,
-        Some("claimed" | "done" | "ineligible" | "inactive" | "captcha")
+        Some("claimed" | "done" | "ineligible" | "inactive" | "captcha" | "action_required")
     )
 }
 
@@ -666,7 +666,7 @@ pub fn classify_slot_status(
     if same_day {
         match outcome {
             Some("claimed" | "done") => return "done",
-            Some("ineligible" | "inactive" | "captcha") => return "settled",
+            Some("ineligible" | "inactive" | "captcha" | "action_required") => return "settled",
             Some("failed") => return "failed",
             _ => {}
         }
@@ -893,6 +893,34 @@ mod tests {
     }
 
     #[test]
+    fn action_required_settles_the_day_without_auto_retry() {
+        let plan = plan("p", "07:00", "07:30");
+        let mut config = config_with_plan(plan.clone());
+        config.retry.auto_retry_enabled = true;
+        config.retry.fixed_retry_enabled = true;
+        config.retry.fixed_retry_times = vec!["12:00".to_string(), "20:00".to_string()];
+
+        let mut meta = base_meta("demo");
+        meta.last_checkin_day = Some("2026-12-19".to_string());
+        meta.last_checkin_outcome = Some("action_required".to_string());
+        meta.last_checkin_at = Some("2026-12-19T07:05:00+08:00".to_string());
+        let accounts = vec![input(&plan, 420 * 60, meta.clone())];
+        let now = at("2026-12-19T12:30:00+08:00");
+
+        assert_eq!(classify_slot_status(&meta, "2026-12-19", now), "settled");
+        assert!(evaluate_due_actions(
+            &CheckinEvaluationInputs {
+                config: &config,
+                accounts: &accounts,
+            },
+            now,
+        )
+        .is_empty());
+        let next = compute_next_run_at(&config, &accounts, now).expect("tomorrow estimate");
+        assert!(next.starts_with("2026-12-20T07:"), "{next}");
+    }
+
+    #[test]
     fn scheduled_action_fires_only_after_the_slot_and_not_when_disabled() {
         let plan = plan("p", "07:00", "07:30");
         let mut config = config_with_plan(plan.clone());
@@ -965,7 +993,14 @@ mod tests {
         let plan = plan("p", "07:00", "07:30");
         let config = config_with_plan(plan.clone());
         let now = at("2026-12-19T09:00:00+08:00");
-        for outcome in ["claimed", "done", "ineligible", "inactive", "captcha"] {
+        for outcome in [
+            "claimed",
+            "done",
+            "ineligible",
+            "inactive",
+            "captcha",
+            "action_required",
+        ] {
             let mut meta = base_meta("demo");
             meta.last_checkin_day = Some("2026-12-19".to_string());
             meta.last_checkin_outcome = Some(outcome.to_string());
@@ -1253,6 +1288,7 @@ mod tests {
             ("ineligible", "settled"),
             ("inactive", "settled"),
             ("captcha", "settled"),
+            ("action_required", "settled"),
             ("failed", "failed"),
         ] {
             meta.last_checkin_day = Some("2026-12-19".to_string());

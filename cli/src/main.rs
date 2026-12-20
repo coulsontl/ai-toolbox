@@ -9,7 +9,8 @@ use args::{
     ConfigMode, GatewayCommand, McpCommand, McpCreateFields, McpUpdateFields, ModelCommand,
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
-    PluginApiKeysCommand, PluginCommand, PluginSettingsFields, PluginTasksCommand, PricingCommand,
+    PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginSettingsFields,
+    PluginTasksCommand, PricingCommand,
     PrivacyCommand, PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand,
     RouteFields, SkillsCommand, TakeoverMode,
 };
@@ -163,6 +164,11 @@ fn plugin_command_timeout(command: &PluginCommand, base: u64) -> u64 {
         PluginCommand::Tasks {
             command: PluginTasksCommand::Run { .. },
         } => base.max(330),
+        // A plan run signs in every eligible account (and waits on the plugin).
+        PluginCommand::Checkin {
+            command: PluginCheckinCommand::PlanRun { .. },
+        } => base.max(330),
+        PluginCommand::AccountCheckin { .. } => base.max(330),
         _ => base,
     }
 }
@@ -547,6 +553,7 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 .body),
         },
         PluginCommand::ApiKeys { command } => run_plugin_api_keys(cli, &client, command),
+        PluginCommand::Checkin { command } => run_plugin_checkin(&client, command),
     }
 }
 
@@ -755,6 +762,269 @@ fn api_key_secret_output(json_mode: bool, response: Value) -> Value {
         return response;
     }
     json!({ "apiKey": response, "secretHint": true })
+}
+
+/// `aitoolbox plugin checkin ...`: schedule snapshot, plans, retry rules and
+/// run history. Every write goes through the control API's approval gate.
+fn run_plugin_checkin(
+    client: &Client,
+    command: &PluginCheckinCommand,
+) -> Result<Value, Failure> {
+    match command {
+        PluginCheckinCommand::Status => Ok(client
+            .request(Method::Get, "/v1/plugins/checkin", None)?
+            .body),
+        PluginCheckinCommand::SetEnabled { enabled } => Ok(client
+            .request(
+                Method::Put,
+                "/v1/plugins/checkin/enabled",
+                Some(&json!({ "enabled": enabled })),
+            )?
+            .body),
+        PluginCheckinCommand::PlanUpsert {
+            id,
+            name,
+            start,
+            end,
+            providers,
+            enabled,
+            json_body,
+        } => {
+            let body = checkin_plan_upsert_body(
+                name.as_deref(),
+                start.as_deref(),
+                end.as_deref(),
+                providers,
+                *enabled,
+                json_body.as_deref(),
+            )?;
+            let (method, path) = match id {
+                Some(id) => (Method::Put, checkin_plan_path(id)),
+                None => (Method::Post, "/v1/plugins/checkin/plans".to_string()),
+            };
+            Ok(client.request(method, &path, Some(&body))?.body)
+        }
+        PluginCheckinCommand::PlanEnable { id } => Ok(client
+            .request(
+                Method::Put,
+                &format!("{}/enabled", checkin_plan_path(id)),
+                Some(&json!({ "enabled": true })),
+            )?
+            .body),
+        PluginCheckinCommand::PlanDisable { id } => Ok(client
+            .request(
+                Method::Put,
+                &format!("{}/enabled", checkin_plan_path(id)),
+                Some(&json!({ "enabled": false })),
+            )?
+            .body),
+        PluginCheckinCommand::PlanDelete { id } => Ok(client
+            .request(Method::Delete, &checkin_plan_path(id), None)?
+            .body),
+        PluginCheckinCommand::PlanRun { id } => Ok(client
+            .request(
+                Method::Post,
+                &format!("{}/run", checkin_plan_path(id)),
+                Some(&json!({})),
+            )?
+            .body),
+        PluginCheckinCommand::Retry {
+            auto_retry,
+            delay_minutes,
+            max_retries,
+            fixed_retry,
+            fixed_times,
+            clear_fixed_times,
+            json_body,
+        } => {
+            let body = checkin_retry_body(
+                *auto_retry,
+                *delay_minutes,
+                *max_retries,
+                *fixed_retry,
+                fixed_times,
+                *clear_fixed_times,
+                json_body.as_deref(),
+            )?;
+            Ok(client
+                .request(Method::Put, "/v1/plugins/checkin/retry", Some(&body))?
+                .body)
+        }
+        PluginCheckinCommand::Runs {
+            range,
+            provider,
+            source,
+            outcome,
+            search,
+            limit,
+        } => Ok(client
+            .request(
+                Method::Get,
+                &checkin_runs_path(
+                    range.as_deref(),
+                    provider.as_deref(),
+                    source.as_deref(),
+                    outcome.as_deref(),
+                    search.as_deref(),
+                    *limit,
+                ),
+                None,
+            )?
+            .body),
+        PluginCheckinCommand::RunsClear => Ok(client
+            .request(Method::Delete, "/v1/plugins/checkin/runs", None)?
+            .body),
+    }
+}
+
+fn checkin_plan_path(id: &str) -> String {
+    format!("/v1/plugins/checkin/plans/{}", encode_segment(id))
+}
+
+/// Builds the plan body from flags, or loads a full `CheckinPlanInput` JSON
+/// object from `--json-body`. Omitted flags use the server defaults.
+fn checkin_plan_upsert_body(
+    name: Option<&str>,
+    start: Option<&str>,
+    end: Option<&str>,
+    providers: &[String],
+    enabled: Option<bool>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if let Some(source) = json_body {
+        let text = read_source(source)?;
+        return parse_json_object(&text, "--json-body");
+    }
+    let mut body = Map::new();
+    body.insert("name".to_string(), json!(name.unwrap_or("")));
+    body.insert("startTime".to_string(), json!(start.unwrap_or("07:00")));
+    body.insert("endTime".to_string(), json!(end.unwrap_or("07:30")));
+    body.insert(
+        "providers".to_string(),
+        Value::Array(checkin_provider_specs(providers)?),
+    );
+    if let Some(enabled) = enabled {
+        body.insert("enabled".to_string(), json!(enabled));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Parses repeatable `--provider PROVIDER_ID[=HH:mm]` specs into plan provider
+/// objects. A malformed spec is a local usage error (exit code 2).
+fn checkin_provider_specs(specs: &[String]) -> Result<Vec<Value>, Failure> {
+    let mut providers = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (provider_id, custom_start_time) = match spec.split_once('=') {
+            Some((provider_id, custom)) => (provider_id.trim(), Some(custom.trim())),
+            None => (spec.trim(), None),
+        };
+        if provider_id.is_empty() {
+            return Err(Failure::Usage(format!(
+                "Invalid --provider '{spec}': provider id is required (use PROVIDER_ID[=HH:mm])"
+            )));
+        }
+        let mut entry = Map::new();
+        entry.insert("providerId".to_string(), json!(provider_id));
+        if let Some(custom) = custom_start_time {
+            if !is_checkin_hhmm(custom) {
+                return Err(Failure::Usage(format!(
+                    "Invalid --provider '{spec}': custom start time must be HH:mm"
+                )));
+            }
+            entry.insert("customStartTime".to_string(), json!(custom));
+        }
+        providers.push(Value::Object(entry));
+    }
+    Ok(providers)
+}
+
+/// Strict `HH:mm` check (24-hour clock) for locally parsed compound flags.
+fn is_checkin_hhmm(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return false;
+    }
+    if !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return false;
+    }
+    let hour = u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0');
+    let minute = u32::from(bytes[3] - b'0') * 10 + u32::from(bytes[4] - b'0');
+    hour <= 23 && minute <= 59
+}
+
+/// Builds the partial retry body from flags, or loads a JSON object from
+/// `--json-body`. Omitted flags keep their stored values on the server.
+fn checkin_retry_body(
+    auto_retry: Option<bool>,
+    delay_minutes: Option<u32>,
+    max_retries: Option<u32>,
+    fixed_retry: Option<bool>,
+    fixed_times: &[String],
+    clear_fixed_times: bool,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if let Some(source) = json_body {
+        let text = read_source(source)?;
+        return parse_json_object(&text, "--json-body");
+    }
+    let mut body = Map::new();
+    if let Some(value) = auto_retry {
+        body.insert("autoRetryEnabled".to_string(), json!(value));
+    }
+    if let Some(value) = delay_minutes {
+        body.insert("retryDelayMinutes".to_string(), json!(value));
+    }
+    if let Some(value) = max_retries {
+        body.insert("maxRetriesPerDay".to_string(), json!(value));
+    }
+    if let Some(value) = fixed_retry {
+        body.insert("fixedRetryEnabled".to_string(), json!(value));
+    }
+    if clear_fixed_times {
+        body.insert("fixedRetryTimes".to_string(), json!([]));
+    } else if !fixed_times.is_empty() {
+        body.insert("fixedRetryTimes".to_string(), json!(fixed_times));
+    }
+    if body.is_empty() {
+        return Err(Failure::Usage(
+            "plugin checkin retry needs at least one retry flag or --json-body".to_string(),
+        ));
+    }
+    Ok(Value::Object(body))
+}
+
+fn checkin_runs_path(
+    range: Option<&str>,
+    provider: Option<&str>,
+    source: Option<&str>,
+    outcome: Option<&str>,
+    search: Option<&str>,
+    limit: Option<usize>,
+) -> String {
+    let mut params = Vec::new();
+    for (key, value) in [
+        ("range", range),
+        ("provider", provider),
+        ("source", source),
+        ("outcome", outcome),
+        ("search", search),
+    ] {
+        if let Some(value) = value {
+            params.push(format!("{key}={}", encode_query(value)));
+        }
+    }
+    if let Some(limit) = limit {
+        params.push(format!("limit={limit}"));
+    }
+    if params.is_empty() {
+        "/v1/plugins/checkin/runs".to_string()
+    } else {
+        format!("/v1/plugins/checkin/runs?{}", params.join("&"))
+    }
 }
 
 /// A probe performs a handshake and may discover a large transcript tree;
@@ -3023,6 +3293,346 @@ fn print_value(json_mode: bool, value: &Value) {
     print_human(value);
 }
 
+/// `providers=alpha@08:00,beta` for one plan; `(none)` when empty.
+fn checkin_provider_list(plan: &Map<String, Value>) -> String {
+    let providers = plan
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if providers.is_empty() {
+        return "(none)".to_string();
+    }
+    providers
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|provider| {
+            let id = text(provider.get("providerId"));
+            match provider
+                .get("customStartTime")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(custom) => format!("{id}@{custom}"),
+                None => id,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One line per check-in plan: `<name>  <id>  [enabled|disabled]  HH:mm-HH:mm  providers=...`.
+fn summarize_checkin_plan(plan: &Map<String, Value>) -> String {
+    let id = text(plan.get("id"));
+    let name = plan
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let mut line = if name.is_empty() || name == id {
+        id
+    } else {
+        format!("{name}  {id}")
+    };
+    line.push_str(match plan.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    line.push_str(&format!(
+        "  {}-{}",
+        text(plan.get("startTime")),
+        text(plan.get("endTime"))
+    ));
+    line.push_str(&format!("  providers={}", checkin_provider_list(plan)));
+    if let Some(last_run_at) = plan
+        .get("lastRunAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        line.push_str(&format!("  last_run={last_run_at}"));
+    }
+    line
+}
+
+/// `<timestamp>  <provider> / <account>  <source>  <outcome>  [plan=<name>]  [message]`.
+fn summarize_checkin_run(record: &Map<String, Value>) -> String {
+    let non_empty = |key: &str| {
+        record
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let provider = non_empty("providerName")
+        .or_else(|| non_empty("providerId"))
+        .unwrap_or_else(|| "-".to_string());
+    let account = non_empty("accountDisplayName")
+        .or_else(|| non_empty("accountKey"))
+        .unwrap_or_else(|| "-".to_string());
+    let source = non_empty("source").unwrap_or_else(|| "-".to_string());
+    let outcome = non_empty("outcome").unwrap_or_else(|| "-".to_string());
+    let mut line = format!(
+        "{}  {provider} / {account}  {source}  {outcome}",
+        text(record.get("timestamp"))
+    );
+    if let Some(plan_name) = non_empty("planName") {
+        line.push_str(&format!("  plan={plan_name}"));
+    }
+    if let Some(message) = non_empty("message") {
+        line.push_str(&format!("  {message}"));
+    }
+    line
+}
+
+fn format_checkin_retry_lines(object: &Map<String, Value>) -> Vec<String> {
+    let auto_enabled = object
+        .get("autoRetryEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delay = object
+        .get("retryDelayMinutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_retries = object
+        .get("maxRetriesPerDay")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let fixed_enabled = object
+        .get("fixedRetryEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fixed_times = object
+        .get("fixedRetryTimes")
+        .and_then(Value::as_array)
+        .map(|times| {
+            times
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let auto_detail = if auto_enabled {
+        format!("yes (every {delay}m, max {max_retries}/day)")
+    } else {
+        "no".to_string()
+    };
+    let fixed_detail = if fixed_enabled {
+        if fixed_times.is_empty() {
+            "yes (no times)".to_string()
+        } else {
+            format!("yes ({fixed_times})")
+        }
+    } else {
+        "no".to_string()
+    };
+    vec![
+        format!("auto retry:     {auto_detail}"),
+        format!("fixed retry:    {fixed_detail}"),
+    ]
+}
+
+/// Snapshot for `plugin checkin status`: today's progress, next run, plans
+/// (with nested overview rows) and the retry rules.
+fn format_checkin_snapshot(object: &Map<String, Value>) -> Vec<String> {
+    let config = object.get("config").and_then(Value::as_object);
+    let schedule = match config
+        .and_then(|config| config.get("enabled"))
+        .and_then(Value::as_bool)
+    {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "-",
+    };
+    let number = |key: &str| object.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![
+        format!("beijing day:    {}", text(object.get("beijingDay"))),
+        format!("schedule:       {schedule}"),
+        format!("next run:       {}", text(object.get("nextRunAt"))),
+        format!(
+            "today:          {}/{} completed, {} failed",
+            number("todayCompletedAccounts"),
+            number("todayTotalAccounts"),
+            number("todayFailedAccounts"),
+        ),
+    ];
+    let plans = object
+        .get("plans")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if plans.is_empty() {
+        lines.push("plans:          (none)".to_string());
+    } else {
+        lines.push(format!("plans:          {}", plans.len()));
+        for overview in plans {
+            let Some(overview) = overview.as_object() else {
+                continue;
+            };
+            let Some(plan) = overview.get("plan").and_then(Value::as_object) else {
+                continue;
+            };
+            let completed = overview
+                .get("completedAccounts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = overview
+                .get("totalAccounts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let failed = overview
+                .get("failedAccounts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lines.push(format!(
+                "  {}  {completed}/{total} completed, {failed} failed",
+                summarize_checkin_plan(plan)
+            ));
+        }
+    }
+    if let Some(retry) = config
+        .and_then(|config| config.get("retry"))
+        .and_then(Value::as_object)
+    {
+        lines.extend(format_checkin_retry_lines(retry));
+    }
+    lines
+}
+
+/// Schedule config for `plugin checkin set-enabled`.
+fn format_checkin_config(object: &Map<String, Value>) -> Vec<String> {
+    let schedule = if object.get("enabled").and_then(Value::as_bool) == Some(true) {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let mut lines = vec![format!("schedule:       {schedule}")];
+    if let Some(updated_at) = object
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("updated:        {updated_at}"));
+    }
+    let plans = object
+        .get("plans")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if plans.is_empty() {
+        lines.push("plans:          (none)".to_string());
+    } else {
+        lines.push(format!("plans:          {}", plans.len()));
+        for plan in plans {
+            if let Some(plan) = plan.as_object() {
+                lines.push(format!("  {}", summarize_checkin_plan(plan)));
+            }
+        }
+    }
+    if let Some(retry) = object.get("retry").and_then(Value::as_object) {
+        lines.extend(format_checkin_retry_lines(retry));
+    }
+    lines
+}
+
+/// One saved plan (`plan-upsert`, `plan-enable`, `plan-disable`).
+fn format_checkin_plan(object: &Map<String, Value>) -> Vec<String> {
+    let id = text(object.get("id"));
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let title = if name.is_empty() || name == id {
+        id
+    } else {
+        format!("{name}  {id}")
+    };
+    let status = match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "disabled",
+        _ => "enabled",
+    };
+    let mut lines = vec![
+        format!("plan:           {title}"),
+        format!("status:         {status}"),
+        format!(
+            "window:         {}-{}",
+            text(object.get("startTime")),
+            text(object.get("endTime"))
+        ),
+        format!("providers:      {}", checkin_provider_list(object)),
+    ];
+    if let Some(last_run_at) = object
+        .get("lastRunAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("last run:       {last_run_at}"));
+    }
+    lines
+}
+
+/// Result of `plan-run`: totals plus one line per account outcome.
+fn format_checkin_plan_run(object: &Map<String, Value>) -> Vec<String> {
+    let number = |key: &str| object.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![
+        format!("plan:           {}", text(object.get("planId"))),
+        format!(
+            "total:          {} (succeeded {}, failed {}, skipped {})",
+            number("total"),
+            number("succeeded"),
+            number("failed"),
+            number("skipped"),
+        ),
+    ];
+    let results = object
+        .get("results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if results.is_empty() {
+        lines.push("(no results)".to_string());
+    } else {
+        for result in results {
+            if let Some(result) = result.as_object() {
+                lines.push(summarize_checkin_run(result));
+            }
+        }
+    }
+    lines
+}
+
+/// Filtered run history for `plugin checkin runs`.
+fn format_checkin_runs(object: &Map<String, Value>) -> Vec<String> {
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let total = object.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "total:          {total} (showing {})",
+        items.len()
+    )];
+    if items.is_empty() {
+        lines.push("(none)".to_string());
+        return lines;
+    }
+    for item in items {
+        if let Some(item) = item.as_object() {
+            lines.push(summarize_checkin_run(item));
+        }
+    }
+    lines
+}
+
 fn print_human(value: &Value) {
     if value.is_null() {
         println!("ok");
@@ -3087,7 +3697,77 @@ fn print_human(value: &Value) {
             }
             return;
         }
+        // Check-in orchestration responses. The plan and snapshot shapes are
+        // checked before the generic collection loop so nested arrays do not
+        // collapse into `(none)`.
+        if object.contains_key("beijingDay")
+            && object.contains_key("todayTotalAccounts")
+            && object.contains_key("config")
+            && object.contains_key("plans")
+        {
+            for line in format_checkin_snapshot(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("enabled")
+            && object.contains_key("randomSeed")
+            && object.contains_key("plans")
+            && object.contains_key("retry")
+        {
+            for line in format_checkin_config(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("autoRetryEnabled")
+            && object.contains_key("retryDelayMinutes")
+            && object.contains_key("maxRetriesPerDay")
+            && object.contains_key("fixedRetryEnabled")
+            && object.contains_key("fixedRetryTimes")
+        {
+            for line in format_checkin_retry_lines(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("id")
+            && object.contains_key("startTime")
+            && object.contains_key("endTime")
+            && object.contains_key("providers")
+            && object.contains_key("enabled")
+        {
+            for line in format_checkin_plan(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.contains_key("planId")
+            && object.contains_key("total")
+            && object.contains_key("succeeded")
+            && object.contains_key("failed")
+            && object.contains_key("skipped")
+            && object.contains_key("results")
+        {
+            for line in format_checkin_plan_run(object) {
+                println!("{line}");
+            }
+            return;
+        }
+        if object.len() == 2
+            && object.get("items").is_some_and(Value::is_array)
+            && object.get("total").is_some_and(Value::is_number)
+        {
+            for line in format_checkin_runs(object) {
+                println!("{line}");
+            }
+            return;
+        }
         if object.get("deleted").and_then(Value::as_bool) == Some(true) {
+            if let Some(plan_id) = object.get("planId").and_then(Value::as_str) {
+                println!("deleted plan:   {plan_id}");
+                return;
+            }
             if let Some(id) = object.get("id").and_then(Value::as_str) {
                 println!("deleted:        {id}");
                 return;
@@ -3096,6 +3776,10 @@ fn print_human(value: &Value) {
         if object.len() == 1 {
             if let Some(removed) = object.get("removed").and_then(Value::as_bool) {
                 println!("removed:        {}", if removed { "yes" } else { "no" });
+                return;
+            }
+            if let Some(removed) = object.get("removed").and_then(Value::as_u64) {
+                println!("removed:        {removed} records");
                 return;
             }
         }
@@ -5273,6 +5957,369 @@ mod tests {
             120
         );
         assert_eq!(plugin_command_timeout(&PluginCommand::List, base), 120);
+    }
+
+    #[test]
+    fn plugin_checkin_plan_run_gets_a_longer_socket_timeout() {
+        let base = 120;
+        assert_eq!(
+            plugin_command_timeout(
+                &PluginCommand::Checkin {
+                    command: PluginCheckinCommand::PlanRun {
+                        id: "plan-1".to_string(),
+                    },
+                },
+                base,
+            ),
+            330
+        );
+        assert_eq!(
+            plugin_command_timeout(
+                &PluginCommand::Checkin {
+                    command: PluginCheckinCommand::Status,
+                },
+                base,
+            ),
+            base
+        );
+        assert_eq!(
+            plugin_command_timeout(
+                &PluginCommand::AccountCheckin {
+                    provider: "demo".to_string(),
+                    account: None,
+                    proxy: None,
+                },
+                base,
+            ),
+            330
+        );
+    }
+
+    #[test]
+    fn checkin_plan_upsert_body_defaults_providers_and_respects_flags() {
+        let body = checkin_plan_upsert_body(None, None, None, &[], None, None).unwrap();
+        assert_eq!(body["name"], "");
+        assert_eq!(body["startTime"], "07:00");
+        assert_eq!(body["endTime"], "07:30");
+        assert_eq!(body["providers"], json!([]));
+        assert!(body.get("enabled").is_none());
+
+        let body = checkin_plan_upsert_body(
+            Some("Morning"),
+            Some("07:10"),
+            Some("07:40"),
+            &["alpha=08:00".to_string(), "beta".to_string()],
+            Some(false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(body["name"], "Morning");
+        assert_eq!(body["startTime"], "07:10");
+        assert_eq!(body["endTime"], "07:40");
+        assert_eq!(body["enabled"], false);
+        assert_eq!(
+            body["providers"],
+            json!([
+                { "providerId": "alpha", "customStartTime": "08:00" },
+                { "providerId": "beta" }
+            ])
+        );
+
+        for specs in [
+            vec!["".to_string()],
+            vec!["=08:00".to_string()],
+            vec!["alpha=".to_string()],
+            vec!["alpha=8:00".to_string()],
+            vec!["alpha=24:00".to_string()],
+            vec!["alpha=08:60".to_string()],
+            vec!["alpha=08:00=09:00".to_string()],
+        ] {
+            let error =
+                checkin_plan_upsert_body(None, None, None, &specs, None, None).unwrap_err();
+            assert!(matches!(error, Failure::Usage(_)), "{specs:?}");
+        }
+    }
+
+    #[test]
+    fn checkin_json_body_flags_load_full_objects() {
+        let plan_path = std::env::temp_dir().join("aitoolbox-checkin-plan-test.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"id":"plan-1","name":"Morning","providers":[{"providerId":"alpha"}]}"#,
+        )
+        .unwrap();
+        let body = checkin_plan_upsert_body(
+            None,
+            None,
+            None,
+            &[],
+            None,
+            Some(plan_path.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(body["id"], "plan-1");
+        assert_eq!(body["name"], "Morning");
+        assert_eq!(body["providers"][0]["providerId"], "alpha");
+        std::fs::remove_file(&plan_path).ok();
+
+        let retry_path = std::env::temp_dir().join("aitoolbox-checkin-retry-test.json");
+        std::fs::write(&retry_path, r#"{"maxRetriesPerDay":4}"#).unwrap();
+        let body = checkin_retry_body(
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            Some(retry_path.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(body, json!({ "maxRetriesPerDay": 4 }));
+        std::fs::remove_file(&retry_path).ok();
+
+        let bad_path = std::env::temp_dir().join("aitoolbox-checkin-bad-test.json");
+        std::fs::write(&bad_path, "[]").unwrap();
+        assert!(matches!(
+            checkin_plan_upsert_body(
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Some(bad_path.to_str().unwrap()),
+            ),
+            Err(Failure::Usage(_))
+        ));
+        std::fs::write(&bad_path, "not json").unwrap();
+        assert!(matches!(
+            checkin_retry_body(
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                Some(bad_path.to_str().unwrap()),
+            ),
+            Err(Failure::Usage(_))
+        ));
+        std::fs::remove_file(&bad_path).ok();
+    }
+
+    #[test]
+    fn checkin_retry_body_builds_partial_patch_and_clear() {
+        let body = checkin_retry_body(
+            Some(true),
+            Some(45),
+            Some(5),
+            Some(false),
+            &["12:00".to_string(), "20:00".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "autoRetryEnabled": true,
+                "retryDelayMinutes": 45,
+                "maxRetriesPerDay": 5,
+                "fixedRetryEnabled": false,
+                "fixedRetryTimes": ["12:00", "20:00"],
+            })
+        );
+
+        let body = checkin_retry_body(None, None, None, None, &[], true, None).unwrap();
+        assert_eq!(body, json!({ "fixedRetryTimes": [] }));
+
+        let body = checkin_retry_body(None, Some(30), None, None, &[], false, None).unwrap();
+        assert_eq!(body, json!({ "retryDelayMinutes": 30 }));
+
+        assert!(matches!(
+            checkin_retry_body(None, None, None, None, &[], false, None),
+            Err(Failure::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn checkin_runs_path_encodes_only_provided_filters() {
+        assert_eq!(
+            checkin_runs_path(None, None, None, None, None, None),
+            "/v1/plugins/checkin/runs"
+        );
+        assert_eq!(
+            checkin_runs_path(
+                Some("7d"),
+                Some("demo"),
+                Some("retry"),
+                Some("action_required"),
+                Some("primary account"),
+                Some(50),
+            ),
+            "/v1/plugins/checkin/runs?range=7d&provider=demo&source=retry&outcome=action_required&search=primary%20account&limit=50"
+        );
+    }
+
+    #[test]
+    fn checkin_snapshot_and_config_render_plans_progress_and_retry_rules() {
+        let snapshot = json!({
+            "beijingDay": "2026-12-20",
+            "serverTime": "2026-12-20T07:05:00+08:00",
+            "nextRunAt": "2026-12-20T07:10:00+08:00",
+            "todayTotalAccounts": 3,
+            "todayCompletedAccounts": 2,
+            "todayFailedAccounts": 1,
+            "config": {
+                "enabled": true,
+                "randomSeed": "seed",
+                "updatedAt": "2026-12-20T00:00:00+08:00",
+                "plans": [],
+                "retry": {
+                    "autoRetryEnabled": true,
+                    "retryDelayMinutes": 30,
+                    "maxRetriesPerDay": 3,
+                    "fixedRetryEnabled": true,
+                    "fixedRetryTimes": ["12:00", "20:00"]
+                }
+            },
+            "plans": [{
+                "plan": {
+                    "id": "plan-1",
+                    "name": "Morning",
+                    "enabled": true,
+                    "startTime": "07:00",
+                    "endTime": "07:30",
+                    "providers": [
+                        { "providerId": "alpha", "customStartTime": "08:00" },
+                        { "providerId": "beta", "customStartTime": null }
+                    ],
+                    "lastRunAt": null
+                },
+                "totalAccounts": 3,
+                "completedAccounts": 2,
+                "failedAccounts": 1,
+                "windows": [],
+                "slots": []
+            }]
+        });
+        let lines = format_checkin_snapshot(snapshot.as_object().unwrap());
+        assert_eq!(lines[0], "beijing day:    2026-12-20");
+        assert!(lines.iter().any(|line| line == "schedule:       enabled"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "next run:       2026-12-20T07:10:00+08:00"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "today:          2/3 completed, 1 failed"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "Morning  plan-1  [enabled]  07:00-07:30  providers=alpha@08:00, beta"
+            ) && line.contains("2/3 completed, 1 failed")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "auto retry:     yes (every 30m, max 3/day)"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "fixed retry:    yes (12:00, 20:00)"), "{lines:?}");
+
+        let config = json!({
+            "enabled": false,
+            "randomSeed": "seed",
+            "updatedAt": "2026-12-20T00:00:00+08:00",
+            "plans": [{
+                "id": "plan-1",
+                "name": "Morning",
+                "enabled": true,
+                "startTime": "07:00",
+                "endTime": "07:30",
+                "providers": [],
+                "lastRunAt": "2026-12-19T07:10:00+08:00"
+            }],
+            "retry": {
+                "autoRetryEnabled": false,
+                "retryDelayMinutes": 30,
+                "maxRetriesPerDay": 3,
+                "fixedRetryEnabled": false,
+                "fixedRetryTimes": []
+            }
+        });
+        let lines = format_checkin_config(config.as_object().unwrap());
+        assert_eq!(lines[0], "schedule:       disabled");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "Morning  plan-1  [enabled]  07:00-07:30  providers=(none)  last_run=2026-12-19T07:10:00+08:00"
+            )),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "auto retry:     no"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "fixed retry:    no"), "{lines:?}");
+    }
+
+    #[test]
+    fn checkin_plan_run_and_runs_history_render_outcomes() {
+        let plan = json!({
+            "id": "plan-1",
+            "name": "Morning",
+            "enabled": false,
+            "startTime": "07:00",
+            "endTime": "07:30",
+            "providers": [{ "providerId": "alpha", "customStartTime": null }],
+            "lastRunAt": null
+        });
+        let lines = format_checkin_plan(plan.as_object().unwrap());
+        assert_eq!(lines[0], "plan:           Morning  plan-1");
+        assert_eq!(lines[1], "status:         disabled");
+        assert_eq!(lines[2], "window:         07:00-07:30");
+        assert_eq!(lines[3], "providers:      alpha");
+
+        let record = json!({
+            "id": "run-1",
+            "timestamp": "2026-12-20T07:05:00+08:00",
+            "beijingDay": "2026-12-20",
+            "providerId": "alpha",
+            "providerName": "Alpha Channel",
+            "accountKey": "primary",
+            "accountDisplayName": "Primary Account",
+            "source": "scheduled",
+            "planId": "plan-1",
+            "planName": "Morning",
+            "windowLabel": "07:00-07:30",
+            "outcome": "action_required",
+            "message": "Open the vendor page to finish verification"
+        });
+        let run = json!({
+            "planId": "plan-1",
+            "total": 1,
+            "succeeded": 0,
+            "failed": 0,
+            "skipped": 1,
+            "results": [record]
+        });
+        let lines = format_checkin_plan_run(run.as_object().unwrap());
+        assert_eq!(lines[0], "plan:           plan-1");
+        assert_eq!(
+            lines[1],
+            "total:          1 (succeeded 0, failed 0, skipped 1)"
+        );
+        assert!(
+            lines[2].contains(
+                "Alpha Channel / Primary Account  scheduled  action_required  plan=Morning  Open the vendor page to finish verification"
+            ),
+            "{lines:?}"
+        );
+
+        let runs = json!({ "items": [record], "total": 4 });
+        let lines = format_checkin_runs(runs.as_object().unwrap());
+        assert_eq!(lines[0], "total:          4 (showing 1)");
+        assert!(
+            lines[1].starts_with(
+                "2026-12-20T07:05:00+08:00  Alpha Channel / Primary Account  scheduled  action_required"
+            ),
+            "{lines:?}"
+        );
+
+        let empty = json!({ "items": [], "total": 0 });
+        assert_eq!(
+            format_checkin_runs(empty.as_object().unwrap()),
+            vec![
+                "total:          0 (showing 0)".to_string(),
+                "(none)".to_string()
+            ]
+        );
     }
 
     #[test]

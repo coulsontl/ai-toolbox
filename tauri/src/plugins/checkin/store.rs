@@ -19,7 +19,11 @@ use serde_json::Value;
 use crate::db::helpers::{db_get, db_put};
 use crate::db::schema::{DbTable, PluginEntityKind};
 use crate::db::SqliteDbState;
+use crate::plugins::background_tasks::{
+    account_plugin_enabled, PluginResolutionContext,
+};
 use crate::plugins::bun_host::auth::{self, PluginAccountSummary};
+use crate::plugins::gateway_bridge::PluginProviderRow;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::store as plugin_store;
 use crate::plugins::types::{InstalledPluginRecord, PluginAccountMetaRecord};
@@ -434,16 +438,20 @@ pub fn apply_provider_switch_to_plans(
 pub struct RuntimeAccounts {
     pub accounts: Vec<PluginAccountSummary>,
     pub metas: HashMap<String, PluginAccountMetaRecord>,
-    pub enabled_plugins: HashSet<String>,
-    pub provider_plugins: HashMap<String, String>,
+    /// Installed plugin records resolved against the cached provider listing.
+    pub plugin_resolution: PluginResolutionContext,
 }
 
 /// Read the sign-in list, account metadata and installed plugin state that
 /// feed scheduling. A broken or missing `plugin-auth.json` degrades to "no
 /// signed-in accounts" so the snapshot still renders.
+///
+/// `cached_provider_rows` is the already-cached gateway provider listing (an
+/// empty slice is fine); resolving never starts the Bun host.
 pub fn load_runtime_accounts(
     db: &SqliteDbState,
     paths: &PluginPaths,
+    cached_provider_rows: &[PluginProviderRow],
 ) -> Result<RuntimeAccounts, String> {
     let accounts = match auth::list_accounts(db, paths) {
         Ok(accounts) => accounts,
@@ -457,18 +465,11 @@ pub fn load_runtime_accounts(
         .map(|meta| (meta.id.clone(), meta))
         .collect();
     let records: Vec<InstalledPluginRecord> = plugin_store::list_installed_plugins(db)?;
-    let enabled_plugins = records
-        .iter()
-        .filter(|record| record.enabled)
-        .map(|record| record.id.clone())
-        .collect();
-    let provider_plugins =
-        crate::plugins::background_tasks::provider_plugin_ids(&records);
+    let plugin_resolution = PluginResolutionContext::from_records(&records, cached_provider_rows);
     Ok(RuntimeAccounts {
         accounts,
         metas,
-        enabled_plugins,
-        provider_plugins,
+        plugin_resolution,
     })
 }
 
@@ -564,11 +565,10 @@ pub fn build_account_inputs(
                     provider_id: provider_id.to_string(),
                     ..PluginAccountMetaRecord::default()
                 });
-                let plugin_enabled = crate::plugins::background_tasks::account_plugin_enabled(
+                let plugin_enabled = account_plugin_enabled(
                     stored_meta,
                     provider_id,
-                    &runtime.provider_plugins,
-                    &runtime.enabled_plugins,
+                    &runtime.plugin_resolution,
                 );
                 let account_display_name = account
                     .and_then(|account| non_empty(&account.display_name))
@@ -668,10 +668,11 @@ pub fn build_snapshot(
     db: &SqliteDbState,
     paths: &PluginPaths,
     provider_names: &HashMap<String, String>,
+    cached_provider_rows: &[PluginProviderRow],
     now: DateTime<FixedOffset>,
 ) -> Result<CheckinScheduleSnapshot, String> {
     let config = load_config(db)?;
-    let runtime = load_runtime_accounts(db, paths)?;
+    let runtime = load_runtime_accounts(db, paths, cached_provider_rows)?;
     let today = planner::beijing_day(now);
     let inputs = build_account_inputs(&config, &today, &runtime, provider_names);
     let next_run_at = planner::compute_next_run_at(&config, &inputs, now);
@@ -1273,7 +1274,7 @@ mod tests {
 
         let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
         let names = HashMap::from([("demo".to_string(), "Demo Channel".to_string())]);
-        let snapshot = build_snapshot(&db, &paths, &names, now).unwrap();
+        let snapshot = build_snapshot(&db, &paths, &names, &[], now).unwrap();
         assert_eq!(snapshot.beijing_day, "2026-12-19");
         assert_eq!(snapshot.today_total_accounts, 2);
         assert_eq!(snapshot.today_completed_accounts, 1);
@@ -1371,7 +1372,7 @@ mod tests {
         save_config(&db, &config).unwrap();
 
         let now = DateTime::parse_from_rfc3339("2026-12-19T08:40:00+08:00").unwrap();
-        let snapshot = build_snapshot(&db, &paths, &HashMap::new(), now).unwrap();
+        let snapshot = build_snapshot(&db, &paths, &HashMap::new(), &[], now).unwrap();
         assert_eq!(snapshot.today_total_accounts, 2);
         assert_eq!(snapshot.today_failed_accounts, 1);
         assert_eq!(snapshot.today_completed_accounts, 0);
@@ -1518,6 +1519,230 @@ mod tests {
             .checkin_runs_dir()
             .join("2026-12-20.jsonl")
             .is_file());
+    }
+
+    fn dynamic_open_code_plugin(enabled: bool) -> InstalledPluginRecord {
+        InstalledPluginRecord {
+            id: "opencode-anyrouter-auth".to_string(),
+            spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+            package_name: "opencode-anyrouter-auth".to_string(),
+            display_name: "AnyRouter Auth".to_string(),
+            kind: PluginKind::Provider,
+            enabled,
+            has_provider_entry: true,
+            providers: Vec::new(),
+            ..InstalledPluginRecord::default()
+        }
+    }
+
+    fn legacy_anyrouter_meta() -> PluginAccountMetaRecord {
+        PluginAccountMetaRecord {
+            id: "anyrouter".to_string(),
+            plugin_id: "anyrouter".to_string(),
+            provider_id: "anyrouter".to_string(),
+            enabled: true,
+            ..PluginAccountMetaRecord::default()
+        }
+    }
+
+    fn plan_for_providers(plan_id: &str, providers: &[&str]) -> CheckinPlan {
+        CheckinPlan {
+            id: plan_id.to_string(),
+            name: plan_id.to_string(),
+            enabled: true,
+            start_time: "07:00".to_string(),
+            end_time: "07:30".to_string(),
+            providers: providers
+                .iter()
+                .map(|provider_id| CheckinPlanProvider {
+                    provider_id: (*provider_id).to_string(),
+                    custom_start_time: None,
+                })
+                .collect(),
+            last_run_at: None,
+        }
+    }
+
+    #[test]
+    fn dynamic_provider_plugin_schedules_accounts_with_a_legacy_plugin_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+
+        plugin_store::upsert_installed_plugin(&db, &dynamic_open_code_plugin(true)).unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({"anyrouter": {"type": "api", "key": "token"}}).to_string(),
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(&db, &legacy_anyrouter_meta()).unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![plan_for_providers("dynamic", &["anyrouter"])];
+        config.random_seed = "seed-for-dynamic-plugin".to_string();
+        save_config(&db, &config).unwrap();
+
+        let today = "2026-12-19";
+        let runtime = load_runtime_accounts(&db, &paths, &[]).unwrap();
+        let inputs = build_account_inputs(&config, today, &runtime, &HashMap::new());
+        assert_eq!(inputs.len(), 1);
+        assert!(
+            inputs[0].plugin_enabled,
+            "dynamic provider plugin must enable its account"
+        );
+
+        let before_window = DateTime::parse_from_rfc3339("2026-12-19T06:00:00+08:00").unwrap();
+        let snapshot =
+            build_snapshot(&db, &paths, &HashMap::new(), &[], before_window).unwrap();
+        let next_run_at = snapshot
+            .next_run_at
+            .expect("snapshot must schedule a next run");
+        assert!(next_run_at.starts_with("2026-12-19T07:"), "{next_run_at}");
+
+        let after_slot = DateTime::parse_from_rfc3339("2026-12-19T07:45:00+08:00").unwrap();
+        let due = planner::evaluate_due_actions(
+            &planner::CheckinEvaluationInputs {
+                config: &config,
+                accounts: &inputs,
+            },
+            after_slot,
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].provider_id, "anyrouter");
+        assert_eq!(due[0].account_key, "anyrouter");
+
+        // The cached provider listing maps the dynamic provider id back to
+        // its plugin and keeps the same decision.
+        let cached_rows = vec![PluginProviderRow {
+            id: "anyrouter".to_string(),
+            spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+            ..PluginProviderRow::default()
+        }];
+        let cached_runtime = load_runtime_accounts(&db, &paths, &cached_rows).unwrap();
+        let cached_inputs = build_account_inputs(&config, today, &cached_runtime, &HashMap::new());
+        assert_eq!(cached_inputs.len(), 1);
+        assert!(cached_inputs[0].plugin_enabled);
+    }
+
+    #[test]
+    fn disabled_dynamic_provider_plugin_is_not_scheduled() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+
+        plugin_store::upsert_installed_plugin(&db, &dynamic_open_code_plugin(false)).unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({"anyrouter": {"type": "api", "key": "token"}}).to_string(),
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(&db, &legacy_anyrouter_meta()).unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![plan_for_providers("dynamic", &["anyrouter"])];
+        config.random_seed = "seed-for-disabled-dynamic".to_string();
+        save_config(&db, &config).unwrap();
+
+        let today = "2026-12-19";
+        let runtime = load_runtime_accounts(&db, &paths, &[]).unwrap();
+        let inputs = build_account_inputs(&config, today, &runtime, &HashMap::new());
+        assert_eq!(inputs.len(), 1);
+        assert!(!inputs[0].plugin_enabled);
+
+        let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
+        let snapshot = build_snapshot(&db, &paths, &HashMap::new(), &[], now).unwrap();
+        assert_eq!(snapshot.next_run_at, None);
+        let due = planner::evaluate_due_actions(
+            &planner::CheckinEvaluationInputs {
+                config: &config,
+                accounts: &inputs,
+            },
+            now,
+        );
+        assert!(due.is_empty());
+    }
+
+    #[test]
+    fn disabled_static_provider_plugin_stays_disabled_next_to_a_dynamic_plugin() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+
+        plugin_store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "qoder-plugin".to_string(),
+                spec: "qoder-plugin".to_string(),
+                package_name: "qoder-plugin".to_string(),
+                kind: PluginKind::Provider,
+                enabled: false,
+                has_provider_entry: true,
+                providers: vec!["qoder".to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        plugin_store::upsert_installed_plugin(&db, &dynamic_open_code_plugin(true)).unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({
+                "qoder": {"type": "oauth", "access": "qoder-token"},
+                "anyrouter": {"type": "api", "key": "anyrouter-token"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "qoder".to_string(),
+                // Legacy fallback value: the provider id.
+                plugin_id: "qoder".to_string(),
+                provider_id: "qoder".to_string(),
+                enabled: true,
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(&db, &legacy_anyrouter_meta()).unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![plan_for_providers("mixed", &["qoder", "anyrouter"])];
+        config.random_seed = "seed-for-mixed-plugins".to_string();
+        save_config(&db, &config).unwrap();
+
+        let runtime = load_runtime_accounts(&db, &paths, &[]).unwrap();
+        let inputs = build_account_inputs(&config, "2026-12-19", &runtime, &HashMap::new());
+        assert_eq!(inputs.len(), 2);
+        let qoder_input = inputs
+            .iter()
+            .find(|input| input.provider_id == "qoder")
+            .expect("qoder input");
+        assert!(
+            !qoder_input.plugin_enabled,
+            "disabled static plugin must stay disabled"
+        );
+        let dynamic_input = inputs
+            .iter()
+            .find(|input| input.provider_id == "anyrouter")
+            .expect("dynamic input");
+        assert!(dynamic_input.plugin_enabled);
+
+        let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
+        assert_eq!(
+            planner::compute_next_run_at(&config, std::slice::from_ref(qoder_input), now),
+            None,
+            "disabled static plugin must not drive next_run_at"
+        );
+        let due = planner::evaluate_due_actions(
+            &planner::CheckinEvaluationInputs {
+                config: &config,
+                accounts: &inputs,
+            },
+            now,
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].provider_id, "anyrouter");
     }
 
     #[test]

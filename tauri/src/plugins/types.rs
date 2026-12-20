@@ -1452,7 +1452,8 @@ pub struct PluginAccountMetaRecord {
     /// The vendor's own day boundary (`until`) reported by the check-in.
     #[serde(default)]
     pub last_checkin_until: Option<String>,
-    /// `claimed` | `done` | `ineligible` | `inactive` | `captcha` | `failed`.
+    /// `claimed` | `done` | `ineligible` | `inactive` | `captcha` |
+    /// `action_required` | `failed`.
     #[serde(default)]
     pub last_checkin_outcome: Option<String>,
     #[serde(default)]

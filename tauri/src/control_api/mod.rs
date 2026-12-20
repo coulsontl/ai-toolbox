@@ -18,6 +18,7 @@ pub mod routes_gateway;
 pub mod routes_mcp;
 pub mod routes_plugins;
 pub mod routes_plugins_api_keys;
+pub mod routes_plugins_checkin;
 pub mod routes_plugins_personas;
 pub mod routes_plugins_readers;
 pub mod routes_plugins_routing;

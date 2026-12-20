@@ -570,6 +570,7 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
     if (outcome === 'ineligible') return t('plugins.checkin.outcome.ineligible');
     if (outcome === 'inactive') return t('plugins.checkin.outcome.inactive');
     if (outcome === 'captcha') return t('plugins.checkin.outcome.captcha');
+    if (outcome === 'action_required') return t('plugins.checkin.outcome.actionRequired');
     if (outcome === 'failed') return t('plugins.checkin.outcome.failed');
     const trimmed = (outcome ?? '').trim();
     return trimmed || t('plugins.checkin.outcome.unknown');
@@ -577,7 +578,7 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
 
   const outcomeClass = (outcome: string | null | undefined): string => {
     if (outcome === 'claimed' || outcome === 'done') return styles.outcomeSuccess;
-    if (outcome === 'captcha') return styles.outcomeWarning;
+    if (outcome === 'captcha' || outcome === 'action_required') return styles.outcomeWarning;
     if (outcome === 'failed') return styles.outcomeError;
     return styles.outcomeNeutral;
   };
@@ -1133,6 +1134,7 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
       { value: 'ineligible', label: t('plugins.checkin.outcome.ineligible') },
       { value: 'inactive', label: t('plugins.checkin.outcome.inactive') },
       { value: 'captcha', label: t('plugins.checkin.outcome.captcha') },
+      { value: 'action_required', label: t('plugins.checkin.outcome.actionRequired') },
       { value: 'failed', label: t('plugins.checkin.outcome.failed') },
     ];
     const hasActiveFilters = rangeFilter !== 'all'

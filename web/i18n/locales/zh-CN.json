@@ -10225,7 +10225,8 @@
         "inactive": "未激活",
         "captcha": "需验证码",
         "failed": "失败",
-        "unknown": "未知"
+        "unknown": "未知",
+        "actionRequired": "需先完成操作"
       },
       "editor": {
         "newTitle": "新建签到计划",

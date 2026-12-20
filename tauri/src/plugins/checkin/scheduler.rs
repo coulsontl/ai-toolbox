@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -255,8 +254,9 @@ impl CheckinScheduler {
     }
 
     /// Immediately run every eligible account of one plan, regardless of the
-    /// schedule's enabled switches and clock slots. Terminal results, the
-    /// vendor's `until` guard and accounts already in flight are skipped.
+    /// schedule's enabled switches, clock slots, terminal results or the
+    /// vendor's `until` guard. Only disabled accounts/plugins and accounts
+    /// already in flight are skipped.
     pub async fn run_plan_now(
         &self,
         manager: PluginManagerState,
@@ -271,7 +271,12 @@ impl CheckinScheduler {
             .find(|plan| plan.id == plan_id)
             .cloned()
             .ok_or_else(|| format!("Check-in plan '{plan_id}' was not found"))?;
-        let runtime = store::load_runtime_accounts(manager.db(), manager.paths())?;
+        let cached_provider_rows = manager.gateway().cached_provider_rows();
+        let runtime = store::load_runtime_accounts(
+            manager.db(),
+            manager.paths(),
+            &cached_provider_rows,
+        )?;
         let now = planner::beijing_now();
         let today = planner::beijing_day(now);
         let provider_names = store::provider_display_names(&manager);
@@ -288,7 +293,12 @@ impl CheckinScheduler {
 
         let mut eligible: Vec<&CheckinAccountInput> = Vec::new();
         for input in plan_inputs {
-            if manual_run_skip_reason(input, &today, now).is_some() {
+            if let Some(reason) = manual_run_skip_reason(input) {
+                log::info!(
+                    "Immediate check-in skipped {}/{}: {reason}",
+                    input.provider_id,
+                    input.account_key
+                );
                 result.skipped += 1;
             } else {
                 eligible.push(input);
@@ -297,12 +307,22 @@ impl CheckinScheduler {
         let mut pending = eligible.len();
         for input in eligible {
             if self.is_stop_requested() {
+                log::info!(
+                    "Immediate check-in skipped {}/{}: stop_requested",
+                    input.provider_id,
+                    input.account_key
+                );
                 result.skipped += 1;
                 pending = pending.saturating_sub(1);
                 continue;
             }
             let Some(claim) = self.try_claim_account(&input.provider_id, &input.account_key)
             else {
+                log::info!(
+                    "Immediate check-in skipped {}/{}: account_in_flight",
+                    input.provider_id,
+                    input.account_key
+                );
                 result.skipped += 1;
                 pending = pending.saturating_sub(1);
                 continue;
@@ -369,41 +389,15 @@ fn emit_run_changed(app: Option<&AppHandle>, record: &CheckinRunRecord) {
     }
 }
 
-/// Why an immediate plan run skips one account. Mirrors the automatic
-/// scheduler's terminal/vendor-day gates while ignoring enabled switches.
-fn manual_run_skip_reason(
-    input: &CheckinAccountInput,
-    today: &str,
-    now: DateTime<FixedOffset>,
-) -> Option<&'static str> {
+/// Why an immediate plan run skips one account. Manual runs ignore schedule
+/// enablement, terminal results and the vendor's `until` guard; only a
+/// disabled account or plugin cannot run.
+fn manual_run_skip_reason(input: &CheckinAccountInput) -> Option<&'static str> {
     if !input.account_enabled {
         return Some("account_disabled");
     }
     if !input.plugin_enabled {
         return Some("plugin_disabled");
-    }
-    if let Some(until) = input
-        .meta
-        .last_checkin_until
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-    {
-        if now < until {
-            return Some("waiting_until");
-        }
-    }
-    let same_day = input.meta.last_checkin_day.as_deref() == Some(today)
-        && !planner::vendor_day_rolled(&input.meta, now);
-    if same_day {
-        let outcome = input.meta.last_checkin_outcome.as_deref().map(str::trim);
-        if matches!(
-            outcome,
-            Some("claimed" | "done" | "ineligible" | "inactive" | "captcha")
-        ) {
-            return Some("already_settled_today");
-        }
     }
     None
 }
@@ -457,7 +451,12 @@ async fn run_scheduled_tick(
     if !config.enabled || stop_requested.load(Ordering::SeqCst) {
         return;
     }
-    let runtime = match store::load_runtime_accounts(manager.db(), manager.paths()) {
+    let cached_provider_rows = manager.gateway().cached_provider_rows();
+    let runtime = match store::load_runtime_accounts(
+        manager.db(),
+        manager.paths(),
+        &cached_provider_rows,
+    ) {
         Ok(runtime) => runtime,
         Err(error) => {
             log::warn!("Failed to load accounts for check-in scheduling: {error}");
@@ -690,101 +689,185 @@ mod tests {
     }
 
     #[test]
-    fn manual_run_skip_reason_covers_terminal_until_and_disabled_plugin() {
-        let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
-        let today = "2026-12-19";
+    fn manual_run_skip_reason_allows_settled_and_waiting_accounts_but_blocks_disabled() {
         let fresh = account_input("demo", "demo", PluginAccountMetaRecord::default());
-        assert_eq!(manual_run_skip_reason(&fresh, today, now), None);
+        assert_eq!(manual_run_skip_reason(&fresh), None);
 
         let mut failed_today = fresh.clone();
-        failed_today.meta.last_checkin_day = Some(today.to_string());
+        failed_today.meta.last_checkin_day = Some("2026-12-19".to_string());
         failed_today.meta.last_checkin_outcome = Some("failed".to_string());
-        assert_eq!(manual_run_skip_reason(&failed_today, today, now), None);
+        assert_eq!(manual_run_skip_reason(&failed_today), None);
 
         let mut claimed_today = failed_today.clone();
-        claimed_today.meta.last_checkin_outcome = Some("claimed".to_string());
-        assert_eq!(
-            manual_run_skip_reason(&claimed_today, today, now),
-            Some("already_settled_today")
-        );
-        for settled in ["done", "ineligible", "inactive", "captcha"] {
+        for settled in [
+            "claimed",
+            "done",
+            "ineligible",
+            "inactive",
+            "captcha",
+            "action_required",
+        ] {
+            claimed_today.meta.last_checkin_day = Some("2026-12-19".to_string());
             claimed_today.meta.last_checkin_outcome = Some(settled.to_string());
-            assert_eq!(
-                manual_run_skip_reason(&claimed_today, today, now),
-                Some("already_settled_today")
-            );
+            assert_eq!(manual_run_skip_reason(&claimed_today), None, "{settled}");
         }
 
         let mut waiting = fresh.clone();
-        waiting.meta.last_checkin_until = Some("2026-12-19T09:00:00+08:00".to_string());
-        assert_eq!(
-            manual_run_skip_reason(&waiting, today, now),
-            Some("waiting_until")
-        );
-        waiting.meta.last_checkin_until = Some("2026-12-19T07:00:00+08:00".to_string());
-        assert_eq!(manual_run_skip_reason(&waiting, today, now), None);
+        waiting.meta.last_checkin_until = Some("2099-12-19T09:00:00+08:00".to_string());
+        assert_eq!(manual_run_skip_reason(&waiting), None);
+        waiting.meta.last_checkin_until = Some("2020-12-19T07:00:00+08:00".to_string());
+        assert_eq!(manual_run_skip_reason(&waiting), None);
 
         let mut plugin_disabled = fresh.clone();
         plugin_disabled.plugin_enabled = false;
         assert_eq!(
-            manual_run_skip_reason(&plugin_disabled, today, now),
+            manual_run_skip_reason(&plugin_disabled),
             Some("plugin_disabled")
         );
         let mut account_disabled = fresh;
         account_disabled.account_enabled = false;
         assert_eq!(
-            manual_run_skip_reason(&account_disabled, today, now),
+            manual_run_skip_reason(&account_disabled),
             Some("account_disabled")
         );
     }
 
     #[test]
-    fn manual_run_skip_reason_allows_same_day_done_after_vendor_day_rolls() {
-        let today = "2026-12-19";
+    fn manual_run_skip_reason_allows_same_day_done_regardless_of_vendor_day() {
         let mut rolled = account_input("demo", "demo", PluginAccountMetaRecord::default());
-        rolled.meta.last_checkin_day = Some(today.to_string());
+        rolled.meta.last_checkin_day = Some("2026-12-19".to_string());
         rolled.meta.last_checkin_outcome = Some("done".to_string());
         rolled.meta.last_checkin_at = Some("2026-12-19T09:00:00+08:00".to_string());
         rolled.meta.last_checkin_until = Some("2026-12-19T10:00:00+08:00".to_string());
+        assert_eq!(manual_run_skip_reason(&rolled), None);
 
-        // Still inside the old vendor day: the `until` gate blocks manual runs.
-        assert_eq!(
-            manual_run_skip_reason(
-                &rolled,
-                today,
-                DateTime::parse_from_rfc3339("2026-12-19T09:30:00+08:00").unwrap()
-            ),
-            Some("waiting_until")
-        );
-        // Past `until` with an older check-in: the manual run is allowed.
-        assert_eq!(
-            manual_run_skip_reason(
-                &rolled,
-                today,
-                DateTime::parse_from_rfc3339("2026-12-19T10:05:00+08:00").unwrap()
-            ),
-            None
-        );
-        // Missing `last_checkin_at` also counts as pre-boundary.
+        // Missing `last_checkin_at` also remains eligible for manual runs.
         rolled.meta.last_checkin_at = None;
-        assert_eq!(
-            manual_run_skip_reason(
-                &rolled,
-                today,
-                DateTime::parse_from_rfc3339("2026-12-19T10:05:00+08:00").unwrap()
-            ),
-            None
-        );
-        // A newer check-in at/after `until` settles the new vendor day.
+        assert_eq!(manual_run_skip_reason(&rolled), None);
+
+        // A newer check-in at/after `until` never blocks the manual run either.
         rolled.meta.last_checkin_at = Some("2026-12-19T10:05:00+08:00".to_string());
+        assert_eq!(manual_run_skip_reason(&rolled), None);
+    }
+
+    fn dynamic_plugin_account_manager(
+        plugin_enabled: bool,
+    ) -> (PluginManagerState, tempfile::TempDir) {
+        use crate::plugins::store as plugin_store;
+        use crate::plugins::types::{InstalledPluginRecord, PluginKind};
+
+        let (manager, dir) = test_manager();
+        manager.paths().ensure_dirs().expect("plugin dirs");
+        plugin_store::upsert_installed_plugin(
+            manager.db(),
+            &InstalledPluginRecord {
+                id: "opencode-anyrouter-auth".to_string(),
+                spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+                package_name: "opencode-anyrouter-auth".to_string(),
+                kind: PluginKind::Provider,
+                enabled: plugin_enabled,
+                has_provider_entry: true,
+                providers: Vec::new(),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .expect("install dynamic plugin");
+        let now = planner::beijing_now();
+        let today = planner::beijing_day(now);
+        let until = (now + chrono::Duration::hours(1)).to_rfc3339();
+        plugin_store::upsert_account_meta(
+            manager.db(),
+            &PluginAccountMetaRecord {
+                id: "anyrouter".to_string(),
+                // Legacy fallback value: the provider id, not an installed
+                // plugin id.
+                plugin_id: "anyrouter".to_string(),
+                provider_id: "anyrouter".to_string(),
+                enabled: true,
+                last_checkin_day: Some(today),
+                last_checkin_outcome: Some("claimed".to_string()),
+                last_checkin_at: Some(now.to_rfc3339()),
+                last_checkin_until: Some(until),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .expect("save account meta");
+        std::fs::write(
+            manager.paths().auth_path(),
+            serde_json::json!({"anyrouter": {"type": "api", "key": "test-token"}}).to_string(),
+        )
+        .expect("write auth file");
+        crate::plugins::checkin::store::upsert_plan(
+            manager.db(),
+            CheckinPlanInput {
+                id: Some("dynamic".to_string()),
+                name: "Dynamic".to_string(),
+                enabled: Some(true),
+                start_time: "07:00".to_string(),
+                end_time: "07:30".to_string(),
+                providers: vec![CheckinPlanProvider {
+                    provider_id: "anyrouter".to_string(),
+                    custom_start_time: None,
+                }],
+            },
+        )
+        .expect("save dynamic plan");
+        (manager, dir)
+    }
+
+    #[tokio::test]
+    async fn run_plan_now_attempts_dynamic_plugin_accounts_settled_today_or_waiting_until() {
+        use crate::plugins::store as plugin_store;
+        use crate::settings::proxy_pool::ProxySelection;
+
+        let (manager, _dir) = dynamic_plugin_account_manager(true);
+        // Force a deterministic failure before the Bun host is started so the
+        // test proves the account was attempted (not skipped) without
+        // downloading or launching Bun.
+        plugin_store::set_provider_proxy(
+            manager.db(),
+            "anyrouter",
+            Some(ProxySelection::profile("missing-profile")),
+        )
+        .expect("set invalid proxy profile");
+        let scheduler = CheckinScheduler::with_options(CheckinSchedulerOptions {
+            initial_delay: Duration::ZERO,
+            tick_interval: Duration::ZERO,
+            inter_account_delay_secs: (0, 0),
+        });
+        let result = scheduler
+            .run_plan_now(manager.clone(), None, "dynamic")
+            .await
+            .expect("run plan");
+        assert_eq!(result.total, 1);
         assert_eq!(
-            manual_run_skip_reason(
-                &rolled,
-                today,
-                DateTime::parse_from_rfc3339("2026-12-19T10:10:00+08:00").unwrap()
-            ),
-            Some("already_settled_today")
+            result.skipped, 0,
+            "manual run must not skip settled or waiting accounts"
         );
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].source, "manual");
+        assert_eq!(result.results[0].outcome, "failed");
+    }
+
+    #[tokio::test]
+    async fn run_plan_now_skips_accounts_of_a_disabled_dynamic_plugin() {
+        let (manager, _dir) = dynamic_plugin_account_manager(false);
+        let scheduler = CheckinScheduler::with_options(CheckinSchedulerOptions {
+            initial_delay: Duration::ZERO,
+            tick_interval: Duration::ZERO,
+            inter_account_delay_secs: (0, 0),
+        });
+        let result = scheduler
+            .run_plan_now(manager.clone(), None, "dynamic")
+            .await
+            .expect("run plan");
+        assert_eq!(result.total, 1);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, 0);
+        assert!(result.results.is_empty());
     }
 
     #[tokio::test]

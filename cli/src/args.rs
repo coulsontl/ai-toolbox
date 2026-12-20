@@ -296,6 +296,11 @@ pub enum PluginCommand {
         #[command(subcommand)]
         command: PluginApiKeysCommand,
     },
+    /// Inspect and control automatic plugin check-in orchestration
+    Checkin {
+        #[command(subcommand)]
+        command: PluginCheckinCommand,
+    },
 }
 
 /// Subcommands of `aitoolbox plugin tasks`.
@@ -417,6 +422,126 @@ pub enum PluginApiKeysCommand {
         #[arg(long, default_value = "all")]
         range: String,
     },
+}
+
+/// Subcommands of `aitoolbox plugin checkin`.
+#[derive(Debug, Subcommand)]
+pub enum PluginCheckinCommand {
+    /// Show the check-in snapshot: today's progress, plans and next run
+    Status,
+    /// Turn the whole check-in schedule on or off
+    SetEnabled {
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Create a check-in plan, or update one when --id is given
+    PlanUpsert {
+        /// Update this plan id instead of creating a new plan (switches POST to PUT)
+        #[arg(long)]
+        id: Option<String>,
+        /// Plan display name (default: empty)
+        #[arg(long)]
+        name: Option<String>,
+        /// Window start time in HH:mm (default: 07:00)
+        #[arg(long, value_name = "HH:mm")]
+        start: Option<String>,
+        /// Window end time in HH:mm (default: 07:30)
+        #[arg(long, value_name = "HH:mm")]
+        end: Option<String>,
+        /// Provider channel, optionally with a custom start time: PROVIDER_ID[=HH:mm] (repeatable)
+        #[arg(long = "provider", value_name = "PROVIDER_ID[=HH:mm]")]
+        providers: Vec<String>,
+        /// Enable or disable the plan (defaults to enabled on create)
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        /// Full plan JSON input (file path or - for stdin); mutually exclusive with --name/--start/--end/--provider/--enabled
+        #[arg(
+            long,
+            value_name = "PATH|-",
+            conflicts_with_all = ["name", "start", "end", "providers", "enabled"]
+        )]
+        json_body: Option<String>,
+    },
+    /// Enable one check-in plan
+    PlanEnable { id: String },
+    /// Disable one check-in plan
+    PlanDisable { id: String },
+    /// Delete one check-in plan
+    PlanDelete { id: String },
+    /// Run one check-in plan now and wait for its result
+    PlanRun { id: String },
+    /// Update check-in retry rules (partial patch; omitted fields keep stored values)
+    #[command(group(
+        ArgGroup::new("retry_change")
+            .required(true)
+            .multiple(true)
+            .args([
+                "auto_retry",
+                "delay_minutes",
+                "max_retries",
+                "fixed_retry",
+                "fixed_times",
+                "clear_fixed_times",
+                "json_body",
+            ])
+    ))]
+    Retry {
+        /// Enable or disable automatic delayed retries
+        #[arg(long = "auto-retry", value_name = "true|false", action = clap::ArgAction::Set)]
+        auto_retry: Option<bool>,
+        /// Delay between automatic retries in minutes (5..=720)
+        #[arg(long = "delay-minutes", value_name = "N")]
+        delay_minutes: Option<u32>,
+        /// Maximum automatic retries per account per day (1..=20)
+        #[arg(long = "max-retries", value_name = "N")]
+        max_retries: Option<u32>,
+        /// Enable or disable fixed daily retry slots
+        #[arg(long = "fixed-retry", value_name = "true|false", action = clap::ArgAction::Set)]
+        fixed_retry: Option<bool>,
+        /// Fixed daily retry time in HH:mm (repeatable)
+        #[arg(long = "fixed-time", value_name = "HH:mm", conflicts_with = "clear_fixed_times")]
+        fixed_times: Vec<String>,
+        /// Clear all fixed daily retry times
+        #[arg(long = "clear-fixed-times")]
+        clear_fixed_times: bool,
+        /// Retry patch JSON (file path or - for stdin); mutually exclusive with the flags above
+        #[arg(
+            long,
+            value_name = "PATH|-",
+            conflicts_with_all = [
+                "auto_retry",
+                "delay_minutes",
+                "max_retries",
+                "fixed_retry",
+                "fixed_times",
+                "clear_fixed_times",
+            ]
+        )]
+        json_body: Option<String>,
+    },
+    /// List check-in run history (newest first)
+    Runs {
+        /// Time window: all, today, 7d or 30d
+        #[arg(long, value_name = "all|today|7d|30d")]
+        range: Option<String>,
+        /// Filter by provider (channel) id
+        #[arg(long)]
+        provider: Option<String>,
+        /// Filter by trigger source: scheduled, retry or manual
+        #[arg(long, value_name = "scheduled|retry|manual")]
+        source: Option<String>,
+        /// Filter by outcome: claimed, done, ineligible, inactive, captcha, action_required or failed
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Search account, provider, plan or message text
+        #[arg(long)]
+        search: Option<String>,
+        /// Maximum records to return (1..=1000)
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Delete all check-in run records
+    RunsClear,
 }
 
 /// Partial update flags for `plugin settings`. No flag (and no `--json-body`)
@@ -3480,6 +3605,416 @@ mod tests {
                     command: PluginApiKeysCommand::Usage { ref range, .. }
                 }
             } if range == "last_7_days"
+        ));
+    }
+
+    #[test]
+    fn parses_plugin_checkin_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "checkin", "status"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::Status
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "set-enabled",
+            "--enabled",
+            "false",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command: PluginCommand::Checkin {
+                command: PluginCheckinCommand::SetEnabled { enabled },
+            },
+        } = parsed.command
+        else {
+            panic!("expected `plugin checkin set-enabled`");
+        };
+        assert!(!enabled);
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "set-enabled",
+            "--enabled"
+        ])
+        .is_err());
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "checkin", "plan-upsert"]).unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Checkin {
+                    command:
+                        PluginCheckinCommand::PlanUpsert {
+                            id,
+                            name,
+                            start,
+                            end,
+                            providers,
+                            enabled,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin checkin plan-upsert`");
+        };
+        assert!(id.is_none());
+        assert!(name.is_none());
+        assert!(start.is_none());
+        assert!(end.is_none());
+        assert!(providers.is_empty());
+        assert!(enabled.is_none());
+        assert!(json_body.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "plan-upsert",
+            "--id",
+            "plan-1",
+            "--name",
+            "Morning",
+            "--start",
+            "07:10",
+            "--end",
+            "07:40",
+            "--provider",
+            "alpha=08:00",
+            "--provider",
+            "beta",
+            "--enabled",
+            "false",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Checkin {
+                    command:
+                        PluginCheckinCommand::PlanUpsert {
+                            id,
+                            name,
+                            start,
+                            end,
+                            providers,
+                            enabled,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin checkin plan-upsert`");
+        };
+        assert_eq!(id.as_deref(), Some("plan-1"));
+        assert_eq!(name.as_deref(), Some("Morning"));
+        assert_eq!(start.as_deref(), Some("07:10"));
+        assert_eq!(end.as_deref(), Some("07:40"));
+        assert_eq!(providers, vec!["alpha=08:00", "beta"]);
+        assert_eq!(enabled, Some(false));
+        assert!(json_body.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "plan-upsert",
+            "--json-body",
+            "plan.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::PlanUpsert { ref json_body, .. }
+                }
+            } if json_body.as_deref() == Some("plan.json")
+        ));
+        for conflicting in [
+            vec!["--json-body", "plan.json", "--name", "Morning"],
+            vec!["--json-body", "plan.json", "--start", "07:00"],
+            vec!["--json-body", "plan.json", "--end", "07:30"],
+            vec!["--json-body", "plan.json", "--provider", "alpha"],
+            vec!["--json-body", "plan.json", "--enabled", "true"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    std::iter::once("aitoolbox")
+                        .chain(["plugin", "checkin", "plan-upsert"].iter().copied())
+                        .chain(conflicting.iter().copied())
+                )
+                .is_err(),
+                "{conflicting:?}"
+            );
+        }
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "plan-enable",
+            "plan-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::PlanEnable { ref id }
+                }
+            } if id == "plan-1"
+        ));
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "plan-disable",
+            "plan-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::PlanDisable { ref id }
+                }
+            } if id == "plan-1"
+        ));
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "plan-delete",
+            "plan-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::PlanDelete { ref id }
+                }
+            } if id == "plan-1"
+        ));
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "plan-run",
+            "plan-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::PlanRun { ref id }
+                }
+            } if id == "plan-1"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "retry",
+            "--auto-retry",
+            "false",
+            "--delay-minutes",
+            "45",
+            "--max-retries",
+            "5",
+            "--fixed-retry",
+            "true",
+            "--fixed-time",
+            "12:00",
+            "--fixed-time",
+            "20:00",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Checkin {
+                    command:
+                        PluginCheckinCommand::Retry {
+                            auto_retry,
+                            delay_minutes,
+                            max_retries,
+                            fixed_retry,
+                            fixed_times,
+                            clear_fixed_times,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin checkin retry`");
+        };
+        assert_eq!(auto_retry, Some(false));
+        assert_eq!(delay_minutes, Some(45));
+        assert_eq!(max_retries, Some(5));
+        assert_eq!(fixed_retry, Some(true));
+        assert_eq!(fixed_times, vec!["12:00", "20:00"]);
+        assert!(!clear_fixed_times);
+        assert!(json_body.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "retry",
+            "--clear-fixed-times",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::Retry {
+                        clear_fixed_times: true,
+                        ..
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "retry",
+            "--json-body",
+            "-",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::Retry { ref json_body, .. }
+                }
+            } if json_body.as_deref() == Some("-")
+        ));
+
+        // Retry needs at least one change flag; conflicting combinations fail.
+        assert!(Cli::try_parse_from(["aitoolbox", "plugin", "checkin", "retry"]).is_err());
+        for conflicting in [
+            vec!["--fixed-time", "12:00", "--clear-fixed-times"],
+            vec!["--json-body", "retry.json", "--delay-minutes", "30"],
+            vec!["--json-body", "retry.json", "--auto-retry", "true"],
+            vec!["--json-body", "retry.json", "--clear-fixed-times"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    std::iter::once("aitoolbox")
+                        .chain(["plugin", "checkin", "retry"].iter().copied())
+                        .chain(conflicting.iter().copied())
+                )
+                .is_err(),
+                "{conflicting:?}"
+            );
+        }
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "retry",
+            "--auto-retry"
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "runs",
+            "--range",
+            "7d",
+            "--provider",
+            "demo",
+            "--source",
+            "retry",
+            "--outcome",
+            "action_required",
+            "--search",
+            "primary",
+            "--limit",
+            "50",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Checkin {
+                    command:
+                        PluginCheckinCommand::Runs {
+                            range,
+                            provider,
+                            source,
+                            outcome,
+                            search,
+                            limit,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin checkin runs`");
+        };
+        assert_eq!(range.as_deref(), Some("7d"));
+        assert_eq!(provider.as_deref(), Some("demo"));
+        assert_eq!(source.as_deref(), Some("retry"));
+        assert_eq!(outcome.as_deref(), Some("action_required"));
+        assert_eq!(search.as_deref(), Some("primary"));
+        assert_eq!(limit, Some(50));
+
+        let parsed = Cli::try_parse_from(["aitoolbox", "plugin", "checkin", "runs"]).unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Checkin {
+                    command:
+                        PluginCheckinCommand::Runs {
+                            range,
+                            provider,
+                            source,
+                            outcome,
+                            search,
+                            limit,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin checkin runs`");
+        };
+        assert!(range.is_none());
+        assert!(provider.is_none());
+        assert!(source.is_none());
+        assert!(outcome.is_none());
+        assert!(search.is_none());
+        assert!(limit.is_none());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "checkin",
+            "runs-clear",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Checkin {
+                    command: PluginCheckinCommand::RunsClear
+                }
+            }
         ));
     }
 

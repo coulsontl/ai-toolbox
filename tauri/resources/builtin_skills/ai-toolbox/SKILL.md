@@ -84,7 +84,7 @@ aitoolbox cli list --json
 | 会话管理 | 浏览、搜索、重命名、导入、导出和删除各 CLI 的会话记录；插件 Agent（`agent:<id>`）通过 `magpie.agent` 的 `sessions` 提供只读浏览，动态 CLI 会出现在筛选列表 | 各 CLI Tab 的会话区或 `Session` 入口 |
 | WSL / SSH 同步 | 把本机配置、MCP 和 Skills 同步到 WSL 或远程 SSH 主机 | `Settings` → WSL / SSH |
 | 备份恢复 | 本地、WebDAV、GitHub/Gitee 私有仓库备份，可加密、可自动执行 | `Settings` → 备份 |
-| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、自动签到编排（计划/错峰/失败重试/记录）、模型发现、模型标签 `magpie.tag`、账号卡片动作 `auth.action`、模型流式转发）、可排序的 `rquickjs` 网关中间件（含 `onProvider`/`onAccount`、路由策略 `strategies`、Web 全局对象与大整数保护）、异步 `magpie.hooks`、`search` 搜索/读页 hooks、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、网关首页自定义画布组件 `aiToolbox.gatewayWidgets` 与只读统计 Bridge `window.aiToolbox.gateway`（需 `gateway:stats:read`）、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器）、隐私规则包 `magpie.privacyRules`（pf-serve 规则包，按分类开关生效）、插件定时任务（`aiToolbox.tasks`、`.task.js` 单文件脚本与内置编辑器、多渠道通知），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
+| 插件体系 | 安装、重载、检查更新和升级 Magpie / OpenCode 兼容插件；Provider 渠道（多账号、额度、签到、自动签到编排（计划/错峰/失败重试/记录，可用 `aitoolbox plugin checkin` 与 `/v1/plugins/checkin/*` 管理）、模型发现、模型标签 `magpie.tag`、账号卡片动作 `auth.action`、模型流式转发）、可排序的 `rquickjs` 网关中间件（含 `onProvider`/`onAccount`、路由策略 `strategies`、Web 全局对象与大整数保护）、异步 `magpie.hooks`、`search` 搜索/读页 hooks、`tool` 钩子到本机 MCP、自定义页面 / `magpie.actions` / `magpie.panels`、CLI Agent 插件（`magpie.agent`，含 `sessions` 会话浏览与 `sessions.usage` 用量采集）、扩展插件（`kind: "extension"`：自定义顶栏工作台 Tab `aiToolbox.tabs`、网关首页自定义画布组件 `aiToolbox.gatewayWidgets` 与只读统计 Bridge `window.aiToolbox.gateway`（需 `gateway:stats:read`）、系统托盘快捷菜单 `aiToolbox.tray`、私有 KV/文件、声明式或交互式目录授权文件读写、只读 SQLite、域名白名单外部 HTTP、隔离原生子 Webview，以及 `aiToolbox.readers` 只读数据源读取器）、隐私规则包 `magpie.privacyRules`（pf-serve 规则包，按分类开关生效）、插件定时任务（`aiToolbox.tasks`、`.task.js` 单文件脚本与内置编辑器、多渠道通知），并用能力矩阵提示未支持项 | `Plugins` / 插件中心，或 `aitoolbox plugin` / `aitoolbox reader` |
 | 插件工具中心 | 集中管理启用插件声明的网络搜索/读页源与插件 MCP 工具：搜索源能力（搜索/读页）、参与模式、仅兜底、优先级与超时；fast / balanced / full 路由、RRF 融合、查询缓存与 MCP 输出预算；`/mcp/plugins` 端点复制与同步到全部 CLI；插件工具的 `skills:read` 标记；右侧抽屉实时测试 `web_search` / `web_fetch` | 插件中心 → 工具中心（`/plugins/tools`） |
 | 插件 API 密钥 | 为网关 `/plugin/<provider>` 路由生成可停用的 `sk-atb-...` 密钥：全局验证开关（默认关闭）、可选非本机访问（监听 `0.0.0.0`，强绑定验证）、全局与单密钥两级来源 IP/CIDR 白名单、限定渠道、按密钥统计请求数/Token/费用、轮换与删除；完整明文只在桌面端显示 | 插件中心 → API 密钥，或 `aitoolbox plugin api-keys` |
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
@@ -110,6 +110,9 @@ aitoolbox plugin reorder <id>... # 设置插件/中间件执行顺序（L1，#1 
 aitoolbox plugin provider-tags <provider> --tag cn --tag gpt  # 设置渠道标签（--clear 清空，L1）
 aitoolbox plugin api-keys list   # 网关 API 密钥：验证开关、非本机监听、IP 白名单、掩码预览与用量（L0）
 aitoolbox plugin api-keys network --allow-remote true --allow-ip 192.168.31.0/24  # 允许局域网访问（需先开启验证，L1）
+aitoolbox plugin checkin status  # 自动签到编排快照：今日进度、下次执行、计划与补签规则（L0）
+aitoolbox plugin checkin plan-upsert --name Morning --start 07:00 --end 07:30 --provider demo=07:10  # 创建/更新签到计划（带 --id 为更新，L1）
+aitoolbox plugin checkin runs --range today --outcome failed  # 签到记录（L0；runs-clear 为 L2）
 aitoolbox reader list            # 读取器、插件启用状态、运行时与精确目标状态（L0）
 aitoolbox reader probe --plugin-id <id> --reader-id <reader> --tool qodercli --source-kind transcript  # 只读探测（L1）
 aitoolbox reader runtime-probe node --path <PATH>  # 保存前验证 Node.js 可执行文件（L0）

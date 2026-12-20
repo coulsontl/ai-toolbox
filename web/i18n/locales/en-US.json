@@ -10228,7 +10228,8 @@
         "inactive": "Inactive",
         "captcha": "Captcha required",
         "failed": "Failed",
-        "unknown": "Unknown"
+        "unknown": "Unknown",
+        "actionRequired": "Action required"
       },
       "editor": {
         "newTitle": "New check-in plan",

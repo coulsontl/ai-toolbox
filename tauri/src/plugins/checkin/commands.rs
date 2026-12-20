@@ -27,10 +27,12 @@ pub fn plugins_checkin_get_snapshot(
     manager: State<'_, PluginManagerState>,
 ) -> Result<CheckinScheduleSnapshot, String> {
     let provider_names = store::provider_display_names(manager.inner());
+    let cached_provider_rows = manager.gateway().cached_provider_rows();
     store::build_snapshot(
         manager.db(),
         manager.paths(),
         &provider_names,
+        &cached_provider_rows,
         planner::beijing_now(),
     )
 }
