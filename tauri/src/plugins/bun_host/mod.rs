@@ -117,7 +117,7 @@ pub struct PluginToolSet {
 
 /// One search API a plugin's `search` hook exports, as `host.js::searchList`
 /// reported it in the `init` reply:
-/// `{search: {<id>: {name, keysURL?, keyOptional?, url?, auth?, read?}}}`.
+/// `{search: {<id>: {name, keysURL?, keyOptional?, url?, auth?, execute?, read?}}}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginSearchDef {
     pub id: String,
@@ -128,8 +128,21 @@ pub struct PluginSearchDef {
     pub need_url: bool,
     /// Provider id the API signs in as, empty when it takes a key instead.
     pub auth: String,
+    /// Whether the entry exports an `execute` hook for searching the web.
+    /// Read-only entries (`execute` missing) are false and never receive
+    /// web search queries.
+    pub searches: bool,
     /// Whether the entry also exports a `read` hook for fetching pages.
     pub reads: bool,
+    /// `defaultFallbackOnly: true` in the hook: route as a fallback source
+    /// until the user overrides it.
+    pub default_fallback_only: bool,
+    /// `defaultModes: [...]` in the hook: modes the source takes part in
+    /// until the user overrides them. Empty means every mode.
+    pub default_modes: Vec<String>,
+    /// `readPriority: true` in the hook: try this reader before ordinary
+    /// readers for page fetches.
+    pub read_priority: bool,
 }
 
 /// Every search API one plugin gives, cached from the host's `init` reply.
@@ -2214,7 +2227,8 @@ fn parse_plugin_tool_set(plugin: &Value) -> Option<PluginToolSet> {
 
 /// One plugin's `init` entry as a search set: the `searches` array
 /// `host.js::searchList` attached (`id`, `name`, `keysURL`, `keyOptional`,
-/// `needURL`, `auth`, `reads`). Entries without an id are dropped.
+/// `needURL`, `auth`, `searches`, `reads`, `defaultFallbackOnly`,
+/// `defaultModes`, `readPriority`). Entries without an id are dropped.
 fn parse_plugin_search_set(plugin: &Value) -> Option<PluginSearchSet> {
     let spec = plugin.get("spec").and_then(Value::as_str)?.trim();
     if spec.is_empty() {
@@ -2258,7 +2272,34 @@ fn parse_plugin_search_set(plugin: &Value) -> Option<PluginSearchSet> {
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
+                // Older hosts/listings omit `searches`: default to true so a
+                // normal search entry keeps working.
+                searches: search
+                    .get("searches")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 reads: search.get("reads").and_then(Value::as_bool).unwrap_or(false),
+                default_fallback_only: search
+                    .get("defaultFallbackOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                default_modes: search
+                    .get("defaultModes")
+                    .and_then(Value::as_array)
+                    .map(|modes| {
+                        modes
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|mode| !mode.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                read_priority: search
+                    .get("readPriority")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })
         })
         .collect::<Vec<_>>();
@@ -3861,7 +3902,16 @@ mod tests {
                     "keyOptional": true,
                     "needURL": true,
                     "auth": "demo-auth",
-                    "reads": true
+                    "searches": true,
+                    "reads": true,
+                    "defaultModes": [" full ", "", "fast"]
+                },
+                {
+                    "id": "reader",
+                    "searches": false,
+                    "reads": true,
+                    "defaultFallbackOnly": true,
+                    "readPriority": true
                 },
                 { "id": "bare" },
                 { "name": "no id" }
@@ -3869,7 +3919,7 @@ mod tests {
         });
         let set = parse_plugin_search_set(&plugin).unwrap();
         assert_eq!(set.spec, "@scope/demo");
-        assert_eq!(set.searches.len(), 2);
+        assert_eq!(set.searches.len(), 3);
         assert_eq!(
             set.searches[0],
             PluginSearchDef {
@@ -3879,16 +3929,40 @@ mod tests {
                 key_optional: true,
                 need_url: true,
                 auth: "demo-auth".to_string(),
+                searches: true,
                 reads: true,
+                default_fallback_only: false,
+                default_modes: vec!["full".to_string(), "fast".to_string()],
+                read_priority: false,
             }
         );
-        assert_eq!(set.searches[1].id, "bare");
-        assert_eq!(set.searches[1].name, "bare");
-        assert!(set.searches[1].keys_url.is_empty());
-        assert!(!set.searches[1].key_optional);
-        assert!(!set.searches[1].need_url);
-        assert!(set.searches[1].auth.is_empty());
-        assert!(!set.searches[1].reads);
+        assert_eq!(
+            set.searches[1],
+            PluginSearchDef {
+                id: "reader".to_string(),
+                name: "reader".to_string(),
+                keys_url: String::new(),
+                key_optional: false,
+                need_url: false,
+                auth: String::new(),
+                searches: false,
+                reads: true,
+                default_fallback_only: true,
+                default_modes: Vec::new(),
+                read_priority: true,
+            }
+        );
+        assert_eq!(set.searches[2].id, "bare");
+        assert_eq!(set.searches[2].name, "bare");
+        assert!(set.searches[2].keys_url.is_empty());
+        assert!(!set.searches[2].key_optional);
+        assert!(!set.searches[2].need_url);
+        assert!(set.searches[2].auth.is_empty());
+        assert!(set.searches[2].searches, "missing searches defaults to true");
+        assert!(!set.searches[2].reads);
+        assert!(!set.searches[2].default_fallback_only);
+        assert!(set.searches[2].default_modes.is_empty());
+        assert!(!set.searches[2].read_priority);
 
         assert!(parse_plugin_search_set(&json!({ "spec": "demo", "searches": [] })).is_none());
         assert!(parse_plugin_search_set(&json!({ "spec": "demo" })).is_none());

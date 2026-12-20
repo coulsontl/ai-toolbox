@@ -41,6 +41,7 @@ import {
   getMarketInstallSpec,
   getMarketListingKey,
   GITHUB_DISCOVER_MARKET_ID,
+  isBuiltinMarketListing,
   MARKET_PAGE_SIZE,
 } from '../utils/marketHelpers';
 import PluginIcon from './PluginIcon';
@@ -179,7 +180,10 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
       if (listing.builtinAgentId) {
         await installPluginAgent(listing.builtinAgentId);
       } else {
-        await installPlugin(getMarketInstallSpec(listing), listing.marketIds[0] ?? null);
+        const marketId = isBuiltinMarketListing(listing)
+          ? null
+          : (listing.marketIds[0] ?? null);
+        await installPlugin(getMarketInstallSpec(listing), marketId);
       }
       message.success(
         t('plugins.market.installSuccess', {
@@ -203,7 +207,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
       : market.name;
 
   const marketNameFor = (listing: MarketPluginListing) => {
-    if (listing.builtinAgentId) {
+    if (isBuiltinMarketListing(listing)) {
       return t('plugins.market.detail.builtinSource');
     }
     const name = listing.marketIds
@@ -523,7 +527,11 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
                         {listing.name || listingKey}
                       </span>
                       <span className={styles.sourceRow}>
-                        {listing.community ? (
+                        {isBuiltinMarketListing(listing) ? (
+                          <span className={styles.builtinTag}>
+                            {t('plugins.source.builtin')}
+                          </span>
+                        ) : listing.community ? (
                           <>
                             <ShieldCheck
                               size={12}

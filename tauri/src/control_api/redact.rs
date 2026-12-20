@@ -108,11 +108,38 @@ fn redact_object(object: &mut Map<String, Value>) {
             continue;
         }
         if is_secret_key(key, value) {
-            *value = Value::String(REDACTED.to_string());
+            redact_secret_value(value);
             continue;
         }
         redact_value(value);
     }
+}
+
+/// Whether `value` is an array holding at least one string.
+///
+/// `keys` / `tokens` name credential lists when they hold strings; a number
+/// such as `tokens: 42`, an empty array or an array of plain numbers stays
+/// readable, while a mixed array is still masked so no secret slips through
+/// on a type mismatch.
+fn holds_string_secrets(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().any(Value::is_string))
+}
+
+/// Masks a secret-named value. A string array keeps its shape and length so
+/// `options.channels.exa.keys` still reports how many keys are configured
+/// while every element becomes `***`; any other value collapses to one `***`.
+fn redact_secret_value(value: &mut Value) {
+    if let Value::Array(items) = value {
+        if items.iter().all(Value::is_string) {
+            for item in items.iter_mut() {
+                *item = Value::String(REDACTED.to_string());
+            }
+            return;
+        }
+    }
+    *value = Value::String(REDACTED.to_string());
 }
 
 /// Normalizes a JSON key or header name for credential matching.
@@ -164,6 +191,18 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
             | "service_tier"
     ) {
         return false;
+    }
+
+    // Credential collections stored as a list of keys/tokens. `keys` and
+    // `tokens` are only secrets when they hold a non-empty string array
+    // (plugins such as builtin:search-x store `channels.<id>.keys: [...]`),
+    // while plain `tokens: 42` remains a usage counter.
+    if matches!(
+        normalized.as_str(),
+        "keys" | "tokens" | "apikeys" | "disabledapikeys"
+    ) && holds_string_secrets(value)
+    {
+        return true;
     }
 
     if matches!(
@@ -488,16 +527,26 @@ pub fn contains_redacted(value: &Value) -> bool {
 
 /// Removes redaction placeholders from a patch tree.
 ///
-/// A masked scalar means "keep the stored value", and a masked array element
-/// has no stored counterpart to point at, so both are dropped instead of being
-/// written through. Objects are rebuilt without their masked members so the
-/// remaining sibling fields still apply.
+/// A masked scalar means "keep the stored value", and an array made up only of
+/// masks keeps it too (a GET -> PATCH round trip of a masked `keys` list). A
+/// masked array element in a mixed list has no stored counterpart to point at,
+/// so it is dropped instead of being written through. Objects are rebuilt
+/// without their masked members so the remaining sibling fields still apply.
 fn drop_redacted(value: Value) -> Option<Value> {
     match value {
         Value::String(text) if text.contains(REDACTED) => None,
-        Value::Array(items) => Some(Value::Array(
-            items.into_iter().filter_map(drop_redacted).collect(),
-        )),
+        Value::Array(items) => {
+            let had_masked = items.iter().any(contains_redacted);
+            let kept: Vec<Value> = items.into_iter().filter_map(drop_redacted).collect();
+            // A list made up only of masks (for example a masked `keys` /
+            // `tokens` array echoed back) keeps the stored value; an
+            // explicitly empty array still replaces it.
+            if had_masked && kept.is_empty() {
+                None
+            } else {
+                Some(Value::Array(kept))
+            }
+        }
         Value::Object(map) => Some(Value::Object(
             map.into_iter()
                 .filter_map(|(key, value)| drop_redacted(value).map(|value| (key, value)))
@@ -872,8 +921,8 @@ mod tests {
 
         redact_value(&mut value);
 
-        assert_eq!(value["apiKeys"], REDACTED);
-        assert_eq!(value["disabledApiKeys"], REDACTED);
+        assert_eq!(value["apiKeys"], json!(["***", "***"]));
+        assert_eq!(value["disabledApiKeys"], json!(["***"]));
         assert_eq!(value["apiKeyPreview"], "sk-f...0001");
         assert_eq!(
             value["apiKeyPreviews"],
@@ -1042,6 +1091,166 @@ mod tests {
             "apiKey": "sk-real"
         });
         assert!(has_secret_value(&with_secret));
+    }
+
+    #[test]
+    fn search_x_options_mask_key_arrays_and_tokens_element_wise() {
+        let mut value = json!({
+            "channels": {
+                "exa": {
+                    "enabled": true,
+                    "baseUrl": "https://api.exa.ai",
+                    "keys": ["exa-secret-1", "exa-secret-2"],
+                    "strategy": "round_robin"
+                },
+                "tavily": {
+                    "enabled": true,
+                    "baseUrl": "https://api.tavily.com",
+                    "keys": ["tvly-secret"],
+                    "strategy": "random",
+                    "includeRawContent": false
+                },
+                "firecrawl": {
+                    "enabled": false,
+                    "baseUrl": "https://api.firecrawl.dev",
+                    "keys": ["fc-secret"],
+                    "strategy": "failover",
+                    "scrapeContent": true
+                },
+                "tinyfish": {
+                    "enabled": false,
+                    "searchUrl": "https://api.search.tinyfish.ai",
+                    "fetchUrl": "https://api.fetch.tinyfish.ai",
+                    "keys": [],
+                    "strategy": "round_robin"
+                },
+                "searxng": {
+                    "enabled": true,
+                    "baseUrl": "http://127.0.0.1:8080"
+                },
+                "grok": {
+                    "enabled": false,
+                    "baseUrl": "http://127.0.0.1:8000/v1",
+                    "model": "grok-4.20-fast",
+                    "keys": ["grok-secret-1"],
+                    "strategy": "round_robin"
+                },
+                "github": {
+                    "enabled": true,
+                    "token": "ghp_secret_token_value"
+                }
+            },
+            "tokens": ["tok-a", "tok-b"],
+            "emptyKeys": [],
+            "usage": { "tokens": 42 }
+        });
+
+        assert!(has_secret_value(&value));
+        redact_value(&mut value);
+
+        assert_eq!(value["channels"]["exa"]["keys"], json!(["***", "***"]));
+        assert_eq!(value["channels"]["tavily"]["keys"], json!(["***"]));
+        assert_eq!(value["channels"]["firecrawl"]["keys"], json!(["***"]));
+        assert_eq!(value["channels"]["tinyfish"]["keys"], json!([]));
+        assert_eq!(value["channels"]["grok"]["keys"], json!(["***"]));
+        assert_eq!(value["tokens"], json!(["***", "***"]));
+        assert_eq!(value["emptyKeys"], json!([]));
+        assert_eq!(value["usage"]["tokens"], 42);
+
+        // Non-secret configuration survives intact.
+        assert_eq!(value["channels"]["exa"]["enabled"], true);
+        assert_eq!(value["channels"]["exa"]["baseUrl"], "https://api.exa.ai");
+        assert_eq!(value["channels"]["exa"]["strategy"], "round_robin");
+        assert_eq!(value["channels"]["tavily"]["includeRawContent"], false);
+        assert_eq!(value["channels"]["firecrawl"]["scrapeContent"], true);
+        assert_eq!(
+            value["channels"]["tinyfish"]["fetchUrl"],
+            "https://api.fetch.tinyfish.ai"
+        );
+        assert_eq!(
+            value["channels"]["searxng"]["baseUrl"],
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(value["channels"]["grok"]["model"], "grok-4.20-fast");
+        assert_eq!(value["channels"]["github"]["enabled"], true);
+
+        // GitHub's personal access token is masked like any other credential.
+        assert_eq!(value["channels"]["github"]["token"], REDACTED);
+
+        let text = value.to_string();
+        for secret in [
+            "exa-secret-1",
+            "exa-secret-2",
+            "tvly-secret",
+            "fc-secret",
+            "grok-secret-1",
+            "ghp_secret_token_value",
+            "tok-a",
+            "tok-b",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+    }
+
+    #[test]
+    fn empty_key_arrays_report_no_secret_but_non_empty_ones_do() {
+        assert!(!has_secret_value(&json!({"keys": []})));
+        assert!(!has_secret_value(&json!({"tokens": []})));
+        assert!(!has_secret_value(&json!({"tokens": 42})));
+        assert!(has_secret_value(&json!({"keys": ["sk-1"]})));
+        assert!(has_secret_value(&json!({"tokens": ["tok-1"]})));
+        assert!(has_secret_value(
+            &json!({"channels": {"exa": {"keys": ["sk-1"]}}})
+        ));
+    }
+
+    #[test]
+    fn secret_collection_arrays_mask_mixed_values() {
+        let mut value = json!({
+            "keys": ["plain-secret", 7],
+            "tokens": ["token-secret"],
+            "usage": {"tokens": 42},
+            "empty": {"keys": []},
+            "numeric": {"tokens": [1, 2]},
+        });
+
+        assert!(has_secret_value(&value));
+        redact_value(&mut value);
+
+        assert_eq!(value["keys"], REDACTED);
+        assert_eq!(value["tokens"], json!(["***"]));
+        assert_eq!(value["usage"]["tokens"], 42);
+        assert_eq!(value["empty"]["keys"], json!([]));
+        assert_eq!(value["numeric"]["tokens"], json!([1, 2]));
+        let text = value.to_string();
+        assert!(!text.contains("plain-secret"), "{text}");
+        assert!(!text.contains("token-secret"), "{text}");
+    }
+
+    #[test]
+    fn patch_merge_keeps_stored_secret_arrays_when_the_patch_echoes_the_mask() {
+        let mut existing = json!({
+            "keys": ["real-key-1", "real-key-2"],
+            "tokens": ["real-token"],
+            "tags": ["old"],
+        });
+
+        merge_patch_preserving_secrets(
+            &mut existing,
+            json!({
+                "keys": ["***", "***"],
+                "tokens": ["***"],
+                "tags": ["new"],
+            }),
+        );
+
+        assert_eq!(existing["keys"], json!(["real-key-1", "real-key-2"]));
+        assert_eq!(existing["tokens"], json!(["real-token"]));
+        assert_eq!(existing["tags"], json!(["new"]));
+
+        // An explicitly empty array still clears the stored list.
+        merge_patch_preserving_secrets(&mut existing, json!({"keys": []}));
+        assert_eq!(existing["keys"], json!([]));
     }
 
     #[test]

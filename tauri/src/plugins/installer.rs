@@ -136,6 +136,12 @@ pub enum PluginSource {
         spec: String,
         path: PathBuf,
     },
+    /// Official plugin embedded in the app (`builtin:<id>`); materialised
+    /// under `plugins/builtin-plugins/<id>` instead of installed via Bun.
+    Builtin {
+        id: String,
+        spec: String,
+    },
 }
 
 impl PluginSource {
@@ -144,7 +150,8 @@ impl PluginSource {
             Self::Npm { spec, .. }
             | Self::Github { spec, .. }
             | Self::Git { spec }
-            | Self::Local { spec, .. } => spec,
+            | Self::Local { spec, .. }
+            | Self::Builtin { spec, .. } => spec,
         }
     }
 
@@ -153,6 +160,7 @@ impl PluginSource {
             Self::Npm { .. } => "npm",
             Self::Github { .. } | Self::Git { .. } => "github",
             Self::Local { .. } => "local",
+            Self::Builtin { .. } => "builtin",
         }
     }
 
@@ -170,6 +178,17 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Err("A plugin source is required".to_string());
+    }
+
+    if let Some(rest) = spec.strip_prefix("builtin:") {
+        let id = rest.trim();
+        let def = super::builtin_plugins::find_builtin_plugin(id)
+            .filter(|def| def.id == id)
+            .ok_or_else(|| format!("Unknown built-in plugin '{spec}'"))?;
+        return Ok(PluginSource::Builtin {
+            id: def.id.to_string(),
+            spec: def.spec.to_string(),
+        });
     }
 
     if let Some(rest) = spec.strip_prefix("npm:") {
@@ -3414,9 +3433,12 @@ fn installed_package_name_for_spec(packages_dir: &Path, spec: &str) -> Result<St
 }
 
 /// Where an installed record's package lives on disk: the user's own path for
-/// a local plugin, the Bun workspace for npm/GitHub packages.
+/// a local plugin, the materialised directory under `builtin-plugins` for an
+/// official plugin, the Bun workspace for npm/GitHub packages.
 pub fn plugin_target_path(paths: &PluginPaths, record: &InstalledPluginRecord) -> PathBuf {
-    if record.source_type == "local" {
+    if record.source_type == "builtin" {
+        super::builtin_plugins::builtin_plugin_dir_for_record(paths, record)
+    } else if record.source_type == "local" {
         PathBuf::from(&record.local_path)
     } else {
         paths
@@ -3679,6 +3701,21 @@ pub async fn install_plugin(
                 path.to_string_lossy().to_string(),
             )
         }
+        PluginSource::Builtin { id, spec } => {
+            let def = super::builtin_plugins::find_builtin_plugin(id)
+                .ok_or_else(|| format!("Unknown built-in plugin '{spec}'"))?;
+            let dir = super::builtin_plugins::materialize_builtin_plugin(paths, def)?;
+            let inspection = inspect_installed_package(&dir)?;
+            if inspection.kind == PluginKind::Unknown {
+                return Err(unknown_plugin_error(spec, &inspection));
+            }
+            (
+                def.spec.to_string(),
+                inspection,
+                "builtin",
+                String::new(),
+            )
+        }
         PluginSource::Npm { .. } | PluginSource::Github { .. } | PluginSource::Git { .. } => {
             // Hold the pre-install workspace bytes until the package has
             // passed inspection: `bun add` can report success while leaving
@@ -3850,6 +3887,15 @@ pub fn refresh_installed_plugins(
     };
     let mut refreshed = Vec::with_capacity(records.len());
     for record in records {
+        if record.source_type == "builtin" {
+            if let Some(def) = super::builtin_plugins::find_builtin_plugin(&record.spec)
+                .or_else(|| super::builtin_plugins::find_builtin_plugin(&record.id))
+            {
+                if let Err(error) = super::builtin_plugins::materialize_builtin_plugin(paths, def) {
+                    log::warn!("Failed to restore built-in plugin '{}': {error}", record.spec);
+                }
+            }
+        }
         let target = target_path(paths, &record);
         let updated = match inspect_installed_package(&target) {
             Ok(inspection) => {
@@ -4046,15 +4092,24 @@ async fn drop_workspace_dependencies(
 
 /// Remove a plugin's files after its record has been deleted.
 ///
-/// Local records are referenced in place and only unlinked; npm/GitHub
-/// packages are removed from the Bun workspace. Uninstalling never downloads
-/// Bun: only an already-probed runtime is used.
+/// Local records are referenced in place and only unlinked; built-in plugins
+/// only drop their materialised directory (the app binary keeps the source);
+/// npm/GitHub packages are removed from the Bun workspace. Uninstalling never
+/// downloads Bun: only an already-probed runtime is used.
 pub async fn uninstall_plugin(
     paths: &PluginPaths,
     runtime: &BunRuntime,
     uninstall: PluginUninstall,
 ) -> Result<(), String> {
     let record = uninstall.record;
+    if record.source_type == "builtin" {
+        let dir = super::builtin_plugins::builtin_plugin_dir_for_record(paths, &record);
+        let root = paths.builtin_plugins_dir();
+        if dir != root && dir.starts_with(&root) && dir.is_dir() {
+            remove_directory_with_retry(&dir)?;
+        }
+        return Ok(());
+    }
     if record.source_type == "local" || record.package_name.is_empty() {
         return Ok(());
     }
@@ -6974,5 +7029,110 @@ mod tests {
             dependencies.get("keep").and_then(Value::as_str),
             Some("^2.0.0")
         );
+    }
+
+    #[test]
+    fn parse_source_accepts_known_builtin_plugins_and_rejects_unknown() {
+        let source = parse_source("builtin:search-x").unwrap();
+        assert_eq!(
+            source,
+            PluginSource::Builtin {
+                id: "search-x".to_string(),
+                spec: "builtin:search-x".to_string(),
+            }
+        );
+        assert_eq!(source.source_type(), "builtin");
+        assert_eq!(source.spec(), "builtin:search-x");
+        assert!(source.package_name().is_none());
+
+        let error = parse_source("builtin:missing").unwrap_err();
+        assert!(error.contains("Unknown built-in plugin"), "{error}");
+        let error = parse_source("builtin:").unwrap_err();
+        assert!(error.contains("Unknown built-in plugin"), "{error}");
+        assert!(parse_source("builtin:@ai-toolbox/search-x").is_err());
+    }
+
+    #[tokio::test]
+    async fn builtin_plugin_materializes_reinstalls_refreshes_and_uninstalls() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let runtime = BunRuntime::new(db.clone(), paths.clone());
+
+        let record = install_plugin(&db, &paths, &runtime, None, "builtin:search-x", None)
+            .await
+            .unwrap();
+        assert_eq!(record.id, "builtin:search-x");
+        assert_eq!(record.spec, "builtin:search-x");
+        assert_eq!(record.package_name, "@ai-toolbox/search-x");
+        assert_eq!(record.version, "1.0.0");
+        assert_eq!(record.source_type, "builtin");
+        assert_eq!(record.kind, PluginKind::Provider);
+        assert!(record.has_provider_entry);
+        assert!(record.local_path.is_empty());
+        assert_eq!(record.pages.len(), 1);
+        assert_eq!(record.pages[0].id, "config");
+        assert_eq!(record.pages[0].entry_file, "page.html");
+        assert!(record.icon.starts_with("data:image/svg+xml;base64,"));
+
+        let def = super::super::builtin_plugins::find_builtin_plugin("builtin:search-x").unwrap();
+        let dir = super::super::builtin_plugins::builtin_plugin_dir(&paths, "search-x");
+        assert_eq!(plugin_target_path(&paths, &record), dir);
+        for (name, bytes) in def.files {
+            assert_eq!(
+                fs::read(dir.join(name)).unwrap(),
+                *bytes,
+                "{name} was not materialised"
+            );
+        }
+        // Built-in packages never touch the Bun workspace.
+        assert!(!paths.packages_dir().exists());
+
+        // User-owned state survives a reinstall through the same spec.
+        store::set_plugin_options(
+            &db,
+            &record.id,
+            &serde_json::json!({"channels": {"exa": {"keys": ["k1"], "enabled": true}}}),
+        )
+        .unwrap();
+        store::set_plugin_enabled(&db, &record.id, false).unwrap();
+        let record = install_plugin(&db, &paths, &runtime, None, "builtin:search-x", None)
+            .await
+            .unwrap();
+        assert!(!record.enabled);
+        assert_eq!(
+            record.options["channels"]["exa"]["keys"],
+            serde_json::json!(["k1"])
+        );
+
+        // Refresh restores modified or missing files and keeps options.
+        fs::write(dir.join("index.mjs"), "broken").unwrap();
+        fs::remove_file(dir.join("page.html")).unwrap();
+        let refreshed = refresh_installed_plugins(&db, &paths).unwrap();
+        let record = refreshed
+            .iter()
+            .find(|candidate| candidate.id == "builtin:search-x")
+            .unwrap();
+        assert_eq!(record.last_error, None);
+        assert_eq!(
+            record.options["channels"]["exa"]["keys"],
+            serde_json::json!(["k1"])
+        );
+        assert_eq!(
+            fs::read(dir.join("index.mjs")).unwrap(),
+            def.file("index.mjs").unwrap()
+        );
+        assert!(dir.join("page.html").is_file());
+
+        // Uninstall only removes the materialised directory.
+        let uninstall = prepare_plugin_uninstall(&db, "builtin:search-x").unwrap();
+        uninstall_plugin(&paths, &runtime, uninstall)
+            .await
+            .unwrap();
+        assert!(!dir.exists());
+        assert!(paths.builtin_plugins_dir().is_dir());
+        assert!(store::get_installed_plugin(&db, "builtin:search-x")
+            .unwrap()
+            .is_none());
     }
 }

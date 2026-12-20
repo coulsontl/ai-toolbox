@@ -1157,6 +1157,7 @@ const PluginsPage: React.FC = () => {
                 refreshKey={refreshKey}
                 installedPlugins={installedPlugins}
                 onEditOptions={handleOpenPageOptions}
+                onPluginsChanged={refreshAfterPluginUpdate}
               />
             </div>
           ) : null}

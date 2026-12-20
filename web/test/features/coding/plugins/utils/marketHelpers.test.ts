@@ -9,6 +9,7 @@ import {
   getMarketInstallSpec,
   getMarketListingKey,
   GITHUB_DISCOVER_MARKET_ID,
+  isBuiltinMarketListing,
   isGithubInstallSpec,
   MARKET_PAGE_SIZE,
   resolveMarketExternalLink,
@@ -34,6 +35,31 @@ const listing = (
 test('market helpers expose the frozen discover source id and page size', () => {
   assert.equal(GITHUB_DISCOVER_MARKET_ID, 'magpie-github-discover');
   assert.equal(MARKET_PAGE_SIZE, 48);
+});
+
+test('isBuiltinMarketListing recognizes builtin packages, specs and builtin agents', () => {
+  assert.equal(
+    isBuiltinMarketListing(
+      listing({ package: 'builtin:search-x', installSpec: 'builtin:search-x' }),
+    ),
+    true,
+  );
+  assert.equal(
+    isBuiltinMarketListing(listing({ package: 'builtin:search-x', installSpec: null })),
+    true,
+  );
+  assert.equal(
+    isBuiltinMarketListing(listing({ package: 'other', installSpec: ' builtin:search-x ' })),
+    true,
+  );
+  assert.equal(
+    isBuiltinMarketListing(
+      listing({ package: 'builtin:antigravity_app', builtinAgentId: 'antigravity_app' }),
+    ),
+    true,
+  );
+  assert.equal(isBuiltinMarketListing(listing()), false);
+  assert.equal(isBuiltinMarketListing(listing({ installSpec: 'github:owner/repo' })), false);
 });
 
 test('getMarketListingKey and getMarketInstallSpec prefer a trimmed installSpec', () => {
@@ -166,6 +192,25 @@ test('resolveMarketExternalLink falls back to npm and hides built-in agents', ()
     ),
     null,
   );
+});
+
+test('resolveMarketExternalLink and resolveMarketInstallCommand treat builtin packages as registry-less', () => {
+  const searchX = listing({
+    package: 'builtin:search-x',
+    installSpec: 'builtin:search-x',
+    name: 'SearchX',
+    providers: [],
+  });
+  assert.equal(resolveMarketExternalLink(searchX), null);
+  assert.equal(resolveMarketInstallCommand(searchX), null);
+
+  const prefixOnlyPackage = listing({ package: 'builtin:search-x', installSpec: null });
+  assert.equal(resolveMarketExternalLink(prefixOnlyPackage), null);
+  assert.equal(resolveMarketInstallCommand(prefixOnlyPackage), null);
+
+  const prefixOnlySpec = listing({ package: 'placeholder', installSpec: 'builtin:search-x' });
+  assert.equal(resolveMarketExternalLink(prefixOnlySpec), null);
+  assert.equal(resolveMarketInstallCommand(prefixOnlySpec), null);
 });
 
 test('resolveMarketInstallCommand formats GitHub and npm commands', () => {

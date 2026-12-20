@@ -102,7 +102,11 @@ export const resolveInstalledPluginListing = (
     npmPublished: null,
     distPublished: null,
     // Installed built-in agents keep the bare manifest id as `packageName`;
-    // the market listing identifies them by that same id.
-    builtinAgentId: plugin.sourceType === 'builtin' ? plugin.packageName || null : null,
+    // the market listing identifies them by that same id. Official plugins
+    // such as `builtin:search-x` are regular installed records, not agents.
+    builtinAgentId:
+      plugin.sourceType === 'builtin' && plugin.kind === 'agent'
+        ? plugin.packageName || null
+        : null,
   };
 };

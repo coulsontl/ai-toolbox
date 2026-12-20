@@ -668,6 +668,7 @@ pub fn plugins_page_bridge_read(
 
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_page_bridge_set_options(
+    app: AppHandle,
     manager: State<'_, PluginManagerState>,
     plugin_id: String,
     options: Value,
@@ -687,6 +688,10 @@ pub async fn plugins_page_bridge_set_options(
     } else {
         reload_runtimes(&manager).await;
     }
+    // Options saved from a plugin page can change search sources, provider
+    // switches or page service settings; host views refresh like any other
+    // option update instead of waiting for a manual reload.
+    let _ = app.emit("plugins-changed", json!({ "id": plugin_id }));
     Ok(saved)
 }
 
@@ -1493,6 +1498,43 @@ fn remove_third_party_agent_listings(listings: &mut Vec<MarketPluginListing>) {
     listings.retain(|listing| PluginKind::from_listing_kind(&listing.kind) != PluginKind::Agent);
 }
 
+/// Built-in plugins ship with the app rather than a market, so the market view
+/// injects them itself. Like built-in agents they are not tied to a market id
+/// and are built after npm enrichment, which must never see a `builtin:*`
+/// package.
+fn builtin_plugin_market_listings(
+    manager: &PluginManagerState,
+    search: Option<&str>,
+    kind: Option<&str>,
+) -> Vec<MarketPluginListing> {
+    let installed = store::list_installed_plugins(manager.db()).unwrap_or_default();
+    let listings = super::builtin_plugins::all_builtin_plugins()
+        .iter()
+        .map(|def| {
+            let record = installed
+                .iter()
+                .find(|record| record.spec == def.spec || record.id == def.spec);
+            let mut summary = BTreeMap::new();
+            summary.insert("zh".to_string(), def.summary_zh.to_string());
+            summary.insert("en".to_string(), def.summary_en.to_string());
+            MarketPluginListing {
+                package: def.spec.to_string(),
+                name: def.display_name.to_string(),
+                icon: def.icon_data_url(),
+                kind: def.kind.to_string(),
+                summary,
+                installed: record.is_some(),
+                installed_version: record.map(|record| record.version.clone()),
+                latest_version: Some(def.version.to_string()),
+                description: def.summary_en.to_string(),
+                install_spec: Some(def.spec.to_string()),
+                ..MarketPluginListing::default()
+            }
+        })
+        .collect();
+    market::filter_market_listings(listings, search, kind)
+}
+
 /// Built-in agents are host features rather than market packages, so the
 /// market view injects them itself. They are not tied to a market id and are
 /// built after npm enrichment, which must never see a `builtin:*` package.
@@ -1657,7 +1699,12 @@ pub async fn plugins_market_listings(
     if market_id.is_some() {
         return Ok(listings);
     }
-    let mut builtin = builtin_agent_market_listings(&manager, search.as_deref(), kind.as_deref());
+    let mut builtin = builtin_plugin_market_listings(&manager, search.as_deref(), kind.as_deref());
+    builtin.append(&mut builtin_agent_market_listings(
+        &manager,
+        search.as_deref(),
+        kind.as_deref(),
+    ));
     builtin.append(&mut listings);
     Ok(builtin)
 }
@@ -3230,6 +3277,62 @@ mod tests {
 
         // The market's provider filter must not surface the built-in agent.
         assert!(builtin_agent_market_listings(&manager, None, Some("provider")).is_empty());
+    }
+
+    #[test]
+    fn builtin_plugin_market_listing_describes_the_host_plugin() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), root.path().join("app-data"));
+
+        let listings = builtin_plugin_market_listings(&manager, None, None);
+        let listing = listings
+            .iter()
+            .find(|listing| listing.package == "builtin:search-x")
+            .expect("built-in SearchX listing");
+        assert_eq!(listing.install_spec.as_deref(), Some("builtin:search-x"));
+        assert_eq!(listing.name, "SearchX");
+        assert_eq!(listing.kind, "provider");
+        assert!(listing.builtin_agent_id.is_none());
+        assert!(!listing.installed);
+        assert!(listing.installed_version.is_none());
+        assert_eq!(listing.latest_version.as_deref(), Some("1.0.0"));
+        assert!(listing.icon.starts_with("data:image/svg+xml;base64,"));
+        assert!(listing.summary["zh"].contains("SearXNG"));
+        assert!(listing.summary["en"].contains("Tavily"));
+        assert!(listing
+            .summary
+            .values()
+            .any(|summary| summary.contains("SearXNG")));
+        assert!(!listing.summary.values().any(|summary| summary.contains("WorkBuddy")));
+
+        assert!(builtin_plugin_market_listings(&manager, Some("searchx"), None)
+            .iter()
+            .any(|listing| listing.package == "builtin:search-x"));
+        assert!(builtin_plugin_market_listings(&manager, None, Some("provider"))
+            .iter()
+            .any(|listing| listing.package == "builtin:search-x"));
+        assert!(builtin_plugin_market_listings(&manager, None, Some("page")).is_empty());
+
+        store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "builtin:search-x".to_string(),
+                spec: "builtin:search-x".to_string(),
+                package_name: "@ai-toolbox/search-x".to_string(),
+                version: "1.0.0".to_string(),
+                source_type: "builtin".to_string(),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        let listings = builtin_plugin_market_listings(&manager, None, None);
+        let listing = listings
+            .iter()
+            .find(|listing| listing.package == "builtin:search-x")
+            .unwrap();
+        assert!(listing.installed);
+        assert_eq!(listing.installed_version.as_deref(), Some("1.0.0"));
     }
 
     #[test]

@@ -199,6 +199,30 @@ test('resolveInstalledPluginListing hides registry data for local and built-in p
   assert.equal(builtin.kind, 'agent');
 });
 
+test('resolveInstalledPluginListing keeps builtin SearchX out of the agent branch', () => {
+  const searchX = resolveInstalledPluginListing(
+    installedPlugin({
+      id: 'builtin:search-x',
+      spec: 'builtin:search-x',
+      sourceType: 'builtin',
+      kind: 'provider',
+      packageName: '@ai-toolbox/search-x',
+      displayName: 'SearchX',
+      summary: { en: 'Built-in search plugin' },
+    }),
+    null,
+    { description: 'Built-in search plugin' },
+  );
+
+  assert.equal(searchX.package, '');
+  assert.equal(searchX.installSpec, null);
+  assert.equal(searchX.builtinAgentId, null);
+  assert.equal(searchX.name, 'SearchX');
+  assert.equal(searchX.kind, 'provider');
+  assert.equal(searchX.installed, true);
+  assert.equal(searchX.installedVersion, '1.2.3');
+});
+
 test('resolveInstalledPluginListing passes blank optional fields through unchanged', () => {
   const resolved = resolveInstalledPluginListing(
     installedPlugin({

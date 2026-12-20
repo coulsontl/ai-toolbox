@@ -73,6 +73,13 @@ impl PluginPaths {
         self.root().join("agents").join("builtin")
     }
 
+    /// `<app_data>/plugins/builtin-plugins` — embedded official plugin
+    /// packages, materialised on install and rebuilt from the app binary on
+    /// refresh. Deliberately not backed up: these bytes ship with the app.
+    pub fn builtin_plugins_dir(&self) -> PathBuf {
+        self.root().join("builtin-plugins")
+    }
+
     /// `<app_data>/plugins/cache/markets`.
     pub fn market_cache_dir(&self) -> PathBuf {
         self.root().join("cache").join("markets")
@@ -314,6 +321,7 @@ mod tests {
         assert_eq!(paths.auth_path(), root.join("plugin-auth.json"));
         assert_eq!(paths.auth_lock_path(), root.join("plugin-auth.json.lock"));
         assert_eq!(paths.account_ref_key_path(), root.join("account-ref.key"));
+        assert_eq!(paths.builtin_plugins_dir(), root.join("builtin-plugins"));
         assert_eq!(paths.market_cache_dir(), root.join("cache").join("markets"));
         assert_eq!(
             paths.market_cache_path("magpie-community"),

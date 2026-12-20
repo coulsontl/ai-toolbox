@@ -26,6 +26,10 @@ pub fn all_search_modes() -> Vec<String> {
     SEARCH_MODES.iter().map(|mode| mode.to_string()).collect()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 // ---- persisted config -------------------------------------------------------
 
 /// Per-source overrides persisted in `PluginSettings.search_config.sources`.
@@ -190,6 +194,13 @@ pub struct PluginSearchSourceView {
     pub name: String,
     pub description: String,
     pub reads: bool,
+    /// Whether the source exports an `execute` hook; read-only sources (such
+    /// as GitHub's issue/PR/release reader) are false and never searched.
+    #[serde(default = "default_true")]
+    pub searches: bool,
+    /// Whether this reader runs before ordinary readers for page fetches.
+    #[serde(default)]
+    pub read_priority: bool,
     pub key_optional: bool,
     pub need_url: bool,
     pub keys_url: String,
@@ -335,6 +346,11 @@ pub struct SearchSource {
     pub name: String,
     pub description: String,
     pub reads: bool,
+    /// Whether the source exports an `execute` hook; read-only sources never
+    /// take part in web search.
+    pub searches: bool,
+    /// Whether this reader runs before ordinary readers for page fetches.
+    pub read_priority: bool,
     pub key_optional: bool,
     pub need_url: bool,
     pub keys_url: String,
@@ -367,6 +383,8 @@ impl From<&SearchSource> for PluginSearchSourceView {
             name: source.name.clone(),
             description: source.description.clone(),
             reads: source.reads,
+            searches: source.searches,
+            read_priority: source.read_priority,
             key_optional: source.key_optional,
             need_url: source.need_url,
             keys_url: source.keys_url.clone(),
@@ -554,6 +572,8 @@ mod tests {
             name: "Demo Web".to_string(),
             description: String::new(),
             reads: true,
+            searches: false,
+            read_priority: true,
             key_optional: false,
             need_url: true,
             keys_url: String::new(),
@@ -572,9 +592,61 @@ mod tests {
         assert_eq!(value["keysUrl"], "");
         assert_eq!(value["providerId"], "");
         assert_eq!(value["needUrl"], true);
+        assert_eq!(value["reads"], true);
+        assert_eq!(value["searches"], false);
+        assert_eq!(value["readPriority"], true);
         assert_eq!(value["timeoutSecs"], 15);
         assert_eq!(value["modes"], serde_json::json!(["fast", "balanced", "full"]));
         assert!(value.get("source_key").is_none());
+    }
+
+    #[test]
+    fn source_view_deserializes_older_payloads_with_searches_enabled() {
+        let view: PluginSearchSourceView = serde_json::from_value(serde_json::json!({
+            "sourceKey": "demo:web",
+            "pluginId": "demo",
+            "pluginName": "Demo",
+            "searchId": "web",
+            "name": "Web",
+            "description": "",
+            "reads": false,
+            "keyOptional": false,
+            "needUrl": false,
+            "keysUrl": "",
+            "providerId": "",
+            "enabled": true,
+            "fallbackOnly": false,
+            "order": 0,
+            "timeoutSecs": 15,
+            "modes": ["fast", "balanced", "full"]
+        }))
+        .unwrap();
+        assert!(view.searches, "older payloads default searches to true");
+        assert!(!view.read_priority);
+
+        let read_only: PluginSearchSourceView = serde_json::from_value(serde_json::json!({
+            "sourceKey": "builtin:search-x:github",
+            "pluginId": "builtin:search-x",
+            "pluginName": "SearchX",
+            "searchId": "github",
+            "name": "GitHub",
+            "description": "",
+            "reads": true,
+            "searches": false,
+            "readPriority": true,
+            "keyOptional": true,
+            "needUrl": false,
+            "keysUrl": "",
+            "providerId": "",
+            "enabled": true,
+            "fallbackOnly": false,
+            "order": 0,
+            "timeoutSecs": 15,
+            "modes": ["fast", "balanced", "full"]
+        }))
+        .unwrap();
+        assert!(!read_only.searches);
+        assert!(read_only.read_priority);
     }
 
     #[test]

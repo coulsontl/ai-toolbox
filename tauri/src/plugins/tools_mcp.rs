@@ -397,7 +397,9 @@ fn build_builtin_search_tools(
     existing_names: &HashSet<String>,
 ) -> Vec<Value> {
     let mut tools = Vec::new();
-    let has_search = sources.iter().any(|source| source.enabled);
+    let has_search = sources
+        .iter()
+        .any(|source| source.enabled && source.searches);
     let has_fetch = sources.iter().any(|source| source.enabled && source.reads);
     let max_queries = config.mcp_max_queries.max(1);
     if has_search && !existing_names.contains("web_search") {
@@ -472,7 +474,10 @@ async fn handle_search_tool_call(
     let backend = super::search_hub::HostSearchBackend::new(manager.clone());
     let cache = manager.search_hub().cache();
     let result: Result<String, String> = if name == "web_search" {
-        if !sources.iter().any(|source| source.enabled) {
+        if !sources
+            .iter()
+            .any(|source| source.enabled && source.searches)
+        {
             return jsonrpc_error(
                 id,
                 -32602,
@@ -1073,6 +1078,8 @@ mod tests {
             name: search_id.to_string(),
             description: String::new(),
             reads,
+            searches: true,
+            read_priority: false,
             key_optional: false,
             need_url: false,
             keys_url: String::new(),
@@ -1136,6 +1143,18 @@ mod tests {
         let mut disabled = search_source("demo:web", true);
         disabled.enabled = false;
         assert!(build_builtin_search_tools(&config, &[disabled], &existing).is_empty());
+
+        // A read-only source (no execute hook) exposes only web_fetch.
+        let mut read_only = search_source("demo:reader", true);
+        read_only.searches = false;
+        let tools = build_builtin_search_tools(&config, &[read_only], &existing);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["web_fetch"]
+        );
 
         // A plugin tool already named web_search wins; only web_fetch is added.
         let mut existing = HashSet::new();

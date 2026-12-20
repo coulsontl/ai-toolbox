@@ -403,6 +403,7 @@ async fn run_query(
             .iter()
             .filter(|source| {
                 source.enabled
+                    && source.searches
                     && requested
                         .iter()
                         .any(|name| source.matches_name(name))
@@ -419,6 +420,7 @@ async fn run_query(
             if outcome.results.is_empty() {
                 let fallback = ordered_sources(sources.iter().filter(|source| {
                     source.enabled
+                        && source.searches
                         && source.fallback_only
                         && !selected
                             .iter()
@@ -433,7 +435,10 @@ async fn run_query(
             sources
                 .iter()
                 .filter(|source| {
-                    source.enabled && !source.fallback_only && source.modes_contains(MODE_FAST)
+                    source.enabled
+                        && source.searches
+                        && !source.fallback_only
+                        && source.modes_contains(MODE_FAST)
                 }),
         );
         run_serial(
@@ -447,7 +452,10 @@ async fn run_query(
         .await;
         if outcome.results.is_empty() {
             let fallback = ordered_sources(sources.iter().filter(|source| {
-                source.enabled && source.fallback_only && source.modes_contains(MODE_FAST)
+                source.enabled
+                    && source.searches
+                    && source.fallback_only
+                    && source.modes_contains(MODE_FAST)
             }));
             run_serial(
                 &mut outcome,
@@ -467,14 +475,20 @@ async fn run_query(
         }
     } else {
         let selected = ordered_sources(sources.iter().filter(|source| {
-            source.enabled && !source.fallback_only && source.modes_contains(mode)
+            source.enabled
+                && source.searches
+                && !source.fallback_only
+                && source.modes_contains(mode)
         }));
         if !selected.is_empty() {
             run_parallel(&mut outcome, &selected, query, limit, backend).await;
         }
         if outcome.results.is_empty() {
             let fallback = ordered_sources(sources.iter().filter(|source| {
-                source.enabled && source.fallback_only && source.modes_contains(mode)
+                source.enabled
+                    && source.searches
+                    && source.fallback_only
+                    && source.modes_contains(mode)
             }));
             run_serial(&mut outcome, &fallback, query, limit, backend, None).await;
             if outcome.channel_elapsed_ms.is_empty() {
@@ -650,11 +664,24 @@ fn fetch_candidates(
                 .filter(|source| !seen.contains(&source.source_key))
                 .cloned()
                 .collect();
-            remaining.sort_by_key(|source| source.order);
+            // `readPriority` readers go before ordinary readers; each group
+            // keeps its configured order.
+            remaining.sort_by_key(|source| (!source.read_priority, source.order));
             candidates.extend(remaining);
         }
     }
     candidates
+}
+
+/// A `readPriority` source that throws `unsupported: …` does not handle this
+/// URL (for example GitHub's issue/PR/release reader on an ordinary page), so
+/// the fall-through to ordinary readers stays silent. The error only surfaces
+/// when every reader failed.
+fn is_unsupported_read_error(error: &str) -> bool {
+    error
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("unsupported:")
 }
 
 async fn fetch_one(url: &str, candidates: &[SearchSource], backend: &dyn SearchBackend) -> PluginWebFetchPage {
@@ -662,6 +689,7 @@ async fn fetch_one(url: &str, candidates: &[SearchSource], backend: &dyn SearchB
     let mut best: Option<(String, ReadPage)> = None;
     let mut best_length = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut unsupported_errors: Vec<String> = Vec::new();
 
     for source in candidates {
         let timeout = Duration::from_secs(source.timeout_secs.max(1));
@@ -680,7 +708,14 @@ async fn fetch_one(url: &str, candidates: &[SearchSource], backend: &dyn SearchB
                     break;
                 }
             }
-            Ok(Err(error)) => errors.push(format!("{}: {}", source.source_key, error)),
+            Ok(Err(error)) => {
+                let entry = format!("{}: {}", source.source_key, error);
+                if source.read_priority && is_unsupported_read_error(&error) {
+                    unsupported_errors.push(entry);
+                } else {
+                    errors.push(entry);
+                }
+            }
             Err(_) => errors.push(format!(
                 "{}: timed out after {}s",
                 source.source_key,
@@ -715,10 +750,12 @@ async fn fetch_one(url: &str, candidates: &[SearchSource], backend: &dyn SearchB
             truncated: false,
             error: Some(if candidates.is_empty() {
                 "No enabled sources support reading pages".to_string()
-            } else if errors.is_empty() {
+            } else if errors.is_empty() && unsupported_errors.is_empty() {
                 "No content was extracted".to_string()
-            } else {
+            } else if !errors.is_empty() {
                 errors.join("; ")
+            } else {
+                unsupported_errors.join("; ")
             }),
         },
     }
@@ -943,6 +980,8 @@ mod tests {
             name: search_id.to_string(),
             description: String::new(),
             reads: false,
+            searches: true,
+            read_priority: false,
             key_optional: false,
             need_url: false,
             keys_url: String::new(),
@@ -2099,5 +2138,169 @@ mod tests {
         assert_eq!(config_source.fallback_only, source.fallback_only);
         assert_eq!(config_source.timeout_secs, source.timeout_secs);
         assert_eq!(config_source.modes, source.modes);
+    }
+
+    #[tokio::test]
+    async fn read_only_sources_never_participate_in_web_search() {
+        let mut read_only = reader("builtin:search-x:github", 0);
+        read_only.searches = false;
+        read_only.read_priority = true;
+        let searchable = source("demo:web", "web", 1);
+        let backend = MockBackend::new().with_search(
+            "demo:web",
+            vec![SearchBehavior::Pages(vec![page(
+                "Title",
+                "https://example.com/result",
+                "body",
+            )])],
+        );
+
+        // Explicit channels naming only the read-only source never call it.
+        let response = execute_search(
+            &config(),
+            &[read_only.clone(), searchable.clone()],
+            &backend,
+            &QueryCache::new(),
+            PluginWebSearchRequest {
+                queries: vec!["rust".to_string()],
+                channels: Some(vec!["github".to_string()]),
+                ..PluginWebSearchRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(response.queries[0].results.is_empty());
+        assert!(response.queries[0]
+            .errors
+            .iter()
+            .any(|error| error.error.contains("No enabled search sources match")));
+        assert!(backend.search_calls().is_empty());
+
+        // Parallel modes only dispatch to sources with an execute hook.
+        let response = execute_search(
+            &config(),
+            &[read_only.clone(), searchable],
+            &backend,
+            &QueryCache::new(),
+            search_request("rust"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.queries[0].channels, vec!["demo:web"]);
+        let calls = backend.search_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].source_key, "demo:web");
+
+        // A read-only fallback source is still excluded from search.
+        read_only.fallback_only = true;
+        let backend = MockBackend::new();
+        let response = execute_search(
+            &config(),
+            &[read_only],
+            &backend,
+            &QueryCache::new(),
+            search_request("rust"),
+        )
+        .await
+        .unwrap();
+        assert!(response.queries[0].results.is_empty());
+        assert!(backend.search_calls().is_empty());
+        assert!(response.queries[0]
+            .errors
+            .iter()
+            .any(|error| error.error.contains("No enabled search sources")));
+    }
+
+    #[tokio::test]
+    async fn read_priority_readers_go_first_and_skip_unsupported_urls_silently() {
+        let mut priority = reader("builtin:search-x:github", 5);
+        priority.searches = false;
+        priority.read_priority = true;
+        let normal = reader("demo:web", 0);
+        let base_config = config();
+
+        let candidates = fetch_candidates(&base_config, &[normal.clone(), priority.clone()], None);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|source| source.source_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["builtin:search-x:github", "demo:web"]
+        );
+
+        // An explicit fetch_order still wins over readPriority.
+        let ordered = PluginSearchConfig {
+            fetch_order: vec!["demo:web".to_string()],
+            ..PluginSearchConfig::default()
+        };
+        let candidates = fetch_candidates(&ordered, &[normal.clone(), priority.clone()], None);
+        assert_eq!(candidates[0].source_key, "demo:web");
+
+        // `unsupported:` from a priority source falls through to the next reader.
+        let backend = MockBackend::new()
+            .with_read(
+                "builtin:search-x:github",
+                vec![ReadBehavior::Error(
+                    "unsupported: not a GitHub issue/PR/release URL".to_string(),
+                )],
+            )
+            .with_read(
+                "demo:web",
+                vec![ReadBehavior::EchoLong("page".to_string())],
+            );
+        let response = execute_fetch(
+            &base_config,
+            &[normal.clone(), priority.clone()],
+            &backend,
+            fetch_request("https://example.com/post"),
+        )
+        .await
+        .unwrap();
+        let page = &response.pages[0];
+        assert_eq!(page.channel, "demo:web");
+        assert!(page.error.is_none());
+        assert!(page.content.contains("https://example.com/post"));
+
+        // Ordinary errors still surface; silently skipped unsupported ones do not.
+        let backend = MockBackend::new()
+            .with_read(
+                "builtin:search-x:github",
+                vec![ReadBehavior::Error(
+                    "unsupported: not a GitHub issue/PR/release URL".to_string(),
+                )],
+            )
+            .with_read(
+                "demo:web",
+                vec![ReadBehavior::Error("extract failed".to_string())],
+            );
+        let response = execute_fetch(
+            &base_config,
+            &[normal, priority.clone()],
+            &backend,
+            fetch_request("https://example.com/post"),
+        )
+        .await
+        .unwrap();
+        let error = response.pages[0].error.as_deref().unwrap();
+        assert!(error.contains("extract failed"), "{error}");
+        assert!(!error.contains("unsupported"), "{error}");
+
+        // When every reader failed, the priority source's error is reported.
+        let backend = MockBackend::new().with_read(
+            "builtin:search-x:github",
+            vec![ReadBehavior::Error(
+                "unsupported: not a GitHub issue/PR/release URL".to_string(),
+            )],
+        );
+        let response = execute_fetch(
+            &base_config,
+            &[priority],
+            &backend,
+            fetch_request("https://example.com/post"),
+        )
+        .await
+        .unwrap();
+        let error = response.pages[0].error.as_deref().unwrap();
+        assert!(error.contains("unsupported: not a GitHub issue/PR/release URL"));
     }
 }

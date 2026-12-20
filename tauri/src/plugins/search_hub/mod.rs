@@ -69,12 +69,31 @@ fn plugin_display_name(record: &InstalledPluginRecord) -> String {
     }
 }
 
+/// Modes a freshly discovered source defaults to: the plugin's declared
+/// `defaultModes` filtered to known modes, or every mode when none is valid.
+pub(crate) fn default_source_modes(declared: &[String]) -> Vec<String> {
+    let mut modes: Vec<String> = Vec::new();
+    for raw in declared {
+        let mode = raw.trim().to_ascii_lowercase();
+        if SEARCH_MODES.contains(&mode.as_str()) && !modes.contains(&mode) {
+            modes.push(mode);
+        }
+    }
+    if modes.is_empty() {
+        all_search_modes()
+    } else {
+        modes
+    }
+}
+
 /// Discover search sources from the Bun host's cached `init` reply and merge
 /// each with its persisted per-source override.
 ///
-/// Sources the user never configured default to enabled, not fallback-only, a
-/// 15 second timeout and all three modes. Their `order` is appended after the
-/// highest saved order so a newly installed plugin never jumps ahead of an
+/// Sources the user never configured default to enabled, a 15 second timeout,
+/// the modes the plugin declared in `defaultModes` (all three when omitted),
+/// fallback-only only when the plugin declared `defaultFallbackOnly`, and the
+/// plugin's `readPriority` / `searches` flags. Their `order` is appended after
+/// the highest saved order so a newly installed plugin never jumps ahead of an
 /// existing arrangement.
 pub async fn discover_sources(
     manager: &PluginManagerState,
@@ -128,10 +147,10 @@ pub async fn discover_sources(
                         next_new_order = next_new_order.saturating_add(1);
                         (
                             true,
-                            false,
+                            search.default_fallback_only,
                             order,
                             DEFAULT_SOURCE_TIMEOUT_SECS,
-                            all_search_modes(),
+                            default_source_modes(&search.default_modes),
                         )
                     }
                 };
@@ -143,6 +162,8 @@ pub async fn discover_sources(
                 name: search.name.clone(),
                 description: String::new(),
                 reads: search.reads,
+                searches: search.searches,
+                read_priority: search.read_priority,
                 key_optional: search.key_optional,
                 need_url: search.need_url,
                 keys_url: search.keys_url.clone(),
@@ -273,5 +294,26 @@ impl SearchBackend for HostSearchBackend {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_source_modes;
+
+    #[test]
+    fn default_source_modes_filter_declared_modes_and_fallback_to_all() {
+        assert_eq!(
+            default_source_modes(&[" FULL ".to_string(), "full".to_string(), "fast".to_string()]),
+            vec!["full".to_string(), "fast".to_string()]
+        );
+        assert_eq!(
+            default_source_modes(&[]),
+            vec!["fast".to_string(), "balanced".to_string(), "full".to_string()]
+        );
+        assert_eq!(
+            default_source_modes(&["turbo".to_string(), "".to_string()]),
+            vec!["fast".to_string(), "balanced".to_string(), "full".to_string()]
+        );
     }
 }

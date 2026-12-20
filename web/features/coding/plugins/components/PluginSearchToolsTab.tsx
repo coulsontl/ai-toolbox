@@ -14,6 +14,7 @@ import {
   ArrowDown,
   ArrowUp,
   Copy,
+  Download,
   FlaskConical,
   Globe,
   Loader2,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   Save,
   Settings2,
+  Store,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,6 +32,7 @@ import InlineNotice from '@/components/common/InlineNotice';
 import {
   clearPluginSearchCache,
   getPluginSearchConfig,
+  installPlugin,
   listPluginSearches,
   runPluginWebFetch,
   runPluginWebSearch,
@@ -48,6 +51,18 @@ import { copyTextToClipboard } from '@/services/clipboardApi';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { applyPublicUrl } from '@/utils/publicUrl';
 import { formatPluginError } from '../utils/pluginFormatters';
+import { getPluginsCustomPagePath } from '../utils/pluginNavigation';
+import {
+  BUILTIN_SEARCH_X_CONFIG_PAGE_ID,
+  BUILTIN_SEARCH_X_SPEC,
+  filterSourceOptions,
+  findInstalledPluginForSource,
+  getSourceCapabilities,
+  hasInstalledSearchX,
+  resolveSourceConfigTarget,
+  shouldShowSearchXGuide,
+  sourceCanSearch,
+} from '../utils/searchToolsHelpers';
 import commonStyles from './PluginToolsCenterView.module.less';
 import styles from './PluginSearchToolsTab.module.less';
 
@@ -56,6 +71,8 @@ interface PluginSearchToolsTabProps {
   refreshKey: number;
   installedPlugins: InstalledPluginRecord[];
   onEditOptions: (pluginId: string) => void;
+  /** Reloads installed records and registered pages after an inline install. */
+  onPluginsChanged?: () => Promise<void> | void;
 }
 
 interface SourceRow {
@@ -130,6 +147,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
   refreshKey,
   installedPlugins,
   onEditOptions,
+  onPluginsChanged,
 }) => {
   const { t } = useTranslation();
   const { message } = App.useApp();
@@ -145,6 +163,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
   const [saving, setSaving] = React.useState(false);
   const [syncing, setSyncing] = React.useState(false);
   const [clearingCache, setClearingCache] = React.useState(false);
+  const [installingSearchX, setInstallingSearchX] = React.useState(false);
 
   const [testOpen, setTestOpen] = React.useState(false);
   const [testMode, setTestMode] = React.useState<TestMode>('search');
@@ -212,8 +231,8 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     }
   }, []);
 
-  const pluginIds = React.useMemo(
-    () => new Set(installedPlugins.map((plugin) => plugin.id)),
+  const searchXInstalled = React.useMemo(
+    () => hasInstalledSearchX(installedPlugins),
     [installedPlugins],
   );
 
@@ -233,14 +252,23 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     return [...keys];
   }, [draft, listing]);
 
-  const channelOptions = React.useMemo(
-    () =>
-      (listing?.sources ?? []).map((source) => ({
-        value: source.sourceKey,
-        label: `${source.name} (${source.sourceKey})`,
-      })),
+  const searchChannelOptions = React.useMemo(
+    () => filterSourceOptions(listing?.sources ?? [], 'search'),
     [listing],
   );
+
+  const fetchChannelOptions = React.useMemo(
+    () => filterSourceOptions(listing?.sources ?? [], 'fetch'),
+    [listing],
+  );
+
+  const showSearchXGuide = Boolean(
+    listing && shouldShowSearchXGuide(installedPlugins, listing.sources),
+  );
+
+  const openSearchXConfig = React.useCallback(() => {
+    navigate(getPluginsCustomPagePath(BUILTIN_SEARCH_X_SPEC, BUILTIN_SEARCH_X_CONFIG_PAGE_ID));
+  }, [navigate]);
 
   const resolvedEndpoint = applyPublicUrl(listing?.endpointUrl ?? '', publicUrl);
   const dirty = React.useMemo(
@@ -477,18 +505,76 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
     }
   };
 
+  const switchTestMode = (nextMode: TestMode) => {
+    setTestMode(nextMode);
+    setTestError(null);
+    const allowedKeys = new Set(
+      (nextMode === 'search' ? searchChannelOptions : fetchChannelOptions).map(
+        (option) => option.value,
+      ),
+    );
+    setTestChannels((current) => {
+      const nextChannels = current.filter((key) => allowedKeys.has(key));
+      return nextChannels.length === current.length ? current : nextChannels;
+    });
+  };
+
+  const handleInstallSearchX = async () => {
+    if (installingSearchX) {
+      return;
+    }
+    setInstallingSearchX(true);
+    try {
+      await installPlugin(BUILTIN_SEARCH_X_SPEC, null);
+      // Refresh installed records and registered pages before navigating so
+      // the config page route resolves immediately.
+      await onPluginsChanged?.();
+      message.success(t('plugins.tools.search.installSearchXSuccess'));
+      openSearchXConfig();
+    } catch (installError) {
+      message.error(
+        t('plugins.tools.search.installSearchXFailed', {
+          error: formatPluginError(installError),
+        }),
+      );
+    } finally {
+      setInstallingSearchX(false);
+    }
+  };
+
+  const handleOpenSourceConfig = (row: SourceRow) => {
+    const record = findInstalledPluginForSource(row.view.pluginId, installedPlugins);
+    const target = resolveSourceConfigTarget(record);
+    if (target.kind === 'page') {
+      navigate(getPluginsCustomPagePath(target.pluginId, target.pageId));
+      return;
+    }
+    if (target.kind === 'options') {
+      onEditOptions(target.pluginId);
+    }
+  };
+
   const handleOpenTestDrawer = () => {
     setTestError(null);
     setTestOpen(true);
   };
 
   const handleTestSource = (row: SourceRow) => {
-    setTestMode('search');
     setTestError(null);
     setTestModeValue(undefined);
     setTestChannels([row.key]);
     setTestLimit(null);
     setTestNoCache(true);
+    if (!sourceCanSearch(row.view)) {
+      // Read-only sources (for example GitHub's issue/PR/release reader) never
+      // take part in web_search; open the fetch tab with the channel selected.
+      setTestMode('fetch');
+      setSearchResponse(null);
+      setFetchResponse(null);
+      setTestOpen(true);
+      return;
+    }
+    setTestMode('search');
     setTestQueries(DEFAULT_TEST_QUERY);
     setTestOpen(true);
     void executeWebSearch({
@@ -814,6 +900,23 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
             </div>
           </div>
 
+          {showSearchXGuide ? (
+            <InlineNotice
+              type="info"
+              title={t('plugins.tools.search.searchXGuide')}
+              action={(
+                <button
+                  type="button"
+                  className={styles.noticeActionButton}
+                  onClick={openSearchXConfig}
+                >
+                  <Settings2 size={13} aria-hidden="true" />
+                  <span>{t('plugins.tools.search.configureSearchX')}</span>
+                </button>
+              )}
+            />
+          ) : null}
+
           {draft ? (
             <div className={commonStyles.sectionCard}>
               <div className={commonStyles.sectionHeader}>
@@ -830,25 +933,66 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                     <Globe size={18} aria-hidden="true" />
                   </span>
                   <div className={commonStyles.emptyTitle}>
-                    {t('plugins.tools.search.sourcesEmptyTitle')}
+                    {searchXInstalled
+                      ? t('plugins.tools.search.sourcesEmptyTitleInstalled')
+                      : t('plugins.tools.search.sourcesEmptyTitle')}
                   </div>
                   <p className={commonStyles.emptyDesc}>
-                    {t('plugins.tools.search.sourcesEmptyDesc')}
+                    {searchXInstalled
+                      ? t('plugins.tools.search.sourcesEmptyDescInstalled')
+                      : t('plugins.tools.search.sourcesEmptyDesc')}
                   </p>
-                  <button
-                    type="button"
-                    className={`${commonStyles.actionButton} ${commonStyles.actionButtonPrimary}`}
-                    onClick={() => navigate('/plugins/market')}
-                  >
-                    <Globe size={14} aria-hidden="true" />
-                    <span>{t('plugins.tools.search.browseMarket')}</span>
-                  </button>
+                  <div className={styles.emptyActions}>
+                    {!searchXInstalled ? (
+                      <button
+                        type="button"
+                        className={`${commonStyles.actionButton} ${commonStyles.actionButtonPrimary}`}
+                        disabled={installingSearchX}
+                        onClick={() => void handleInstallSearchX()}
+                      >
+                        {installingSearchX ? (
+                          <Loader2
+                            size={14}
+                            className={commonStyles.spin}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Download size={14} aria-hidden="true" />
+                        )}
+                        <span>
+                          {installingSearchX
+                            ? t('plugins.tools.search.installingSearchX')
+                            : t('plugins.tools.search.installSearchX')}
+                        </span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={commonStyles.actionButton}
+                      onClick={() => navigate('/plugins/market')}
+                    >
+                      <Store size={14} aria-hidden="true" />
+                      <span>{t('plugins.tools.search.browseMarket')}</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className={commonStyles.tableScroll}>
                   {sourceTableHeader}
                   {sourceRows.map((row, index) => {
-                    const pluginAvailable = pluginIds.has(row.view.pluginId);
+                    const sourceCanSearchFlag = sourceCanSearch(row.view);
+                    const configRecord = findInstalledPluginForSource(
+                      row.view.pluginId,
+                      installedPlugins,
+                    );
+                    const configTarget = resolveSourceConfigTarget(configRecord);
+                    const configAvailable = configTarget.kind !== 'unavailable';
+                    const configTooltip = configTarget.kind === 'page'
+                      ? t('plugins.tools.search.openPluginPage')
+                      : configAvailable
+                        ? t('plugins.tools.search.openPluginOptions')
+                        : t('plugins.tools.search.openPluginOptionsUnavailable');
+                    const capabilities = getSourceCapabilities(row.view);
                     return (
                       <div
                         key={row.key}
@@ -881,43 +1025,60 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                           </span>
                         </div>
                         <div className={styles.capabilityList}>
-                          <span
-                            className={`${commonStyles.tagChip} ${commonStyles.tagChipAccent}`}
-                          >
-                            {t('plugins.tools.search.capabilitySearch')}
-                          </span>
-                          {row.view.reads ? (
+                          {capabilities.includes('search') ? (
+                            <span
+                              className={`${commonStyles.tagChip} ${commonStyles.tagChipAccent}`}
+                            >
+                              {t('plugins.tools.search.capabilitySearch')}
+                            </span>
+                          ) : null}
+                          {capabilities.includes('read') ? (
                             <span className={commonStyles.tagChip}>
                               {t('plugins.tools.search.capabilityRead')}
                             </span>
                           ) : null}
+                          {capabilities.includes('readPriority') ? (
+                            <span className={commonStyles.tagChip}>
+                              {t('plugins.tools.search.capabilityReadPriority')}
+                            </span>
+                          ) : null}
                         </div>
-                        <div className={styles.modeGroup}>
-                          {SEARCH_MODES.map((mode) => {
-                            const selected = row.config.modes.includes(mode);
-                            return (
-                              <button
-                                key={mode}
-                                type="button"
-                                className={`${styles.modeButton} ${
-                                  selected ? styles.modeButtonActive : ''
-                                }`}
-                                aria-pressed={selected}
-                                onClick={() => toggleSourceMode(row, mode)}
-                              >
-                                {mode}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className={styles.switchCell}>
-                          <Switch
-                            checked={row.config.fallbackOnly}
-                            aria-label={t('plugins.tools.search.columnFallbackOnly')}
-                            onChange={(checked) =>
-                              updateSourceConfig(row.key, { fallbackOnly: checked })}
-                          />
-                        </div>
+                        {sourceCanSearchFlag ? (
+                          <div className={styles.modeGroup}>
+                            {SEARCH_MODES.map((mode) => {
+                              const selected = row.config.modes.includes(mode);
+                              return (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  className={`${styles.modeButton} ${
+                                    selected ? styles.modeButtonActive : ''
+                                  }`}
+                                  aria-pressed={selected}
+                                  onClick={() => toggleSourceMode(row, mode)}
+                                >
+                                  {mode}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <span className={styles.cellMuted}>
+                            {t('plugins.tools.search.fetchOnlyHint')}
+                          </span>
+                        )}
+                        {sourceCanSearchFlag ? (
+                          <div className={styles.switchCell}>
+                            <Switch
+                              checked={row.config.fallbackOnly}
+                              aria-label={t('plugins.tools.search.columnFallbackOnly')}
+                              onChange={(checked) =>
+                                updateSourceConfig(row.key, { fallbackOnly: checked })}
+                            />
+                          </div>
+                        ) : (
+                          <span className={styles.cellMuted}>—</span>
+                        )}
                         <div className={styles.orderButtons}>
                           <Tooltip title={t('plugins.tools.search.moveUp')}>
                             <span className={styles.tooltipHost}>
@@ -971,20 +1132,14 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                           />
                         </div>
                         <div className={styles.rowActions}>
-                          <Tooltip
-                            title={
-                              pluginAvailable
-                                ? t('plugins.tools.search.openPluginOptions')
-                                : t('plugins.tools.search.openPluginOptionsUnavailable')
-                            }
-                          >
+                          <Tooltip title={configTooltip}>
                             <span className={styles.tooltipHost}>
                               <button
                                 type="button"
                                 className={styles.miniIconButton}
-                                disabled={!pluginAvailable}
-                                aria-label={t('plugins.tools.search.openPluginOptions')}
-                                onClick={() => onEditOptions(row.view.pluginId)}
+                                disabled={!configAvailable}
+                                aria-label={configTooltip}
+                                onClick={() => handleOpenSourceConfig(row)}
                               >
                                 <Settings2 size={14} aria-hidden="true" />
                               </button>
@@ -1249,10 +1404,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                   className={`${styles.segmentButton} ${
                     testMode === 'search' ? styles.segmentButtonActive : ''
                   }`}
-                  onClick={() => {
-                    setTestMode('search');
-                    setTestError(null);
-                  }}
+                  onClick={() => switchTestMode('search')}
                 >
                   {t('plugins.tools.search.drawer.tabSearch')}
                 </button>
@@ -1264,10 +1416,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                   className={`${styles.segmentButton} ${
                     testMode === 'fetch' ? styles.segmentButtonActive : ''
                   }`}
-                  onClick={() => {
-                    setTestMode('fetch');
-                    setTestError(null);
-                  }}
+                  onClick={() => switchTestMode('fetch')}
                 >
                   {t('plugins.tools.search.drawer.tabFetch')}
                 </button>
@@ -1341,7 +1490,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                       allowClear
                       aria-label={t('plugins.tools.search.drawer.channels')}
                       value={testChannels}
-                      options={channelOptions}
+                      options={searchChannelOptions}
                       showSearch={{ optionFilterProp: 'label' }}
                       maxTagCount="responsive"
                       placeholder={t('plugins.tools.search.drawer.channelsPlaceholder')}
@@ -1405,7 +1554,7 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                       allowClear
                       aria-label={t('plugins.tools.search.drawer.channels')}
                       value={testChannels}
-                      options={channelOptions}
+                      options={fetchChannelOptions}
                       showSearch={{ optionFilterProp: 'label' }}
                       maxTagCount="responsive"
                       placeholder={t('plugins.tools.search.drawer.channelsPlaceholder')}

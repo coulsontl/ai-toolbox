@@ -15,6 +15,7 @@ pub mod agent_tray;
 pub mod antigravity_accounts;
 pub mod api_keys;
 pub mod background_tasks;
+pub mod builtin_plugins;
 pub mod bun_host;
 pub mod bun_runtime;
 pub mod channel_usage;

@@ -46,6 +46,8 @@ interface PluginToolsCenterViewProps {
   installedPlugins: InstalledPluginRecord[];
   /** Open the shared plugin options modal for a plugin. */
   onEditOptions: (pluginId: string) => void;
+  /** Reloads installed records and registered pages after an inline install. */
+  onPluginsChanged?: () => Promise<void> | void;
 }
 
 const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
@@ -54,6 +56,7 @@ const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
   refreshKey,
   installedPlugins,
   onEditOptions,
+  onPluginsChanged,
 }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -127,6 +130,7 @@ const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
               refreshKey={refreshKey}
               installedPlugins={installedPlugins}
               onEditOptions={onEditOptions}
+              onPluginsChanged={onPluginsChanged}
             />
           </div>
         ) : null}

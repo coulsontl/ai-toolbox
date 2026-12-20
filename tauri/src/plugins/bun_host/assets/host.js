@@ -2427,12 +2427,18 @@ async function runTask({ spec, taskId, ctx, proxy, ms }) {
 // ---- web search APIs --------------------------------------------------------
 //
 // A plugin's search hook adds web search APIs to magpie's own list (Tavily,
-// Brave, …): {search: {<id>: {name, keysURL?, keyOptional?, url?, execute}}}.
+// Brave, …): {search: {<id>: {name, keysURL?, keyOptional?, url?, execute, read?}}}.
 // execute({query, count, key, url}, ctx) returns the pages found:
 // [{title, url, text?, age?}] (or {results: [...]}). A throw with a numeric
 // status (401, 402, 403, 429…) is the API refusing the key, which magpie
 // rests as it does a built-in's; retryAfter is its Retry-After.
 // magpie keeps the keys, order and limits, and masks the query before it.
+//
+// An entry may be read-only (export `read` without `execute`, e.g. a
+// site-specific page reader): searchList reports `searches: false` so the
+// router never sends web search queries to it. `defaultModes` (subset of
+// fast/balanced/full), `defaultFallbackOnly` and `readPriority` seed the
+// source's defaults until the user overrides them in the Tools Center.
 //
 // An entry may name auth: "<provider id>", one this plugin's auth hook
 // signs in to (a model provider, or an auth hook with no models of its
@@ -2451,7 +2457,7 @@ function searchesOf(spec) {
     const t = h.hooks.search
     if (!t || typeof t !== "object") continue
     for (const [id, def] of Object.entries(t)) {
-      if (SEARCH_ID.test(id) && def && typeof def.execute === "function") m.set(id, def)
+      if (SEARCH_ID.test(id) && def && (typeof def.execute === "function" || typeof def.read === "function")) m.set(id, def)
     }
   }
   return m
@@ -2467,7 +2473,11 @@ function searchList(spec) {
       ...(def.keyOptional === true ? { keyOptional: true } : {}),
       ...(def.url === true ? { needURL: true } : {}),
       ...(searchAuthOf(spec, def) ? { auth: def.auth } : {}),
+      searches: typeof def.execute === "function",
       ...(typeof def.read === "function" ? { reads: true } : {}),
+      ...(def.defaultFallbackOnly === true ? { defaultFallbackOnly: true } : {}),
+      ...(Array.isArray(def.defaultModes) ? { defaultModes: def.defaultModes.filter((mode) => typeof mode === "string") } : {}),
+      ...(def.readPriority === true ? { readPriority: true } : {}),
     })
   }
   return out
@@ -2526,7 +2536,10 @@ const searchStr = (v) => (typeof v === "string" ? v : v == null ? "" : String(v)
 
 async function runSearch(p) {
   const { query, count, key, url } = p
-  const r = await searchHook(p, (def) => (ctx) => def.execute({ query, count, key: key ?? "", url: url ?? "" }, ctx))
+  const r = await searchHook(p, (def) => {
+    if (typeof def.execute !== "function") throw new Error(`${p.spec}'s search API ${p.id} does not search, it only reads pages`)
+    return (ctx) => def.execute({ query, count, key: key ?? "", url: url ?? "" }, ctx)
+  })
   if (r.refused) return r.refused
   const out = r.out
   const rs = Array.isArray(out) ? out : Array.isArray(out?.results) ? out.results : null

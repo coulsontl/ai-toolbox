@@ -3836,6 +3836,10 @@ export interface PluginSearchSourceView {
   name: string;
   description?: string | null;
   reads: boolean;
+  /** Whether the source exports an `execute` hook; pure readers are `false`. */
+  searches?: boolean;
+  /** Whether this reader runs before ordinary readers for page fetches. */
+  readPriority?: boolean;
   keyOptional: boolean;
   needUrl: boolean;
   keysUrl?: string | null;

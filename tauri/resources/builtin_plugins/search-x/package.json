@@ -1,0 +1,25 @@
+{
+  "name": "@ai-toolbox/search-x",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "main": "./index.mjs",
+  "magpie": {
+    "name": "SearchX",
+    "icon": "./icon.svg",
+    "summary": {
+      "zh": "内置多渠道聚合搜索与网页抓取插件（Exa / Tavily / Firecrawl / TinyFish / SearXNG / Grok / GitHub）",
+      "en": "Built-in multi-channel web search & page fetch plugin (Exa / Tavily / Firecrawl / TinyFish / SearXNG / Grok / GitHub)"
+    },
+    "page": {
+      "id": "config",
+      "title": "SearchX",
+      "titles": {
+        "zh": "SearchX 配置",
+        "en": "SearchX Config"
+      },
+      "file": "./page.html",
+      "icon": "./icon.svg"
+    }
+  }
+}

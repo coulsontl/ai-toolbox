@@ -48,6 +48,17 @@ export const isGithubInstallSpec = (spec: string | null | undefined): boolean =>
   Boolean(spec && spec.trim().startsWith('github:'));
 
 /**
+ * Official plugins (built-in agents and `builtin:<id>` packages shipped in the
+ * app) have no registry page and no install command.
+ */
+export const isBuiltinMarketListing = (
+  listing: Pick<MarketPluginListing, 'package' | 'installSpec' | 'builtinAgentId'>,
+): boolean =>
+  trimmed(listing.package).startsWith('builtin:')
+  || trimmed(listing.installSpec).startsWith('builtin:')
+  || Boolean(listing.builtinAgentId);
+
+/**
  * Compact popularity number: 999, 1.2k, 12.3k, 104k, 1.2M.
  * Non-finite and negative inputs collapse to "0".
  */
@@ -82,12 +93,12 @@ export const formatCompactCount = (value: number): string => {
 /**
  * External link for a listing: its GitHub repository when it installs from
  * GitHub (or is an unreviewed repo with a repository URL), else its npm page.
- * Built-in agents have no registry page.
+ * Official built-in plugins have no registry page.
  */
 export const resolveMarketExternalLink = (
   listing: MarketPluginListing,
 ): MarketExternalLink | null => {
-  if (listing.builtinAgentId) {
+  if (isBuiltinMarketListing(listing)) {
     return null;
   }
   const repository = trimmed(listing.repository);
@@ -108,7 +119,7 @@ export const resolveMarketExternalLink = (
 export const resolveMarketInstallCommand = (
   listing: MarketPluginListing,
 ): string | null => {
-  if (listing.builtinAgentId) {
+  if (isBuiltinMarketListing(listing)) {
     return null;
   }
   if (isGithubInstallSpec(listing.installSpec)) {

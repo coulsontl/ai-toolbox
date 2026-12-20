@@ -74,7 +74,7 @@ import {
   resolveInstalledPluginListing,
   resolveInstalledPluginName,
 } from '../utils/installedPluginMarket';
-import { GITHUB_DISCOVER_MARKET_ID } from '../utils/marketHelpers';
+import { GITHUB_DISCOVER_MARKET_ID, isBuiltinMarketListing } from '../utils/marketHelpers';
 import ChannelFacetedFilter, {
   type FacetedFilterOption,
 } from './ChannelFacetedFilter';
@@ -661,7 +661,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   // Same source resolution the market page uses: built-in agents first, then
   // the first known market name, then the community / unknown fallbacks.
   const marketNameForListing = (listing: MarketPluginListing) => {
-    if (listing.builtinAgentId) {
+    if (isBuiltinMarketListing(listing)) {
       return t('plugins.market.detail.builtinSource');
     }
     const marketName = listing.marketIds
@@ -931,6 +931,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const canManageAccounts = isProviderPluginKind(category) && plugin.hasProviderEntry;
             const busy = busyId === plugin.id;
             const isBuiltin = plugin.sourceType === 'builtin';
+            const isBuiltinAgent = isBuiltin && category === 'agent';
             const updateItem = isBuiltin ? undefined : updateItems[plugin.id];
             const updating = updatingIds.has(plugin.id);
             const openablePages = plugin.enabled ? plugin.pages ?? [] : [];
@@ -1161,7 +1162,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                           <span>{t('plugins.installed.actions.grants')}</span>
                         </button>
                       ) : null}
-                      {isBuiltin ? null : (
+                      {isBuiltinAgent ? null : (
                         <button
                           type="button"
                           className={styles.textButton}
@@ -1192,17 +1193,15 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                             : t('plugins.installed.actions.enable')}
                         </span>
                       </button>
-                      {isBuiltin && category !== 'agent' ? null : (
-                        <button
-                          type="button"
-                          className={`${styles.textButton} ${styles.textButtonDanger}`}
-                          disabled={busy}
-                          onClick={() => openUninstallConfirm(plugin)}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                          <span>{t('plugins.installed.actions.uninstall')}</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className={`${styles.textButton} ${styles.textButtonDanger}`}
+                        disabled={busy}
+                        onClick={() => openUninstallConfirm(plugin)}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>{t('plugins.installed.actions.uninstall')}</span>
+                      </button>
                     </div>
                   </div>
                   {hasStatusRow ? (
