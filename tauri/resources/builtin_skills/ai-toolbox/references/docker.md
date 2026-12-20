@@ -36,7 +36,7 @@ docker compose logs -f ai-toolbox
 
 > **数据目录权限是必须步骤**：如果让 Docker 自动创建 `./data`，目录会归 root 所有，容器内 uid 65532 无法创建 SQLite、日志等文件而启动失败。已有数据目录升级后也要保持 `chown -R 65532:65532 data`。
 
-预构建多架构镜像（`linux/amd64` / `linux/arm64`，发版时由 GitHub Actions 自动构建）：不想本地构建时，可将 `docker-compose.yml` 的 `image:` 改为 `ghcr.io/coulsontl/ai-toolbox:latest`（或 `:beta`、`:<version>`；Docker Hub 启用后为 `<DOCKERHUB_USERNAME>/ai-toolbox:latest` / `:beta`），注释 `build:` 段后执行 `docker compose pull && docker compose up -d`（`data` 目录仍需先 `chown -R 65532:65532`）。正式版 tag 为 `<version>`、`v<version>`、`<major>.<minor>`、`<major>`、`latest`；手动滚动的 Beta 版只写 `<version>` 与 `beta`，不会移动 `latest`。Docker Hub 发布需在仓库 Secrets 配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_PASSWORD`（值为 Docker Hub Personal Access Token，同时兼容旧名 `DOCKERHUB_TOKEN`）；未配置时仅发布到 GHCR。
+预构建多架构镜像（`linux/amd64` / `linux/arm64`，发版时由 GitHub Actions 自动构建）：不想本地构建时，可将 `docker-compose.yml` 的 `image:` 改为 `ghcr.io/coulsontl/ai-toolbox:latest`（或 `:beta`、`:<version>`；Docker Hub 启用后为 `<DOCKERHUB_USERNAME>/ai-toolbox:latest` / `:beta`），注释 `build:` 段后执行 `docker compose pull && docker compose up -d`（`data` 目录仍需先 `chown -R 65532:65532`）。正式版 tag 为 `<version>`、`v<version>`、`<major>.<minor>`、`<major>`、`latest`、`beta`；手动滚动的 Beta 版只写 `<version>` 与 `beta`，不会移动 `latest`；`beta` 由正式版与滚动 Beta 共同更新，始终指向最近一次发布的镜像。Docker Hub 发布需在仓库 Secrets 配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_PASSWORD`（值为 Docker Hub Personal Access Token，同时兼容旧名 `DOCKERHUB_TOKEN`）；未配置时仅发布到 GHCR。
 
 默认单端口拓扑：
 
@@ -167,7 +167,7 @@ docker exec ai-toolbox aitoolbox --help
 ### 7.2 升级
 
 - 容器内不支持桌面端那种进程内自动更新（`supportsDesktopUpdater=false`）；不要尝试在容器内替换二进制文件后期待持久生效。
-- 预构建远程镜像（GHCR `ghcr.io/coulsontl/ai-toolbox` 或启用后的 Docker Hub `<DOCKERHUB_USERNAME>/ai-toolbox`）：将 compose 的 `image:` 指向 `:latest`（正式版）、`:beta`（滚动测试版）或固定 `:<version>`（便于回滚）并注释 `build:` 段；升级前先备份 `/data`，然后：
+- 预构建远程镜像（GHCR `ghcr.io/coulsontl/ai-toolbox` 或启用后的 Docker Hub `<DOCKERHUB_USERNAME>/ai-toolbox`）：将 compose 的 `image:` 指向 `:latest`（正式版）、`:beta`（最新发布镜像，正式版与滚动测试版都会更新）或固定 `:<version>`（便于回滚）并注释 `build:` 段；升级前先备份 `/data`，然后：
 
   ```bash
   docker compose pull

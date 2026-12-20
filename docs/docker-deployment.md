@@ -103,10 +103,10 @@ docker buildx imagetools inspect ghcr.io/coulsontl/ai-toolbox:latest
 
 | 发布类型 | 触发方式 | 镜像 Tag |
 |---|---|---|
-| 正式版 | 推送 `vX.Y.Z` tag | `X.Y.Z`、`vX.Y.Z`、`X.Y`、`X`、`latest`（例如 `1.2.6` 会生成 `1.2.6`、`v1.2.6`、`1.2`、`1`、`latest`） |
+| 正式版 | 推送 `vX.Y.Z` tag | `X.Y.Z`、`vX.Y.Z`、`X.Y`、`X`、`latest`、`beta`（例如 `1.2.6` 会生成 `1.2.6`、`v1.2.6`、`1.2`、`1`、`latest`、`beta`） |
 | 滚动 Beta 版 | 手动运行 `release.yml`（`workflow_dispatch`） | `<version>`、`beta`（例如 `1.2.7-beta.3`、`beta`） |
 
-滚动 Beta 版本绝不会写入 `latest` 或任何正式版 tag，`latest` 始终指向最新正式版。GHCR 与 Docker Hub（启用时）发布完全相同的 tag 与多架构 manifest list。
+滚动 Beta 版本绝不会写入 `latest` 或任何正式版 tag，`latest` 始终指向最新正式版。`beta` 由正式版与滚动 Beta 共同写入，始终指向最近一次发布的镜像（可能是正式版，也可能是 Beta）；正式版发布后到下一次滚动 Beta 之前，`beta` 与 `latest` 指向同一镜像。GHCR 与 Docker Hub（启用时）发布完全相同的 tag 与多架构 manifest list。
 
 ### 2.3 分端口（把面板和网关分开暴露）
 
