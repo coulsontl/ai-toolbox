@@ -15,9 +15,10 @@ use crate::db::SqliteDbState;
 use super::ip_filter::{detect_local_lan_ips, normalize_and_validate_allowed_ips};
 use super::store;
 use super::types::{
-    api_key_last4, format_api_key_preview, CreatePluginApiKeyInput, PluginApiKeyCreatedView,
-    PluginApiKeyListResponse, PluginApiKeyUsageDetail, PluginApiKeyView,
-    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput, API_KEY_PREFIX,
+    api_key_last4, format_api_key_preview, ApiKeyAccessScope, CreatePluginApiKeyInput,
+    PluginApiKeyCreatedView, PluginApiKeyListResponse, PluginApiKeyUsageDetail,
+    PluginApiKeyView, SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
+    API_KEY_PREFIX,
 };
 use super::usage;
 use crate::plugins::{store as plugin_store, PluginManagerState};
@@ -88,6 +89,18 @@ fn view_for(
     db: &SqliteDbState,
     record: &super::types::PluginApiKeyRecord,
 ) -> Result<PluginApiKeyView, String> {
+    let channel_scope = record.effective_channel_scope();
+    let tool_scope = record.effective_tool_scope();
+    let allowed_channel_ids = if channel_scope == ApiKeyAccessScope::Selected {
+        record.allowed_channel_ids.clone()
+    } else {
+        Vec::new()
+    };
+    let allowed_tool_names = if tool_scope == ApiKeyAccessScope::Selected {
+        record.allowed_tool_names.clone()
+    } else {
+        Vec::new()
+    };
     Ok(PluginApiKeyView {
         id: record.id.clone(),
         name: record.name.clone(),
@@ -96,7 +109,10 @@ fn view_for(
         key_last4: api_key_last4(&record.key),
         key_preview: format_api_key_preview(&record.key),
         enabled: record.enabled,
-        allowed_channel_ids: record.allowed_channel_ids.clone(),
+        channel_scope,
+        allowed_channel_ids,
+        tool_scope,
+        allowed_tool_names,
         allowed_ips: record.allowed_ips.clone(),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),

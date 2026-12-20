@@ -25,7 +25,7 @@ use crate::db::helpers::{db_create, db_put};
 use crate::db::schema::{Cli, DbTable};
 use crate::db::SqliteDbState;
 use crate::plugins::api_keys::store::create_api_key;
-use crate::plugins::api_keys::types::CreatePluginApiKeyInput;
+use crate::plugins::api_keys::types::{ApiKeyAccessScope, CreatePluginApiKeyInput};
 use crate::plugins::custom_channels;
 use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
 use crate::plugins::model_router::{
@@ -197,17 +197,53 @@ fn create_test_plugin_key_with_ips(
         CreatePluginApiKeyInput {
             name: name.to_string(),
             remark: None,
+            channel_scope: None,
             allowed_channel_ids: Some(
                 allowed_channels
                     .iter()
                     .map(|channel| channel.to_string())
                     .collect(),
             ),
+            tool_scope: None,
+            allowed_tool_names: None,
             allowed_ips: Some(allowed_ips.iter().map(|ip| ip.to_string()).collect()),
             enabled: Some(enabled),
         },
     )
     .expect("create plugin API key");
+    (record.id, secret)
+}
+
+fn create_test_scoped_plugin_key(
+    db: &SqliteDbState,
+    name: &str,
+    channel_scope: Option<ApiKeyAccessScope>,
+    allowed_channels: &[&str],
+    tool_scope: Option<ApiKeyAccessScope>,
+    allowed_tools: &[&str],
+) -> (String, String) {
+    let (record, secret) = create_api_key(
+        db,
+        CreatePluginApiKeyInput {
+            name: name.to_string(),
+            channel_scope,
+            allowed_channel_ids: Some(
+                allowed_channels
+                    .iter()
+                    .map(|channel| channel.to_string())
+                    .collect(),
+            ),
+            tool_scope,
+            allowed_tool_names: Some(
+                allowed_tools
+                    .iter()
+                    .map(|tool| tool.to_string())
+                    .collect(),
+            ),
+            ..CreatePluginApiKeyInput::default()
+        },
+    )
+    .expect("create scoped plugin API key");
     (record.id, secret)
 }
 
@@ -3002,16 +3038,42 @@ fn fail_closed_guard_enforces_global_and_per_key_ip_allowlists() {
 }
 
 #[tokio::test]
-async fn plugin_tools_mcp_rejects_channel_scoped_api_keys() {
+async fn plugin_tools_mcp_enforces_effective_tool_scope() {
     let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
     let (_restricted_id, restricted_secret) =
         create_test_plugin_key(&db, "restricted", &["channel-a"], true);
-    let (_global_id, global_secret) =
-        create_test_plugin_key(&db, "global", &[], true);
+    let (_global_id, global_secret) = create_test_plugin_key(&db, "global", &[], true);
+    let (_search_id, search_secret) = create_test_scoped_plugin_key(
+        &db,
+        "search only",
+        Some(ApiKeyAccessScope::None),
+        &[],
+        Some(ApiKeyAccessScope::Selected),
+        &["web_search", "web_fetch"],
+    );
+    let (_no_tools_id, no_tools_secret) = create_test_scoped_plugin_key(
+        &db,
+        "no tools",
+        Some(ApiKeyAccessScope::All),
+        &[],
+        Some(ApiKeyAccessScope::None),
+        &[],
+    );
     enable_plugin_api_key_auth(&db, &context);
 
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
     for path in ["/mcp/plugins", "/mcp/magpie/tools"] {
+        // Legacy global key (no explicit tool scope, empty channels) keeps all tools.
+        let global = with_api_key(debug_request("POST", path, body), &global_secret);
+        let allowed = route_request_with_options(
+            &global,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(allowed.status_code, 200, "{path}");
+
+        // Legacy channel-scoped key derives toolScope 'none' and is denied.
         let restricted = with_api_key(debug_request("POST", path, body), &restricted_secret);
         let rejected = route_request_with_options(
             &restricted,
@@ -3022,15 +3084,35 @@ async fn plugin_tools_mcp_rejects_channel_scoped_api_keys() {
         assert_eq!(rejected.status_code, 403, "{path}");
         assert_eq!(
             rejected.error_category.as_deref(),
-            Some("api_key_channel_forbidden"),
+            Some("api_key_tool_forbidden"),
             "{path}"
         );
         let payload: Value = serde_json::from_slice(&rejected.body).expect("json body");
-        assert_eq!(payload["error"], "api_key_channel_forbidden", "{path}");
+        assert_eq!(payload["error"], "api_key_tool_forbidden", "{path}");
+        assert_eq!(
+            payload["message"], "This API key is not allowed to access MCP tools.",
+            "{path}"
+        );
 
-        let global = with_api_key(debug_request("POST", path, body), &global_secret);
+        // Explicit toolScope 'none' is denied even with unrestricted channels.
+        let no_tools = with_api_key(debug_request("POST", path, body), &no_tools_secret);
+        let rejected = route_request_with_options(
+            &no_tools,
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(rejected.status_code, 403, "{path}");
+        assert_eq!(
+            rejected.error_category.as_deref(),
+            Some("api_key_tool_forbidden"),
+            "{path}"
+        );
+
+        // A selected search-tools key may reach the endpoint.
+        let search = with_api_key(debug_request("POST", path, body), &search_secret);
         let allowed = route_request_with_options(
-            &global,
+            &search,
             &context,
             &GatewayRequestOptions::default(),
         )
@@ -3046,6 +3128,196 @@ async fn plugin_tools_mcp_rejects_channel_scoped_api_keys() {
         .await;
         assert_eq!(unauthorized.status_code, 401, "{path}");
     }
+}
+
+#[tokio::test]
+async fn scoped_api_key_filters_mcp_tools_and_rejects_unauthorized_calls() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    let (_key_id, secret) = create_test_scoped_plugin_key(
+        &db,
+        "search only",
+        Some(ApiKeyAccessScope::None),
+        &[],
+        Some(ApiKeyAccessScope::Selected),
+        &["web_search", "web_fetch"],
+    );
+    enable_plugin_api_key_auth(&db, &context);
+
+    // tools/list returns only tools allowed by the key. No search sources are
+    // enabled in this test, so the filtered built-in list is empty; plugin
+    // tools that might exist are never listed for this key.
+    let list = with_api_key(
+        debug_request(
+            "POST",
+            "/mcp/plugins",
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        ),
+        &secret,
+    );
+    let response = route_request_with_options(
+        &list,
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .await;
+    assert_eq!(response.status_code, 200);
+    let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+    let tools = payload["result"]["tools"].as_array().expect("tools array");
+    assert!(
+        tools.iter().all(|tool| matches!(
+            tool["name"].as_str(),
+            Some("web_search" | "web_fetch")
+        )),
+        "{payload}"
+    );
+
+    // Calling an unauthorized plugin tool is refused as JSON-RPC invalid params
+    // before any host lookup or tool execution; Bun must stay stopped.
+    let denied = with_api_key(
+        debug_request(
+            "POST",
+            "/mcp/plugins",
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"demo_secret","arguments":{}}}"#,
+        ),
+        &secret,
+    );
+    let response = route_request_with_options(
+        &denied,
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .await;
+    assert_eq!(response.status_code, 200);
+    let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(payload["error"]["code"], -32602);
+    assert_eq!(
+        payload["error"]["message"],
+        "tool 'demo_secret' is not allowed for this API key"
+    );
+    let manager = context.plugin_manager.as_ref().expect("plugin manager");
+    assert!(
+        !manager.host().status().await.running,
+        "an unauthorized tool call must not start Bun"
+    );
+
+    // An allowed built-in tool passes the key gate and reaches the normal
+    // search-tool path (here it reports no enabled search source).
+    let allowed = with_api_key(
+        debug_request(
+            "POST",
+            "/mcp/plugins",
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search","arguments":{"queries":["rust"]}}}"#,
+        ),
+        &secret,
+    );
+    let response = route_request_with_options(
+        &allowed,
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .await;
+    assert_eq!(response.status_code, 200);
+    let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+    assert_eq!(payload["error"]["code"], -32602);
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.contains("is not allowed for this API key")),
+        "{payload}"
+    );
+    assert!(!manager.host().status().await.running);
+}
+
+#[tokio::test]
+async fn channel_none_api_key_is_forbidden_on_plugin_and_magpie_inference() {
+    let (_dir, db, context) = setup(vec![provider_row("channel-a")]);
+    install_route(
+        &db,
+        "smart-model",
+        "failover",
+        vec![target("channel-a", 100, 0)],
+    );
+    let (_key_id, secret) = create_test_scoped_plugin_key(
+        &db,
+        "search only",
+        Some(ApiKeyAccessScope::None),
+        &[],
+        Some(ApiKeyAccessScope::Selected),
+        &["web_search", "web_fetch"],
+    );
+    enable_plugin_api_key_auth(&db, &context);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_test_sender(
+        move |provider_id, upstream_model_id, _protocol, _base_url| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(ok_response(&provider_id, &upstream_model_id)) })
+        },
+    );
+
+    let direct_body =
+        br#"{"model":"vendor-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let magpie_body =
+        br#"{"model":"channel-a/vendor-model","messages":[{"role":"user","content":"hi"}]}"#;
+    for (path, request_body) in [
+        ("/plugin/channel-a/v1/chat/completions", direct_body.as_slice()),
+        ("/plugin/model-router/v1/chat/completions", direct_body.as_slice()),
+        ("/v1/chat/completions", magpie_body.as_slice()),
+    ] {
+        let response = route_request_with_options(
+            &with_api_key(debug_request("POST", path, request_body), &secret),
+            &context,
+            &GatewayRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(response.status_code, 403, "{path}");
+        let payload: Value = serde_json::from_slice(&response.body).expect("json body");
+        assert_eq!(payload["error"], "api_key_channel_forbidden", "{path}");
+        assert_eq!(
+            response.api_key_id, None,
+            "{path}: forbidden requests are not billed to the key"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // An unknown model route leaks nothing and is not billed either.
+    let unknown = route_request_with_options(
+        &with_api_key(chat_request_for_model("missing-model"), &secret),
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .await;
+    assert_eq!(unknown.status_code, 403);
+    assert_eq!(
+        unknown.error_category.as_deref(),
+        Some("api_key_channel_forbidden")
+    );
+    assert_eq!(unknown.api_key_id, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Model catalogs filter down to an empty list rather than 403.
+    let router_catalog = route_request_with_options(
+        &with_api_key(
+            debug_request("GET", "/plugin/model-router/v1/models", b""),
+            &secret,
+        ),
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .await;
+    assert_eq!(router_catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&router_catalog.body).expect("json body");
+    assert_eq!(payload["data"], json!([]));
+
+    let magpie_catalog = route_request_with_options(
+        &with_api_key(debug_request("GET", "/v1/models", b""), &secret),
+        &context,
+        &GatewayRequestOptions::default(),
+    )
+    .await;
+    assert_eq!(magpie_catalog.status_code, 200);
+    let payload: Value = serde_json::from_slice(&magpie_catalog.body).expect("json body");
+    assert_eq!(payload["data"], json!([]));
 }
 
 // ---- real-time model-level channel availability ----------------------------

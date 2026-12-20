@@ -11,8 +11,8 @@ use crate::db::SqliteDbState;
 use super::ip_filter::normalize_and_validate_allowed_ips;
 use super::runtime::generate_api_key_secret;
 use super::types::{
-    normalize_allowed_channel_ids, CreatePluginApiKeyInput, PluginApiKeyRecord,
-    UpdatePluginApiKeyInput,
+    normalize_allowed_channel_ids, normalize_allowed_tool_names, ApiKeyAccessScope,
+    CreatePluginApiKeyInput, PluginApiKeyRecord, UpdatePluginApiKeyInput,
 };
 
 fn table() -> DbTable {
@@ -66,6 +66,183 @@ fn normalize_key_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// Resolve the channel scope of a new key. Shared by the store and the Control
+/// API's pre-approval validation so both enforce identical combinations.
+pub fn resolve_create_channel_scope(
+    channel_scope: Option<ApiKeyAccessScope>,
+    allowed_channel_ids: Option<&[String]>,
+) -> Result<(ApiKeyAccessScope, Vec<String>), String> {
+    let normalized = normalize_allowed_channel_ids(allowed_channel_ids.unwrap_or_default());
+    match channel_scope {
+        Some(scope) => match scope {
+            ApiKeyAccessScope::Selected => {
+                if normalized.is_empty() {
+                    return Err(
+                        "allowedChannelIds must contain at least one channel when channelScope is 'selected'"
+                            .to_string(),
+                    );
+                }
+                Ok((ApiKeyAccessScope::Selected, normalized))
+            }
+            ApiKeyAccessScope::All | ApiKeyAccessScope::None => {
+                if !normalized.is_empty() {
+                    return Err(
+                        "allowedChannelIds must be empty when channelScope is 'all' or 'none'"
+                            .to_string(),
+                    );
+                }
+                Ok((scope, Vec::new()))
+            }
+        },
+        None => {
+            if normalized.is_empty() {
+                Ok((ApiKeyAccessScope::All, Vec::new()))
+            } else {
+                Ok((ApiKeyAccessScope::Selected, normalized))
+            }
+        }
+    }
+}
+
+/// Resolve the tool scope of a new key. With no explicit tool scope, a
+/// restricted-channel key defaults to `None` so legacy scoped keys never gain
+/// tools silently.
+pub fn resolve_create_tool_scope(
+    tool_scope: Option<ApiKeyAccessScope>,
+    allowed_tool_names: Option<&[String]>,
+    channel_scope: ApiKeyAccessScope,
+) -> Result<(ApiKeyAccessScope, Vec<String>), String> {
+    let normalized = normalize_allowed_tool_names(allowed_tool_names.unwrap_or_default());
+    match tool_scope {
+        Some(scope) => match scope {
+            ApiKeyAccessScope::Selected => {
+                if normalized.is_empty() {
+                    return Err(
+                        "allowedToolNames must contain at least one tool when toolScope is 'selected'"
+                            .to_string(),
+                    );
+                }
+                Ok((ApiKeyAccessScope::Selected, normalized))
+            }
+            ApiKeyAccessScope::All | ApiKeyAccessScope::None => {
+                if !normalized.is_empty() {
+                    return Err(
+                        "allowedToolNames must be empty when toolScope is 'all' or 'none'"
+                            .to_string(),
+                    );
+                }
+                Ok((scope, Vec::new()))
+            }
+        },
+        None => {
+            if !normalized.is_empty() {
+                Ok((ApiKeyAccessScope::Selected, normalized))
+            } else if channel_scope == ApiKeyAccessScope::All {
+                Ok((ApiKeyAccessScope::All, Vec::new()))
+            } else {
+                Ok((ApiKeyAccessScope::None, Vec::new()))
+            }
+        }
+    }
+}
+
+/// Resolve the channel scope of an update against the stored record.
+pub fn resolve_update_channel_scope(
+    existing_scope: ApiKeyAccessScope,
+    existing_allowed_channel_ids: &[String],
+    channel_scope: Option<ApiKeyAccessScope>,
+    allowed_channel_ids: Option<&[String]>,
+) -> Result<(ApiKeyAccessScope, Vec<String>), String> {
+    if channel_scope.is_none() && allowed_channel_ids.is_none() {
+        let ids = if existing_scope == ApiKeyAccessScope::Selected {
+            normalize_allowed_channel_ids(existing_allowed_channel_ids)
+        } else {
+            Vec::new()
+        };
+        return Ok((existing_scope, ids));
+    }
+    let requested = allowed_channel_ids.map(normalize_allowed_channel_ids);
+    match channel_scope {
+        Some(scope) => match scope {
+            ApiKeyAccessScope::Selected => {
+                let ids = requested.unwrap_or_else(|| {
+                    normalize_allowed_channel_ids(existing_allowed_channel_ids)
+                });
+                if ids.is_empty() {
+                    return Err(
+                        "allowedChannelIds must contain at least one channel when channelScope is 'selected'"
+                            .to_string(),
+                    );
+                }
+                Ok((ApiKeyAccessScope::Selected, ids))
+            }
+            ApiKeyAccessScope::All | ApiKeyAccessScope::None => {
+                if requested.is_some_and(|ids| !ids.is_empty()) {
+                    return Err(
+                        "allowedChannelIds must be empty when channelScope is 'all' or 'none'"
+                            .to_string(),
+                    );
+                }
+                Ok((scope, Vec::new()))
+            }
+        },
+        None => match requested {
+            Some(ids) if !ids.is_empty() => Ok((ApiKeyAccessScope::Selected, ids)),
+            _ => Ok((ApiKeyAccessScope::All, Vec::new())),
+        },
+    }
+}
+
+/// Resolve the tool scope of an update against the stored record.
+///
+/// The existing scope comes from `effective_tool_scope`, so a partial update
+/// (for example changing only `allowedChannelIds`) writes the current tool
+/// scope back explicitly instead of letting it drift with the new channels.
+pub fn resolve_update_tool_scope(
+    existing_scope: ApiKeyAccessScope,
+    existing_allowed_tool_names: &[String],
+    tool_scope: Option<ApiKeyAccessScope>,
+    allowed_tool_names: Option<&[String]>,
+) -> Result<(ApiKeyAccessScope, Vec<String>), String> {
+    if tool_scope.is_none() && allowed_tool_names.is_none() {
+        let names = if existing_scope == ApiKeyAccessScope::Selected {
+            normalize_allowed_tool_names(existing_allowed_tool_names)
+        } else {
+            Vec::new()
+        };
+        return Ok((existing_scope, names));
+    }
+    let requested = allowed_tool_names.map(normalize_allowed_tool_names);
+    match tool_scope {
+        Some(scope) => match scope {
+            ApiKeyAccessScope::Selected => {
+                let names = requested
+                    .unwrap_or_else(|| normalize_allowed_tool_names(existing_allowed_tool_names));
+                if names.is_empty() {
+                    return Err(
+                        "allowedToolNames must contain at least one tool when toolScope is 'selected'"
+                            .to_string(),
+                    );
+                }
+                Ok((ApiKeyAccessScope::Selected, names))
+            }
+            ApiKeyAccessScope::All | ApiKeyAccessScope::None => {
+                if requested.is_some_and(|names| !names.is_empty()) {
+                    return Err(
+                        "allowedToolNames must be empty when toolScope is 'all' or 'none'"
+                            .to_string(),
+                    );
+                }
+                Ok((scope, Vec::new()))
+            }
+        },
+        None => match requested {
+            Some(names) if !names.is_empty() => Ok((ApiKeyAccessScope::Selected, names)),
+            _ => Ok((ApiKeyAccessScope::All, Vec::new())),
+        },
+    }
+}
+
 pub fn list_api_keys(db: &SqliteDbState) -> Result<Vec<PluginApiKeyRecord>, String> {
     let order = OrderSpec::single(OrderField::created_at(OrderDirection::Asc));
     let values = db.with_conn(|conn| db_list(conn, table(), Some(&order)))?;
@@ -99,8 +276,15 @@ pub fn create_api_key(
 ) -> Result<(PluginApiKeyRecord, String), String> {
     let name = normalize_key_name(&input.name)?;
     let remark = input.remark.unwrap_or_default().trim().to_string();
-    let allowed_channel_ids =
-        normalize_allowed_channel_ids(input.allowed_channel_ids.as_deref().unwrap_or_default());
+    let (channel_scope, allowed_channel_ids) = resolve_create_channel_scope(
+        input.channel_scope,
+        input.allowed_channel_ids.as_deref(),
+    )?;
+    let (tool_scope, allowed_tool_names) = resolve_create_tool_scope(
+        input.tool_scope,
+        input.allowed_tool_names.as_deref(),
+        channel_scope,
+    )?;
     let allowed_ips = normalize_and_validate_allowed_ips(
         input.allowed_ips.as_deref().unwrap_or_default(),
     )?;
@@ -114,6 +298,9 @@ pub fn create_api_key(
         key: secret.clone(),
         enabled,
         allowed_channel_ids,
+        channel_scope: Some(channel_scope),
+        tool_scope: Some(tool_scope),
+        allowed_tool_names,
         allowed_ips,
         created_at: now.clone(),
         updated_at: now,
@@ -144,9 +331,22 @@ pub fn update_api_key(
         if let Some(remark) = input.remark.as_deref() {
             record.remark = remark.trim().to_string();
         }
-        if let Some(channels) = input.allowed_channel_ids.as_deref() {
-            record.allowed_channel_ids = normalize_allowed_channel_ids(channels);
-        }
+        let (channel_scope, allowed_channel_ids) = resolve_update_channel_scope(
+            record.effective_channel_scope(),
+            &record.allowed_channel_ids,
+            input.channel_scope,
+            input.allowed_channel_ids.as_deref(),
+        )?;
+        let (tool_scope, allowed_tool_names) = resolve_update_tool_scope(
+            record.effective_tool_scope(),
+            &record.allowed_tool_names,
+            input.tool_scope,
+            input.allowed_tool_names.as_deref(),
+        )?;
+        record.channel_scope = Some(channel_scope);
+        record.allowed_channel_ids = allowed_channel_ids;
+        record.tool_scope = Some(tool_scope);
+        record.allowed_tool_names = allowed_tool_names;
         if let Some(allowed_ips) = input.allowed_ips.as_deref() {
             record.allowed_ips = normalize_and_validate_allowed_ips(allowed_ips)?;
         }
@@ -225,7 +425,10 @@ mod tests {
             CreatePluginApiKeyInput {
                 name: name.to_string(),
                 remark: Some(" note ".to_string()),
+                channel_scope: None,
                 allowed_channel_ids: Some(channels.iter().map(|id| id.to_string()).collect()),
+                tool_scope: None,
+                allowed_tool_names: None,
                 allowed_ips: None,
                 enabled: None,
             },
@@ -260,7 +463,10 @@ mod tests {
                 id: record.id.clone(),
                 name: Some(" Renamed ".to_string()),
                 remark: Some(String::new()),
+                channel_scope: None,
                 allowed_channel_ids: Some(vec!["channel-c".to_string()]),
+                tool_scope: None,
+                allowed_tool_names: None,
                 allowed_ips: None,
                 enabled: Some(false),
             },
@@ -359,5 +565,343 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn create_persists_explicit_scopes_and_derives_legacy_defaults() {
+        let db = test_db();
+
+        // Explicit channel-selected key without a tool scope gets toolScope
+        // 'none' so it cannot call MCP tools by accident.
+        let (channel_scoped, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Channel scoped".to_string(),
+                channel_scope: Some(ApiKeyAccessScope::Selected),
+                allowed_channel_ids: Some(vec![" channel-a ".to_string(), "channel-a".to_string()]),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(channel_scoped.channel_scope, Some(ApiKeyAccessScope::Selected));
+        assert_eq!(channel_scoped.allowed_channel_ids, vec!["channel-a"]);
+        assert_eq!(channel_scoped.tool_scope, Some(ApiKeyAccessScope::None));
+        assert!(channel_scoped.allowed_tool_names.is_empty());
+
+        // Explicit tool-selected key with no channel restriction keeps every
+        // channel (default All) and only the selected tools.
+        let (tool_scoped, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Search tools".to_string(),
+                tool_scope: Some(ApiKeyAccessScope::Selected),
+                allowed_tool_names: Some(vec![
+                    " web_fetch ".to_string(),
+                    "web_search".to_string(),
+                    "web_fetch".to_string(),
+                ]),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tool_scoped.channel_scope, Some(ApiKeyAccessScope::All));
+        assert_eq!(tool_scoped.tool_scope, Some(ApiKeyAccessScope::Selected));
+        assert_eq!(
+            tool_scoped.allowed_tool_names,
+            vec!["web_fetch", "web_search"]
+        );
+
+        // Channel 'none' plus tool 'none' is allowed and persists both lists
+        // empty.
+        let (blocked, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Blocked".to_string(),
+                channel_scope: Some(ApiKeyAccessScope::None),
+                tool_scope: Some(ApiKeyAccessScope::None),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(blocked.channel_scope, Some(ApiKeyAccessScope::None));
+        assert_eq!(blocked.tool_scope, Some(ApiKeyAccessScope::None));
+        assert!(blocked.allowed_channel_ids.is_empty());
+        assert!(blocked.allowed_tool_names.is_empty());
+    }
+
+    #[test]
+    fn create_rejects_contradictory_scope_combinations() {
+        let db = test_db();
+        let create = |channel_scope, channel_ids, tool_scope, tool_names| {
+            create_api_key(
+                &db,
+                CreatePluginApiKeyInput {
+                    name: "Invalid".to_string(),
+                    channel_scope,
+                    allowed_channel_ids: channel_ids,
+                    tool_scope,
+                    allowed_tool_names: tool_names,
+                    ..CreatePluginApiKeyInput::default()
+                },
+            )
+        };
+
+        assert_eq!(
+            create(
+                Some(ApiKeyAccessScope::All),
+                Some(vec!["channel-a".to_string()]),
+                None,
+                None,
+            )
+            .unwrap_err(),
+            "allowedChannelIds must be empty when channelScope is 'all' or 'none'"
+        );
+        assert_eq!(
+            create(
+                Some(ApiKeyAccessScope::None),
+                Some(vec!["channel-a".to_string()]),
+                None,
+                None,
+            )
+            .unwrap_err(),
+            "allowedChannelIds must be empty when channelScope is 'all' or 'none'"
+        );
+        assert_eq!(
+            create(Some(ApiKeyAccessScope::Selected), None, None, None).unwrap_err(),
+            "allowedChannelIds must contain at least one channel when channelScope is 'selected'"
+        );
+        assert_eq!(
+            create(Some(ApiKeyAccessScope::Selected), Some(vec![" ".to_string()]), None, None)
+                .unwrap_err(),
+            "allowedChannelIds must contain at least one channel when channelScope is 'selected'"
+        );
+        assert_eq!(
+            create(
+                None,
+                None,
+                Some(ApiKeyAccessScope::All),
+                Some(vec!["web_search".to_string()]),
+            )
+            .unwrap_err(),
+            "allowedToolNames must be empty when toolScope is 'all' or 'none'"
+        );
+        assert_eq!(
+            create(
+                None,
+                None,
+                Some(ApiKeyAccessScope::None),
+                Some(vec!["web_search".to_string()]),
+            )
+            .unwrap_err(),
+            "allowedToolNames must be empty when toolScope is 'all' or 'none'"
+        );
+        assert_eq!(
+            create(None, None, Some(ApiKeyAccessScope::Selected), None).unwrap_err(),
+            "allowedToolNames must contain at least one tool when toolScope is 'selected'"
+        );
+        assert_eq!(
+            create(None, None, Some(ApiKeyAccessScope::Selected), Some(vec!["  ".to_string()]))
+                .unwrap_err(),
+            "allowedToolNames must contain at least one tool when toolScope is 'selected'"
+        );
+        assert_eq!(list_api_keys(&db).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn update_preserves_tool_scope_when_only_channels_change() {
+        let db = test_db();
+        // Legacy-style key: restricted channels, no explicit scopes.
+        let (legacy, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Legacy restricted".to_string(),
+                allowed_channel_ids: Some(vec!["channel-a".to_string()]),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy.effective_channel_scope(), ApiKeyAccessScope::Selected);
+        assert_eq!(legacy.effective_tool_scope(), ApiKeyAccessScope::None);
+
+        // Clearing the channel restriction must not enable all MCP tools.
+        let cleared = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: legacy.id.clone(),
+                allowed_channel_ids: Some(Vec::new()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.channel_scope, Some(ApiKeyAccessScope::All));
+        assert!(cleared.allowed_channel_ids.is_empty());
+        assert_eq!(
+            cleared.tool_scope,
+            Some(ApiKeyAccessScope::None),
+            "the effective tool scope is pinned before channels change"
+        );
+        assert_eq!(cleared.effective_tool_scope(), ApiKeyAccessScope::None);
+
+        // A legacy global key keeps toolScope 'all' after an unrelated update.
+        let (global, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Legacy global".to_string(),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(global.tool_scope, Some(ApiKeyAccessScope::All));
+        let updated = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: global.id.clone(),
+                remark: Some("note".to_string()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.tool_scope, Some(ApiKeyAccessScope::All));
+        assert_eq!(updated.channel_scope, Some(ApiKeyAccessScope::All));
+    }
+
+    #[test]
+    fn update_resolves_scope_changes_symmetrically() {
+        let db = test_db();
+        let (record, _) = create_api_key(
+            &db,
+            CreatePluginApiKeyInput {
+                name: "Key".to_string(),
+                channel_scope: Some(ApiKeyAccessScope::Selected),
+                allowed_channel_ids: Some(vec!["channel-a".to_string()]),
+                tool_scope: Some(ApiKeyAccessScope::Selected),
+                allowed_tool_names: Some(vec!["web_search".to_string()]),
+                ..CreatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+
+        // Selecting without sending a new list falls back to the stored list.
+        let same = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                channel_scope: Some(ApiKeyAccessScope::Selected),
+                tool_scope: Some(ApiKeyAccessScope::Selected),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(same.allowed_channel_ids, vec!["channel-a"]);
+        assert_eq!(same.allowed_tool_names, vec!["web_search"]);
+
+        // Explicit all/none clears the list.
+        let cleared = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                channel_scope: Some(ApiKeyAccessScope::None),
+                tool_scope: Some(ApiKeyAccessScope::None),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.channel_scope, Some(ApiKeyAccessScope::None));
+        assert!(cleared.allowed_channel_ids.is_empty());
+        assert_eq!(cleared.tool_scope, Some(ApiKeyAccessScope::None));
+        assert!(cleared.allowed_tool_names.is_empty());
+
+        // None + non-empty list becomes Selected; None + empty list becomes All.
+        let selected = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                allowed_channel_ids: Some(vec![" channel-b ".to_string()]),
+                allowed_tool_names: Some(vec!["web_search".to_string(), "web_fetch".to_string()]),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.channel_scope, Some(ApiKeyAccessScope::Selected));
+        assert_eq!(selected.allowed_channel_ids, vec!["channel-b"]);
+        assert_eq!(selected.tool_scope, Some(ApiKeyAccessScope::Selected));
+        assert_eq!(
+            selected.allowed_tool_names,
+            vec!["web_search", "web_fetch"]
+        );
+        let all = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                allowed_channel_ids: Some(Vec::new()),
+                allowed_tool_names: Some(Vec::new()),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all.channel_scope, Some(ApiKeyAccessScope::All));
+        assert_eq!(all.tool_scope, Some(ApiKeyAccessScope::All));
+
+        // Contradictory update combinations fail and leave the record intact.
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                channel_scope: Some(ApiKeyAccessScope::All),
+                allowed_channel_ids: Some(vec!["channel-a".to_string()]),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "allowedChannelIds must be empty when channelScope is 'all' or 'none'"
+        );
+        let error = update_api_key(
+            &db,
+            UpdatePluginApiKeyInput {
+                id: record.id.clone(),
+                tool_scope: Some(ApiKeyAccessScope::Selected),
+                ..UpdatePluginApiKeyInput::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "allowedToolNames must contain at least one tool when toolScope is 'selected'"
+        );
+        let stored = get_api_key(&db, &record.id).unwrap().unwrap();
+        assert_eq!(stored.channel_scope, Some(ApiKeyAccessScope::All));
+        assert_eq!(stored.tool_scope, Some(ApiKeyAccessScope::All));
+    }
+
+    #[test]
+    fn legacy_records_without_scope_fields_still_deserialize() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let legacy_value = serde_json::json!({
+            "name": "Old key",
+            "remark": "",
+            "key": "sk-atb-legacy",
+            "enabled": true,
+            "allowedChannelIds": ["channel-a"],
+            "allowedIps": []
+        });
+        db.with_conn(|conn| {
+            crate::db::helpers::db_put(
+                conn,
+                crate::db::schema::DbTable::PluginEntity(
+                    crate::db::schema::PluginEntityKind::ApiKey,
+                ),
+                "legacy-1",
+                &legacy_value,
+            )
+        })
+        .expect("store legacy row");
+        let record = get_api_key(&db, "legacy-1").unwrap().unwrap();
+        assert_eq!(record.channel_scope, None);
+        assert_eq!(record.tool_scope, None);
+        assert!(record.allowed_tool_names.is_empty());
+        assert_eq!(record.effective_channel_scope(), ApiKeyAccessScope::Selected);
+        assert_eq!(record.effective_tool_scope(), ApiKeyAccessScope::None);
     }
 }

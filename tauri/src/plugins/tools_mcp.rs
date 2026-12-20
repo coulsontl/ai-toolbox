@@ -14,6 +14,8 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
+use super::api_keys::runtime::AuthenticatedApiKey;
+use super::api_keys::types::ApiKeyAccessScope;
 use super::bun_host::PluginToolSet;
 use super::search_hub::budget::{cap_fetch_response, cap_search_response, serialized_chars};
 use super::search_hub::router::{
@@ -206,6 +208,19 @@ pub async fn handle_mcp_http_request(
     headers: &[(String, String)],
     body: &[u8],
 ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    handle_mcp_http_request_with_key(manager, method, headers, body, None).await
+}
+
+/// Answer one Streamable HTTP MCP request for an optional authenticated API
+/// key. When a key is present its tool scope limits `tools/list` and gates
+/// `tools/call` before any plugin or search work runs.
+pub async fn handle_mcp_http_request_with_key(
+    manager: &PluginManagerState,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    auth_key: Option<&AuthenticatedApiKey>,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
     if body.len() > MAX_BODY_BYTES {
         return json_response(
             413,
@@ -285,10 +300,10 @@ pub async fn handle_mcp_http_request(
             ),
         ),
         "ping" => json_response(200, jsonrpc_result(&id, json!({}))),
-        "tools/list" => match load_mcp_tools(manager).await {
+        "tools/list" => match load_mcp_tools(manager, auth_key).await {
             Ok(tools) => json_response(
                 200,
-                jsonrpc_result(&id, json!({ "tools": tools })),
+                jsonrpc_result(&id, json!({ "tools": filter_tools_for_key(tools, auth_key) })),
             ),
             Err(error) => json_response(
                 200,
@@ -299,7 +314,12 @@ pub async fn handle_mcp_http_request(
                 ),
             ),
         },
-        "tools/call" => json_response(200, handle_tools_call(manager, &id, &params, headers).await),
+        "tools/call" => {
+            json_response(
+                200,
+                handle_tools_call(manager, &id, &params, headers, auth_key).await,
+            )
+        }
         _ => json_response(
             200,
             jsonrpc_error(&id, -32601, &format!("method not found: {method_name}")),
@@ -307,11 +327,50 @@ pub async fn handle_mcp_http_request(
     }
 }
 
+fn is_builtin_search_tool(name: &str) -> bool {
+    name == "web_search" || name == "web_fetch"
+}
+
+/// A selected tool scope that names only the built-in search tools never
+/// needs the Bun host to resolve plugin tool names. A plugin tool with the
+/// same name still wins at call time, and both names are allowed by the key.
+fn key_only_allows_builtin_search_tools(key: &AuthenticatedApiKey) -> bool {
+    key.tool_scope == ApiKeyAccessScope::Selected
+        && key
+            .allowed_tool_names
+            .iter()
+            .all(|name| is_builtin_search_tool(name))
+}
+
+fn filter_tools_for_key(
+    tools: Vec<Value>,
+    auth_key: Option<&AuthenticatedApiKey>,
+) -> Vec<Value> {
+    let Some(key) = auth_key else {
+        return tools;
+    };
+    tools
+        .into_iter()
+        .filter(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| key.allows_tool(name))
+        })
+        .collect()
+}
+
 /// Every tool `/mcp/plugins` currently exposes: the plugin `tool` hooks first,
 /// followed by the built-in `web_search` / `web_fetch` aggregation tools when
 /// at least one enabled plugin search source backs them.
-async fn load_mcp_tools(manager: &PluginManagerState) -> Result<Vec<Value>, String> {
-    let sets = manager.host().list_tools().await?;
+async fn load_mcp_tools(
+    manager: &PluginManagerState,
+    auth_key: Option<&AuthenticatedApiKey>,
+) -> Result<Vec<Value>, String> {
+    let sets = if auth_key.is_some_and(key_only_allows_builtin_search_tools) {
+        Vec::new()
+    } else {
+        manager.host().list_tools().await?
+    };
     let existing_names: HashSet<String> = named_tools(&sets)
         .into_iter()
         .map(|tool| tool.mcp_name)
@@ -614,6 +673,7 @@ async fn handle_tools_call(
     id: &Value,
     params: &Value,
     headers: &[(String, String)],
+    auth_key: Option<&AuthenticatedApiKey>,
 ) -> Value {
     let Some(name) = params
         .get("name")
@@ -623,6 +683,15 @@ async fn handle_tools_call(
     else {
         return jsonrpc_error(id, -32602, "invalid params: tools/call needs a tool name");
     };
+    if let Some(key) = auth_key {
+        if !key.allows_tool(name) {
+            return jsonrpc_error(
+                id,
+                -32602,
+                &format!("tool '{name}' is not allowed for this API key"),
+            );
+        }
+    }
     let arguments = params
         .get("arguments")
         .filter(|arguments| arguments.is_object())
@@ -1597,5 +1666,120 @@ mod tests {
         assert_eq!(response.pages.len(), 1);
         assert_eq!(response.pages[0].channel, "demo:reader");
         assert_eq!(backend.read_calls(), vec!["https://example.com/a"]);
+    }
+
+    // ---- API key tool scope enforcement ------------------------------------
+
+    fn test_auth_key(scope: ApiKeyAccessScope, tools: &[&str]) -> AuthenticatedApiKey {
+        AuthenticatedApiKey {
+            id: "key-1".to_string(),
+            name: "Scoped".to_string(),
+            enabled: true,
+            channel_scope: ApiKeyAccessScope::All,
+            allowed_channel_ids: HashSet::new(),
+            tool_scope: scope,
+            allowed_tool_names: tools.iter().map(|name| name.to_string()).collect(),
+            allowed_ips: crate::plugins::api_keys::IpAllowlist::default(),
+        }
+    }
+
+    #[test]
+    fn filter_tools_for_key_respects_all_selected_and_none_scopes() {
+        let tools = vec![
+            json!({ "name": "demo_secret", "description": "d", "inputSchema": {} }),
+            json!({ "name": "web_search", "description": "s", "inputSchema": {} }),
+            json!({ "name": "web_fetch", "description": "f", "inputSchema": {} }),
+        ];
+        let names = |tools: Vec<Value>| -> Vec<String> {
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            names(filter_tools_for_key(tools.clone(), None)),
+            vec!["demo_secret", "web_search", "web_fetch"]
+        );
+        let all = test_auth_key(ApiKeyAccessScope::All, &[]);
+        assert_eq!(
+            names(filter_tools_for_key(tools.clone(), Some(&all))),
+            vec!["demo_secret", "web_search", "web_fetch"]
+        );
+        let selected = test_auth_key(ApiKeyAccessScope::Selected, &["web_search", "web_fetch"]);
+        assert_eq!(
+            names(filter_tools_for_key(tools.clone(), Some(&selected))),
+            vec!["web_search", "web_fetch"]
+        );
+        let none = test_auth_key(ApiKeyAccessScope::None, &["web_search"]);
+        assert!(filter_tools_for_key(tools, Some(&none)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_only_key_lists_tools_without_starting_bun() {
+        let (_root, manager) = test_manager();
+        let key = test_auth_key(ApiKeyAccessScope::Selected, &["web_search", "web_fetch"]);
+        let (status, _headers, body) = handle_mcp_http_request_with_key(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#,
+            Some(&key),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        // No enabled search sources exist in this test manager, so the
+        // filtered built-in list is empty and the Bun host stays stopped.
+        assert_eq!(reply["result"]["tools"], json!([]));
+        assert!(!manager.host().status().await.running);
+    }
+
+    #[tokio::test]
+    async fn tools_call_checks_tool_scope_before_touching_the_host() {
+        let (_root, manager) = test_manager();
+        let key = test_auth_key(ApiKeyAccessScope::Selected, &["web_search"]);
+
+        let (status, _headers, body) = handle_mcp_http_request_with_key(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"demo_secret","arguments":{}}}"#,
+            Some(&key),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(
+            reply["error"]["message"],
+            "tool 'demo_secret' is not allowed for this API key"
+        );
+        assert!(
+            !manager.host().status().await.running,
+            "an unauthorized tool call must never start Bun"
+        );
+
+        // The allowed built-in tool passes the scope gate; without enabled
+        // search sources it reaches the normal unknown-tool path instead.
+        let (status, _headers, body) = handle_mcp_http_request_with_key(
+            &manager,
+            "POST",
+            &[],
+            br#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"web_search","arguments":{"queries":["rust"]}}}"#,
+            Some(&key),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no enabled plugin search source"),
+            "{reply}"
+        );
+        assert!(!manager.host().status().await.running);
     }
 }

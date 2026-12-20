@@ -5,8 +5,9 @@ mod http_client;
 use std::io::Read;
 
 use args::{
-    CatalogCommand, ChannelCommand, ChannelFields, Cli, CliCommand, Command, ConfigCommand,
-    ConfigMode, GatewayCommand, McpCommand, McpCreateFields, McpUpdateFields, ModelCommand,
+    ApiKeyScope, CatalogCommand, ChannelCommand, ChannelFields, Cli, CliCommand, Command,
+    ConfigCommand, ConfigMode, GatewayCommand, McpCommand, McpCreateFields, McpUpdateFields,
+    ModelCommand,
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
     PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginSearchCommand,
@@ -293,7 +294,63 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
                 require_non_empty(mode, "sort mode")?;
             }
         }
+        PluginCommand::ApiKeys { command } => match command {
+            PluginApiKeysCommand::Create {
+                channels,
+                channel_scope,
+                tools,
+                tool_scope,
+                ..
+            } => validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, true)?,
+            PluginApiKeysCommand::Update {
+                channels,
+                channel_scope,
+                tools,
+                tool_scope,
+                ..
+            } => {
+                validate_api_key_scope_flags(*channel_scope, channels, *tool_scope, tools, false)?
+            }
+            _ => {}
+        },
         _ => {}
+    }
+    Ok(())
+}
+
+/// Validates the API-key channel/tool scope flags before the CLI reads the
+/// discovery file or talks to the control API.
+fn validate_api_key_scope_flags(
+    channel_scope: Option<ApiKeyScope>,
+    channels: &[String],
+    tool_scope: Option<ApiKeyScope>,
+    tools: &[String],
+    creating: bool,
+) -> Result<(), Failure> {
+    for tool in tools {
+        require_non_empty(tool, "MCP tool")?;
+    }
+    if channels.is_empty() {
+        if creating && channel_scope == Some(ApiKeyScope::Selected) {
+            return Err(Failure::Usage(
+                "plugin api-keys create --channel-scope selected needs --channel".to_string(),
+            ));
+        }
+    } else if matches!(channel_scope, Some(ApiKeyScope::All | ApiKeyScope::None)) {
+        return Err(Failure::Usage(
+            "--channel cannot be combined with --channel-scope all or none".to_string(),
+        ));
+    }
+    if tools.is_empty() {
+        if creating && tool_scope == Some(ApiKeyScope::Selected) {
+            return Err(Failure::Usage(
+                "plugin api-keys create --tool-scope selected needs --tool".to_string(),
+            ));
+        }
+    } else if matches!(tool_scope, Some(ApiKeyScope::All | ApiKeyScope::None)) {
+        return Err(Failure::Usage(
+            "--tool cannot be combined with --tool-scope all or none".to_string(),
+        ));
     }
     Ok(())
 }
@@ -1129,11 +1186,22 @@ fn run_plugin_api_keys(
             name,
             remark,
             channels,
+            channel_scope,
+            tools,
+            tool_scope,
             allow_ips,
             disabled,
         } => {
-            let body =
-                api_key_create_body(name, remark.as_deref(), channels, allow_ips, *disabled);
+            let body = api_key_create_body(
+                name,
+                remark.as_deref(),
+                *channel_scope,
+                channels,
+                *tool_scope,
+                tools,
+                allow_ips,
+                *disabled,
+            );
             let response = client
                 .request(Method::Post, "/v1/plugins/api-keys", Some(&body))?
                 .body;
@@ -1144,15 +1212,23 @@ fn run_plugin_api_keys(
             name,
             remark,
             channels,
+            channel_scope,
             clear_channels,
+            tools,
+            tool_scope,
+            clear_tools,
             allow_ips,
             clear_ips,
         } => {
             let body = api_key_update_body(
                 name.as_deref(),
                 remark.as_deref(),
+                *channel_scope,
                 channels,
                 *clear_channels,
+                *tool_scope,
+                tools,
+                *clear_tools,
                 allow_ips,
                 *clear_ips,
             )?;
@@ -1208,7 +1284,10 @@ fn api_key_path(id: &str) -> String {
 fn api_key_create_body(
     name: &str,
     remark: Option<&str>,
+    channel_scope: Option<ApiKeyScope>,
     channels: &[String],
+    tool_scope: Option<ApiKeyScope>,
+    tools: &[String],
     allow_ips: &[String],
     disabled: bool,
 ) -> Value {
@@ -1217,9 +1296,8 @@ fn api_key_create_body(
     if let Some(remark) = remark {
         body.insert("remark".to_string(), json!(remark));
     }
-    if !channels.is_empty() {
-        body.insert("allowedChannelIds".to_string(), json!(channels));
-    }
+    apply_api_key_channel_fields(&mut body, channel_scope, channels, false, true);
+    apply_api_key_tool_fields(&mut body, tool_scope, tools, false);
     if !allow_ips.is_empty() {
         body.insert("allowedIps".to_string(), json!(allow_ips));
     }
@@ -1232,8 +1310,12 @@ fn api_key_create_body(
 fn api_key_update_body(
     name: Option<&str>,
     remark: Option<&str>,
+    channel_scope: Option<ApiKeyScope>,
     channels: &[String],
     clear_channels: bool,
+    tool_scope: Option<ApiKeyScope>,
+    tools: &[String],
+    clear_tools: bool,
     allow_ips: &[String],
     clear_ips: bool,
 ) -> Result<Value, Failure> {
@@ -1244,11 +1326,8 @@ fn api_key_update_body(
     if let Some(remark) = remark {
         body.insert("remark".to_string(), json!(remark));
     }
-    if clear_channels {
-        body.insert("allowedChannelIds".to_string(), json!([]));
-    } else if !channels.is_empty() {
-        body.insert("allowedChannelIds".to_string(), json!(channels));
-    }
+    apply_api_key_channel_fields(&mut body, channel_scope, channels, clear_channels, false);
+    apply_api_key_tool_fields(&mut body, tool_scope, tools, clear_tools);
     if clear_ips {
         body.insert("allowedIps".to_string(), json!([]));
     } else if !allow_ips.is_empty() {
@@ -1256,11 +1335,78 @@ fn api_key_update_body(
     }
     if body.is_empty() {
         return Err(Failure::Usage(
-            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --allow-ip or --clear-ips"
+            "plugin api-keys update needs --name, --remark, --channel, --clear-channels, --channel-scope, --tool, --tool-scope, --clear-tools, --allow-ip or --clear-ips"
                 .to_string(),
         ));
     }
     Ok(Value::Object(body))
+}
+
+/// Maps the channel restriction flags onto `channelScope` / `allowedChannelIds`.
+/// Omitting both scope and list keeps the legacy "send only allowedChannelIds"
+/// behavior; `clear_channels` keeps sending an empty legacy list.
+fn apply_api_key_channel_fields(
+    body: &mut Map<String, Value>,
+    channel_scope: Option<ApiKeyScope>,
+    channels: &[String],
+    clear_channels: bool,
+    creating: bool,
+) {
+    if clear_channels {
+        body.insert("allowedChannelIds".to_string(), json!([]));
+        return;
+    }
+    match channel_scope {
+        Some(ApiKeyScope::Selected) if creating || !channels.is_empty() => {
+            body.insert("channelScope".to_string(), json!("selected"));
+            body.insert("allowedChannelIds".to_string(), json!(channels));
+        }
+        Some(scope) => {
+            body.insert("channelScope".to_string(), json!(scope.as_api_str()));
+        }
+        None if !channels.is_empty() => {
+            body.insert("allowedChannelIds".to_string(), json!(channels));
+        }
+        None => {}
+    }
+}
+
+/// Maps the MCP tool flags onto `toolScope` / `allowedToolNames`. `--tool`
+/// without `--tool-scope` implies `selected`; `--clear-tools` resets to `all`.
+fn apply_api_key_tool_fields(
+    body: &mut Map<String, Value>,
+    tool_scope: Option<ApiKeyScope>,
+    tools: &[String],
+    clear_tools: bool,
+) {
+    if clear_tools {
+        body.insert("toolScope".to_string(), json!("all"));
+        body.insert("allowedToolNames".to_string(), json!([]));
+        return;
+    }
+    match tool_scope {
+        Some(ApiKeyScope::Selected) => {
+            body.insert("toolScope".to_string(), json!("selected"));
+            if !tools.is_empty() {
+                body.insert("allowedToolNames".to_string(), json!(trimmed_names(tools)));
+            }
+        }
+        Some(scope) => {
+            body.insert("toolScope".to_string(), json!(scope.as_api_str()));
+        }
+        None if !tools.is_empty() => {
+            body.insert("toolScope".to_string(), json!("selected"));
+            body.insert("allowedToolNames".to_string(), json!(trimmed_names(tools)));
+        }
+        None => {}
+    }
+}
+
+fn trimmed_names(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| value.trim().to_string())
+        .collect()
 }
 
 /// Builds the network body. At least one flag is required locally (exit code
@@ -5195,10 +5341,8 @@ fn summarize_api_key(object: &Map<String, Value>) -> String {
         Some(false) => "  [disabled]",
         _ => "  [enabled]",
     });
-    line.push_str(&format!(
-        "  channels={}",
-        api_key_channels_text(object.get("allowedChannelIds"))
-    ));
+    line.push_str(&format!("  channels={}", api_key_channels_text(object)));
+    line.push_str(&format!("  tools={}", api_key_tools_text(object)));
     line.push_str(&format!(
         "  ips={}",
         api_key_ips_text(object.get("allowedIps"))
@@ -5221,10 +5365,8 @@ fn format_api_key_detail(object: &Map<String, Value>) -> Vec<String> {
         format!("name:           {}", text(object.get("name"))),
         format!("preview:        {}", text(object.get("keyPreview"))),
         format!("enabled:        {}", bool_text(object.get("enabled"))),
-        format!(
-            "channels:       {}",
-            api_key_channels_text(object.get("allowedChannelIds"))
-        ),
+        format!("channels:       {}", api_key_channels_text(object)),
+        format!("tools:          {}", api_key_tools_text(object)),
         format!(
             "allowed ips:    {}",
             api_key_ips_text(object.get("allowedIps"))
@@ -5304,22 +5446,72 @@ fn api_key_usage_lines(usage: &Map<String, Value>) -> Vec<String> {
     ]
 }
 
-/// Empty `allowedChannelIds` means every channel.
-fn api_key_channels_text(value: Option<&Value>) -> String {
-    let channels = value
+/// Non-empty string entries of a JSON array field.
+fn api_key_string_list(value: Option<&Value>) -> Vec<&str> {
+    value
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|channel| !channel.trim().is_empty())
+                .filter(|item| !item.trim().is_empty())
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
-    if channels.is_empty() {
-        "all".to_string()
-    } else {
-        channels.join(", ")
+        .unwrap_or_default()
+}
+
+/// Model channel scope: `all`, `none` or the allowed channel ids. Responses
+/// from servers that predate `channelScope` only carry `allowedChannelIds`,
+/// where an empty list meant every channel.
+fn api_key_channels_text(object: &Map<String, Value>) -> String {
+    let channels = api_key_string_list(object.get("allowedChannelIds"));
+    match object.get("channelScope").and_then(Value::as_str) {
+        Some("all") => "all".to_string(),
+        Some("none") => "none".to_string(),
+        Some("selected") => {
+            if channels.is_empty() {
+                "none".to_string()
+            } else {
+                channels.join(", ")
+            }
+        }
+        _ => {
+            if channels.is_empty() {
+                "all".to_string()
+            } else {
+                channels.join(", ")
+            }
+        }
+    }
+}
+
+/// MCP tool scope: `all`, `none` or the allowed tool names. Responses from
+/// servers that predate `toolScope` allowed every tool unless the legacy list
+/// was non-empty, or the key was restricted to specific channels (which denied
+/// MCP tool access unless `channelScope` explicitly says `all`).
+fn api_key_tools_text(object: &Map<String, Value>) -> String {
+    let tools = api_key_string_list(object.get("allowedToolNames"));
+    match object.get("toolScope").and_then(Value::as_str) {
+        Some("all") => "all".to_string(),
+        Some("none") => "none".to_string(),
+        Some("selected") => {
+            if tools.is_empty() {
+                "none".to_string()
+            } else {
+                tools.join(", ")
+            }
+        }
+        _ => {
+            if !tools.is_empty() {
+                tools.join(", ")
+            } else if !api_key_string_list(object.get("allowedChannelIds")).is_empty()
+                && object.get("channelScope").and_then(Value::as_str) != Some("all")
+            {
+                "none".to_string()
+            } else {
+                "all".to_string()
+            }
+        }
     }
 }
 
@@ -8749,14 +8941,18 @@ mod tests {
     #[test]
     fn api_key_bodies_map_cli_flags() {
         assert_eq!(
-            api_key_create_body("Primary", None, &[], &[], false),
+            api_key_create_body("Primary", None, None, &[], None, &[], &[], false),
             json!({"name": "Primary", "enabled": true})
         );
+        // Legacy flags without an explicit scope keep sending only the list.
         assert_eq!(
             api_key_create_body(
                 "Primary",
                 Some("note"),
+                None,
                 &["channel-a".to_string(), "channel-b".to_string()],
+                None,
+                &[],
                 &["192.168.31.0/24".to_string()],
                 true,
             ),
@@ -8768,20 +8964,125 @@ mod tests {
                 "enabled": false,
             })
         );
+        assert_eq!(
+            api_key_create_body(
+                "Scoped",
+                None,
+                Some(ApiKeyScope::Selected),
+                &["channel-a".to_string()],
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            json!({
+                "name": "Scoped",
+                "channelScope": "selected",
+                "allowedChannelIds": ["channel-a"],
+                "enabled": true,
+            })
+        );
+        for (scope, expected) in [
+            (ApiKeyScope::All, "all"),
+            (ApiKeyScope::None, "none"),
+        ] {
+            assert_eq!(
+                api_key_create_body("Scoped", None, Some(scope), &[], None, &[], &[], false),
+                json!({
+                    "name": "Scoped",
+                    "channelScope": expected,
+                    "enabled": true,
+                })
+            );
+        }
+        // `--tool` without `--tool-scope` implies `selected` and trims entries.
+        assert_eq!(
+            api_key_create_body(
+                "search-only",
+                None,
+                Some(ApiKeyScope::None),
+                &[],
+                None,
+                &[" web_search ".to_string(), "web_fetch".to_string()],
+                &[],
+                false,
+            ),
+            json!({
+                "name": "search-only",
+                "channelScope": "none",
+                "toolScope": "selected",
+                "allowedToolNames": ["web_search", "web_fetch"],
+                "enabled": true,
+            })
+        );
+        assert_eq!(
+            api_key_create_body(
+                "Tools",
+                None,
+                None,
+                &[],
+                Some(ApiKeyScope::All),
+                &[],
+                &[],
+                false,
+            ),
+            json!({"name": "Tools", "toolScope": "all", "enabled": true})
+        );
+        assert_eq!(
+            api_key_create_body(
+                "Tools",
+                None,
+                None,
+                &[],
+                Some(ApiKeyScope::None),
+                &[],
+                &[],
+                false,
+            ),
+            json!({"name": "Tools", "toolScope": "none", "enabled": true})
+        );
 
         assert_eq!(
-            api_key_update_body(Some("Renamed"), None, &[], false, &[], false).unwrap(),
+            api_key_update_body(
+                Some("Renamed"),
+                None,
+                None,
+                &[],
+                false,
+                None,
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
             json!({"name": "Renamed"})
         );
         assert_eq!(
-            api_key_update_body(None, Some(""), &[], false, &[], false).unwrap(),
+            api_key_update_body(
+                None,
+                Some(""),
+                None,
+                &[],
+                false,
+                None,
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
             json!({"remark": ""})
         );
         assert_eq!(
             api_key_update_body(
                 None,
                 None,
+                None,
                 &["channel-a".to_string()],
+                false,
+                None,
+                &[],
                 false,
                 &[],
                 false
@@ -8790,12 +9091,19 @@ mod tests {
             json!({"allowedChannelIds": ["channel-a"]})
         );
         assert_eq!(
-            api_key_update_body(None, None, &[], true, &[], false).unwrap(),
+            api_key_update_body(
+                None, None, None, &[], true, None, &[], false, &[], false
+            )
+            .unwrap(),
             json!({"allowedChannelIds": []})
         );
         assert_eq!(
             api_key_update_body(
                 None,
+                None,
+                None,
+                &[],
+                false,
                 None,
                 &[],
                 false,
@@ -8806,14 +9114,141 @@ mod tests {
             json!({"allowedIps": ["10.0.0.0/8"]})
         );
         assert_eq!(
-            api_key_update_body(None, None, &[], false, &[], true).unwrap(),
+            api_key_update_body(
+                None, None, None, &[], false, None, &[], false, &[], true
+            )
+            .unwrap(),
             json!({"allowedIps": []})
         );
+
+        // Scope updates: channels only, tools only, or both.
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                Some(ApiKeyScope::Selected),
+                &["channel-a".to_string()],
+                false,
+                None,
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"channelScope": "selected", "allowedChannelIds": ["channel-a"]})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                Some(ApiKeyScope::Selected),
+                &[],
+                false,
+                None,
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"channelScope": "selected"})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                Some(ApiKeyScope::All),
+                &[],
+                false,
+                None,
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"channelScope": "all"})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                Some(ApiKeyScope::None),
+                &[],
+                false,
+                None,
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"channelScope": "none"})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                None,
+                &[],
+                false,
+                None,
+                &[" web_search".to_string(), "web_fetch ".to_string()],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"toolScope": "selected", "allowedToolNames": ["web_search", "web_fetch"]})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                None,
+                &[],
+                false,
+                Some(ApiKeyScope::Selected),
+                &["web_search".to_string()],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"toolScope": "selected", "allowedToolNames": ["web_search"]})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None,
+                None,
+                None,
+                &[],
+                false,
+                Some(ApiKeyScope::None),
+                &[],
+                false,
+                &[],
+                false
+            )
+            .unwrap(),
+            json!({"toolScope": "none"})
+        );
+        assert_eq!(
+            api_key_update_body(
+                None, None, None, &[], false, None, &[], true, &[], false
+            )
+            .unwrap(),
+            json!({"toolScope": "all", "allowedToolNames": []})
+        );
+
         // No change flag is a local usage error (exit code 2), not a request.
         assert_eq!(
-            api_key_update_body(None, None, &[], false, &[], false)
-                .unwrap_err()
-                .exit_code(),
+            api_key_update_body(
+                None, None, None, &[], false, None, &[], false, &[], false
+            )
+            .unwrap_err()
+            .exit_code(),
             2
         );
 
@@ -8907,12 +9342,12 @@ mod tests {
         assert_eq!(
             lines[5],
             "Primary  key-1  sk-atb-••••••••abcd  [disabled]  \
-             channels=channel-a, channel-b  ips=192.168.31.0/24  \
+             channels=channel-a, channel-b  tools=none  ips=192.168.31.0/24  \
              requests=3 tokens=135 cost=$0.001200"
         );
         assert_eq!(
             lines[6],
-            "key-2  sk-atb-••••••••wxyz  [enabled]  channels=all  ips=any  \
+            "key-2  sk-atb-••••••••wxyz  [enabled]  channels=all  tools=all  ips=any  \
              requests=0 tokens=0 cost=$0.000000"
         );
 
@@ -8964,6 +9399,7 @@ mod tests {
         assert!(lines.contains(&"preview:        sk-atb-••••••••abcd".to_string()));
         assert!(lines.contains(&"enabled:        yes".to_string()));
         assert!(lines.contains(&"channels:       all".to_string()));
+        assert!(lines.contains(&"tools:          all".to_string()));
         assert!(lines.contains(
             &"allowed ips:    192.168.31.0/24, fd00::/8".to_string()
         ));
@@ -8975,6 +9411,138 @@ mod tests {
         ));
         assert!(lines.contains(&"cost:           $0.001200".to_string()));
         assert!(lines.contains(&"last used:      -".to_string()));
+    }
+
+    #[test]
+    fn api_key_human_output_renders_channel_and_tool_scopes() {
+        for (scope, expected) in [
+            (json!("all"), "all"),
+            (json!("none"), "none"),
+            (json!("selected"), "ch1, ch2"),
+        ] {
+            let item = json!({
+                "id": "key-1",
+                "name": "Scoped",
+                "keyPreview": "sk-atb-••••••••abcd",
+                "enabled": true,
+                "channelScope": scope,
+                "allowedChannelIds": ["ch1", "ch2"],
+                "ips": [],
+                "allowedIps": [],
+            });
+            let line = summarize_api_key(item.as_object().unwrap());
+            assert!(
+                line.contains(&format!("channels={expected}")),
+                "{scope}: {line}"
+            );
+            let lines = format_api_key_detail(item.as_object().unwrap());
+            assert!(
+                lines.contains(&format!("channels:       {expected}")),
+                "{scope}: {lines:?}"
+            );
+        }
+
+        for (scope, names, expected) in [
+            (Some("all"), json!([]), "all"),
+            (Some("none"), json!([]), "none"),
+            (Some("selected"), json!(["web_search", "web_fetch"]), "web_search, web_fetch"),
+            (None, json!(["web_search"]), "web_search"),
+            (None, json!([]), "all"),
+        ] {
+            let mut item = json!({
+                "id": "key-1",
+                "name": "Scoped",
+                "keyPreview": "sk-atb-••••••••abcd",
+                "enabled": true,
+                "channelScope": "all",
+                "allowedChannelIds": [],
+                "allowedIps": [],
+            });
+            if let Some(scope) = scope {
+                item["toolScope"] = json!(scope);
+            }
+            item["allowedToolNames"] = names.clone();
+            let line = summarize_api_key(item.as_object().unwrap());
+            assert!(
+                line.contains(&format!("channels=all  tools={expected}")),
+                "{scope:?}/{names}: {line}"
+            );
+            let lines = format_api_key_detail(item.as_object().unwrap());
+            assert!(
+                lines.contains(&format!("tools:          {expected}")),
+                "{scope:?}/{names}: {lines:?}"
+            );
+        }
+
+        // `selected` with an empty list means no channel / tool may be used.
+        let empty_selected = json!({
+            "id": "key-1",
+            "name": "Scoped",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "enabled": true,
+            "channelScope": "selected",
+            "allowedChannelIds": [],
+            "toolScope": "selected",
+            "allowedToolNames": [],
+            "allowedIps": [],
+        });
+        let lines = format_api_key_detail(empty_selected.as_object().unwrap());
+        assert!(lines.contains(&"channels:       none".to_string()));
+        assert!(lines.contains(&"tools:          none".to_string()));
+
+        // A detailed key rendered by `get` / `update` lists both scopes.
+        let detail = json!({
+            "id": "key-1",
+            "name": "search-only",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "enabled": true,
+            "channelScope": "none",
+            "allowedChannelIds": [],
+            "toolScope": "selected",
+            "allowedToolNames": ["web_search", "web_fetch"],
+            "allowedIps": [],
+            "createdAt": "2026-12-13T00:00:00+08:00",
+            "updatedAt": "2026-12-13T00:00:00+08:00",
+        });
+        let lines = format_api_key_detail(detail.as_object().unwrap());
+        assert!(lines.contains(&"channels:       none".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"tools:          web_search, web_fetch".to_string()),
+            "{lines:?}"
+        );
+        let index = |needle: &str| lines.iter().position(|line| line == needle).unwrap();
+        assert!(index("channels:       none") < index("tools:          web_search, web_fetch"));
+
+        // Legacy responses without `toolScope`: a key restricted to specific
+        // channels denied MCP tools unless `channelScope` explicitly says all.
+        for (channel_scope, expected) in [
+            (None, "none"),
+            (Some("selected"), "none"),
+            (Some("all"), "all"),
+        ] {
+            let mut legacy = json!({
+                "id": "key-1",
+                "name": "Legacy",
+                "keyPreview": "sk-atb-••••••••abcd",
+                "enabled": true,
+                "allowedChannelIds": ["ch-1"],
+                "allowedToolNames": [],
+                "allowedIps": [],
+            });
+            if let Some(scope) = channel_scope {
+                legacy["channelScope"] = json!(scope);
+            }
+            let line = summarize_api_key(legacy.as_object().unwrap());
+            assert!(
+                line.contains(&format!("tools={expected}")),
+                "{channel_scope:?}: {line}"
+            );
+            let lines = format_api_key_detail(legacy.as_object().unwrap());
+            assert!(
+                lines.contains(&format!("tools:          {expected}")),
+                "{channel_scope:?}: {lines:?}"
+            );
+        }
     }
 
     #[test]
@@ -9021,6 +9589,376 @@ mod tests {
         assert!(lines.contains(&"  gpt-5  requests=2 tokens=120 cost=$0.001000".to_string()));
         assert!(lines.contains(&"by channel:".to_string()));
         assert!(lines.contains(&"  Channel A  requests=2 tokens=120 cost=$0.001000".to_string()));
+    }
+
+    #[test]
+    fn api_key_scope_flags_validate_before_connecting() {
+        for args in [
+            vec!["api-keys", "create", "--name", "x", "--channel-scope", "selected"],
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--channel-scope",
+                "all",
+                "--channel",
+                "ch-a",
+            ],
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--channel-scope",
+                "none",
+                "--channel",
+                "ch-a",
+            ],
+            vec!["api-keys", "create", "--name", "x", "--tool-scope", "selected"],
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--tool-scope",
+                "all",
+                "--tool",
+                "web_search",
+            ],
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--tool-scope",
+                "none",
+                "--tool",
+                "web_search",
+            ],
+            vec!["api-keys", "create", "--name", "x", "--tool", "   "],
+            vec!["api-keys", "create", "--name", "x", "--tool", "web_search, "],
+            vec![
+                "api-keys",
+                "update",
+                "key-1",
+                "--channel-scope",
+                "all",
+                "--channel",
+                "ch-a",
+            ],
+            vec![
+                "api-keys",
+                "update",
+                "key-1",
+                "--channel-scope",
+                "none",
+                "--channel",
+                "ch-a",
+            ],
+            vec![
+                "api-keys",
+                "update",
+                "key-1",
+                "--tool-scope",
+                "all",
+                "--tool",
+                "web_search",
+            ],
+            vec![
+                "api-keys",
+                "update",
+                "key-1",
+                "--tool-scope",
+                "none",
+                "--tool",
+                "web_search",
+            ],
+            vec!["api-keys", "update", "key-1", "--tool", "  "],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file =
+                Some(std::path::PathBuf::from("/nonexistent/aitoolbox-control.json"));
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error = run_plugin(&cli, command)
+                .expect_err("invalid scope combination must fail locally");
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error:?}");
+            assert!(matches!(error, Failure::Usage(_)), "{args:?}");
+        }
+
+        // Valid combinations pass local validation and only then fail to
+        // discover the (deliberately missing) control plane.
+        for args in [
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--channel-scope",
+                "selected",
+                "--channel",
+                "ch-a",
+            ],
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--tool-scope",
+                "selected",
+                "--tool",
+                "web_search",
+            ],
+            vec![
+                "api-keys",
+                "create",
+                "--name",
+                "x",
+                "--channel-scope",
+                "all",
+                "--tool-scope",
+                "none",
+            ],
+            vec!["api-keys", "update", "key-1", "--channel-scope", "selected"],
+            vec!["api-keys", "update", "key-1", "--tool-scope", "selected"],
+            vec!["api-keys", "update", "key-1", "--channel-scope", "all"],
+            vec!["api-keys", "update", "key-1", "--tool", "web_search"],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file =
+                Some(std::path::PathBuf::from("/nonexistent/aitoolbox-control.json"));
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error = run_plugin(&cli, command)
+                .expect_err("missing discovery file must fail with Unavailable");
+            assert_eq!(error.exit_code(), 3, "{args:?}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn api_key_create_and_update_requests_send_scope_bodies() {
+        let search_only_view = json!({
+            "id": "key-9",
+            "name": "search-only",
+            "keyPrefix": "sk-atb-",
+            "keyPreview": "sk-atb-••••••••abcd",
+            "enabled": true,
+            "channelScope": "none",
+            "allowedChannelIds": [],
+            "toolScope": "selected",
+            "allowedToolNames": ["web_search", "web_fetch"],
+            "allowedIps": [],
+        });
+        let (value, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "create",
+                "--name",
+                "search-only",
+                "--channel-scope",
+                "none",
+                "--tool",
+                "web_search,web_fetch",
+            ],
+            search_only_view.clone(),
+        );
+        assert_eq!(
+            value,
+            json!({ "apiKey": search_only_view, "secretHint": true })
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/api-keys");
+        assert_eq!(
+            body,
+            json!({
+                "name": "search-only",
+                "channelScope": "none",
+                "toolScope": "selected",
+                "allowedToolNames": ["web_search", "web_fetch"],
+                "enabled": true,
+            })
+        );
+
+        // `--json` stays the raw server response and sends the same body.
+        let (value, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "create",
+                "--json",
+                "--name",
+                "raw",
+                "--channel-scope",
+                "all",
+                "--tool-scope",
+                "none",
+            ],
+            search_only_view.clone(),
+        );
+        assert_eq!(value, search_only_view);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/api-keys");
+        assert_eq!(
+            body,
+            json!({
+                "name": "raw",
+                "channelScope": "all",
+                "toolScope": "none",
+                "enabled": true,
+            })
+        );
+
+        // Legacy `--channel` without `--channel-scope` keeps the old body shape.
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "create",
+                "--name",
+                "Legacy",
+                "--channel",
+                "ch-a,ch-b",
+            ],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(
+            body,
+            json!({
+                "name": "Legacy",
+                "allowedChannelIds": ["ch-a", "ch-b"],
+                "enabled": true,
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "create",
+                "--name",
+                "Scoped",
+                "--channel-scope",
+                "selected",
+                "--channel",
+                "ch-a,ch-b",
+                "--tool-scope",
+                "all",
+            ],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(
+            body,
+            json!({
+                "name": "Scoped",
+                "channelScope": "selected",
+                "allowedChannelIds": ["ch-a", "ch-b"],
+                "toolScope": "all",
+                "enabled": true,
+            })
+        );
+
+        let (value, request) = run_plugin_mock(
+            &["api-keys", "update", "key-1", "--clear-tools"],
+            search_only_view.clone(),
+        );
+        assert_eq!(value, search_only_view);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/api-keys/key-1");
+        assert_eq!(body, json!({"toolScope": "all", "allowedToolNames": []}));
+
+        // Updating only the channel scope never touches the tool restriction.
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "update",
+                "key-1",
+                "--channel-scope",
+                "selected",
+                "--channel",
+                "ch-a",
+            ],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(
+            body,
+            json!({"channelScope": "selected", "allowedChannelIds": ["ch-a"]})
+        );
+        assert!(body.get("toolScope").is_none());
+        assert!(body.get("allowedToolNames").is_none());
+
+        // Updating only tools never touches the channel restriction.
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "update",
+                "key-1",
+                "--tool",
+                "web_search",
+                "--tool",
+                "web_fetch",
+            ],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(
+            body,
+            json!({"toolScope": "selected", "allowedToolNames": ["web_search", "web_fetch"]})
+        );
+        assert!(body.get("channelScope").is_none());
+        assert!(body.get("allowedChannelIds").is_none());
+
+        // `--clear-channels` keeps its legacy body and leaves tools untouched.
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "update", "key-1", "--clear-channels"],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({"allowedChannelIds": []}));
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "api-keys",
+                "update",
+                "key-1",
+                "--channel-scope",
+                "none",
+                "--tool-scope",
+                "none",
+            ],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({"channelScope": "none", "toolScope": "none"}));
+
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "update", "key-1", "--tool-scope", "selected"],
+            search_only_view.clone(),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({"toolScope": "selected"}));
+
+        let (_, request) = run_plugin_mock(
+            &["api-keys", "update", "key-1", "--channel", "ch-a"],
+            search_only_view,
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({"allowedChannelIds": ["ch-a"]}));
     }
 
     fn temp_mcp_body(name: &str, value: &Value) -> std::path::PathBuf {

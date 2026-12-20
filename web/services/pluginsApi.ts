@@ -1449,6 +1449,9 @@ export interface PluginApiKeyUsageSummary {
   lastUsedAt?: string | null;
 }
 
+/** Access scope of one API key along the channel or MCP tool dimension. */
+export type PluginApiKeyAccessScope = 'all' | 'selected' | 'none';
+
 /**
  * One frontend-facing API key row. The plaintext secret is deliberately absent:
  * it only leaves the backend on creation, rotation and the explicit reveal call.
@@ -1461,8 +1464,14 @@ export interface PluginApiKeyView {
   keyLast4: string;
   keyPreview: string;
   enabled: boolean;
+  /** Channel access scope; `all` ignores `allowedChannelIds`. */
+  channelScope: PluginApiKeyAccessScope;
   /** Provider ids this key may use; empty means every channel. */
   allowedChannelIds: string[];
+  /** MCP tool access scope; `all` ignores `allowedToolNames`. */
+  toolScope: PluginApiKeyAccessScope;
+  /** MCP tool names (`mcpName`) this key may call when `toolScope` is `selected`. */
+  allowedToolNames: string[];
   /** Source IPs / CIDR networks this key may connect from; empty means any. */
   allowedIps: string[];
   createdAt: string;
@@ -1522,7 +1531,10 @@ export interface PluginApiKeyUsageDetail {
 export interface CreatePluginApiKeyInput {
   name: string;
   remark?: string;
+  channelScope?: PluginApiKeyAccessScope;
   allowedChannelIds?: string[];
+  toolScope?: PluginApiKeyAccessScope;
+  allowedToolNames?: string[];
   /** Source IPs / CIDR networks; omit or pass `[]` for no extra restriction. */
   allowedIps?: string[];
   enabled?: boolean;
@@ -1532,7 +1544,10 @@ export interface UpdatePluginApiKeyInput {
   id: string;
   name?: string;
   remark?: string;
+  channelScope?: PluginApiKeyAccessScope;
   allowedChannelIds?: string[];
+  toolScope?: PluginApiKeyAccessScope;
+  allowedToolNames?: string[];
   /** `[]` clears a previously stored per-key allowlist. */
   allowedIps?: string[];
   enabled?: boolean;

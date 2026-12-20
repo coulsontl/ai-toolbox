@@ -23,14 +23,24 @@ use super::routes::{approve_write, redacted};
 use super::ServerContext;
 use crate::plugins::api_keys::commands as api_key_commands;
 use crate::plugins::api_keys::ip_filter::normalize_and_validate_allowed_ips;
+use crate::plugins::api_keys::store as api_key_store;
 use crate::plugins::api_keys::types::{
-    CreatePluginApiKeyInput, PluginApiKeyView, SetPluginApiKeyNetworkAccessInput,
-    UpdatePluginApiKeyInput,
+    ApiKeyAccessScope, CreatePluginApiKeyInput, PluginApiKeyView,
+    SetPluginApiKeyNetworkAccessInput, UpdatePluginApiKeyInput,
 };
 use crate::plugins::{store as plugin_store, PluginManagerState};
 
 /// The only writable fields on create and update.
-const API_KEY_FIELDS: [&str; 5] = ["name", "remark", "allowedChannelIds", "allowedIps", "enabled"];
+const API_KEY_FIELDS: [&str; 8] = [
+    "name",
+    "remark",
+    "channelScope",
+    "allowedChannelIds",
+    "allowedIps",
+    "toolScope",
+    "allowedToolNames",
+    "enabled",
+];
 const USAGE_RANGES: [&str; 4] = ["today", "last_7_days", "last_30_days", "all"];
 
 /// Reserved namespace check used by `routes_plugins.rs` before its plugin-id
@@ -158,6 +168,7 @@ async fn set_network(context: &ServerContext, body: &Value) -> ApiResult<Value> 
 
 async fn create_api_key(context: &ServerContext, body: &Value) -> ApiResult<Value> {
     let input = parse_create_input(body)?;
+    validate_create_access_scopes(&input)?;
     approve_write(
         context,
         RiskLevel::L1,
@@ -187,6 +198,7 @@ async fn update_api_key(
     // A typo in the path must be a 404 without opening an approval dialog.
     let current = existing_api_key(context, &id)?;
     let input = parse_update_input(body, &id)?;
+    validate_update_access_scopes(&current, &input)?;
     approve_write(
         context,
         RiskLevel::L1,
@@ -310,7 +322,10 @@ fn parse_create_input(body: &Value) -> ApiResult<CreatePluginApiKeyInput> {
     Ok(CreatePluginApiKeyInput {
         name: required_name(object)?,
         remark: optional_string_field(object, "remark")?,
-        allowed_channel_ids: optional_string_array(object, "allowedChannelIds")?,
+        channel_scope: parse_optional_access_scope(object, "channelScope")?,
+        allowed_channel_ids: parse_optional_string_list(object, "allowedChannelIds")?,
+        tool_scope: parse_optional_access_scope(object, "toolScope")?,
+        allowed_tool_names: parse_optional_string_list(object, "allowedToolNames")?,
         allowed_ips: optional_allowed_ips(object)?,
         enabled: optional_bool_field(object, "enabled")?,
     })
@@ -320,7 +335,7 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
     let object = require_object(body)?;
     if object.is_empty() {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'name', 'remark', 'allowedChannelIds', 'allowedIps' or 'enabled'",
+            "Provide at least one of 'name', 'remark', 'channelScope', 'allowedChannelIds', 'toolScope', 'allowedToolNames', 'allowedIps' or 'enabled'",
         ));
     }
     reject_unknown_fields(object, &API_KEY_FIELDS)?;
@@ -328,10 +343,52 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
         id: id.to_string(),
         name: optional_name(object)?,
         remark: optional_string_field(object, "remark")?,
-        allowed_channel_ids: optional_string_array(object, "allowedChannelIds")?,
+        channel_scope: parse_optional_access_scope(object, "channelScope")?,
+        allowed_channel_ids: parse_optional_string_list(object, "allowedChannelIds")?,
+        tool_scope: parse_optional_access_scope(object, "toolScope")?,
+        allowed_tool_names: parse_optional_string_list(object, "allowedToolNames")?,
         allowed_ips: optional_allowed_ips(object)?,
         enabled: optional_bool_field(object, "enabled")?,
     })
+}
+
+/// Validate the channel/tool scope combinations before the approval dialog
+/// opens, using the same resolvers the store applies on write. For updates
+/// the stored record's view supplies the existing lists for fallback rules.
+fn validate_create_access_scopes(input: &CreatePluginApiKeyInput) -> ApiResult<()> {
+    let (channel_scope, _) = api_key_store::resolve_create_channel_scope(
+        input.channel_scope,
+        input.allowed_channel_ids.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
+    api_key_store::resolve_create_tool_scope(
+        input.tool_scope,
+        input.allowed_tool_names.as_deref(),
+        channel_scope,
+    )
+    .map_err(ApiError::bad_request)?;
+    Ok(())
+}
+
+fn validate_update_access_scopes(
+    current: &PluginApiKeyView,
+    input: &UpdatePluginApiKeyInput,
+) -> ApiResult<()> {
+    api_key_store::resolve_update_channel_scope(
+        current.channel_scope,
+        &current.allowed_channel_ids,
+        input.channel_scope,
+        input.allowed_channel_ids.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
+    api_key_store::resolve_update_tool_scope(
+        current.tool_scope,
+        &current.allowed_tool_names,
+        input.tool_scope,
+        input.allowed_tool_names.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
+    Ok(())
 }
 
 /// `PUT /v1/plugins/api-keys/network` body: at least one of `allowRemote` and
@@ -435,9 +492,31 @@ fn optional_bool_field(object: &Map<String, Value>, key: &str) -> ApiResult<Opti
     }
 }
 
-/// `allowedChannelIds` is a string array; empty entries are rejected instead of
-/// silently widening the key to every channel.
-fn optional_string_array(
+/// `channelScope` / `toolScope`: only `"all"`, `"selected"` or `"none"`,
+/// trimmed and matched exactly lowercase like the other enum fields.
+fn parse_optional_access_scope(
+    object: &Map<String, Value>,
+    field: &str,
+) -> ApiResult<Option<ApiKeyAccessScope>> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => match raw.trim() {
+            "all" => Ok(Some(ApiKeyAccessScope::All)),
+            "selected" => Ok(Some(ApiKeyAccessScope::Selected)),
+            "none" => Ok(Some(ApiKeyAccessScope::None)),
+            other => Err(ApiError::bad_request(format!(
+                "'{field}' must be one of all, selected or none, got '{other}'"
+            ))),
+        },
+        Some(_) => Err(ApiError::bad_request(format!(
+            "'{field}' must be a string"
+        ))),
+    }
+}
+
+/// `allowedChannelIds` / `allowedToolNames` is a string array; empty entries
+/// are rejected instead of silently widening the key.
+fn parse_optional_string_list(
     object: &Map<String, Value>,
     key: &str,
 ) -> ApiResult<Option<Vec<String>>> {
@@ -575,7 +654,10 @@ mod tests {
             key_last4: "abcd".to_string(),
             key_preview: "sk-atb-••••••••abcd".to_string(),
             enabled: true,
+            channel_scope: ApiKeyAccessScope::Selected,
             allowed_channel_ids: vec!["channel-a".to_string()],
+            tool_scope: ApiKeyAccessScope::All,
+            allowed_tool_names: Vec::new(),
             allowed_ips: vec!["192.168.31.0/24".to_string()],
             created_at: "2026-12-13T00:00:00+08:00".to_string(),
             updated_at: "2026-12-13T00:00:00+08:00".to_string(),
@@ -693,16 +775,25 @@ mod tests {
         let input = parse_create_input(&json!({
             "name": " Primary ",
             "remark": " note ",
+            "channelScope": "selected",
             "allowedChannelIds": [" channel-a ", "channel-b"],
+            "toolScope": "selected",
+            "allowedToolNames": [" web_search ", "web_fetch"],
             "allowedIps": [" 192.168.31.3/24 ", "fe80::1", "192.168.31.3/24"],
             "enabled": false,
         }))
         .unwrap();
         assert_eq!(input.name, "Primary");
         assert_eq!(input.remark.as_deref(), Some("note"));
+        assert_eq!(input.channel_scope, Some(ApiKeyAccessScope::Selected));
         assert_eq!(
             input.allowed_channel_ids,
             Some(vec!["channel-a".to_string(), "channel-b".to_string()])
+        );
+        assert_eq!(input.tool_scope, Some(ApiKeyAccessScope::Selected));
+        assert_eq!(
+            input.allowed_tool_names,
+            Some(vec!["web_search".to_string(), "web_fetch".to_string()])
         );
         // Host bits are masked and duplicates collapse before approval.
         assert_eq!(
@@ -715,7 +806,10 @@ mod tests {
         // every channel and any source address.
         let input = parse_create_input(&json!({ "name": "Secondary" })).unwrap();
         assert!(input.remark.is_none());
+        assert!(input.channel_scope.is_none());
         assert!(input.allowed_channel_ids.is_none());
+        assert!(input.tool_scope.is_none());
+        assert!(input.allowed_tool_names.is_none());
         assert!(input.allowed_ips.is_none());
         assert!(input.enabled.is_none());
 
@@ -730,6 +824,13 @@ mod tests {
             json!({ "name": "x", "allowedChannelIds": "channel-a" }),
             json!({ "name": "x", "allowedChannelIds": [42] }),
             json!({ "name": "x", "allowedChannelIds": [""] }),
+            json!({ "name": "x", "allowedToolNames": "web_search" }),
+            json!({ "name": "x", "allowedToolNames": [42] }),
+            json!({ "name": "x", "allowedToolNames": [""] }),
+            json!({ "name": "x", "channelScope": "ALL" }),
+            json!({ "name": "x", "channelScope": "everyone" }),
+            json!({ "name": "x", "channelScope": 1 }),
+            json!({ "name": "x", "toolScope": true }),
             json!({ "name": "x", "allowedIps": "192.168.31.3" }),
             json!({ "name": "x", "allowedIps": [42] }),
             json!({ "name": "x", "allowedIps": [""] }),
@@ -748,7 +849,10 @@ mod tests {
             &json!({
                 "name": " Renamed ",
                 "remark": "",
+                "channelScope": "all",
                 "allowedChannelIds": ["channel-c"],
+                "toolScope": "none",
+                "allowedToolNames": ["web_search"],
                 "allowedIps": ["10.0.0.0/8", "10.0.0.0/8"],
                 "enabled": true,
             }),
@@ -758,9 +862,15 @@ mod tests {
         assert_eq!(input.id, "key-1");
         assert_eq!(input.name.as_deref(), Some("Renamed"));
         assert_eq!(input.remark.as_deref(), Some(""));
+        assert_eq!(input.channel_scope, Some(ApiKeyAccessScope::All));
         assert_eq!(
             input.allowed_channel_ids,
             Some(vec!["channel-c".to_string()])
+        );
+        assert_eq!(input.tool_scope, Some(ApiKeyAccessScope::None));
+        assert_eq!(
+            input.allowed_tool_names,
+            Some(vec!["web_search".to_string()])
         );
         assert_eq!(input.allowed_ips, Some(vec!["10.0.0.0/8".to_string()]));
         assert_eq!(input.enabled, Some(true));
@@ -771,7 +881,10 @@ mod tests {
             &json!({
                 "name": null,
                 "remark": null,
+                "channelScope": null,
                 "allowedChannelIds": null,
+                "toolScope": null,
+                "allowedToolNames": null,
                 "allowedIps": null,
                 "enabled": null
             }),
@@ -780,7 +893,10 @@ mod tests {
         .unwrap();
         assert!(input.name.is_none());
         assert!(input.remark.is_none());
+        assert!(input.channel_scope.is_none());
         assert!(input.allowed_channel_ids.is_none());
+        assert!(input.tool_scope.is_none());
+        assert!(input.allowed_tool_names.is_none());
         assert!(input.allowed_ips.is_none());
         assert!(input.enabled.is_none());
 
@@ -796,6 +912,9 @@ mod tests {
             json!({ "name": 42 }),
             json!({ "enabled": "yes" }),
             json!({ "allowedChannelIds": ["ok", 1] }),
+            json!({ "channelScope": "Selected" }),
+            json!({ "toolScope": "" }),
+            json!({ "allowedToolNames": ["ok", 1] }),
             json!({ "allowedIps": ["ok"] }),
             json!({ "allowedIps": [true] }),
             json!({ "allowedIps": [""] }),
@@ -843,6 +962,152 @@ mod tests {
             json!({ "allowedIps": ["192.168.31.0/33"] }),
         ] {
             let error = parse_network_input(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn create_access_scope_combinations_are_validated_before_approval() {
+        let validate = |body: Value| -> ApiResult<()> {
+            let input = parse_create_input(&body)?;
+            validate_create_access_scopes(&input)
+        };
+
+        // Valid combinations.
+        for body in [
+            json!({ "name": "default" }),
+            json!({
+                "name": "channel selected",
+                "channelScope": "selected",
+                "allowedChannelIds": ["channel-a"]
+            }),
+            json!({
+                "name": "legacy channel list",
+                "allowedChannelIds": ["channel-a"]
+            }),
+            json!({
+                "name": "tool selected",
+                "channelScope": "none",
+                "toolScope": "selected",
+                "allowedToolNames": ["web_search", "web_fetch"]
+            }),
+            json!({
+                "name": "tools only",
+                "toolScope": "selected",
+                "allowedToolNames": ["web_search"]
+            }),
+            json!({
+                "name": "blocked",
+                "channelScope": "none",
+                "toolScope": "none"
+            }),
+            json!({
+                "name": "channel none tools all",
+                "channelScope": "none",
+                "toolScope": "all"
+            }),
+        ] {
+            assert!(validate(body.clone()).is_ok(), "{body}");
+        }
+
+        // Contradictory combinations must be 400 well before `approve_write`.
+        for body in [
+            json!({
+                "name": "x",
+                "channelScope": "all",
+                "allowedChannelIds": ["channel-a"]
+            }),
+            json!({
+                "name": "x",
+                "channelScope": "none",
+                "allowedChannelIds": ["channel-a"]
+            }),
+            json!({ "name": "x", "channelScope": "selected" }),
+            json!({
+                "name": "x",
+                "channelScope": "selected",
+                "allowedChannelIds": []
+            }),
+            json!({
+                "name": "x",
+                "toolScope": "all",
+                "allowedToolNames": ["web_search"]
+            }),
+            json!({
+                "name": "x",
+                "toolScope": "none",
+                "allowedToolNames": ["web_search"]
+            }),
+            json!({ "name": "x", "toolScope": "selected" }),
+            json!({
+                "name": "x",
+                "toolScope": "selected",
+                "allowedToolNames": []
+            }),
+        ] {
+            let error = validate(body.clone()).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn update_access_scope_combinations_merge_with_the_stored_key() {
+        let selected_view = PluginApiKeyView {
+            channel_scope: ApiKeyAccessScope::Selected,
+            allowed_channel_ids: vec!["channel-a".to_string()],
+            tool_scope: ApiKeyAccessScope::Selected,
+            allowed_tool_names: vec!["web_search".to_string()],
+            ..sample_view()
+        };
+        let all_view = PluginApiKeyView {
+            channel_scope: ApiKeyAccessScope::All,
+            allowed_channel_ids: Vec::new(),
+            tool_scope: ApiKeyAccessScope::All,
+            allowed_tool_names: Vec::new(),
+            ..sample_view()
+        };
+        let legacy_channel_view = PluginApiKeyView {
+            channel_scope: ApiKeyAccessScope::Selected,
+            allowed_channel_ids: vec!["channel-a".to_string()],
+            tool_scope: ApiKeyAccessScope::None,
+            allowed_tool_names: Vec::new(),
+            ..sample_view()
+        };
+        let validate = |current: &PluginApiKeyView, body: Value| -> ApiResult<()> {
+            let input = parse_update_input(&body, "key-1")?;
+            validate_update_access_scopes(current, &input)
+        };
+
+        // Omitting both fields on a dimension keeps the stored value.
+        assert!(validate(&selected_view, json!({ "remark": "note" })).is_ok());
+        assert!(validate(&legacy_channel_view, json!({ "allowedChannelIds": [] })).is_ok());
+        // `selected` without a new list falls back to the stored list.
+        assert!(validate(
+            &selected_view,
+            json!({ "channelScope": "selected", "toolScope": "selected" })
+        )
+        .is_ok());
+        // Selecting on a record with no stored list is rejected before approval.
+        let error = validate(&all_view, json!({ "channelScope": "selected" })).unwrap_err();
+        assert_eq!(error.status, 400);
+        let error = validate(&legacy_channel_view, json!({ "toolScope": "selected" })).unwrap_err();
+        assert_eq!(error.status, 400);
+        // Contradictions stay 400.
+        for (current, body) in [
+            (
+                &selected_view,
+                json!({ "channelScope": "all", "allowedChannelIds": ["channel-a"] }),
+            ),
+            (
+                &selected_view,
+                json!({ "toolScope": "none", "allowedToolNames": ["web_search"] }),
+            ),
+            (
+                &all_view,
+                json!({ "channelScope": "selected", "allowedChannelIds": [] }),
+            ),
+        ] {
+            let error = validate(current, body.clone()).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
         }
     }
@@ -931,7 +1196,10 @@ mod tests {
         assert_eq!(item["keyLast4"], "abcd");
         assert_eq!(item["keyPreview"], "sk-atb-••••••••abcd");
         assert_eq!(item["enabled"], true);
+        assert_eq!(item["channelScope"], "selected");
         assert_eq!(item["allowedChannelIds"][0], "channel-a");
+        assert_eq!(item["toolScope"], "all");
+        assert_eq!(item["allowedToolNames"], json!([]));
         assert_eq!(item["usage"]["requestCount"], 3);
         assert_eq!(item["usage"]["totalCostUsd"], "0.001200");
         // The public view has no plaintext field at all.

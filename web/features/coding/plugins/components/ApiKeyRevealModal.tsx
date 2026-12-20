@@ -6,10 +6,14 @@ import { useRuntimeStore } from '@/stores/runtimeStore';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
   getPluginModelRouterSettings,
+  type PluginApiKeyAccessScope,
   type PluginModelRouterSettings,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
-import { deriveLanModelRouterEndpoints } from '../utils/apiKeyHelpers';
+import {
+  deriveLanModelRouterEndpoints,
+  derivePluginToolsMcpEndpoint,
+} from '../utils/apiKeyHelpers';
 import { deriveModelRouterEndpoints } from '../utils/modelRouteHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import modalStyles from './PluginModals.module.less';
@@ -27,6 +31,12 @@ interface ApiKeyRevealModalProps {
   lanAddresses?: string[];
   /** Gateway listen port used to build the LAN endpoints. */
   gatewayListenPort?: number;
+  /** Channel access scope; legacy callers default to `all`. */
+  channelScope?: PluginApiKeyAccessScope;
+  /** MCP tool access scope; legacy callers default to `all`. */
+  toolScope?: PluginApiKeyAccessScope;
+  /** Selected MCP tool names shown next to the MCP endpoint. */
+  allowedToolNames?: string[];
   onClose: () => void;
 }
 
@@ -38,6 +48,9 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
   allowRemote = false,
   lanAddresses = [],
   gatewayListenPort = 0,
+  channelScope = 'all',
+  toolScope = 'all',
+  allowedToolNames = [],
   onClose,
 }) => {
   const { t } = useTranslation();
@@ -66,9 +79,21 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
     }
   }, [loadEndpoints, open]);
 
+  const showModelEndpoints = channelScope !== 'none';
+  const showToolEndpoints = toolScope !== 'none';
+
   const endpoints = React.useMemo(
     () => deriveModelRouterEndpoints(settings?.endpointUrl, publicUrl),
     [settings?.endpointUrl, publicUrl],
+  );
+
+  const mcpEndpoint = React.useMemo(
+    () => derivePluginToolsMcpEndpoint(
+      settings?.endpointUrl,
+      publicUrl,
+      gatewayListenPort,
+    ),
+    [gatewayListenPort, publicUrl, settings?.endpointUrl],
   );
 
   const lanEndpoints = React.useMemo(
@@ -106,6 +131,54 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
       </button>
     </div>
   );
+
+  const renderRetryAction = () => (
+    <button
+      type="button"
+      className={modalStyles.textButton}
+      onClick={() => void loadEndpoints()}
+    >
+      {t('common.retry')}
+    </button>
+  );
+
+  const renderToolEndpointBody = () => {
+    if (endpointsLoading && !mcpEndpoint) {
+      return (
+        <div className={modalStyles.pickerLoading}>
+          <Spin size="small" />
+          <span>{t('common.loading')}</span>
+        </div>
+      );
+    }
+    if (mcpEndpoint) {
+      return (
+        <div className={styles.endpointList}>
+          {renderEndpointRow(t('plugins.apiKeys.reveal.mcpEndpointLabel'), mcpEndpoint)}
+        </div>
+      );
+    }
+    if (endpointsError) {
+      return (
+        <InlineNotice
+          type="error"
+          title={t('plugins.apiKeys.reveal.endpointLoadFailed', {
+            error: endpointsError,
+          })}
+          action={renderRetryAction()}
+        />
+      );
+    }
+    return (
+      <div className={styles.inlineEmpty}>
+        {t('plugins.apiKeys.reveal.mcpEndpointUnavailable')}
+      </div>
+    );
+  };
+
+  // Desktop `/mcp/plugins` is loopback-only (remote calls get 403), so the
+  // LAN section only ever carries the model routing endpoints.
+  const showLanSection = showModelEndpoints && lanEndpoints.length > 0;
 
   return (
     <Modal
@@ -150,61 +223,93 @@ const ApiKeyRevealModal: React.FC<ApiKeyRevealModalProps> = ({
           </span>
         </div>
 
-        <div className={modalStyles.sectionCard}>
-          <h3 className={modalStyles.sectionTitle}>
-            {t('plugins.apiKeys.reveal.endpoints')}
-          </h3>
-          {endpointsLoading ? (
-            <div className={modalStyles.pickerLoading}>
-              <Spin size="small" />
-              <span>{t('common.loading')}</span>
-            </div>
-          ) : null}
-          {!endpointsLoading && endpointsError ? (
-            <InlineNotice
-              type="error"
-              title={t('plugins.apiKeys.reveal.endpointLoadFailed', {
-                error: endpointsError,
-              })}
-              action={(
-                <button
-                  type="button"
-                  className={modalStyles.textButton}
-                  onClick={() => void loadEndpoints()}
-                >
-                  {t('common.retry')}
-                </button>
-              )}
-            />
-          ) : null}
-          {!endpointsLoading && !endpointsError ? (
-            endpoints ? (
-              <div className={styles.endpointList}>
-                {renderEndpointRow(
-                  t('plugins.apiKeys.reveal.endpointOpenAi'),
-                  endpoints.openai,
-                )}
-                {renderEndpointRow(
-                  t('plugins.apiKeys.reveal.endpointAnthropic'),
-                  endpoints.anthropic,
-                )}
-                {renderEndpointRow(
-                  t('plugins.apiKeys.reveal.endpointGemini'),
-                  endpoints.gemini,
-                )}
-              </div>
-            ) : (
-              <div className={styles.inlineEmpty}>
-                {t('plugins.apiKeys.reveal.endpointUnavailable')}
-              </div>
-            )
-          ) : null}
-          <span className={modalStyles.sectionHint}>
-            {t('plugins.apiKeys.reveal.endpointHint')}
-          </span>
-        </div>
+        {showModelEndpoints || showToolEndpoints ? (
+          <div className={modalStyles.sectionCard}>
+            <h3 className={modalStyles.sectionTitle}>
+              {t('plugins.apiKeys.reveal.endpoints')}
+            </h3>
+            {!showModelEndpoints && showToolEndpoints ? (
+              <InlineNotice
+                type="info"
+                title={t('plugins.apiKeys.reveal.toolsOnlyNotice')}
+              />
+            ) : null}
 
-        {lanEndpoints.length > 0 ? (
+            {showModelEndpoints ? (
+              <div className={styles.endpointGroup}>
+                <span className={styles.endpointGroupTitle}>
+                  {t('plugins.apiKeys.reveal.modelEndpoints')}
+                </span>
+                {endpointsLoading ? (
+                  <div className={modalStyles.pickerLoading}>
+                    <Spin size="small" />
+                    <span>{t('common.loading')}</span>
+                  </div>
+                ) : null}
+                {!endpointsLoading && endpointsError ? (
+                  <InlineNotice
+                    type="error"
+                    title={t('plugins.apiKeys.reveal.endpointLoadFailed', {
+                      error: endpointsError,
+                    })}
+                    action={renderRetryAction()}
+                  />
+                ) : null}
+                {!endpointsLoading && !endpointsError ? (
+                  endpoints ? (
+                    <div className={styles.endpointList}>
+                      {renderEndpointRow(
+                        t('plugins.apiKeys.reveal.endpointOpenAi'),
+                        endpoints.openai,
+                      )}
+                      {renderEndpointRow(
+                        t('plugins.apiKeys.reveal.endpointAnthropic'),
+                        endpoints.anthropic,
+                      )}
+                      {renderEndpointRow(
+                        t('plugins.apiKeys.reveal.endpointGemini'),
+                        endpoints.gemini,
+                      )}
+                    </div>
+                  ) : (
+                    <div className={styles.inlineEmpty}>
+                      {t('plugins.apiKeys.reveal.endpointUnavailable')}
+                    </div>
+                  )
+                ) : null}
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.apiKeys.reveal.endpointHint')}
+                </span>
+              </div>
+            ) : null}
+
+            {showToolEndpoints ? (
+              <div className={styles.endpointGroup}>
+                <span className={styles.endpointGroupTitle}>
+                  {t('plugins.apiKeys.reveal.mcpEndpoints')}
+                </span>
+                {renderToolEndpointBody()}
+                <span className={modalStyles.sectionHint}>
+                  {t('plugins.apiKeys.reveal.mcpEndpointHint')}
+                </span>
+                {toolScope === 'selected' && allowedToolNames.length > 0 ? (
+                  <span className={modalStyles.sectionHint}>
+                    {t('plugins.apiKeys.reveal.allowedToolsHint', {
+                      tools: allowedToolNames.join(', '),
+                    })}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <InlineNotice
+            type="info"
+            title={t('plugins.apiKeys.reveal.noScopeNotice')}
+          />
+        )}
+
+        {showLanSection ? (
           <div className={modalStyles.sectionCard}>
             <h3 className={modalStyles.sectionTitle}>
               {t('plugins.apiKeys.reveal.lanEndpoints')}

@@ -16,6 +16,19 @@ fn default_true() -> bool {
     true
 }
 
+/// Which channels or MCP tools an API key may touch.
+///
+/// Serialized as `"all"`, `"selected"` or `"none"`. Legacy records that omit
+/// the field resolve through [`PluginApiKeyRecord::effective_channel_scope`]
+/// and [`PluginApiKeyRecord::effective_tool_scope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyAccessScope {
+    All,
+    Selected,
+    None,
+}
+
 /// The persisted record (`plugin_entity` / `api_key`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,9 +41,20 @@ pub struct PluginApiKeyRecord {
     pub key: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Provider ids this key may use. Empty means every channel.
+    /// Provider ids this key may use when `channel_scope` is `Selected`.
     #[serde(default)]
     pub allowed_channel_ids: Vec<String>,
+    /// Explicit model-channel scope. `None` on legacy records derives from
+    /// `allowed_channel_ids`.
+    #[serde(default)]
+    pub channel_scope: Option<ApiKeyAccessScope>,
+    /// Explicit MCP tool scope. `None` on legacy records derives from
+    /// `allowed_tool_names` and the effective channel scope.
+    #[serde(default)]
+    pub tool_scope: Option<ApiKeyAccessScope>,
+    /// MCP tool names this key may call when `tool_scope` is `Selected`.
+    #[serde(default)]
+    pub allowed_tool_names: Vec<String>,
     /// Source IPs / CIDR networks this key may connect from. Empty means any
     /// address; loopback connections are always exempt.
     #[serde(default)]
@@ -39,6 +63,39 @@ pub struct PluginApiKeyRecord {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+impl PluginApiKeyRecord {
+    /// Channel scope with legacy fallback: a record without an explicit scope
+    /// is unrestricted when its channel list is empty, otherwise `Selected`.
+    pub fn effective_channel_scope(&self) -> ApiKeyAccessScope {
+        if let Some(scope) = self.channel_scope {
+            return scope;
+        }
+        if self.allowed_channel_ids.is_empty() {
+            ApiKeyAccessScope::All
+        } else {
+            ApiKeyAccessScope::Selected
+        }
+    }
+
+    /// Tool scope with legacy fallback: an explicit tool list selects tools;
+    /// otherwise an unrestricted-channel key keeps every tool (so existing
+    /// global/MCP keys keep working), while a channel-restricted legacy key
+    /// gets no tools instead of silently gaining access.
+    pub fn effective_tool_scope(&self) -> ApiKeyAccessScope {
+        if let Some(scope) = self.tool_scope {
+            return scope;
+        }
+        if !self.allowed_tool_names.is_empty() {
+            return ApiKeyAccessScope::Selected;
+        }
+        if self.effective_channel_scope() == ApiKeyAccessScope::All {
+            ApiKeyAccessScope::All
+        } else {
+            ApiKeyAccessScope::None
+        }
+    }
 }
 
 /// One API key's usage counters. All-time in list views.
@@ -68,7 +125,10 @@ pub struct PluginApiKeyView {
     pub key_last4: String,
     pub key_preview: String,
     pub enabled: bool,
+    pub channel_scope: ApiKeyAccessScope,
     pub allowed_channel_ids: Vec<String>,
+    pub tool_scope: ApiKeyAccessScope,
+    pub allowed_tool_names: Vec<String>,
     pub allowed_ips: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -141,7 +201,13 @@ pub struct CreatePluginApiKeyInput {
     #[serde(default)]
     pub remark: Option<String>,
     #[serde(default)]
+    pub channel_scope: Option<ApiKeyAccessScope>,
+    #[serde(default)]
     pub allowed_channel_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_scope: Option<ApiKeyAccessScope>,
+    #[serde(default)]
+    pub allowed_tool_names: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_ips: Option<Vec<String>>,
     #[serde(default)]
@@ -157,7 +223,13 @@ pub struct UpdatePluginApiKeyInput {
     #[serde(default)]
     pub remark: Option<String>,
     #[serde(default)]
+    pub channel_scope: Option<ApiKeyAccessScope>,
+    #[serde(default)]
     pub allowed_channel_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_scope: Option<ApiKeyAccessScope>,
+    #[serde(default)]
+    pub allowed_tool_names: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_ips: Option<Vec<String>>,
     #[serde(default)]
@@ -203,6 +275,11 @@ pub fn normalize_allowed_channel_ids(ids: &[String]) -> Vec<String> {
     normalized
 }
 
+/// Trim, drop empty entries and de-duplicate while keeping the first order.
+pub fn normalize_allowed_tool_names(names: &[String]) -> Vec<String> {
+    normalize_allowed_channel_ids(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +310,98 @@ mod tests {
                 "channel-c".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn allowed_tool_names_are_trimmed_deduplicated_and_ordered() {
+        let names = vec![
+            " web_search ".to_string(),
+            "web_fetch".to_string(),
+            "web_search".to_string(),
+            "  ".to_string(),
+        ];
+        assert_eq!(
+            normalize_allowed_tool_names(&names),
+            vec!["web_search".to_string(), "web_fetch".to_string()]
+        );
+    }
+
+    fn record_with(
+        channel_scope: Option<ApiKeyAccessScope>,
+        allowed_channel_ids: &[&str],
+        tool_scope: Option<ApiKeyAccessScope>,
+        allowed_tool_names: &[&str],
+    ) -> PluginApiKeyRecord {
+        PluginApiKeyRecord {
+            id: "key-1".to_string(),
+            name: "Key".to_string(),
+            remark: String::new(),
+            key: "sk-atb-test".to_string(),
+            enabled: true,
+            allowed_channel_ids: allowed_channel_ids
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+            channel_scope,
+            tool_scope,
+            allowed_tool_names: allowed_tool_names
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+            allowed_ips: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_records_derive_channel_and_tool_scopes_safely() {
+        // Legacy global key: every channel and every tool.
+        let global = record_with(None, &[], None, &[]);
+        assert_eq!(global.effective_channel_scope(), ApiKeyAccessScope::All);
+        assert_eq!(global.effective_tool_scope(), ApiKeyAccessScope::All);
+
+        // Legacy channel-scoped key: no silent tool elevation.
+        let channel_only = record_with(None, &["channel-a"], None, &[]);
+        assert_eq!(
+            channel_only.effective_channel_scope(),
+            ApiKeyAccessScope::Selected
+        );
+        assert_eq!(channel_only.effective_tool_scope(), ApiKeyAccessScope::None);
+
+        // Legacy key with explicit tool names selects those tools.
+        let tool_only = record_with(None, &[], None, &["web_search"]);
+        assert_eq!(tool_only.effective_tool_scope(), ApiKeyAccessScope::Selected);
+
+        // Explicit scopes always win.
+        let explicit = record_with(
+            Some(ApiKeyAccessScope::None),
+            &["channel-a"],
+            Some(ApiKeyAccessScope::All),
+            &[],
+        );
+        assert_eq!(explicit.effective_channel_scope(), ApiKeyAccessScope::None);
+        assert_eq!(explicit.effective_tool_scope(), ApiKeyAccessScope::All);
+    }
+
+    #[test]
+    fn access_scope_serializes_as_documented_strict_values() {
+        assert_eq!(
+            serde_json::to_string(&ApiKeyAccessScope::All).unwrap(),
+            "\"all\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ApiKeyAccessScope::Selected).unwrap(),
+            "\"selected\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ApiKeyAccessScope::None).unwrap(),
+            "\"none\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiKeyAccessScope>("\"selected\"").unwrap(),
+            ApiKeyAccessScope::Selected
+        );
+        assert!(serde_json::from_str::<ApiKeyAccessScope>("\"All\"").is_err());
     }
 }

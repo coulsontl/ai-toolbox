@@ -1211,7 +1211,7 @@ async function main() {
     },
     {
       id: '05',
-      title: '/mcp/plugins 渠道受限 Key 403 api_key_channel_forbidden；全局 Key 200',
+      title: '/mcp/plugins 无工具权限的受限 Key 403 api_key_tool_forbidden；全局 Key 200',
       async run() {
         const mcpUrl = `${shared.baseUrl}/mcp/plugins`;
         const mcpBody = JSON.stringify({
@@ -1235,7 +1235,7 @@ async function main() {
         });
         assert(restricted.status === 403, `渠道受限 Key 调 /mcp/plugins 期望 403，实际 ${restricted.status}: ${restricted.text.slice(0, 200)}`);
         assert(
-          restricted.json?.error === 'api_key_channel_forbidden',
+          restricted.json?.error === 'api_key_tool_forbidden',
           `403 错误码异常: ${restricted.text.slice(0, 200)}`,
         );
 
@@ -1253,7 +1253,7 @@ async function main() {
           globalResponse.json?.result?.serverInfo?.name,
           `MCP initialize 响应缺少 serverInfo: ${globalResponse.text.slice(0, 200)}`,
         );
-        return `restricted=403/api_key_channel_forbidden, global=200`;
+        return `restricted=403/api_key_tool_forbidden, global=200`;
       },
     },
     {

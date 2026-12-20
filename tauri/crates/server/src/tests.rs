@@ -2608,6 +2608,7 @@ async fn single_port_gateway_proxy_routing_and_fail_closed_401() {
             allowed_channel_ids: None,
             allowed_ips: None,
             enabled: Some(true),
+            ..Default::default()
         },
     )
     .expect("create plugin API key");

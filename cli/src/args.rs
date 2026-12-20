@@ -606,6 +606,24 @@ pub enum PluginTasksCommand {
     Stop { id: String },
 }
 
+/// Model channel / MCP tool permission scope for one plugin API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ApiKeyScope {
+    All,
+    Selected,
+    None,
+}
+
+impl ApiKeyScope {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            ApiKeyScope::All => "all",
+            ApiKeyScope::Selected => "selected",
+            ApiKeyScope::None => "none",
+        }
+    }
+}
+
 /// Subcommands of `aitoolbox plugin api-keys`.
 #[derive(Debug, Subcommand)]
 pub enum PluginApiKeysCommand {
@@ -645,6 +663,15 @@ pub enum PluginApiKeysCommand {
         /// Restrict the key to these channels (repeat or comma-separate; omit for all)
         #[arg(long = "channel", value_delimiter = ',')]
         channels: Vec<String>,
+        /// Model channel scope: all, selected or none
+        #[arg(long = "channel-scope", value_enum, value_name = "all|selected|none")]
+        channel_scope: Option<ApiKeyScope>,
+        /// Restrict the key to these MCP tools (repeat or comma-separate)
+        #[arg(long = "tool", value_delimiter = ',', value_name = "MCP_TOOL")]
+        tools: Vec<String>,
+        /// MCP tool scope: all, selected or none
+        #[arg(long = "tool-scope", value_enum, value_name = "all|selected|none")]
+        tool_scope: Option<ApiKeyScope>,
         /// Restrict the key to these source IPs / CIDRs (repeat; omit for any)
         #[arg(long = "allow-ip", value_name = "IP_OR_CIDR")]
         allow_ips: Vec<String>,
@@ -660,11 +687,38 @@ pub enum PluginApiKeysCommand {
         #[arg(long)]
         remark: Option<String>,
         /// Replace the channel restriction (repeat or comma-separate)
-        #[arg(long = "channel", value_delimiter = ',')]
+        #[arg(long = "channel", value_delimiter = ',', conflicts_with = "clear_channels")]
         channels: Vec<String>,
         /// Clear the channel restriction (allow every channel)
-        #[arg(long, conflicts_with = "channels")]
+        #[arg(long, conflicts_with_all = ["channels", "channel_scope"])]
         clear_channels: bool,
+        /// Model channel scope: all, selected or none
+        #[arg(
+            long = "channel-scope",
+            value_enum,
+            value_name = "all|selected|none",
+            conflicts_with = "clear_channels"
+        )]
+        channel_scope: Option<ApiKeyScope>,
+        /// Replace the MCP tool restriction (repeat or comma-separate)
+        #[arg(
+            long = "tool",
+            value_delimiter = ',',
+            value_name = "MCP_TOOL",
+            conflicts_with = "clear_tools"
+        )]
+        tools: Vec<String>,
+        /// MCP tool scope: all, selected or none
+        #[arg(
+            long = "tool-scope",
+            value_enum,
+            value_name = "all|selected|none",
+            conflicts_with = "clear_tools"
+        )]
+        tool_scope: Option<ApiKeyScope>,
+        /// Clear the MCP tool restriction (allow every tool)
+        #[arg(long, conflicts_with_all = ["tools", "tool_scope"])]
+        clear_tools: bool,
         /// Replace the source IP restriction (repeat)
         #[arg(long = "allow-ip", value_name = "IP_OR_CIDR")]
         allow_ips: Vec<String>,
@@ -3662,6 +3716,7 @@ mod tests {
                             channels,
                             allow_ips,
                             disabled,
+                            ..
                         },
                 },
         } = parsed.command
@@ -3871,6 +3926,230 @@ mod tests {
                 }
             } if range == "last_7_days"
         ));
+    }
+
+    #[test]
+    fn parses_plugin_api_key_scope_flags() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "create",
+            "--name",
+            "search-only",
+            "--channel-scope",
+            "none",
+            "--tool",
+            "web_search,web_fetch",
+            "--tool-scope",
+            "selected",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Create {
+                            channel_scope,
+                            tools,
+                            tool_scope,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys create`");
+        };
+        assert_eq!(channel_scope, Some(ApiKeyScope::None));
+        assert_eq!(
+            tools,
+            vec!["web_search".to_string(), "web_fetch".to_string()]
+        );
+        assert_eq!(tool_scope, Some(ApiKeyScope::Selected));
+
+        // `--tool` is repeatable and also accepts comma-separated values.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "create",
+            "--name",
+            "scoped",
+            "--channel",
+            "ch-a,ch-b",
+            "--channel-scope",
+            "selected",
+            "--tool",
+            "web_search",
+            "--tool",
+            "web_fetch,web_reader",
+            "--tool-scope",
+            "all",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command:
+                        PluginApiKeysCommand::Create {
+                            channels,
+                            channel_scope,
+                            tools,
+                            tool_scope,
+                            ..
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys create`");
+        };
+        assert_eq!(channel_scope, Some(ApiKeyScope::Selected));
+        assert_eq!(channels, vec!["ch-a".to_string(), "ch-b".to_string()]);
+        assert_eq!(
+            tools,
+            vec![
+                "web_search".to_string(),
+                "web_fetch".to_string(),
+                "web_reader".to_string()
+            ]
+        );
+        assert_eq!(tool_scope, Some(ApiKeyScope::All));
+
+        for (raw, expected) in [
+            ("all", ApiKeyScope::All),
+            ("selected", ApiKeyScope::Selected),
+            ("none", ApiKeyScope::None),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "aitoolbox",
+                "plugin",
+                "api-keys",
+                "update",
+                "key-1",
+                "--channel-scope",
+                raw,
+                "--tool-scope",
+                raw,
+            ])
+            .unwrap();
+            let Command::Plugin {
+                command:
+                    PluginCommand::ApiKeys {
+                        command:
+                            PluginApiKeysCommand::Update {
+                                channel_scope,
+                                tool_scope,
+                                ..
+                            },
+                    },
+            } = parsed.command
+            else {
+                panic!("expected `plugin api-keys update`");
+            };
+            assert_eq!(channel_scope, Some(expected), "{raw}");
+            assert_eq!(tool_scope, Some(expected), "{raw}");
+            assert_eq!(expected.as_api_str(), raw);
+        }
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--tool",
+            "web_search,web_fetch",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Update { tools, .. },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys update`");
+        };
+        assert_eq!(
+            tools,
+            vec!["web_search".to_string(), "web_fetch".to_string()]
+        );
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--clear-tools",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::ApiKeys {
+                    command: PluginApiKeysCommand::Update { clear_tools, .. },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin api-keys update`");
+        };
+        assert!(clear_tools);
+
+        // Scope values are restricted to all / selected / none at parse time.
+        for argv in [
+            vec!["create", "--name", "x", "--channel-scope", "some"],
+            vec!["create", "--name", "x", "--tool-scope", "every"],
+            vec!["update", "key-1", "--channel-scope", "ALL"],
+            vec!["update", "key-1", "--tool-scope", "none "],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    std::iter::once("aitoolbox")
+                        .chain(["plugin", "api-keys"].iter().copied())
+                        .chain(argv.iter().copied())
+                )
+                .is_err(),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_api_key_update_clear_flags_conflict_with_scope_flags() {
+        for argv in [
+            vec!["update", "key-1", "--channel-scope", "all", "--clear-channels"],
+            vec!["update", "key-1", "--clear-channels", "--channel-scope", "none"],
+            vec!["update", "key-1", "--tool", "web_search", "--clear-tools"],
+            vec!["update", "key-1", "--clear-tools", "--tool", "web_search"],
+            vec!["update", "key-1", "--tool-scope", "all", "--clear-tools"],
+            vec!["update", "key-1", "--clear-tools", "--tool-scope", "selected"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    std::iter::once("aitoolbox")
+                        .chain(["plugin", "api-keys"].iter().copied())
+                        .chain(argv.iter().copied())
+                )
+                .is_err(),
+                "{argv:?}"
+            );
+        }
+
+        // Channel and tool edits are independent and can be combined.
+        let combined = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "api-keys",
+            "update",
+            "key-1",
+            "--channel-scope",
+            "selected",
+            "--channel",
+            "ch-1",
+            "--tool",
+            "web_search",
+        ]);
+        assert!(combined.is_ok());
     }
 
     #[test]

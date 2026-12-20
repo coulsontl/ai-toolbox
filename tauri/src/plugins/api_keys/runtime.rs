@@ -16,7 +16,7 @@ use crate::db::SqliteDbState;
 
 use super::ip_filter::IpAllowlist;
 use super::store;
-use super::types::{API_KEY_PREFIX, API_KEY_RANDOM_LENGTH};
+use super::types::{ApiKeyAccessScope, API_KEY_PREFIX, API_KEY_RANDOM_LENGTH};
 
 const KEY_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -33,15 +33,41 @@ pub struct AuthenticatedApiKey {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    /// Empty means every channel.
+    pub channel_scope: ApiKeyAccessScope,
+    /// Provider ids allowed when `channel_scope` is `Selected`.
     pub allowed_channel_ids: HashSet<String>,
+    pub tool_scope: ApiKeyAccessScope,
+    /// MCP tool names allowed when `tool_scope` is `Selected`.
+    pub allowed_tool_names: HashSet<String>,
     /// Empty means any source address.
     pub allowed_ips: IpAllowlist,
 }
 
 impl AuthenticatedApiKey {
+    pub fn allows_any_channel(&self) -> bool {
+        !matches!(self.channel_scope, ApiKeyAccessScope::None)
+    }
+
     pub fn allows_channel(&self, provider_id: &str) -> bool {
-        self.allowed_channel_ids.is_empty() || self.allowed_channel_ids.contains(provider_id.trim())
+        match self.channel_scope {
+            ApiKeyAccessScope::All => true,
+            ApiKeyAccessScope::None => false,
+            ApiKeyAccessScope::Selected => {
+                self.allowed_channel_ids.contains(provider_id.trim())
+            }
+        }
+    }
+
+    pub fn allows_any_tool(&self) -> bool {
+        !matches!(self.tool_scope, ApiKeyAccessScope::None)
+    }
+
+    pub fn allows_tool(&self, mcp_name: &str) -> bool {
+        match self.tool_scope {
+            ApiKeyAccessScope::All => true,
+            ApiKeyAccessScope::None => false,
+            ApiKeyAccessScope::Selected => self.allowed_tool_names.contains(mcp_name.trim()),
+        }
     }
 
     /// Whether this key may be used from one source address.
@@ -104,18 +130,38 @@ impl ApiKeyRuntime {
                         continue;
                     }
                 };
+                let channel_scope = record.effective_channel_scope();
+                let tool_scope = record.effective_tool_scope();
+                let allowed_channel_ids = if channel_scope == ApiKeyAccessScope::Selected {
+                    record
+                        .allowed_channel_ids
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| !id.is_empty())
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                let allowed_tool_names = if tool_scope == ApiKeyAccessScope::Selected {
+                    record
+                        .allowed_tool_names
+                        .into_iter()
+                        .map(|name| name.trim().to_string())
+                        .filter(|name| !name.is_empty())
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 keys.insert(
                     secret.to_string(),
                     AuthenticatedApiKey {
                         id: record.id,
                         name: record.name,
                         enabled: record.enabled,
-                        allowed_channel_ids: record
-                            .allowed_channel_ids
-                            .into_iter()
-                            .map(|id| id.trim().to_string())
-                            .filter(|id| !id.is_empty())
-                            .collect(),
+                        channel_scope,
+                        allowed_channel_ids,
+                        tool_scope,
+                        allowed_tool_names,
                         allowed_ips,
                     },
                 );
@@ -427,7 +473,10 @@ mod tests {
                 id: "key-1".to_string(),
                 name: "Enabled".to_string(),
                 enabled: true,
+                channel_scope: ApiKeyAccessScope::Selected,
                 allowed_channel_ids: HashSet::from(["channel-a".to_string()]),
+                tool_scope: ApiKeyAccessScope::All,
+                allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
             },
         );
@@ -437,7 +486,10 @@ mod tests {
                 id: "key-2".to_string(),
                 name: "Disabled".to_string(),
                 enabled: false,
+                channel_scope: ApiKeyAccessScope::All,
                 allowed_channel_ids: HashSet::new(),
+                tool_scope: ApiKeyAccessScope::All,
+                allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
             },
         );
@@ -467,6 +519,8 @@ mod tests {
         assert_eq!(key.id, "key-1");
         assert!(key.allows_channel("channel-a"));
         assert!(!key.allows_channel("channel-b"));
+        assert!(key.allows_any_channel());
+        assert!(key.allows_tool("any_tool"));
         assert!(
             key.allows_ip("203.0.113.9".parse().unwrap()),
             "a key without an allowlist accepts any address"
@@ -483,7 +537,10 @@ mod tests {
                 id: "key-1".to_string(),
                 name: "Enabled".to_string(),
                 enabled: true,
+                channel_scope: ApiKeyAccessScope::All,
                 allowed_channel_ids: HashSet::new(),
+                tool_scope: ApiKeyAccessScope::All,
+                allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
             },
         );
@@ -493,7 +550,10 @@ mod tests {
                 id: "key-2".to_string(),
                 name: "Disabled".to_string(),
                 enabled: false,
+                channel_scope: ApiKeyAccessScope::All,
                 allowed_channel_ids: HashSet::new(),
+                tool_scope: ApiKeyAccessScope::All,
+                allowed_tool_names: HashSet::new(),
                 allowed_ips: IpAllowlist::default(),
             },
         );
@@ -595,5 +655,106 @@ mod tests {
             Err(ApiKeyAuthError::InvalidOrMissing),
             "a malformed allowlist must disable the key instead of opening it"
         );
+    }
+
+    #[test]
+    fn scope_helpers_enforce_all_selected_and_none() {
+        let mut key = AuthenticatedApiKey {
+            id: "key-1".to_string(),
+            name: "Scoped".to_string(),
+            enabled: true,
+            channel_scope: ApiKeyAccessScope::All,
+            allowed_channel_ids: HashSet::from(["channel-a".to_string()]),
+            tool_scope: ApiKeyAccessScope::Selected,
+            allowed_tool_names: HashSet::from(["web_search".to_string()]),
+            allowed_ips: IpAllowlist::default(),
+        };
+        assert!(key.allows_any_channel());
+        assert!(key.allows_channel("anything"));
+        assert!(key.allows_any_tool());
+        assert!(key.allows_tool("web_search"));
+        assert!(key.allows_tool(" web_search "));
+        assert!(!key.allows_tool("web_fetch"));
+
+        key.channel_scope = ApiKeyAccessScope::Selected;
+        assert!(key.allows_any_channel());
+        assert!(key.allows_channel("channel-a"));
+        assert!(!key.allows_channel("channel-b"));
+
+        key.channel_scope = ApiKeyAccessScope::None;
+        assert!(!key.allows_any_channel());
+        assert!(!key.allows_channel("channel-a"));
+
+        key.tool_scope = ApiKeyAccessScope::None;
+        assert!(!key.allows_any_tool());
+        assert!(!key.allows_tool("web_search"));
+
+        key.tool_scope = ApiKeyAccessScope::All;
+        assert!(key.allows_tool("any_tool"));
+    }
+
+    #[test]
+    fn refresh_loads_effective_and_explicit_scopes() {
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        crate::plugins::store::set_api_key_auth_enabled(&db, true).expect("enable auth");
+        let create = |input: crate::plugins::api_keys::types::CreatePluginApiKeyInput| {
+            store::create_api_key(&db, input).expect("create key").1
+        };
+        // Legacy-style global key (no explicit scopes, empty channels).
+        let global_secret = create(crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+            name: "Global".to_string(),
+            ..Default::default()
+        });
+        // Legacy-style channel-scoped key.
+        let channel_secret = create(crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+            name: "Channel".to_string(),
+            allowed_channel_ids: Some(vec![" channel-a ".to_string()]),
+            ..Default::default()
+        });
+        // New key restricted to two search tools and no channels.
+        let search_secret = create(crate::plugins::api_keys::types::CreatePluginApiKeyInput {
+            name: "Search".to_string(),
+            channel_scope: Some(ApiKeyAccessScope::None),
+            tool_scope: Some(ApiKeyAccessScope::Selected),
+            allowed_tool_names: Some(vec![
+                "web_search".to_string(),
+                " web_fetch ".to_string(),
+            ]),
+            ..Default::default()
+        });
+
+        let runtime = ApiKeyRuntime::new();
+        runtime.refresh(&db).expect("refresh");
+        let auth = |secret: &str| {
+            runtime
+                .authenticate(
+                    &headers(&[("authorization", &format!("Bearer {secret}"))]),
+                    None,
+                )
+                .expect("valid key")
+                .expect("auth enabled")
+        };
+
+        let global = auth(&global_secret);
+        assert_eq!(global.channel_scope, ApiKeyAccessScope::All);
+        assert_eq!(global.tool_scope, ApiKeyAccessScope::All);
+        assert!(global.allows_channel("channel-a"));
+        assert!(global.allows_tool("anything"));
+
+        let channel = auth(&channel_secret);
+        assert_eq!(channel.channel_scope, ApiKeyAccessScope::Selected);
+        assert_eq!(channel.tool_scope, ApiKeyAccessScope::None);
+        assert!(channel.allows_channel("channel-a"));
+        assert!(!channel.allows_channel("channel-b"));
+        assert!(!channel.allows_any_tool());
+
+        let search = auth(&search_secret);
+        assert_eq!(search.channel_scope, ApiKeyAccessScope::None);
+        assert!(!search.allows_any_channel());
+        assert!(search.allowed_channel_ids.is_empty());
+        assert_eq!(search.tool_scope, ApiKeyAccessScope::Selected);
+        assert!(search.allows_tool("web_search"));
+        assert!(search.allows_tool("web_fetch"));
+        assert!(!search.allows_tool("other_tool"));
     }
 }

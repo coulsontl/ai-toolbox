@@ -80,6 +80,7 @@ use crate::coding::proxy_gateway::usage_parser::{
 use crate::db::SqliteDbState;
 use crate::http_client::{self, ProxyMode};
 use crate::settings::proxy_pool::ProxySelection;
+use crate::plugins::api_keys::types::ApiKeyAccessScope;
 use crate::plugins::api_keys::AuthenticatedApiKey;
 use crate::plugins::custom_channels::{
     self as custom_channels, ChannelEndpoint, CustomChannelEndpoint, CustomChannelKeyPlan,
@@ -2600,23 +2601,22 @@ fn provider_backs_model_route_target(
             .is_some_and(|reference| reference.provider_id == target.provider_id)
 }
 
-/// The plugin tools MCP server exposes every channel's tools at once, so a
-/// channel-scoped API key must not reach it. Only an unrestricted global key
-/// (empty `allowed_channel_ids`) may call `/mcp/plugins` while key
-/// authentication or server fail-closed mode is active.
-fn plugin_tools_mcp_channel_forbidden_response() -> DebugHttpResponse {
+/// The plugin tools MCP server exposes every tool whose name the API key's
+/// tool scope allows. A key whose effective tool scope is `None` cannot reach
+/// it at all while key authentication or server fail-closed mode is active.
+fn plugin_tools_mcp_tool_forbidden_response() -> DebugHttpResponse {
     let mut response = json_response(
         403,
         "Forbidden",
         json!({
-            "error": "api_key_channel_forbidden",
-            "message": "This API key is not allowed to access all channels.",
+            "error": "api_key_tool_forbidden",
+            "message": "This API key is not allowed to access MCP tools.",
         }),
         "plugin-tools-mcp",
         None,
-        "plugin tools MCP endpoint rejected a channel-scoped API key",
+        "plugin tools MCP endpoint rejected an API key without tool access",
     );
-    response.error_category = Some("api_key_channel_forbidden".to_string());
+    response.error_category = Some("api_key_tool_forbidden".to_string());
     response
 }
 
@@ -2624,13 +2624,13 @@ pub(super) fn authorize_plugin_tools_mcp_key_scope(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
     fail_closed: bool,
-) -> Result<(), DebugHttpResponse> {
+) -> Result<Option<AuthenticatedApiKey>, DebugHttpResponse> {
     let Some(manager) = context.plugin_manager.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let api_keys = manager.api_keys();
     if !api_keys.auth_enabled() && !fail_closed {
-        return Ok(());
+        return Ok(None);
     }
     let (_, query) = split_request_target(&request.path);
     let key = match api_keys.authenticate_configured_key(&request.headers, query.as_deref()) {
@@ -2649,10 +2649,10 @@ pub(super) fn authorize_plugin_tools_mcp_key_scope(
             ));
         }
     };
-    if !key.allowed_channel_ids.is_empty() {
-        return Err(plugin_tools_mcp_channel_forbidden_response());
+    if !key.allows_any_tool() {
+        return Err(plugin_tools_mcp_tool_forbidden_response());
     }
-    Ok(())
+    Ok(Some(key))
 }
 
 /// Answer `/mcp/plugins` (and its Magpie alias) in-process. The plugin tools
@@ -2680,13 +2680,14 @@ async fn route_plugin_tools_mcp(
             "plugin tools MCP server rejected a non-loopback connection",
         );
     }
-    if let Err(response) = authorize_plugin_tools_mcp_key_scope(
+    let auth_key = match authorize_plugin_tools_mcp_key_scope(
         request,
         context,
         super::server_fail_closed(),
     ) {
-        return response;
-    }
+        Ok(key) => key,
+        Err(response) => return response,
+    };
     let Some(manager) = context.plugin_manager.as_ref() else {
         return json_response(
             503,
@@ -2700,13 +2701,15 @@ async fn route_plugin_tools_mcp(
             "plugin tools MCP server requested without a plugin runtime",
         );
     };
-    let (status, headers, body) = crate::plugins::tools_mcp::handle_mcp_http_request(
-        manager,
-        &request.method,
-        &request.headers,
-        &request.body,
-    )
-    .await;
+    let (status, headers, body) =
+        crate::plugins::tools_mcp::handle_mcp_http_request_with_key(
+            manager,
+            &request.method,
+            &request.headers,
+            &request.body,
+            auth_key.as_ref(),
+        )
+        .await;
     let mut response = empty_response(
         status,
         status_text_for(status),
@@ -2948,6 +2951,20 @@ async fn route_plugin_request(
     // credential; never forward it upstream or into the Bun plugin host.
     if auth_key.is_some() {
         route.query = strip_gateway_api_key_query(route.query.as_deref());
+    }
+    // A key whose channel scope is `None` may not run any inference. The
+    // check runs before route lookup, provider resolution or usage attribution
+    // so an unknown model cannot be probed and the rejection is not billed.
+    if auth_key.as_ref().is_some_and(|key| {
+        key.channel_scope == ApiKeyAccessScope::None
+            && matches!(plugin_route.kind, PluginRouteKind::Inference { .. })
+    }) {
+        return plugin_denied_response(
+            &route,
+            "api_key_channel_forbidden",
+            "This API key is not allowed to use any channel.",
+            "plugin API key channel scope denies every inference channel",
+        );
     }
 
     if matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) && request.method != "POST" {

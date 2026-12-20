@@ -19,9 +19,11 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Shield,
   Trash2,
   TriangleAlert,
+  Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
@@ -29,24 +31,32 @@ import {
   deletePluginApiKey,
   listCustomChannels,
   listPluginApiKeys,
+  listPluginTools,
   revealPluginApiKey,
   rotatePluginApiKey,
   setPluginApiKeyAuthEnabled,
   setPluginApiKeyEnabled,
   setPluginApiKeyNetworkAccess,
   type CustomChannelView,
+  type PluginApiKeyAccessScope,
   type PluginApiKeyListResponse,
   type PluginApiKeyView,
   type PluginProviderRow,
+  type PluginToolDto,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
+  BUILTIN_SEARCH_MCP_TOOLS,
   filterApiKeys,
   formatCompactTokenCount,
   formatUsdCost,
   resolveApiKeyChannelLabels,
   resolveApiKeyLastUsedText,
+  resolveApiKeyToolLabels,
+  resolveEffectiveChannelScope,
+  resolveEffectiveToolScope,
   type ApiKeyStatusFilter,
+  type ApiKeyToolOption,
 } from '../utils/apiKeyHelpers';
 import { formatPluginError } from '../utils/pluginFormatters';
 import { loadPluginProvidersShared } from '../utils/providerCache';
@@ -71,6 +81,9 @@ interface RevealState {
   secretKey: string;
   name: string;
   mode: 'view' | 'created' | 'rotated';
+  channelScope: PluginApiKeyAccessScope;
+  toolScope: PluginApiKeyAccessScope;
+  allowedToolNames: string[];
 }
 
 const SEARCH_DEBOUNCE_MS = 150;
@@ -95,6 +108,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const [networkBusy, setNetworkBusy] = React.useState(false);
   const [allowlistOpen, setAllowlistOpen] = React.useState(false);
   const [channelOptions, setChannelOptions] = React.useState<ApiKeyChannelOption[]>([]);
+  const [pluginTools, setPluginTools] = React.useState<PluginToolDto[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -132,6 +146,50 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const channelNameById = React.useMemo(
     () => new Map(channelOptions.map((channel) => [channel.id, channel.name])),
     [channelOptions],
+  );
+
+  // Built-in search tools stay selectable even when the plugin tool listing
+  // fails or returns nothing; plugin tools are appended on top when available.
+  const toolOptions = React.useMemo<ApiKeyToolOption[]>(() => {
+    const builtinOptions: ApiKeyToolOption[] = [
+      {
+        mcpName: BUILTIN_SEARCH_MCP_TOOLS[0],
+        label: t('plugins.apiKeys.editor.toolWebSearch'),
+        description: t('plugins.apiKeys.editor.toolWebSearchDesc'),
+        source: 'builtin-search',
+        available: true,
+      },
+      {
+        mcpName: BUILTIN_SEARCH_MCP_TOOLS[1],
+        label: t('plugins.apiKeys.editor.toolWebFetch'),
+        description: t('plugins.apiKeys.editor.toolWebFetchDesc'),
+        source: 'builtin-search',
+        available: true,
+      },
+    ];
+    const seen = new Set<string>(BUILTIN_SEARCH_MCP_TOOLS);
+    const pluginOptions: ApiKeyToolOption[] = [];
+    for (const tool of pluginTools) {
+      const mcpName = tool.mcpName?.trim();
+      if (!mcpName || seen.has(mcpName)) {
+        continue;
+      }
+      seen.add(mcpName);
+      pluginOptions.push({
+        mcpName,
+        label: mcpName,
+        description: tool.description ?? '',
+        source: 'plugin',
+        pluginName: tool.pluginName?.trim() || tool.pluginSpec?.trim() || undefined,
+        available: true,
+      });
+    }
+    return [...builtinOptions, ...pluginOptions];
+  }, [pluginTools, t]);
+
+  const toolOptionByName = React.useMemo(
+    () => new Map(toolOptions.map((option) => [option.mcpName, option])),
+    [toolOptions],
   );
 
   /** Fold one `plugins_list_api_keys` response into every piece of state. */
@@ -243,9 +301,10 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     channelsRequestSeqRef.current = channelsSeq;
 
     try {
-      const [keysResult, customResult] = await Promise.allSettled([
+      const [keysResult, customResult, toolsResult] = await Promise.allSettled([
         listPluginApiKeys(),
         listCustomChannels(),
+        listPluginTools(),
       ]);
 
       let keysError: string | null = null;
@@ -268,6 +327,15 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
           providerChannelsErrorRef.current = null;
           setChannelsLoadError(customError);
         }
+      }
+
+      // Plugin tool listing is best-effort: built-in search tools stay
+      // selectable and a failure must never block the page.
+      if (
+        channelsSeq === channelsRequestSeqRef.current
+        && toolsResult.status === 'fulfilled'
+      ) {
+        setPluginTools(toolsResult.value.tools ?? []);
       }
 
       if (manual && keysSeq === keysRequestSeqRef.current) {
@@ -319,7 +387,10 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     channelsRequestSeqRef.current = channelsSeq;
     setChannelsReloading(true);
     try {
-      const [customResult] = await Promise.allSettled([listCustomChannels()]);
+      const [customResult, toolsResult] = await Promise.allSettled([
+        listCustomChannels(),
+        listPluginTools(),
+      ]);
       if (channelsSeq !== channelsRequestSeqRef.current) {
         return;
       }
@@ -329,6 +400,9 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         const customError = formatPluginError(customResult.reason);
         providerChannelsErrorRef.current = null;
         setChannelsLoadError(customError);
+      }
+      if (toolsResult.status === 'fulfilled') {
+        setPluginTools(toolsResult.value.tools ?? []);
       }
     } finally {
       if (channelsSeq === channelsRequestSeqRef.current) {
@@ -365,8 +439,8 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
   const disabledKeyCount = items.length - enabledKeyCount;
 
   const filteredItems = React.useMemo(
-    () => filterApiKeys(items, search, statusFilter, channelNameById),
-    [channelNameById, items, search, statusFilter],
+    () => filterApiKeys(items, search, statusFilter, channelNameById, toolOptionByName),
+    [channelNameById, items, search, statusFilter, toolOptionByName],
   );
 
   const networkListenAddress = `${
@@ -470,7 +544,14 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     setSecretBusyId(item.id);
     try {
       const secretKey = await revealPluginApiKey(item.id);
-      setRevealState({ secretKey, name: item.name, mode: 'view' });
+      setRevealState({
+        secretKey,
+        name: item.name,
+        mode: 'view',
+        channelScope: resolveEffectiveChannelScope(item),
+        toolScope: resolveEffectiveToolScope(item),
+        allowedToolNames: item.allowedToolNames ?? [],
+      });
     } catch (error) {
       message.error(
         t('plugins.apiKeys.revealFailed', { error: formatPluginError(error) }),
@@ -531,6 +612,9 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
             secretKey: created.secretKey,
             name: created.item.name,
             mode: 'rotated',
+            channelScope: resolveEffectiveChannelScope(created.item),
+            toolScope: resolveEffectiveToolScope(created.item),
+            allowedToolNames: created.item.allowedToolNames ?? [],
           });
           message.success(t('plugins.apiKeys.rotateSuccess'));
         } catch (error) {
@@ -585,39 +669,143 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
     ];
   };
 
-  const renderChannelCell = (item: PluginApiKeyView) => {
-    const labels = resolveApiKeyChannelLabels(item.allowedChannelIds, channelNameById);
-    if (labels.length === 0) {
-      return (
-        <Tooltip title={t('plugins.apiKeys.allChannels')}>
-          <span className={`${styles.channelPill} ${styles.channelPillNeutral}`}>
-            {t('plugins.apiKeys.allChannels')}
-          </span>
-        </Tooltip>
-      );
-    }
-    const visible = labels.slice(0, 2);
-    const extra = labels.length - visible.length;
-    const tooltip = labels
-      .map((label) => (label.missing
-        ? t('plugins.apiKeys.channelUnavailable', { name: label.label })
-        : label.label))
-      .join(' · ');
-    return (
-      <Tooltip title={tooltip}>
-        <span className={styles.channelCellBody}>
-          {visible.map((label) => (
-            <span
-              key={label.id}
-              className={`${styles.channelPill} ${label.missing ? styles.channelPillMissing : ''}`}
-            >
-              {label.label}
+  const renderScopeCell = (item: PluginApiKeyView) => {
+    const channelScope = resolveEffectiveChannelScope(item);
+    const toolScope = resolveEffectiveToolScope(item);
+    const channelLabels = channelScope === 'selected'
+      ? resolveApiKeyChannelLabels(item.allowedChannelIds, channelNameById)
+      : [];
+    const toolLabels = toolScope === 'selected'
+      ? resolveApiKeyToolLabels(item.allowedToolNames ?? [], toolOptionByName)
+      : [];
+
+    const renderRow = (
+      icon: React.ReactNode,
+      scope: PluginApiKeyAccessScope,
+      kind: 'channel' | 'tool',
+    ) => {
+      if (scope === 'all') {
+        return (
+          <span className={styles.scopeRow}>
+            {icon}
+            <span className={styles.scopePill}>
+              {kind === 'channel'
+                ? t('plugins.apiKeys.scope.allModels')
+                : t('plugins.apiKeys.scope.allTools')}
             </span>
-          ))}
-          {extra > 0 ? (
-            <span className={styles.channelMore}>+{extra}</span>
-          ) : null}
+          </span>
+        );
+      }
+      if (scope === 'none') {
+        return (
+          <span className={styles.scopeRow}>
+            {icon}
+            <span className={`${styles.scopePill} ${styles.scopePillEmpty}`}>
+              {kind === 'channel'
+                ? t('plugins.apiKeys.scope.noModels')
+                : t('plugins.apiKeys.scope.noTools')}
+            </span>
+          </span>
+        );
+      }
+      const labels = kind === 'channel' ? channelLabels : toolLabels;
+      if (labels.length === 0) {
+        return (
+          <span className={styles.scopeRow}>
+            {icon}
+            <span className={`${styles.scopePill} ${styles.scopePillEmpty}`}>
+              {t('plugins.apiKeys.scope.unselected')}
+            </span>
+          </span>
+        );
+      }
+      const visible = labels.length <= 2 ? labels : labels.slice(0, 1);
+      const extra = labels.length - visible.length;
+      return (
+        <span className={styles.scopeRow}>
+          {icon}
+          <span className={styles.scopePills}>
+            {visible.map((label) => {
+              const key = 'id' in label ? label.id : label.name;
+              const text = 'id' in label ? label.label : label.name;
+              return (
+                <span
+                  key={key}
+                  className={`${styles.scopePill} ${
+                    label.missing ? styles.scopePillMissing : ''
+                  }`}
+                  title={text}
+                >
+                  {text}
+                </span>
+              );
+            })}
+            {extra > 0 ? <span className={styles.scopeMore}>+{extra}</span> : null}
+          </span>
         </span>
+      );
+    };
+
+    const modelDetail = channelScope === 'all'
+      ? t('plugins.apiKeys.scope.modelsAllTooltip')
+      : channelScope === 'none'
+        ? t('plugins.apiKeys.scope.modelsNoneTooltip')
+        : channelLabels.length === 0
+          ? t('plugins.apiKeys.scope.unselected')
+          : channelLabels
+            .map((label) => (label.missing
+              ? t('plugins.apiKeys.channelUnavailable', { name: label.label })
+              : label.label))
+            .join(' · ');
+
+    const toolDetail = toolScope === 'all'
+      ? t('plugins.apiKeys.scope.toolsAllTooltip')
+      : toolScope === 'none'
+        ? t('plugins.apiKeys.scope.toolsNoneTooltip')
+        : toolLabels.length === 0
+          ? t('plugins.apiKeys.scope.unselected')
+          : toolLabels
+            .map((label) => {
+              if (label.missing) {
+                return t('plugins.apiKeys.editor.toolUnavailable', { name: label.name });
+              }
+              return label.label && label.label !== label.name
+                ? `${label.name} · ${label.label}`
+                : label.name;
+            })
+            .join(' · ');
+
+    return (
+      <Tooltip
+        title={(
+          <div className={styles.scopeTooltip}>
+            <div>
+              <span className={styles.scopeTooltipTitle}>
+                {t('plugins.apiKeys.scope.modelRow')}
+              </span>
+              {modelDetail}
+            </div>
+            <div>
+              <span className={styles.scopeTooltipTitle}>
+                {t('plugins.apiKeys.scope.toolRow')}
+              </span>
+              {toolDetail}
+            </div>
+          </div>
+        )}
+      >
+        <div className={styles.scopeCell}>
+          {renderRow(
+            <Server size={11} aria-hidden="true" className={styles.scopeRowIcon} />,
+            channelScope,
+            'channel',
+          )}
+          {renderRow(
+            <Wrench size={11} aria-hidden="true" className={styles.scopeRowIcon} />,
+            toolScope,
+            'tool',
+          )}
+        </div>
       </Tooltip>
     );
   };
@@ -675,7 +863,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
             </Tooltip>
           </span>
         </div>
-        <div className={styles.channelsCell}>{renderChannelCell(item)}</div>
+        {renderScopeCell(item)}
         <div className={styles.usageCell}>
           <button
             type="button"
@@ -1042,7 +1230,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
             <div className={styles.tableHeader}>
               <span>{t('plugins.apiKeys.table.name')}</span>
               <span>{t('plugins.apiKeys.table.key')}</span>
-              <span>{t('plugins.apiKeys.table.channels')}</span>
+              <span>{t('plugins.apiKeys.table.scope')}</span>
               <span>{t('plugins.apiKeys.table.usage')}</span>
               <span>{t('plugins.apiKeys.table.status')}</span>
               <span>{t('plugins.apiKeys.table.lastUsed')}</span>
@@ -1059,6 +1247,7 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         open={editorOpen}
         apiKey={editorTarget}
         channels={channelOptions}
+        toolOptions={toolOptions}
         onClose={closeEditor}
         onSaved={(result) => {
           replaceItem(result.item);
@@ -1068,6 +1257,9 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
               secretKey: result.secretKey,
               name: result.item.name,
               mode: 'created',
+              channelScope: resolveEffectiveChannelScope(result.item),
+              toolScope: resolveEffectiveToolScope(result.item),
+              allowedToolNames: result.item.allowedToolNames ?? [],
             });
           }
         }}
@@ -1080,6 +1272,9 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         allowRemote={allowRemote}
         lanAddresses={lanAddresses}
         gatewayListenPort={gatewayListenPort}
+        channelScope={revealState?.channelScope}
+        toolScope={revealState?.toolScope}
+        allowedToolNames={revealState?.allowedToolNames}
         onClose={() => setRevealState(null)}
       />
       <ApiKeyUsageModal

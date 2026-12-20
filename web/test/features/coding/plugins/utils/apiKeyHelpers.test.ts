@@ -3,9 +3,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import type { PluginApiKeyView } from '../../../../../services/pluginsApi.ts';
+import type {
+  PluginApiKeyAccessScope,
+  PluginApiKeyView,
+} from '../../../../../services/pluginsApi.ts';
 import {
+  BUILTIN_SEARCH_MCP_TOOLS,
+  applyApiKeyPermissionPreset,
+  detectApiKeyPermissionPreset,
   deriveLanModelRouterEndpoints,
+  derivePluginToolsMcpEndpoint,
   filterApiKeys,
   formatAllowedIpsInput,
   formatCompactTokenCount,
@@ -15,6 +22,10 @@ import {
   parseAllowedIpsInput,
   resolveApiKeyChannelLabels,
   resolveApiKeyLastUsedText,
+  resolveApiKeyToolLabels,
+  resolveEffectiveChannelScope,
+  resolveEffectiveToolScope,
+  type ApiKeyToolOption,
 } from '../../../../../features/coding/plugins/utils/apiKeyHelpers.ts';
 
 function makeKey(overrides: Partial<PluginApiKeyView> & { id: string }): PluginApiKeyView {
@@ -25,7 +36,10 @@ function makeKey(overrides: Partial<PluginApiKeyView> & { id: string }): PluginA
     keyLast4: 'abcd',
     keyPreview: 'sk-atb-••••••••abcd',
     enabled: true,
+    channelScope: 'all',
     allowedChannelIds: [],
+    toolScope: 'all',
+    allowedToolNames: [],
     allowedIps: [],
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z',
@@ -68,6 +82,46 @@ const CHANNEL_NAMES = new Map([
   ['ch-beta', 'Beta 渠道'],
 ]);
 
+const TOOL_KEYS = [
+  makeKey({
+    id: 'key-tools',
+    name: '搜索工具',
+    channelScope: 'none',
+    toolScope: 'selected',
+    allowedToolNames: ['web_search', 'weather-tools_forecast'],
+  }),
+  makeKey({
+    id: 'key-all-tools',
+    name: '全能密钥',
+    channelScope: 'all',
+    toolScope: 'all',
+  }),
+];
+
+const TOOL_OPTIONS = new Map<string, ApiKeyToolOption>([
+  [
+    'web_search',
+    {
+      mcpName: 'web_search',
+      label: '网页搜索',
+      description: 'Search the web through enabled sources',
+      source: 'builtin-search',
+      available: true,
+    },
+  ],
+  [
+    'weather-tools_forecast',
+    {
+      mcpName: 'weather-tools_forecast',
+      label: 'weather-tools_forecast',
+      description: 'Forecast city weather',
+      source: 'plugin',
+      pluginName: 'Weather Kit',
+      available: true,
+    },
+  ],
+]);
+
 test('filterApiKeys narrows by status and searches names, remarks, previews and channels', () => {
   assert.deepEqual(
     filterApiKeys(KEYS, '', 'all').map((item) => item.id),
@@ -101,6 +155,226 @@ test('filterApiKeys narrows by status and searches names, remarks, previews and 
     filterApiKeys(KEYS, '192.168.31.0/24', 'all').map((item) => item.id),
     ['key-1'],
   );
+});
+
+test('filterApiKeys searches allowed MCP tool names, labels, descriptions and plugin names', () => {
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, 'web_search', 'all').map((item) => item.id),
+    ['key-tools'],
+  );
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, 'weather-tools_forecast', 'all').map((item) => item.id),
+    ['key-tools'],
+  );
+  // Tool labels, descriptions and plugin names require the tool option map.
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, '网页搜索', 'all', undefined, TOOL_OPTIONS).map((item) => item.id),
+    ['key-tools'],
+  );
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, 'forecast city', 'all', undefined, TOOL_OPTIONS).map((item) => item.id),
+    ['key-tools'],
+  );
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, 'weather kit', 'all', undefined, TOOL_OPTIONS).map((item) => item.id),
+    ['key-tools'],
+  );
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, 'forecast city', 'all'),
+    [],
+  );
+  // A key with no selected tools still matches its own name only.
+  assert.deepEqual(
+    filterApiKeys(TOOL_KEYS, '全能', 'all').map((item) => item.id),
+    ['key-all-tools'],
+  );
+});
+
+test('resolveEffectiveChannelScope prefers explicit scope and falls back for legacy rows', () => {
+  assert.equal(
+    resolveEffectiveChannelScope({ channelScope: 'none', allowedChannelIds: ['ch-a'] }),
+    'none',
+  );
+  assert.equal(
+    resolveEffectiveChannelScope({ channelScope: 'selected', allowedChannelIds: [] }),
+    'selected',
+  );
+  assert.equal(resolveEffectiveChannelScope({ allowedChannelIds: [] }), 'all');
+  assert.equal(resolveEffectiveChannelScope({ allowedChannelIds: ['ch-a'] }), 'selected');
+  assert.equal(
+    resolveEffectiveChannelScope({
+      channelScope: 'bogus' as PluginApiKeyAccessScope,
+      allowedChannelIds: [],
+    }),
+    'all',
+  );
+});
+
+test('resolveEffectiveToolScope prefers explicit scope and falls back for legacy rows', () => {
+  assert.equal(
+    resolveEffectiveToolScope({ toolScope: 'selected', allowedToolNames: ['web_search'] }),
+    'selected',
+  );
+  assert.equal(
+    resolveEffectiveToolScope({ toolScope: 'none', allowedToolNames: ['web_search'] }),
+    'none',
+  );
+  assert.equal(
+    resolveEffectiveToolScope({ allowedToolNames: ['web_search'], allowedChannelIds: [] }),
+    'selected',
+  );
+  assert.equal(resolveEffectiveToolScope({ allowedChannelIds: [] }), 'all');
+  assert.equal(resolveEffectiveToolScope({ channelScope: 'all' }), 'all');
+  assert.equal(
+    resolveEffectiveToolScope({ channelScope: 'selected', allowedChannelIds: ['ch-a'] }),
+    'none',
+  );
+  assert.equal(resolveEffectiveToolScope({ channelScope: 'none' }), 'none');
+  assert.equal(resolveEffectiveToolScope({ allowedChannelIds: ['ch-a'] }), 'none');
+});
+
+test('detectApiKeyPermissionPreset matches exact preset states only', () => {
+  assert.deepEqual(BUILTIN_SEARCH_MCP_TOOLS, ['web_search', 'web_fetch']);
+  assert.equal(detectApiKeyPermissionPreset('all', [], 'all', []), 'full');
+  assert.equal(detectApiKeyPermissionPreset('all', [], 'none', []), 'channels_only');
+  assert.equal(detectApiKeyPermissionPreset('none', [], 'all', []), 'tools_only');
+  assert.equal(
+    detectApiKeyPermissionPreset('none', [], 'selected', ['web_search', 'web_fetch']),
+    'search_only',
+  );
+  assert.equal(
+    detectApiKeyPermissionPreset('none', [], 'selected', ['web_fetch', 'web_search']),
+    'search_only',
+  );
+  // Duplicates, extra tools or an empty selection are not the built-in pair.
+  assert.equal(
+    detectApiKeyPermissionPreset('none', [], 'selected', ['web_search', 'web_search']),
+    'custom',
+  );
+  assert.equal(
+    detectApiKeyPermissionPreset('none', [], 'selected', ['web_search', 'web_fetch', 'custom_tool']),
+    'custom',
+  );
+  assert.equal(detectApiKeyPermissionPreset('none', [], 'selected', []), 'custom');
+  // Stray allowlist entries break an exact preset match.
+  assert.equal(detectApiKeyPermissionPreset('all', ['ch-alpha'], 'all', []), 'custom');
+  assert.equal(detectApiKeyPermissionPreset('all', [], 'none', ['web_search']), 'custom');
+  assert.equal(
+    detectApiKeyPermissionPreset('none', ['ch-alpha'], 'selected', ['web_search', 'web_fetch']),
+    'custom',
+  );
+  // Restricted selections that match no preset stay custom.
+  assert.equal(detectApiKeyPermissionPreset('selected', ['ch-alpha'], 'none', []), 'custom');
+  assert.equal(
+    detectApiKeyPermissionPreset('selected', ['ch-alpha'], 'selected', ['web_search']),
+    'custom',
+  );
+});
+
+test('applyApiKeyPermissionPreset expands each preset and round-trips detection', () => {
+  assert.deepEqual(applyApiKeyPermissionPreset('search_only'), {
+    channelScope: 'none',
+    allowedChannelIds: [],
+    toolScope: 'selected',
+    allowedToolNames: ['web_search', 'web_fetch'],
+  });
+  assert.deepEqual(applyApiKeyPermissionPreset('full'), {
+    channelScope: 'all',
+    allowedChannelIds: [],
+    toolScope: 'all',
+    allowedToolNames: [],
+  });
+  assert.deepEqual(applyApiKeyPermissionPreset('channels_only'), {
+    channelScope: 'all',
+    allowedChannelIds: [],
+    toolScope: 'none',
+    allowedToolNames: [],
+  });
+  assert.deepEqual(applyApiKeyPermissionPreset('tools_only'), {
+    channelScope: 'none',
+    allowedChannelIds: [],
+    toolScope: 'all',
+    allowedToolNames: [],
+  });
+  for (const preset of ['search_only', 'full', 'channels_only', 'tools_only'] as const) {
+    const state = applyApiKeyPermissionPreset(preset);
+    assert.equal(
+      detectApiKeyPermissionPreset(
+        state.channelScope,
+        state.allowedChannelIds,
+        state.toolScope,
+        state.allowedToolNames,
+      ),
+      preset,
+    );
+  }
+});
+
+test('resolveApiKeyToolLabels resolves known tools and flags removed or unavailable ones', () => {
+  const optionByName = new Map<string, ApiKeyToolOption>([
+    [
+      'web_search',
+      {
+        mcpName: 'web_search',
+        label: '网页搜索',
+        description: '',
+        source: 'builtin-search',
+        available: true,
+      },
+    ],
+    [
+      'gray-tool',
+      {
+        mcpName: 'gray-tool',
+        label: 'gray-tool',
+        description: '',
+        source: 'plugin',
+        pluginName: 'Gray',
+        available: false,
+      },
+    ],
+  ]);
+  assert.deepEqual(resolveApiKeyToolLabels([], optionByName), []);
+  assert.deepEqual(
+    resolveApiKeyToolLabels(
+      ['web_search', ' web_search ', '', 'gray-tool', 'removed_tool'],
+      optionByName,
+    ),
+    [
+      { name: 'web_search', label: '网页搜索', missing: false },
+      { name: 'gray-tool', label: 'gray-tool', missing: true },
+      { name: 'removed_tool', label: 'removed_tool', missing: true },
+    ],
+  );
+});
+
+test('derivePluginToolsMcpEndpoint derives the /mcp/plugins endpoint from settings, port or publicUrl', () => {
+  assert.equal(
+    derivePluginToolsMcpEndpoint('http://127.0.0.1:8765/plugin/model-router/v1', '', 8765),
+    'http://127.0.0.1:8765/mcp/plugins',
+  );
+  // Wildcard binds dial loopback, matching the backend endpoint builder.
+  assert.equal(
+    derivePluginToolsMcpEndpoint('http://0.0.0.0:8787/plugin/model-router/v1', '', 0),
+    'http://127.0.0.1:8787/mcp/plugins',
+  );
+  assert.equal(
+    derivePluginToolsMcpEndpoint('http://[::]:8787/plugin/model-router/v1', null, 0),
+    'http://127.0.0.1:8787/mcp/plugins',
+  );
+  assert.equal(derivePluginToolsMcpEndpoint('', '', 9000), 'http://127.0.0.1:9000/mcp/plugins');
+  // A configured public URL wins and keeps any sub-path prefix.
+  assert.equal(
+    derivePluginToolsMcpEndpoint('http://127.0.0.1:8765/plugin/model-router/v1', 'https://box.example.com/', 8765),
+    'https://box.example.com/mcp/plugins',
+  );
+  assert.equal(
+    derivePluginToolsMcpEndpoint('', 'https://box.example.com/ai-toolbox/', 0),
+    'https://box.example.com/ai-toolbox/mcp/plugins',
+  );
+  assert.equal(derivePluginToolsMcpEndpoint('', '', 0), null);
+  assert.equal(derivePluginToolsMcpEndpoint('not a url', '', 0), null);
+  assert.equal(derivePluginToolsMcpEndpoint(null, null, Number.NaN), null);
 });
 
 test('parseAllowedIpsInput splits on newlines and ASCII/Chinese separators', () => {

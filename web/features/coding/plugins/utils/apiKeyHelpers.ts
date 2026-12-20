@@ -5,10 +5,193 @@
  * it can be unit tested without React, Tauri or the Bun host.
  */
 
-import type { PluginApiKeyView } from '@/services/pluginsApi';
+import type {
+  PluginApiKeyAccessScope,
+  PluginApiKeyView,
+} from '@/services/pluginsApi';
 
 /** Status segmented control value for the API key table. */
 export type ApiKeyStatusFilter = 'all' | 'enabled' | 'disabled';
+
+/** Built-in MCP tools the gateway always exposes for web search / fetch. */
+export const BUILTIN_SEARCH_MCP_TOOLS = ['web_search', 'web_fetch'] as const;
+
+/** One selectable MCP tool in the API key editor and table filters. */
+export interface ApiKeyToolOption {
+  mcpName: string;
+  /** Human-readable title; plugin tools fall back to their `mcpName`. */
+  label: string;
+  description: string;
+  source: 'builtin-search' | 'plugin';
+  pluginName?: string;
+  available: boolean;
+}
+
+/** One resolved allowed-tool label, with its availability flag. */
+export interface ApiKeyToolLabel {
+  name: string;
+  label: string;
+  /** The tool is no longer exposed by the current gateway / plugin list. */
+  missing: boolean;
+}
+
+/** Legacy-safe subset of an API key row used to resolve its access scopes. */
+export interface ApiKeyAccessScopeSource {
+  channelScope?: PluginApiKeyAccessScope;
+  allowedChannelIds?: string[];
+  toolScope?: PluginApiKeyAccessScope;
+  allowedToolNames?: string[];
+}
+
+const isAccessScope = (value: unknown): value is PluginApiKeyAccessScope =>
+  value === 'all' || value === 'selected' || value === 'none';
+
+/**
+ * Resolve the channel access scope, falling back for records created before
+ * `channelScope` existed: an empty allowlist meant every channel.
+ */
+export const resolveEffectiveChannelScope = (
+  item: Pick<ApiKeyAccessScopeSource, 'channelScope' | 'allowedChannelIds'>,
+): PluginApiKeyAccessScope => {
+  if (isAccessScope(item.channelScope)) {
+    return item.channelScope;
+  }
+  const channelIds = item.allowedChannelIds ?? [];
+  return channelIds.length === 0 ? 'all' : 'selected';
+};
+
+/**
+ * Resolve the MCP tool access scope, falling back for legacy records: explicit
+ * tool names mean `selected`; otherwise legacy keys inherited `all` from an
+ * unrestricted channel scope and `none` once channels were restricted.
+ */
+export const resolveEffectiveToolScope = (
+  item: Pick<
+    ApiKeyAccessScopeSource,
+    'channelScope' | 'allowedChannelIds' | 'toolScope' | 'allowedToolNames'
+  >,
+): PluginApiKeyAccessScope => {
+  if (isAccessScope(item.toolScope)) {
+    return item.toolScope;
+  }
+  const toolNames = item.allowedToolNames ?? [];
+  if (toolNames.length > 0) {
+    return 'selected';
+  }
+  return resolveEffectiveChannelScope(item) === 'all' ? 'all' : 'none';
+};
+
+/** Preset ids rendered in the editor's quick permission bar. */
+export type ApiKeyPermissionPreset =
+  | 'search_only'
+  | 'full'
+  | 'channels_only'
+  | 'tools_only';
+
+/** Detection result of the current form state against the presets. */
+export type DetectedApiKeyPermissionPreset = ApiKeyPermissionPreset | 'custom';
+
+/** Canonical scope + allowlist state written by a preset. */
+export interface ApiKeyPermissionPresetState {
+  channelScope: PluginApiKeyAccessScope;
+  allowedChannelIds: string[];
+  toolScope: PluginApiKeyAccessScope;
+  allowedToolNames: string[];
+}
+
+const isBuiltinSearchToolSelection = (toolNames: string[]): boolean => {
+  const unique = new Set(
+    toolNames.map((name) => name.trim()).filter((name) => name.length > 0),
+  );
+  if (unique.size !== BUILTIN_SEARCH_MCP_TOOLS.length) {
+    return false;
+  }
+  return BUILTIN_SEARCH_MCP_TOOLS.every((tool) => unique.has(tool));
+};
+
+/**
+ * Detect whether the form state exactly matches one quick preset. Any stray
+ * allowlist entry outside the preset keeps the state `custom`.
+ */
+export const detectApiKeyPermissionPreset = (
+  channelScope: PluginApiKeyAccessScope,
+  allowedChannelIds: string[],
+  toolScope: PluginApiKeyAccessScope,
+  allowedToolNames: string[],
+): DetectedApiKeyPermissionPreset => {
+  const hasChannelSelection = allowedChannelIds.length > 0;
+  const hasToolSelection = allowedToolNames.length > 0;
+  if (
+    channelScope === 'all'
+    && toolScope === 'all'
+    && !hasChannelSelection
+    && !hasToolSelection
+  ) {
+    return 'full';
+  }
+  if (
+    channelScope === 'all'
+    && toolScope === 'none'
+    && !hasChannelSelection
+    && !hasToolSelection
+  ) {
+    return 'channels_only';
+  }
+  if (
+    channelScope === 'none'
+    && toolScope === 'all'
+    && !hasChannelSelection
+    && !hasToolSelection
+  ) {
+    return 'tools_only';
+  }
+  if (
+    channelScope === 'none'
+    && toolScope === 'selected'
+    && !hasChannelSelection
+    && isBuiltinSearchToolSelection(allowedToolNames)
+  ) {
+    return 'search_only';
+  }
+  return 'custom';
+};
+
+/** Expand a preset into the canonical editor state. */
+export const applyApiKeyPermissionPreset = (
+  preset: ApiKeyPermissionPreset,
+): ApiKeyPermissionPresetState => {
+  switch (preset) {
+    case 'search_only':
+      return {
+        channelScope: 'none',
+        allowedChannelIds: [],
+        toolScope: 'selected',
+        allowedToolNames: [...BUILTIN_SEARCH_MCP_TOOLS],
+      };
+    case 'channels_only':
+      return {
+        channelScope: 'all',
+        allowedChannelIds: [],
+        toolScope: 'none',
+        allowedToolNames: [],
+      };
+    case 'tools_only':
+      return {
+        channelScope: 'none',
+        allowedChannelIds: [],
+        toolScope: 'all',
+        allowedToolNames: [],
+      };
+    case 'full':
+    default:
+      return {
+        channelScope: 'all',
+        allowedChannelIds: [],
+        toolScope: 'all',
+        allowedToolNames: [],
+      };
+  }
+};
 
 /** One resolved allowed-channel label, with its availability flag. */
 export interface ApiKeyChannelLabel {
@@ -19,14 +202,16 @@ export interface ApiKeyChannelLabel {
 }
 
 /**
- * Search by name, remark, masked preview and channel (id or display name),
- * then narrow by the enabled switch.
+ * Search by name, remark, masked preview, channel (id or display name) and MCP
+ * tool (name, label, description or plugin name), then narrow by the enabled
+ * switch.
  */
 export const filterApiKeys = (
   items: PluginApiKeyView[],
   search: string,
   statusFilter: ApiKeyStatusFilter,
   channelNameById?: ReadonlyMap<string, string>,
+  toolOptionByName?: ReadonlyMap<string, ApiKeyToolOption>,
 ): PluginApiKeyView[] => {
   const needle = search.trim().toLowerCase();
   return items.filter((item) => {
@@ -42,6 +227,21 @@ export const filterApiKeys = (
     const channelNames = channelNameById
       ? item.allowedChannelIds.map((id) => channelNameById.get(id) ?? '')
       : [];
+    const allowedToolNames = item.allowedToolNames ?? [];
+    const toolTerms = toolOptionByName
+      ? allowedToolNames.flatMap((name) => {
+        const option = toolOptionByName.get(name);
+        if (!option) {
+          return [name];
+        }
+        return [
+          name,
+          option.label,
+          option.description,
+          option.pluginName ?? '',
+        ];
+      })
+      : allowedToolNames;
     const haystack = [
       item.name,
       item.remark,
@@ -50,6 +250,8 @@ export const filterApiKeys = (
       item.keyLast4,
       ...item.allowedChannelIds,
       ...channelNames,
+      ...allowedToolNames,
+      ...toolTerms,
       ...item.allowedIps,
     ].join(' ').toLowerCase();
     return haystack.includes(needle);
@@ -118,6 +320,53 @@ export const deriveLanModelRouterEndpoints = (
     });
   }
   return endpoints;
+};
+
+const normalizePublicBaseUrl = (publicUrl?: string | null): string =>
+  (publicUrl ?? '').trim().replace(/\/+$/, '');
+
+const resolveDialableOrigin = (endpointUrl: string | null | undefined): string => {
+  const trimmed = (endpointUrl ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    const rawHost = parsed.hostname;
+    const host = rawHost === '0.0.0.0' || rawHost === '[::]' || rawHost === '::'
+      ? '127.0.0.1'
+      : rawHost;
+    return `${parsed.protocol}//${host}${parsed.port ? `:${parsed.port}` : ''}`;
+  } catch {
+    return '';
+  }
+};
+
+/**
+ * Derive the `/mcp/plugins` endpoint clients should call. A configured public
+ * URL (headless / reverse-proxy deployments) wins; otherwise use the gateway
+ * origin behind the model router endpoint, then the gateway listen port.
+ */
+export const derivePluginToolsMcpEndpoint = (
+  modelRouterEndpointUrl: string | null | undefined,
+  publicUrl: string | null | undefined,
+  listenPort: number,
+): string | null => {
+  const publicBase = normalizePublicBaseUrl(publicUrl);
+  if (publicBase) {
+    return `${publicBase}/mcp/plugins`;
+  }
+  const origin = resolveDialableOrigin(modelRouterEndpointUrl);
+  if (origin) {
+    return `${origin}/mcp/plugins`;
+  }
+  if (Number.isFinite(listenPort) && listenPort > 0) {
+    return `http://127.0.0.1:${listenPort}/mcp/plugins`;
+  }
+  return null;
 };
 
 const trimTrailingZero = (value: string): string => value.replace(/\.0$/, '');
@@ -190,6 +439,34 @@ export const resolveApiKeyChannelLabels = (
     labels.push(name
       ? { id, label: name, missing: false }
       : { id, label: id, missing: true });
+  }
+  return labels;
+};
+
+/**
+ * Resolve allowed MCP tool names to display labels. Unknown or unavailable
+ * tools keep their original name and are flagged missing so old keys stay
+ * readable and the UI can offer removing them.
+ */
+export const resolveApiKeyToolLabels = (
+  allowedToolNames: string[],
+  toolOptionByName: ReadonlyMap<string, ApiKeyToolOption>,
+): ApiKeyToolLabel[] => {
+  const seen = new Set<string>();
+  const labels: ApiKeyToolLabel[] = [];
+  for (const rawName of allowedToolNames) {
+    const name = rawName.trim();
+    if (!name || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    const option = toolOptionByName.get(name);
+    if (!option) {
+      labels.push({ name, label: name, missing: true });
+      continue;
+    }
+    const label = option.label?.trim() || option.mcpName || name;
+    labels.push({ name, label, missing: option.available === false });
   }
   return labels;
 };

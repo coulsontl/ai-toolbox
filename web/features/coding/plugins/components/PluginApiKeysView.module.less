@@ -545,7 +545,7 @@
     color: var(--pl-text-muted);
   }
 
-  .channelPill {
+  .scopePill {
     border-color: var(--pl-divider);
     color: var(--pl-text-muted);
   }
@@ -554,13 +554,13 @@
 .tableHeader,
 .tableRow {
   display: grid;
-  /* Seven columns fit a 1200px window (about 946px of table width) without
-     horizontal scrolling; the actions column stays visible when they do not. */
-  min-width: 860px;
+  /* Seven columns fit a 1200px window without horizontal scrolling; the
+     actions column stays visible when they do not. */
+  min-width: 880px;
   grid-template-columns:
     minmax(118px, 1.2fr)
     minmax(180px, 1.5fr)
-    minmax(100px, 1fr)
+    minmax(140px, 1.25fr)
     minmax(100px, 1fr)
     100px
     minmax(92px, 0.8fr)
@@ -684,13 +684,28 @@
   align-items: center;
 }
 
-.channelsCell {
+.scopeCell {
   display: flex;
   min-width: 0;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
 }
 
-.channelCellBody {
+.scopeRow {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+}
+
+.scopeRowIcon {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+}
+
+.scopePills {
   display: inline-flex;
   min-width: 0;
   align-items: center;
@@ -698,7 +713,7 @@
   gap: 4px;
 }
 
-.channelPill {
+.scopePill {
   display: inline-flex;
   max-width: 118px;
   height: 20px;
@@ -709,26 +724,41 @@
   border-radius: 999px;
   background: var(--pl-surface-raised);
   color: var(--pl-text-secondary);
-  font-size: 10.5px;
+  font-size: 10px;
   line-height: 1;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.channelPillNeutral {
+.scopePillEmpty {
+  border-style: dashed;
+  background: transparent;
   color: var(--pl-text-muted);
 }
 
-.channelPillMissing {
+.scopePillMissing {
   border-style: dashed;
   color: var(--pl-text-muted);
 }
 
-.channelMore {
+.scopeMore {
   color: var(--pl-text-muted);
-  font-size: 10.5px;
+  font-size: 10px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.scopeTooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.scopeTooltipTitle {
+  margin-right: 4px;
+  font-weight: 600;
 }
 
 .usageCell {
