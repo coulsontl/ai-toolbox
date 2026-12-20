@@ -259,7 +259,13 @@ pub async fn open_page(
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("'{}' has no usable file name", entry.display()))?;
     let url = page_session_url(manager.page_server(), &token, entry_name).await?;
+    #[cfg(feature = "desktop")]
     let service_url = service_port.map(|port| format!("http://127.0.0.1:{port}"));
+    // Headless/Docker: the browser's 127.0.0.1 is not the container. Point the
+    // page at the token-scoped reverse proxy on the single-port server
+    // (Magpie's `magpie web` does the same with a relative `_magpie/service/`).
+    #[cfg(not(feature = "desktop"))]
+    let service_url = service_port.map(|_| super::page_server::PAGE_SERVICE_PATH.to_string());
 
     Ok(PluginPageSession {
         plugin_id: plugin_id.to_string(),
@@ -1888,9 +1894,15 @@ mod tests {
         assert!(session.url.starts_with("/_plugin/"));
         assert!(session.url.contains("/_plugin/"));
         assert!(session.url.ends_with("/index.html"));
+        #[cfg(feature = "desktop")]
         assert_eq!(
             session.service_url.as_deref(),
             Some("http://127.0.0.1:4000")
+        );
+        #[cfg(not(feature = "desktop"))]
+        assert_eq!(
+            session.service_url.as_deref(),
+            Some(crate::plugins::page_server::PAGE_SERVICE_PATH)
         );
         assert_eq!(session.permissions, vec!["usage:summary"]);
         assert!(session.keep_alive);

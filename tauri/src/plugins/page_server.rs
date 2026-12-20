@@ -30,6 +30,13 @@ use super::store;
 pub const PAGE_BRIDGE_PATH: &str = "_magpie/bridge.js";
 /// The bridge embedded into the binary and served beside every page.
 pub const PAGE_BRIDGE_JS: &str = include_str!("page_bridge.js");
+/// Where a page's local service (`magpie.page.service`) lives under the
+/// page's token, relative to the page root:
+/// `/_plugin/<token>/_magpie/service/...`. Mirrors Magpie's
+/// `pageservice.go` `pageServicePath`: headless builds point the page's
+/// bridge here so the single-port server reverse-proxies the loopback
+/// service, since a browser's `127.0.0.1` is not the Docker container.
+pub const PAGE_SERVICE_PATH: &str = "_magpie/service/";
 
 const PAGE_PREFIX: &str = "/_plugin/";
 const TOKEN_LENGTH: usize = 32;
@@ -295,6 +302,17 @@ impl PluginPageServer {
         self.state.lock().unwrap().routes.get(token).cloned()
     }
 
+    /// The declared service port of a page's token, when the token is 32
+    /// hex characters and currently registered. The headless service proxy
+    /// uses this to reach the loopback service a page's `magpie.service`
+    /// points at; unknown or revoked tokens have no port.
+    pub fn resolve_service_port(&self, token: &str) -> Option<u16> {
+        if token.len() != TOKEN_LENGTH || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.route(token).and_then(|route| route.service_port)
+    }
+
     /// The exact origin a page is served from. WKWebView treats a sandboxed
     /// page as an opaque origin, where `'self'` matches nothing; the CSP has
     /// to name this prefix explicitly or the page's own scripts are blocked.
@@ -361,6 +379,12 @@ impl PluginPageServer {
         let Some(relative) = percent_decode(relative) else {
             return PageServerHttpResponse::text(400, "Bad Request");
         };
+        // The service's paths belong to the reverse proxy, never to the
+        // page's files: a request that reaches the static handler is a 404
+        // (Magpie pluginpage.go:386-394).
+        if relative == "_magpie/service" || relative.starts_with(PAGE_SERVICE_PATH) {
+            return PageServerHttpResponse::text(404, "Not Found");
+        }
         if relative.contains('\0') || relative.contains('\\') {
             return PageServerHttpResponse::text(403, "Forbidden");
         }
@@ -414,13 +438,18 @@ impl PluginPageServer {
             Err(_) => return PageServerHttpResponse::text(404, "Not Found"),
         };
         let csp = if is_html(&canonical) {
-            let origin = external_origin
+            let external_origin = external_origin
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.is_empty());
+            let origin = external_origin
                 .map(|value| format!("{}/_plugin/{token}/", value.trim_end_matches('/')))
                 .or_else(|| self.origin_prefix(token))
                 .unwrap_or_default();
-            Some(html_csp(route.service_port, &origin))
+            Some(html_csp(
+                route.service_port,
+                &origin,
+                external_origin.is_some(),
+            ))
         } else if is_svg(&canonical) {
             Some(SVG_CSP.to_string())
         } else {
@@ -480,7 +509,7 @@ impl PageServerHttpResponse {
 
     fn to_bytes(&self, head_only: bool) -> Vec<u8> {
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n",
             self.status,
             self.reason,
             self.content_type,
@@ -606,23 +635,55 @@ fn html_csp_frame_ancestors(origin: &str) -> String {
 /// files, no network at all unless the page declares a local service, and no
 /// framing, form posts, plugins or workers beyond the host window.
 ///
-/// `origin` is the exact `http://<address>/_plugin/<token>/` prefix. It is
-/// listed beside `'self'` because a WKWebView sandbox gives the page an opaque
-/// origin, and then `'self'` matches none of its own resources.
-fn html_csp(service_port: Option<u16>, origin: &str) -> String {
+/// `origin` is the exact `http://<address>/_plugin/<token>/` prefix (desktop)
+/// or `https?://<host>/_plugin/<token>/` (headless). It is listed beside
+/// `'self'` because a WKWebView sandbox gives the page an opaque origin, and
+/// then `'self'` matches none of its own resources.
+///
+/// A page with a local service may connect to it: in desktop mode the service
+/// is on this computer's loopback, so `http://127.0.0.1:<port>` is named; in
+/// headless mode (`external == true`) `127.0.0.1` is the browser's computer,
+/// not the server, so the page reaches its service through this server's own
+/// token-scoped reverse proxy (`{origin}_magpie/service/`), with the matching
+/// `ws://` / `wss://` source for WebSocket fetches.
+fn html_csp(service_port: Option<u16>, origin: &str, external: bool) -> String {
+    let trimmed_origin = origin.trim();
     let connect_src = match service_port {
-        Some(port) => format!("connect-src http://127.0.0.1:{port} ws://127.0.0.1:{port}"),
+        Some(port) if !external => {
+            format!("connect-src http://127.0.0.1:{port} ws://127.0.0.1:{port}")
+        }
+        Some(_) if trimmed_origin.is_empty() => "connect-src 'none'".to_string(),
+        Some(_) => {
+            let service_root = format!("{trimmed_origin}{PAGE_SERVICE_PATH}");
+            match websocket_origin_prefix(trimmed_origin) {
+                Some(websocket_origin) => format!(
+                    "connect-src {service_root} {websocket_origin}{PAGE_SERVICE_PATH}"
+                ),
+                None => format!("connect-src {service_root}"),
+            }
+        }
         None => "connect-src 'none'".to_string(),
     };
     let frame_ancestors = html_csp_frame_ancestors(origin);
-    let origin = if origin.trim().is_empty() {
+    let origin = if trimmed_origin.is_empty() {
         String::new()
     } else {
-        format!(" {}", origin.trim())
+        format!(" {trimmed_origin}")
     };
     format!(
         "sandbox allow-scripts; default-src 'self'{origin}; script-src 'self' 'unsafe-inline'{origin}; style-src 'self' 'unsafe-inline'{origin}; img-src 'self' data: blob:{origin}; font-src 'self' data:{origin}; media-src 'self'{origin}; {connect_src}; frame-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {frame_ancestors}"
     )
+}
+
+/// The WebSocket scheme matching a page's `http(s)://` origin prefix.
+fn websocket_origin_prefix(origin: &str) -> Option<String> {
+    if let Some(rest) = origin.strip_prefix("https://") {
+        Some(format!("wss://{rest}"))
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        Some(format!("ws://{rest}"))
+    } else {
+        None
+    }
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -733,6 +794,7 @@ mod tests {
             html.headers
         );
         assert!(html.headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(html.headers.contains("Referrer-Policy: no-referrer"));
         assert!(html.headers.contains("Cache-Control: no-store"));
         assert!(html.body.contains("<h1>page</h1>"));
 
@@ -769,7 +831,7 @@ mod tests {
     #[test]
     fn html_csp_completes_magpie_directives_without_loosening_connect_or_sandbox() {
         let origin = "http://127.0.0.1:3456/_plugin/abc/";
-        let plain = html_csp(None, origin);
+        let plain = html_csp(None, origin, false);
         let directives: Vec<&str> = plain.split("; ").collect();
         assert_eq!(directives[0], "sandbox allow-scripts");
         assert!(plain.contains("connect-src 'none'"));
@@ -810,7 +872,7 @@ mod tests {
         assert_eq!(plain.matches("sandbox").count(), 1, "{plain}");
         assert!(!plain.contains("connect-src http://127.0.0.1:3477"), "{plain}");
 
-        let service = html_csp(Some(3477), origin);
+        let service = html_csp(Some(3477), origin, false);
         assert!(service.contains(
             "connect-src http://127.0.0.1:3477 ws://127.0.0.1:3477; frame-src 'none'"
         ));
@@ -837,7 +899,7 @@ mod tests {
 
         // A headless deployment behind an external origin stays free of the
         // loopback dev-server sources; `'self'` covers its own framing.
-        let external = html_csp(None, "https://toolbox.example.com/_plugin/token/");
+        let external = html_csp(None, "https://toolbox.example.com/_plugin/token/", false);
         assert!(!external.contains("127.0.0.1"), "{external}");
         assert!(!external.contains("localhost:5173"), "{external}");
         assert!(
@@ -848,6 +910,40 @@ mod tests {
             external.contains("media-src 'self' https://toolbox.example.com/_plugin/token/"),
             "{external}"
         );
+
+        // In headless mode a service-capable page reaches its service through
+        // this server's own origin (the token-scoped reverse proxy), never
+        // through loopback: in a container 127.0.0.1 is the browser's machine.
+        let headless_service = html_csp(
+            Some(3477),
+            "https://toolbox.example.com/_plugin/token/",
+            true,
+        );
+        let connect = headless_service
+            .split("; ")
+            .find(|directive| directive.starts_with("connect-src "))
+            .unwrap();
+        assert_eq!(
+            connect,
+            "connect-src https://toolbox.example.com/_plugin/token/_magpie/service/ wss://toolbox.example.com/_plugin/token/_magpie/service/"
+        );
+        assert!(!headless_service.contains("127.0.0.1:3477"), "{headless_service}");
+
+        let headless_http = html_csp(Some(3477), "http://panel.example.com:8443/_plugin/token/", true);
+        let connect = headless_http
+            .split("; ")
+            .find(|directive| directive.starts_with("connect-src "))
+            .unwrap();
+        assert_eq!(
+            connect,
+            "connect-src http://panel.example.com:8443/_plugin/token/_magpie/service/ ws://panel.example.com:8443/_plugin/token/_magpie/service/"
+        );
+
+        // Headless with no usable origin cannot name the proxy root: nothing
+        // is allowed rather than falling back to loopback.
+        let headless_no_origin = html_csp(Some(3477), "", true);
+        assert!(headless_no_origin.contains("connect-src 'none'"), "{headless_no_origin}");
+        assert!(!headless_no_origin.contains("127.0.0.1:3477"), "{headless_no_origin}");
     }
 
     #[tokio::test]
@@ -873,6 +969,77 @@ mod tests {
             "{csp}"
         );
         assert!(!csp.contains("127.0.0.1"), "{csp}");
+    }
+
+    #[tokio::test]
+    async fn headless_service_page_policy_points_at_the_token_proxy() {
+        let (_root, entry) = page_fixture();
+        let server = Arc::new(PluginPageServer::new());
+        let token = server
+            .register_page("plugin-a", "default", &entry, Some(3477))
+            .unwrap();
+        let response = server
+            .handle_http_request(
+                "GET",
+                &format!("/_plugin/{token}/index.html"),
+                Some("https://toolbox.example.com/"),
+            )
+            .await;
+        assert_eq!(response.status, 200);
+        let csp = response.csp.expect("HTML page must carry a CSP");
+        let service_root = format!("https://toolbox.example.com/_plugin/{token}/_magpie/service/");
+        let websocket_root = format!("wss://toolbox.example.com/_plugin/{token}/_magpie/service/");
+        assert!(
+            csp.contains(&format!("connect-src {service_root} {websocket_root}")),
+            "{csp}"
+        );
+        assert!(!csp.contains("127.0.0.1:3477"), "{csp}");
+    }
+
+    #[tokio::test]
+    async fn service_paths_are_never_served_as_page_files() {
+        let (_root, entry) = page_fixture();
+        // Even a file that happens to live under `_magpie/service/` in the
+        // page folder must never be served.
+        let nested = entry.parent().unwrap().join("_magpie/service");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("leak.txt"), "must not be served").unwrap();
+
+        let server = Arc::new(PluginPageServer::new());
+        let token = server
+            .register_page("plugin-a", "default", &entry, Some(3477))
+            .unwrap();
+        for path in [
+            format!("/_plugin/{token}/_magpie/service"),
+            format!("/_plugin/{token}/_magpie/service/"),
+            format!("/_plugin/{token}/_magpie/service/leak.txt"),
+        ] {
+            let response = server
+                .handle_http_request("GET", &path, Some("https://toolbox.example.com/"))
+                .await;
+            assert_eq!(response.status, 404, "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_service_port_requires_a_registered_hex_token() {
+        let (_root, entry) = page_fixture();
+        let server = PluginPageServer::new();
+        let token = server
+            .register_page("plugin-a", "default", &entry, Some(3477))
+            .unwrap();
+        assert_eq!(server.resolve_service_port(&token), Some(3477));
+        assert_eq!(
+            server.resolve_service_port("00000000000000000000000000000000"),
+            None
+        );
+        assert_eq!(server.resolve_service_port("abcd"), None);
+        assert_eq!(server.resolve_service_port(&"z".repeat(32)), None);
+
+        let no_service = server
+            .register_page("plugin-a", "other", &entry, None)
+            .unwrap();
+        assert_eq!(server.resolve_service_port(&no_service), None);
     }
 
     #[tokio::test]

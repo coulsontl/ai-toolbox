@@ -7,11 +7,14 @@ import {
   describePluginPageBridgeError,
   isEarlyServiceHelloMessage,
   isPluginPageExtensionTaskBridgeAllowed,
+  isProxiedPluginServiceUrl,
   MAX_PLUGIN_PAGE_COPY_BYTES,
   readPluginPageBusySignal,
   resolvePluginPageLoadDecision,
+  resolvePluginPageServiceTarget,
   resolveTrustedServiceOrigin,
   shouldAcceptPluginPageBridgeMessage,
+  shouldKeepHandshakeOnServiceLoad,
   validatePluginPageCopyText,
 } from '../../../../../features/coding/plugins/utils/pluginPageBridgeGuard.ts';
 
@@ -20,6 +23,9 @@ const SERVICE_ORIGIN = 'http://127.0.0.1:3488';
 const HOST_ORIGIN = 'http://tauri.localhost';
 const OPAQUE_ORIGIN = 'null';
 const BRIDGE_NONCE = 'frame-secret';
+const PROXIED_SERVICE_URL = '_magpie/service/';
+const PROXIED_SERVICE_PATH = '/_plugin/0123456789abcdef0123456789abcdef/_magpie/service/';
+const HEADLESS_HOST_ORIGIN = 'http://panel.example.com:37123';
 
 test('static page: only the first load stays on the trusted entry', () => {
   assert.equal(
@@ -168,6 +174,202 @@ test('service mode: an unresolved service origin trusts nothing', () => {
 test('service mode: extension task bridge is disabled', () => {
   assert.equal(isPluginPageExtensionTaskBridgeAllowed(false), true);
   assert.equal(isPluginPageExtensionTaskBridgeAllowed(true), false);
+});
+
+test('proxied service urls: relative and token-scoped paths resolve to an opaque target', () => {
+  const proxiedTarget = {
+    kind: 'proxied',
+    eventOrigin: OPAQUE_ORIGIN,
+    targetOrigin: '*',
+    allowSameOrigin: false,
+  };
+  const uppercaseHexPath = '/_plugin/0123456789ABCDEF0123456789ABCDEF/_magpie/service/';
+
+  assert.equal(isProxiedPluginServiceUrl(PROXIED_SERVICE_URL), true);
+  assert.equal(isProxiedPluginServiceUrl(PROXIED_SERVICE_PATH), true);
+  assert.equal(isProxiedPluginServiceUrl(uppercaseHexPath), true);
+  assert.deepEqual(resolvePluginPageServiceTarget(PROXIED_SERVICE_URL, HEADLESS_HOST_ORIGIN), proxiedTarget);
+  assert.deepEqual(resolvePluginPageServiceTarget(PROXIED_SERVICE_PATH, HOST_ORIGIN), proxiedTarget);
+  assert.deepEqual(resolvePluginPageServiceTarget(uppercaseHexPath, HEADLESS_HOST_ORIGIN), proxiedTarget);
+});
+
+test('proxied service urls: malformed, absolute and same-origin urls are rejected', () => {
+  for (const invalid of [
+    '../_magpie/service/',
+    '_magpie/service',
+    'https://evil.example/_magpie/service/',
+    `${HEADLESS_HOST_ORIGIN}/_magpie/service/`,
+    '/_plugin/short/_magpie/service/',
+    '/_plugin/0123456789abcdef0123456789abcdef/_magpie/service',
+    '/_plugin/0123456789abcdef0123456789abcdef/_magpie/other/',
+    '/_plugin/gggggggggggggggggggggggggggggggg/_magpie/service/',
+    '',
+    null,
+  ]) {
+    assert.equal(isProxiedPluginServiceUrl(invalid), false, `${String(invalid)} must not be proxied`);
+    assert.equal(
+      resolvePluginPageServiceTarget(invalid, HEADLESS_HOST_ORIGIN),
+      null,
+      `${String(invalid)} must not resolve`,
+    );
+  }
+  // A full URL is not the relative proxied service, and a same-origin URL is
+  // never a trusted loopback service.
+  assert.equal(resolvePluginPageServiceTarget(`${SERVICE_ORIGIN}/_magpie/service/`, SERVICE_ORIGIN), null);
+  assert.equal(resolvePluginPageServiceTarget(SERVICE_URL, SERVICE_ORIGIN), null);
+  assert.equal(resolvePluginPageServiceTarget('https://evil.example', HOST_ORIGIN), null);
+});
+
+test('loopback service urls keep their real origin and allow same-origin', () => {
+  assert.deepEqual(resolvePluginPageServiceTarget(SERVICE_URL, HOST_ORIGIN), {
+    kind: 'loopback',
+    eventOrigin: SERVICE_ORIGIN,
+    targetOrigin: SERVICE_ORIGIN,
+    allowSameOrigin: true,
+  });
+  assert.deepEqual(resolvePluginPageServiceTarget('http://localhost:3488', HOST_ORIGIN), {
+    kind: 'loopback',
+    eventOrigin: 'http://localhost:3488',
+    targetOrigin: 'http://localhost:3488',
+    allowSameOrigin: true,
+  });
+});
+
+test('untrusted service urls cannot turn later loads into service loads', () => {
+  assert.equal(
+    resolvePluginPageLoadDecision({
+      serviceUrl: 'https://evil.example',
+      loadCount: 2,
+      hasTrustedService: false,
+    }),
+    'blocked',
+  );
+  assert.equal(
+    resolvePluginPageLoadDecision({
+      serviceUrl: SERVICE_URL,
+      loadCount: 2,
+      hasTrustedService: false,
+    }),
+    'blocked',
+  );
+  assert.equal(
+    resolvePluginPageLoadDecision({
+      serviceUrl: null,
+      loadCount: 2,
+      hasTrustedService: true,
+    }),
+    'blocked',
+  );
+  assert.equal(
+    resolvePluginPageLoadDecision({
+      serviceUrl: SERVICE_URL,
+      loadCount: 2,
+      hasTrustedService: true,
+    }),
+    'service',
+  );
+  assert.equal(
+    resolvePluginPageLoadDecision({
+      serviceUrl: PROXIED_SERVICE_URL,
+      loadCount: 2,
+      hasTrustedService: true,
+    }),
+    'service',
+  );
+});
+
+test('proxied service page: the entry still must echo the nonce', () => {
+  const guard = (messageNonce: unknown) =>
+    shouldAcceptPluginPageBridgeMessage({
+      serviceUrl: PROXIED_SERVICE_URL,
+      expectedServiceOrigin: OPAQUE_ORIGIN,
+      serviceMode: 'proxied',
+      eventOrigin: OPAQUE_ORIGIN,
+      inServiceMode: false,
+      bridgeNonce: BRIDGE_NONCE,
+      messageNonce,
+    });
+
+  assert.equal(guard(undefined), false);
+  assert.equal(guard('forged-nonce'), false);
+  assert.equal(guard(BRIDGE_NONCE), true);
+});
+
+test('proxied service mode: accepts only opaque-origin messages', () => {
+  const guard = (eventOrigin: string, messageNonce: unknown) =>
+    shouldAcceptPluginPageBridgeMessage({
+      serviceUrl: PROXIED_SERVICE_URL,
+      expectedServiceOrigin: OPAQUE_ORIGIN,
+      serviceMode: 'proxied',
+      eventOrigin,
+      inServiceMode: true,
+      bridgeNonce: BRIDGE_NONCE,
+      messageNonce,
+    });
+
+  assert.equal(guard(OPAQUE_ORIGIN, undefined), true);
+  assert.equal(guard(OPAQUE_ORIGIN, null), true);
+  assert.equal(guard(OPAQUE_ORIGIN, BRIDGE_NONCE), true);
+  assert.equal(guard(OPAQUE_ORIGIN, ''), false);
+  assert.equal(guard(OPAQUE_ORIGIN, 'forged-nonce'), false);
+  for (const eventOrigin of [HEADLESS_HOST_ORIGIN, SERVICE_ORIGIN, 'https://evil.example']) {
+    assert.equal(guard(eventOrigin, undefined), false, `${eventOrigin} must not send a nonce-less message`);
+    assert.equal(guard(eventOrigin, BRIDGE_NONCE), false, `${eventOrigin} must not send a nonce either`);
+  }
+  // A misconfigured proxied guard never falls back to trusting a real origin.
+  assert.equal(
+    shouldAcceptPluginPageBridgeMessage({
+      serviceUrl: PROXIED_SERVICE_URL,
+      expectedServiceOrigin: HEADLESS_HOST_ORIGIN,
+      serviceMode: 'proxied',
+      eventOrigin: HEADLESS_HOST_ORIGIN,
+      inServiceMode: true,
+      bridgeNonce: BRIDGE_NONCE,
+      messageNonce: undefined,
+    }),
+    false,
+  );
+});
+
+test('early service hello: proxied mode only trusts the opaque service document', () => {
+  const base = {
+    serviceUrl: PROXIED_SERVICE_URL,
+    expectedServiceOrigin: OPAQUE_ORIGIN,
+    serviceMode: 'proxied' as const,
+    eventOrigin: OPAQUE_ORIGIN,
+    entryHandshaken: true,
+    inServiceMode: false,
+    bridgeNonce: BRIDGE_NONCE,
+    method: 'hello',
+    messageNonce: undefined as unknown,
+  };
+
+  assert.equal(isEarlyServiceHelloMessage(base), true);
+  assert.equal(isEarlyServiceHelloMessage({ ...base, messageNonce: null }), true);
+  assert.equal(isEarlyServiceHelloMessage({ ...base, eventOrigin: HEADLESS_HOST_ORIGIN }), false);
+  assert.equal(isEarlyServiceHelloMessage({ ...base, eventOrigin: SERVICE_ORIGIN }), false);
+  assert.equal(isEarlyServiceHelloMessage({ ...base, eventOrigin: 'https://evil.example' }), false);
+  assert.equal(isEarlyServiceHelloMessage({ ...base, messageNonce: 'forged-nonce' }), false);
+  assert.equal(isEarlyServiceHelloMessage({ ...base, entryHandshaken: false }), false);
+});
+
+test('service load keeps the entry handshake only when the entry handshook and the service is trusted', () => {
+  assert.equal(
+    shouldKeepHandshakeOnServiceLoad({ entryHandshaken: true, hasTrustedService: true }),
+    true,
+  );
+  assert.equal(
+    shouldKeepHandshakeOnServiceLoad({ entryHandshaken: false, hasTrustedService: true }),
+    false,
+  );
+  assert.equal(
+    shouldKeepHandshakeOnServiceLoad({ entryHandshaken: true, hasTrustedService: false }),
+    false,
+  );
+  assert.equal(
+    shouldKeepHandshakeOnServiceLoad({ entryHandshaken: false, hasTrustedService: false }),
+    false,
+  );
 });
 
 test('trusted service origin: loopback http(s) urls resolve to their origin', () => {

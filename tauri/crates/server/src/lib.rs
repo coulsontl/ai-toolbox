@@ -9,6 +9,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod gateway_proxy;
 pub mod http;
+pub mod plugin_service_proxy;
 pub mod rpc_http;
 pub mod state;
 pub mod static_files;

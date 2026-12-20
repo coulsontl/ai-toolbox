@@ -37,7 +37,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/_rpc/download", get(rpc_http::download))
         .route("/_rpc/asset", get(rpc_http::asset))
         .route("/api/oauth/complete-url", post(oauth_complete_url))
-        .route("/_plugin/{*rest}", get(plugin_page).head(plugin_page))
         .route("/api/panel/change-password", post(change_password))
         .layer(DefaultBodyLimit::max(rpc_http::MAX_UPLOAD_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -52,6 +51,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/panel/login", post(panel_login))
         .route("/api/panel/refresh", post(panel_refresh))
         .route("/api/panel/logout", post(panel_logout))
+        // Plugin pages are not behind panel auth: a page's sandboxed iframe
+        // (`sandbox="allow-scripts"`) has an opaque origin and sends no
+        // cookie, so a SameSite=Lax panel cookie never reaches it. The 128-bit
+        // HMAC page token — minted only for a signed-in
+        // `/_rpc/invoke/plugins_open_page` caller — is the credential, and an
+        // invalid or revoked token is a 404 (Magpie web.go:303-308: a
+        // sandboxed frame's requests carry no cookie, and its token is the
+        // key). Every method is routed because a page's service under
+        // `_magpie/service/` reverse-proxies arbitrary verbs and WebSocket
+        // upgrades.
+        .route("/_plugin/{*rest}", axum::routing::any(plugin_page))
         .merge(protected)
         .fallback(fallback_handler)
         .layer(middleware::from_fn_with_state(
@@ -507,10 +517,26 @@ async fn oauth_complete_url(
 async fn plugin_page(
     State(state): State<AppState>,
     Extension(request_context): Extension<ClientRequestContext>,
-    OriginalUri(original_uri): OriginalUri,
-    headers: HeaderMap,
-    method: Method,
+    request: Request<Body>,
 ) -> Response {
+    let original_uri = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|OriginalUri(uri)| uri.clone())
+        .unwrap_or_else(|| request.uri().clone());
+
+    // The page's local service (`_magpie/service/...`) is reverse-proxied to
+    // the plugin's loopback port; everything else is the page's static files.
+    if let Some((token, raw_subpath)) = plugin_service_subpath(original_uri.path()) {
+        return crate::plugin_service_proxy::proxy_service_request(
+            state,
+            request,
+            token,
+            raw_subpath,
+        )
+        .await;
+    }
+
     let Some(plugin_manager) = state.app.try_state::<PluginManagerState>() else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -522,6 +548,8 @@ async fn plugin_page(
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| original_uri.path().to_string());
+    let headers = request.headers().clone();
+    let method = request.method().clone();
     let external_origin = plugin_page_external_origin(&state, &headers, &request_context);
     let page_response = plugin_manager
         .page_server()
@@ -535,6 +563,8 @@ async fn plugin_page(
         .header(CONTENT_TYPE, page_response.content_type)
         .header(CONTENT_LENGTH, content_length.to_string())
         .header("X-Content-Type-Options", "nosniff")
+        // The URL holds the page's token: never send it as a Referer.
+        .header("Referrer-Policy", "no-referrer")
         .header(CACHE_CONTROL, "no-store");
     if let Some(csp) = page_response.csp {
         builder = builder.header("Content-Security-Policy", csp);
@@ -550,6 +580,20 @@ async fn plugin_page(
     builder
         .body(Body::from(body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Split a path that addresses a page's local service:
+/// `/_plugin/<token>/_magpie/service` or
+/// `/_plugin/<token>/_magpie/service/...` yields `(token, raw_subpath)` with
+/// `raw_subpath` still percent-encoded and empty at the service root.
+fn plugin_service_subpath(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/_plugin/")?;
+    let (token, tail) = rest.split_once('/')?;
+    if tail == "_magpie/service" {
+        return Some((token, ""));
+    }
+    tail.strip_prefix("_magpie/service/")
+        .map(|raw_subpath| (token, raw_subpath))
 }
 
 fn plugin_page_external_origin(

@@ -24,14 +24,14 @@ use axum::extract::ConnectInfo;
 use axum::Router;
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
-    IF_NONE_MATCH, SET_COOKIE,
+    ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
+    HOST, IF_NONE_MATCH, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -1998,22 +1998,15 @@ async fn router_oauth_complete_url_replays_pending_flow_and_rejects_reserved_por
 #[tokio::test]
 async fn router_plugin_pages_require_auth_and_preserve_headers() {
     let server = TestServer::start(TestServerOptions::default()).await;
-    let session = setup_panel(&server).await;
     let path = "/_plugin/0123456789abcdef0123456789abcdef/index.html";
 
-    let (status, _headers, _body) = send(
-        &server.router,
-        request_builder(Method::GET, path).body(Body::empty()).unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
+    // Plugin pages are not behind the panel cookie: their sandboxed iframe
+    // has an opaque origin and sends none. The 128-bit page token in the path
+    // is the credential, and an unknown token is a 404 with the page
+    // security headers preserved (HEAD included).
     let (status, headers, body) = send(
         &server.router,
-        request_builder(Method::GET, path)
-            .header(COOKIE, &session.cookie)
-            .body(Body::empty())
-            .unwrap(),
+        request_builder(Method::GET, path).body(Body::empty()).unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2038,6 +2031,12 @@ async fn router_plugin_pages_require_auth_and_preserve_headers() {
     );
     assert_eq!(
         headers
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()),
         Some("9")
@@ -2046,7 +2045,6 @@ async fn router_plugin_pages_require_auth_and_preserve_headers() {
     let (status, headers, body) = send(
         &server.router,
         request_builder(Method::HEAD, path)
-            .header(COOKIE, &session.cookie)
             .body(Body::empty())
             .unwrap(),
     )
@@ -2058,6 +2056,47 @@ async fn router_plugin_pages_require_auth_and_preserve_headers() {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()),
         Some("9")
+    );
+    assert_eq!(
+        headers
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+
+    // A registered page token serves the page without any panel cookie and
+    // carries Referrer-Policy: no-referrer so the token never leaks as a
+    // Referer.
+    let page_dir = server.tempdir.path().join("plugin-page");
+    std::fs::create_dir_all(&page_dir).unwrap();
+    let entry = page_dir.join("index.html");
+    std::fs::write(&entry, "<h1>plugin page</h1>").unwrap();
+    let token = server
+        .plugin_manager
+        .page_server()
+        .register_page("plugin-a", "default", &entry, None)
+        .unwrap();
+    let valid_path = format!("/_plugin/{token}/index.html");
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, &valid_path)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("plugin page"));
+    assert_eq!(
+        headers
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
     );
 }
 
@@ -2636,4 +2675,749 @@ async fn plugin_manager_state_is_available_for_handlers() {
         .with_conn(|conn| db_get(conn, DbTable::Settings, "panel_admin"))
         .is_ok());
     assert!(std::path::Path::new(&server.data_dir).exists());
+}
+
+// ---------------------------------------------------------------------------
+// Plugin local service reverse proxy (`/_plugin/<token>/_magpie/service/...`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RecordedUpstreamRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RecordedUpstreamRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+}
+
+type MockHttpReply = (u16, Vec<(String, String)>, Vec<u8>);
+
+async fn read_upstream_request(stream: &mut TcpStream) -> RecordedUpstreamRequest {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.expect("read upstream headers");
+        assert!(read > 0, "upstream connection closed before headers ended");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end - 4]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let target = request_line.next().unwrap_or_default().to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_string();
+            let value = value.trim().to_string();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((name, value));
+        }
+    }
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).await.expect("read upstream body");
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    RecordedUpstreamRequest {
+        method,
+        target,
+        headers,
+        body,
+    }
+}
+
+async fn write_mock_http_response(stream: &mut TcpStream, reply: MockHttpReply) {
+    let (status, headers, body) = reply;
+    let reason = match status {
+        200 => "OK",
+        302 => "Found",
+        _ => "Response",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.shutdown().await;
+}
+
+/// A minimal loopback HTTP server that records each request and answers via
+/// `reply`; every connection is one request, like the plugin service's own
+/// tiny loopback servers.
+async fn spawn_mock_http<F>(
+    reply: F,
+) -> (u16, Arc<tokio::sync::Mutex<Vec<RecordedUpstreamRequest>>>)
+where
+    F: Fn(&RecordedUpstreamRequest) -> MockHttpReply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let recorded_for_task = recorded.clone();
+    let reply = Arc::new(reply);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded = recorded_for_task.clone();
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let request = read_upstream_request(&mut stream).await;
+                let response = reply(&request);
+                recorded.lock().await.push(request);
+                write_mock_http_response(&mut stream, response).await;
+            });
+        }
+    });
+    (port, recorded)
+}
+
+fn proxy_page_entry(server: &TestServer) -> PathBuf {
+    let page_dir = server.tempdir.path().join("proxy-page");
+    std::fs::create_dir_all(&page_dir).unwrap();
+    let entry = page_dir.join("index.html");
+    std::fs::write(&entry, "<!doctype html><h1>proxy page</h1>").unwrap();
+    entry
+}
+
+fn register_proxy_page(server: &TestServer, service_port: Option<u16>) -> String {
+    let entry = proxy_page_entry(server);
+    server
+        .plugin_manager
+        .page_server()
+        .register_page("plugin-a", "default", &entry, service_port)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn router_plugin_service_proxies_get_and_rewrites_headers_and_csp() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let (port, recorded) = spawn_mock_http(|_| {
+        (
+            200,
+            vec![
+                (
+                    "Content-Type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                (
+                    "Content-Security-Policy".to_string(),
+                    "default-src 'self'; connect-src 'self'; img-src 'self' data:".to_string(),
+                ),
+                (
+                    "Set-Cookie".to_string(),
+                    "upstream_session=secret; Path=/".to_string(),
+                ),
+                ("X-Upstream".to_string(), "yes".to_string()),
+            ],
+            b"<h1>service ui</h1>".to_vec(),
+        )
+    })
+    .await;
+    let token = register_proxy_page(&server, Some(port));
+    let path = format!("/_plugin/{token}/_magpie/service/ui?tab=2");
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, &path)
+            .header(HOST, "toolbox.example.com")
+            .header(COOKIE, "ai-toolbox-panel=panel-session")
+            .header("x-custom", "kept")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body.as_ref(), b"<h1>service ui</h1>");
+
+    // Response headers: no upstream cookie, security headers set, upstream
+    // CSP expanded and the sandbox policy appended as a second CSP header.
+    assert!(
+        headers.get_all(SET_COOKIE).iter().next().is_none(),
+        "Set-Cookie from the service must be dropped"
+    );
+    assert_eq!(
+        headers
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get("x-upstream")
+            .and_then(|value| value.to_str().ok()),
+        Some("yes")
+    );
+    let csp_values: Vec<&str> = headers
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    assert_eq!(csp_values.len(), 2, "{csp_values:?}");
+    let https = format!("https://toolbox.example.com/_plugin/{token}/_magpie/service/");
+    let http = format!("http://toolbox.example.com/_plugin/{token}/_magpie/service/");
+    let wss = format!("wss://toolbox.example.com/_plugin/{token}/_magpie/service/");
+    let ws = format!("ws://toolbox.example.com/_plugin/{token}/_magpie/service/");
+    assert!(
+        csp_values[0].contains(&format!(
+            "default-src 'self' {https} {http} {wss} {ws};"
+        )),
+        "{}",
+        csp_values[0]
+    );
+    assert!(
+        csp_values[0].contains(&format!(
+            "connect-src 'self' {https} {http} {wss} {ws};"
+        )),
+        "{}",
+        csp_values[0]
+    );
+    assert!(
+        csp_values[0].contains(&format!("img-src 'self' {https} {http} data:")),
+        "{}",
+        csp_values[0]
+    );
+    assert_eq!(
+        csp_values[1], "sandbox allow-scripts; frame-ancestors 'self'",
+        "{}",
+        csp_values[1]
+    );
+
+    // What the upstream service saw: Host rewritten to its loopback address,
+    // the panel cookie removed, custom headers and the raw path/query kept.
+    {
+        let recorded = recorded.lock().await;
+        assert_eq!(recorded.len(), 1);
+        let upstream = &recorded[0];
+        assert_eq!(upstream.method, "GET");
+        assert_eq!(upstream.target, "/ui?tab=2");
+        assert_eq!(
+            upstream.header("host"),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+        assert_eq!(upstream.header("cookie"), None);
+        assert_eq!(upstream.header("x-custom"), Some("kept"));
+        assert_eq!(upstream.header("origin"), None);
+        assert_eq!(upstream.header_values("content-length"), vec!["0"]);
+    }
+
+    // The service root itself forwards to `/` and keeps the query string.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_plugin/{token}/_magpie/service?x=1"),
+        )
+        .header(HOST, "toolbox.example.com")
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let recorded = recorded.lock().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].target, "/?x=1");
+}
+
+#[tokio::test]
+async fn router_plugin_service_proxies_post_with_null_origin_and_custom_headers() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let (port, recorded) = spawn_mock_http(|_| {
+        (
+            200,
+            vec![(
+                "Content-Type".to_string(),
+                "application/json".to_string(),
+            )],
+            br#"{"ok":true}"#.to_vec(),
+        )
+    })
+    .await;
+    let token = register_proxy_page(&server, Some(port));
+    let path = format!("/_plugin/{token}/_magpie/service/api/preview");
+    let payload = br#"{"prompt":"hi"}"#;
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::POST, &path)
+            .header(ORIGIN, "null")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload.len().to_string())
+            .header("x-gptfree-session", "session-123")
+            .body(Body::from(payload.to_vec()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body.as_ref(), br#"{"ok":true}"#);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+
+    let recorded = recorded.lock().await;
+    assert_eq!(recorded.len(), 1);
+    let upstream = &recorded[0];
+    assert_eq!(upstream.method, "POST");
+    assert_eq!(upstream.target, "/api/preview");
+    assert_eq!(upstream.header("origin"), Some("null"));
+    assert_eq!(upstream.header("x-gptfree-session"), Some("session-123"));
+    assert_eq!(upstream.header("content-type"), Some("application/json"));
+    assert_eq!(
+        upstream.header("host"),
+        Some(format!("127.0.0.1:{port}").as_str())
+    );
+    assert_eq!(upstream.body, payload.to_vec());
+}
+
+#[tokio::test]
+async fn router_plugin_service_rejects_foreign_origin() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let (port, recorded) =
+        spawn_mock_http(|_| (200, Vec::new(), b"should not be reached".to_vec())).await;
+    let token = register_proxy_page(&server, Some(port));
+    let path = format!("/_plugin/{token}/_magpie/service/api/preview");
+
+    let (status, _headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, &path)
+            .header(ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body.as_ref(),
+        b"this is a plugin page's service: only its page asks it"
+    );
+
+    // Two Origin headers are not "exactly one Origin: null" either.
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, &path)
+            .header(ORIGIN, "null")
+            .header(ORIGIN, "null")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(recorded.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn router_plugin_service_rejects_unknown_tokens_and_internal_ports() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+
+    // Unknown and malformed tokens are 404 and never touch an upstream.
+    for token in [
+        "00000000000000000000000000000000",
+        "not-a-token",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        let path = format!("/_plugin/{token}/_magpie/service/ui");
+        let (status, _headers, body) = send(
+            &server.router,
+            request_builder(Method::GET, &path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{token}");
+        assert_eq!(body.as_ref(), b"Not Found");
+    }
+
+    // A registered page without a service port has nothing to proxy to.
+    let no_service = register_proxy_page(&server, None);
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_plugin/{no_service}/_magpie/service"),
+        )
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The gateway / panel port is refused even when a page declares it as
+    // its service port (single-port: gateway_port == effective_panel_port).
+    let internal = register_proxy_page(&server, Some(37123));
+    let (status, _headers, _body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_plugin/{internal}/_magpie/service"),
+        )
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Split ports: both the gateway port and the panel port are refused.
+    let split = TestServer::start(TestServerOptions {
+        gateway_port: Some(37123),
+        panel_port: Some(37124),
+        ..Default::default()
+    })
+    .await;
+    for port in [37123u16, 37124u16] {
+        let token = register_proxy_page(&split, Some(port));
+        let (status, _headers, _body) = send(
+            &split.router,
+            request_builder(Method::GET, &format!("/_plugin/{token}/_magpie/service"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "port {port}");
+    }
+}
+
+#[tokio::test]
+async fn router_plugin_service_rewrites_location_headers() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let (port, _recorded) = spawn_mock_http(|request| {
+        let host = request.header("host").unwrap_or_default().to_string();
+        let host_port = host.rsplit(':').next().unwrap_or_default().to_string();
+        let location = match request.target.as_str() {
+            "/own" => format!("http://{host}/next?x=1#top"),
+            "/local" => format!("http://localhost:{host_port}/local"),
+            "/a/abs" => "/dashboard?tab=2".to_string(),
+            "/external" => "https://example.com/login".to_string(),
+            "/relative" => "next".to_string(),
+            "/foreign-port" => "http://127.0.0.1:9/other".to_string(),
+            _ => "/".to_string(),
+        };
+        (
+            302,
+            vec![
+                ("Location".to_string(), location),
+                (
+                    "Content-Type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                ),
+            ],
+            Vec::new(),
+        )
+    })
+    .await;
+    let token = register_proxy_page(&server, Some(port));
+
+    for (subpath, expected) in [
+        ("own", "next?x=1#top".to_string()),
+        ("a/abs", "../dashboard?tab=2".to_string()),
+        ("external", "https://example.com/login".to_string()),
+        ("relative", "next".to_string()),
+        ("local", "local".to_string()),
+        ("foreign-port", "http://127.0.0.1:9/other".to_string()),
+    ] {
+        let path = format!("/_plugin/{token}/_magpie/service/{subpath}");
+        let (status, headers, _body) = send(
+            &server.router,
+            request_builder(Method::GET, &path)
+                .header(HOST, "toolbox.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND, "{subpath}");
+        assert_eq!(
+            headers
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some(expected.as_str()),
+            "{subpath}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn router_plugin_service_streams_sse_without_buffering() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _request = read_upstream_request(&mut stream).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let first = "data: first\n\n";
+        stream
+            .write_all(format!("{:x}\r\n{first}\r\n", first.len()).as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let _ = release_rx.await;
+        let second = "data: second\n\n";
+        stream
+            .write_all(format!("{:x}\r\n{second}\r\n", second.len()).as_bytes())
+            .await
+            .unwrap();
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+        let _ = stream.shutdown().await;
+    });
+    let token = register_proxy_page(&server, Some(port));
+    let response = server
+        .router
+        .clone()
+        .oneshot(
+            request_builder(
+                Method::GET,
+                &format!("/_plugin/{token}/_magpie/service/stream"),
+            )
+            .header(HOST, "toolbox.example.com")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|value| value.to_str().ok()),
+        Some("no")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+
+    // The first SSE chunk arrives while the upstream stream is still open:
+    // the proxy streams instead of buffering the whole response.
+    use futures_util::StreamExt;
+    let mut body_stream = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(3), body_stream.next())
+        .await
+        .expect("first SSE chunk must arrive before the upstream stream closes")
+        .expect("first SSE frame")
+        .expect("first SSE bytes");
+    assert!(
+        String::from_utf8_lossy(&first).contains("data: first"),
+        "{:?}",
+        String::from_utf8_lossy(&first)
+    );
+
+    release_tx.send(()).unwrap();
+    let mut rest = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(3), body_stream.next())
+        .await
+        .expect("remaining SSE chunks")
+    {
+        if let Ok(bytes) = frame {
+            rest.extend_from_slice(&bytes);
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&rest).contains("data: second"),
+        "{:?}",
+        String::from_utf8_lossy(&rest)
+    );
+}
+
+#[tokio::test]
+async fn router_plugin_service_returns_502_when_upstream_is_down() {
+    let server = TestServer::start(TestServerOptions::default()).await;
+    let dead_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let token = register_proxy_page(&server, Some(dead_port));
+
+    // GET of the service root: the self-refreshing waiting page.
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(Method::GET, &format!("/_plugin/{token}/_magpie/service"))
+            .header(HOST, "toolbox.example.com")
+            .header(ACCEPT, "text/html,application/xhtml+xml")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        headers
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some(
+            "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'"
+        )
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("http-equiv=\"refresh\""), "{text}");
+    assert!(text.contains("content=\"2\""), "{text}");
+
+    // A browser navigation to a subpath (Accept: text/html) also gets the
+    // waiting page.
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_plugin/{token}/_magpie/service/ui"),
+        )
+        .header(ACCEPT, "text/html")
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(String::from_utf8_lossy(&body).contains("http-equiv=\"refresh\""));
+
+    // An API POST with Origin: null gets a plain 502, not the HTML page.
+    let payload = b"{}";
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::POST,
+            &format!("/_plugin/{token}/_magpie/service/api/preview"),
+        )
+        .header(ORIGIN, "null")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, payload.len().to_string())
+        .body(Body::from(payload.to_vec()))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(body.as_ref(), b"the plugin's service isn't answering");
+    assert_eq!(
+        headers
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+
+    // A GET that does not accept HTML is plain text too.
+    let (status, headers, body) = send(
+        &server.router,
+        request_builder(
+            Method::GET,
+            &format!("/_plugin/{token}/_magpie/service/api/data"),
+        )
+        .header(ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(body.as_ref(), b"the plugin's service isn't answering");
+}
+
+#[tokio::test]
+async fn router_plugin_page_csp_for_headless_service_allows_the_token_proxy() {
+    let server = TestServer::start(TestServerOptions {
+        public_url: Some("https://toolbox.example.com/".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let token = register_proxy_page(&server, Some(4555));
+    let (status, headers, _body) = send(
+        &server.router,
+        request_builder(Method::GET, &format!("/_plugin/{token}/index.html"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("page CSP header");
+    let service_root = format!("https://toolbox.example.com/_plugin/{token}/_magpie/service/");
+    let websocket_root = format!("wss://toolbox.example.com/_plugin/{token}/_magpie/service/");
+    assert!(
+        csp.contains(&format!("connect-src {service_root} {websocket_root}")),
+        "{csp}"
+    );
+    assert!(!csp.contains("127.0.0.1:4555"), "{csp}");
 }

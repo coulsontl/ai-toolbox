@@ -30,8 +30,9 @@ import {
   isPluginPageExtensionTaskBridgeAllowed,
   readPluginPageBusySignal,
   resolvePluginPageLoadDecision,
-  resolveTrustedServiceOrigin,
+  resolvePluginPageServiceTarget,
   shouldAcceptPluginPageBridgeMessage,
+  shouldKeepHandshakeOnServiceLoad,
   validatePluginPageCopyText,
 } from '../utils/pluginPageBridgeGuard';
 import { formatPluginError, getPluginPageTitle } from '../utils/pluginFormatters';
@@ -185,16 +186,18 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
   const sessionUrl = session?.url ?? null;
 
-  // The service UI is framed with `allow-same-origin`, so its messages carry
-  // a real origin. Everything the frame sends to a service document is pinned
-  // to exactly that loopback origin; the opaque static entry only accepts '*'.
-  const expectedServiceOrigin = React.useMemo(
-    () => resolveTrustedServiceOrigin(session?.serviceUrl, window.location.origin),
+  // A loopback service UI is framed with `allow-same-origin`, so its messages
+  // carry a real origin and the frame pins replies to that origin. A proxied
+  // service (headless/Docker) runs on the panel's own host:port, so its iframe
+  // stays `allow-scripts` only (opaque `"null"` origin, no panel cookies or
+  // `/_rpc`); replies use `'*'` and rely on the `event.source` check.
+  const serviceTarget = React.useMemo(
+    () => resolvePluginPageServiceTarget(session?.serviceUrl, window.location.origin),
     [session?.serviceUrl],
   );
 
   const getBridgeTargetOrigin = (): string => (
-    inServiceModeRef.current && expectedServiceOrigin ? expectedServiceOrigin : '*'
+    inServiceModeRef.current && serviceTarget ? serviceTarget.targetOrigin : '*'
   );
 
   // Per-frame secret passed in the iframe URL fragment; an external page that
@@ -239,9 +242,11 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
   const handleFrameLoad = React.useCallback(() => {
     loadCountRef.current += 1;
+    const hasTrustedService = serviceTarget !== null;
     const decision = resolvePluginPageLoadDecision({
       serviceUrl: session?.serviceUrl ?? null,
       loadCount: loadCountRef.current,
+      hasTrustedService,
     });
     if (decision === 'entry') {
       return;
@@ -250,6 +255,27 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       // The service document already said `hello` before its `load` event.
       // Keep that handshake; this load is only its late notification.
       serviceHelloBeforeLoadRef.current = false;
+      return;
+    }
+    if (
+      decision === 'service'
+      && shouldKeepHandshakeOnServiceLoad({
+        entryHandshaken: entryHandshakenRef.current,
+        hasTrustedService,
+      })
+    ) {
+      // The entry already handshook with the fragment nonce and the service
+      // target is trusted. Some service UIs (e.g. magpie-gptpool) never send
+      // a second `hello`; keep the handshake instead of starting another
+      // 10-second fuse. Service UIs that do send `hello` are still answered.
+      if (helloTimerRef.current !== null) {
+        window.clearTimeout(helloTimerRef.current);
+        helloTimerRef.current = null;
+      }
+      inServiceModeRef.current = true;
+      handshakeRef.current = true;
+      setHandshakeDone(true);
+      setBridgeError(null);
       return;
     }
     // The previous document is gone either way; its handshake and fuse no
@@ -261,10 +287,10 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     handshakeRef.current = false;
     setHandshakeDone(false);
     if (decision === 'service') {
-      // The static entry deliberately opened the plugin's own loopback UI.
-      // Wait for its fresh `hello` instead of treating the load as a hijack;
-      // `seq` dedupe is intentionally kept so actions already consumed by the
-      // entry page are not replayed.
+      // The static entry deliberately opened the plugin's own service UI
+      // before it handshook. Wait for its fresh `hello` instead of treating
+      // the load as a hijack; `seq` dedupe is intentionally kept so actions
+      // already consumed by the entry page are not replayed.
       inServiceModeRef.current = true;
       setBridgeError(null);
       setHandshakeEpoch((current) => current + 1);
@@ -278,7 +304,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       kind: 'navigation',
       detail: t('plugins.pageHost.navigationBlockedDetail'),
     });
-  }, [resetPageBusy, session?.serviceUrl, t]);
+  }, [resetPageBusy, serviceTarget, session?.serviceUrl, t]);
 
   // A page hidden from the reader has not had its chance to answer yet; the
   // ten-second fuse only runs while the page is actually shown.
@@ -308,7 +334,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       { magpie: 1, event: 'theme', data: theme },
       getBridgeTargetOrigin(),
     );
-  }, [expectedServiceOrigin, handshakeDone, session, theme]);
+  }, [serviceTarget, handshakeDone, session, theme]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -318,7 +344,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       { magpie: 1, event: 'visibility', data: { visible } },
       getBridgeTargetOrigin(),
     );
-  }, [expectedServiceOrigin, handshakeDone, session, visible]);
+  }, [serviceTarget, handshakeDone, session, visible]);
 
   // Hand one `magpie.actions` event to a page that has completed its
   // handshake. The bridge buffers it until the page registers `onAction`.
@@ -352,7 +378,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
     onActionDelivered?.(pendingAction.seq);
   }, [
     bridgeNonce,
-    expectedServiceOrigin,
+    serviceTarget,
     handshakeDone,
     onActionDelivered,
     pendingAction,
@@ -375,7 +401,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         getBridgeTargetOrigin(),
       );
     });
-  }, [bridgeNonce, expectedServiceOrigin, handshakeDone, page.pageId, page.pluginId, session]);
+  }, [bridgeNonce, serviceTarget, handshakeDone, page.pageId, page.pluginId, session]);
 
   React.useEffect(() => {
     if (!session || !handshakeDone) {
@@ -387,7 +413,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
         getBridgeTargetOrigin(),
       );
     });
-  }, [bridgeNonce, expectedServiceOrigin, handshakeDone, page.pluginId, session]);
+  }, [bridgeNonce, serviceTarget, handshakeDone, page.pluginId, session]);
 
   // Attach before the parent paints: an iframe served from the local page
   // server can start talking as soon as it is in the DOM.
@@ -415,11 +441,12 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       if (!message || message.magpie !== 1) {
         return;
       }
-      // A service-mode frame belongs to exactly one loopback origin. Any other
-      // document that replaced it (`"null"` from a CSP-sandboxed page, another
-      // loopback port, or a remote site) is an unsanctioned navigation: drop
-      // the bridge and unmount the frame immediately.
-      if (inServiceModeRef.current && event.origin !== expectedServiceOrigin) {
+      // A service-mode frame belongs to exactly one origin (`"null"` for a
+      // sandboxed proxied service, the loopback origin otherwise). Any other
+      // document that replaced it (a different loopback port, a remote site,
+      // or the real host origin in proxied mode) is an unsanctioned
+      // navigation: drop the bridge and unmount the frame immediately.
+      if (inServiceModeRef.current && event.origin !== serviceTarget?.eventOrigin) {
         if (helloTimerRef.current !== null) {
           window.clearTimeout(helloTimerRef.current);
           helloTimerRef.current = null;
@@ -440,7 +467,8 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       }
       if (isEarlyServiceHelloMessage({
         serviceUrl: session.serviceUrl ?? null,
-        expectedServiceOrigin,
+        expectedServiceOrigin: serviceTarget?.eventOrigin ?? null,
+        serviceMode: serviceTarget?.kind,
         eventOrigin: event.origin,
         entryHandshaken: entryHandshakenRef.current,
         inServiceMode: inServiceModeRef.current,
@@ -455,7 +483,8 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
       }
       if (!shouldAcceptPluginPageBridgeMessage({
         serviceUrl: session.serviceUrl ?? null,
-        expectedServiceOrigin,
+        expectedServiceOrigin: serviceTarget?.eventOrigin ?? null,
+        serviceMode: serviceTarget?.kind,
         eventOrigin: event.origin,
         inServiceMode: inServiceModeRef.current,
         bridgeNonce,
@@ -812,7 +841,7 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
   }, [
     bridgeNonce,
     describeError,
-    expectedServiceOrigin,
+    serviceTarget,
     page.pageId,
     page.pluginId,
     resetPageBusy,
@@ -934,16 +963,17 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
 
       <div className={styles.body}>
         {showFrame && session && frameSrc ? (
-          // Service pages need their real loopback origin for `event.origin`
-          // binding; the static entry is still forced opaque by the page
-          // server's `CSP: sandbox allow-scripts` header.
+          // Loopback service pages need their real origin for `event.origin`
+          // binding. Proxied service pages run on the panel's own host:port,
+          // so they must stay `allow-scripts` only (opaque origin, no panel
+          // cookies or `/_rpc`); the static entry is forced opaque too.
           <iframe
             key={frameKey}
             ref={iframeRef}
             className={styles.iframe}
             src={frameSrc}
             title={title}
-            sandbox={expectedServiceOrigin
+            sandbox={serviceTarget?.kind === 'loopback'
               ? 'allow-scripts allow-same-origin'
               : 'allow-scripts'}
             referrerPolicy="no-referrer"
