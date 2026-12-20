@@ -393,6 +393,8 @@ pub fn invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         commands::plugins_set_enabled,
         commands::plugins_set_options,
         commands::plugins_reorder_plugins,
+        commands::plugins_set_channel_sort,
+        commands::plugins_set_page_sort,
         commands::plugins_list_markets,
         commands::plugins_add_market,
         commands::plugins_update_market,

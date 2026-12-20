@@ -40,6 +40,15 @@ export interface CustomChannelAutoSyncPatch {
   autoSyncModelPattern?: string;
 }
 
+export {
+  normalizePluginListSortMode,
+  normalizePluginOrderIds,
+  reorderIdsByDrag,
+  sortChannelRows,
+  sortItemsByCustomOrder,
+  sortPluginPages,
+} from './listSortHelpers';
+
 /** Scheduling strategies in display order, shared by channels and plugin accounts. */
 export const CHANNEL_SCHEDULE_STRATEGIES: readonly ChannelScheduleStrategy[] = [
   'sticky',
@@ -1098,6 +1107,7 @@ const CHANNEL_TABLE_HORIZONTAL_PADDING = 28;
 const CHANNEL_TABLE_CHANNEL_MIN_WIDTH = 200;
 const CHANNEL_TABLE_ACTIONS_MIN_WIDTH = 196;
 const CHANNEL_TABLE_BULK_CHECKBOX_WIDTH = 28;
+const CHANNEL_TABLE_DRAG_HANDLE_WIDTH = 28;
 
 const CHANNEL_TABLE_FIXED_CHANNEL_TRACK = `minmax(${CHANNEL_TABLE_CHANNEL_MIN_WIDTH}px, 1.8fr)`;
 const CHANNEL_TABLE_FIXED_ACTIONS_TRACK = 'minmax(196px, auto)';
@@ -1123,6 +1133,7 @@ const CHANNEL_OPTIONAL_COLUMN_LAYOUT: Readonly<
 export function buildChannelTableGridLayout(
   visibility: ChannelColumnVisibility,
   bulkMode: boolean,
+  showDragHandle = false,
 ): { gridTemplateColumns: string; minWidth: number } {
   const normalized = normalizeChannelColumnVisibility(visibility);
   const tracks: string[] = [];
@@ -1130,6 +1141,9 @@ export function buildChannelTableGridLayout(
   if (bulkMode) {
     tracks.push(`${CHANNEL_TABLE_BULK_CHECKBOX_WIDTH}px`);
     minWidths.push(CHANNEL_TABLE_BULK_CHECKBOX_WIDTH);
+  } else if (showDragHandle) {
+    tracks.push(`${CHANNEL_TABLE_DRAG_HANDLE_WIDTH}px`);
+    minWidths.push(CHANNEL_TABLE_DRAG_HANDLE_WIDTH);
   }
   tracks.push(CHANNEL_TABLE_FIXED_CHANNEL_TRACK);
   minWidths.push(CHANNEL_TABLE_CHANNEL_MIN_WIDTH);

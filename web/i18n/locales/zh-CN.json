@@ -8136,6 +8136,20 @@
         "missingProfileHint": "指定的代理不存在：{{id}}",
         "overrideAccountsTitle": "账号级代理",
         "overrideAccounts": "+{{count}} 个账号自定义"
+      },
+      "sort": {
+        "triggerCustom": "自定义排序",
+        "triggerNameAsc": "名称 A-Z",
+        "triggerNameDesc": "名称 Z-A",
+        "menuCustom": "自定义排序",
+        "menuCustomHint": "拖拽渠道调整顺序",
+        "menuNameAsc": "按名称升序 (A-Z)",
+        "menuNameDesc": "按名称降序 (Z-A)",
+        "headerTooltip": "当前：{{mode}}，点击切换排序",
+        "headerAria": "渠道排序：{{mode}}",
+        "dragHandle": "拖拽调整 {{name}} 的顺序",
+        "saveFailed": "保存排序方式失败：{{error}}",
+        "reorderFailed": "保存渠道顺序失败：{{error}}"
       }
     },
     "routes": {
@@ -9163,6 +9177,19 @@
       "groups": {
         "manage": "管理",
         "pages": "插件页面"
+      },
+      "sort": {
+        "triggerCustom": "自定义排序",
+        "triggerNameAsc": "名称 A-Z",
+        "triggerNameDesc": "名称 Z-A",
+        "menuCustom": "自定义排序",
+        "menuNameAsc": "按名称升序 (A-Z)",
+        "menuNameDesc": "按名称降序 (Z-A)",
+        "tooltip": "当前排序：{{mode}}",
+        "groupToggleAria": "插件页面排序",
+        "dragHandle": "拖拽调整页面顺序",
+        "saveFailed": "保存页面排序失败：{{error}}",
+        "reorderFailed": "保存页面顺序失败：{{error}}"
       }
     },
     "personas": {

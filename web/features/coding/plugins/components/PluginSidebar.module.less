@@ -218,6 +218,29 @@
   }
 }
 
+.groupToggleWrap {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.groupToggleActive {
+  color: var(--pl-accent-text);
+
+  &:hover {
+    color: var(--pl-accent-text);
+  }
+}
+
+.sortMenuCheck {
+  color: var(--color-primary);
+}
+
+.sortMenuCheckSlot {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+}
+
 .groupDivider {
   width: 28px;
   height: 1px;
@@ -290,6 +313,40 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pageDragGrip {
+  display: inline-flex;
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  margin-left: -4px;
+  color: var(--pl-text-muted);
+  opacity: 0.35;
+  transition:
+    opacity 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+}
+
+.navItem:hover .pageDragGrip,
+.navItemDragging .pageDragGrip {
+  color: var(--pl-text-secondary);
+  opacity: 0.95;
+}
+
+.navItemActive .pageDragGrip {
+  color: var(--pl-accent-text);
+}
+
+.navItem.navItemDragging,
+.navItem.navItemDragging:hover {
+  position: relative;
+  z-index: 2;
+  background: var(--pl-surface-raised);
+  box-shadow: var(--pl-shadow-card-hover);
+  opacity: 0.92;
 }
 
 .navCount {
@@ -417,6 +474,7 @@
   .navItem,
   .iconButton,
   .groupToggle,
+  .pageDragGrip,
   .bunButton,
   .spin {
     transition: none;

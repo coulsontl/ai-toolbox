@@ -8139,6 +8139,20 @@
         "missingProfileHint": "Selected proxy no longer exists: {{id}}",
         "overrideAccountsTitle": "Account proxy overrides",
         "overrideAccounts": "+{{count}} account override(s)"
+      },
+      "sort": {
+        "triggerCustom": "Custom order",
+        "triggerNameAsc": "Name A-Z",
+        "triggerNameDesc": "Name Z-A",
+        "menuCustom": "Custom order",
+        "menuCustomHint": "Drag channels to reorder",
+        "menuNameAsc": "Name ascending (A-Z)",
+        "menuNameDesc": "Name descending (Z-A)",
+        "headerTooltip": "Current: {{mode}}. Click to cycle sort",
+        "headerAria": "Channel sort: {{mode}}",
+        "dragHandle": "Drag to reorder {{name}}",
+        "saveFailed": "Failed to save sort mode: {{error}}",
+        "reorderFailed": "Failed to save channel order: {{error}}"
       }
     },
     "routes": {
@@ -9166,6 +9180,19 @@
       "groups": {
         "manage": "Manage",
         "pages": "Plugin pages"
+      },
+      "sort": {
+        "triggerCustom": "Custom order",
+        "triggerNameAsc": "Name A-Z",
+        "triggerNameDesc": "Name Z-A",
+        "menuCustom": "Custom order",
+        "menuNameAsc": "Name ascending (A-Z)",
+        "menuNameDesc": "Name descending (Z-A)",
+        "tooltip": "Current sort: {{mode}}",
+        "groupToggleAria": "Plugin page sort",
+        "dragHandle": "Drag to reorder pages",
+        "saveFailed": "Failed to save page sort: {{error}}",
+        "reorderFailed": "Failed to save page order: {{error}}"
       }
     },
     "personas": {

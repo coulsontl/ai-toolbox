@@ -30,8 +30,8 @@ use super::page_server::PluginPageServer;
 use super::paths::PluginPaths;
 use super::store;
 use super::types::{
-    InstalledPluginRecord, PluginPageManifest, PluginPageSession, RegisteredPluginGatewayWidget,
-    RegisteredPluginPage, RegisteredPluginTab,
+    normalize_order_ids, InstalledPluginRecord, PluginPageManifest, PluginPageSession,
+    RegisteredPluginGatewayWidget, RegisteredPluginPage, RegisteredPluginTab,
 };
 use super::{PluginManager, PluginManagerState};
 
@@ -77,6 +77,21 @@ pub fn list_registered_pages(
                 service_port: page.service_port,
                 service_option: page.service_option.clone(),
                 permissions: record.permissions.clone(),
+            });
+        }
+    }
+    // A saved custom order puts listed pages first in that order; pages absent
+    // from it keep their relative order behind them. A broken settings read
+    // never blocks the page list.
+    if let Ok(settings) = store::get_plugin_settings(db) {
+        if !settings.page_order.is_empty() {
+            let page_order = normalize_order_ids(&settings.page_order);
+            pages.sort_by_key(|page| {
+                let key = format!("{}:{}", page.plugin_id, page.page_id);
+                match page_order.iter().position(|entry| entry == &key) {
+                    Some(index) => (0usize, index),
+                    None => (1usize, 0usize),
+                }
             });
         }
     }
@@ -2462,5 +2477,65 @@ mod tests {
 
         let error = set_page_options(manager.db(), "options-limit", &json!([])).unwrap_err();
         assert!(error.contains("must be a JSON object"), "{error}");
+    }
+
+    #[test]
+    fn registered_pages_follow_the_saved_page_order_stably() {
+        let (manager, _root) = test_manager();
+        let insert = |id: &str, pages: &[(&str, &str)]| {
+            store::upsert_installed_plugin(
+                manager.db(),
+                &InstalledPluginRecord {
+                    id: id.to_string(),
+                    package_name: id.to_string(),
+                    display_name: id.to_string(),
+                    version: "1.0.0".to_string(),
+                    kind: PluginKind::Page,
+                    enabled: true,
+                    source_type: "local".to_string(),
+                    pages: pages
+                        .iter()
+                        .map(|(page_id, title)| PluginPageManifest {
+                            id: (*page_id).to_string(),
+                            title: (*title).to_string(),
+                            entry_file: "index.html".to_string(),
+                            ..PluginPageManifest::default()
+                        })
+                        .collect(),
+                    ..InstalledPluginRecord::default()
+                },
+            )
+            .unwrap();
+        };
+        insert("alpha", &[("one", "One"), ("two", "Two")]);
+        insert("beta", &[("main", "Main")]);
+
+        let page_keys = |pages: Vec<RegisteredPluginPage>| {
+            pages
+                .into_iter()
+                .map(|page| format!("{}:{}", page.plugin_id, page.page_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            page_keys(list_registered_pages(manager.db(), manager.paths()).unwrap()),
+            vec!["alpha:one", "alpha:two", "beta:main"]
+        );
+
+        // Listed pages follow the saved order; unlisted pages keep their
+        // original relative order behind them.
+        store::set_page_sort(
+            manager.db(),
+            None,
+            Some(&[
+                " beta:main ".to_string(),
+                "missing:page".to_string(),
+                "alpha:two".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            page_keys(list_registered_pages(manager.db(), manager.paths()).unwrap()),
+            vec!["beta:main", "alpha:two", "alpha:one"]
+        );
     }
 }

@@ -508,6 +508,15 @@ export interface MarketPluginListing {
   builtinAgentId?: string | null;
 }
 
+/** How the accounts channel table or the sidebar plugin-page list is ordered. */
+export type PluginListSortMode = 'custom' | 'name_asc' | 'name_desc';
+
+/** Sort state returned by the dedicated channel / page sort commands. */
+export interface PluginListSortState {
+  sortMode: PluginListSortMode;
+  order: string[];
+}
+
 export interface PluginSettings {
   /** Explicit Bun executable; empty means “find `bun` on PATH”. */
   bunManualPath: string;
@@ -527,6 +536,14 @@ export interface PluginSettings {
   autoUpdateEnabled?: boolean;
   /** Hours between automatic checks; the backend clamps to 1..=720. */
   autoUpdateIntervalHours?: number;
+  /** Channel table sort mode; defaults to `'custom'`. */
+  channelSortMode?: PluginListSortMode;
+  /** Persisted custom channel order (channel ids). */
+  channelOrder?: string[];
+  /** Sidebar plugin-page sort mode; defaults to `'custom'`. */
+  pageSortMode?: PluginListSortMode;
+  /** Persisted custom plugin-page order (`pluginId:pageId` keys). */
+  pageOrder?: string[];
   /**
    * When the last full update check ran. Backend-owned: never send a value,
    * `savePluginSettings` clears it before invoking the command.
@@ -1696,10 +1713,36 @@ export const getPluginSettings = (): Promise<PluginSettings> =>
 /**
  * Persist plugin settings. `lastAutoUpdateCheckAt` is backend-owned, so a stale
  * snapshot must never be written back; the store keeps the DB value regardless.
+ * Sort state is owned by the dedicated sort commands, so an older settings
+ * snapshot must not overwrite it when saving unrelated fields either.
  */
-export const savePluginSettings = (settings: PluginSettings): Promise<PluginSettings> =>
-  invoke<PluginSettings>('plugins_save_settings', {
-    settings: { ...settings, lastAutoUpdateCheckAt: null },
+export const savePluginSettings = (settings: PluginSettings): Promise<PluginSettings> => {
+  const payload: PluginSettings = { ...settings, lastAutoUpdateCheckAt: null };
+  delete payload.channelSortMode;
+  delete payload.channelOrder;
+  delete payload.pageSortMode;
+  delete payload.pageOrder;
+  return invoke<PluginSettings>('plugins_save_settings', { settings: payload });
+};
+
+/** Persist the accounts channel table sort mode and/or custom order. */
+export const setPluginChannelSort = (params: {
+  sortMode?: PluginListSortMode;
+  order?: string[];
+}): Promise<PluginListSortState> =>
+  invoke<PluginListSortState>('plugins_set_channel_sort', {
+    sortMode: params.sortMode ?? null,
+    order: params.order ?? null,
+  });
+
+/** Persist the sidebar plugin-page sort mode and/or custom order. */
+export const setPluginPageSort = (params: {
+  sortMode?: PluginListSortMode;
+  order?: string[];
+}): Promise<PluginListSortState> =>
+  invoke<PluginListSortState>('plugins_set_page_sort', {
+    sortMode: params.sortMode ?? null,
+    order: params.order ?? null,
   });
 
 /** Desktop check: a full check records `lastAutoUpdateCheckAt`. */

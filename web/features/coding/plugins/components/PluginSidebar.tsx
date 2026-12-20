@@ -1,9 +1,14 @@
 import React from 'react';
-import { Tooltip } from 'antd';
+import { Dropdown, Tooltip, type MenuProps } from 'antd';
 import {
+  ArrowDownAZ,
+  ArrowUpAZ,
+  ArrowUpDown,
+  Check,
   ChevronDown,
   ChevronRight,
   Clock,
+  GripVertical,
   KeyRound,
   Loader2,
   PackageCheck,
@@ -20,7 +25,33 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { BunRuntimeStatus, RegisteredPluginPage } from '@/services';
+import {
+  DndContext,
+  closestCenter,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
+import { CSS } from '@dnd-kit/utilities';
+import type {
+  BunRuntimeStatus,
+  PluginListSortMode,
+  PluginListSortState,
+  RegisteredPluginPage,
+} from '@/services';
+import {
+  normalizePluginListSortMode,
+  normalizePluginOrderIds,
+  reorderIdsByDrag,
+  sortPluginPages,
+} from '../utils/listSortHelpers';
 import { getPluginPageTitle } from '../utils/pluginFormatters';
 import { PLUGIN_TABS, type PluginsPageTab } from '../utils/pluginNavigation';
 import PluginPageGlyph from './PluginPageGlyph';
@@ -41,6 +72,9 @@ const TAB_ICONS: Record<PluginsPageTab, React.ReactNode> = {
 
 const MANAGE_GROUP_COLLAPSED_KEY = 'ai-toolbox:plugins-sidebar-manage-collapsed';
 
+const getPluginPageKey = (page: Pick<RegisteredPluginPage, 'pluginId' | 'pageId'>) =>
+  `${page.pluginId}:${page.pageId}`;
+
 interface PluginSidebarProps {
   collapsed: boolean;
   overlay?: boolean;
@@ -57,7 +91,119 @@ interface PluginSidebarProps {
   bunStatus: BunRuntimeStatus | null;
   bunBusy: boolean;
   onBunClick: () => void;
+  /** Persisted plugin-page sort mode; defaults to `'custom'` when omitted. */
+  pageSortMode?: PluginListSortMode;
+  /** Persisted custom plugin-page order (`pluginId:pageId` keys). */
+  pageOrder?: string[];
+  onPageSortModeChange?: (nextMode: PluginListSortMode) => void | Promise<void>;
+  onPageOrderChange?: (nextOrder: string[]) => void | Promise<void>;
 }
+
+interface SidebarPageItemProps {
+  page: RegisteredPluginPage;
+  title: string;
+  selected: boolean;
+  collapsed: boolean;
+  onSelect: () => void;
+}
+
+const SidebarPageButton: React.FC<SidebarPageItemProps> = ({
+  page,
+  title,
+  selected,
+  collapsed,
+  onSelect,
+}) => (
+  <Tooltip title={collapsed ? title : undefined} placement="right">
+    <button
+      type="button"
+      className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
+      aria-label={title}
+      aria-current={selected ? 'page' : undefined}
+      onClick={onSelect}
+    >
+      <span className={styles.navIcon}>
+        <PluginPageGlyph
+          iconDataUrl={page.iconDataUrl}
+          pluginIcon={page.pluginIcon}
+          pluginName={page.pluginName || page.packageName}
+          title={title}
+          size={collapsed ? 22 : 24}
+        />
+      </span>
+      {!collapsed ? <span className={styles.navLabel}>{title}</span> : null}
+    </button>
+  </Tooltip>
+);
+
+interface SortableSidebarPageItemProps extends SidebarPageItemProps {
+  pageKey: string;
+  draggable: boolean;
+  dragLabel: string;
+}
+
+const SortableSidebarPageItem: React.FC<SortableSidebarPageItemProps> = ({
+  page,
+  pageKey,
+  title,
+  selected,
+  collapsed,
+  onSelect,
+  draggable,
+  dragLabel,
+}) => {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({
+    id: pageKey,
+    disabled: { draggable: !draggable, droppable: !draggable },
+  });
+  const itemClassName = [
+    styles.navItem,
+    selected ? styles.navItemActive : '',
+    isDragging ? styles.navItemDragging : '',
+  ].filter(Boolean).join(' ');
+
+  return (
+    <button
+      ref={setNodeRef}
+      type="button"
+      className={itemClassName}
+      style={{
+        transform: CSS.Transform.toString(transform),
+        transition,
+      }}
+      aria-label={title}
+      aria-current={selected ? 'page' : undefined}
+      {...attributes}
+      {...listeners}
+      onClick={onSelect}
+    >
+      <span className={styles.navIcon}>
+        <PluginPageGlyph
+          iconDataUrl={page.iconDataUrl}
+          pluginIcon={page.pluginIcon}
+          pluginName={page.pluginName || page.packageName}
+          title={title}
+          size={collapsed ? 22 : 24}
+        />
+      </span>
+      {!collapsed ? (
+        <>
+          <span className={styles.navLabel}>{title}</span>
+          <span className={styles.pageDragGrip} title={dragLabel} aria-hidden="true">
+            <GripVertical size={12} />
+          </span>
+        </>
+      ) : null}
+    </button>
+  );
+};
 
 const PluginSidebar: React.FC<PluginSidebarProps> = ({
   collapsed,
@@ -75,12 +221,123 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
   bunStatus,
   bunBusy,
   onBunClick,
+  pageSortMode,
+  pageOrder,
+  onPageSortModeChange,
+  onPageOrderChange,
 }) => {
   const { t, i18n } = useTranslation();
   const [manageGroupCollapsed, setManageGroupCollapsed] = React.useState(
     () => window.localStorage.getItem(MANAGE_GROUP_COLLAPSED_KEY) === '1',
   );
+  const [reorderingPages, setReorderingPages] = React.useState(false);
+  const [localPageSort, setLocalPageSort] = React.useState<PluginListSortState>({
+    sortMode: 'custom',
+    order: [],
+  });
   const showManageItems = !manageGroupCollapsed || collapsed;
+
+  const resolvedPageSortMode = normalizePluginListSortMode(
+    pageSortMode ?? localPageSort.sortMode,
+  );
+  const resolvedPageOrder = React.useMemo(
+    () => normalizePluginOrderIds(pageOrder ?? localPageSort.order),
+    [pageOrder, localPageSort.order],
+  );
+  const pageSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+  );
+
+  const sortedPages = React.useMemo(
+    () => sortPluginPages(
+      pages,
+      resolvedPageSortMode,
+      resolvedPageOrder,
+      getPluginPageKey,
+      (page) => getPluginPageTitle(page, i18n.language),
+      i18n.language,
+    ),
+    [i18n.language, pages, resolvedPageOrder, resolvedPageSortMode],
+  );
+
+  const canSortPages = !collapsed && pages.length > 1;
+  const sortablePages = canSortPages && resolvedPageSortMode === 'custom';
+  const canDragPages = sortablePages && !reorderingPages;
+
+  const pageSortModeLabel = resolvedPageSortMode === 'name_asc'
+    ? t('plugins.sidebar.sort.triggerNameAsc')
+    : resolvedPageSortMode === 'name_desc'
+      ? t('plugins.sidebar.sort.triggerNameDesc')
+      : t('plugins.sidebar.sort.triggerCustom');
+
+  const pageSortMenuItems: MenuProps['items'] = [
+    {
+      key: 'custom',
+      icon: resolvedPageSortMode === 'custom'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: t('plugins.sidebar.sort.menuCustom'),
+    },
+    {
+      key: 'name_asc',
+      icon: resolvedPageSortMode === 'name_asc'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: t('plugins.sidebar.sort.menuNameAsc'),
+    },
+    {
+      key: 'name_desc',
+      icon: resolvedPageSortMode === 'name_desc'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: t('plugins.sidebar.sort.menuNameDesc'),
+    },
+  ];
+
+  const handlePageSortModeSelect = (nextMode: PluginListSortMode) => {
+    const targetMode = normalizePluginListSortMode(nextMode);
+    if (targetMode === resolvedPageSortMode) {
+      return;
+    }
+    if (onPageSortModeChange) {
+      void Promise.resolve(onPageSortModeChange(targetMode)).catch(() => undefined);
+      return;
+    }
+    setLocalPageSort((previous) => ({ ...previous, sortMode: targetMode }));
+  };
+
+  const handlePageDragEnd = (event: DragEndEvent) => {
+    if (reorderingPages) {
+      return;
+    }
+    const { active, over } = event;
+    if (!over || active.id === over.id) {
+      return;
+    }
+    const activeKey = String(active.id);
+    const overKey = String(over.id);
+    const fullCustomPageKeys = sortPluginPages(
+      pages,
+      'custom',
+      resolvedPageOrder,
+      getPluginPageKey,
+      (page) => getPluginPageTitle(page, i18n.language),
+      i18n.language,
+    ).map(getPluginPageKey);
+    const nextOrder = reorderIdsByDrag(fullCustomPageKeys, activeKey, overKey);
+    if (!nextOrder) {
+      return;
+    }
+    setReorderingPages(true);
+    const applyOrder = () => {
+      if (onPageOrderChange) {
+        return Promise.resolve(onPageOrderChange(nextOrder)).catch(() => undefined);
+      }
+      setLocalPageSort((previous) => ({ ...previous, order: nextOrder }));
+      return Promise.resolve();
+    };
+    void applyOrder().finally(() => setReorderingPages(false));
+  };
 
   React.useEffect(() => {
     window.localStorage.setItem(MANAGE_GROUP_COLLAPSED_KEY, manageGroupCollapsed ? '1' : '0');
@@ -208,41 +465,101 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
         {pages.length > 0 ? (
           <div className={styles.group}>
             {!collapsed ? (
-              <div className={styles.groupLabel}>{t('plugins.sidebar.groups.pages')}</div>
+              pages.length > 1 ? (
+                <div className={styles.groupHeader}>
+                  <div className={styles.groupLabel}>
+                    {t('plugins.sidebar.groups.pages')}
+                  </div>
+                  <Dropdown
+                    trigger={['click']}
+                    placement="bottomRight"
+                    menu={{
+                      items: pageSortMenuItems,
+                      onClick: ({ key }) =>
+                        handlePageSortModeSelect(normalizePluginListSortMode(key)),
+                    }}
+                  >
+                    <span className={styles.groupToggleWrap}>
+                      <Tooltip
+                        title={t('plugins.sidebar.sort.tooltip', {
+                          mode: pageSortModeLabel,
+                        })}
+                        placement="right"
+                      >
+                        <button
+                          type="button"
+                          className={`${styles.groupToggle} ${
+                            resolvedPageSortMode !== 'custom'
+                              ? styles.groupToggleActive
+                              : ''
+                          }`}
+                          aria-label={t('plugins.sidebar.sort.groupToggleAria')}
+                          aria-haspopup="menu"
+                        >
+                          {resolvedPageSortMode === 'name_asc' ? (
+                            <ArrowDownAZ size={13} aria-hidden="true" />
+                          ) : resolvedPageSortMode === 'name_desc' ? (
+                            <ArrowUpAZ size={13} aria-hidden="true" />
+                          ) : (
+                            <ArrowUpDown size={13} aria-hidden="true" />
+                          )}
+                        </button>
+                      </Tooltip>
+                    </span>
+                  </Dropdown>
+                </div>
+              ) : (
+                <div className={styles.groupLabel}>{t('plugins.sidebar.groups.pages')}</div>
+              )
             ) : (
               <div className={styles.groupDivider} aria-hidden="true" />
             )}
-            {pages.map((page) => {
-              const title = getPluginPageTitle(page, i18n.language);
-              const pageKey = `${page.pluginId}:${page.pageId}`;
-              const selected = activePageKey === pageKey;
-              return (
-                <Tooltip
-                  key={pageKey}
-                  title={collapsed ? title : undefined}
-                  placement="right"
+            {sortablePages ? (
+              <DndContext
+                sensors={pageSensors}
+                collisionDetection={closestCenter}
+                modifiers={[restrictToVerticalAxis]}
+                onDragEnd={handlePageDragEnd}
+              >
+                <SortableContext
+                  items={sortedPages.map(getPluginPageKey)}
+                  strategy={verticalListSortingStrategy}
                 >
-                  <button
-                    type="button"
-                    className={`${styles.navItem} ${selected ? styles.navItemActive : ''}`}
-                    aria-label={title}
-                    aria-current={selected ? 'page' : undefined}
-                    onClick={() => onSelectPage(page)}
-                  >
-                    <span className={styles.navIcon}>
-                      <PluginPageGlyph
-                        iconDataUrl={page.iconDataUrl}
-                        pluginIcon={page.pluginIcon}
-                        pluginName={page.pluginName || page.packageName}
+                  {sortedPages.map((page) => {
+                    const pageKey = getPluginPageKey(page);
+                    const title = getPluginPageTitle(page, i18n.language);
+                    return (
+                      <SortableSidebarPageItem
+                        key={pageKey}
+                        page={page}
+                        pageKey={pageKey}
                         title={title}
-                        size={collapsed ? 22 : 24}
+                        selected={activePageKey === pageKey}
+                        collapsed={false}
+                        onSelect={() => onSelectPage(page)}
+                        draggable={canDragPages}
+                        dragLabel={t('plugins.sidebar.sort.dragHandle')}
                       />
-                    </span>
-                    {!collapsed ? <span className={styles.navLabel}>{title}</span> : null}
-                  </button>
-                </Tooltip>
-              );
-            })}
+                    );
+                  })}
+                </SortableContext>
+              </DndContext>
+            ) : (
+              sortedPages.map((page) => {
+                const pageKey = getPluginPageKey(page);
+                const title = getPluginPageTitle(page, i18n.language);
+                return (
+                  <SidebarPageButton
+                    key={pageKey}
+                    page={page}
+                    title={title}
+                    selected={activePageKey === pageKey}
+                    collapsed={collapsed}
+                    onSelect={() => onSelectPage(page)}
+                  />
+                );
+              })
+            )}
           </div>
         ) : null}
       </nav>

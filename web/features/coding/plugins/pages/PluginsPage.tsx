@@ -28,11 +28,14 @@ import {
   listPluginPanels,
   openPluginPage,
   savePluginSettings,
+  setPluginPageSort,
   type BunRuntimeStatus,
   type InstalledPluginRecord,
   type MarketSourceRecord,
   type MiddlewareStateView,
   type PluginAccountSummary,
+  type PluginListSortMode,
+  type PluginListSortState,
   type PluginPageSession,
   type PluginSettings,
   type PluginUpdateItem,
@@ -63,6 +66,10 @@ import {
   NPM_REGISTRY_OFFICIAL,
 } from '../utils/pluginFormatters';
 import { invalidatePluginProvidersCache } from '../utils/providerCache';
+import {
+  normalizePluginListSortMode,
+  normalizePluginOrderIds,
+} from '../utils/listSortHelpers';
 import { usePluginBridgeTheme } from '../utils/pluginPageTheme';
 import {
   DEFAULT_PLUGINS_PATH,
@@ -170,6 +177,7 @@ const PluginsPage: React.FC = () => {
   const mountedKeysRef = React.useRef(new Set<string>());
   const recycleTimersRef = React.useRef(new Map<string, number>());
   const actionSeqRef = React.useRef(0);
+  const pageSortRequestSeqRef = React.useRef(0);
   // Event listeners outlive a render; they read mounted pages through this ref
   // so a `plugins-changed` callback never sees a stale list.
   const mountedPagesRef = React.useRef<MountedPageEntry[]>(mountedPages);
@@ -543,6 +551,94 @@ const PluginsPage: React.FC = () => {
       setRefreshing(false);
     }
   };
+
+  // Keep local settings in sync with the accounts view's optimistic sort
+  // updates so switching tabs never flashes an older order.
+  const handleChannelSortChange = React.useCallback((next: PluginListSortState) => {
+    setPluginSettings((current) => (current
+      ? {
+        ...current,
+        channelSortMode: normalizePluginListSortMode(next.sortMode),
+        channelOrder: normalizePluginOrderIds(next.order),
+      }
+      : current));
+  }, []);
+
+  const handlePageSortModeChange = React.useCallback(async (
+    nextMode: PluginListSortMode,
+  ) => {
+    const normalizedNext = normalizePluginListSortMode(nextMode);
+    const previousSortMode = normalizePluginListSortMode(pluginSettings?.pageSortMode);
+    const previousOrder = normalizePluginOrderIds(pluginSettings?.pageOrder);
+    if (normalizedNext === previousSortMode) {
+      return;
+    }
+    const seq = pageSortRequestSeqRef.current + 1;
+    pageSortRequestSeqRef.current = seq;
+    setPluginSettings((current) => (current
+      ? { ...current, pageSortMode: normalizedNext }
+      : current));
+    try {
+      const saved = await setPluginPageSort({ sortMode: normalizedNext });
+      if (seq !== pageSortRequestSeqRef.current) {
+        return;
+      }
+      setPluginSettings((current) => (current
+        ? {
+          ...current,
+          pageSortMode: normalizePluginListSortMode(saved.sortMode),
+          pageOrder: normalizePluginOrderIds(saved.order),
+        }
+        : current));
+    } catch (error) {
+      if (seq !== pageSortRequestSeqRef.current) {
+        return;
+      }
+      setPluginSettings((current) => (current
+        ? { ...current, pageSortMode: previousSortMode, pageOrder: previousOrder }
+        : current));
+      message.error(
+        t('plugins.sidebar.sort.saveFailed', { error: formatPluginError(error) }),
+      );
+    }
+  }, [message, pluginSettings?.pageOrder, pluginSettings?.pageSortMode, t]);
+
+  const handlePageOrderChange = React.useCallback(async (nextOrder: string[]) => {
+    const normalizedOrder = normalizePluginOrderIds(nextOrder);
+    const previousSortMode = normalizePluginListSortMode(pluginSettings?.pageSortMode);
+    const previousOrder = normalizePluginOrderIds(pluginSettings?.pageOrder);
+    const seq = pageSortRequestSeqRef.current + 1;
+    pageSortRequestSeqRef.current = seq;
+    setPluginSettings((current) => (current
+      ? { ...current, pageSortMode: 'custom', pageOrder: normalizedOrder }
+      : current));
+    try {
+      const saved = await setPluginPageSort({
+        sortMode: 'custom',
+        order: normalizedOrder,
+      });
+      if (seq !== pageSortRequestSeqRef.current) {
+        return;
+      }
+      setPluginSettings((current) => (current
+        ? {
+          ...current,
+          pageSortMode: normalizePluginListSortMode(saved.sortMode),
+          pageOrder: normalizePluginOrderIds(saved.order),
+        }
+        : current));
+    } catch (error) {
+      if (seq !== pageSortRequestSeqRef.current) {
+        return;
+      }
+      setPluginSettings((current) => (current
+        ? { ...current, pageSortMode: previousSortMode, pageOrder: previousOrder }
+        : current));
+      message.error(
+        t('plugins.sidebar.sort.reorderFailed', { error: formatPluginError(error) }),
+      );
+    }
+  }, [message, pluginSettings?.pageOrder, pluginSettings?.pageSortMode, t]);
 
   // One switch shared by the installed list, market and runtime settings; it
   // only rewrites `npmRegistry`, so the other settings are carried through.
@@ -1014,6 +1110,10 @@ const PluginsPage: React.FC = () => {
               bunStatus={bunStatus}
               bunBusy={bunBusy}
               onBunClick={() => void handleBunClick()}
+              pageSortMode={pluginSettings?.pageSortMode}
+              pageOrder={pluginSettings?.pageOrder}
+              onPageSortModeChange={handlePageSortModeChange}
+              onPageOrderChange={handlePageOrderChange}
             />
             {sidebarOverlay ? (
               <button
@@ -1133,6 +1233,9 @@ const PluginsPage: React.FC = () => {
                 onDataChanged={reloadSharedData}
                 onBrowseMarket={() => handleSelectTab('market')}
                 onOpenRuntime={() => handleSelectTab('runtime')}
+                channelSortMode={pluginSettings?.channelSortMode}
+                channelOrder={pluginSettings?.channelOrder}
+                onChannelSortChange={handleChannelSortChange}
               />
             </div>
           ) : null}

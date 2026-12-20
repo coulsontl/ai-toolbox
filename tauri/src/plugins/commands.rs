@@ -39,7 +39,8 @@ use super::types::{
     BulkManageChannelTagsInput, BulkManageChannelTagsResult, DeclaredFsRootStatus,
     ExtensionFsGrant, ExtensionProcessGrant, ExtensionTrayItemsSnapshot, GatewayHookStateDto,
     InstalledPluginRecord, MarketPluginListing, MarketSourceRecord, PluginAccountMetaRecord,
-    PluginKind, PluginPageSession, PluginProviderOptionValue, PluginSettings, PluginToolDto,
+    PluginKind, PluginListSortState, PluginPageSession, PluginProviderOptionValue, PluginSettings,
+    PluginToolDto,
     PluginToolsSummaryDto, PluginTrayMenuItem, ReaderProbeInput, ReaderProbeResult,
     ReaderRuntimePathProbe, RegisteredPluginAction, RegisteredPluginGatewayWidget,
     RegisteredPluginPage, RegisteredPluginPanel, RegisteredPluginReader, RegisteredPluginTab,
@@ -629,6 +630,31 @@ pub async fn plugins_reorder_plugins(
         json!({ "updatedCount": records.len(), "updatedIds": plugin_ids }),
     );
     Ok(records)
+}
+
+/// Persist the plugin channel list sort mode and/or custom order. The state is
+/// backend-owned; a generic settings save preserves the stored values.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_channel_sort(
+    manager: State<'_, PluginManagerState>,
+    sort_mode: Option<String>,
+    order: Option<Vec<String>>,
+) -> Result<PluginListSortState, String> {
+    store::set_channel_sort(manager.db(), sort_mode.as_deref(), order.as_deref())
+}
+
+/// Persist the plugin page list sort mode and/or custom order, then notify
+/// open host views so the page list refreshes.
+#[ai_toolbox_rpc_macros::command]
+pub fn plugins_set_page_sort(
+    app: AppHandle,
+    manager: State<'_, PluginManagerState>,
+    sort_mode: Option<String>,
+    order: Option<Vec<String>>,
+) -> Result<PluginListSortState, String> {
+    let saved = store::set_page_sort(manager.db(), sort_mode.as_deref(), order.as_deref())?;
+    let _ = app.emit("plugin-page-sort-changed", ());
+    Ok(saved)
 }
 
 // ---- custom pages ----------------------------------------------------------

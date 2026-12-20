@@ -476,6 +476,8 @@ async fn plugins(
         "plugins_set_enabled" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_enabled, app, args),
         "plugins_set_options" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_options, app, args),
         "plugins_reorder_plugins" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_reorder_plugins, app, args),
+        "plugins_set_channel_sort" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_channel_sort, app, args),
+        "plugins_set_page_sort" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_set_page_sort, app, args),
         "plugins_list_markets" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_list_markets, app, args),
         "plugins_add_market" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_add_market, app, args),
         "plugins_update_market" => invoke_rpc!(crate::plugins::commands::__rpc_plugins_update_market, app, args),

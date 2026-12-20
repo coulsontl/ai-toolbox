@@ -69,7 +69,12 @@ export const usePluginPages = (): PluginPagesState => {
         // The event bridge is unavailable in a browser preview.
       });
     };
-    for (const eventName of ['plugins-changed', 'plugins-updated', 'config-changed']) {
+    for (const eventName of [
+      'plugins-changed',
+      'plugins-updated',
+      'config-changed',
+      'plugin-page-sort-changed',
+    ]) {
       subscribe(eventName);
     }
 

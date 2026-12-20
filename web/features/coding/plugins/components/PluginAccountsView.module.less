@@ -145,6 +145,87 @@
   margin-left: auto;
 }
 
+.sortTrigger {
+  display: inline-flex;
+  max-width: 100%;
+  height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--pl-border-strong);
+  border-radius: 999px;
+  background: var(--pl-surface);
+  color: var(--pl-text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    border-color 150ms var(--pl-ease),
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover {
+    border-color: var(--pl-text-muted);
+    background: var(--pl-surface-hover);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
+.sortTriggerActive {
+  border-color: var(--pl-accent-border);
+  background: color-mix(in srgb, var(--pl-accent-bg) 55%, var(--pl-surface));
+  color: var(--pl-accent-text);
+
+  &:hover {
+    border-color: var(--pl-accent-border);
+    background: color-mix(in srgb, var(--pl-accent-bg) 70%, var(--pl-surface));
+  }
+}
+
+.sortTriggerIcon {
+  flex: 0 0 auto;
+  color: var(--pl-text-secondary);
+}
+
+.sortTriggerActive .sortTriggerIcon {
+  color: var(--pl-accent-text);
+}
+
+.sortTriggerChevron {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+}
+
+.sortMenuCheck {
+  color: var(--color-primary);
+}
+
+.sortMenuCheckSlot {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+}
+
+.sortMenuLabel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sortMenuHint {
+  color: var(--color-text-tertiary);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
 .summaryText {
   flex: 0 0 auto;
   color: var(--pl-text-muted);
@@ -511,6 +592,13 @@
   justify-content: center;
 }
 
+.dragHandleCell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+}
+
 .tableHeader {
   padding: 8px 14px;
   border-bottom: 1px solid var(--pl-border);
@@ -525,6 +613,54 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+}
+
+.tableHeaderChannel {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.channelSortHeaderButton {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pl-text-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: color 150ms var(--pl-ease);
+
+  &:hover {
+    color: var(--pl-text-secondary);
+  }
+
+  &:focus-visible {
+    border-radius: 4px;
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
+.channelSortHeaderIcon,
+.channelSortHeaderIconActive {
+  flex: 0 0 auto;
+}
+
+.channelSortHeaderIcon {
+  color: var(--pl-text-muted);
+}
+
+.channelSortHeaderIconActive {
+  color: var(--pl-accent-text);
 }
 
 .tableHeaderActions {
@@ -543,6 +679,53 @@
 
   &:hover {
     background: color-mix(in srgb, var(--pl-surface-raised) 55%, var(--pl-surface));
+  }
+}
+
+.tableRow.tableRowDragging,
+.tableRow.tableRowDragging:hover {
+  position: relative;
+  z-index: 2;
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface-raised);
+  box-shadow: var(--pl-shadow-card-hover);
+}
+
+.rowDragHandle {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--pl-radius-tag);
+  background: transparent;
+  color: var(--pl-text-muted);
+  cursor: grab;
+  touch-action: none;
+  transition:
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover:not(:disabled) {
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-secondary);
+  }
+
+  &:active {
+    cursor: grabbing;
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 1px;
   }
 }
 
@@ -1790,6 +1973,9 @@
   .resetFilterButton,
   .iconButton,
   .actionButton,
+  .sortTrigger,
+  .channelSortHeaderButton,
+  .rowDragHandle,
   .autoCheckinScheduleLink,
   .textButton,
   .rowTextButton,

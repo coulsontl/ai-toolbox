@@ -1430,6 +1430,42 @@ test('buildChannelTableGridLayout derives tracks and minWidth from visible colum
   );
   assert.equal(malformed.gridTemplateColumns, allVisible.gridTemplateColumns);
   assert.equal(malformed.minWidth, allVisible.minWidth);
+
+  // Drag handle column prepends a 28px track and is mutually exclusive with
+  // the bulk checkbox column (bulk mode wins).
+  const withDrag = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    false,
+    true,
+  );
+  assert.equal(
+    withDrag.gridTemplateColumns,
+    `28px ${allVisible.gridTemplateColumns}`,
+  );
+  assert.equal(withDrag.minWidth, allVisible.minWidth + 28 + 10);
+
+  const bulkWithDrag = buildChannelTableGridLayout(
+    DEFAULT_CHANNEL_COLUMN_VISIBILITY,
+    true,
+    true,
+  );
+  assert.equal(bulkWithDrag.gridTemplateColumns, bulk.gridTemplateColumns);
+  assert.equal(bulkWithDrag.minWidth, bulk.minWidth);
+
+  const compactWithDrag = buildChannelTableGridLayout({
+    source: false,
+    tags: false,
+    endpoints: false,
+    account: false,
+    quota: false,
+    proxy: false,
+    status: false,
+  }, false, true);
+  assert.equal(
+    compactWithDrag.gridTemplateColumns,
+    '28px minmax(200px, 1.8fr) minmax(196px, auto)',
+  );
+  assert.equal(compactWithDrag.minWidth, 200 + 196 + 28 + 10 + 28 + 10);
 });
 
 const quotaT = ((key: string, options?: Record<string, unknown>) => {

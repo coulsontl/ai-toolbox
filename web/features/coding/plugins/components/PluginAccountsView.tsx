@@ -10,10 +10,17 @@ import {
   type MenuProps,
 } from 'antd';
 import {
+  ArrowDown,
+  ArrowDownAZ,
   ArrowLeftRight,
+  ArrowUp,
+  ArrowUpAZ,
+  ArrowUpDown,
   CalendarCheck,
   Check,
+  ChevronDown,
   CircleAlert,
+  GripVertical,
   KeyRound,
   MoreHorizontal,
   Pencil,
@@ -33,6 +40,23 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
+import {
+  DndContext,
+  closestCenter,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
+import { CSS } from '@dnd-kit/utilities';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import {
   formatProxyAddress,
@@ -47,6 +71,7 @@ import {
   listCustomChannelQuotas,
   listPluginAccounts,
   refreshCustomChannelUsage,
+  setPluginChannelSort,
   updateCustomChannel,
   type BulkManageChannelTagsResult,
   type ChannelQuotaRecord,
@@ -57,6 +82,8 @@ import {
   type InstalledPluginRecord,
   type PluginAccountSummary,
   type PluginCheckinResult,
+  type PluginListSortMode,
+  type PluginListSortState,
   type PluginProviderRow,
   type RegisteredPluginAction,
   type RegisteredPluginPanel,
@@ -78,8 +105,12 @@ import {
   getCustomChannelOrigin,
   maskCustomChannelApiKey,
   normalizeChannelColumnVisibility,
+  normalizePluginListSortMode,
+  normalizePluginOrderIds,
+  reorderIdsByDrag,
   resolveCustomChannelSupportedProtocols,
   resolvePluginProviderSupportedProtocols,
+  sortChannelRows,
   summarizeCustomChannelQuota,
   summarizePluginChannelQuota,
   type ChannelColumnVisibility,
@@ -153,6 +184,86 @@ interface PluginAccountsViewProps {
   onDataChanged: () => Promise<void>;
   onBrowseMarket: () => void;
   onOpenRuntime: () => void;
+  /** Persisted channel sort mode; defaults to `'custom'` when omitted. */
+  channelSortMode?: PluginListSortMode;
+  /** Persisted custom channel order (channel ids). */
+  channelOrder?: string[];
+  /** Optimistically sync parent settings after a sort or drag reorder. */
+  onChannelSortChange?: (next: PluginListSortState) => void;
+}
+
+interface SortableChannelRowProps {
+  rowId: string;
+  draggable: boolean;
+  dragHandleLabel: string;
+  gridStyle: React.CSSProperties;
+  onClick: (event: React.MouseEvent<HTMLDivElement>) => void;
+  children: (dragHandle: React.ReactNode) => React.ReactNode;
+}
+
+/** One draggable channel row; only the 28px handle activates dragging. */
+const SortableChannelRow: React.FC<SortableChannelRowProps> = ({
+  rowId,
+  draggable,
+  dragHandleLabel,
+  gridStyle,
+  onClick,
+  children,
+}) => {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({
+    id: rowId,
+    disabled: { draggable: !draggable, droppable: !draggable },
+  });
+
+  return (
+    <div
+      ref={setNodeRef}
+      className={`${styles.tableRow}${isDragging ? ` ${styles.tableRowDragging}` : ''}`}
+      style={{
+        ...gridStyle,
+        transform: CSS.Transform.toString(transform),
+        transition,
+      }}
+      onClick={onClick}
+    >
+      {children(
+        <button
+          ref={setActivatorNodeRef}
+          type="button"
+          className={styles.rowDragHandle}
+          aria-label={dragHandleLabel}
+          disabled={!draggable}
+          onClick={(event) => event.stopPropagation()}
+          {...attributes}
+          {...listeners}
+        >
+          <GripVertical size={14} aria-hidden="true" />
+        </button>,
+      )}
+    </div>
+  );
+};
+
+function renderPluginSortIcon(
+  mode: PluginListSortMode,
+  size: number,
+  className?: string,
+): React.ReactNode {
+  if (mode === 'name_asc') {
+    return <ArrowDownAZ size={size} className={className} aria-hidden="true" />;
+  }
+  if (mode === 'name_desc') {
+    return <ArrowUpAZ size={size} className={className} aria-hidden="true" />;
+  }
+  return <ArrowUpDown size={size} className={className} aria-hidden="true" />;
 }
 
 const SEARCH_DEBOUNCE_MS = 150;
@@ -198,6 +309,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   onDataChanged,
   onBrowseMarket,
   onOpenRuntime,
+  channelSortMode,
+  channelOrder,
+  onChannelSortChange,
 }) => {
   const { t, i18n } = useTranslation();
   const { message, modal } = App.useApp();
@@ -262,6 +376,12 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [checkinSnapshotLoading, setCheckinSnapshotLoading] = React.useState(false);
   const [checkinSnapshotError, setCheckinSnapshotError] = React.useState<string | null>(null);
   const [usageRefreshNonce, setUsageRefreshNonce] = React.useState(0);
+  const [reorderingChannels, setReorderingChannels] = React.useState(false);
+  const [localChannelSort, setLocalChannelSort] = React.useState<PluginListSortState>({
+    sortMode: 'custom',
+    order: [],
+  });
+  const channelSortRequestSeqRef = React.useRef(0);
   const loadSeqRef = React.useRef(0);
   const providerRequestSeqRef = React.useRef(0);
   const pluginProvidersRef = React.useRef<PluginProviderRow[]>([]);
@@ -288,6 +408,22 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     loaded: proxyProfilesLoaded,
     loadFailed: proxyProfilesLoadFailed,
   } = useProxyProfiles(active && columnVisibility.proxy);
+
+  const resolvedChannelSortMode = normalizePluginListSortMode(
+    channelSortMode ?? localChannelSort.sortMode,
+  );
+  const resolvedChannelOrder = React.useMemo(
+    () => normalizePluginOrderIds(channelOrder ?? localChannelSort.order),
+    [channelOrder, localChannelSort.order],
+  );
+  const applyChannelSortChange = React.useCallback((next: PluginListSortState) => {
+    setLocalChannelSort(next);
+    onChannelSortChange?.(next);
+  }, [onChannelSortChange]);
+  const channelSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
   const tableProxyBadgeLabels = React.useMemo<ProxySelectionBadgeLabels>(() => ({
     inherit: t('plugins.accounts.proxy.followApp'),
@@ -751,6 +887,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     return [...pluginRows, ...customRows];
   }, [accountCountByProvider, customChannels, pluginProviders]);
 
+  const sortedRows = React.useMemo(
+    () => sortChannelRows(
+      rows,
+      resolvedChannelSortMode,
+      resolvedChannelOrder,
+      i18n.language,
+    ),
+    [i18n.language, resolvedChannelOrder, resolvedChannelSortMode, rows],
+  );
+
   const stats = React.useMemo(() => computeChannelStats(rows), [rows]);
 
   const tagCounts = React.useMemo(() => collectChannelTagCounts(rows), [rows]);
@@ -831,7 +977,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     [modelOptions],
   );
 
-  const filteredRows = React.useMemo(() => filterChannelRows(rows, {
+  const filteredRows = React.useMemo(() => filterChannelRows(sortedRows, {
     search,
     source: sourceFilter,
     statuses: statusFilter,
@@ -841,9 +987,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   }), [
     accountsLoadFailed,
     modelFilter,
-    rows,
     search,
     showEmptyPlugins,
+    sortedRows,
     sourceFilter,
     statusFilter,
     tagFilter,
@@ -853,6 +999,13 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     () => paginateItems(filteredRows, page, pageSize),
     [filteredRows, page, pageSize],
   );
+
+  const showDragColumn = resolvedChannelSortMode === 'custom'
+    && !bulkMode
+    && rows.length > 1;
+  const canDragCurrentPage = showDragColumn
+    && paginated.pageItems.length > 1
+    && !reorderingChannels;
 
   // Keep the stored page valid when the filtered list shrinks (e.g. deletion).
   React.useEffect(() => {
@@ -873,8 +1026,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   );
 
   const tableGridLayout = React.useMemo(
-    () => buildChannelTableGridLayout(columnVisibility, bulkMode),
-    [bulkMode, columnVisibility],
+    () => buildChannelTableGridLayout(columnVisibility, bulkMode, showDragColumn),
+    [bulkMode, columnVisibility, showDragColumn],
   );
   const tableGridStyle = React.useMemo<React.CSSProperties>(() => ({
     gridTemplateColumns: tableGridLayout.gridTemplateColumns,
@@ -911,6 +1064,151 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       // Storage can be unavailable; the page size still updates in memory.
     }
   }, []);
+
+  const channelSortLabel = resolvedChannelSortMode === 'name_asc'
+    ? t('plugins.accounts.sort.triggerNameAsc')
+    : resolvedChannelSortMode === 'name_desc'
+      ? t('plugins.accounts.sort.triggerNameDesc')
+      : t('plugins.accounts.sort.triggerCustom');
+
+  const channelSortMenuItems: MenuProps['items'] = [
+    {
+      key: 'custom',
+      icon: resolvedChannelSortMode === 'custom'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: (
+        <span className={styles.sortMenuLabel}>
+          <span>{t('plugins.accounts.sort.menuCustom')}</span>
+          <span className={styles.sortMenuHint}>
+            {t('plugins.accounts.sort.menuCustomHint')}
+          </span>
+        </span>
+      ),
+    },
+    {
+      key: 'name_asc',
+      icon: resolvedChannelSortMode === 'name_asc'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: t('plugins.accounts.sort.menuNameAsc'),
+    },
+    {
+      key: 'name_desc',
+      icon: resolvedChannelSortMode === 'name_desc'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: t('plugins.accounts.sort.menuNameDesc'),
+    },
+  ];
+
+  const handleChannelSortModeChange = React.useCallback(async (
+    nextMode: PluginListSortMode,
+  ) => {
+    const targetMode = normalizePluginListSortMode(nextMode);
+    if (targetMode === resolvedChannelSortMode) {
+      return;
+    }
+    const previous: PluginListSortState = {
+      sortMode: resolvedChannelSortMode,
+      order: resolvedChannelOrder,
+    };
+    const seq = channelSortRequestSeqRef.current + 1;
+    channelSortRequestSeqRef.current = seq;
+    applyChannelSortChange({ sortMode: targetMode, order: resolvedChannelOrder });
+    try {
+      const saved = await setPluginChannelSort({ sortMode: targetMode });
+      if (seq !== channelSortRequestSeqRef.current) {
+        return;
+      }
+      applyChannelSortChange({
+        sortMode: normalizePluginListSortMode(saved.sortMode),
+        order: normalizePluginOrderIds(saved.order),
+      });
+    } catch (error) {
+      if (seq !== channelSortRequestSeqRef.current) {
+        return;
+      }
+      applyChannelSortChange(previous);
+      message.error(
+        t('plugins.accounts.sort.saveFailed', { error: formatPluginError(error) }),
+      );
+    }
+  }, [
+    applyChannelSortChange,
+    message,
+    resolvedChannelOrder,
+    resolvedChannelSortMode,
+    t,
+  ]);
+
+  const handleChannelHeaderSortClick = React.useCallback(() => {
+    const nextMode: PluginListSortMode = resolvedChannelSortMode === 'custom'
+      ? 'name_asc'
+      : resolvedChannelSortMode === 'name_asc'
+        ? 'name_desc'
+        : 'custom';
+    void handleChannelSortModeChange(nextMode);
+  }, [handleChannelSortModeChange, resolvedChannelSortMode]);
+
+  const handleChannelDragEnd = React.useCallback(async (event: DragEndEvent) => {
+    if (reorderingChannels) {
+      return;
+    }
+    const { active, over } = event;
+    if (!over || active.id === over.id) {
+      return;
+    }
+    const activeId = String(active.id);
+    const overId = String(over.id);
+    const customOrderedIds = sortChannelRows(
+      rows,
+      'custom',
+      resolvedChannelOrder,
+      i18n.language,
+    ).map((row) => row.provider.id);
+    const nextOrder = reorderIdsByDrag(customOrderedIds, activeId, overId);
+    if (!nextOrder) {
+      return;
+    }
+    const previous: PluginListSortState = {
+      sortMode: resolvedChannelSortMode,
+      order: resolvedChannelOrder,
+    };
+    const seq = channelSortRequestSeqRef.current + 1;
+    channelSortRequestSeqRef.current = seq;
+    setReorderingChannels(true);
+    applyChannelSortChange({ sortMode: 'custom', order: nextOrder });
+    try {
+      const saved = await setPluginChannelSort({ sortMode: 'custom', order: nextOrder });
+      if (seq !== channelSortRequestSeqRef.current) {
+        return;
+      }
+      applyChannelSortChange({
+        sortMode: normalizePluginListSortMode(saved.sortMode),
+        order: normalizePluginOrderIds(saved.order),
+      });
+    } catch (error) {
+      if (seq !== channelSortRequestSeqRef.current) {
+        return;
+      }
+      applyChannelSortChange(previous);
+      message.error(
+        t('plugins.accounts.sort.reorderFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setReorderingChannels(false);
+    }
+  }, [
+    applyChannelSortChange,
+    i18n.language,
+    message,
+    reorderingChannels,
+    resolvedChannelOrder,
+    resolvedChannelSortMode,
+    rows,
+    t,
+  ]);
 
   const columnSettingItems = React.useMemo<
     TableColumnSettingItem<ChannelOptionalColumnKey>[]
@@ -1929,13 +2227,8 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       </div>
     );
 
-    return (
-      <div
-        key={provider.id}
-        className={styles.tableRow}
-        style={tableGridStyle}
-        onClick={(event) => handleRowClick(event, activateRow)}
-      >
+    const cells = (
+      <>
         {bulkMode ? (
           <div
             className={styles.bulkCheckboxCell}
@@ -2202,6 +2495,39 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             </>
           )}
         </div>
+      </>
+    );
+
+    if (showDragColumn) {
+      return (
+        <SortableChannelRow
+          key={provider.id}
+          rowId={provider.id}
+          draggable={canDragCurrentPage}
+          dragHandleLabel={t('plugins.accounts.sort.dragHandle', {
+            name: provider.name || provider.id,
+          })}
+          gridStyle={tableGridStyle}
+          onClick={(event) => handleRowClick(event, activateRow)}
+        >
+          {(dragHandle) => (
+            <>
+              <div className={styles.dragHandleCell}>{dragHandle}</div>
+              {cells}
+            </>
+          )}
+        </SortableChannelRow>
+      );
+    }
+
+    return (
+      <div
+        key={provider.id}
+        className={styles.tableRow}
+        style={tableGridStyle}
+        onClick={(event) => handleRowClick(event, activateRow)}
+      >
+        {cells}
       </div>
     );
   };
@@ -2474,6 +2800,32 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               <X size={13} aria-hidden="true" />
             </button>
           ) : null}
+          <Dropdown
+            trigger={['click']}
+            placement="bottomRight"
+            menu={{
+              items: channelSortMenuItems,
+              onClick: ({ key }) =>
+                void handleChannelSortModeChange(normalizePluginListSortMode(key)),
+            }}
+          >
+            <button
+              type="button"
+              className={`${styles.sortTrigger} ${
+                resolvedChannelSortMode !== 'custom' ? styles.sortTriggerActive : ''
+              }`}
+              aria-haspopup="menu"
+              aria-label={channelSortLabel}
+            >
+              {renderPluginSortIcon(
+                resolvedChannelSortMode,
+                13,
+                styles.sortTriggerIcon,
+              )}
+              <span>{channelSortLabel}</span>
+              <ChevronDown size={12} className={styles.sortTriggerChevron} aria-hidden="true" />
+            </button>
+          </Dropdown>
           <ChannelColumnSettings
             columns={columnSettingItems}
             onToggle={handleToggleColumn}
@@ -2595,7 +2947,46 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                   />
                 </span>
               ) : null}
-              <span>{t('plugins.accounts.table.channel')}</span>
+              {showDragColumn ? (
+                <span className={styles.dragHandleCell} aria-hidden="true" />
+              ) : null}
+              <span className={styles.tableHeaderChannel}>
+                <Tooltip
+                  title={t('plugins.accounts.sort.headerTooltip', {
+                    mode: channelSortLabel,
+                  })}
+                >
+                  <button
+                    type="button"
+                    className={styles.channelSortHeaderButton}
+                    aria-label={t('plugins.accounts.sort.headerAria', {
+                      mode: channelSortLabel,
+                    })}
+                    onClick={handleChannelHeaderSortClick}
+                  >
+                    <span>{t('plugins.accounts.table.channel')}</span>
+                    {resolvedChannelSortMode === 'name_asc' ? (
+                      <ArrowUp
+                        size={12}
+                        className={styles.channelSortHeaderIconActive}
+                        aria-hidden="true"
+                      />
+                    ) : resolvedChannelSortMode === 'name_desc' ? (
+                      <ArrowDown
+                        size={12}
+                        className={styles.channelSortHeaderIconActive}
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <ArrowUpDown
+                        size={12}
+                        className={styles.channelSortHeaderIcon}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                </Tooltip>
+              </span>
               {columnVisibility.source ? (
                 <span>{t('plugins.accounts.table.source')}</span>
               ) : null}
@@ -2621,7 +3012,23 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
                 {t('plugins.accounts.table.actions')}
               </span>
             </div>
-            {paginated.pageItems.map(renderRow)}
+            {showDragColumn ? (
+              <DndContext
+                sensors={channelSensors}
+                collisionDetection={closestCenter}
+                modifiers={[restrictToVerticalAxis]}
+                onDragEnd={(event) => void handleChannelDragEnd(event)}
+              >
+                <SortableContext
+                  items={paginated.pageItems.map((row) => row.provider.id)}
+                  strategy={verticalListSortingStrategy}
+                >
+                  {paginated.pageItems.map(renderRow)}
+                </SortableContext>
+              </DndContext>
+            ) : (
+              paginated.pageItems.map(renderRow)
+            )}
           </div>
           <PluginTablePagination
             page={paginated.page}
