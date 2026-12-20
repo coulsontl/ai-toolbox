@@ -6,6 +6,8 @@
 //! its existing signature and emits the same event through the scheduler's
 //! captured app handle.
 
+use std::collections::HashMap;
+
 use serde_json::json;
 use crate::host::{AppHandle, State};
 
@@ -16,8 +18,8 @@ use super::runs;
 use super::scheduler::emit_checkin_changed;
 use super::store;
 use super::types::{
-    CheckinPlan, CheckinPlanInput, CheckinRetryConfig, CheckinRunsQuery, CheckinRunsResponse,
-    CheckinScheduleConfig, CheckinScheduleSnapshot, RunCheckinPlanResult,
+    CheckinPlan, CheckinPlanInput, CheckinRetryConfig, CheckinRunRecord, CheckinRunsQuery,
+    CheckinRunsResponse, CheckinScheduleConfig, CheckinScheduleSnapshot, RunCheckinPlanResult,
 };
 
 /// Current schedule configuration, per-account slot statuses, window groups
@@ -131,12 +133,35 @@ pub async fn plugins_checkin_run_plan_now(
     Ok(result)
 }
 
+/// Fill missing or id-equal historical provider names with the current
+/// display name without rewriting the persisted JSONL run files.
+fn enrich_run_provider_names(
+    items: &mut [CheckinRunRecord],
+    provider_names: &HashMap<String, String>,
+) {
+    for item in items {
+        let provider_id = item.provider_id.trim();
+        let provider_name = item.provider_name.trim();
+        if provider_name.is_empty() || provider_name == provider_id {
+            if let Some(display_name) = provider_names.get(provider_id) {
+                let display_name = display_name.trim();
+                if !display_name.is_empty() {
+                    item.provider_name = display_name.to_string();
+                }
+            }
+        }
+    }
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub fn plugins_checkin_list_runs(
     manager: State<'_, PluginManagerState>,
     query: Option<CheckinRunsQuery>,
 ) -> Result<CheckinRunsResponse, String> {
-    runs::list_runs(manager.paths(), query.unwrap_or_default())
+    let mut response = runs::list_runs(manager.paths(), query.unwrap_or_default())?;
+    let provider_names = store::provider_display_names(manager.inner());
+    enrich_run_provider_names(&mut response.items, &provider_names);
+    Ok(response)
 }
 
 #[ai_toolbox_rpc_macros::command]
@@ -147,4 +172,40 @@ pub fn plugins_checkin_clear_runs(
     let removed = runs::clear_runs(manager.paths())?;
     emit_checkin_changed(&app, json!({ "change": "runs-cleared", "removed": removed }));
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_run_provider_names_uses_live_names_only_when_needed() {
+        let provider_names = HashMap::from([
+            ("anyrouter".to_string(), "AnyRouter".to_string()),
+            ("known".to_string(), "Known Channel".to_string()),
+        ]);
+        let mut items = vec![
+            CheckinRunRecord {
+                provider_id: "anyrouter".to_string(),
+                provider_name: "anyrouter".to_string(),
+                ..Default::default()
+            },
+            CheckinRunRecord {
+                provider_id: "known".to_string(),
+                provider_name: "Historical Name".to_string(),
+                ..Default::default()
+            },
+            CheckinRunRecord {
+                provider_id: "uninstalled".to_string(),
+                provider_name: "uninstalled".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        enrich_run_provider_names(&mut items, &provider_names);
+
+        assert_eq!(items[0].provider_name, "AnyRouter");
+        assert_eq!(items[1].provider_name, "Historical Name");
+        assert_eq!(items[2].provider_name, "uninstalled");
+    }
 }

@@ -327,7 +327,10 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
     }
     for (const run of runs) {
       if (run.providerId && !map.has(run.providerId)) {
-        map.set(run.providerId, run.providerName?.trim() || run.providerId);
+        map.set(
+          run.providerId,
+          providerNameById.get(run.providerId) || run.providerName?.trim() || run.providerId,
+        );
       }
     }
     return [...map.entries()]
@@ -1281,7 +1284,9 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
                 const accountName = run.accountDisplayName?.trim() || run.accountKey;
                 const showAccountKey = Boolean(run.accountKey)
                   && run.accountKey !== accountName;
-                const providerName = run.providerName?.trim() || run.providerId;
+                const providerName = providerNameById.get(run.providerId)
+                  || run.providerName?.trim()
+                  || run.providerId;
                 const sourceText = runSourceLabel(run);
                 const messageText = runMessageText(run);
                 return (
