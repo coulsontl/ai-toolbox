@@ -19,13 +19,13 @@ use super::api_keys::types::ApiKeyAccessScope;
 use super::bun_host::PluginToolSet;
 use super::search_hub::budget::{cap_fetch_response, cap_search_response, serialized_chars};
 use super::search_hub::router::{
-    execute_fetch, execute_search, validate_fetch_url, SearchBackend, MAX_FETCH_URLS,
+    execute_fetch, execute_search, SearchBackend, MAX_FETCH_URLS,
 };
 use super::search_hub::types::{
     PluginSearchConfig, PluginWebFetchRequest, PluginWebFetchResponse, PluginWebSearchRequest,
     PluginWebSearchResponse, SearchSource, MODE_FAST, SEARCH_MODES,
 };
-use super::search_hub::QueryCache;
+use super::search_hub::{validate_fetch_url, QueryCache};
 use super::{store, PluginManagerState};
 
 /// Where the plugin tools MCP server is served.
@@ -432,7 +432,7 @@ fn web_search_tool_definition(max_queries: usize) -> Value {
 fn web_fetch_tool_definition() -> Value {
     json!({
         "name": "web_fetch",
-        "description": "Fetch and extract readable content from 1-10 http/https URLs in parallel through the enabled plugin sources that support reading pages. Sources are tried in the configured fetch order and the next source is tried when extraction fails or the content is too short.",
+        "description": "Fetch and extract readable content from 1-10 public http/https URLs in parallel through the enabled plugin sources that support reading pages. Specialized priority readers (such as GitHub) are tried first by default and automatically fall back to the configured fetch order when they do not handle a URL; the next source is tried when extraction fails or the content is too short.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1056,15 +1056,21 @@ mod tests {
 
     // ---- built-in web_search / web_fetch MCP tools --------------------------
 
+    use std::net::IpAddr;
     use std::sync::Mutex;
     use std::time::Duration;
 
     use crate::plugins::search_hub::budget::serialized_chars;
     use crate::plugins::search_hub::types::{all_search_modes, ReadPage, SearchPage};
 
+    fn public_test_ip() -> IpAddr {
+        IpAddr::from([93, 184, 216, 34])
+    }
+
     struct StubBackend {
         pages: Vec<SearchPage>,
         read_content: String,
+        resolved_ips: Vec<IpAddr>,
         search_calls: Mutex<Vec<(String, usize)>>,
         read_calls: Mutex<Vec<String>>,
     }
@@ -1074,6 +1080,7 @@ mod tests {
             Self {
                 pages,
                 read_content: "x".repeat(500),
+                resolved_ips: vec![public_test_ip()],
                 search_calls: Mutex::new(Vec::new()),
                 read_calls: Mutex::new(Vec::new()),
             }
@@ -1083,9 +1090,15 @@ mod tests {
             Self {
                 pages: Vec::new(),
                 read_content: content.to_string(),
+                resolved_ips: vec![public_test_ip()],
                 search_calls: Mutex::new(Vec::new()),
                 read_calls: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_resolved_ips(mut self, ips: Vec<IpAddr>) -> Self {
+            self.resolved_ips = ips;
+            self
         }
 
         fn search_calls(&self) -> Vec<(String, usize)> {
@@ -1134,6 +1147,15 @@ mod tests {
                     content: self.read_content.clone(),
                 })
             })
+        }
+
+        fn resolve_host<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> crate::plugins::search_hub::SearchBackendFuture<'a, Result<Vec<IpAddr>, String>> {
+            let resolved_ips = self.resolved_ips.clone();
+            Box::pin(async move { Ok(resolved_ips) })
         }
     }
 
@@ -1207,6 +1229,9 @@ mod tests {
             tools[1]["inputSchema"]["properties"]["urls"]["maxItems"],
             10
         );
+        let fetch_description = tools[1]["description"].as_str().unwrap();
+        assert!(fetch_description.contains("priority readers"));
+        assert!(fetch_description.contains("fetch order"));
 
         // A disabled source exposes neither tool.
         let mut disabled = search_source("demo:web", true);
@@ -1666,6 +1691,48 @@ mod tests {
         assert_eq!(response.pages.len(), 1);
         assert_eq!(response.pages[0].channel, "demo:reader");
         assert_eq!(backend.read_calls(), vec!["https://example.com/a"]);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_tool_rejects_private_and_dns_blocked_urls_without_reading() {
+        let config = PluginSearchConfig::default();
+        let sources = vec![search_source("demo:reader", true)];
+
+        let backend = StubBackend::reader(&"ok".repeat(200));
+        for url in [
+            "http://127.0.0.1/secret",
+            "http://10.0.0.1/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost/secret",
+            "http://service.internal/secret",
+            "https://user:pass@example.com/secret",
+            "http://[::1]/secret",
+            "http://[64:ff9b::127.0.0.1]/secret",
+        ] {
+            let error = run_web_fetch_tool(&config, &sources, &backend, &json!({ "urls": [url] }))
+                .await
+                .unwrap_err();
+            assert!(!error.is_empty(), "{url} should be rejected");
+        }
+        assert!(backend.read_calls().is_empty());
+
+        // A public-looking hostname that resolves to a private address is
+        // blocked by the asynchronous DNS guard before any reader hook runs.
+        let private_dns = StubBackend::reader(&"ok".repeat(200))
+            .with_resolved_ips(vec![IpAddr::from([10, 0, 0, 8])]);
+        let error = run_web_fetch_tool(
+            &config,
+            &sources,
+            &private_dns,
+            &json!({ "urls": ["https://intranet.example.com/page"] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("non-public") || error.contains("Blocked"),
+            "{error}"
+        );
+        assert!(private_dns.read_calls().is_empty());
     }
 
     // ---- API key tool scope enforcement ------------------------------------

@@ -14,6 +14,7 @@ pub mod budget;
 pub mod cache;
 pub mod router;
 pub mod types;
+pub mod url_guard;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -30,8 +31,12 @@ pub use budget::{
 };
 pub use cache::QueryCache;
 pub use router::{
-    clean_url, execute_fetch, execute_search, normalize_url, rrf_merge, validate_fetch_url,
-    SearchBackend, SearchBackendFuture,
+    clean_url, execute_fetch, execute_search, normalize_url, rrf_merge, SearchBackend,
+    SearchBackendFuture,
+};
+pub use url_guard::{
+    fetch_url_target, is_public_ip, normalize_host, validate_fetch_url, FetchTarget,
+    DNS_LOOKUP_TIMEOUT,
 };
 pub use types::*;
 

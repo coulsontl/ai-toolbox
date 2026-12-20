@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,7 @@ use super::types::{
     PluginWebSearchError, PluginWebSearchHit, PluginWebSearchQueryResult, PluginWebSearchRequest,
     PluginWebSearchResponse, ReadPage, SearchPage, SearchSource, MODE_FAST, SEARCH_MODES,
 };
+use super::url_guard::{fetch_url_target, is_public_ip, validate_fetch_url, DNS_LOOKUP_TIMEOUT};
 
 /// Reciprocal Rank Fusion constant (the usual default).
 const RRF_K: f64 = 60.0;
@@ -240,6 +242,33 @@ pub trait SearchBackend: Send + Sync {
         url: &'a str,
         timeout: Duration,
     ) -> SearchBackendFuture<'a, Result<ReadPage, String>>;
+
+    /// Resolve a non-literal host for the `web_fetch` SSRF guard. The default
+    /// implementation performs a real DNS lookup (bounded by
+    /// [`DNS_LOOKUP_TIMEOUT`]) so production hosts cannot bypass it; tests
+    /// override it with fixed addresses to stay offline.
+    fn resolve_host<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> SearchBackendFuture<'a, Result<Vec<IpAddr>, String>> {
+        Box::pin(async move {
+            let lookup = tokio::time::timeout(
+                DNS_LOOKUP_TIMEOUT,
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "DNS lookup for '{host}' timed out after {}s",
+                    DNS_LOOKUP_TIMEOUT.as_secs()
+                )
+            })?;
+            let addresses =
+                lookup.map_err(|error| format!("Could not resolve '{host}': {error}"))?;
+            Ok(addresses.map(|address| address.ip()).collect())
+        })
+    }
 }
 
 async fn call_search_with_timeout(
@@ -561,39 +590,42 @@ pub async fn execute_search(
     };
     let no_cache = request.no_cache.unwrap_or(false);
 
-    let mut query_results = Vec::with_capacity(request.queries.len());
-    for query in &request.queries {
+    let mode_ref = mode.as_str();
+    let explicit_ref = explicit_channels.as_deref();
+    let calls = request.queries.iter().map(|query| {
         let cache_key = format!("{query}\u{1f}{cache_scope}\u{1f}{limit}");
-        if config.cache_enabled && !no_cache {
-            if let Some(mut hit) = cache.get(&cache_key) {
-                hit.cached = true;
-                hit.elapsed_ms = 0;
-                hit.channel_elapsed_ms.clear();
-                query_results.push(hit);
-                continue;
+        async move {
+            if config.cache_enabled && !no_cache {
+                if let Some(mut hit) = cache.get(&cache_key) {
+                    hit.cached = true;
+                    hit.elapsed_ms = 0;
+                    hit.channel_elapsed_ms.clear();
+                    return hit;
+                }
             }
+            let result = run_query(
+                config,
+                sources,
+                backend,
+                query.as_str(),
+                mode_ref,
+                explicit_ref,
+                limit,
+                fast_serial,
+            )
+            .await;
+            if config.cache_enabled && !result.results.is_empty() && result.errors.is_empty() {
+                cache.put(
+                    cache_key,
+                    result.clone(),
+                    Duration::from_secs(config.cache_ttl_secs),
+                    config.cache_max_entries,
+                );
+            }
+            result
         }
-        let result = run_query(
-            config,
-            sources,
-            backend,
-            query,
-            &mode,
-            explicit_channels.as_deref(),
-            limit,
-            fast_serial,
-        )
-        .await;
-        if config.cache_enabled && !result.results.is_empty() && result.errors.is_empty() {
-            cache.put(
-                cache_key,
-                result.clone(),
-                Duration::from_secs(config.cache_ttl_secs),
-                config.cache_max_entries,
-            );
-        }
-        query_results.push(result);
-    }
+    });
+    let query_results = join_all(calls).await;
 
     Ok(PluginWebSearchResponse {
         mode,
@@ -603,21 +635,6 @@ pub async fn execute_search(
 }
 
 // ---- page fetch -------------------------------------------------------------
-
-/// Only public-style `http://` and `https://` URLs with a host are accepted.
-pub fn validate_fetch_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("URL must not be empty".to_string());
-    }
-    let parsed = url::Url::parse(trimmed).map_err(|error| format!("Invalid URL '{trimmed}': {error}"))?;
-    match parsed.scheme() {
-        "http" | "https" if parsed.host_str().is_some_and(|host| !host.is_empty()) => Ok(()),
-        _ => Err(format!(
-            "Unsupported URL '{trimmed}': only http:// and https:// URLs are allowed"
-        )),
-    }
-}
 
 fn fetch_candidates(
     config: &PluginSearchConfig,
@@ -645,6 +662,7 @@ fn fetch_candidates(
             }
         }
         None => {
+            let mut configured: Vec<SearchSource> = Vec::new();
             for raw_name in &config.fetch_order {
                 let name = raw_name.trim();
                 if name.is_empty() {
@@ -655,19 +673,30 @@ fn fetch_candidates(
                     .find(|source| source.matches_name(name))
                 {
                     if seen.insert(source.source_key.clone()) {
-                        candidates.push(source.clone());
+                        configured.push(source.clone());
                     }
                 }
             }
-            let mut remaining: Vec<SearchSource> = enabled_readers
+            let mut unlisted_priority: Vec<SearchSource> = Vec::new();
+            let mut unlisted_ordinary: Vec<SearchSource> = Vec::new();
+            for source in enabled_readers
                 .iter()
                 .filter(|source| !seen.contains(&source.source_key))
-                .cloned()
-                .collect();
-            // `readPriority` readers go before ordinary readers; each group
-            // keeps its configured order.
-            remaining.sort_by_key(|source| (!source.read_priority, source.order));
-            candidates.extend(remaining);
+            {
+                if source.read_priority {
+                    unlisted_priority.push(source.clone());
+                } else {
+                    unlisted_ordinary.push(source.clone());
+                }
+            }
+            // Specialized `readPriority` readers that are not explicitly listed
+            // in `fetchOrder` are always tried before the general fetch order;
+            // an explicitly listed priority reader keeps its explicit position.
+            unlisted_priority.sort_by_key(|source| source.order);
+            unlisted_ordinary.sort_by_key(|source| source.order);
+            candidates.extend(unlisted_priority);
+            candidates.extend(configured);
+            candidates.extend(unlisted_ordinary);
         }
     }
     candidates
@@ -778,10 +807,41 @@ pub async fn execute_fetch(
         ));
     }
     let mut urls = Vec::with_capacity(request.urls.len());
+    let mut targets = Vec::with_capacity(request.urls.len());
     for raw in &request.urls {
         let url = raw.trim();
         validate_fetch_url(url)?;
+        targets.push(fetch_url_target(url)?);
         urls.push(url.to_string());
+    }
+    // Resolve every non-literal host concurrently; all resolved addresses must
+    // be public before any plugin `read` hook receives a URL.
+    let mut dns_checks = Vec::new();
+    for (url, target) in urls.iter().zip(targets.iter()) {
+        if target.is_ip_literal {
+            continue;
+        }
+        dns_checks.push(async move {
+            let addresses = backend.resolve_host(&target.host, target.port).await?;
+            if addresses.is_empty() {
+                return Err(format!(
+                    "Host '{}' did not resolve to any address",
+                    target.host
+                ));
+            }
+            for address in addresses {
+                if !is_public_ip(address) {
+                    return Err(format!(
+                        "Blocked URL '{url}': host '{}' resolves to non-public address {address}",
+                        target.host
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
+    for check in join_all(dns_checks).await {
+        check?;
     }
     let explicit_channels: Option<Vec<String>> = request
         .channels
@@ -804,10 +864,15 @@ pub async fn execute_fetch(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, VecDeque};
+    use std::net::IpAddr;
     use std::sync::Mutex;
 
     use super::*;
     use crate::plugins::search_hub::types::{all_search_modes, PluginSearchSourceConfig};
+
+    fn public_test_ip() -> IpAddr {
+        IpAddr::from([93, 184, 216, 34])
+    }
 
     #[derive(Clone)]
     enum SearchBehavior {
@@ -822,6 +887,15 @@ mod tests {
         Content(String),
         Error(String),
         EchoLong(String),
+    }
+
+    #[derive(Clone)]
+    enum ResolveBehavior {
+        Addresses(Vec<IpAddr>),
+        Empty,
+        Error(String),
+        Delay(Duration, Vec<IpAddr>),
+        Timeout(Duration),
     }
 
     #[derive(Clone, Debug)]
@@ -842,8 +916,10 @@ mod tests {
     struct MockBackend {
         search_behaviors: Mutex<HashMap<String, VecDeque<SearchBehavior>>>,
         read_behaviors: Mutex<HashMap<String, VecDeque<ReadBehavior>>>,
+        resolve_behaviors: Mutex<HashMap<String, ResolveBehavior>>,
         search_calls: Mutex<Vec<SearchCall>>,
         read_calls: Mutex<Vec<ReadCall>>,
+        resolve_calls: Mutex<Vec<(String, u16)>>,
     }
 
     impl MockBackend {
@@ -851,8 +927,10 @@ mod tests {
             Self {
                 search_behaviors: Mutex::new(HashMap::new()),
                 read_behaviors: Mutex::new(HashMap::new()),
+                resolve_behaviors: Mutex::new(HashMap::new()),
                 search_calls: Mutex::new(Vec::new()),
                 read_calls: Mutex::new(Vec::new()),
+                resolve_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -869,6 +947,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(source_key.to_string(), behaviors.into());
+            self
+        }
+
+        fn with_resolve(self, host: &str, behavior: ResolveBehavior) -> Self {
+            self.resolve_behaviors
+                .lock()
+                .unwrap()
+                .insert(host.to_string(), behavior);
             self
         }
 
@@ -902,6 +988,10 @@ mod tests {
 
         fn read_calls(&self) -> Vec<ReadCall> {
             self.read_calls.lock().unwrap().clone()
+        }
+
+        fn resolve_calls(&self) -> Vec<(String, u16)> {
+            self.resolve_calls.lock().unwrap().clone()
         }
     }
 
@@ -958,6 +1048,62 @@ mod tests {
                     }),
                 }
             })
+        }
+
+        fn resolve_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> SearchBackendFuture<'a, Result<Vec<IpAddr>, String>> {
+            Box::pin(async move {
+                self.resolve_calls
+                    .lock()
+                    .unwrap()
+                    .push((host.to_string(), port));
+                let behavior = self
+                    .resolve_behaviors
+                    .lock()
+                    .unwrap()
+                    .get(host)
+                    .cloned();
+                match behavior {
+                    Some(ResolveBehavior::Addresses(addresses)) => Ok(addresses),
+                    Some(ResolveBehavior::Empty) => Ok(Vec::new()),
+                    Some(ResolveBehavior::Error(error)) => Err(error),
+                    Some(ResolveBehavior::Delay(duration, addresses)) => {
+                        tokio::time::sleep(duration).await;
+                        Ok(addresses)
+                    }
+                    Some(ResolveBehavior::Timeout(duration)) => {
+                        tokio::time::sleep(duration).await;
+                        Err(format!("DNS lookup for '{host}' timed out"))
+                    }
+                    None => Ok(vec![public_test_ip()]),
+                }
+            })
+        }
+    }
+
+    struct DefaultResolveBackend;
+
+    impl SearchBackend for DefaultResolveBackend {
+        fn search<'a>(
+            &'a self,
+            _source: &'a SearchSource,
+            _query: &'a str,
+            _limit: usize,
+            _timeout: Duration,
+        ) -> SearchBackendFuture<'a, Result<Vec<SearchPage>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _source: &'a SearchSource,
+            _url: &'a str,
+            _timeout: Duration,
+        ) -> SearchBackendFuture<'a, Result<ReadPage, String>> {
+            Box::pin(async { Err("unused".to_string()) })
         }
     }
 
@@ -1853,6 +1999,54 @@ mod tests {
         assert!(!after_clear.queries[0].cached);
     }
 
+    #[tokio::test]
+    async fn execute_search_runs_multiple_queries_concurrently_and_preserves_order() {
+        let a = source("demo:a", "a", 0);
+        let backend = MockBackend::new().with_search(
+            "demo:a",
+            vec![SearchBehavior::Delay(
+                Duration::from_millis(300),
+                vec![page("A", "https://a.example.com/", "a body")],
+            )],
+        );
+        let cache = QueryCache::new();
+        let config = config();
+        let request = PluginWebSearchRequest {
+            queries: vec!["first".to_string(), "second".to_string()],
+            ..PluginWebSearchRequest::default()
+        };
+
+        let started = Instant::now();
+        let response = execute_search(
+            &config,
+            std::slice::from_ref(&a),
+            &backend,
+            &cache,
+            request.clone(),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "two 300ms queries must run concurrently, took {elapsed:?}"
+        );
+        assert_eq!(response.queries.len(), 2);
+        assert_eq!(response.queries[0].query, "first");
+        assert_eq!(response.queries[1].query, "second");
+        assert!(response.queries.iter().all(|query| !query.cached));
+        assert_eq!(backend.search_calls().len(), 2);
+
+        // Both query results are cached independently and keep their order.
+        let cached = execute_search(&config, &[a], &backend, &cache, request)
+            .await
+            .unwrap();
+        assert!(cached.queries.iter().all(|query| query.cached));
+        assert_eq!(cached.queries[0].query, "first");
+        assert_eq!(cached.queries[1].query, "second");
+        assert_eq!(backend.search_calls().len(), 2);
+    }
+
     // ---- fetch -------------------------------------------------------------
 
     fn fetch_request(url: &str) -> PluginWebFetchRequest {
@@ -2079,6 +2273,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_blocks_non_public_literal_urls_before_calling_readers() {
+        let reader_source = reader("demo:reader", 0);
+        let backend = MockBackend::new()
+            .with_read("demo:reader", vec![ReadBehavior::Content("x".repeat(200))]);
+
+        for url in [
+            "http://127.0.0.1/secret",
+            "http://10.0.0.1/secret",
+            "http://192.168.1.1/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/secret",
+            "http://192.0.0.1/secret",
+            "http://198.18.0.1/secret",
+            "http://240.0.0.1/secret",
+            "http://[::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://[64:ff9b::127.0.0.1]/secret",
+            "http://[fd00::1]/secret",
+            "http://[fe80::1]/secret",
+            "http://[2001:db8::1]/secret",
+            "http://localhost/secret",
+            "http://service.internal/secret",
+            "http://printer.local/secret",
+            "http://router.home.arpa/secret",
+            "https://user:pass@example.com/secret",
+        ] {
+            let error = execute_fetch(
+                &config(),
+                std::slice::from_ref(&reader_source),
+                &backend,
+                fetch_request(url),
+            )
+            .await
+            .unwrap_err();
+            assert!(!error.is_empty(), "{url} should be rejected");
+        }
+        assert!(backend.read_calls().is_empty());
+        assert!(
+            backend.resolve_calls().is_empty(),
+            "blocked literal URLs never reach DNS resolution"
+        );
+
+        // A public IP literal is accepted and skips DNS resolution.
+        let response = execute_fetch(
+            &config(),
+            std::slice::from_ref(&reader_source),
+            &backend,
+            fetch_request("http://93.184.216.34/page"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.pages[0].channel, "demo:reader");
+        assert!(response.pages[0].error.is_none());
+        assert!(backend.resolve_calls().is_empty());
+        assert_eq!(backend.read_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_hosts_resolving_to_private_mixed_empty_or_failed_dns() {
+        let reader_source = reader("demo:reader", 0);
+        let public = public_test_ip();
+        let cases: Vec<(&str, ResolveBehavior, &str)> = vec![
+            (
+                "https://127.0.0.1.nip.io/secret",
+                ResolveBehavior::Addresses(vec![IpAddr::from([127, 0, 0, 1])]),
+                "non-public",
+            ),
+            (
+                "https://mixed.example.com/secret",
+                ResolveBehavior::Addresses(vec![public, IpAddr::from([10, 0, 0, 1])]),
+                "non-public",
+            ),
+            (
+                "https://empty.example.com/secret",
+                ResolveBehavior::Empty,
+                "did not resolve",
+            ),
+            (
+                "https://broken.example.com/secret",
+                ResolveBehavior::Error("dns failure".to_string()),
+                "dns failure",
+            ),
+            (
+                "https://slow.example.com/secret",
+                ResolveBehavior::Timeout(Duration::from_millis(5)),
+                "timed out",
+            ),
+        ];
+
+        for (url, behavior, expected) in cases {
+            let host = url::Url::parse(url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            let backend = MockBackend::new()
+                .with_read("demo:reader", vec![ReadBehavior::Content("x".repeat(200))])
+                .with_resolve(&host, behavior);
+            let error = execute_fetch(
+                &config(),
+                std::slice::from_ref(&reader_source),
+                &backend,
+                fetch_request(url),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains(expected),
+                "{url}: expected error containing {expected:?}, got {error:?}"
+            );
+            assert!(
+                backend.read_calls().is_empty(),
+                "{url} must not reach read hooks"
+            );
+        }
+
+        // Every resolved address public: the fetch proceeds.
+        let backend = MockBackend::new()
+            .with_read("demo:reader", vec![ReadBehavior::Content("x".repeat(200))])
+            .with_resolve(
+                "public.example.com",
+                ResolveBehavior::Addresses(vec![public, IpAddr::from([1, 1, 1, 1])]),
+            );
+        let response = execute_fetch(
+            &config(),
+            std::slice::from_ref(&reader_source),
+            &backend,
+            fetch_request("https://public.example.com/page"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.pages[0].channel, "demo:reader");
+        assert!(response.pages[0].error.is_none());
+        assert_eq!(
+            backend.resolve_calls(),
+            vec![("public.example.com".to_string(), 443)]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_resolves_multiple_hosts_concurrently_and_passes_the_port() {
+        let reader_source = reader("demo:reader", 0);
+        let backend = MockBackend::new()
+            .with_read(
+                "demo:reader",
+                vec![ReadBehavior::EchoLong("page".to_string())],
+            )
+            .with_resolve(
+                "one.example.com",
+                ResolveBehavior::Delay(Duration::from_millis(250), vec![public_test_ip()]),
+            )
+            .with_resolve(
+                "two.example.com",
+                ResolveBehavior::Delay(Duration::from_millis(250), vec![public_test_ip()]),
+            );
+
+        let started = Instant::now();
+        let response = execute_fetch(
+            &config(),
+            &[reader_source],
+            &backend,
+            PluginWebFetchRequest {
+                urls: vec![
+                    "https://one.example.com/a".to_string(),
+                    "http://two.example.com:8080/b".to_string(),
+                ],
+                channels: None,
+            },
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "both host lookups must run concurrently, took {elapsed:?}"
+        );
+        assert_eq!(response.pages.len(), 2);
+        let mut resolve_calls = backend.resolve_calls();
+        resolve_calls.sort();
+        assert_eq!(
+            resolve_calls,
+            vec![
+                ("one.example.com".to_string(), 443),
+                ("two.example.com".to_string(), 8080),
+            ]
+        );
+        assert_eq!(backend.read_calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn default_resolve_host_returns_literal_addresses() {
+        let addresses = DefaultResolveBackend
+            .resolve_host("93.184.216.34", 443)
+            .await
+            .unwrap();
+        assert!(addresses.contains(&public_test_ip()));
+    }
+
+    #[tokio::test]
     async fn fetch_runs_multiple_urls_in_parallel_and_preserves_order() {
         let reader_source = reader("demo:reader", 0);
         let backend = MockBackend::new()
@@ -2228,13 +2621,47 @@ mod tests {
             vec!["builtin:search-x:github", "demo:web"]
         );
 
-        // An explicit fetch_order still wins over readPriority.
+        // A priority reader that is not listed in fetchOrder still goes first.
         let ordered = PluginSearchConfig {
             fetch_order: vec!["demo:web".to_string()],
             ..PluginSearchConfig::default()
         };
         let candidates = fetch_candidates(&ordered, &[normal.clone(), priority.clone()], None);
-        assert_eq!(candidates[0].source_key, "demo:web");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|source| source.source_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["builtin:search-x:github", "demo:web"]
+        );
+
+        // An explicitly listed priority reader respects its explicit position.
+        let explicit_after = PluginSearchConfig {
+            fetch_order: vec!["demo:web".to_string(), "builtin:search-x:github".to_string()],
+            ..PluginSearchConfig::default()
+        };
+        let candidates =
+            fetch_candidates(&explicit_after, &[normal.clone(), priority.clone()], None);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|source| source.source_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["demo:web", "builtin:search-x:github"]
+        );
+        let explicit_before = PluginSearchConfig {
+            fetch_order: vec!["builtin:search-x:github".to_string(), "demo:web".to_string()],
+            ..PluginSearchConfig::default()
+        };
+        let candidates =
+            fetch_candidates(&explicit_before, &[normal.clone(), priority.clone()], None);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|source| source.source_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["builtin:search-x:github", "demo:web"]
+        );
 
         // `unsupported:` from a priority source falls through to the next reader.
         let backend = MockBackend::new()
