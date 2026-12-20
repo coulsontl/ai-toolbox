@@ -231,6 +231,38 @@
   }
 }
 
+.groupDoneButton {
+  display: inline-flex;
+  height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 7px;
+  border: 1px solid var(--pl-accent-border);
+  border-radius: 5px;
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color 150ms var(--pl-ease),
+    color 150ms var(--pl-ease);
+
+  &:hover {
+    background: var(--pl-accent-bg-hover);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
+}
+
 .sortMenuCheck {
   color: var(--color-primary);
 }
@@ -324,7 +356,7 @@
   justify-content: center;
   margin-left: -4px;
   color: var(--pl-text-muted);
-  opacity: 0.35;
+  opacity: 0.75;
   transition:
     opacity 150ms var(--pl-ease),
     color 150ms var(--pl-ease);
@@ -333,7 +365,7 @@
 .navItem:hover .pageDragGrip,
 .navItemDragging .pageDragGrip {
   color: var(--pl-text-secondary);
-  opacity: 0.95;
+  opacity: 1;
 }
 
 .navItemActive .pageDragGrip {
@@ -474,6 +506,7 @@
   .navItem,
   .iconButton,
   .groupToggle,
+  .groupDoneButton,
   .pageDragGrip,
   .bunButton,
   .spin {

@@ -91,7 +91,7 @@ interface PluginSidebarProps {
   bunStatus: BunRuntimeStatus | null;
   bunBusy: boolean;
   onBunClick: () => void;
-  /** Persisted plugin-page sort mode; defaults to `'custom'` when omitted. */
+  /** Persisted plugin-page sort mode; defaults to `'default'` when omitted. */
   pageSortMode?: PluginListSortMode;
   /** Persisted custom plugin-page order (`pluginId:pageId` keys). */
   pageOrder?: string[];
@@ -231,8 +231,9 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
     () => window.localStorage.getItem(MANAGE_GROUP_COLLAPSED_KEY) === '1',
   );
   const [reorderingPages, setReorderingPages] = React.useState(false);
+  const [pageReorderMode, setPageReorderMode] = React.useState(false);
   const [localPageSort, setLocalPageSort] = React.useState<PluginListSortState>({
-    sortMode: 'custom',
+    sortMode: 'default',
     order: [],
   });
   const showManageItems = !manageGroupCollapsed || collapsed;
@@ -261,22 +262,30 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
   );
 
   const canSortPages = !collapsed && pages.length > 1;
-  const sortablePages = canSortPages && resolvedPageSortMode === 'custom';
+  const sortablePages = canSortPages && pageReorderMode;
   const canDragPages = sortablePages && !reorderingPages;
+
+  React.useEffect(() => {
+    if (collapsed || pages.length <= 1) {
+      setPageReorderMode(false);
+    }
+  }, [collapsed, pages.length]);
 
   const pageSortModeLabel = resolvedPageSortMode === 'name_asc'
     ? t('plugins.sidebar.sort.triggerNameAsc')
     : resolvedPageSortMode === 'name_desc'
       ? t('plugins.sidebar.sort.triggerNameDesc')
-      : t('plugins.sidebar.sort.triggerCustom');
+      : resolvedPageSortMode === 'custom'
+        ? t('plugins.sidebar.sort.triggerCustom')
+        : t('plugins.sidebar.sort.triggerDefault');
 
   const pageSortMenuItems: MenuProps['items'] = [
     {
-      key: 'custom',
-      icon: resolvedPageSortMode === 'custom'
+      key: 'default',
+      icon: resolvedPageSortMode === 'default'
         ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
         : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
-      label: t('plugins.sidebar.sort.menuCustom'),
+      label: t('plugins.sidebar.sort.menuDefault'),
     },
     {
       key: 'name_asc',
@@ -292,6 +301,19 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
         : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
       label: t('plugins.sidebar.sort.menuNameDesc'),
     },
+    {
+      key: 'custom',
+      icon: resolvedPageSortMode === 'custom'
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      label: t('plugins.sidebar.sort.menuCustom'),
+    },
+    { type: 'divider' },
+    {
+      key: 'start-reorder',
+      icon: <GripVertical size={13} aria-hidden="true" />,
+      label: t('plugins.sidebar.sort.startReorder'),
+    },
   ];
 
   const handlePageSortModeSelect = (nextMode: PluginListSortMode) => {
@@ -304,6 +326,16 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
       return;
     }
     setLocalPageSort((previous) => ({ ...previous, sortMode: targetMode }));
+  };
+
+  const handleStartPageReorder = () => {
+    if (pages.length <= 1) {
+      return;
+    }
+    setPageReorderMode(true);
+    if (resolvedPageSortMode !== 'custom') {
+      handlePageSortModeSelect('custom');
+    }
   };
 
   const handlePageDragEnd = (event: DragEndEvent) => {
@@ -470,43 +502,59 @@ const PluginSidebar: React.FC<PluginSidebarProps> = ({
                   <div className={styles.groupLabel}>
                     {t('plugins.sidebar.groups.pages')}
                   </div>
-                  <Dropdown
-                    trigger={['click']}
-                    placement="bottomRight"
-                    menu={{
-                      items: pageSortMenuItems,
-                      onClick: ({ key }) =>
-                        handlePageSortModeSelect(normalizePluginListSortMode(key)),
-                    }}
-                  >
-                    <span className={styles.groupToggleWrap}>
-                      <Tooltip
-                        title={t('plugins.sidebar.sort.tooltip', {
-                          mode: pageSortModeLabel,
-                        })}
-                        placement="right"
-                      >
-                        <button
-                          type="button"
-                          className={`${styles.groupToggle} ${
-                            resolvedPageSortMode !== 'custom'
-                              ? styles.groupToggleActive
-                              : ''
-                          }`}
-                          aria-label={t('plugins.sidebar.sort.groupToggleAria')}
-                          aria-haspopup="menu"
+                  {pageReorderMode ? (
+                    <button
+                      type="button"
+                      className={styles.groupDoneButton}
+                      onClick={() => setPageReorderMode(false)}
+                    >
+                      <Check size={12} aria-hidden="true" />
+                      <span>{t('plugins.sidebar.sort.done')}</span>
+                    </button>
+                  ) : (
+                    <Dropdown
+                      trigger={['click']}
+                      placement="bottomRight"
+                      menu={{
+                        items: pageSortMenuItems,
+                        onClick: ({ key }) => {
+                          if (key === 'start-reorder') {
+                            handleStartPageReorder();
+                            return;
+                          }
+                          handlePageSortModeSelect(normalizePluginListSortMode(key));
+                        },
+                      }}
+                    >
+                      <span className={styles.groupToggleWrap}>
+                        <Tooltip
+                          title={t('plugins.sidebar.sort.tooltip', {
+                            mode: pageSortModeLabel,
+                          })}
+                          placement="right"
                         >
-                          {resolvedPageSortMode === 'name_asc' ? (
-                            <ArrowDownAZ size={13} aria-hidden="true" />
-                          ) : resolvedPageSortMode === 'name_desc' ? (
-                            <ArrowUpAZ size={13} aria-hidden="true" />
-                          ) : (
-                            <ArrowUpDown size={13} aria-hidden="true" />
-                          )}
-                        </button>
-                      </Tooltip>
-                    </span>
-                  </Dropdown>
+                          <button
+                            type="button"
+                            className={`${styles.groupToggle} ${
+                              resolvedPageSortMode !== 'default'
+                                ? styles.groupToggleActive
+                                : ''
+                            }`}
+                            aria-label={t('plugins.sidebar.sort.groupToggleAria')}
+                            aria-haspopup="menu"
+                          >
+                            {resolvedPageSortMode === 'name_asc' ? (
+                              <ArrowDownAZ size={13} aria-hidden="true" />
+                            ) : resolvedPageSortMode === 'name_desc' ? (
+                              <ArrowUpAZ size={13} aria-hidden="true" />
+                            ) : (
+                              <ArrowUpDown size={13} aria-hidden="true" />
+                            )}
+                          </button>
+                        </Tooltip>
+                      </span>
+                    </Dropdown>
+                  )}
                 </div>
               ) : (
                 <div className={styles.groupLabel}>{t('plugins.sidebar.groups.pages')}</div>

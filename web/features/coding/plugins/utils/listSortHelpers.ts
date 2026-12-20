@@ -8,11 +8,14 @@
 import type { PluginListSortMode } from '@/services';
 import type { ChannelListRow } from './customChannelHelpers';
 
-const DEFAULT_PLUGIN_LIST_SORT_MODE: PluginListSortMode = 'custom';
+export const DEFAULT_PLUGIN_LIST_SORT_MODE: PluginListSortMode = 'default';
 
-/** Keep only the known name-sort modes; anything else falls back to custom. */
+/**
+ * Keep the explicit custom and name-sort modes; `'default'`, blanks and any
+ * unknown value fall back to the default (backend/original) order.
+ */
 export function normalizePluginListSortMode(raw: unknown): PluginListSortMode {
-  if (raw === 'name_asc' || raw === 'name_desc') {
+  if (raw === 'custom' || raw === 'name_asc' || raw === 'name_desc') {
     return raw;
   }
   return DEFAULT_PLUGIN_LIST_SORT_MODE;
@@ -89,7 +92,8 @@ function compareText(
 /**
  * Sort channel rows by the active mode.
  *
- * Custom mode follows the persisted channel-id order; name modes compare the
+ * Default mode keeps the backend/original row order and ignores `customOrder`;
+ * custom mode follows the persisted channel-id order; name modes compare the
  * display name (falling back to the id) and break ties on the channel id so
  * equal names stay deterministic.
  */
@@ -100,6 +104,9 @@ export function sortChannelRows(
   locale?: string,
 ): ChannelListRow[] {
   const mode = normalizePluginListSortMode(sortMode);
+  if (mode === 'default') {
+    return [...rows];
+  }
   if (mode === 'custom') {
     return sortItemsByCustomOrder(rows, (row) => row.provider.id, customOrder);
   }
@@ -120,8 +127,9 @@ export function sortChannelRows(
 /**
  * Sort sidebar plugin pages by the active mode.
  *
- * `customOrder` holds `${pluginId}:${pageId}` keys; name modes compare the
- * localized page title and break ties on that key.
+ * `customOrder` holds `${pluginId}:${pageId}` keys; default mode keeps the
+ * backend/original page order and ignores `customOrder`; name modes compare
+ * the localized page title and break ties on that key.
  */
 export function sortPluginPages<T>(
   pages: readonly T[],
@@ -132,6 +140,9 @@ export function sortPluginPages<T>(
   locale?: string,
 ): T[] {
   const mode = normalizePluginListSortMode(sortMode);
+  if (mode === 'default') {
+    return [...pages];
+  }
   if (mode === 'custom') {
     return sortItemsByCustomOrder(pages, getKey, customOrder);
   }

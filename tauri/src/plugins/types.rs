@@ -1286,20 +1286,25 @@ pub struct BulkManageChannelTagsResult {
     pub provider_tags: HashMap<String, Vec<String>>,
 }
 
-/// Default sort mode for the plugin channel list and page list.
+/// Default sort mode for the plugin channel list and page list: keep the
+/// host's natural order.
+pub const LIST_SORT_MODE_DEFAULT: &str = "default";
+/// Sort channels/pages by the user's explicit saved order.
 pub const LIST_SORT_MODE_CUSTOM: &str = "custom";
 /// Sort channels/pages by display name ascending.
 pub const LIST_SORT_MODE_NAME_ASC: &str = "name_asc";
 /// Sort channels/pages by display name descending.
 pub const LIST_SORT_MODE_NAME_DESC: &str = "name_desc";
 
-/// Normalize a persisted list sort mode. Only `name_asc` and `name_desc` are
-/// accepted; every other value (including `custom`) falls back to `custom`.
+/// Normalize a persisted list sort mode. Only `custom`, `name_asc` and
+/// `name_desc` are accepted; every other value (including `default`, empty
+/// strings and unknown spellings) falls back to `default`.
 pub fn normalize_list_sort_mode(raw: &str) -> String {
     match raw.trim() {
+        LIST_SORT_MODE_CUSTOM => LIST_SORT_MODE_CUSTOM.to_string(),
         LIST_SORT_MODE_NAME_ASC => LIST_SORT_MODE_NAME_ASC.to_string(),
         LIST_SORT_MODE_NAME_DESC => LIST_SORT_MODE_NAME_DESC.to_string(),
-        _ => LIST_SORT_MODE_CUSTOM.to_string(),
+        _ => LIST_SORT_MODE_DEFAULT.to_string(),
     }
 }
 
@@ -1316,11 +1321,20 @@ pub fn normalize_order_ids(ids: &[String]) -> Vec<String> {
 
 /// Persisted sort mode and explicit order for one plugin list (channels or
 /// pages), returned by the dedicated sort writers.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginListSortState {
     pub sort_mode: String,
     pub order: Vec<String>,
+}
+
+impl Default for PluginListSortState {
+    fn default() -> Self {
+        Self {
+            sort_mode: default_list_sort_mode(),
+            order: Vec::new(),
+        }
+    }
 }
 
 /// The singleton plugin settings record (`plugin_entity` / `settings`).
@@ -1417,18 +1431,18 @@ pub struct PluginSettings {
     /// generic settings save preserves the stored value. `None` means defaults.
     #[serde(default)]
     pub search_config: Option<PluginSearchConfig>,
-    /// Sort mode of the plugin channel list (`custom` / `name_asc` /
-    /// `name_desc`). Written only by `store::set_channel_sort`; the generic
-    /// settings save preserves the stored value.
+    /// Sort mode of the plugin channel list (`default` / `custom` /
+    /// `name_asc` / `name_desc`). Written only by `store::set_channel_sort`;
+    /// the generic settings save preserves the stored value.
     #[serde(default = "default_list_sort_mode")]
     pub channel_sort_mode: String,
     /// Explicit custom channel order (channel ids). Written only by
     /// `store::set_channel_sort`; preserved by the generic settings save.
     #[serde(default)]
     pub channel_order: Vec<String>,
-    /// Sort mode of the plugin page list (`custom` / `name_asc` /
-    /// `name_desc`). Written only by `store::set_page_sort`; the generic
-    /// settings save preserves the stored value.
+    /// Sort mode of the plugin page list (`default` / `custom` /
+    /// `name_asc` / `name_desc`). Written only by `store::set_page_sort`; the
+    /// generic settings save preserves the stored value.
     #[serde(default = "default_list_sort_mode")]
     pub page_sort_mode: String,
     /// Explicit custom page order (`<plugin_id>:<page_id>` keys). Written only
@@ -1603,7 +1617,7 @@ fn default_model_router_sticky_ttl_secs() -> u64 {
 }
 
 fn default_list_sort_mode() -> String {
-    LIST_SORT_MODE_CUSTOM.to_string()
+    LIST_SORT_MODE_DEFAULT.to_string()
 }
 
 fn default_true() -> bool {

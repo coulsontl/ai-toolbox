@@ -3,9 +3,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import type { PluginProviderRow } from '../../../../../services/pluginsApi.ts';
+import type {
+  PluginListSortMode,
+  PluginProviderRow,
+} from '../../../../../services/pluginsApi.ts';
 import type { ChannelListRow } from '../../../../../features/coding/plugins/utils/customChannelHelpers.ts';
 import {
+  DEFAULT_PLUGIN_LIST_SORT_MODE,
   normalizePluginListSortMode,
   normalizePluginOrderIds,
   reorderIdsByDrag,
@@ -29,14 +33,17 @@ interface PageFixture {
 const pageKey = (page: PageFixture) => `${page.pluginId}:${page.pageId}`;
 const pageTitle = (page: PageFixture) => page.title;
 
-test('normalizePluginListSortMode keeps name modes and falls back to custom', () => {
+test('normalizePluginListSortMode keeps known modes and falls back to default', () => {
+  assert.equal(DEFAULT_PLUGIN_LIST_SORT_MODE, 'default');
   assert.equal(normalizePluginListSortMode('name_asc'), 'name_asc');
   assert.equal(normalizePluginListSortMode('name_desc'), 'name_desc');
   assert.equal(normalizePluginListSortMode('custom'), 'custom');
-  assert.equal(normalizePluginListSortMode('NAME_ASC'), 'custom');
-  assert.equal(normalizePluginListSortMode(undefined), 'custom');
-  assert.equal(normalizePluginListSortMode(null), 'custom');
-  assert.equal(normalizePluginListSortMode(42), 'custom');
+  assert.equal(normalizePluginListSortMode('default'), 'default');
+  assert.equal(normalizePluginListSortMode('NAME_ASC'), 'default');
+  assert.equal(normalizePluginListSortMode(''), 'default');
+  assert.equal(normalizePluginListSortMode(undefined), 'default');
+  assert.equal(normalizePluginListSortMode(null), 'default');
+  assert.equal(normalizePluginListSortMode(42), 'default');
 });
 
 test('normalizePluginOrderIds trims, drops blanks and dedupes in order', () => {
@@ -77,6 +84,62 @@ test('sortItemsByCustomOrder puts listed ids first and keeps unlisted order', ()
     sortItemsByCustomOrder(items, (item) => item.id, []).map((item) => item.id),
     ['new-a', 'third', 'first', 'new-b', 'second'],
   );
+});
+
+test('sortChannelRows default mode keeps input order and ignores customOrder', () => {
+  const rows = [
+    channelRow('plugin-a', 'Alpha'),
+    channelRow('custom-b', 'Beta'),
+    channelRow('plugin-c', 'Gamma'),
+    channelRow('custom-d', 'Delta'),
+  ];
+
+  const result = sortChannelRows(rows, 'default', ['custom-d', 'plugin-c']);
+  assert.deepEqual(result.map((row) => row.provider.id), [
+    'plugin-a',
+    'custom-b',
+    'plugin-c',
+    'custom-d',
+  ]);
+  assert.notEqual(result, rows);
+  assert.deepEqual(
+    sortChannelRows(
+      rows,
+      'bogus' as PluginListSortMode,
+      ['custom-d', 'plugin-c'],
+    ).map((row) => row.provider.id),
+    ['plugin-a', 'custom-b', 'plugin-c', 'custom-d'],
+  );
+});
+
+test('sortChannelRows covers all four modes', () => {
+  const rows = [
+    channelRow('id-b', 'Bravo'),
+    channelRow('id-a', 'alpha'),
+    channelRow('id-c', 'Charlie'),
+  ];
+  const ids = (result: ChannelListRow[]) => result.map((row) => row.provider.id);
+
+  assert.deepEqual(ids(sortChannelRows(rows, 'default', ['id-c', 'id-b'])), [
+    'id-b',
+    'id-a',
+    'id-c',
+  ]);
+  assert.deepEqual(ids(sortChannelRows(rows, 'custom', ['id-c', 'id-b'])), [
+    'id-c',
+    'id-b',
+    'id-a',
+  ]);
+  assert.deepEqual(ids(sortChannelRows(rows, 'name_asc', [], 'en')), [
+    'id-a',
+    'id-b',
+    'id-c',
+  ]);
+  assert.deepEqual(ids(sortChannelRows(rows, 'name_desc', [], 'en')), [
+    'id-c',
+    'id-b',
+    'id-a',
+  ]);
 });
 
 test('sortChannelRows follows persisted order, then appends unseen channels', () => {
@@ -136,7 +199,7 @@ test('sortChannelRows breaks name ties on channel id deterministically', () => {
   );
 });
 
-test('sortPluginPages supports custom, ascending and descending modes', () => {
+test('sortPluginPages default mode keeps input order and ignores customOrder', () => {
   const pages: PageFixture[] = [
     { pluginId: 'builtin:search-x', pageId: 'config', title: 'SearchX 配置' },
     { pluginId: 'alpha', pageId: 'main', title: 'Alpha Panel' },
@@ -144,6 +207,53 @@ test('sortPluginPages supports custom, ascending and descending modes', () => {
     { pluginId: 'alpha', pageId: 'extra', title: 'Zeta Tools' },
   ];
 
+  const result = sortPluginPages(
+    pages,
+    'default',
+    ['beta:main', 'alpha:extra'],
+    pageKey,
+    pageTitle,
+    'en',
+  );
+  assert.deepEqual(result.map(pageKey), pages.map(pageKey));
+  assert.notEqual(result, pages);
+  assert.deepEqual(
+    sortPluginPages(
+      pages,
+      'bogus' as PluginListSortMode,
+      ['beta:main', 'alpha:extra'],
+      pageKey,
+      pageTitle,
+      'en',
+    ).map(pageKey),
+    pages.map(pageKey),
+  );
+});
+
+test('sortPluginPages supports default, custom, ascending and descending modes', () => {
+  const pages: PageFixture[] = [
+    { pluginId: 'builtin:search-x', pageId: 'config', title: 'SearchX 配置' },
+    { pluginId: 'alpha', pageId: 'main', title: 'Alpha Panel' },
+    { pluginId: 'beta', pageId: 'main', title: 'alpha panel' },
+    { pluginId: 'alpha', pageId: 'extra', title: 'Zeta Tools' },
+  ];
+
+  assert.deepEqual(
+    sortPluginPages(
+      pages,
+      'default',
+      ['beta:main', 'builtin:search-x:config'],
+      pageKey,
+      pageTitle,
+      'en',
+    ).map(pageKey),
+    [
+      'builtin:search-x:config',
+      'alpha:main',
+      'beta:main',
+      'alpha:extra',
+    ],
+  );
   assert.deepEqual(
     sortPluginPages(
       pages,

@@ -509,7 +509,7 @@ export interface MarketPluginListing {
 }
 
 /** How the accounts channel table or the sidebar plugin-page list is ordered. */
-export type PluginListSortMode = 'custom' | 'name_asc' | 'name_desc';
+export type PluginListSortMode = 'default' | 'custom' | 'name_asc' | 'name_desc';
 
 /** Sort state returned by the dedicated channel / page sort commands. */
 export interface PluginListSortState {
@@ -536,11 +536,11 @@ export interface PluginSettings {
   autoUpdateEnabled?: boolean;
   /** Hours between automatic checks; the backend clamps to 1..=720. */
   autoUpdateIntervalHours?: number;
-  /** Channel table sort mode; defaults to `'custom'`. */
+  /** Channel table sort mode; defaults to `'default'`. */
   channelSortMode?: PluginListSortMode;
   /** Persisted custom channel order (channel ids). */
   channelOrder?: string[];
-  /** Sidebar plugin-page sort mode; defaults to `'custom'`. */
+  /** Sidebar plugin-page sort mode; defaults to `'default'`. */
   pageSortMode?: PluginListSortMode;
   /** Persisted custom plugin-page order (`pluginId:pageId` keys). */
   pageOrder?: string[];

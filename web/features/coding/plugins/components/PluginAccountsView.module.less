@@ -234,7 +234,8 @@
   white-space: nowrap;
 }
 
-.bulkBar {
+.bulkBar,
+.reorderBar {
   display: flex;
   min-width: 0;
   align-items: center;
@@ -244,6 +245,21 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-control);
   background: var(--pl-surface);
+}
+
+.reorderBarHint {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--pl-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+
+  svg {
+    flex: 0 0 auto;
+    color: var(--pl-text-muted);
+  }
 }
 
 .bulkBarCount {

@@ -184,7 +184,7 @@ interface PluginAccountsViewProps {
   onDataChanged: () => Promise<void>;
   onBrowseMarket: () => void;
   onOpenRuntime: () => void;
-  /** Persisted channel sort mode; defaults to `'custom'` when omitted. */
+  /** Persisted channel sort mode; defaults to `'default'` when omitted. */
   channelSortMode?: PluginListSortMode;
   /** Persisted custom channel order (channel ids). */
   channelOrder?: string[];
@@ -266,6 +266,12 @@ function renderPluginSortIcon(
   return <ArrowUpDown size={size} className={className} aria-hidden="true" />;
 }
 
+function renderSortMenuCheck(active: boolean): React.ReactNode {
+  return active
+    ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+    : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />;
+}
+
 const SEARCH_DEBOUNCE_MS = 150;
 const COLUMN_VISIBILITY_STORAGE_KEY = 'ai-toolbox:plugin-accounts:column-visibility';
 const PAGE_SIZE_STORAGE_KEY = 'ai-toolbox:plugin-accounts:page-size';
@@ -340,6 +346,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   );
   const [showEmptyPlugins, setShowEmptyPlugins] = React.useState(false);
   const [bulkMode, setBulkMode] = React.useState(false);
+  const [reorderMode, setReorderMode] = React.useState(false);
   const [selectedChannelIds, setSelectedChannelIds] = React.useState<Set<string>>(
     () => new Set(),
   );
@@ -378,7 +385,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   const [usageRefreshNonce, setUsageRefreshNonce] = React.useState(0);
   const [reorderingChannels, setReorderingChannels] = React.useState(false);
   const [localChannelSort, setLocalChannelSort] = React.useState<PluginListSortState>({
-    sortMode: 'custom',
+    sortMode: 'default',
     order: [],
   });
   const channelSortRequestSeqRef = React.useRef(0);
@@ -650,6 +657,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     setUsageChannel(null);
     setAddToCliProvider(null);
     setBulkMode(false);
+    setReorderMode(false);
     setSelectedChannelIds(new Set());
     setBulkTagsOpen(false);
     setCheckinOpen(false);
@@ -1000,12 +1008,16 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     [filteredRows, page, pageSize],
   );
 
-  const showDragColumn = resolvedChannelSortMode === 'custom'
-    && !bulkMode
-    && rows.length > 1;
+  const showDragColumn = reorderMode && !bulkMode && rows.length > 1;
   const canDragCurrentPage = showDragColumn
     && paginated.pageItems.length > 1
     && !reorderingChannels;
+
+  React.useEffect(() => {
+    if (rows.length <= 1) {
+      setReorderMode(false);
+    }
+  }, [rows.length]);
 
   // Keep the stored page valid when the filtered list shrinks (e.g. deletion).
   React.useEffect(() => {
@@ -1069,36 +1081,48 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     ? t('plugins.accounts.sort.triggerNameAsc')
     : resolvedChannelSortMode === 'name_desc'
       ? t('plugins.accounts.sort.triggerNameDesc')
-      : t('plugins.accounts.sort.triggerCustom');
+      : resolvedChannelSortMode === 'custom'
+        ? t('plugins.accounts.sort.triggerCustom')
+        : t('plugins.accounts.sort.triggerDefault');
 
   const channelSortMenuItems: MenuProps['items'] = [
     {
-      key: 'custom',
-      icon: resolvedChannelSortMode === 'custom'
-        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
-        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
-      label: (
-        <span className={styles.sortMenuLabel}>
-          <span>{t('plugins.accounts.sort.menuCustom')}</span>
-          <span className={styles.sortMenuHint}>
-            {t('plugins.accounts.sort.menuCustomHint')}
-          </span>
-        </span>
-      ),
+      key: 'default',
+      icon: renderSortMenuCheck(resolvedChannelSortMode === 'default'),
+      label: t('plugins.accounts.sort.menuDefault'),
     },
     {
       key: 'name_asc',
-      icon: resolvedChannelSortMode === 'name_asc'
-        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
-        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      icon: renderSortMenuCheck(resolvedChannelSortMode === 'name_asc'),
       label: t('plugins.accounts.sort.menuNameAsc'),
     },
     {
       key: 'name_desc',
-      icon: resolvedChannelSortMode === 'name_desc'
-        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
-        : <span className={styles.sortMenuCheckSlot} aria-hidden="true" />,
+      icon: renderSortMenuCheck(resolvedChannelSortMode === 'name_desc'),
       label: t('plugins.accounts.sort.menuNameDesc'),
+    },
+    {
+      key: 'custom',
+      icon: renderSortMenuCheck(resolvedChannelSortMode === 'custom'),
+      label: t('plugins.accounts.sort.menuCustom'),
+    },
+    { type: 'divider' },
+    {
+      key: 'toggle-reorder',
+      disabled: rows.length <= 1,
+      icon: reorderMode
+        ? <Check size={13} className={styles.sortMenuCheck} aria-hidden="true" />
+        : <GripVertical size={13} aria-hidden="true" />,
+      label: reorderMode ? (
+        t('plugins.accounts.sort.toggleReorderDone')
+      ) : (
+        <span className={styles.sortMenuLabel}>
+          <span>{t('plugins.accounts.sort.toggleReorder')}</span>
+          <span className={styles.sortMenuHint}>
+            {t('plugins.accounts.sort.toggleReorderHint')}
+          </span>
+        </span>
+      ),
     },
   ];
 
@@ -1106,6 +1130,9 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
     nextMode: PluginListSortMode,
   ) => {
     const targetMode = normalizePluginListSortMode(nextMode);
+    if (targetMode !== 'custom') {
+      setReorderMode(false);
+    }
     if (targetMode === resolvedChannelSortMode) {
       return;
     }
@@ -1143,13 +1170,38 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
   ]);
 
   const handleChannelHeaderSortClick = React.useCallback(() => {
-    const nextMode: PluginListSortMode = resolvedChannelSortMode === 'custom'
-      ? 'name_asc'
-      : resolvedChannelSortMode === 'name_asc'
-        ? 'name_desc'
-        : 'custom';
+    const nextMode: PluginListSortMode = resolvedChannelSortMode === 'name_asc'
+      ? 'name_desc'
+      : resolvedChannelSortMode === 'name_desc'
+        ? 'default'
+        : 'name_asc';
     void handleChannelSortModeChange(nextMode);
   }, [handleChannelSortModeChange, resolvedChannelSortMode]);
+
+  const handleToggleReorderMode = React.useCallback(() => {
+    if (reorderMode) {
+      setReorderMode(false);
+      return;
+    }
+    if (rows.length <= 1) {
+      return;
+    }
+    if (bulkMode) {
+      setBulkMode(false);
+      setSelectedChannelIds(new Set());
+      setBulkTagsOpen(false);
+    }
+    setReorderMode(true);
+    if (resolvedChannelSortMode !== 'custom') {
+      void handleChannelSortModeChange('custom');
+    }
+  }, [
+    bulkMode,
+    handleChannelSortModeChange,
+    reorderMode,
+    resolvedChannelSortMode,
+    rows.length,
+  ]);
 
   const handleChannelDragEnd = React.useCallback(async (event: DragEndEvent) => {
     if (reorderingChannels) {
@@ -1712,6 +1764,7 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
       setSelectedChannelIds(new Set());
       setBulkTagsOpen(false);
     } else {
+      setReorderMode(false);
       setBulkMode(true);
     }
   };
@@ -2805,14 +2858,21 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
             placement="bottomRight"
             menu={{
               items: channelSortMenuItems,
-              onClick: ({ key }) =>
-                void handleChannelSortModeChange(normalizePluginListSortMode(key)),
+              onClick: ({ key }) => {
+                if (key === 'toggle-reorder') {
+                  handleToggleReorderMode();
+                  return;
+                }
+                void handleChannelSortModeChange(normalizePluginListSortMode(key));
+              },
             }}
           >
             <button
               type="button"
               className={`${styles.sortTrigger} ${
-                resolvedChannelSortMode !== 'custom' ? styles.sortTriggerActive : ''
+                reorderMode || resolvedChannelSortMode !== 'default'
+                  ? styles.sortTriggerActive
+                  : ''
               }`}
               aria-haspopup="menu"
               aria-label={channelSortLabel}
@@ -2879,6 +2939,29 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
               onClick={handleExitBulkMode}
             >
               {t('plugins.accounts.tags.bulk.exit')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {reorderMode && !bulkMode && rows.length > 1 ? (
+        <div
+          className={styles.reorderBar}
+          role="region"
+          aria-label={t('plugins.accounts.sort.toggleReorder')}
+        >
+          <span className={styles.reorderBarHint}>
+            <GripVertical size={14} aria-hidden="true" />
+            <span>{t('plugins.accounts.sort.reorderBarHint')}</span>
+          </span>
+          <div className={styles.bulkBarActions}>
+            <button
+              type="button"
+              className={`${styles.actionButton} ${styles.actionButtonPrimary}`}
+              onClick={() => setReorderMode(false)}
+            >
+              <Check size={14} aria-hidden="true" />
+              <span>{t('plugins.accounts.sort.toggleReorderDone')}</span>
             </button>
           </div>
         </div>

@@ -30,8 +30,9 @@ use super::page_server::PluginPageServer;
 use super::paths::PluginPaths;
 use super::store;
 use super::types::{
-    normalize_order_ids, InstalledPluginRecord, PluginPageManifest, PluginPageSession,
-    RegisteredPluginGatewayWidget, RegisteredPluginPage, RegisteredPluginTab,
+    normalize_list_sort_mode, normalize_order_ids, InstalledPluginRecord, PluginPageManifest,
+    PluginPageSession, RegisteredPluginGatewayWidget, RegisteredPluginPage, RegisteredPluginTab,
+    LIST_SORT_MODE_CUSTOM,
 };
 use super::{PluginManager, PluginManagerState};
 
@@ -80,11 +81,15 @@ pub fn list_registered_pages(
             });
         }
     }
-    // A saved custom order puts listed pages first in that order; pages absent
-    // from it keep their relative order behind them. A broken settings read
-    // never blocks the page list.
+    // A saved custom order only applies in `custom` mode: it puts listed pages
+    // first in that order, while pages absent from it keep their relative
+    // order behind them. `default` (and every other mode) keeps the natural
+    // order even when an order is still stored. A broken settings read never
+    // blocks the page list.
     if let Ok(settings) = store::get_plugin_settings(db) {
-        if !settings.page_order.is_empty() {
+        if normalize_list_sort_mode(&settings.page_sort_mode) == LIST_SORT_MODE_CUSTOM
+            && !settings.page_order.is_empty()
+        {
             let page_order = normalize_order_ids(&settings.page_order);
             pages.sort_by_key(|page| {
                 let key = format!("{}:{}", page.plugin_id, page.page_id);
@@ -2521,8 +2526,8 @@ mod tests {
             vec!["alpha:one", "alpha:two", "beta:main"]
         );
 
-        // Listed pages follow the saved order; unlisted pages keep their
-        // original relative order behind them.
+        // Saving a custom order while in `default` mode stores it but still
+        // returns the natural order.
         store::set_page_sort(
             manager.db(),
             None,
@@ -2533,9 +2538,37 @@ mod tests {
             ]),
         )
         .unwrap();
+        let settings = store::get_plugin_settings(manager.db()).unwrap();
+        assert_eq!(settings.page_sort_mode, "default");
+        assert_eq!(
+            settings.page_order,
+            vec!["beta:main", "missing:page", "alpha:two"]
+        );
+        assert_eq!(
+            page_keys(list_registered_pages(manager.db(), manager.paths()).unwrap()),
+            vec!["alpha:one", "alpha:two", "beta:main"]
+        );
+
+        // `custom` mode applies the stored order: listed pages follow it;
+        // unlisted pages keep their original relative order behind them.
+        store::set_page_sort(manager.db(), Some("custom"), None).unwrap();
         assert_eq!(
             page_keys(list_registered_pages(manager.db(), manager.paths()).unwrap()),
             vec!["beta:main", "alpha:two", "alpha:one"]
+        );
+
+        // Switching back to `default` keeps the saved order stored but ignores
+        // it again.
+        store::set_page_sort(manager.db(), Some("default"), None).unwrap();
+        let settings = store::get_plugin_settings(manager.db()).unwrap();
+        assert_eq!(settings.page_sort_mode, "default");
+        assert_eq!(
+            settings.page_order,
+            vec!["beta:main", "missing:page", "alpha:two"]
+        );
+        assert_eq!(
+            page_keys(list_registered_pages(manager.db(), manager.paths()).unwrap()),
+            vec!["alpha:one", "alpha:two", "beta:main"]
         );
     }
 }

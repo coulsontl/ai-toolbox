@@ -1960,10 +1960,13 @@ mod tests {
     fn list_sort_settings_update_independently_and_normalize() {
         let db = test_db();
         let defaults = get_plugin_settings(&db).unwrap();
-        assert_eq!(defaults.channel_sort_mode, "custom");
+        assert_eq!(defaults.channel_sort_mode, "default");
         assert!(defaults.channel_order.is_empty());
-        assert_eq!(defaults.page_sort_mode, "custom");
+        assert_eq!(defaults.page_sort_mode, "default");
         assert!(defaults.page_order.is_empty());
+        let default_state = PluginListSortState::default();
+        assert_eq!(default_state.sort_mode, "default");
+        assert!(default_state.order.is_empty());
 
         // Sort mode only.
         let state = set_channel_sort(&db, Some(" name_asc "), None).unwrap();
@@ -1992,16 +1995,27 @@ mod tests {
         assert_eq!(state.sort_mode, "name_asc");
         assert_eq!(state.order, vec!["beta", "alpha"]);
 
-        // An invalid mode falls back to custom; both fields can change at once.
+        // An invalid mode falls back to default; both fields can change at once.
         let state =
             set_channel_sort(&db, Some("size_desc"), Some(&[" gamma ".to_string()])).unwrap();
+        assert_eq!(state.sort_mode, "default");
+        assert_eq!(state.order, vec!["gamma"]);
+        let state = set_channel_sort(&db, Some("   "), None).unwrap();
+        assert_eq!(state.sort_mode, "default");
+        assert_eq!(state.order, vec!["gamma"]);
+
+        // Switching from custom to default keeps the saved order.
+        let state = set_channel_sort(&db, Some("custom"), None).unwrap();
         assert_eq!(state.sort_mode, "custom");
+        assert_eq!(state.order, vec!["gamma"]);
+        let state = set_channel_sort(&db, Some("default"), None).unwrap();
+        assert_eq!(state.sort_mode, "default");
         assert_eq!(state.order, vec!["gamma"]);
 
         let settings = get_plugin_settings(&db).unwrap();
-        assert_eq!(settings.channel_sort_mode, "custom");
+        assert_eq!(settings.channel_sort_mode, "default");
         assert_eq!(settings.channel_order, vec!["gamma"]);
-        assert_eq!(settings.page_sort_mode, "custom");
+        assert_eq!(settings.page_sort_mode, "default");
         assert!(settings.page_order.is_empty());
 
         // Page sort is independent from channel sort.
@@ -2025,12 +2039,17 @@ mod tests {
         .unwrap();
         assert_eq!(state.sort_mode, "name_desc");
         assert_eq!(state.order, vec!["demo:one", "other:two"]);
+        // Switching to default keeps the saved order; it is only ignored when
+        // rendering. An empty custom order clears it.
+        let state = set_page_sort(&db, Some("default"), None).unwrap();
+        assert_eq!(state.sort_mode, "default");
+        assert_eq!(state.order, vec!["demo:one", "other:two"]);
         let state = set_page_sort(&db, Some("custom"), Some(&[])).unwrap();
         assert_eq!(state.sort_mode, "custom");
         assert!(state.order.is_empty());
 
         let settings = get_plugin_settings(&db).unwrap();
-        assert_eq!(settings.channel_sort_mode, "custom");
+        assert_eq!(settings.channel_sort_mode, "default");
         assert_eq!(settings.channel_order, vec!["gamma"]);
         assert_eq!(settings.page_sort_mode, "custom");
         assert!(settings.page_order.is_empty());
