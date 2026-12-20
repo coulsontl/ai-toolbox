@@ -582,6 +582,14 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # Fixed epoch paired with `rewrite-timestamp=true` below: buildx clamps the
+    # timestamps of the parent directories created by `COPY --link` to this
+    # value instead of the build clock. Without it, a cold GHA cache build
+    # stamps those directories with the current time, producing a fresh layer
+    # digest even though the file bytes are unchanged, and every user re-pulls
+    # the Node/npm/uv/Bun runtime layers.
+    env:
+      SOURCE_DATE_EPOCH: 0
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -654,9 +662,9 @@ jobs:
             echo "PUSH_IMAGES_EOF"
             echo "image_outputs<<IMAGE_OUTPUTS_EOF"
             if [ "$DOCKERHUB_ENABLED" = "true" ]; then
-              echo "type=image,\"name=${GHCR_IMAGE},${DOCKERHUB_IMAGE}\",push-by-digest=true,name-canonical=true,push=true"
+              echo "type=image,\"name=${GHCR_IMAGE},${DOCKERHUB_IMAGE}\",push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true"
             else
-              echo "type=image,\"name=${GHCR_IMAGE}\",push-by-digest=true,name-canonical=true,push=true"
+              echo "type=image,\"name=${GHCR_IMAGE}\",push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true"
             fi
             echo "IMAGE_OUTPUTS_EOF"
           } >> "$GITHUB_OUTPUT"

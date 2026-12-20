@@ -190,7 +190,11 @@ RUN set -eu; \
 # ── Stage 3b: runtime Node.js & uv (for MCP servers & community plugins) ───
 # Match debian:13-slim (Trixie) so Node links against the same glibc, and
 # omit --platform=$BUILDPLATFORM so amd64/arm64 images receive native binaries.
-FROM node:24-trixie-slim AS node-runtime
+# Pin the exact patch release: the floating `24-trixie-slim` tag moves on every
+# Node minor/patch update, which changes the base layer digest and makes every
+# copy of node/npm look new to clients. Pinning keeps the layer digest stable
+# so only the copy is re-created, not the Node bits themselves.
+FROM node:24.24.0-trixie-slim AS node-runtime
 FROM ghcr.io/astral-sh/uv:0.13.7 AS uv-runtime
 
 # ── Stage 4: runtime ───────────────────────────────────────────────────────
@@ -209,16 +213,20 @@ RUN apt-get update \
     && mkdir -p /data /data/home /data/config /data/cache /data/xdg-data /data/state \
     && chown -R 65532:65532 /data
 
+# Stable runtime layers first: COPY --link emits each one as an independent
+# blob ahead of the frequently changing application layers below, so a code
+# update only invalidates the Rust binaries and the UI assets, while clients
+# reuse the Bun, Node, npm and uv layers from their local cache.
 COPY --link --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --link --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 COPY --link --from=uv-runtime /uv /uvx /usr/local/bin/
+COPY --link --from=bun-fetcher /out/bun /usr/local/bin/bun
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && ln -s /usr/bin/python3 /usr/local/bin/python
 
 COPY --from=rust-builder /build/out/ai-toolbox-server /usr/local/bin/ai-toolbox-server
 COPY --from=rust-builder /build/out/aitoolbox /usr/local/bin/aitoolbox
-COPY --from=bun-fetcher /out/bun /usr/local/bin/bun
 COPY --from=web-builder /build/dist-web /app/ui
 COPY LICENSE NOTICE /app/
 COPY licenses/ /app/licenses/
