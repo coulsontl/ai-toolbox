@@ -20,6 +20,11 @@ pub(super) struct GatewayRoute {
     /// by `plugin:<id>` rather than the borrowed `cli_key` of the conversion
     /// pipeline.
     pub(super) plugin_provider_id: Option<String>,
+    /// Set when an Antigravity `@effort-<level>` model was unwrapped into a
+    /// base model plus an explicit `reasoning_effort`. The OpenAI Chat compat
+    /// pass must keep that client-supplied effort even for providers that
+    /// would otherwise strip `reasoning_effort`.
+    pub(super) preserve_explicit_reasoning_effort: bool,
 }
 
 impl GatewayRoute {
@@ -110,6 +115,7 @@ impl AgentRoute {
             agent_id: Some(self.agent_id),
             source_protocol_override,
             plugin_provider_id: None,
+            preserve_explicit_reasoning_effort: false,
         }
     }
 }
@@ -181,6 +187,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
             query,
             agent_id: None,
             source_protocol_override: None,
+            preserve_explicit_reasoning_effort: false,
             plugin_provider_id: None,
         }),
         None => match strip_cli_prefix(&path, "/anthropic") {
@@ -191,6 +198,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                 query,
                 agent_id: None,
                 source_protocol_override: None,
+                preserve_explicit_reasoning_effort: false,
                 plugin_provider_id: None,
             }),
             None => match strip_cli_prefix(&path, "/openai") {
@@ -204,6 +212,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                         query,
                         agent_id: None,
                         source_protocol_override: None,
+                        preserve_explicit_reasoning_effort: false,
                         plugin_provider_id: None,
                     })
                 }
@@ -218,6 +227,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                             query,
                             agent_id: None,
                             source_protocol_override: None,
+                            preserve_explicit_reasoning_effort: false,
                             plugin_provider_id: None,
                         })
                     }
@@ -235,6 +245,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                 query,
                                 agent_id: None,
                                 source_protocol_override: None,
+                                preserve_explicit_reasoning_effort: false,
                                 plugin_provider_id: None,
                             })
                         }
@@ -247,6 +258,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                     query,
                                     agent_id: None,
                                     source_protocol_override: None,
+                                    preserve_explicit_reasoning_effort: false,
                                     plugin_provider_id: None,
                                 })
                             }
@@ -261,6 +273,7 @@ pub(super) fn match_gateway_route(request_target: &str) -> Option<GatewayRoute> 
                                         query,
                                         agent_id: None,
                                         source_protocol_override: None,
+                                        preserve_explicit_reasoning_effort: false,
                                         plugin_provider_id: None,
                                     })
                                 }
@@ -309,6 +322,7 @@ fn match_openai_chat_route(
         query,
         agent_id: None,
         source_protocol_override: None,
+        preserve_explicit_reasoning_effort: false,
         plugin_provider_id: None,
     })
 }
@@ -647,6 +661,7 @@ mod tests {
             query: None,
             agent_id: None,
             source_protocol_override: None,
+            preserve_explicit_reasoning_effort: false,
             plugin_provider_id: Some(plugin_route.provider_id.clone()),
         };
         let request = DebugHttpRequest {

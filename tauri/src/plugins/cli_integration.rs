@@ -45,9 +45,7 @@ use super::gateway_bridge::{
     self, npm_to_ai_protocol, PluginAccountStrategy, PluginModelInfo, PluginProviderRef,
     PluginProviderRow,
 };
-use super::model_router::{
-    self, is_model_router_provider, PluginModelRouteCard, PluginModelRouteRecord,
-};
+use super::model_router::{self, is_model_router_provider, PluginModelRouteRecord};
 use super::PluginManagerState;
 
 /// Placeholder credential written into every generated CLI config. The gateway
@@ -120,21 +118,6 @@ struct ResolvedCliModelProfile {
     /// Whether the preset catalogue matched. Unmatched models keep each CLI's
     /// own fetch defaults instead of preset-derived values.
     matched_preset: bool,
-}
-
-/// A route card whose capability fields were never edited after the channel
-/// import. Its `false` booleans only reflect struct defaults, so the preset must
-/// fill them instead of being masked by the card.
-fn is_unconfigured_route_card(card: &PluginModelRouteCard) -> bool {
-    card.context_limit.is_none()
-        && card.max_output_tokens.is_none()
-        && !card.tool_call
-        && !card.vision
-        && !card.reasoning
-        && !card.temperature
-        && card.input_modalities.is_empty()
-        && card.output_modalities.is_empty()
-        && card.reasoning_efforts.is_empty()
 }
 
 fn modality_list_has_image(modalities: &[String]) -> bool {
@@ -257,7 +240,7 @@ fn resolve_cli_model_profiles(
 
             if let Some(route) = route {
                 let card = &route.model_card;
-                if !is_unconfigured_route_card(card) {
+                if !card.is_unconfigured() {
                     profile.context_limit = card.context_limit.or(profile.context_limit);
                     profile.output_limit = card.max_output_tokens.or(profile.output_limit);
                     if !card.input_modalities.is_empty() {
@@ -546,13 +529,24 @@ fn agent_models_from_plugin(
         .into_iter()
         .map(|profile| {
             let supports_images = image_capable(&profile);
+            let reasoning_efforts = agent_store::normalize_reasoning_efforts(
+                profile
+                    .variants
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|variants| variants.keys().map(String::as_str)),
+            );
+            let supports_thinking =
+                profile.reasoning.unwrap_or(false) || !reasoning_efforts.is_empty();
             AgentModelRecord {
                 id: profile.id,
                 name: profile.name,
                 max_context_tokens: profile.context_limit,
                 max_output_tokens: profile.output_limit,
                 supports_images,
-                supports_thinking: profile.reasoning.unwrap_or(false),
+                supports_thinking,
+                reasoning_efforts,
+                default_effort: None,
                 extra: None,
             }
         })
@@ -3385,6 +3379,41 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, "claude-sonnet");
         assert_eq!(records[0].name, "claude-sonnet");
+        assert!(records[0].reasoning_efforts.is_empty());
+        assert_eq!(records[0].default_effort, None);
+    }
+
+    #[test]
+    fn agent_models_extract_reasoning_efforts_from_variants_and_route_cards() {
+        // Preset variants contribute the legal effort levels in fixed order.
+        let preset_records = agent_models_from_plugin(None, &model_info("gemini-4-neon"), None);
+        assert!(preset_records[0].supports_thinking);
+        assert_eq!(
+            preset_records[0].reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(preset_records[0].default_effort, None);
+
+        // A model-router card's effort list (including non-agent levels such
+        // as `none`) becomes the model's legal agent efforts.
+        let route: PluginModelRouteRecord = serde_json::from_value(json!({
+            "id": "route-efforts",
+            "modelId": "gemini-4-neon",
+            "enabled": true,
+            "modelCard": {
+                "reasoningEfforts": ["high", "low", "none", "max"]
+            }
+        }))
+        .expect("route record with reasoning efforts");
+        let records =
+            agent_models_from_plugin(None, &model_info("gemini-4-neon"), Some(&[route]));
+        assert!(records[0].supports_thinking);
+        assert_eq!(
+            records[0].reasoning_efforts,
+            vec!["low", "high", "max"],
+            "unknown or non-agent levels are dropped in fixed order"
+        );
+        assert_eq!(records[0].default_effort, None);
     }
 
     #[cfg(feature = "desktop")]

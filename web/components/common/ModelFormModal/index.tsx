@@ -46,6 +46,8 @@ export type ModelFormMessageKey =
   | 'inputTypes' | 'inputTypesHint' | 'inputTypesPlaceholder'
   | 'capabilities' | 'capabilitiesHint' | 'reasoning'
   | 'thinkingLevel' | 'thinkingLevelHint' | 'thinkingLevelPlaceholder'
+  | 'reasoningEfforts' | 'reasoningEffortsHint' | 'reasoningEffortsPlaceholder'
+  | 'defaultEffort' | 'defaultEffortHint' | 'defaultEffortPlaceholder'
   | 'thinkingLevelMap' | 'thinkingLevelMapHint'
   | 'ompThinking' | 'ompThinkingHint'
   | 'compat' | 'compatHint' | 'extraParams' | 'extraParamsHint'
@@ -89,6 +91,10 @@ export interface ModelFormValues {
   modalities?: string;
   inputTypes?: string;
   reasoning?: boolean;
+  /** Supported reasoning effort levels (subset of low/medium/high/xhigh/max). */
+  reasoningEfforts?: string[];
+  /** Default reasoning effort level; must belong to `reasoningEfforts` when non-empty. */
+  defaultEffort?: string;
   thinkingLevelMap?: string;
   /** Single-value per-model thinking level (Hermes agent.reasoning_overrides). */
   thinkingLevel?: string;
@@ -148,6 +154,16 @@ interface ModelFormModalProps {
   visibleCapabilities?: ModelFormCapability[];
   /** Whether to show Pi thinking level map JSON */
   showThinkingLevelMap?: boolean;
+  /**
+   * Whether to show effort-level selection for reasoning-capable models.
+   * Renders a multi-select of supported levels and (with `showDefaultEffort`)
+   * a single-select default level under the capabilities row.
+   */
+  showReasoningEfforts?: boolean;
+  /** Options for the reasoning effort multi-select and default select. */
+  reasoningEffortOptions?: Array<{ value: string; label: string }>;
+  /** Whether to show the default reasoning effort single-select. */
+  showDefaultEffort?: boolean;
   /** Whether to show a single-value per-model thinking level Select (Hermes). */
   showThinkingLevel?: boolean;
   /** Options for the single-value thinking level Select. */
@@ -212,6 +228,9 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   showApi = false,
   apiOptions = [],
   showReasoning = false,
+  showReasoningEfforts = false,
+  reasoningEffortOptions = [],
+  showDefaultEffort = false,
   visibleCapabilities,
   showThinkingLevelMap = false,
   showThinkingLevel = false,
@@ -254,6 +273,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   const [capAttachment, setCapAttachment] = React.useState(false);
   const [capToolCall, setCapToolCall] = React.useState(true);
   const [capTemperature, setCapTemperature] = React.useState(true);
+  const watchedReasoningEfforts = Form.useWatch('reasoningEfforts', form) as string[] | undefined;
   const apiValue = Form.useWatch('api', form);
   const costInputValue = Form.useWatch('costInput', form);
   const costOutputValue = Form.useWatch('costOutput', form);
@@ -292,6 +312,35 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
 
   const capabilityVisible = (capability: ModelFormCapability) =>
     effectiveCapabilities.includes(capability);
+
+  const clearReasoningEffortFields = () => {
+    form.setFieldsValue({
+      reasoningEfforts: undefined,
+      defaultEffort: undefined,
+    });
+  };
+
+  /**
+   * Keep the default effort inside the selected list. This must stay in the
+   * Select's `onChange` and never become a `useEffect` on `reasoningEfforts`:
+   * on open, the backfill effect and an effect on the watched value run in the
+   * same commit, and the latter's stale empty closure would wipe the restored
+   * default effort.
+   */
+  const handleReasoningEffortsChange = (efforts: string[] | undefined) => {
+    const nextEfforts = efforts ?? [];
+    const currentDefault = form.getFieldValue('defaultEffort') as string | undefined;
+    if (currentDefault && !nextEfforts.includes(currentDefault)) {
+      form.setFieldValue('defaultEffort', undefined);
+    }
+  };
+
+  const handleReasoningCapabilityChange = (checked: boolean) => {
+    setCapReasoning(checked);
+    if (!checked) {
+      clearReasoningEffortFields();
+    }
+  };
 
   const handlePresetSelect = (preset: PresetModel) => {
     // When editing, don't override the model ID
@@ -378,6 +427,34 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
       }
     }
 
+    if (showReasoningEfforts) {
+      // Extract effort levels from variant keys, keeping only values this
+      // form offers and preserving the options' canonical order.
+      const optionKeys = reasoningEffortOptions.map((option) => option.value.trim().toLowerCase());
+      const allowedKeys = new Set(optionKeys);
+      const variantKeys = preset.variants && typeof preset.variants === 'object'
+        ? Object.keys(preset.variants)
+        : [];
+      const matchedKeys = new Set(
+        variantKeys
+          .map((key) => key.trim().toLowerCase())
+          .filter((key) => allowedKeys.has(key)),
+      );
+      const nextEfforts = reasoningEffortOptions
+        .filter((option) => matchedKeys.has(option.value.trim().toLowerCase()))
+        .map((option) => option.value);
+      const currentDefault = form.getFieldValue('defaultEffort') as string | undefined;
+      form.setFieldsValue({
+        reasoningEfforts: nextEfforts,
+        defaultEffort: currentDefault && nextEfforts.includes(currentDefault)
+          ? currentDefault
+          : undefined,
+      });
+      if (nextEfforts.length > 0) {
+        setCapReasoning(true);
+      }
+    }
+
     setPresetsExpanded(false);
   };
 
@@ -446,6 +523,8 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
           api: initialValues.api,
           contextLimit: initialValues.contextLimit,
           outputLimit: initialValues.outputLimit,
+          reasoningEfforts: initialValues.reasoningEfforts,
+          defaultEffort: initialValues.defaultEffort,
           thinkingLevel: initialValues.thinkingLevel,
           costInput: initialValues.costInput,
           costOutput: initialValues.costOutput,
@@ -780,6 +859,29 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
         result.thinkingLevel = values.thinkingLevel;
       }
 
+      if (showReasoningEfforts) {
+        if (capReasoning) {
+          const efforts = Array.isArray(values.reasoningEfforts)
+            ? values.reasoningEfforts
+            : [];
+          const requestedDefault = typeof values.defaultEffort === 'string'
+            && values.defaultEffort.trim() !== ''
+            ? values.defaultEffort
+            : undefined;
+          result.reasoningEfforts = efforts;
+          // A default may stand alone when no explicit levels are listed; once
+          // levels are selected it must be one of them.
+          result.defaultEffort = showDefaultEffort
+            && requestedDefault
+            && (efforts.length === 0 || efforts.includes(requestedDefault))
+            ? requestedDefault
+            : undefined;
+        } else {
+          result.reasoningEfforts = [];
+          result.defaultEffort = undefined;
+        }
+      }
+
       if (showOmpThinking) {
         result.thinking = JSON.stringify(jsonOmpThinking);
       }
@@ -863,7 +965,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   const capabilityCheckboxes = (
     <>
       {capabilityVisible('reasoning') && (
-        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capReasoning} onChange={(e) => setCapReasoning(e.target.checked)}>
+        <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES} checked={capReasoning} onChange={(e) => handleReasoningCapabilityChange(e.target.checked)}>
           {getKey('reasoning')}
         </Checkbox>
       )}
@@ -891,6 +993,52 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
       )}
     </>
   );
+
+  const selectedReasoningEfforts = Array.isArray(watchedReasoningEfforts)
+    ? watchedReasoningEfforts
+    : [];
+  const defaultEffortOptions = selectedReasoningEfforts.length > 0
+    ? reasoningEffortOptions.filter((option) => selectedReasoningEfforts.includes(option.value))
+    : reasoningEffortOptions;
+
+  const reasoningEffortsField = (
+    <Form.Item
+      label={getKey('reasoningEfforts')}
+      name="reasoningEfforts"
+      extra={<Text type="secondary" style={{ fontSize: 12 }}>{getKey('reasoningEffortsHint')}</Text>}
+    >
+      <Select
+        mode="multiple"
+        allowClear
+        placeholder={getKey('reasoningEffortsPlaceholder')}
+        options={reasoningEffortOptions}
+        onChange={handleReasoningEffortsChange}
+      />
+    </Form.Item>
+  );
+
+  const defaultEffortField = showDefaultEffort ? (
+    <Form.Item
+      label={getKey('defaultEffort')}
+      name="defaultEffort"
+      extra={<Text type="secondary" style={{ fontSize: 12 }}>{getKey('defaultEffortHint')}</Text>}
+    >
+      <Select
+        allowClear
+        placeholder={getKey('defaultEffortPlaceholder')}
+        options={defaultEffortOptions}
+      />
+    </Form.Item>
+  ) : null;
+
+  const reasoningEffortFields = showReasoningEfforts && capReasoning ? (
+    showDefaultEffort ? (
+      <div style={MODEL_FORM_PAIR_STYLE}>
+        {reasoningEffortsField}
+        {defaultEffortField}
+      </div>
+    ) : reasoningEffortsField
+  ) : null;
 
   const limitRules = limitRequired
     ? [
@@ -1118,14 +1266,17 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
         )}
 
         {showReasoning && !showModalities && (
-          <Form.Item
-            label={getKey('capabilities')}
-            extra={<Text type="secondary" style={{ fontSize: 12 }}>{getKey('capabilitiesHint', { tool: toolName ?? '' })}</Text>}
-          >
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
-              {capabilityCheckboxes}
-            </div>
-          </Form.Item>
+          <>
+            <Form.Item
+              label={getKey('capabilities')}
+              extra={<Text type="secondary" style={{ fontSize: 12 }}>{getKey('capabilitiesHint', { tool: toolName ?? '' })}</Text>}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
+                {capabilityCheckboxes}
+              </div>
+            </Form.Item>
+            {reasoningEffortFields}
+          </>
         )}
 
         {(showOptions || showVariants || showModalities || showThinkingLevelMap || showThinkingLevel || showOmpThinking || showCompat || showExtraParams || showApi || showCost) && (
@@ -1202,6 +1353,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                         </Text>
                       )}
                     </Form.Item>
+                    {reasoningEffortFields}
                   </>
                 )}
 

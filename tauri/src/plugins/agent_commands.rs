@@ -339,7 +339,11 @@ fn engage_provider(
     gateway_origin: Option<&str>,
     model: &str,
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
-    let models = provider_models_json(provider);
+    let models = if use_gateway {
+        store::gateway_provider_models_json(manager.db(), provider, Some(manager))?
+    } else {
+        provider_models_json(provider)
+    };
     let provider_json = if use_gateway {
         provider_connection_json(provider)
     } else {
@@ -402,22 +406,75 @@ fn effective_input_default_model(input: &AgentProviderInput) -> String {
         .unwrap_or_default()
 }
 
+/// The normalized thinking configuration of `default_model` in an input
+/// payload. Missing models compare as thinking-off defaults, matching what a
+/// gateway catalog would publish for a default id with no model entry.
+fn input_default_model_thinking(
+    input: &AgentProviderInput,
+    default_model: &str,
+) -> (bool, Vec<String>, Option<String>) {
+    let default_model = default_model.trim();
+    input
+        .models
+        .iter()
+        .find_map(|model| {
+            (model.id.trim() == default_model).then(|| {
+                store::normalize_model_thinking(
+                    model.supports_thinking,
+                    model.reasoning_efforts.iter(),
+                    model.default_effort.as_deref(),
+                )
+            })
+        })
+        .unwrap_or((false, Vec::new(), None))
+}
+
+/// The normalized thinking configuration of `default_model` in the stored
+/// model list.
+fn record_default_model_thinking(
+    models: &[AgentModelRecord],
+    default_model: &str,
+) -> (bool, Vec<String>, Option<String>) {
+    let default_model = default_model.trim();
+    models
+        .iter()
+        .find_map(|model| {
+            (model.id.trim() == default_model).then(|| {
+                store::normalize_model_thinking(
+                    model.supports_thinking,
+                    model.reasoning_efforts.iter(),
+                    model.default_effort.as_deref(),
+                )
+            })
+        })
+        .unwrap_or((false, Vec::new(), None))
+}
+
 /// Compare the stored model catalog with the catalog `input` would persist,
 /// using the same normalization as `store::update_agent_provider_in_scope`
-/// (blank ids dropped, blank names default to the id).
+/// (blank ids dropped, blank names default to the id, thinking fields
+/// normalized).
 fn input_models_equal(existing: &[AgentModelRecord], input: &[AgentModelDto]) -> bool {
     let next: Vec<Value> = input
         .iter()
         .filter_map(|model| {
             let id = model.id.trim();
             (!id.is_empty()).then(|| {
+                let (supports_thinking, reasoning_efforts, default_effort) =
+                    store::normalize_model_thinking(
+                        model.supports_thinking,
+                        model.reasoning_efforts.iter(),
+                        model.default_effort.as_deref(),
+                    );
                 serde_json::json!({
                     "id": id,
                     "name": if model.name.trim().is_empty() { id } else { model.name.trim() },
                     "max_context_tokens": model.max_context_tokens,
                     "max_output_tokens": model.max_output_tokens,
                     "supports_images": model.supports_images,
-                    "supports_thinking": model.supports_thinking,
+                    "supports_thinking": supports_thinking,
+                    "reasoning_efforts": reasoning_efforts,
+                    "default_effort": default_effort,
                     "extra": model.extra,
                 })
             })
@@ -426,13 +483,21 @@ fn input_models_equal(existing: &[AgentModelRecord], input: &[AgentModelDto]) ->
     let current: Vec<Value> = existing
         .iter()
         .map(|model| {
+            let (supports_thinking, reasoning_efforts, default_effort) =
+                store::normalize_model_thinking(
+                    model.supports_thinking,
+                    model.reasoning_efforts.iter(),
+                    model.default_effort.as_deref(),
+                );
             serde_json::json!({
                 "id": model.id,
                 "name": model.name,
                 "max_context_tokens": model.max_context_tokens,
                 "max_output_tokens": model.max_output_tokens,
                 "supports_images": model.supports_images,
-                "supports_thinking": model.supports_thinking,
+                "supports_thinking": supports_thinking,
+                "reasoning_efforts": reasoning_efforts,
+                "default_effort": default_effort,
                 "extra": model.extra,
             })
         })
@@ -507,6 +572,13 @@ pub(crate) fn save_agent_provider_internal(
     // connection (endpoint, key, wire format) and the inline model list, so any
     // of those changes must re-take over.
     let model_changed = old_model != new_model;
+    // A gateway takeover writes the default model id (and, for agents with
+    // effort variants, the default variant) into the CLI config. Switching the
+    // default model's thinking configuration must update that file even when
+    // the model id itself is unchanged.
+    let gateway_default_thinking_changed = old_model == new_model
+        && record_default_model_thinking(&existing.models, &old_model)
+            != input_default_model_thinking(input, &new_model);
     let api_key_changed = {
         let next_key = input.api_key.trim();
         !next_key.is_empty() && next_key != existing.api_key.trim()
@@ -520,7 +592,7 @@ pub(crate) fn save_agent_provider_internal(
         && if was_direct {
             next_needs_gateway || direct_connection_changed
         } else {
-            model_changed
+            model_changed || gateway_default_thinking_changed
         };
     if !existing.is_applied || !needs_reengage {
         let record = store::update_agent_provider_in_scope(manager.db(), &scope, provider_id, input)?;
@@ -1028,7 +1100,15 @@ pub fn plugins_cli_preview_config(
                 provider.default_model.clone()
             };
             let origin = preview_gateway_origin(&manager, &gateway_state)?;
-            let models = provider_models_json(&provider);
+            let models = if use_gateway {
+                store::gateway_provider_models_json(
+                    manager.db(),
+                    &provider,
+                    Some(manager.inner()),
+                )?
+            } else {
+                provider_models_json(&provider)
+            };
             let provider_json = if use_gateway {
                 provider_connection_json(&provider)
             } else {
@@ -1159,6 +1239,8 @@ impl From<&AgentModelRecord> for AgentModelDto {
             max_output_tokens: record.max_output_tokens,
             supports_images: record.supports_images,
             supports_thinking: record.supports_thinking,
+            reasoning_efforts: record.reasoning_efforts.clone(),
+            default_effort: record.default_effort.clone(),
             extra: record.extra.clone(),
         }
     }
@@ -1756,5 +1838,94 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("proxy gateway"), "{error}");
+    }
+
+    #[test]
+    fn input_models_equal_tracks_normalized_thinking_fields() {
+        let existing = vec![AgentModelRecord {
+            id: "m1".to_string(),
+            name: "M1".to_string(),
+            supports_thinking: true,
+            reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+            default_effort: Some("high".to_string()),
+            ..Default::default()
+        }];
+        let mut input = provider_input("m1", &["m1"]);
+        input.models[0].name = "M1".to_string();
+        input.models[0].reasoning_efforts =
+            vec!["HIGH".to_string(), " low ".to_string(), "bogus".to_string()];
+        input.models[0].default_effort = Some("HIGH".to_string());
+        // supportsThinking is false in the DTO, but non-empty efforts imply it.
+        assert!(input_models_equal(&existing, &input.models));
+
+        input.models[0].reasoning_efforts = vec!["low".to_string()];
+        assert!(!input_models_equal(&existing, &input.models));
+
+        input.models[0].reasoning_efforts =
+            vec!["low".to_string(), "high".to_string()];
+        input.models[0].default_effort = Some("low".to_string());
+        assert!(!input_models_equal(&existing, &input.models));
+
+        // Thinking-off drops the default effort during normalization.
+        let thinking_off_existing = vec![AgentModelRecord {
+            id: "m1".to_string(),
+            name: "M1".to_string(),
+            supports_thinking: false,
+            ..Default::default()
+        }];
+        let mut thinking_off_input = provider_input("m1", &["m1"]);
+        thinking_off_input.models[0].name = "M1".to_string();
+        thinking_off_input.models[0].supports_thinking = false;
+        thinking_off_input.models[0].default_effort = Some("high".to_string());
+        assert!(input_models_equal(
+            &thinking_off_existing,
+            &thinking_off_input.models
+        ));
+    }
+
+    #[test]
+    fn default_model_thinking_change_detects_gateway_variant_updates() {
+        let mut input = provider_input("m1", &["m1"]);
+        input.models[0].supports_thinking = true;
+        input.models[0].reasoning_efforts =
+            vec!["low".to_string(), "high".to_string()];
+        input.models[0].default_effort = Some("high".to_string());
+        let input_thinking = input_default_model_thinking(&input, "m1");
+        assert_eq!(
+            input_thinking,
+            (
+                true,
+                vec!["low".to_string(), "high".to_string()],
+                Some("high".to_string())
+            )
+        );
+
+        let existing_same = vec![AgentModelRecord {
+            id: "m1".to_string(),
+            name: "m1".to_string(),
+            supports_thinking: true,
+            reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+            default_effort: Some("high".to_string()),
+            ..Default::default()
+        }];
+        assert_eq!(
+            record_default_model_thinking(&existing_same, "m1"),
+            input_thinking
+        );
+
+        let existing_before = vec![AgentModelRecord {
+            id: "m1".to_string(),
+            name: "m1".to_string(),
+            supports_thinking: true,
+            ..Default::default()
+        }];
+        assert_ne!(
+            record_default_model_thinking(&existing_before, "m1"),
+            input_thinking
+        );
+        assert_eq!(
+            record_default_model_thinking(&existing_before, "missing"),
+            (false, Vec::new(), None)
+        );
     }
 }

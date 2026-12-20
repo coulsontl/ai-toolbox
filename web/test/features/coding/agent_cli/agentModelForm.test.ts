@@ -4,17 +4,84 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  AGENT_REASONING_EFFORT_LEVELS,
   agentConnectivityNpmType,
   agentModelNpmType,
   agentModelToFormValues,
   buildAgentProviderConnectivityInfo,
   buildFetchedAgentModel,
+  extractAgentPresetReasoningEfforts,
   formValuesToAgentModel,
   mergeFetchedAgentModels,
+  normalizeAgentDefaultEffort,
+  normalizeAgentReasoningEfforts,
 } from '../../../../features/coding/agent_cli/utils/agentModelForm.ts';
+import type { PresetModel } from '../../../../constants/presetModels.ts';
 import type { AgentModel, AgentProvider } from '../../../../services/pluginAgentsApi.ts';
 
-test('agentModelToFormValues maps limits and capability booleans onto form fields', () => {
+test('normalizeAgentReasoningEfforts trims, lowercases, filters, dedupes and orders levels', () => {
+  assert.deepEqual(AGENT_REASONING_EFFORT_LEVELS, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(
+    normalizeAgentReasoningEfforts([' MAX ', 'low', 'high', 'low', 'minimal', 'nope']),
+    ['low', 'high', 'max'],
+  );
+  assert.deepEqual(normalizeAgentReasoningEfforts(['XHIGH', 'medium', 'xhigh']), ['medium', 'xhigh']);
+  assert.deepEqual(normalizeAgentReasoningEfforts(undefined), []);
+  assert.deepEqual(normalizeAgentReasoningEfforts(null), []);
+  assert.deepEqual(normalizeAgentReasoningEfforts([]), []);
+});
+
+test('normalizeAgentDefaultEffort requires a known level and membership when efforts are non-empty', () => {
+  assert.equal(normalizeAgentDefaultEffort(' High ', ['low', 'high']), 'high');
+  assert.equal(normalizeAgentDefaultEffort('medium', ['low', 'high']), null);
+  assert.equal(normalizeAgentDefaultEffort('medium', []), 'medium');
+  assert.equal(normalizeAgentDefaultEffort('medium', undefined), 'medium');
+  assert.equal(normalizeAgentDefaultEffort('ultra', ['low', 'high']), null);
+  assert.equal(normalizeAgentDefaultEffort('', ['low']), null);
+  assert.equal(normalizeAgentDefaultEffort(null, ['low']), null);
+  assert.equal(normalizeAgentDefaultEffort(undefined, ['low']), null);
+});
+
+test('extractAgentPresetReasoningEfforts reads Gemini 4 Neon four-level variants', () => {
+  const preset: PresetModel = {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    variants: {
+      low: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'low' } },
+      medium: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'medium' } },
+      high: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'high' } },
+      xhigh: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'xhigh' } },
+    },
+  };
+  assert.deepEqual(
+    extractAgentPresetReasoningEfforts(preset),
+    ['low', 'medium', 'high', 'xhigh'],
+  );
+});
+
+test('extractAgentPresetReasoningEfforts reads Gemini 4 Argon three-level variants', () => {
+  const preset: PresetModel = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    variants: {
+      high: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'high' } },
+      low: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'low' } },
+      medium: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'medium' } },
+    },
+  };
+  assert.deepEqual(extractAgentPresetReasoningEfforts(preset), ['low', 'medium', 'high']);
+});
+
+test('extractAgentPresetReasoningEfforts returns an empty list without variants', () => {
+  assert.deepEqual(extractAgentPresetReasoningEfforts(undefined), []);
+  assert.deepEqual(extractAgentPresetReasoningEfforts({ id: 'plain', name: 'Plain' }), []);
+  assert.deepEqual(
+    extractAgentPresetReasoningEfforts({ id: 'weird', name: 'Weird', variants: { custom: {} } }),
+    [],
+  );
+});
+
+test('agentModelToFormValues maps limits, capabilities and reasoning efforts onto form fields', () => {
   const model: AgentModel = {
     id: 'claude-sonnet-5',
     name: 'Claude Sonnet 5',
@@ -30,7 +97,55 @@ test('agentModelToFormValues maps limits and capability booleans onto form field
     outputLimit: 64000,
     attachment: true,
     reasoning: true,
+    reasoningEfforts: [],
+    defaultEffort: undefined,
   });
+});
+
+test('agentModelToFormValues maps normalized reasoning efforts and default effort', () => {
+  const model: AgentModel = {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    supportsImages: true,
+    supportsThinking: true,
+    reasoningEfforts: ['XHIGH', 'low', 'high', 'low', 'unknown'],
+    defaultEffort: 'HIGH',
+  };
+  assert.deepEqual(agentModelToFormValues(model), {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    contextLimit: undefined,
+    outputLimit: undefined,
+    attachment: true,
+    reasoning: true,
+    reasoningEfforts: ['low', 'high', 'xhigh'],
+    defaultEffort: 'high',
+  });
+});
+
+test('agentModelToFormValues drops an invalid defaultEffort and ignores efforts when thinking is off', () => {
+  const invalidDefault = agentModelToFormValues({
+    id: 'model-invalid-default',
+    name: 'Invalid Default',
+    supportsImages: false,
+    supportsThinking: true,
+    reasoningEfforts: ['low', 'high'],
+    defaultEffort: 'max',
+  });
+  assert.equal(invalidDefault.defaultEffort, undefined);
+  assert.deepEqual(invalidDefault.reasoningEfforts, ['low', 'high']);
+
+  const thinkingOff = agentModelToFormValues({
+    id: 'model-thinking-off',
+    name: 'Thinking Off',
+    supportsImages: false,
+    supportsThinking: false,
+    reasoningEfforts: ['low', 'high'],
+    defaultEffort: 'high',
+  });
+  assert.equal(thinkingOff.reasoning, false);
+  assert.deepEqual(thinkingOff.reasoningEfforts, []);
+  assert.equal(thinkingOff.defaultEffort, undefined);
 });
 
 test('agentModelToFormValues turns null limits into undefined form values', () => {
@@ -49,10 +164,12 @@ test('agentModelToFormValues turns null limits into undefined form values', () =
     outputLimit: undefined,
     attachment: false,
     reasoning: false,
+    reasoningEfforts: [],
+    defaultEffort: undefined,
   });
 });
 
-test('formValuesToAgentModel trims values and falls back to the id for an empty name', () => {
+test('formValuesToAgentModel trims values and clears reasoning fields when thinking is off', () => {
   const model = formValuesToAgentModel({
     id: '  claude-sonnet-5  ',
     name: '   ',
@@ -60,6 +177,8 @@ test('formValuesToAgentModel trims values and falls back to the id for an empty 
     outputLimit: 64000,
     attachment: true,
     reasoning: false,
+    reasoningEfforts: ['low', 'high'],
+    defaultEffort: 'high',
   });
   assert.deepEqual(model, {
     id: 'claude-sonnet-5',
@@ -68,7 +187,42 @@ test('formValuesToAgentModel trims values and falls back to the id for an empty 
     maxOutputTokens: 64000,
     supportsImages: true,
     supportsThinking: false,
+    reasoningEfforts: [],
+    defaultEffort: null,
   });
+});
+
+test('formValuesToAgentModel normalizes reasoning efforts and default effort when thinking is on', () => {
+  const model = formValuesToAgentModel({
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    reasoning: true,
+    reasoningEfforts: ['MAX', 'low', 'high', 'low', 'verbose'],
+    defaultEffort: ' HIGH ',
+  });
+  assert.deepEqual(model, {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    maxContextTokens: null,
+    maxOutputTokens: null,
+    supportsImages: false,
+    supportsThinking: true,
+    reasoningEfforts: ['low', 'high', 'max'],
+    defaultEffort: 'high',
+  });
+});
+
+test('formValuesToAgentModel clears a default effort outside the selected levels', () => {
+  const model = formValuesToAgentModel({
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    reasoning: true,
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultEffort: 'max',
+  });
+  assert.equal(model.supportsThinking, true);
+  assert.deepEqual(model.reasoningEfforts, ['low', 'medium', 'high']);
+  assert.equal(model.defaultEffort, null);
 });
 
 test('formValuesToAgentModel keeps a trimmed name and turns missing values into null/false', () => {
@@ -86,6 +240,8 @@ test('formValuesToAgentModel keeps a trimmed name and turns missing values into 
     maxOutputTokens: null,
     supportsImages: false,
     supportsThinking: false,
+    reasoningEfforts: [],
+    defaultEffort: null,
   });
 });
 
@@ -102,6 +258,8 @@ test('formValuesToAgentModel tolerates an untouched (undefined) name field', () 
     maxOutputTokens: null,
     supportsImages: false,
     supportsThinking: false,
+    reasoningEfforts: [],
+    defaultEffort: null,
   });
 });
 
@@ -173,8 +331,55 @@ test('buildFetchedAgentModel fills limits and capabilities from the matched pres
       maxOutputTokens: 64000,
       supportsImages: true,
       supportsThinking: true,
+      reasoningEfforts: [],
+      defaultEffort: null,
     },
   );
+});
+
+test('buildFetchedAgentModel fills reasoning efforts from a matched preset with variants', () => {
+  const neonPreset: PresetModel = {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    contextLimit: 1048576,
+    outputLimit: 65536,
+    modalities: { input: ['text', 'image'], output: ['text'] },
+    reasoning: true,
+    variants: {
+      low: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'low' } },
+      medium: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'medium' } },
+      high: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'high' } },
+      xhigh: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'xhigh' } },
+    },
+  };
+  assert.deepEqual(
+    buildFetchedAgentModel({ id: 'gemini-4-neon', name: 'Upstream' }, neonPreset),
+    {
+      id: 'gemini-4-neon',
+      name: 'Gemini 4 Neon',
+      maxContextTokens: 1048576,
+      maxOutputTokens: 65536,
+      supportsImages: true,
+      supportsThinking: true,
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: null,
+    },
+  );
+});
+
+test('buildFetchedAgentModel treats preset variants as thinking support even without the flag', () => {
+  const preset: PresetModel = {
+    id: 'variant-only',
+    name: 'Variant Only',
+    variants: {
+      high: { thinkingConfig: { thinkingLevel: 'high' } },
+      low: { thinkingConfig: { thinkingLevel: 'low' } },
+    },
+  };
+  const model = buildFetchedAgentModel({ id: 'variant-only', name: 'Upstream' }, preset);
+  assert.equal(model.supportsThinking, true);
+  assert.deepEqual(model.reasoningEfforts, ['low', 'high']);
+  assert.equal(model.defaultEffort, null);
 });
 
 test('buildFetchedAgentModel keeps the upstream label and id when no preset matches', () => {
@@ -187,6 +392,8 @@ test('buildFetchedAgentModel keeps the upstream label and id when no preset matc
       maxOutputTokens: null,
       supportsImages: false,
       supportsThinking: false,
+      reasoningEfforts: [],
+      defaultEffort: null,
     },
   );
 });
@@ -229,6 +436,8 @@ test('mergeFetchedAgentModels removes missing rows, keeps existing order and ski
       maxOutputTokens: null,
       supportsImages: false,
       supportsThinking: false,
+      reasoningEfforts: [],
+      defaultEffort: null,
     },
   ]);
 });

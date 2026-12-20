@@ -176,6 +176,35 @@ pub struct PluginModelRouteCard {
     pub reasoning_efforts: Vec<String>,
 }
 
+impl PluginModelRouteCard {
+    /// Whether every capability field is still at its deserialized default,
+    /// meaning the card was never edited after channel import. Preset data must
+    /// fill capabilities for such a card instead of its `false` defaults masking
+    /// them.
+    pub fn is_unconfigured(&self) -> bool {
+        self.context_limit.is_none()
+            && self.max_output_tokens.is_none()
+            && !self.tool_call
+            && !self.vision
+            && !self.reasoning
+            && !self.temperature
+            && self.input_modalities.is_empty()
+            && self.output_modalities.is_empty()
+            && self.reasoning_efforts.is_empty()
+    }
+}
+
+/// One enabled model-router route as an agent gateway catalog entry: the
+/// published model info plus the route card's thinking semantics. Agent
+/// gateway catalogs use these fields to expand effort variants without reading
+/// the provider's static model snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnabledModelRouteCatalogEntry {
+    pub info: PluginModelInfo,
+    pub reasoning_efforts: Vec<String>,
+    pub supports_thinking: bool,
+}
+
 /// One persisted model route.
 ///
 /// The card fields are additive JSON payload fields on the existing
@@ -1121,6 +1150,34 @@ pub fn list_enabled_model_infos_filtered(
     allowed_channel: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<Vec<PluginModelInfo>, String> {
     Ok(
+        collect_enabled_model_infos_filtered(db, manager, allowed_channel)?
+            .into_iter()
+            .map(|entry| entry.info)
+            .collect(),
+    )
+}
+
+/// Every enabled routable model as a gateway catalog entry, carrying the live
+/// route card's normalized reasoning efforts and thinking capability. Agent
+/// gateway catalogs use these fields to expand effort variants, so they must
+/// come from the live route rather than the stored provider snapshot.
+///
+/// Thinking capability mirrors `cli_integration::resolve_cli_model_profiles`:
+/// a configured card decides with `reasoning || !reasoning_efforts.is_empty()`,
+/// while an unconfigured card falls back to the bundled preset catalog.
+pub fn list_enabled_model_infos_with_reasoning_efforts(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+) -> Result<Vec<EnabledModelRouteCatalogEntry>, String> {
+    collect_enabled_model_infos_filtered(db, manager, None)
+}
+
+fn collect_enabled_model_infos_filtered(
+    db: &SqliteDbState,
+    manager: Option<&PluginManagerState>,
+    allowed_channel: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<EnabledModelRouteCatalogEntry>, String> {
+    Ok(
         list_enabled_routable_routes_filtered(db, manager, allowed_channel)?
             .into_iter()
             .filter_map(|route| {
@@ -1134,11 +1191,24 @@ pub fn list_enabled_model_infos_filtered(
                 } else {
                     display_name.to_string()
                 };
-                Some(PluginModelInfo {
-                    id: model_id,
-                    name,
-                    npm: MODEL_ROUTER_MODEL_NPM.to_string(),
-                    ..PluginModelInfo::default()
+                let reasoning_efforts =
+                    crate::plugins::agent_rt::store::normalize_reasoning_efforts(
+                        route.model_card.reasoning_efforts.iter(),
+                    );
+                let supports_thinking = if route.model_card.is_unconfigured() {
+                    crate::coding::preset_models::supports_reasoning_for_model_id(&model_id)
+                } else {
+                    route.model_card.reasoning || !route.model_card.reasoning_efforts.is_empty()
+                };
+                Some(EnabledModelRouteCatalogEntry {
+                    info: PluginModelInfo {
+                        id: model_id,
+                        name,
+                        npm: MODEL_ROUTER_MODEL_NPM.to_string(),
+                        ..PluginModelInfo::default()
+                    },
+                    reasoning_efforts,
+                    supports_thinking,
                 })
             })
             .collect(),
@@ -3859,5 +3929,56 @@ mod tests {
         // An empty api_id never matches an empty target model.
         let blank_api_id = vec![custom_model("public-model", "")];
         assert!(!custom_models_contain_target(&blank_api_id, ""));
+    }
+
+    #[test]
+    fn enabled_catalog_entries_carry_route_card_thinking_semantics() {
+        let db = test_db();
+
+        let mut card_efforts = route_input("router-card-efforts", vec![target("channel-a", "m")]);
+        card_efforts.model_card = Some(PluginModelRouteCard {
+            reasoning_efforts: vec![
+                "HIGH".to_string(),
+                "low".to_string(),
+                "none".to_string(),
+            ],
+            ..PluginModelRouteCard::default()
+        });
+        upsert_model_route(&db, card_efforts).unwrap();
+
+        upsert_model_route(
+            &db,
+            route_input("gemini-4-neon", vec![target("channel-a", "m")]),
+        )
+        .unwrap();
+
+        let mut card_thinking_off =
+            route_input("router-card-thinking-off", vec![target("channel-a", "m")]);
+        card_thinking_off.model_card = Some(PluginModelRouteCard {
+            context_limit: Some(128_000),
+            ..PluginModelRouteCard::default()
+        });
+        upsert_model_route(&db, card_thinking_off).unwrap();
+
+        let entries = list_enabled_model_infos_with_reasoning_efforts(&db, None).unwrap();
+        assert_eq!(entries.len(), 3);
+        let find_entry = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.info.id == id)
+                .unwrap_or_else(|| panic!("missing entry {id}: {entries:?}"))
+        };
+
+        let card_entry = find_entry("router-card-efforts");
+        assert_eq!(card_entry.reasoning_efforts, vec!["low", "high"]);
+        assert!(card_entry.supports_thinking);
+
+        let preset_entry = find_entry("gemini-4-neon");
+        assert!(preset_entry.reasoning_efforts.is_empty());
+        assert!(preset_entry.supports_thinking);
+
+        let off_entry = find_entry("router-card-thinking-off");
+        assert!(off_entry.reasoning_efforts.is_empty());
+        assert!(!off_entry.supports_thinking);
     }
 }

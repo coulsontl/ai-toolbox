@@ -287,6 +287,10 @@ export interface AgentModel {
   maxOutputTokens?: number | null;
   supportsImages: boolean;
   supportsThinking: boolean;
+  /** Supported reasoning effort levels (subset of low/medium/high/xhigh/max). */
+  reasoningEfforts?: string[];
+  /** Default reasoning effort level (must belong to reasoningEfforts when non-empty). */
+  defaultEffort?: string | null;
   /** CLI-specific fields the runtime stores verbatim. */
   extra?: Record<string, unknown> | null;
 }

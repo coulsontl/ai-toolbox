@@ -36,7 +36,7 @@ import { GlobalPromptSettings } from '@/features/coding/shared/prompt';
 import { createAgentPromptApi } from '@/services/agentPromptApi';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { AntigravityProcessRestartMode } from '@/utils/antigravityProcessRestartMode';
-import { agentModelNpmType } from '../utils/agentModelForm';
+import { agentModelNpmType, AGENT_REASONING_EFFORT_OPTIONS } from '../utils/agentModelForm';
 import { localizedNoticeText } from '../utils/agentDiagnostics';
 import { buildPluginSessionDetailPath, resolveAgentId } from '../utils/agentRoute';
 import { useAgentCliData } from '../hooks/useAgentCliData';
@@ -536,6 +536,17 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
           : undefined}
         toolName={localizedName}
         visibleCapabilities={AGENT_MODEL_CAPABILITIES}
+        showReasoningEfforts={modelManagement}
+        showDefaultEffort={modelManagement}
+        reasoningEffortOptions={AGENT_REASONING_EFFORT_OPTIONS}
+        messageOverrides={{
+          reasoningEfforts: t('agentCli.model.reasoningEfforts'),
+          reasoningEffortsHint: t('agentCli.model.reasoningEffortsHint'),
+          reasoningEffortsPlaceholder: t('agentCli.model.reasoningEffortsPlaceholder'),
+          defaultEffort: t('agentCli.model.defaultEffort'),
+          defaultEffortHint: t('agentCli.model.defaultEffortHint'),
+          defaultEffortPlaceholder: t('agentCli.model.defaultEffortPlaceholder'),
+        }}
         onCancel={modelManager.closeModelModal}
         onSuccess={modelManager.handleSaveAgentModel}
         onDuplicateId={() => message.error(t('agentCli.modelIdExists'))}

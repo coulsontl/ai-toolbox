@@ -130,6 +130,8 @@ export function useAgentProviderActions({
             maxOutputTokens: null,
             supportsImages: false,
             supportsThinking: false,
+            reasoningEfforts: [],
+            defaultEffort: null,
           };
         }),
       notes: values.notes ?? '',

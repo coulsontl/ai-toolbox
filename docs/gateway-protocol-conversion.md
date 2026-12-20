@@ -1091,6 +1091,8 @@ X-Transformer-Lossy: /path: message | /path2: message
 | `OpenAiResponses` | `GeminiNative` | 支持 |
 | `GeminiNative` | `OpenAiResponses` | 支持 |
 
+Gemini Native `thinkingLevel` 的 `xhigh` 档位按模型能力矩阵处理：只有数字 major >= 4 且 family 以 `neon`/`hydrogen` 开头的模型（如 `gemini-4-neon`、`gemini-4.1-hydrogen`）会把 `reasoning_effort = xhigh/extra_high` 输出为 `thinkingLevel: "xhigh"`；其余 Gemini 3+/4 模型（如 `gemini-4-argon`、`gemini-3-pro`）降级为 `high`，`high`/`max`/`ultra`/`persistent` 始终输出 `high`。来自 Antigravity agent 网关路由的 `<base>@effort-xhigh` 在进入 conversion 前已解包为裸模型加 `reasoning_effort=xhigh`，因此同样命中该矩阵（解包与 Chat 保留规则见 `docs/gateway-provider-compatibility.md` §2.2）。回归：`kernel_tests.rs::gemini_4_neon_and_hydrogen_accept_xhigh_while_other_models_downgrade`、`runtime::upstream::tests::antigravity_effort_variant_converts_to_gemini_native_xhigh`。
+
 明确不在当前 transformer 矩阵内：
 
 - OpenAI legacy Completions API。

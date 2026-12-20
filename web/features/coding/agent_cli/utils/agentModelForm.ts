@@ -6,21 +6,108 @@ import type { ProviderConnectivityInfo } from '@/features/coding/shared/provider
 import type { OpenCodeProvider } from '@/types/opencode';
 import type { AgentApiFormat, AgentModel, AgentProvider } from '@/services/pluginAgentsApi';
 
+export const AGENT_REASONING_EFFORT_LEVELS = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export type AgentReasoningEffortLevel = (typeof AGENT_REASONING_EFFORT_LEVELS)[number];
+
+/** Display labels for the agent model form's reasoning effort multi-select. */
+export const AGENT_REASONING_EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'XHigh' },
+  { value: 'max', label: 'Max' },
+];
+
+const AGENT_REASONING_EFFORT_SET = new Set<string>(AGENT_REASONING_EFFORT_LEVELS);
+
+/**
+ * Trim, lowercase, filter to the known effort levels, dedupe and return in
+ * the canonical `AGENT_REASONING_EFFORT_LEVELS` order.
+ */
+export function normalizeAgentReasoningEfforts(
+  levels?: readonly string[] | null,
+): string[] {
+  if (!levels || levels.length === 0) {
+    return [];
+  }
+  const requested = new Set<string>();
+  for (const level of levels) {
+    if (typeof level !== 'string') {
+      continue;
+    }
+    const normalized = level.trim().toLowerCase();
+    if (AGENT_REASONING_EFFORT_SET.has(normalized)) {
+      requested.add(normalized);
+    }
+  }
+  return AGENT_REASONING_EFFORT_LEVELS.filter((level) => requested.has(level));
+}
+
+/**
+ * Normalize a default effort level. It must be a known level and, when
+ * `efforts` is non-empty, belong to that list; anything else returns `null`.
+ */
+export function normalizeAgentDefaultEffort(
+  effort?: string | null,
+  efforts?: readonly string[],
+): string | null {
+  if (typeof effort !== 'string') {
+    return null;
+  }
+  const normalized = effort.trim().toLowerCase();
+  if (!AGENT_REASONING_EFFORT_SET.has(normalized)) {
+    return null;
+  }
+  if (efforts && efforts.length > 0) {
+    const normalizedEfforts = normalizeAgentReasoningEfforts(efforts);
+    if (!normalizedEfforts.includes(normalized)) {
+      return null;
+    }
+  }
+  return normalized;
+}
+
+/** Extract supported reasoning effort levels from a preset model's variants. */
+export function extractAgentPresetReasoningEfforts(preset?: PresetModel | null): string[] {
+  const variants = preset?.variants;
+  if (!variants || typeof variants !== 'object' || Array.isArray(variants)) {
+    return [];
+  }
+  return normalizeAgentReasoningEfforts(Object.keys(variants));
+}
+
 /**
  * Mapping between a stored agent model and the shared `ModelFormModal` values.
  *
- * Agent models only carry four editable facts beyond id/name: the two token
- * limits and the two capability booleans (`supportsImages` ↔ attachment,
- * `supportsThinking` ↔ reasoning).
+ * Agent models only carry six editable facts beyond id/name: the two token
+ * limits, the two capability booleans (`supportsImages` ↔ attachment,
+ * `supportsThinking` ↔ reasoning) and, when thinking is enabled, the supported
+ * reasoning effort levels and their default.
  */
 export function agentModelToFormValues(model: AgentModel): Partial<ModelFormValues> {
+  const reasoning = model.supportsThinking;
+  const reasoningEfforts = reasoning
+    ? normalizeAgentReasoningEfforts(model.reasoningEfforts)
+    : [];
+  const defaultEffort = reasoning
+    ? normalizeAgentDefaultEffort(model.defaultEffort, reasoningEfforts)
+    : null;
   return {
     id: model.id,
     name: model.name,
     contextLimit: model.maxContextTokens ?? undefined,
     outputLimit: model.maxOutputTokens ?? undefined,
     attachment: model.supportsImages,
-    reasoning: model.supportsThinking,
+    reasoning,
+    reasoningEfforts,
+    defaultEffort: defaultEffort ?? undefined,
   };
 }
 
@@ -29,13 +116,22 @@ export function formValuesToAgentModel(values: ModelFormValues): AgentModel {
   // runtime even though the type marks it required.
   const id = (values.id ?? '').trim();
   const name = (values.name ?? '').trim();
+  const supportsThinking = values.reasoning === true;
+  const reasoningEfforts = supportsThinking
+    ? normalizeAgentReasoningEfforts(values.reasoningEfforts)
+    : [];
+  const defaultEffort = supportsThinking
+    ? normalizeAgentDefaultEffort(values.defaultEffort, reasoningEfforts)
+    : null;
   return {
     id,
     name: name || id,
     maxContextTokens: typeof values.contextLimit === 'number' ? values.contextLimit : null,
     maxOutputTokens: typeof values.outputLimit === 'number' ? values.outputLimit : null,
     supportsImages: values.attachment === true,
-    supportsThinking: values.reasoning === true,
+    supportsThinking,
+    reasoningEfforts,
+    defaultEffort,
   };
 }
 
@@ -113,13 +209,16 @@ export function buildFetchedAgentModel(
   matchedPresetModel?: PresetModel,
 ): AgentModel {
   const id = fetchedModel.id.trim();
+  const reasoningEfforts = extractAgentPresetReasoningEfforts(matchedPresetModel);
   return {
     id,
     name: matchedPresetModel?.name?.trim() || fetchedModel.name?.trim() || id,
     maxContextTokens: matchedPresetModel?.contextLimit ?? null,
     maxOutputTokens: matchedPresetModel?.outputLimit ?? null,
     supportsImages: matchedPresetModel?.modalities?.input?.includes('image') ?? false,
-    supportsThinking: matchedPresetModel?.reasoning === true,
+    supportsThinking: matchedPresetModel?.reasoning === true || reasoningEfforts.length > 0,
+    reasoningEfforts,
+    defaultEffort: null,
   };
 }
 

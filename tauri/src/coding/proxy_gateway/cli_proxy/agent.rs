@@ -1020,13 +1020,16 @@ fn parse_projection_patches(
         None => BTreeMap::new(),
     };
 
-    // The legacy `agent.model` field is written by the host, matching Magpie.
+    // The legacy `agent.model` field is written by the host, matching Magpie,
+    // but a package that already wrote it explicitly keeps its value (for
+    // example an effort-variant default model id).
     if let Some(model_key) = &agent.model_key {
         patches
             .entry(primary.id.clone())
             .or_default()
             .set
-            .insert(model_key.clone(), Value::String(format!("{}{}", agent.prefix, model)));
+            .entry(model_key.clone())
+            .or_insert_with(|| Value::String(format!("{}{}", agent.prefix, model)));
     }
     if patches.is_empty() {
         return Err("The agent plugin did not declare any field to write".to_string());
@@ -1886,6 +1889,59 @@ export function connect({ gateway, model }) {
             "1.0.0".to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn explicit_plugin_default_model_wins_over_host_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let agent = test_agent_with_options(
+            &temp.path().join("package"),
+            &home,
+            json!([
+                { "id": "main", "path": "~/.demo/config.json", "format": "json", "primary": true }
+            ]),
+            json!({ "model": "models.defaultModelId" }),
+        );
+
+        let patches = parse_projection_patches(
+            &agent,
+            Some(json!({
+                "files": {
+                    "main": {
+                        "set": { "models.defaultModelId": "demo-model@effort-high" }
+                    }
+                }
+            })),
+            "demo-model",
+        )
+        .unwrap();
+        assert_eq!(
+            patches["main"].set["models.defaultModelId"],
+            json!("demo-model@effort-high")
+        );
+
+        // Packages that do not write the model key keep the host fallback.
+        let patches = parse_projection_patches(
+            &agent,
+            Some(json!({
+                "files": {
+                    "main": {
+                        "set": { "gateway.url": "http://127.0.0.1:3425/agent/demo" }
+                    }
+                }
+            })),
+            "demo-model",
+        )
+        .unwrap();
+        assert_eq!(
+            patches["main"].set["models.defaultModelId"],
+            json!("demo-model")
+        );
+        assert_eq!(
+            patches["main"].set["gateway.url"],
+            json!("http://127.0.0.1:3425/agent/demo")
+        );
     }
 
     #[test]

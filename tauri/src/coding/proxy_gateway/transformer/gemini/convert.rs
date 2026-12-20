@@ -1258,7 +1258,11 @@ fn strip_gemini_json_schema_meta(value: &mut Value) {
 
 enum GeminiThinkingControl {
     Budget { off: i64 },
-    Level { minimal: bool, medium: bool },
+    Level {
+        minimal: bool,
+        medium: bool,
+        xhigh: bool,
+    },
 }
 
 fn gemini_thinking_config(
@@ -1269,13 +1273,18 @@ fn gemini_thinking_config(
     let control = gemini_thinking_control(model)?;
     let budget_tokens = reasoning_effort_to_budget_tokens(reasoning_effort, max_tokens)?;
     match control {
-        GeminiThinkingControl::Level { minimal, medium } => Some(json!({
+        GeminiThinkingControl::Level {
+            minimal,
+            medium,
+            xhigh,
+        } => Some(json!({
             "includeThoughts": budget_tokens > 0,
             "thinkingLevel": gemini_3_thinking_level(
                 reasoning_effort,
                 budget_tokens,
                 minimal,
                 medium,
+                xhigh,
             )
         })),
         GeminiThinkingControl::Budget { off } => {
@@ -1356,7 +1365,13 @@ fn gemini_thinking_control(model: &str) -> Option<GeminiThinkingControl> {
         let minimal = family.starts_with("flash-lite")
             || (family.starts_with("flash") && matches!((major, minor), (3, 0) | (3, 6)));
         let medium = !((major, minor) == (3, 0) && family.starts_with("pro"));
-        return Some(GeminiThinkingControl::Level { minimal, medium });
+        let xhigh =
+            major >= 4 && (family.starts_with("neon") || family.starts_with("hydrogen"));
+        return Some(GeminiThinkingControl::Level {
+            minimal,
+            medium,
+            xhigh,
+        });
     }
     if (major, minor) == (2, 5) {
         if family.starts_with("pro") {
@@ -1378,6 +1393,7 @@ fn gemini_3_thinking_level(
     budget_tokens: i64,
     accepts_minimal: bool,
     accepts_medium: bool,
+    accepts_xhigh: bool,
 ) -> &'static str {
     match reasoning_effort.trim().to_ascii_lowercase().as_str() {
         "none" | "off" | "disabled" | "minimal" | "min" => {
@@ -1395,7 +1411,14 @@ fn gemini_3_thinking_level(
                 "high"
             }
         }
-        "high" | "xhigh" | "extra_high" | "max" | "ultra" | "persistent" => "high",
+        "xhigh" | "extra_high" => {
+            if accepts_xhigh {
+                "xhigh"
+            } else {
+                "high"
+            }
+        }
+        "high" | "max" | "ultra" | "persistent" => "high",
         _ if budget_tokens <= 0 => {
             if accepts_minimal {
                 "minimal"

@@ -1479,7 +1479,7 @@ async fn route_agent_models_request(
             "no agent package declares this id",
         );
     };
-    let (models, default_model) = match agent_model_catalog(
+    let catalog = match agent_model_catalog(
         db,
         &agent.provider_scope(),
         agent.ui.supports_failover,
@@ -1497,46 +1497,22 @@ async fn route_agent_models_request(
             )
         }
     };
+    let models = catalog.models;
+    let route_reasoning_efforts = catalog.route_reasoning_efforts;
     // The app starts on this model, so the package must protect it from the
     // 32-entry menu cap even when the applied provider has no explicit default.
-    let default_model = default_model.or_else(|| models.first().map(|model| model.id.clone()));
+    let default_model =
+        catalog.default_model.or_else(|| models.first().map(|model| model.id.clone()));
     let model_values: Vec<Value> = models
         .iter()
         .map(|model| {
             // Fill whatever the provider record left blank from the bundled
             // preset catalog, so apps receive usable limits and capabilities
             // even for records imported without metadata.
-            let max_context_tokens = model
-                .max_context_tokens
-                .or_else(|| crate::coding::preset_models::context_limit_for_model_id(&model.id));
-            let max_output_tokens = model
-                .max_output_tokens
-                .or_else(|| crate::coding::preset_models::output_limit_for_model_id(&model.id));
-            let preset_supports_images =
-                crate::coding::preset_models::input_modalities_for_model_id(&model.id).is_some_and(
-                    |modalities| modalities.iter().any(|modality| modality == "image"),
-                );
-            let supports_images = model.supports_images || preset_supports_images;
-            let supports_thinking = model.supports_thinking
-                || crate::coding::preset_models::supports_reasoning_for_model_id(&model.id);
-            let name = if model.name.is_empty() || model.name == model.id {
-                crate::coding::preset_models::display_name_for_model_id(&model.id)
-                    .unwrap_or_else(|| model.name.clone())
-            } else {
-                model.name.clone()
-            };
-            json!({
-                "id": model.id,
-                "name": if name.is_empty() { model.id.clone() } else { name },
-                "context": max_context_tokens,
-                "output": max_output_tokens,
-                "images": supports_images,
-                "efforts": [],
-                "maxTokens": max_context_tokens,
-                "maxOutputTokens": max_output_tokens,
-                "supportsImages": supports_images,
-                "supportsThinking": supports_thinking,
-            })
+            crate::plugins::agent_rt::store::gateway_agent_model_json(
+                model,
+                route_reasoning_efforts.get(&model.id).map(Vec::as_slice),
+            )
         })
         .collect();
     let query_has_format = agent_route.query.as_deref().is_some_and(|query| {
@@ -1582,6 +1558,15 @@ async fn route_agent_models_request(
 }
 
 /// The agent's published model catalog plus the applied provider's default
+/// model, and the live model-router route-card reasoning efforts keyed by
+/// model id.
+struct AgentModelCatalog {
+    models: Vec<crate::plugins::agent_rt::store::AgentModelRecord>,
+    default_model: Option<String>,
+    route_reasoning_efforts: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// The agent's published model catalog plus the applied provider's default
 /// model.
 ///
 /// The model router publishes its live enabled route list rather than the
@@ -1594,13 +1579,7 @@ fn agent_model_catalog(
     scope: &str,
     supports_failover: bool,
     plugin_manager: Option<&crate::plugins::PluginManagerState>,
-) -> Result<
-    (
-        Vec<crate::plugins::agent_rt::store::AgentModelRecord>,
-        Option<String>,
-    ),
-    String,
-> {
+) -> Result<AgentModelCatalog, String> {
     use crate::plugins::agent_rt::store::{
         list_agent_providers_in_scope, AgentModelRecord, AgentProviderRecord,
     };
@@ -1628,6 +1607,7 @@ fn agent_model_catalog(
         .filter(|model| !model.is_empty());
 
     let mut live_router_models = None;
+    let mut route_reasoning_efforts = std::collections::HashMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut models = Vec::new();
     for provider in &effective {
@@ -1635,36 +1615,27 @@ fn agent_model_catalog(
             let live = match live_router_models.as_ref() {
                 Some(live) => live,
                 None => {
-                    live_router_models = Some(model_router::list_enabled_model_infos_with_manager(
-                        db,
-                        plugin_manager,
-                    )?);
+                    live_router_models = Some(
+                        model_router::list_enabled_model_infos_with_reasoning_efforts(
+                            db,
+                            plugin_manager,
+                        )?,
+                    );
                     live_router_models.as_ref().expect("live router models")
                 }
             };
-            let stored_by_id: std::collections::HashMap<&str, &AgentModelRecord> = provider
-                .models
-                .iter()
-                .map(|model| (model.id.as_str(), model))
-                .collect();
-            for info in live {
-                let id = info.id.trim().to_string();
-                if id.is_empty() || !seen.insert(id.clone()) {
+            for (record, route_efforts) in
+                crate::plugins::agent_rt::store::merge_live_model_router_routes(
+                    &provider.models,
+                    live,
+                )
+            {
+                let id = record.id.clone();
+                if !seen.insert(id.clone()) {
                     continue;
                 }
-                let name = info.name.trim();
-                let mut record = stored_by_id
-                    .get(id.as_str())
-                    .map(|stored| (*stored).clone())
-                    .unwrap_or_else(|| AgentModelRecord {
-                        id: id.clone(),
-                        ..AgentModelRecord::default()
-                    });
-                record.id = id.clone();
-                if !name.is_empty() {
-                    record.name = name.to_string();
-                } else if record.name.trim().is_empty() {
-                    record.name = id;
+                if let Some(route_efforts) = route_efforts {
+                    route_reasoning_efforts.insert(id, route_efforts);
                 }
                 models.push(record);
             }
@@ -1687,7 +1658,11 @@ fn agent_model_catalog(
             }
         }
     }
-    Ok((models, default_model))
+    Ok(AgentModelCatalog {
+        models,
+        default_model,
+        route_reasoning_efforts,
+    })
 }
 
 /// Whether an agent provider row points at the built-in model router.
@@ -2111,7 +2086,7 @@ async fn route_request_with_options_inner(
         return response;
     }
 
-    let route = if let Some(agent_route) = match_agent_route(&request.path) {
+    let mut route = if let Some(agent_route) = match_agent_route(&request.path) {
         match agent_route.kind {
             AgentRouteKind::Probe => {
                 let mut response = empty_response(
@@ -2165,6 +2140,14 @@ async fn route_request_with_options_inner(
         };
         route
     };
+
+    // Antigravity's gateway menu sends effort variants as
+    // `<base>@effort-<level>`. Unwrap them into the base model plus an explicit
+    // `reasoning_effort` before middleware, privacy and provider selection, so
+    // model routes and protocol conversion see the real model id.
+    let antigravity_effort_request =
+        rewrite_antigravity_effort_variant_request(request, &mut route);
+    let request = antigravity_effort_request.as_ref().unwrap_or(request);
 
     if is_cli_route_probe(request, &route) {
         let mut response = empty_response(
@@ -2774,6 +2757,7 @@ fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
         query: plugin_route.query.clone(),
         agent_id: None,
         source_protocol_override: None,
+        preserve_explicit_reasoning_effort: false,
         plugin_provider_id: Some(plugin_route.provider_id.clone()),
     }
 }
@@ -9605,7 +9589,7 @@ async fn send_upstream_request(
     } else {
         request
     };
-    let prepared_upstream_body = build_upstream_body_for_provider(
+    let prepared_upstream_body = build_upstream_body_for_provider_with_reasoning_effort(
         effective_request,
         requested_model,
         upstream_model_id,
@@ -9621,6 +9605,7 @@ async fn send_upstream_request(
         route_declares_streaming(route),
         compact_compat,
         remote_compaction,
+        route.preserve_explicit_reasoning_effort,
     )?;
     let mut upstream_body = prepared_upstream_body.body;
     if aux_shaping {
@@ -16917,7 +16902,7 @@ fn prepare_websocket_request_with_model(
     if requested_model.trim().is_empty() {
         return Err("response.create requires a model".to_string());
     }
-    let prepared = build_upstream_body_for_provider(
+    let prepared = build_upstream_body_for_provider_with_reasoning_effort(
         request,
         requested_model,
         &upstream_model,
@@ -16933,6 +16918,7 @@ fn prepare_websocket_request_with_model(
         false,
         CodexResponsesCompactCompat::none(),
         remote_compaction,
+        false,
     )
     .map_err(|error| error.message)?;
     let mut payload: Value =
@@ -16987,7 +16973,47 @@ pub(super) fn websocket_provider_url(
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn build_upstream_body_for_provider(
+    request: &DebugHttpRequest,
+    requested_model: &str,
+    upstream_model_id: &str,
+    strip_thinking_for_retry: bool,
+    cache_injection_enabled: bool,
+    cli_key: GatewayCliKey,
+    source_protocol: Option<AiProtocol>,
+    target_protocol: AiProtocol,
+    conversion_route: Option<ConversionRoute>,
+    provider_meta: Option<&ProviderGatewayMeta>,
+    context: Option<&GatewayRuntimeContext>,
+    provider: Option<&UpstreamProvider>,
+    route_streaming: bool,
+    compact_compat: CodexResponsesCompactCompat,
+    remote_compaction: RemoteCompactionCompat,
+) -> Result<PreparedUpstreamBody, GatewayForwardError> {
+    build_upstream_body_for_provider_with_reasoning_effort(
+        request,
+        requested_model,
+        upstream_model_id,
+        strip_thinking_for_retry,
+        cache_injection_enabled,
+        cli_key,
+        source_protocol,
+        target_protocol,
+        conversion_route,
+        provider_meta,
+        context,
+        provider,
+        route_streaming,
+        compact_compat,
+        remote_compaction,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_body_for_provider_with_reasoning_effort(
     request: &DebugHttpRequest,
     _requested_model: &str,
     upstream_model_id: &str,
@@ -17003,6 +17029,7 @@ fn build_upstream_body_for_provider(
     route_streaming: bool,
     compact_compat: CodexResponsesCompactCompat,
     remote_compaction: RemoteCompactionCompat,
+    preserve_explicit_reasoning_effort: bool,
 ) -> Result<PreparedUpstreamBody, GatewayForwardError> {
     let Ok(mut value) = serde_json::from_slice::<Value>(&request.body) else {
         if let Some(route) = conversion_route {
@@ -17044,11 +17071,12 @@ fn build_upstream_body_for_provider(
     if let Some(source_protocol) = source_protocol {
         observations.observe_declared(source_protocol, &value);
     }
-    let pipeline = build_provider_pipeline(
+    let pipeline = build_provider_pipeline_with_reasoning_effort(
         provider_meta,
         conversion_route,
         target_protocol,
         is_openai_legacy_completion_request(cli_key, &request.path),
+        preserve_explicit_reasoning_effort,
     );
     let mut pipeline_context = build_pipeline_context(provider_meta, target_protocol);
     pipeline
@@ -17560,11 +17588,28 @@ fn should_enrich_codex_history_before_conversion(route: ConversionRoute) -> bool
         )
 }
 
+#[cfg(test)]
 fn build_provider_pipeline(
     provider_meta: Option<&ProviderGatewayMeta>,
     conversion_route: Option<ConversionRoute>,
     target_protocol: AiProtocol,
     skip_outbound_adapter: bool,
+) -> Pipeline {
+    build_provider_pipeline_with_reasoning_effort(
+        provider_meta,
+        conversion_route,
+        target_protocol,
+        skip_outbound_adapter,
+        false,
+    )
+}
+
+fn build_provider_pipeline_with_reasoning_effort(
+    provider_meta: Option<&ProviderGatewayMeta>,
+    conversion_route: Option<ConversionRoute>,
+    target_protocol: AiProtocol,
+    skip_outbound_adapter: bool,
+    preserve_explicit_reasoning_effort: bool,
 ) -> Pipeline {
     let mut middleware: Vec<Arc<dyn Middleware>> = vec![
         Arc::new(OutboundAdapterCompatMiddleware {
@@ -17572,6 +17617,7 @@ fn build_provider_pipeline(
             target_protocol,
             provider_meta: provider_meta.cloned(),
             skip: skip_outbound_adapter,
+            preserve_explicit_reasoning_effort,
         }),
         Arc::new(BillingHeaderCchMiddleware),
     ];
@@ -17913,6 +17959,7 @@ struct OutboundAdapterCompatMiddleware {
     target_protocol: AiProtocol,
     provider_meta: Option<ProviderGatewayMeta>,
     skip: bool,
+    preserve_explicit_reasoning_effort: bool,
 }
 
 impl Middleware for OutboundAdapterCompatMiddleware {
@@ -17924,11 +17971,12 @@ impl Middleware for OutboundAdapterCompatMiddleware {
         if self.skip {
             return Ok(());
         }
-        apply_outbound_adapter_compat_value(
+        apply_outbound_adapter_compat_value_with_reasoning_effort(
             body,
             self.conversion_route,
             self.target_protocol,
             self.provider_meta.as_ref(),
+            self.preserve_explicit_reasoning_effort,
         )
         .map_err(|error| error.message)
     }
@@ -18776,11 +18824,28 @@ fn normalize_outbound_reasoning_effort_for_model(value: &mut Value) {
     }
 }
 
+#[cfg(test)]
 fn apply_outbound_adapter_compat_value(
     value: &mut Value,
     conversion_route: Option<ConversionRoute>,
     target_protocol: AiProtocol,
     provider_meta: Option<&ProviderGatewayMeta>,
+) -> Result<(), GatewayForwardError> {
+    apply_outbound_adapter_compat_value_with_reasoning_effort(
+        value,
+        conversion_route,
+        target_protocol,
+        provider_meta,
+        false,
+    )
+}
+
+fn apply_outbound_adapter_compat_value_with_reasoning_effort(
+    value: &mut Value,
+    conversion_route: Option<ConversionRoute>,
+    target_protocol: AiProtocol,
+    provider_meta: Option<&ProviderGatewayMeta>,
+    preserve_explicit_reasoning_effort: bool,
 ) -> Result<(), GatewayForwardError> {
     filter_private_outbound_fields(value, false);
     match target_protocol {
@@ -18833,6 +18898,7 @@ fn apply_outbound_adapter_compat_value(
             .unwrap_or_else(|| {
                 should_preserve_chat_reasoning_effort(provider_kind, codex_chat_reasoning)
                     || chat_request_uses_literal_persistent_effort(value)
+                    || preserve_explicit_reasoning_effort
             });
         normalize_openai_chat_for_provider_compat(
             value,
@@ -21513,7 +21579,7 @@ fn build_retry_upstream_body(
     remote_compaction: RemoteCompactionCompat,
     original_upstream_body: &[u8],
 ) -> Result<Option<PreparedUpstreamBody>, GatewayForwardError> {
-    let prepared = build_upstream_body_for_provider(
+    let prepared = build_upstream_body_for_provider_with_reasoning_effort(
         request,
         requested_model,
         upstream_model_id,
@@ -21529,6 +21595,7 @@ fn build_retry_upstream_body(
         route_streaming,
         compact_compat,
         remote_compaction,
+        route.preserve_explicit_reasoning_effort,
     )?;
 
     if prepared.body == original_upstream_body {
@@ -22650,6 +22717,54 @@ fn build_upstream_headers_for_route(
 
 fn is_antigravity_agent_id(agent_id: &str) -> bool {
     matches!(agent_id, "antigravity_app" | "antigravity_cli")
+}
+
+/// Split an Antigravity `<base>@effort-<level>` gateway model id into its base
+/// model and normalized effort level. The level is case-insensitive.
+fn split_antigravity_effort_variant(model: &str) -> Option<(String, String)> {
+    let (base, raw_level) = model.rsplit_once("@effort-")?;
+    let base = base.trim();
+    let level = raw_level.trim().to_ascii_lowercase();
+    if base.is_empty()
+        || !crate::plugins::agent_rt::store::AGENT_REASONING_EFFORT_LEVELS
+            .contains(&level.as_str())
+    {
+        return None;
+    }
+    Some((base.to_string(), level))
+}
+
+/// Rewrite an Antigravity agent inference request whose model is an effort
+/// variant into the base model plus an explicit `reasoning_effort`. Returns
+/// the rewritten request when the route is an Antigravity agent POST whose
+/// JSON body names a legal variant.
+fn rewrite_antigravity_effort_variant_request(
+    request: &DebugHttpRequest,
+    route: &mut GatewayRoute,
+) -> Option<DebugHttpRequest> {
+    if request.method != "POST"
+        || !route
+            .agent_id
+            .as_deref()
+            .is_some_and(is_antigravity_agent_id)
+    {
+        return None;
+    }
+    let mut value = serde_json::from_slice::<Value>(&request.body).ok()?;
+    let model = value.get("model").and_then(Value::as_str)?;
+    let (base_model, level) = split_antigravity_effort_variant(model)?;
+    let object = value.as_object_mut()?;
+    object.insert("model".to_string(), Value::String(base_model));
+    object.insert("reasoning_effort".to_string(), Value::String(level));
+    let body = serde_json::to_vec(&value).ok()?;
+    route.preserve_explicit_reasoning_effort = true;
+    Some(DebugHttpRequest {
+        id: request.id,
+        method: request.method.clone(),
+        path: request.path.clone(),
+        headers: request.headers.clone(),
+        body,
+    })
 }
 
 fn build_upstream_headers_with_preserved_goog_api_client(
@@ -24616,6 +24731,7 @@ mod tests {
             query: None,
             agent_id: None,
             source_protocol_override: None,
+            preserve_explicit_reasoning_effort: false,
             plugin_provider_id: None,
         }
     }
@@ -38413,11 +38529,20 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
     }
 
     fn insert_agent_test_route(db: &SqliteDbState, model_id: &str) {
+        insert_agent_test_route_with_card(db, model_id, None);
+    }
+
+    fn insert_agent_test_route_with_card(
+        db: &SqliteDbState,
+        model_id: &str,
+        model_card: Option<model_router::PluginModelRouteCard>,
+    ) {
         model_router::upsert_model_route(
             db,
             model_router::PluginModelRouteUpsertInput {
                 model_id: model_id.to_string(),
                 display_name: Some(format!("{model_id} display")),
+                model_card,
                 targets: Some(vec![model_router::ModelRouteTargetInput {
                     provider_id: "demo-target".to_string(),
                     target_model: "upstream-model".to_string(),
@@ -38454,11 +38579,14 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         insert_agent_test_route(&db, "shared");
         insert_agent_test_route(&db, "live");
 
-        let (models, default_model) =
-            agent_model_catalog(&db, "agent:demo", true, None).expect("agent catalog");
-        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        let catalog = agent_model_catalog(&db, "agent:demo", true, None).expect("agent catalog");
+        let ids: Vec<&str> = catalog
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
         assert_eq!(ids, vec!["shared", "direct", "live"]);
-        assert_eq!(default_model.as_deref(), Some("shared"));
+        assert_eq!(catalog.default_model.as_deref(), Some("shared"));
     }
 
     #[test]
@@ -38482,11 +38610,14 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
         insert_agent_test_route(&db, "live");
 
-        let (models, default_model) =
-            agent_model_catalog(&db, "agent:demo", false, None).expect("agent catalog");
-        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        let catalog = agent_model_catalog(&db, "agent:demo", false, None).expect("agent catalog");
+        let ids: Vec<&str> = catalog
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
         assert_eq!(ids, vec!["direct"]);
-        assert_eq!(default_model.as_deref(), Some("direct"));
+        assert_eq!(catalog.default_model.as_deref(), Some("direct"));
     }
 
     #[tokio::test]
@@ -38531,6 +38662,131 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             let max_output = entry["maxOutputTokens"].as_u64().expect("maxOutputTokens");
             assert!(max_tokens >= max_output * 2, "{entry}");
         }
+    }
+
+    #[tokio::test]
+    async fn route_agent_models_request_derives_new_live_model_router_route_thinking() {
+        use crate::plugins::agent_rt::store::{
+            set_applied_agent_provider_in_scope, upsert_plugin_provider_in_scope,
+            AgentModelRecord,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let provider = upsert_plugin_provider_in_scope(
+            &db,
+            "agent:antigravity",
+            "model-router",
+            "Router",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            vec![AgentModelRecord {
+                id: "router-snapshot-off".to_string(),
+                name: "Router Snapshot Off".to_string(),
+                supports_thinking: false,
+                ..AgentModelRecord::default()
+            }],
+        )
+        .expect("insert router provider");
+        set_applied_agent_provider_in_scope(&db, "agent:antigravity", Some(&provider.id))
+            .expect("apply router provider");
+
+        // New live route with card efforts, absent from the snapshot.
+        insert_agent_test_route_with_card(
+            &db,
+            "router-card-efforts",
+            Some(model_router::PluginModelRouteCard {
+                reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+                ..model_router::PluginModelRouteCard::default()
+            }),
+        );
+        // New live route with an unconfigured card: preset reasoning applies.
+        insert_agent_test_route(&db, "gemini-4-neon");
+        // New live route with a configured card that explicitly turns thinking off.
+        insert_agent_test_route_with_card(
+            &db,
+            "router-card-thinking-off",
+            Some(model_router::PluginModelRouteCard {
+                context_limit: Some(128_000),
+                ..model_router::PluginModelRouteCard::default()
+            }),
+        );
+        // Local snapshot explicitly turning thinking off must win over the card.
+        insert_agent_test_route_with_card(
+            &db,
+            "router-snapshot-off",
+            Some(model_router::PluginModelRouteCard {
+                reasoning: true,
+                reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+                ..model_router::PluginModelRouteCard::default()
+            }),
+        );
+
+        let manager = crate::plugins::PluginManager::new(db.clone(), root.path().join("app-data"));
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager);
+        let agent_route = match_agent_route("/agent/antigravity_app/v1/models?format=antigravity")
+            .expect("agent models route");
+        let request =
+            request_with_method("GET", "/agent/antigravity_app/v1/models?format=antigravity");
+        let response = route_agent_models_request(&request, &context, &agent_route).await;
+
+        assert_eq!(response.status_code, 200);
+        let body: Value = serde_json::from_slice(&response.body).expect("json body");
+        let list = body["list"].as_array().expect("antigravity model list");
+        let model_ids: Vec<&str> = list
+            .iter()
+            .filter_map(|entry| entry["modelId"].as_str())
+            .collect();
+        for expected in [
+            "router-card-efforts@effort-low",
+            "router-card-efforts@effort-high",
+            "gemini-4-neon@effort-low",
+            "gemini-4-neon@effort-medium",
+            "gemini-4-neon@effort-high",
+            "gemini-4-neon@effort-xhigh",
+            "router-card-thinking-off",
+            "router-snapshot-off",
+        ] {
+            assert!(
+                model_ids.contains(&expected),
+                "missing {expected}: {model_ids:?}"
+            );
+        }
+        for absent in [
+            "router-card-efforts",
+            "gemini-4-neon",
+            "router-card-thinking-off@effort-low",
+            "router-snapshot-off@effort-low",
+        ] {
+            assert!(
+                !model_ids.contains(&absent),
+                "unexpected {absent}: {model_ids:?}"
+            );
+        }
+        let find_model = |id: &str| {
+            list.iter()
+                .find(|entry| entry["modelId"] == id)
+                .unwrap_or_else(|| panic!("missing model {id}: {list:?}"))
+        };
+        for id in [
+            "router-card-efforts@effort-low",
+            "router-card-efforts@effort-high",
+            "gemini-4-neon@effort-low",
+            "gemini-4-neon@effort-xhigh",
+        ] {
+            assert_eq!(
+                find_model(id)["supportsThinking"], true,
+                "expected thinking on for {id}"
+            );
+        }
+        assert_eq!(
+            find_model("router-card-thinking-off")["supportsThinking"],
+            false
+        );
+        assert_eq!(
+            find_model("router-snapshot-off")["supportsThinking"],
+            false
+        );
     }
 
     #[tokio::test]
@@ -38587,6 +38843,306 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 .and_then(|value| value.to_str().ok()),
             Some("GeminiCLI/1.0")
         );
+    }
+
+    fn insert_antigravity_test_provider(
+        db: &SqliteDbState,
+        api_format: &str,
+        base_url: &str,
+        meta: Option<Value>,
+    ) -> String {
+        use crate::plugins::agent_rt::store::{
+            create_agent_provider_in_scope, set_applied_agent_provider_in_scope,
+            AgentModelDto, AgentProviderInput,
+        };
+        let record = create_agent_provider_in_scope(
+            db,
+            "agent:antigravity",
+            &AgentProviderInput {
+                name: "Antigravity Test".to_string(),
+                base_url: base_url.to_string(),
+                api_key: "key".to_string(),
+                api_format: api_format.to_string(),
+                default_model: "gemini-4-neon".to_string(),
+                models: vec![AgentModelDto {
+                    id: "gemini-4-neon".to_string(),
+                    name: "Gemini 4 Neon".to_string(),
+                    supports_thinking: true,
+                    reasoning_efforts: vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                        "xhigh".to_string(),
+                    ],
+                    ..AgentModelDto::default()
+                }],
+                notes: None,
+                meta,
+            },
+        )
+        .expect("create Antigravity agent provider");
+        set_applied_agent_provider_in_scope(db, "agent:antigravity", Some(&record.id))
+            .expect("apply Antigravity agent provider");
+        record.id
+    }
+
+    fn antigravity_test_context(
+        db: &SqliteDbState,
+        app_data_root: &std::path::Path,
+    ) -> GatewayRuntimeContext {
+        let manager =
+            crate::plugins::PluginManager::new(db.clone(), app_data_root.join("app-data"));
+        GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None)
+            .with_plugin_manager(manager)
+    }
+
+    fn captured_request_json_body(captured: &Arc<Mutex<String>>) -> Value {
+        let raw = captured.lock().unwrap().clone();
+        let body = raw
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("captured request has no body: {raw}"));
+        serde_json::from_str(body)
+            .unwrap_or_else(|error| panic!("invalid captured body ({error}): {body}"))
+    }
+
+    #[test]
+    fn antigravity_effort_variant_unwraps_for_chat_upstream_and_preserves_effort() {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_antigravity_test_provider(&db, "openai_chat", &format!("{base_url}/v1"), None);
+        let temp = tempfile::tempdir().unwrap();
+        let context = antigravity_test_context(&db, temp.path());
+
+        let request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_cli/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
+            &request,
+            &context,
+            &GatewayRequestOptions::default(),
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let forwarded = captured_request_json_body(&captured);
+        assert_eq!(forwarded["model"], "gemini-4-neon");
+        assert_eq!(forwarded["reasoning_effort"], "xhigh");
+    }
+
+    #[test]
+    fn antigravity_effort_variant_respects_explicit_preserve_false() {
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CHAT_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_antigravity_test_provider(
+            &db,
+            "openai_chat",
+            &format!("{base_url}/v1"),
+            Some(json!({ "preserveReasoningEffort": false })),
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let context = antigravity_test_context(&db, temp.path());
+
+        let request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_cli/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
+            &request,
+            &context,
+            &GatewayRequestOptions::default(),
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let forwarded = captured_request_json_body(&captured);
+        assert_eq!(forwarded["model"], "gemini-4-neon");
+        assert!(
+            forwarded.get("reasoning_effort").is_none(),
+            "preserveReasoningEffort=false must still strip the unwrapped effort: {forwarded}"
+        );
+    }
+
+    #[test]
+    fn antigravity_effort_variant_converts_to_gemini_native_xhigh() {
+        const GEMINI_OK_BODY: &str = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}"#;
+        let (base_url, captured) = spawn_mock_json_server("200 OK", GEMINI_OK_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_antigravity_test_provider(
+            &db,
+            "gemini",
+            &format!("{base_url}/v1beta"),
+            None,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let context = antigravity_test_context(&db, temp.path());
+
+        let request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_cli/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
+            &request,
+            &context,
+            &GatewayRequestOptions::default(),
+        ));
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+
+        let forwarded = captured_request_json_body(&captured);
+        assert_eq!(
+            forwarded["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "xhigh",
+            "{forwarded}"
+        );
+    }
+
+    #[test]
+    fn antigravity_effort_variant_unwraps_before_model_router_lookup() {
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let channel_id = create_custom_channel_for_gateway(
+            &db,
+            "openai-chat",
+            "https://custom.example",
+            "gemini-4-neon",
+            "vendor-model",
+        );
+        model_router::upsert_model_route(
+            &db,
+            model_router::PluginModelRouteUpsertInput {
+                model_id: "gemini-4-neon".to_string(),
+                targets: Some(vec![model_router::ModelRouteTargetInput {
+                    provider_id: channel_id.clone(),
+                    target_model: "gemini-4-neon".to_string(),
+                    ..model_router::ModelRouteTargetInput::default()
+                }]),
+                ..model_router::PluginModelRouteUpsertInput::default()
+            },
+        )
+        .expect("install model route");
+        insert_antigravity_test_provider(
+            &db,
+            "openai_chat",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            None,
+        );
+        let context = antigravity_test_context(&db, temp.path());
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let log = seen.clone();
+        set_model_router_test_sender(Some(Arc::new(
+            move |provider_id, upstream_model_id, _protocol, _base_url| {
+                log.lock().unwrap().push((
+                    provider_id.clone(),
+                    upstream_model_id.clone(),
+                ));
+                Box::pin(async move {
+                    Ok(json_response(
+                        200,
+                        "OK",
+                        json!({
+                            "id": "chatcmpl-test",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": "vendor-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        }),
+                        "test",
+                        None,
+                        "model router test sender",
+                    ))
+                })
+            },
+        )));
+        let request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_cli/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let response = crate::host::async_runtime::block_on(route_request_with_options(
+            &request,
+            &context,
+            &GatewayRequestOptions::default(),
+        ));
+        set_model_router_test_sender(None);
+
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+        assert_eq!(response.provider_id.as_deref(), Some(channel_id.as_str()));
+        assert_eq!(
+            response.upstream_model_id.as_deref(),
+            Some("vendor-model")
+        );
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![(channel_id, "vendor-model".to_string())],
+            "the unwrapped base model must hit the router's gemini-4-neon route"
+        );
+    }
+
+    #[test]
+    fn antigravity_effort_unwrap_leaves_other_routes_and_plain_models_unchanged() {
+        let request = debug_request_with_path(
+            "POST",
+            "/agent/other/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-xhigh","messages":[]}"#,
+        );
+        let mut other_route = gateway_route(GatewayCliKey::Kimi, "/v1/chat/completions");
+        other_route.agent_id = Some("other_agent".to_string());
+        assert!(rewrite_antigravity_effort_variant_request(&request, &mut other_route).is_none());
+        assert!(!other_route.preserve_explicit_reasoning_effort);
+
+        let mut antigravity_route = gateway_route(GatewayCliKey::Kimi, "/v1/chat/completions");
+        antigravity_route.agent_id = Some("antigravity_app".to_string());
+        let plain_request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_app/v1/chat/completions",
+            br#"{"model":"gemini-4-neon","messages":[]}"#,
+        );
+        assert!(rewrite_antigravity_effort_variant_request(
+            &plain_request,
+            &mut antigravity_route
+        )
+        .is_none());
+        assert!(!antigravity_route.preserve_explicit_reasoning_effort);
+
+        // Unknown levels and empty base ids are not variants.
+        let invalid_request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_app/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-ultra","messages":[]}"#,
+        );
+        assert!(rewrite_antigravity_effort_variant_request(
+            &invalid_request,
+            &mut antigravity_route
+        )
+        .is_none());
+        assert!(split_antigravity_effort_variant("@effort-high").is_none());
+
+        // Valid variants normalize the level case-insensitively and set the
+        // Chat compat preservation flag.
+        let upper_request = debug_request_with_path(
+            "POST",
+            "/agent/antigravity_app/v1/chat/completions",
+            br#"{"model":"gemini-4-neon@effort-XHIGH","messages":[]}"#,
+        );
+        let rewritten = rewrite_antigravity_effort_variant_request(
+            &upper_request,
+            &mut antigravity_route,
+        )
+        .expect("variant must rewrite");
+        assert!(antigravity_route.preserve_explicit_reasoning_effort);
+        let rewritten_body: Value = serde_json::from_slice(&rewritten.body).unwrap();
+        assert_eq!(rewritten_body["model"], "gemini-4-neon");
+        assert_eq!(rewritten_body["reasoning_effort"], "xhigh");
     }
 
     /// SSE aggregation parses text; a compressed body must be decoded first or

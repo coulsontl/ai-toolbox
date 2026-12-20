@@ -1871,6 +1871,7 @@ mod tests {
             agent_id: None,
             source_protocol_override: None,
             plugin_provider_id: None,
+            preserve_explicit_reasoning_effort: false,
         }
     }
 

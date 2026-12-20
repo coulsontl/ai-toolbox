@@ -16,6 +16,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::coding::preset_models;
+
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
 use crate::db::helpers::{
     db_count, db_create, db_delete, db_delete_all, db_get, db_list, db_patch_fields, db_put,
@@ -65,6 +67,90 @@ pub(crate) fn normalize_api_format(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Legal reasoning effort levels for agent models, in their fixed display and
+/// normalization order. Agent gateway catalogs only expose these five tiers.
+pub const AGENT_REASONING_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Normalize a set of effort names to [`AGENT_REASONING_EFFORT_LEVELS`]:
+/// trim, lowercase, drop unknown values, deduplicate, and return in the fixed
+/// order.
+pub fn normalize_reasoning_efforts<I, S>(efforts: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut present = [false; AGENT_REASONING_EFFORT_LEVELS.len()];
+    for effort in efforts {
+        let normalized = effort.as_ref().trim().to_ascii_lowercase();
+        if let Some(index) = AGENT_REASONING_EFFORT_LEVELS
+            .iter()
+            .position(|level| *level == normalized)
+        {
+            present[index] = true;
+        }
+    }
+    AGENT_REASONING_EFFORT_LEVELS
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| present[*index])
+        .map(|(_, level)| (*level).to_string())
+        .collect()
+}
+
+/// Normalize a default effort against the legal levels and the model's
+/// effective effort list. An empty value, an unknown level, or a level not
+/// present in a non-empty effort list resolves to `None`.
+pub fn normalize_default_effort(
+    raw_default_effort: Option<&str>,
+    normalized_reasoning_efforts: &[String],
+) -> Option<String> {
+    let normalized = raw_default_effort?.trim().to_ascii_lowercase();
+    if !AGENT_REASONING_EFFORT_LEVELS.contains(&normalized.as_str()) {
+        return None;
+    }
+    if !normalized_reasoning_efforts.is_empty()
+        && !normalized_reasoning_efforts
+            .iter()
+            .any(|effort| effort == &normalized)
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Normalize one model's thinking fields. A non-empty effort list implies
+/// thinking support; thinking-off models always clear both efforts and default.
+pub fn normalize_model_thinking<I, S>(
+    supports_thinking: bool,
+    reasoning_efforts: I,
+    default_effort: Option<&str>,
+) -> (bool, Vec<String>, Option<String>)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let efforts = normalize_reasoning_efforts(reasoning_efforts);
+    let supports_thinking = supports_thinking || !efforts.is_empty();
+    if !supports_thinking {
+        return (false, Vec::new(), None);
+    }
+    let default_effort = normalize_default_effort(default_effort, &efforts);
+    (true, efforts, default_effort)
+}
+
+/// Normalize a stored model record in place using
+/// [`normalize_model_thinking`].
+pub fn normalize_agent_model_record(model: &mut AgentModelRecord) {
+    let (supports_thinking, reasoning_efforts, default_effort) = normalize_model_thinking(
+        model.supports_thinking,
+        model.reasoning_efforts.iter(),
+        model.default_effort.as_deref(),
+    );
+    model.supports_thinking = supports_thinking;
+    model.reasoning_efforts = reasoning_efforts;
+    model.default_effort = default_effort;
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentModelRecord {
@@ -74,6 +160,13 @@ pub struct AgentModelRecord {
     pub max_output_tokens: Option<u64>,
     pub supports_images: bool,
     pub supports_thinking: bool,
+    /// Legal reasoning effort levels (`low|medium|high|xhigh|max`) the model
+    /// accepts. Older records deserialize as empty (no variant routing).
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    /// Preferred effort level, validated against `reasoning_efforts`.
+    #[serde(default)]
+    pub default_effort: Option<String>,
     /// Agent-owned model metadata, passed through untouched. Gateway routing
     /// never reads it; it exists so plugins can persist display/limits data
     /// that later UI iterations understand.
@@ -127,6 +220,10 @@ pub struct AgentModelDto {
     pub supports_images: bool,
     pub supports_thinking: bool,
     #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
     pub extra: Option<Value>,
 }
 
@@ -169,6 +266,8 @@ impl From<&AgentProviderRecord> for AgentProviderDto {
                     max_output_tokens: model.max_output_tokens,
                     supports_images: model.supports_images,
                     supports_thinking: model.supports_thinking,
+                    reasoning_efforts: model.reasoning_efforts.clone(),
+                    default_effort: model.default_effort.clone(),
                     extra: model.extra.clone(),
                 })
                 .collect(),
@@ -236,6 +335,11 @@ impl AgentProviderInput {
             if id.is_empty() {
                 continue;
             }
+            let (supports_thinking, reasoning_efforts, default_effort) = normalize_model_thinking(
+                model.supports_thinking,
+                model.reasoning_efforts.iter(),
+                model.default_effort.as_deref(),
+            );
             models.push(AgentModelRecord {
                 id: id.clone(),
                 name: if model.name.trim().is_empty() {
@@ -246,7 +350,9 @@ impl AgentProviderInput {
                 max_context_tokens: model.max_context_tokens,
                 max_output_tokens: model.max_output_tokens,
                 supports_images: model.supports_images,
-                supports_thinking: model.supports_thinking,
+                supports_thinking,
+                reasoning_efforts,
+                default_effort,
                 extra: model.extra.clone(),
             });
         }
@@ -765,6 +871,184 @@ pub fn catalog_models_in_scope(
     Ok(models)
 }
 
+/// Complete one agent model record into the JSON object passed to agent
+/// packages as a gateway catalog entry (`formatModels` / `projectGateway`).
+///
+/// `route_reasoning_efforts` carries the live model-router route card's effort
+/// list and is consulted only when the record itself declares none. Thinking
+/// stays off when neither the record nor its efforts enable it; the preset
+/// catalog must not force it back on for a user who switched thinking off.
+pub fn gateway_agent_model_json(
+    model: &AgentModelRecord,
+    route_reasoning_efforts: Option<&[String]>,
+) -> Value {
+    let max_context_tokens = model
+        .max_context_tokens
+        .or_else(|| preset_models::context_limit_for_model_id(&model.id));
+    let max_output_tokens = model
+        .max_output_tokens
+        .or_else(|| preset_models::output_limit_for_model_id(&model.id));
+    let preset_supports_images =
+        preset_models::input_modalities_for_model_id(&model.id).is_some_and(|modalities| {
+            modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
+    let supports_images = model.supports_images || preset_supports_images;
+    let model_efforts = normalize_reasoning_efforts(model.reasoning_efforts.iter());
+    let supports_thinking = model.supports_thinking || !model_efforts.is_empty();
+    let efforts = if !supports_thinking {
+        Vec::new()
+    } else if !model_efforts.is_empty() {
+        model_efforts
+    } else {
+        let route_efforts = normalize_reasoning_efforts(
+            route_reasoning_efforts
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        );
+        if !route_efforts.is_empty() {
+            route_efforts
+        } else {
+            let preset_efforts = preset_models::find_preset_model_for_id(&model.id, None)
+                .and_then(|spec| spec.variants)
+                .map(|variants| {
+                    normalize_reasoning_efforts(variants.keys().map(String::as_str))
+                })
+                .unwrap_or_default();
+            if !preset_efforts.is_empty() {
+                preset_efforts
+            } else {
+                ["low", "medium", "high"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            }
+        }
+    };
+    let default_effort = if supports_thinking {
+        normalize_default_effort(model.default_effort.as_deref(), &efforts)
+    } else {
+        None
+    };
+    let name = if model.name.is_empty() || model.name == model.id {
+        preset_models::display_name_for_model_id(&model.id)
+            .unwrap_or_else(|| model.name.clone())
+    } else {
+        model.name.clone()
+    };
+    json!({
+        "id": model.id,
+        "name": if name.is_empty() { model.id.clone() } else { name },
+        "context": max_context_tokens,
+        "output": max_output_tokens,
+        "images": supports_images,
+        "efforts": efforts,
+        "defaultEffort": default_effort,
+        "maxTokens": max_context_tokens,
+        "maxOutputTokens": max_output_tokens,
+        "supportsImages": supports_images,
+        "supportsThinking": supports_thinking,
+    })
+}
+
+/// Whether an agent provider row points at the built-in model router.
+pub fn agent_provider_is_model_router(provider: &AgentProviderRecord) -> bool {
+    let by_provider_id = provider
+        .plugin_provider_id
+        .as_deref()
+        .is_some_and(|provider_id| {
+            crate::plugins::model_router::is_model_router_provider(provider_id, None)
+        });
+    if by_provider_id {
+        return true;
+    }
+    let base_url = provider.base_url.trim().trim_end_matches('/');
+    base_url
+        .split_once("/plugin/")
+        .and_then(|(_, tail)| tail.split('/').next())
+        .is_some_and(|provider_id| {
+            crate::plugins::model_router::is_model_router_provider(provider_id, None)
+        })
+}
+
+/// Merge live model-router catalog entries with one provider's stored model
+/// snapshot.
+///
+/// A stored record for the same id belongs to the user and keeps its thinking
+/// settings (`supports_thinking`, `reasoning_efforts`, `default_effort`), so an
+/// explicit thinking-off choice is never overridden by the live route card.
+/// Routes absent from the snapshot get a synthetic record whose
+/// `supports_thinking` comes from the live route card / preset fallback. The
+/// live route's normalized efforts are returned alongside each record when
+/// non-empty so [`gateway_agent_model_json`] can expand variants.
+pub fn merge_live_model_router_routes(
+    stored_models: &[AgentModelRecord],
+    live_entries: &[crate::plugins::model_router::EnabledModelRouteCatalogEntry],
+) -> Vec<(AgentModelRecord, Option<Vec<String>>)> {
+    let stored_by_id: std::collections::HashMap<&str, &AgentModelRecord> = stored_models
+        .iter()
+        .map(|model| (model.id.as_str(), model))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut merged = Vec::new();
+    for entry in live_entries {
+        let id = entry.info.id.trim().to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = entry.info.name.trim();
+        let route_efforts =
+            (!entry.reasoning_efforts.is_empty()).then(|| entry.reasoning_efforts.clone());
+        let mut record = match stored_by_id.get(id.as_str()) {
+            Some(stored) => (*stored).clone(),
+            None => AgentModelRecord {
+                id: id.clone(),
+                supports_thinking: entry.supports_thinking,
+                ..AgentModelRecord::default()
+            },
+        };
+        record.id = id.clone();
+        if !name.is_empty() {
+            record.name = name.to_string();
+        } else if record.name.trim().is_empty() {
+            record.name = id;
+        }
+        merged.push((record, route_efforts));
+    }
+    merged
+}
+
+/// Gateway-mode model catalog for one provider, completed through
+/// [`gateway_agent_model_json`]. Model-router rows advertise their live enabled
+/// routes (and route-card thinking semantics) instead of the stored snapshot,
+/// matching the gateway's `/v1/models` response.
+pub fn gateway_provider_models_json(
+    db: &SqliteDbState,
+    provider: &AgentProviderRecord,
+    plugin_manager: Option<&crate::plugins::PluginManagerState>,
+) -> Result<Vec<Value>, String> {
+    if !agent_provider_is_model_router(provider) {
+        return Ok(provider
+            .models
+            .iter()
+            .map(|model| gateway_agent_model_json(model, None))
+            .collect());
+    }
+    let live_routes =
+        crate::plugins::model_router::list_enabled_model_infos_with_reasoning_efforts(
+            db,
+            plugin_manager,
+        )?;
+    Ok(merge_live_model_router_routes(&provider.models, &live_routes)
+        .into_iter()
+        .map(|(record, route_efforts)| {
+            gateway_agent_model_json(&record, route_efforts.as_deref())
+        })
+        .collect())
+}
+
 /// Insert or refresh the provider row that mirrors a Magpie plugin channel.
 /// Matching is by `plugin_provider_id`, so re-adding the same plugin channel
 /// updates its models instead of creating a duplicate card.
@@ -797,6 +1081,10 @@ pub fn upsert_plugin_provider_in_scope(
     let existing = list_agent_providers_in_scope(db, scope)?
         .into_iter()
         .find(|provider| provider.plugin_provider_id.as_deref() == Some(plugin_provider_id));
+    let mut models = models;
+    for model in &mut models {
+        normalize_agent_model_record(model);
+    }
     let default_model = models.first().map(|model| model.id.clone()).unwrap_or_default();
     let now = chrono::Utc::now().to_rfc3339();
     let record = AgentProviderRecord {
@@ -2134,5 +2422,302 @@ mod tests {
         let models = catalog_models(&db, "agent_b", false).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "only/model");
+    }
+
+    #[test]
+    fn agent_model_thinking_fields_normalize_and_persist() {
+        assert_eq!(
+            normalize_reasoning_efforts(["MAX", " low ", "bogus", "xhigh", "low"]),
+            vec!["low", "xhigh", "max"]
+        );
+        assert_eq!(
+            normalize_default_effort(Some(" HIGH "), &["low".to_string(), "high".to_string()]),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            normalize_default_effort(Some("max"), &["low".to_string(), "high".to_string()]),
+            None
+        );
+        assert_eq!(normalize_default_effort(Some("max"), &[]), Some("max".to_string()));
+        assert_eq!(normalize_default_effort(Some("bogus"), &[]), None);
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let created = create_agent_provider(
+            &db,
+            "agent_b",
+            &provider_input("A", "openai_chat", "m1", &["m1"]),
+        )
+        .unwrap();
+
+        let mut input = provider_input("A", "openai_chat", "m1", &[]);
+        input.models = vec![AgentModelDto {
+            id: "m1".to_string(),
+            name: "M1".to_string(),
+            supports_thinking: false,
+            reasoning_efforts: vec![
+                "MAX".to_string(),
+                " low ".to_string(),
+                "bogus".to_string(),
+                "max".to_string(),
+            ],
+            default_effort: Some("MAX".to_string()),
+            ..AgentModelDto::default()
+        }];
+        let updated =
+            update_agent_provider(&db, "agent_b", &created.id, &input).unwrap();
+        assert!(updated.models[0].supports_thinking);
+        assert_eq!(updated.models[0].reasoning_efforts, vec!["low", "max"]);
+        assert_eq!(updated.models[0].default_effort.as_deref(), Some("max"));
+
+        let stored = db
+            .with_conn(|conn| db_get(conn, provider_table_for_scope("agent:agent_b"), &created.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["models"][0]["reasoning_efforts"], json!(["low", "max"]));
+        assert_eq!(stored["models"][0]["default_effort"], "max");
+
+        // Explicit thinking-off clears both efforts and the default.
+        let mut cleared_input = provider_input("A", "openai_chat", "m1", &[]);
+        cleared_input.models = vec![AgentModelDto {
+            id: "m1".to_string(),
+            name: "M1".to_string(),
+            supports_thinking: false,
+            reasoning_efforts: Vec::new(),
+            default_effort: Some("high".to_string()),
+            ..AgentModelDto::default()
+        }];
+        let cleared =
+            update_agent_provider(&db, "agent_b", &created.id, &cleared_input).unwrap();
+        assert!(!cleared.models[0].supports_thinking);
+        assert!(cleared.models[0].reasoning_efforts.is_empty());
+        assert_eq!(cleared.models[0].default_effort, None);
+
+        // Records written before these fields existed deserialize unchanged.
+        let legacy: AgentModelRecord = serde_json::from_value(json!({
+            "id": "legacy",
+            "name": "Legacy",
+            "supports_thinking": true
+        }))
+        .unwrap();
+        assert!(legacy.reasoning_efforts.is_empty());
+        assert_eq!(legacy.default_effort, None);
+    }
+
+    #[test]
+    fn gateway_agent_model_json_respects_thinking_off_and_effort_priorities() {
+        // A user thinking-off switch must not be overridden by the preset
+        // catalog's reasoning capability.
+        let thinking_off = AgentModelRecord {
+            id: "gemini-4-neon".to_string(),
+            supports_thinking: false,
+            ..AgentModelRecord::default()
+        };
+        let off_value = gateway_agent_model_json(&thinking_off, Some(&["high".to_string()]));
+        assert_eq!(off_value["supportsThinking"], false);
+        assert_eq!(off_value["efforts"], json!([]));
+        assert_eq!(off_value["defaultEffort"], Value::Null);
+
+        // Explicit record efforts win over route-card efforts and normalize.
+        let explicit = AgentModelRecord {
+            id: "gemini-4-neon".to_string(),
+            supports_thinking: true,
+            reasoning_efforts: vec!["HIGH".to_string(), "low".to_string(), "bogus".to_string()],
+            default_effort: Some("high".to_string()),
+            ..AgentModelRecord::default()
+        };
+        let explicit_value = gateway_agent_model_json(
+            &explicit,
+            Some(&["max".to_string(), "xhigh".to_string()]),
+        );
+        assert_eq!(explicit_value["efforts"], json!(["low", "high"]));
+        assert_eq!(explicit_value["defaultEffort"], "high");
+
+        // Live route-card efforts apply when the record declares none.
+        let router_model = AgentModelRecord {
+            id: "router-model".to_string(),
+            supports_thinking: true,
+            ..AgentModelRecord::default()
+        };
+        let router_value = gateway_agent_model_json(
+            &router_model,
+            Some(&["XHIGH".to_string(), "none".to_string(), "low".to_string()]),
+        );
+        assert_eq!(router_value["efforts"], json!(["low", "xhigh"]));
+        assert_eq!(router_value["defaultEffort"], Value::Null);
+
+        // Preset variants provide the next priority, and a default outside the
+        // final effort list is dropped.
+        let preset_model = AgentModelRecord {
+            id: "gemini-4-neon".to_string(),
+            supports_thinking: true,
+            default_effort: Some("max".to_string()),
+            ..AgentModelRecord::default()
+        };
+        let preset_value = gateway_agent_model_json(&preset_model, None);
+        assert_eq!(
+            preset_value["efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(preset_value["defaultEffort"], Value::Null);
+
+        let fallback_model = AgentModelRecord {
+            id: "unknown-model-for-agent-catalog".to_string(),
+            supports_thinking: true,
+            default_effort: Some("medium".to_string()),
+            ..AgentModelRecord::default()
+        };
+        let fallback_value = gateway_agent_model_json(&fallback_model, None);
+        assert_eq!(fallback_value["efforts"], json!(["low", "medium", "high"]));
+        assert_eq!(fallback_value["defaultEffort"], "medium");
+    }
+
+    #[test]
+    fn gateway_provider_models_json_uses_live_router_routes_and_route_efforts() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let provider = upsert_plugin_provider_in_scope(
+            &db,
+            "agent:antigravity",
+            "model-router",
+            "Router",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            vec![AgentModelRecord {
+                id: "gemini-4-neon".to_string(),
+                name: "Old Name".to_string(),
+                supports_thinking: true,
+                ..AgentModelRecord::default()
+            }],
+        )
+        .unwrap();
+        crate::plugins::model_router::upsert_model_route(
+            &db,
+            crate::plugins::model_router::PluginModelRouteUpsertInput {
+                model_id: "gemini-4-neon".to_string(),
+                display_name: Some("Gemini 4 Neon".to_string()),
+                model_card: Some(crate::plugins::model_router::PluginModelRouteCard {
+                    reasoning: true,
+                    reasoning_efforts: vec![
+                        "XHIGH".to_string(),
+                        "low".to_string(),
+                        "none".to_string(),
+                    ],
+                    ..Default::default()
+                }),
+                targets: Some(vec![crate::plugins::model_router::ModelRouteTargetInput {
+                    provider_id: "demo-target".to_string(),
+                    target_model: "upstream-model".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let models = gateway_provider_models_json(&db, &provider, None).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "gemini-4-neon");
+        assert_eq!(models[0]["name"], "Gemini 4 Neon");
+        assert_eq!(models[0]["supportsThinking"], true);
+        assert_eq!(models[0]["efforts"], json!(["low", "xhigh"]));
+        assert_eq!(models[0]["defaultEffort"], Value::Null);
+    }
+
+    #[test]
+    fn gateway_provider_models_json_derives_new_live_router_route_thinking() {
+        use crate::plugins::model_router::{
+            upsert_model_route, ModelRouteTargetInput, PluginModelRouteCard,
+            PluginModelRouteUpsertInput,
+        };
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let provider = upsert_plugin_provider_in_scope(
+            &db,
+            "agent:antigravity",
+            "model-router",
+            "Router",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            vec![AgentModelRecord {
+                id: "router-snapshot-off".to_string(),
+                name: "Router Snapshot Off".to_string(),
+                supports_thinking: false,
+                ..AgentModelRecord::default()
+            }],
+        )
+        .unwrap();
+        let install_route = |model_id: &str, model_card: Option<PluginModelRouteCard>| {
+            upsert_model_route(
+                &db,
+                PluginModelRouteUpsertInput {
+                    model_id: model_id.to_string(),
+                    model_card,
+                    targets: Some(vec![ModelRouteTargetInput {
+                        provider_id: "demo-target".to_string(),
+                        target_model: "upstream-model".to_string(),
+                        ..ModelRouteTargetInput::default()
+                    }]),
+                    ..PluginModelRouteUpsertInput::default()
+                },
+            )
+            .unwrap();
+        };
+
+        // A new route (not in the stored snapshot) with card efforts must be
+        // treated as thinking-capable instead of falling back to the synthetic
+        // record's default `supports_thinking = false`.
+        install_route(
+            "router-card-efforts",
+            Some(PluginModelRouteCard {
+                reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+                ..PluginModelRouteCard::default()
+            }),
+        );
+        // An unconfigured card falls back to the preset reasoning capability.
+        install_route("gemini-4-neon", None);
+        // A configured card that explicitly turns thinking off stays off.
+        install_route(
+            "router-card-thinking-off",
+            Some(PluginModelRouteCard {
+                context_limit: Some(128_000),
+                ..PluginModelRouteCard::default()
+            }),
+        );
+        // A local snapshot wins over the live card: explicit user thinking-off
+        // remains off even when the card declares efforts.
+        install_route(
+            "router-snapshot-off",
+            Some(PluginModelRouteCard {
+                reasoning: true,
+                reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+                ..PluginModelRouteCard::default()
+            }),
+        );
+
+        let models = gateway_provider_models_json(&db, &provider, None).unwrap();
+        assert_eq!(models.len(), 4);
+        let find_model = |id: &str| {
+            models
+                .iter()
+                .find(|model| model["id"] == id)
+                .unwrap_or_else(|| panic!("missing model {id}: {models:?}"))
+        };
+
+        let card_efforts = find_model("router-card-efforts");
+        assert_eq!(card_efforts["supportsThinking"], true);
+        assert_eq!(card_efforts["efforts"], json!(["low", "high"]));
+
+        let preset_model = find_model("gemini-4-neon");
+        assert_eq!(preset_model["supportsThinking"], true);
+        assert_eq!(
+            preset_model["efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+
+        let card_thinking_off = find_model("router-card-thinking-off");
+        assert_eq!(card_thinking_off["supportsThinking"], false);
+        assert_eq!(card_thinking_off["efforts"], json!([]));
+
+        let snapshot_off = find_model("router-snapshot-off");
+        assert_eq!(snapshot_off["supportsThinking"], false);
+        assert_eq!(snapshot_off["efforts"], json!([]));
+        assert_eq!(snapshot_off["defaultEffort"], Value::Null);
     }
 }

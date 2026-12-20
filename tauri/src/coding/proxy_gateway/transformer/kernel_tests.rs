@@ -18458,6 +18458,65 @@ fn gemini_3_thinking_level_maps_ultra_like_max_with_small_max_tokens() {
 }
 
 #[test]
+fn gemini_4_neon_and_hydrogen_accept_xhigh_while_other_models_downgrade() {
+    let convert_with_chat = |model: &str, effort: &str| {
+        convert_request_value(
+            ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::GeminiNative),
+            json!({
+                "model": model,
+                "reasoning_effort": effort,
+                "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .unwrap()
+    };
+    for model in [
+        "gemini-4-neon",
+        "gemini-4-neon-preview",
+        "gemini-4.1-neon",
+        "gemini-4-hydrogen",
+        "gemini-5-neon",
+        "models/gemini-4-neon",
+    ] {
+        for effort in ["xhigh", "XHIGH", "extra_high"] {
+            let converted = convert_with_chat(model, effort);
+            assert_eq!(
+                converted["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "xhigh",
+                "{model} effort={effort}"
+            );
+        }
+        assert_eq!(
+            convert_with_chat(model, "max")["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high",
+            "{model} max stays high"
+        );
+        assert_eq!(
+            convert_with_chat(model, "high")["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high",
+            "{model} high stays high"
+        );
+    }
+    for model in [
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-pro",
+        "gemini-3-pro",
+        "gemini-3-neon",
+    ] {
+        for effort in ["xhigh", "extra_high"] {
+            let converted = convert_with_chat(model, effort);
+            assert_eq!(
+                converted["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "high",
+                "{model} effort={effort} must downgrade to high"
+            );
+        }
+    }
+}
+
+#[test]
 fn anthropic_base64_and_url_documents_convert_to_gemini_media_parts() {
     let source = |model: &str| {
         json!({

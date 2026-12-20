@@ -3337,6 +3337,262 @@ mod tests {
     }
 
     #[test]
+    fn builtin_antigravity_gateway_effort_variants_expand_and_trim_by_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path().join("app-data"));
+        let discovery = ensure_and_discover_builtin_agents(&paths, &temp.path().join("home"));
+        assert!(discovery.errors.is_empty(), "{:?}", discovery.errors);
+        let models = json!([
+            {
+                "id": "gemini-4-neon",
+                "name": "Gemini 4 Neon (High)",
+                "maxTokens": 1000000,
+                "maxOutputTokens": 700000,
+                "supportsImages": true,
+                "supportsThinking": true,
+                "efforts": ["XHIGH", "low", "medium", "high", "bogus", "low"],
+                "defaultEffort": "high",
+            },
+            {
+                "id": "single-effort",
+                "name": "Single",
+                "supportsThinking": true,
+                "efforts": ["low"],
+            },
+            {
+                "id": "thinking-off",
+                "name": "Off",
+                "supportsThinking": false,
+                "efforts": ["low", "high"],
+            },
+        ]);
+        for agent_id in ["antigravity_app", "antigravity_cli"] {
+            let agent = discovery
+                .agents
+                .iter()
+                .find(|agent| agent.id == agent_id)
+                .unwrap_or_else(|| panic!("missing builtin {agent_id}"));
+            let formatted = sandbox::call_format_models(
+                &agent.entry,
+                &json!({
+                    "models": models.clone(),
+                    "query": { "format": "antigravity" },
+                    "defaultModel": "gemini-4-neon",
+                }),
+            )
+            .expect("formatModels runs")
+            .expect("formatModels returns a value");
+            let list = formatted["list"].as_array().expect("model list");
+            assert_eq!(list.len(), 6, "{agent_id}: {list:?}");
+            let expected_levels = [
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "XHigh"),
+            ];
+            for (index, (level, label)) in expected_levels.iter().enumerate() {
+                assert_eq!(
+                    list[index]["modelId"],
+                    format!("gemini-4-neon@effort-{level}"),
+                    "{agent_id}"
+                );
+                assert_eq!(
+                    list[index]["displayName"],
+                    format!("Gemini 4 Neon ({label})"),
+                    "{agent_id}"
+                );
+                assert_eq!(list[index]["supportsThinking"], true, "{agent_id}");
+                assert_eq!(list[index]["supportsImages"], true, "{agent_id}");
+                assert_eq!(list[index]["maxTokens"], 1_000_000, "{agent_id}");
+                assert_eq!(list[index]["maxOutputTokens"], 500_000, "{agent_id}");
+            }
+            assert!(
+                !list.iter().any(|entry| entry["modelId"] == "gemini-4-neon"),
+                "{agent_id}: the bare model must not be published beside its variants"
+            );
+            let single = list
+                .iter()
+                .find(|entry| entry["modelId"] == "single-effort")
+                .expect("single effort model");
+            assert_eq!(single["supportsThinking"], false, "{agent_id}");
+            let thinking_off = list
+                .iter()
+                .find(|entry| entry["modelId"] == "thinking-off")
+                .expect("thinking-off model");
+            assert_eq!(thinking_off["supportsThinking"], false, "{agent_id}");
+            for entry in list {
+                let max_tokens = entry["maxTokens"].as_u64().expect("maxTokens");
+                let max_output = entry["maxOutputTokens"].as_u64().expect("maxOutputTokens");
+                assert!(max_tokens >= max_output * 2, "{agent_id}: {entry}");
+            }
+
+            let project_default_model = |model: &str, model_list: &Value| -> Value {
+                let projected = sandbox::call_project_gateway(
+                    &agent.entry,
+                    &json!({
+                        "gateway": {
+                            "url": "http://127.0.0.1:3425/agent/demo",
+                            "v1": "http://127.0.0.1:3425/agent/demo/v1",
+                            "key": "k"
+                        },
+                        "model": model,
+                        "models": model_list.clone(),
+                        "config": null,
+                        "base": { "files": {} },
+                        "agent": { "id": agent_id, "name": agent_id }
+                    }),
+                )
+                .expect("projectGateway runs")
+                .expect("projectGateway returns patches");
+                projected["files"]["main"]["set"]["models.defaultModelId"].clone()
+            };
+            assert_eq!(
+                project_default_model("gemini-4-neon", &models),
+                json!("gemini-4-neon@effort-high"),
+                "{agent_id}: explicit defaultEffort wins"
+            );
+            assert_eq!(
+                project_default_model(
+                    "m",
+                    &json!([{
+                        "id": "m",
+                        "name": "M",
+                        "supportsThinking": true,
+                        "efforts": ["low", "medium", "xhigh"]
+                    }])
+                ),
+                json!("m@effort-medium"),
+                "{agent_id}: medium is preferred over high"
+            );
+            assert_eq!(
+                project_default_model(
+                    "m",
+                    &json!([{
+                        "id": "m",
+                        "name": "M",
+                        "supportsThinking": true,
+                        "efforts": ["low", "high", "xhigh"]
+                    }])
+                ),
+                json!("m@effort-high"),
+                "{agent_id}: high is preferred before the first level"
+            );
+            assert_eq!(
+                project_default_model(
+                    "m",
+                    &json!([{
+                        "id": "m",
+                        "name": "M",
+                        "supportsThinking": true,
+                        "efforts": ["low", "high"],
+                        "defaultEffort": "low"
+                    }])
+                ),
+                json!("m@effort-low"),
+                "{agent_id}: a valid explicit defaultEffort wins"
+            );
+            assert_eq!(
+                project_default_model(
+                    "single-effort",
+                    &json!([{
+                        "id": "single-effort",
+                        "name": "Single",
+                        "supportsThinking": true,
+                        "efforts": ["low"]
+                    }])
+                ),
+                json!("single-effort"),
+                "{agent_id}: single-level models keep the bare id"
+            );
+
+            // 10 groups x 4 variants = 40 entries. The cap trims whole groups
+            // and reserves room for the default group.
+            let groups: Vec<Value> = (0..10)
+                .map(|index| {
+                    json!({
+                        "id": format!("group-{index}"),
+                        "name": format!("Group {index}"),
+                        "supportsThinking": true,
+                        "efforts": ["low", "medium", "high", "xhigh"],
+                    })
+                })
+                .collect();
+            let trimmed = sandbox::call_format_models(
+                &agent.entry,
+                &json!({
+                    "models": groups,
+                    "query": { "format": "antigravity" },
+                    "defaultModel": "group-9",
+                }),
+            )
+            .expect("formatModels runs")
+            .expect("formatModels returns a value");
+            let trimmed_list = trimmed["list"].as_array().expect("model list");
+            assert_eq!(trimmed_list.len(), 32, "{agent_id}");
+            for group in 0..10 {
+                let prefix = format!("group-{group}@effort-");
+                let kept_variants = trimmed_list
+                    .iter()
+                    .filter(|entry| {
+                        entry["modelId"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with(&prefix))
+                    })
+                    .count();
+                assert!(
+                    kept_variants == 0 || kept_variants == 4,
+                    "{agent_id}: group-{group} must be kept or dropped whole, got {kept_variants}"
+                );
+            }
+            assert_eq!(
+                trimmed_list[28..]
+                    .iter()
+                    .map(|entry| entry["modelId"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "group-9@effort-low",
+                    "group-9@effort-medium",
+                    "group-9@effort-high",
+                    "group-9@effort-xhigh",
+                ],
+                "{agent_id}: the default group must stay complete inside the 32 slots"
+            );
+
+            // Direct mode never expands variants or enables supportsThinking.
+            let direct = sandbox::call_project_direct(
+                &agent.entry,
+                &json!({
+                    "provider": { "baseUrl": "https://api.example.com", "apiKey": "" },
+                    "model": "gemini-4-neon",
+                    "models": models.clone(),
+                    "config": null,
+                    "base": { "files": {} },
+                    "agent": { "id": agent_id, "name": agent_id },
+                }),
+            )
+            .expect("projectDirect runs")
+            .expect("projectDirect returns patches");
+            let inline = direct["files"]["main"]["set"]["models.list"]
+                .as_array()
+                .expect("inline model list");
+            assert_eq!(inline[0]["modelId"], "gemini-4-neon", "{agent_id}");
+            assert_eq!(inline[0]["supportsThinking"], false, "{agent_id}");
+            assert!(
+                inline.iter().all(|entry| !entry["modelId"]
+                    .as_str()
+                    .unwrap()
+                    .contains("@effort-")),
+                "{agent_id}: direct projection must not publish effort variants"
+            );
+            assert_eq!(
+                direct["files"]["main"]["set"]["models.defaultModelId"],
+                json!("gemini-4-neon"),
+                "{agent_id}"
+            );
+        }
+    }
+
+    #[test]
     fn registry_caches_discovery_until_files_change_or_it_is_invalidated() {
         let temp = tempfile::tempdir().unwrap();
         let paths = PluginPaths::new(temp.path().join("app-data"));

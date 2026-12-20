@@ -173,10 +173,11 @@ function gatewayPatch(gateway, model) {
 
 // Only the shared `main` file is rewritten; the desktop app reads the same
 // file, so applying from either page takes effect for both.
-export function projectGateway({ gateway, model }) {
+export function projectGateway({ gateway, model, models }) {
+  const defaultModelId = resolveGatewayDefaultModelId(models, model);
   return {
     files: {
-      main: gatewayPatch(gateway, model),
+      main: gatewayPatch(gateway, defaultModelId),
     },
   };
 }
@@ -224,11 +225,7 @@ function fitAntigravityModels(entries, defaultModelId) {
 // Antigravity rejects non-gemini/gpt/claude models without a positive
 // `maxTokens` and requires `maxTokens >= maxOutputTokens * 2`
 // ("maxMessageTokens must be positive"). Clamp every entry to that invariant.
-//
-// `supportsThinking` stays false on purpose: without effort-variant routing,
-// `true` makes Antigravity send `reasoning_effort: "low"` with no way to
-// change the level at runtime.
-function normalizeAntigravityModel(entry) {
+function antigravityModelMetrics(entry) {
   const rawMaxTokens = entry.maxTokens ?? entry.maxContextTokens;
   const maxTokens =
     typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
@@ -240,13 +237,178 @@ function normalizeAntigravityModel(entry) {
       ? Math.floor(rawOutput)
       : 32000;
   return {
-    modelId: entry.id,
-    displayName: entry.name || entry.id,
     maxTokens,
     maxOutputTokens: Math.max(1, Math.min(requestedOutput, Math.floor(maxTokens / 2))),
     supportsImages: Boolean(entry.supportsImages),
+  };
+}
+
+// Direct mode has no effort-variant routing, so `supportsThinking` stays false
+// on purpose: `true` makes Antigravity send `reasoning_effort: "low"` with no
+// way to change the level at runtime.
+function normalizeAntigravityModel(entry) {
+  const metrics = antigravityModelMetrics(entry);
+  return {
+    modelId: entry.id,
+    displayName: entry.name || entry.id,
+    maxTokens: metrics.maxTokens,
+    maxOutputTokens: metrics.maxOutputTokens,
+    supportsImages: metrics.supportsImages,
     supportsThinking: false,
   };
+}
+
+// Gateway mode expands models with at least two effort levels into one
+// variant per level (`<baseId>@effort-<level>`); the gateway unwraps the
+// suffix back into the base model plus `reasoning_effort`. The app only
+// recognizes the fixed `Low/Medium/High/XHigh/Max` labels.
+const EFFORT_MARKER = "@effort-";
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+const EFFORT_LABELS = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+const EFFORT_DISPLAY_SUFFIX = /\s+\((?:low|medium|high|xhigh|max)\)\s*$/i;
+
+function normalizeGatewayEfforts(rawEfforts, supportsThinking) {
+  if (supportsThinking === false) {
+    return [];
+  }
+  const found = new Set();
+  const provided = Array.isArray(rawEfforts) ? rawEfforts : [];
+  for (const value of provided) {
+    if (typeof value !== "string") {
+      continue;
+    }
+    const normalized = value.trim().toLowerCase();
+    if (EFFORT_LEVELS.includes(normalized)) {
+      found.add(normalized);
+    }
+  }
+  return EFFORT_LEVELS.filter((level) => found.has(level));
+}
+
+function resolveGatewayDefaultModelId(models, defaultModel) {
+  const wanted = typeof defaultModel === "string" ? defaultModel.trim() : "";
+  if (!wanted) {
+    return defaultModel;
+  }
+  const entry = (Array.isArray(models) ? models : []).find(
+    (candidate) =>
+      candidate && typeof candidate.id === "string" && candidate.id.trim() === wanted,
+  );
+  if (!entry) {
+    return defaultModel;
+  }
+  const efforts = normalizeGatewayEfforts(entry.efforts, entry.supportsThinking);
+  if (efforts.length < 2) {
+    return defaultModel;
+  }
+  const rawDefault =
+    typeof entry.defaultEffort === "string" ? entry.defaultEffort.trim().toLowerCase() : "";
+  let level;
+  if (efforts.includes(rawDefault)) {
+    level = rawDefault;
+  } else if (efforts.includes("medium")) {
+    level = "medium";
+  } else if (efforts.includes("high")) {
+    level = "high";
+  } else {
+    level = efforts[0];
+  }
+  return `${wanted}${EFFORT_MARKER}${level}`;
+}
+
+function expandGatewayAntigravityGroup(entry) {
+  if (!entry || typeof entry !== "object" || typeof entry.id !== "string") {
+    return null;
+  }
+  const id = entry.id.trim();
+  if (!id) {
+    return null;
+  }
+  const metrics = antigravityModelMetrics(entry);
+  const rawName =
+    typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : id;
+  const efforts = normalizeGatewayEfforts(entry.efforts, entry.supportsThinking);
+  if (efforts.length >= 2) {
+    const cleanName = rawName.replace(EFFORT_DISPLAY_SUFFIX, "").trim() || id;
+    return {
+      baseId: id,
+      entries: efforts.map((level) => ({
+        modelId: `${id}${EFFORT_MARKER}${level}`,
+        displayName: `${cleanName} (${EFFORT_LABELS[level]})`,
+        maxTokens: metrics.maxTokens,
+        maxOutputTokens: metrics.maxOutputTokens,
+        supportsImages: metrics.supportsImages,
+        supportsThinking: true,
+      })),
+    };
+  }
+  return {
+    baseId: id,
+    entries: [
+      {
+        modelId: id,
+        displayName: rawName,
+        maxTokens: metrics.maxTokens,
+        maxOutputTokens: metrics.maxOutputTokens,
+        supportsImages: metrics.supportsImages,
+        supportsThinking: false,
+      },
+    ],
+  };
+}
+
+// Fit model groups into the 32-slot menu without splitting any model's effort
+// variants. The configured default model's group is always kept whole.
+function fitAntigravityModelGroups(groups, defaultBaseModelId) {
+  const total = groups.reduce((sum, group) => sum + group.entries.length, 0);
+  if (total <= MAX_MENU_MODELS) {
+    return groups.flatMap((group) => group.entries);
+  }
+  const defaultGroupIndex = groups.findIndex(
+    (group) =>
+      group.baseId === defaultBaseModelId && group.entries.length <= MAX_MENU_MODELS,
+  );
+  const kept = [];
+  if (defaultGroupIndex < 0) {
+    for (const group of groups) {
+      if (kept.length + group.entries.length > MAX_MENU_MODELS) {
+        continue;
+      }
+      kept.push(...group.entries);
+    }
+    return kept;
+  }
+  const defaultGroup = groups[defaultGroupIndex];
+  const otherBudget = MAX_MENU_MODELS - defaultGroup.entries.length;
+  let otherCount = 0;
+  for (let index = 0; index < groups.length; index += 1) {
+    if (index === defaultGroupIndex) {
+      kept.push(...defaultGroup.entries);
+      continue;
+    }
+    const group = groups[index];
+    if (otherCount + group.entries.length > otherBudget) {
+      continue;
+    }
+    kept.push(...group.entries);
+    otherCount += group.entries.length;
+  }
+  return kept;
+}
+
+function gatewayAntigravityModelList(models, defaultModel) {
+  const defaultBaseModelId =
+    typeof defaultModel === "string" ? defaultModel.trim() : "";
+  const groups = (Array.isArray(models) ? models : [])
+    .map(expandGatewayAntigravityGroup)
+    .filter(Boolean);
+  return fitAntigravityModelGroups(groups, defaultBaseModelId);
 }
 
 // Inline model catalog for the direct projection, same shape `formatModels`
@@ -281,11 +443,7 @@ export function formatModels({ models, query, defaultModel }) {
   if (!query || query.format !== "antigravity") {
     return undefined;
   }
-  const list = fitAntigravityModels(
-    (models || []).map(normalizeAntigravityModel),
-    defaultModel,
-  );
-  return { list };
+  return { list: gatewayAntigravityModelList(models, defaultModel) };
 }
 
 export function diagnose({ probes }) {
