@@ -361,13 +361,15 @@ fn normalize_proxy_url(proxy_url: &str) -> String {
 }
 
 /// Plugin HTTP client with an explicit timeout; the Bun download needs a much
-/// longer one than a market refresh.
+/// longer one than a market refresh. Content decoding stays disabled because
+/// checksum-verified downloads (plugin dist tarballs, the Bun runtime archive)
+/// need byte-exact bodies.
 pub(crate) async fn http_client_for(
     db: &SqliteDbState,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
     if store::get_plugin_settings(db)?.follow_app_proxy {
-        http_client::client_with_timeout(db, timeout_secs).await
+        http_client::client_with_timeout_no_compression(db, timeout_secs).await
     } else {
         http_client::create_client_no_proxy(timeout_secs)
     }

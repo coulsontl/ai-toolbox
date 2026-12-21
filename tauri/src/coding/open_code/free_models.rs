@@ -360,24 +360,55 @@ fn trigger_background_refresh(state: &SqliteDbState) {
 // ============================================================================
 
 async fn fetch_all_providers_from_api(state: &SqliteDbState) -> Result<serde_json::Value, String> {
-    let client = http_client::client_with_timeout(state, 30).await?;
+    // models.dev/api.json is 7+ MB uncompressed and can be slow to download.
+    // A 30s total timeout cuts the body off mid-transfer; use a per-read idle
+    // timeout without an overall deadline, with automatic decompression kept on.
+    let client = http_client::client_with_connect_and_read_timeout(state, 30, 30).await?;
+    fetch_catalog_json_with_client(&client, MODELS_API_URL).await
+}
 
-    let response = client
-        .get(MODELS_API_URL)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch models API: {}", e))?;
+async fn fetch_catalog_json_with_client(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<serde_json::Value, String> {
+    let response = client.get(url).send().await.map_err(|error| {
+        format!(
+            "Failed to fetch models API: {}",
+            describe_reqwest_error(&error)
+        )
+    })?;
 
     if !response.status().is_success() {
         return Err(format!("API error: {}", response.status()));
     }
 
-    let api_response: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse API response: {}", e))?;
+    let bytes = response.bytes().await.map_err(|error| {
+        format!(
+            "Failed to read models.dev response body: {}",
+            describe_reqwest_error(&error)
+        )
+    })?;
 
-    Ok(api_response)
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Failed to parse models.dev response JSON: {}", error))
+}
+
+/// Include the `source()` chain in a reqwest error message. reqwest folds body
+/// read failures into `Kind::Decode`, whose `Display` is always the opaque
+/// `error decoding response body`; the real cause (timeout, reset, truncated
+/// body) only exists in the source chain.
+fn describe_reqwest_error(error: &reqwest::Error) -> String {
+    let mut description = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        let current_description = current.to_string();
+        if !description.contains(&current_description) {
+            description.push_str(": ");
+            description.push_str(&current_description);
+        }
+        source = current.source();
+    }
+    description
 }
 
 pub async fn fetch_provider_data_from_api(
@@ -1734,5 +1765,241 @@ mod tests {
             .map(|model| model.model_id)
             .collect();
         assert_eq!(filtered_ids, vec!["gpt-5.5"]);
+    }
+
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn direct_proxy_db_state() -> SqliteDbState {
+        let db_state = SqliteDbState::in_memory_for_test().expect("in-memory db");
+        let mut settings = crate::settings::store::load_settings_from_sqlite_state(&db_state)
+            .expect("load settings");
+        settings.proxy_mode = "direct".to_string();
+        crate::settings::store::save_settings_to_sqlite_state(&db_state, &settings)
+            .expect("save settings");
+        db_state
+    }
+
+    async fn read_request_head(socket: &mut TcpStream) {
+        let mut received = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+            let bytes_read = socket.read(&mut buffer).await.expect("read request head");
+            if bytes_read == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..bytes_read]);
+        }
+    }
+
+    async fn spawn_catalog_mock_server<Handler, HandlerFuture>(handler: Handler) -> String
+    where
+        Handler: Fn(TcpStream) -> HandlerFuture + Send + Sync + 'static,
+        HandlerFuture: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let connection = handler(socket);
+                tokio::spawn(connection);
+            }
+        });
+        format!("http://{}/api.json", address)
+    }
+
+    async fn direct_catalog_client(
+        connect_timeout_secs: u64,
+        read_timeout_secs: u64,
+    ) -> reqwest::Client {
+        let db_state = direct_proxy_db_state();
+        http_client::client_with_connect_and_read_timeout(
+            &db_state,
+            connect_timeout_secs,
+            read_timeout_secs,
+        )
+        .await
+        .expect("create direct catalog client")
+    }
+
+    #[tokio::test]
+    async fn fetch_catalog_json_parses_valid_response() {
+        let url = spawn_catalog_mock_server(|mut socket| async move {
+            read_request_head(&mut socket).await;
+            let body = r#"{"openai":{"models":{}}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(body.as_bytes()).await.expect("write body");
+            let _ = socket.shutdown().await;
+        })
+        .await;
+
+        let client = direct_catalog_client(5, 5).await;
+        let catalog = fetch_catalog_json_with_client(&client, &url)
+            .await
+            .expect("valid JSON should parse");
+        assert_eq!(catalog, json!({ "openai": { "models": {} } }));
+    }
+
+    #[tokio::test]
+    async fn fetch_catalog_json_reports_truncated_body_with_underlying_cause() {
+        let url = spawn_catalog_mock_server(|mut socket| async move {
+            read_request_head(&mut socket).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket
+                .write_all(b"{\"openai\":")
+                .await
+                .expect("write partial body");
+            let _ = socket.shutdown().await;
+        })
+        .await;
+
+        let client = direct_catalog_client(5, 5).await;
+        let error = fetch_catalog_json_with_client(&client, &url)
+            .await
+            .expect_err("truncated body must fail");
+        assert!(
+            error.starts_with("Failed to read models.dev response body:"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("error decoding response body: "),
+            "expected reqwest source chain, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_catalog_json_times_out_when_body_stalls() {
+        let url = spawn_catalog_mock_server(|mut socket| async move {
+            read_request_head(&mut socket).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket
+                .write_all(b"{\"openai\":")
+                .await
+                .expect("write partial body");
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        })
+        .await;
+
+        let client = direct_catalog_client(5, 1).await;
+        let error = fetch_catalog_json_with_client(&client, &url)
+            .await
+            .expect_err("stalled body must fail");
+        assert!(
+            error.starts_with("Failed to read models.dev response body:"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("operation timed out"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_catalog_json_keeps_slow_but_flowing_body_alive() {
+        let body: &'static [u8] = br#"{"openai":{"models":{}}}"#;
+        let url = spawn_catalog_mock_server(move |mut socket| async move {
+            read_request_head(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            for chunk in body.chunks(6) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                socket.write_all(chunk).await.expect("write chunk");
+            }
+            let _ = socket.shutdown().await;
+        })
+        .await;
+
+        let client = direct_catalog_client(5, 1).await;
+        let started = Instant::now();
+        let catalog = fetch_catalog_json_with_client(&client, &url)
+            .await
+            .expect("steady streaming body must succeed despite exceeding read timeout in total");
+        assert_eq!(catalog, json!({ "openai": { "models": {} } }));
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "transfer should have spanned longer than the read timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_catalog_json_reports_invalid_json_separately_from_body_read() {
+        let url = spawn_catalog_mock_server(|mut socket| async move {
+            read_request_head(&mut socket).await;
+            let body = "not json";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(body.as_bytes()).await.expect("write body");
+            let _ = socket.shutdown().await;
+        })
+        .await;
+
+        let client = direct_catalog_client(5, 5).await;
+        let error = fetch_catalog_json_with_client(&client, &url)
+            .await
+            .expect_err("invalid JSON must fail");
+        assert!(
+            error.starts_with("Failed to parse models.dev response JSON:"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("expected ident"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("line 1 column 2"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_catalog_json_decodes_gzip_response() {
+        let json_body: &'static [u8] = br#"{"openai":{"models":{}}}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(json_body).expect("compress catalog JSON");
+        let compressed_body = std::sync::Arc::new(encoder.finish().expect("finish gzip stream"));
+        let url = spawn_catalog_mock_server(move |mut socket| {
+            let compressed_body = std::sync::Arc::clone(&compressed_body);
+            async move {
+                read_request_head(&mut socket).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    compressed_body.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket
+                    .write_all(&compressed_body)
+                    .await
+                    .expect("write gzip body");
+                let _ = socket.shutdown().await;
+            }
+        })
+        .await;
+
+        let client = direct_catalog_client(5, 5).await;
+        let catalog = fetch_catalog_json_with_client(&client, &url)
+            .await
+            .expect("gzip response should be decoded automatically");
+        assert_eq!(catalog, json!({ "openai": { "models": {} } }));
     }
 }

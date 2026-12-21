@@ -461,7 +461,12 @@ impl SandboxHost {
             .clamp(Duration::from_millis(1000), Duration::from_secs(60));
         let mut builder = reqwest::Client::builder()
             .redirect(Policy::none())
-            .timeout(timeout);
+            .timeout(timeout)
+            // Pass-through fetch proxy: forward encoded bodies and headers unchanged.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate();
         let proxy = self.proxy_url.trim();
         if !proxy.is_empty() {
             let proxy = reqwest::Proxy::all(proxy)

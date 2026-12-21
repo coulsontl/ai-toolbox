@@ -487,6 +487,12 @@ fn detect_current_platform() -> String {
     "unknown".to_string()
 }
 
+/// The downloaded installer is verified with minisign, so the updater's HTTP
+/// client must return the original bytes instead of auto-decoding them.
+fn disable_updater_content_decoding(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.no_gzip().no_brotli().no_zstd().no_deflate()
+}
+
 /// Run the updater plugin: check for an available update and, if present,
 /// download + install it while emitting `update-download-progress` events.
 ///
@@ -513,12 +519,16 @@ async fn run_updater_download(
             .parse()
             .map_err(|e| format!("Invalid update endpoint{mirror_suffix}: {e}"))?;
         app.updater_builder()
+            .configure_client(disable_updater_content_decoding)
             .endpoints(vec![endpoint])
             .map_err(|e| format!("Failed to configure the update endpoint{mirror_suffix}: {e}"))?
             .build()
             .map_err(|e| format!("Failed to build the updater: {e}"))?
     } else {
-        app.updater().map_err(|e| e.to_string())?
+        app.updater_builder()
+            .configure_client(disable_updater_content_decoding)
+            .build()
+            .map_err(|e| e.to_string())?
     };
     let update = updater
         .check()

@@ -93,7 +93,7 @@ tar = "0.4"
 brotli = "7"
 zstd = "0.13"
 walkdir = "2.5.0"
-reqwest = { version = "0.12.28", default-features = false, features = ["charset", "http2", "json", "multipart", "socks", "system-proxy", "rustls-tls-native-roots", "stream"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["charset", "http2", "json", "multipart", "socks", "system-proxy", "rustls-tls-native-roots", "stream", "gzip", "brotli", "deflate", "zstd"] }
 rust_decimal = "1.39.0"
 bytes = "1.11.0"
 http-body-util = "0.1.3"

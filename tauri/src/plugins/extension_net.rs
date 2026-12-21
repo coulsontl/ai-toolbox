@@ -215,7 +215,12 @@ fn build_client(proxy_url: &str, direct: bool, timeout: Duration) -> Result<reqw
     let mut builder = reqwest::Client::builder()
         // Redirects are followed by hand so each hop is re-validated.
         .redirect(Policy::none())
-        .timeout(timeout);
+        .timeout(timeout)
+        // Pass-through fetch proxy: forward encoded bodies and headers unchanged.
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate();
     if direct || proxy_url.trim().is_empty() {
         builder = builder.no_proxy();
     } else {

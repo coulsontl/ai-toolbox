@@ -160,6 +160,48 @@ fn build_client_with_connect_and_total_timeout(
         .map_err(|e| format!("Failed to create HTTP client: {}", e))
 }
 
+/// Create an HTTP client with separate connect and per-read timeouts while
+/// honoring the user's proxy settings.
+///
+/// There is no overall request timeout here: the read timeout also applies
+/// while waiting for the response headers, then bounds how long each body read
+/// may wait for more data and resets after every read.
+/// This suits large or slow downloads that keep flowing (such as the 7+ MB
+/// models.dev catalog): a stalled transfer still fails, while a healthy
+/// transfer is not cut off by a wall-clock budget. Automatic response
+/// decompression stays enabled (unlike
+/// [`client_with_connect_and_total_timeout`], which is for downloads verified
+/// byte-for-byte against a checksum).
+pub async fn client_with_connect_and_read_timeout(
+    db_state: &SqliteDbState,
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+) -> Result<Client, String> {
+    let (proxy_mode, proxy_url) = get_proxy_from_settings(db_state).await?;
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .http1_title_case_headers()
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
+        .read_timeout(Duration::from_secs(read_timeout_secs));
+    match proxy_mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Custom => {
+            if proxy_url.is_empty() {
+                return Err("Custom proxy mode requires a proxy URL".to_string());
+            }
+            if let Some(proxy) = build_proxy(&proxy_url)? {
+                builder = builder.proxy(proxy);
+            }
+        }
+        ProxyMode::System => {}
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
 /// Create an HTTP client with custom timeout and disabled automatic response decompression.
 ///
 /// Use this for compatibility workarounds when an upstream gateway mishandles

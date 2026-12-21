@@ -555,6 +555,9 @@ fn command_name(param: &str) -> Result<ReturnType, String> {
 - 当前仓库的全局 `http_client` 需要显式使用 `rustls` TLS 后端；不要回退到 Windows Schannel / native-tls 默认行为。
 - 原因不是“风格统一”，而是实战兼容性：某些机器上 `reqwest + Schannel` 会在 TLS 建连阶段直接报 `SEC_E_NO_CREDENTIALS` / “安全包中没有可用的凭证”，表现为浏览器、Node、curl 正常，但 Rust `send()` 在真正发出业务请求前就失败。
 - 如果新增特殊 HTTP client（自定义 timeout、禁压缩、直连、HTTP/1 only 等），也必须在同一 builder 链路里显式保留 `use_rustls_tls()`，不要只复制 timeout / proxy / compression 配置而漏掉 TLS 后端。
+- `reqwest::ClientBuilder::timeout()` is a **total** timeout that covers the entire response body download. Never use it (or the default 30s `client()` / `client_with_timeout()`) for large or slow bodies such as the models.dev catalog; use `http_client::client_with_connect_and_read_timeout` (connect timeout + per-read idle timeout that resets on every read, no total timeout) instead.
+- `reqwest` `Response::bytes()` / `.json()` report body read failures as `Kind::Decode`, whose `Display` is always the opaque `error decoding response body` and omits the underlying cause. User-facing errors must expand the `std::error::Error::source()` chain and distinguish "failed to read response body" from "failed to parse JSON".
+- The backend `reqwest` build has `gzip`, `brotli`, `deflate`, and `zstd` auto-decoding enabled, so default clients transparently decode compressed responses. Clients that must forward raw compressed bodies/headers (gateway upstream/non-chat pass-through, image commands, plugins channel usage, plugin extension/sandbox fetch proxies, plugin manager/Bun downloads, the updater installer, and every `*_no_compression` helper) must keep using `*_no_compression` or explicit `.no_gzip().no_brotli().no_zstd().no_deflate()`; never use a default client for pass-through.
 
 #### Linux AppImage WebView Compatibility
 
