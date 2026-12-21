@@ -55,8 +55,45 @@ const PROTOCOL_OPENAI_CHAT: &str = "openai-chat";
 const PROTOCOL_OPENAI_RESPONSES: &str = "openai-responses";
 const PROTOCOL_ANTHROPIC: &str = "anthropic";
 const PROTOCOL_GEMINI: &str = "gemini";
+pub const PROTOCOL_OPENAI_EMBEDDINGS: &str = "openai-embeddings";
+pub const PROTOCOL_JINA_EMBEDDINGS: &str = "jina-embeddings";
+pub const PROTOCOL_GEMINI_EMBEDDINGS: &str = "gemini-embeddings";
+pub const PROTOCOL_JINA_RERANK: &str = "jina-rerank";
+pub const PROTOCOL_TYPESAFE_SYSTEMONE: &str = "typesafe-systemone";
+pub const PROTOCOL_OPENAI_DECISIONS: &str = "openai-decisions";
+pub const PROTOCOL_OPENAI_IMAGE_GENERATION: &str = "openai-image-generation";
+pub const PROTOCOL_OPENAI_IMAGE_EDIT: &str = "openai-image-edit";
+pub const PROTOCOL_OPENAI_VIDEO: &str = "openai-video";
+pub const PROTOCOL_SEEDANCE_VIDEO: &str = "seedance-video";
+pub const PROTOCOL_OPENAI_AUDIO_SPEECH: &str = "openai-audio-speech";
+pub const PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS: &str = "openai-audio-transcriptions";
+pub const PROTOCOL_OPENAI_AUDIO_TRANSLATIONS: &str = "openai-audio-translations";
 
-const SUPPORTED_PROTOCOLS: &[&str] = &[
+/// Every canonical protocol a custom channel endpoint may declare. Chat
+/// protocols are the first four; the rest cover non-chat endpoints such as
+/// embeddings, rerank, decisions and image generation.
+pub const SUPPORTED_PROTOCOLS: &[&str] = &[
+    PROTOCOL_OPENAI_CHAT,
+    PROTOCOL_OPENAI_RESPONSES,
+    PROTOCOL_ANTHROPIC,
+    PROTOCOL_GEMINI,
+    PROTOCOL_OPENAI_EMBEDDINGS,
+    PROTOCOL_JINA_EMBEDDINGS,
+    PROTOCOL_GEMINI_EMBEDDINGS,
+    PROTOCOL_JINA_RERANK,
+    PROTOCOL_TYPESAFE_SYSTEMONE,
+    PROTOCOL_OPENAI_DECISIONS,
+    PROTOCOL_OPENAI_IMAGE_GENERATION,
+    PROTOCOL_OPENAI_IMAGE_EDIT,
+    PROTOCOL_OPENAI_VIDEO,
+    PROTOCOL_SEEDANCE_VIDEO,
+    PROTOCOL_OPENAI_AUDIO_SPEECH,
+    PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS,
+    PROTOCOL_OPENAI_AUDIO_TRANSLATIONS,
+];
+
+/// The four Chat protocols, i.e. the protocols a CLI takeover can speak.
+pub const CHAT_PROTOCOLS: &[&str] = &[
     PROTOCOL_OPENAI_CHAT,
     PROTOCOL_OPENAI_RESPONSES,
     PROTOCOL_ANTHROPIC,
@@ -679,13 +716,35 @@ pub fn is_custom_provider(provider_id: &str, plugin_spec: Option<&str>) -> bool 
 }
 
 /// Normalize a protocol string to its canonical spelling.
+///
+/// Accepts every canonical protocol plus the AxonHub slash aliases (for
+/// example `openai/embeddings` or `openai/chat_completions`).
 pub fn normalize_protocol(protocol: &str) -> Result<&'static str, String> {
     let normalized = protocol.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        PROTOCOL_OPENAI_CHAT => Ok(PROTOCOL_OPENAI_CHAT),
-        PROTOCOL_OPENAI_RESPONSES => Ok(PROTOCOL_OPENAI_RESPONSES),
-        PROTOCOL_ANTHROPIC => Ok(PROTOCOL_ANTHROPIC),
-        PROTOCOL_GEMINI => Ok(PROTOCOL_GEMINI),
+        PROTOCOL_OPENAI_CHAT | "openai/chat_completions" => Ok(PROTOCOL_OPENAI_CHAT),
+        PROTOCOL_OPENAI_RESPONSES | "openai/responses" => Ok(PROTOCOL_OPENAI_RESPONSES),
+        PROTOCOL_ANTHROPIC | "anthropic/messages" => Ok(PROTOCOL_ANTHROPIC),
+        PROTOCOL_GEMINI | "gemini/contents" => Ok(PROTOCOL_GEMINI),
+        PROTOCOL_OPENAI_EMBEDDINGS | "openai/embeddings" => Ok(PROTOCOL_OPENAI_EMBEDDINGS),
+        PROTOCOL_JINA_EMBEDDINGS | "jina/embeddings" => Ok(PROTOCOL_JINA_EMBEDDINGS),
+        PROTOCOL_GEMINI_EMBEDDINGS | "gemini/embeddings" => Ok(PROTOCOL_GEMINI_EMBEDDINGS),
+        PROTOCOL_JINA_RERANK | "jina/rerank" => Ok(PROTOCOL_JINA_RERANK),
+        PROTOCOL_TYPESAFE_SYSTEMONE | "typesafe/systemone" => Ok(PROTOCOL_TYPESAFE_SYSTEMONE),
+        PROTOCOL_OPENAI_DECISIONS | "openai/decisions" => Ok(PROTOCOL_OPENAI_DECISIONS),
+        PROTOCOL_OPENAI_IMAGE_GENERATION | "openai/image_generation" => {
+            Ok(PROTOCOL_OPENAI_IMAGE_GENERATION)
+        }
+        PROTOCOL_OPENAI_IMAGE_EDIT | "openai/image_edit" => Ok(PROTOCOL_OPENAI_IMAGE_EDIT),
+        PROTOCOL_OPENAI_VIDEO | "openai/video" => Ok(PROTOCOL_OPENAI_VIDEO),
+        PROTOCOL_SEEDANCE_VIDEO | "seedance/video" => Ok(PROTOCOL_SEEDANCE_VIDEO),
+        PROTOCOL_OPENAI_AUDIO_SPEECH | "openai/audio_speech" => Ok(PROTOCOL_OPENAI_AUDIO_SPEECH),
+        PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS | "openai/audio_transcriptions" => {
+            Ok(PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS)
+        }
+        PROTOCOL_OPENAI_AUDIO_TRANSLATIONS | "openai/audio_translations" => {
+            Ok(PROTOCOL_OPENAI_AUDIO_TRANSLATIONS)
+        }
         other => Err(format!(
             "Unsupported custom channel protocol '{other}'; expected {}",
             SUPPORTED_PROTOCOLS.join(", ")
@@ -694,6 +753,9 @@ pub fn normalize_protocol(protocol: &str) -> Result<&'static str, String> {
 }
 
 /// npm package the selected wire protocol runs on.
+///
+/// Only the Chat protocols have a CLI wire package; non-chat protocols return
+/// `None`.
 pub fn protocol_npm(protocol: &str) -> Option<&'static str> {
     match normalize_protocol(protocol).ok()? {
         PROTOCOL_OPENAI_CHAT => Some("@ai-sdk/openai-compatible"),
@@ -705,6 +767,9 @@ pub fn protocol_npm(protocol: &str) -> Option<&'static str> {
 }
 
 /// Gateway wire protocol the selected channel protocol speaks.
+///
+/// Only the Chat protocols map to a chat [`AiProtocol`]; non-chat protocols
+/// return `None`.
 pub fn protocol_ai_protocol(protocol: &str) -> Option<AiProtocol> {
     match normalize_protocol(protocol).ok()? {
         PROTOCOL_OPENAI_CHAT => Some(AiProtocol::OpenAiChat),
@@ -712,6 +777,210 @@ pub fn protocol_ai_protocol(protocol: &str) -> Option<AiProtocol> {
         PROTOCOL_ANTHROPIC => Some(AiProtocol::AnthropicMessages),
         PROTOCOL_GEMINI => Some(AiProtocol::GeminiNative),
         _ => None,
+    }
+}
+
+/// The gateway request type a route or model router entry is serving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GatewayRequestType {
+    Chat,
+    Embedding,
+    Rerank,
+    SystemOne,
+    Decisions,
+    ImageGeneration,
+    ImageEdit,
+    Video,
+    AudioSpeech,
+    AudioTranscriptions,
+    AudioTranslations,
+}
+
+impl GatewayRequestType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+            Self::SystemOne => "systemone",
+            Self::Decisions => "decisions",
+            Self::ImageGeneration => "image_generation",
+            Self::ImageEdit => "image_edit",
+            Self::Video => "video",
+            Self::AudioSpeech => "audio_speech",
+            Self::AudioTranscriptions => "audio_transcriptions",
+            Self::AudioTranslations => "audio_translations",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "chat" => Some(Self::Chat),
+            "embedding" => Some(Self::Embedding),
+            "rerank" => Some(Self::Rerank),
+            "systemone" | "system_one" => Some(Self::SystemOne),
+            "decisions" => Some(Self::Decisions),
+            "image_generation" | "image" => Some(Self::ImageGeneration),
+            "image_edit" => Some(Self::ImageEdit),
+            "video" | "video_generation" => Some(Self::Video),
+            "audio_speech" => Some(Self::AudioSpeech),
+            "audio_transcriptions" => Some(Self::AudioTranscriptions),
+            "audio_translations" => Some(Self::AudioTranslations),
+            _ => None,
+        }
+    }
+
+    /// The `model_router` model type this request type maps to.
+    pub fn model_route_type(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+            Self::SystemOne => "systemone",
+            Self::Decisions => "decisions",
+            Self::ImageGeneration | Self::ImageEdit => "image",
+            Self::Video => "video",
+            Self::AudioSpeech | Self::AudioTranscriptions | Self::AudioTranslations => "audio",
+        }
+    }
+}
+
+/// Wire format of one resolved channel endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChannelEndpointFormat {
+    OpenAiChat,
+    OpenAiResponses,
+    AnthropicMessages,
+    GeminiNative,
+    OpenAiEmbeddings,
+    JinaEmbeddings,
+    GeminiEmbeddings,
+    JinaRerank,
+    TypesafeSystemOne,
+    OpenAiDecisions,
+    OpenAiImageGeneration,
+    OpenAiImageEdit,
+    OpenAiVideo,
+    SeedanceVideo,
+    OpenAiAudioSpeech,
+    OpenAiAudioTranscriptions,
+    OpenAiAudioTranslations,
+}
+
+impl ChannelEndpointFormat {
+    /// Canonical protocol string for this format.
+    pub fn protocol(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => PROTOCOL_OPENAI_CHAT,
+            Self::OpenAiResponses => PROTOCOL_OPENAI_RESPONSES,
+            Self::AnthropicMessages => PROTOCOL_ANTHROPIC,
+            Self::GeminiNative => PROTOCOL_GEMINI,
+            Self::OpenAiEmbeddings => PROTOCOL_OPENAI_EMBEDDINGS,
+            Self::JinaEmbeddings => PROTOCOL_JINA_EMBEDDINGS,
+            Self::GeminiEmbeddings => PROTOCOL_GEMINI_EMBEDDINGS,
+            Self::JinaRerank => PROTOCOL_JINA_RERANK,
+            Self::TypesafeSystemOne => PROTOCOL_TYPESAFE_SYSTEMONE,
+            Self::OpenAiDecisions => PROTOCOL_OPENAI_DECISIONS,
+            Self::OpenAiImageGeneration => PROTOCOL_OPENAI_IMAGE_GENERATION,
+            Self::OpenAiImageEdit => PROTOCOL_OPENAI_IMAGE_EDIT,
+            Self::OpenAiVideo => PROTOCOL_OPENAI_VIDEO,
+            Self::SeedanceVideo => PROTOCOL_SEEDANCE_VIDEO,
+            Self::OpenAiAudioSpeech => PROTOCOL_OPENAI_AUDIO_SPEECH,
+            Self::OpenAiAudioTranscriptions => PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS,
+            Self::OpenAiAudioTranslations => PROTOCOL_OPENAI_AUDIO_TRANSLATIONS,
+        }
+    }
+
+    /// Parse a canonical protocol string or an AxonHub slash alias.
+    pub fn from_protocol(protocol: &str) -> Option<Self> {
+        match normalize_protocol(protocol).ok()? {
+            PROTOCOL_OPENAI_CHAT => Some(Self::OpenAiChat),
+            PROTOCOL_OPENAI_RESPONSES => Some(Self::OpenAiResponses),
+            PROTOCOL_ANTHROPIC => Some(Self::AnthropicMessages),
+            PROTOCOL_GEMINI => Some(Self::GeminiNative),
+            PROTOCOL_OPENAI_EMBEDDINGS => Some(Self::OpenAiEmbeddings),
+            PROTOCOL_JINA_EMBEDDINGS => Some(Self::JinaEmbeddings),
+            PROTOCOL_GEMINI_EMBEDDINGS => Some(Self::GeminiEmbeddings),
+            PROTOCOL_JINA_RERANK => Some(Self::JinaRerank),
+            PROTOCOL_TYPESAFE_SYSTEMONE => Some(Self::TypesafeSystemOne),
+            PROTOCOL_OPENAI_DECISIONS => Some(Self::OpenAiDecisions),
+            PROTOCOL_OPENAI_IMAGE_GENERATION => Some(Self::OpenAiImageGeneration),
+            PROTOCOL_OPENAI_IMAGE_EDIT => Some(Self::OpenAiImageEdit),
+            PROTOCOL_OPENAI_VIDEO => Some(Self::OpenAiVideo),
+            PROTOCOL_SEEDANCE_VIDEO => Some(Self::SeedanceVideo),
+            PROTOCOL_OPENAI_AUDIO_SPEECH => Some(Self::OpenAiAudioSpeech),
+            PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS => Some(Self::OpenAiAudioTranscriptions),
+            PROTOCOL_OPENAI_AUDIO_TRANSLATIONS => Some(Self::OpenAiAudioTranslations),
+            _ => None,
+        }
+    }
+
+    /// The request type this format serves.
+    pub fn request_type(self) -> GatewayRequestType {
+        match self {
+            Self::OpenAiChat
+            | Self::OpenAiResponses
+            | Self::AnthropicMessages
+            | Self::GeminiNative => GatewayRequestType::Chat,
+            Self::OpenAiEmbeddings | Self::JinaEmbeddings | Self::GeminiEmbeddings => {
+                GatewayRequestType::Embedding
+            }
+            Self::JinaRerank => GatewayRequestType::Rerank,
+            Self::TypesafeSystemOne => GatewayRequestType::SystemOne,
+            Self::OpenAiDecisions => GatewayRequestType::Decisions,
+            Self::OpenAiImageGeneration => GatewayRequestType::ImageGeneration,
+            Self::OpenAiImageEdit => GatewayRequestType::ImageEdit,
+            Self::OpenAiVideo | Self::SeedanceVideo => GatewayRequestType::Video,
+            Self::OpenAiAudioSpeech => GatewayRequestType::AudioSpeech,
+            Self::OpenAiAudioTranscriptions => GatewayRequestType::AudioTranscriptions,
+            Self::OpenAiAudioTranslations => GatewayRequestType::AudioTranslations,
+        }
+    }
+
+    /// The Chat wire protocol, when this is a Chat format.
+    pub fn ai_protocol(self) -> Option<AiProtocol> {
+        match self {
+            Self::OpenAiChat => Some(AiProtocol::OpenAiChat),
+            Self::OpenAiResponses => Some(AiProtocol::OpenAiResponses),
+            Self::AnthropicMessages => Some(AiProtocol::AnthropicMessages),
+            Self::GeminiNative => Some(AiProtocol::GeminiNative),
+            _ => None,
+        }
+    }
+}
+
+impl From<AiProtocol> for ChannelEndpointFormat {
+    fn from(protocol: AiProtocol) -> Self {
+        match protocol {
+            AiProtocol::OpenAiChat => Self::OpenAiChat,
+            AiProtocol::OpenAiResponses => Self::OpenAiResponses,
+            AiProtocol::AnthropicMessages => Self::AnthropicMessages,
+            AiProtocol::GeminiNative => Self::GeminiNative,
+        }
+    }
+}
+
+/// Canonical protocols able to serve `request_type`.
+///
+/// The list is ordered by preference for capability filtering; a request only
+/// ever lands on an endpoint whose protocol appears here.
+pub fn capable_protocols(request_type: GatewayRequestType) -> &'static [&'static str] {
+    match request_type {
+        GatewayRequestType::Chat => CHAT_PROTOCOLS,
+        GatewayRequestType::Embedding => &[
+            PROTOCOL_OPENAI_EMBEDDINGS,
+            PROTOCOL_JINA_EMBEDDINGS,
+            PROTOCOL_GEMINI_EMBEDDINGS,
+        ],
+        GatewayRequestType::Rerank => &[PROTOCOL_JINA_RERANK],
+        GatewayRequestType::SystemOne => &[PROTOCOL_TYPESAFE_SYSTEMONE],
+        GatewayRequestType::Decisions => &[PROTOCOL_OPENAI_DECISIONS],
+        GatewayRequestType::ImageGeneration => &[PROTOCOL_OPENAI_IMAGE_GENERATION],
+        GatewayRequestType::ImageEdit => &[PROTOCOL_OPENAI_IMAGE_EDIT],
+        GatewayRequestType::Video => &[PROTOCOL_OPENAI_VIDEO, PROTOCOL_SEEDANCE_VIDEO],
+        GatewayRequestType::AudioSpeech => &[PROTOCOL_OPENAI_AUDIO_SPEECH],
+        GatewayRequestType::AudioTranscriptions => &[PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS],
+        GatewayRequestType::AudioTranslations => &[PROTOCOL_OPENAI_AUDIO_TRANSLATIONS],
     }
 }
 
@@ -2358,10 +2627,25 @@ pub fn provider_row_for_cli(
             record.id
         ));
     }
-    let npm = protocol_npm(&record.protocol).ok_or_else(|| {
+    // CLI takeover can only speak a Chat protocol. Pick the first effective
+    // endpoint (primary first, then overrides) that is Chat-capable instead of
+    // assuming the primary protocol is one.
+    let effective =
+        resolve_effective_endpoints(&record.protocol, &record.base_url, &record.endpoints);
+    let chat_protocol = effective
+        .iter()
+        .map(|endpoint| endpoint.protocol.as_str())
+        .find(|protocol| protocol_ai_protocol(protocol).is_some());
+    let Some(chat_protocol) = chat_protocol else {
+        return Err(format!(
+            "自定义渠道 '{}' 没有可用于 CLI 的对话协议端点",
+            record.id
+        ));
+    };
+    let npm = protocol_npm(chat_protocol).ok_or_else(|| {
         format!(
             "自定义渠道 '{}' 使用了不支持的协议 '{}'",
-            record.id, record.protocol
+            record.id, chat_protocol
         )
     })?;
     let name = if record.name.trim().is_empty() {
@@ -2496,40 +2780,137 @@ fn select_custom_channel_endpoint<'a>(
     candidates[0]
 }
 
-/// Resolve one custom channel into the native endpoint the gateway sends to.
+/// Failure to resolve a custom-channel endpoint, keeping "no capable endpoint"
+/// distinguishable so routing can skip the channel or answer 501.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustomChannelEndpointResolveError {
+    /// The channel is enabled but has no endpoint whose protocol serves the
+    /// requested request type.
+    NotCapable {
+        provider_id: String,
+        request_type: GatewayRequestType,
+        available_protocols: Vec<String>,
+    },
+    /// Any other resolution failure (missing, disabled, malformed).
+    Other(String),
+}
+
+impl std::fmt::Display for CustomChannelEndpointResolveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCapable {
+                provider_id,
+                request_type,
+                available_protocols,
+            } => write!(
+                formatter,
+                "Custom channel '{provider_id}' has no endpoint capable of {} requests (available protocols: {})",
+                request_type.as_str(),
+                if available_protocols.is_empty() {
+                    "none".to_string()
+                } else {
+                    available_protocols.join(", ")
+                }
+            ),
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CustomChannelEndpointResolveError {}
+
+/// A resolved custom-channel endpoint for any gateway request type.
 ///
-/// Endpoint candidates come from the channel's primary protocol plus its
-/// configured overrides, optionally narrowed by the model's protocol rule.
-/// `inbound_protocol` prefers an endpoint that speaks the client's protocol so
-/// the gateway can pass the body through without conversion.
-pub fn resolve_custom_channel_endpoint(
+/// Unlike [`CustomChannelEndpoint`] this is not tied to a chat [`AiProtocol`],
+/// so non-chat endpoints (embeddings, rerank, decisions, image generation)
+/// resolve through the same capability-filtered path.
+#[derive(Clone, Debug)]
+pub struct CustomChannelRequestEndpoint {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub base_url: String,
+    /// First active key; the gateway may switch to another entry of `api_keys`.
+    pub api_key: String,
+    /// Every enabled key, so retries never re-read the database.
+    pub api_keys: Vec<String>,
+    pub key_strategy: String,
+    pub header_overrides: Vec<CustomHeaderOverride>,
+    pub body_overrides: Vec<CustomBodyOverride>,
+    pub transform_options: CustomTransformOptions,
+    /// Canonical protocol string.
+    pub protocol: String,
+    pub format: ChannelEndpointFormat,
+    pub custom_path: Option<String>,
+    pub upstream_model_id: Option<String>,
+    pub models: Vec<CustomChannelModel>,
+    pub proxy: Option<ProxySelection>,
+}
+
+/// Resolve one custom channel endpoint for `request_type`.
+///
+/// Candidate endpoints come from the channel's primary protocol plus its
+/// configured overrides, narrowed by the model's protocol rule, then filtered
+/// to the protocols that can serve `request_type`. An endpoint speaking
+/// `inbound_format` is preferred (lossless passthrough); otherwise the first
+/// capable candidate wins. Returns [`CustomChannelEndpointResolveError::NotCapable`]
+/// when no candidate supports the request type.
+pub fn resolve_custom_channel_endpoint_for_request(
     db: &SqliteDbState,
     provider_id: &str,
     requested_model: &str,
-    inbound_protocol: Option<AiProtocol>,
-) -> Result<CustomChannelEndpoint, String> {
+    request_type: GatewayRequestType,
+    inbound_format: Option<ChannelEndpointFormat>,
+) -> Result<CustomChannelRequestEndpoint, CustomChannelEndpointResolveError> {
     let id = provider_id.trim();
-    let record = get_custom_channel_record(db, id)?
-        .ok_or_else(|| format!("Custom channel '{id}' was not found"))?;
+    let record = match get_custom_channel_record(db, id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return Err(CustomChannelEndpointResolveError::Other(format!(
+                "Custom channel '{id}' was not found"
+            )))
+        }
+        Err(error) => return Err(CustomChannelEndpointResolveError::Other(error)),
+    };
     if !record.enabled {
-        return Err(format!("Custom channel '{id}' is disabled"));
+        return Err(CustomChannelEndpointResolveError::Other(format!(
+            "Custom channel '{id}' is disabled"
+        )));
     }
     let effective =
         resolve_effective_endpoints(&record.protocol, &record.base_url, &record.endpoints);
     let rule = match_model_protocol_rule(&record, requested_model);
-    let selected = select_custom_channel_endpoint(&effective, rule, inbound_protocol);
-    let protocol = normalize_protocol(&selected.protocol)?;
-    let target_protocol = protocol_ai_protocol(protocol).ok_or_else(|| {
-        format!(
+    let candidates = candidate_endpoints(&effective, rule);
+    let capable = capable_protocols(request_type);
+    let mut capable_candidates: Vec<(&CustomChannelEndpointOverride, &'static str)> = Vec::new();
+    for candidate in &candidates {
+        let Ok(protocol) = normalize_protocol(&candidate.protocol) else {
+            continue;
+        };
+        if capable.contains(&protocol) {
+            capable_candidates.push((candidate, protocol));
+        }
+    }
+    if capable_candidates.is_empty() {
+        return Err(CustomChannelEndpointResolveError::NotCapable {
+            provider_id: record.id,
+            request_type,
+            available_protocols: effective
+                .iter()
+                .map(|endpoint| endpoint.protocol.clone())
+                .collect(),
+        });
+    }
+    let inbound_protocol = inbound_format.map(ChannelEndpointFormat::protocol);
+    let (selected, protocol) = capable_candidates
+        .iter()
+        .find(|(_, protocol)| Some(*protocol) == inbound_protocol)
+        .copied()
+        .unwrap_or(capable_candidates[0]);
+    let format = ChannelEndpointFormat::from_protocol(protocol).ok_or_else(|| {
+        CustomChannelEndpointResolveError::Other(format!(
             "Custom channel '{}' has unsupported protocol '{}'",
             record.id, selected.protocol
-        )
-    })?;
-    let npm = protocol_npm(protocol).ok_or_else(|| {
-        format!(
-            "Custom channel '{}' has unsupported protocol '{}'",
-            record.id, selected.protocol
-        )
+        ))
     })?;
     let model = find_channel_model(&record.models, requested_model);
     let upstream_model_id = model.and_then(|model| {
@@ -2538,7 +2919,7 @@ pub fn resolve_custom_channel_endpoint(
     });
     let api_keys = record.active_api_keys();
     let custom_path = (!selected.path.trim().is_empty()).then(|| selected.path.trim().to_string());
-    Ok(CustomChannelEndpoint {
+    Ok(CustomChannelRequestEndpoint {
         provider_id: record.id.clone(),
         provider_name: if record.name.trim().is_empty() {
             record.id.clone()
@@ -2556,12 +2937,65 @@ pub fn resolve_custom_channel_endpoint(
         body_overrides: record.body_overrides.clone(),
         transform_options: record.transform_options.clone(),
         protocol: protocol.to_string(),
-        target_protocol,
-        npm: npm.to_string(),
+        format,
         custom_path,
         upstream_model_id,
         models: record.models.clone(),
         proxy: record.proxy.clone(),
+    })
+}
+
+/// Resolve one custom channel into the native chat endpoint the gateway sends
+/// to.
+///
+/// Endpoint candidates come from the channel's primary protocol plus its
+/// configured overrides, optionally narrowed by the model's protocol rule.
+/// `inbound_protocol` prefers an endpoint that speaks the client's protocol so
+/// the gateway can pass the body through without conversion. Only Chat-capable
+/// endpoints are eligible.
+pub fn resolve_custom_channel_endpoint(
+    db: &SqliteDbState,
+    provider_id: &str,
+    requested_model: &str,
+    inbound_protocol: Option<AiProtocol>,
+) -> Result<CustomChannelEndpoint, String> {
+    let endpoint = resolve_custom_channel_endpoint_for_request(
+        db,
+        provider_id,
+        requested_model,
+        GatewayRequestType::Chat,
+        inbound_protocol.map(ChannelEndpointFormat::from),
+    )
+    .map_err(|error| error.to_string())?;
+    let target_protocol = endpoint.format.ai_protocol().ok_or_else(|| {
+        format!(
+            "Custom channel '{}' has unsupported protocol '{}'",
+            endpoint.provider_id, endpoint.protocol
+        )
+    })?;
+    let npm = protocol_npm(&endpoint.protocol).ok_or_else(|| {
+        format!(
+            "Custom channel '{}' has unsupported protocol '{}'",
+            endpoint.provider_id, endpoint.protocol
+        )
+    })?;
+    Ok(CustomChannelEndpoint {
+        provider_id: endpoint.provider_id,
+        provider_name: endpoint.provider_name,
+        base_url: endpoint.base_url,
+        api_key: endpoint.api_key,
+        api_keys: endpoint.api_keys,
+        key_strategy: endpoint.key_strategy,
+        header_overrides: endpoint.header_overrides,
+        body_overrides: endpoint.body_overrides,
+        transform_options: endpoint.transform_options,
+        protocol: endpoint.protocol,
+        target_protocol,
+        npm: npm.to_string(),
+        custom_path: endpoint.custom_path,
+        upstream_model_id: endpoint.upstream_model_id,
+        models: endpoint.models,
+        proxy: endpoint.proxy,
     })
 }
 
@@ -6364,6 +6798,161 @@ mod tests {
             .expect("disabled rule ignored");
         assert_eq!(primary.protocol, PROTOCOL_OPENAI_CHAT);
         assert_eq!(primary.base_url, "https://main.example.com");
+    }
+
+    #[test]
+    fn protocol_normalization_accepts_non_chat_protocols_and_axonhub_aliases() {
+        let aliases: &[(&str, &str)] = &[
+            ("openai/chat_completions", PROTOCOL_OPENAI_CHAT),
+            ("openai/responses", PROTOCOL_OPENAI_RESPONSES),
+            ("anthropic/messages", PROTOCOL_ANTHROPIC),
+            ("gemini/contents", PROTOCOL_GEMINI),
+            ("openai/embeddings", PROTOCOL_OPENAI_EMBEDDINGS),
+            ("jina/embeddings", PROTOCOL_JINA_EMBEDDINGS),
+            ("gemini/embeddings", PROTOCOL_GEMINI_EMBEDDINGS),
+            ("jina/rerank", PROTOCOL_JINA_RERANK),
+            ("typesafe/systemone", PROTOCOL_TYPESAFE_SYSTEMONE),
+            ("openai/decisions", PROTOCOL_OPENAI_DECISIONS),
+            ("openai/image_generation", PROTOCOL_OPENAI_IMAGE_GENERATION),
+            ("openai/image_edit", PROTOCOL_OPENAI_IMAGE_EDIT),
+            ("openai/video", PROTOCOL_OPENAI_VIDEO),
+            ("seedance/video", PROTOCOL_SEEDANCE_VIDEO),
+            ("openai/audio_speech", PROTOCOL_OPENAI_AUDIO_SPEECH),
+            (
+                "openai/audio_transcriptions",
+                PROTOCOL_OPENAI_AUDIO_TRANSCRIPTIONS,
+            ),
+            (
+                "openai/audio_translations",
+                PROTOCOL_OPENAI_AUDIO_TRANSLATIONS,
+            ),
+        ];
+        assert_eq!(SUPPORTED_PROTOCOLS.len(), 17);
+        for canonical in SUPPORTED_PROTOCOLS {
+            assert_eq!(normalize_protocol(canonical).unwrap(), *canonical);
+            assert!(ChannelEndpointFormat::from_protocol(canonical).is_some());
+            let is_chat = CHAT_PROTOCOLS.contains(canonical);
+            assert_eq!(protocol_ai_protocol(canonical).is_some(), is_chat);
+            assert_eq!(protocol_npm(canonical).is_some(), is_chat);
+        }
+        for (alias, canonical) in aliases {
+            assert_eq!(normalize_protocol(alias).unwrap(), *canonical);
+            assert_eq!(
+                normalize_protocol(&format!(" {} ", alias.to_uppercase())).unwrap(),
+                *canonical
+            );
+            let format = ChannelEndpointFormat::from_protocol(alias).expect("alias format");
+            assert_eq!(format.protocol(), *canonical);
+        }
+        assert!(normalize_protocol("openai/unknown").is_err());
+    }
+
+    #[test]
+    fn request_endpoint_resolution_filters_by_capability() {
+        let db = test_db();
+        let view = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![
+                    endpoint_override("openai-embeddings", "https://embed.example.com", ""),
+                    endpoint_override("gemini-embeddings", "https://gem.example.com", ""),
+                ]),
+                ..create_input("Embeddings", "openai-chat", "https://main.example.com")
+            },
+        )
+        .expect("create channel");
+
+        let chat = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &view.id,
+            "model-a",
+            GatewayRequestType::Chat,
+            None,
+        )
+        .expect("chat endpoint");
+        assert_eq!(chat.format, ChannelEndpointFormat::OpenAiChat);
+        assert_eq!(chat.protocol, PROTOCOL_OPENAI_CHAT);
+
+        let embedding = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &view.id,
+            "model-a",
+            GatewayRequestType::Embedding,
+            None,
+        )
+        .expect("embedding endpoint");
+        assert_eq!(embedding.format, ChannelEndpointFormat::OpenAiEmbeddings);
+        assert_eq!(embedding.base_url, "https://embed.example.com");
+
+        let gemini = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &view.id,
+            "model-a",
+            GatewayRequestType::Embedding,
+            Some(ChannelEndpointFormat::GeminiEmbeddings),
+        )
+        .expect("inbound format match");
+        assert_eq!(gemini.format, ChannelEndpointFormat::GeminiEmbeddings);
+        assert_eq!(gemini.base_url, "https://gem.example.com");
+
+        let rerank = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &view.id,
+            "model-a",
+            GatewayRequestType::Rerank,
+            None,
+        )
+        .expect_err("no rerank endpoint");
+        match rerank {
+            CustomChannelEndpointResolveError::NotCapable {
+                provider_id,
+                request_type,
+                available_protocols,
+            } => {
+                assert_eq!(provider_id, view.id);
+                assert_eq!(request_type, GatewayRequestType::Rerank);
+                assert_eq!(
+                    available_protocols,
+                    vec![
+                        PROTOCOL_OPENAI_CHAT.to_string(),
+                        PROTOCOL_OPENAI_EMBEDDINGS.to_string(),
+                        PROTOCOL_GEMINI_EMBEDDINGS.to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected NotCapable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_row_for_cli_uses_first_chat_endpoint_and_rejects_non_chat_only() {
+        let db = test_db();
+        let models = vec![probe_model("embed-1", "")];
+        let chat_with_override = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![
+                    endpoint_override("openai-embeddings", "https://embed.example.com", ""),
+                    endpoint_override("anthropic", "https://anth.example.com", ""),
+                ]),
+                models: models.clone(),
+                ..create_input("Mixed", "openai-embeddings", "https://main.example.com")
+            },
+        )
+        .expect("create mixed channel");
+        let row = provider_row_for_cli(&db, &chat_with_override.id).expect("chat endpoint row");
+        assert_eq!(row.npm, "@ai-sdk/anthropic");
+
+        let non_chat = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                models,
+                ..create_input("Embeddings only", "openai-embeddings", "https://embed.example.com")
+            },
+        )
+        .expect("create non-chat channel");
+        let error = provider_row_for_cli(&db, &non_chat.id).expect_err("non-chat rejected");
+        assert!(error.contains("对话协议"), "unexpected error: {error}");
     }
 
     #[tokio::test]

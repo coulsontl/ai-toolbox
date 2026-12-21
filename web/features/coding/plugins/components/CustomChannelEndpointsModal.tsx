@@ -1,6 +1,16 @@
 import React from 'react';
-import { App, Input, Modal, Select, Switch, Tooltip } from 'antd';
-import { Check, Pencil, Plus, Radar, Trash2, X } from 'lucide-react';
+import { App, Dropdown, Input, Modal, Select, Switch, Tooltip, type MenuProps } from 'antd';
+import {
+  Check,
+  ChevronDown,
+  ListPlus,
+  Pencil,
+  Plus,
+  Radar,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import {
   detectCustomChannelEndpoints,
@@ -16,16 +26,23 @@ import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
   EndpointProtocolBadge,
+  endpointProtocolGroupLabel,
   endpointProtocolLabel,
 } from './EndpointProtocolBadges';
 import {
+  applyEndpointPreset,
+  CUSTOM_CHANNEL_CHAT_PROTOCOLS,
+  CUSTOM_CHANNEL_ENDPOINT_PRESETS,
   CUSTOM_CHANNEL_PROTOCOLS,
   defaultEndpointPathForProtocol,
   findBlockingModelProtocolsForEndpointRemoval,
+  groupCustomChannelProtocols,
   mergeDetectedChannelEndpoints,
   resolveCustomChannelSupportedProtocols,
   validateCustomChannelEndpointOverride,
   validateCustomChannelModelProtocol,
+  type CustomChannelEndpointPreset,
+  type CustomChannelEndpointPresetId,
   type CustomChannelEndpointValidationIssue,
   type CustomChannelModelProtocolValidationIssue,
 } from '../utils/customChannelHelpers';
@@ -37,6 +54,41 @@ interface CustomChannelEndpointsModalProps {
   channel: CustomChannelView | null;
   onClose: () => void;
   onSaved: (channel: CustomChannelView) => void;
+}
+
+interface GroupedProtocolOption {
+  label: string;
+  options: Array<{ value: CustomChannelProtocol; label: string }>;
+}
+
+function buildGroupedProtocolOptions(
+  protocols: readonly CustomChannelProtocol[],
+  t: TFunction,
+): GroupedProtocolOption[] {
+  return groupCustomChannelProtocols(protocols).map((group) => ({
+    label: endpointProtocolGroupLabel(t, group.id),
+    options: group.protocols.map((protocol) => ({
+      value: protocol,
+      label: endpointProtocolLabel(t, protocol),
+    })),
+  }));
+}
+
+function endpointPresetLabel(t: TFunction, presetId: CustomChannelEndpointPresetId): string {
+  switch (presetId) {
+    case 'openai-multimodal':
+      return t('plugins.accounts.custom.endpointsModal.preset.openaiMultimodal');
+    case 'openai-rag':
+      return t('plugins.accounts.custom.endpointsModal.preset.openaiRag');
+    case 'jina-suite':
+      return t('plugins.accounts.custom.endpointsModal.preset.jinaSuite');
+    case 'jev-decision':
+      return t('plugins.accounts.custom.endpointsModal.preset.jevDecision');
+    case 'seedance-video':
+      return t('plugins.accounts.custom.endpointsModal.preset.seedanceVideo');
+    default:
+      return presetId;
+  }
 }
 
 interface BlockedEndpointRemoval {
@@ -72,6 +124,8 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
   const [addBaseUrl, setAddBaseUrl] = React.useState('');
   const [addPath, setAddPath] = React.useState('');
   const [addError, setAddError] = React.useState<string | null>(null);
+  const [editingEndpointProtocol, setEditingEndpointProtocol] =
+    React.useState<CustomChannelProtocol | null>(null);
   const [modelDraft, setModelDraft] = React.useState('');
   const [protocolDraft, setProtocolDraft] = React.useState<CustomChannelProtocol[]>([]);
   const [editingModel, setEditingModel] = React.useState<string | null>(null);
@@ -100,6 +154,7 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
     setAddBaseUrl('');
     setAddPath('');
     setAddError(null);
+    setEditingEndpointProtocol(null);
     setModelDraft('');
     setProtocolDraft([]);
     setEditingModel(null);
@@ -128,16 +183,17 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
 
   const availableAddProtocols = React.useMemo(
     () => CUSTOM_CHANNEL_PROTOCOLS.filter(
-      (protocol) => !endpoints.some((endpoint) => endpoint.protocol === protocol),
+      (protocol) => protocol === editingEndpointProtocol
+        || !endpoints.some((endpoint) => endpoint.protocol === protocol),
     ),
-    [endpoints],
+    [editingEndpointProtocol, endpoints],
   );
 
   const orderedDetectionResults = React.useMemo(() => {
     if (!detectionResults) {
       return null;
     }
-    return CUSTOM_CHANNEL_PROTOCOLS
+    return CUSTOM_CHANNEL_CHAT_PROTOCOLS
       .map((protocol) => detectionResults.find((entry) => entry.protocol === protocol))
       .filter((entry): entry is DetectedCustomChannelEndpoint => Boolean(entry));
   }, [detectionResults]);
@@ -147,13 +203,49 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
     [channel?.models],
   );
 
-  const protocolOptions = React.useMemo(
-    () => effectiveProtocols.map((protocol) => ({
-      value: protocol,
-      label: endpointProtocolLabel(t, protocol),
-    })),
+  const modelProtocolOptions = React.useMemo(
+    () => buildGroupedProtocolOptions(effectiveProtocols, t),
     [effectiveProtocols, t],
   );
+
+  const addProtocolOptions = React.useMemo(
+    () => buildGroupedProtocolOptions(availableAddProtocols, t),
+    [availableAddProtocols, t],
+  );
+
+  const quickAddMenuItems = React.useMemo<MenuProps['items']>(() => {
+    const configured = new Set(endpoints.map((endpoint) => endpoint.protocol));
+    return CUSTOM_CHANNEL_ENDPOINT_PRESETS.map((preset) => {
+      const missingCount = preset.protocols.filter(
+        (protocol) => !configured.has(protocol),
+      ).length;
+      return {
+        key: preset.id,
+        disabled: saving || missingCount === 0,
+        label: (
+          <span className={styles.presetMenuItem}>
+            <span>{endpointPresetLabel(t, preset.id)}</span>
+            <span className={styles.presetMenuItemMeta}>
+              {missingCount > 0
+                ? t('plugins.accounts.custom.endpointsModal.presetMissingCount', {
+                  count: missingCount,
+                })
+                : t('plugins.accounts.custom.endpointsModal.presetAllConfigured')}
+            </span>
+          </span>
+        ),
+      };
+    });
+  }, [endpoints, saving, t]);
+
+  const pathPlaceholder = addProtocol
+    ? t('plugins.accounts.custom.endpointsModal.addPathDefaultPlaceholder', {
+      path: defaultEndpointPathForProtocol(addProtocol),
+    })
+    : t('plugins.accounts.custom.endpointsModal.addPathPlaceholder');
+  const selectedDefaultPath = addProtocol
+    ? defaultEndpointPathForProtocol(addProtocol)
+    : '';
 
   const trimmedModelDraft = modelDraft.trim();
   const duplicateModelHint = trimmedModelDraft
@@ -236,6 +328,7 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
     setAddBaseUrl('');
     setAddPath('');
     setAddError(null);
+    setEditingEndpointProtocol(null);
   };
 
   const resetModelEditor = () => {
@@ -245,30 +338,63 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
     setModelError(null);
   };
 
-  const handleAddEndpoint = () => {
+  const handleSubmitEndpoint = () => {
     if (!addProtocol) {
       setAddError(t('plugins.accounts.custom.endpointsModal.endpointProtocolRequired'));
       return;
     }
-    const issue = validateCustomChannelEndpointOverride(endpoints, {
-      protocol: addProtocol,
-      baseUrl: addBaseUrl,
-      path: addPath,
-    });
+    const issue = validateCustomChannelEndpointOverride(
+      endpoints,
+      {
+        protocol: addProtocol,
+        baseUrl: addBaseUrl,
+        path: addPath,
+      },
+      editingEndpointProtocol,
+    );
     if (issue) {
       setAddError(endpointIssueLabel(issue, addProtocol));
       return;
     }
-    setEndpoints((current) => [
-      ...current,
-      {
-        protocol: addProtocol,
-        baseUrl: addBaseUrl.trim(),
-        path: addPath.trim(),
-      },
-    ]);
+    const nextEndpoint: CustomChannelEndpointOverride = {
+      protocol: addProtocol,
+      baseUrl: addBaseUrl.trim(),
+      path: addPath.trim(),
+    };
+    if (editingEndpointProtocol) {
+      setEndpoints((current) => current.map((endpoint) => (
+        endpoint.protocol === editingEndpointProtocol ? nextEndpoint : endpoint
+      )));
+    } else {
+      setEndpoints((current) => [...current, nextEndpoint]);
+    }
     resetEndpointDraft();
     setBlockedRemoval(null);
+  };
+
+  const handleStartEditEndpoint = (endpoint: CustomChannelEndpointOverride) => {
+    setEditingEndpointProtocol(endpoint.protocol);
+    setAddProtocol(endpoint.protocol);
+    setAddBaseUrl(endpoint.baseUrl);
+    setAddPath(endpoint.path);
+    setAddError(null);
+    setBlockedRemoval(null);
+  };
+
+  const handleApplyEndpointPreset = (preset: CustomChannelEndpointPreset) => {
+    const configured = new Set(endpoints.map((endpoint) => endpoint.protocol));
+    const missingCount = preset.protocols.filter(
+      (protocol) => !configured.has(protocol),
+    ).length;
+    if (missingCount === 0) {
+      return;
+    }
+    setEndpoints((current) => applyEndpointPreset(current, preset.protocols));
+    setBlockedRemoval(null);
+    setAddError(null);
+    message.success(t('plugins.accounts.custom.endpointsModal.presetAdded', {
+      count: missingCount,
+    }));
   };
 
   const handleRemoveEndpoint = (endpoint: CustomChannelEndpointOverride) => {
@@ -287,6 +413,9 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
     setEndpoints((current) => current.filter(
       (entry) => entry.protocol !== endpoint.protocol,
     ));
+    if (editingEndpointProtocol === endpoint.protocol) {
+      resetEndpointDraft();
+    }
     setBlockedRemoval(null);
     setAddError(null);
   };
@@ -480,6 +609,32 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                   </p>
                 </div>
                 <div className={styles.sectionHeaderActions}>
+                  <Dropdown
+                    trigger={['click']}
+                    placement="bottomRight"
+                    menu={{
+                      items: quickAddMenuItems,
+                      onClick: ({ key }) => {
+                        const preset = CUSTOM_CHANNEL_ENDPOINT_PRESETS.find(
+                          (entry) => entry.id === key,
+                        );
+                        if (preset) {
+                          handleApplyEndpointPreset(preset);
+                        }
+                      },
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className={styles.toolButton}
+                      title={t('plugins.accounts.custom.endpointsModal.quickAddHint')}
+                      disabled={saving}
+                    >
+                      <ListPlus size={14} aria-hidden="true" />
+                      <span>{t('plugins.accounts.custom.endpointsModal.quickAdd')}</span>
+                      <ChevronDown size={13} aria-hidden="true" />
+                    </button>
+                  </Dropdown>
                   <button
                     type="button"
                     className={styles.toolButton}
@@ -533,13 +688,25 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                   {endpoints.map((endpoint) => {
                     const baseUrl = endpoint.baseUrl.trim();
                     const path = endpoint.path.trim();
+                    const isEditing = editingEndpointProtocol === endpoint.protocol;
+                    const protocolLabel = endpointProtocolLabel(t, endpoint.protocol);
                     return (
-                      <div key={endpoint.protocol} className={styles.endpointRow}>
+                      <div
+                        key={endpoint.protocol}
+                        className={`${styles.endpointRow} ${
+                          isEditing ? styles.endpointRowEditing : ''
+                        }`}
+                      >
                         <span className={styles.endpointIdentity}>
                           <EndpointProtocolBadge protocol={endpoint.protocol} />
                           <span className={styles.endpointProtocolName}>
-                            {endpointProtocolLabel(t, endpoint.protocol)}
+                            {protocolLabel}
                           </span>
+                          {isEditing ? (
+                            <span className={styles.editingTag}>
+                              {t('plugins.accounts.custom.endpointsModal.editingTag')}
+                            </span>
+                          ) : null}
                         </span>
                         <span className={styles.endpointValues}>
                           <span className={styles.endpointValueLine}>
@@ -571,8 +738,26 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                         </span>
                         <span className={styles.endpointRowActions}>
                           <Tooltip
+                            title={t('plugins.accounts.custom.endpointsModal.editEndpoint', {
+                              protocol: protocolLabel,
+                            })}
+                          >
+                            <button
+                              type="button"
+                              className={styles.rowIconButton}
+                              aria-label={t(
+                                'plugins.accounts.custom.endpointsModal.editEndpoint',
+                                { protocol: protocolLabel },
+                              )}
+                              disabled={saving}
+                              onClick={() => handleStartEditEndpoint(endpoint)}
+                            >
+                              <Pencil size={14} aria-hidden="true" />
+                            </button>
+                          </Tooltip>
+                          <Tooltip
                             title={t('plugins.accounts.custom.endpointsModal.removeEndpoint', {
-                              protocol: endpointProtocolLabel(t, endpoint.protocol),
+                              protocol: protocolLabel,
                             })}
                           >
                             <button
@@ -580,7 +765,7 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                               className={`${styles.rowIconButton} ${styles.rowIconButtonDanger}`}
                               aria-label={t(
                                 'plugins.accounts.custom.endpointsModal.removeEndpoint',
-                                { protocol: endpointProtocolLabel(t, endpoint.protocol) },
+                                { protocol: protocolLabel },
                               )}
                               disabled={saving}
                               onClick={() => handleRemoveEndpoint(endpoint)}
@@ -618,15 +803,16 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                     setAddProtocol(value);
                     setAddError(null);
                   }}
-                  options={availableAddProtocols.map((protocol) => ({
-                    value: protocol,
-                    label: endpointProtocolLabel(t, protocol),
-                  }))}
+                  options={addProtocolOptions}
                   placeholder={t('plugins.accounts.custom.endpointsModal.addProtocolPlaceholder')}
                   aria-label={t('plugins.accounts.custom.endpointsModal.addProtocol')}
                   className={styles.endpointProtocolSelect}
                   popupMatchSelectWidth={false}
-                  disabled={availableAddProtocols.length === 0 || saving}
+                  disabled={
+                    saving
+                    || Boolean(editingEndpointProtocol)
+                    || availableAddProtocols.length === 0
+                  }
                 />
                 <Input
                   value={addBaseUrl}
@@ -634,7 +820,7 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                     setAddBaseUrl(event.target.value);
                     setAddError(null);
                   }}
-                  onPressEnter={handleAddEndpoint}
+                  onPressEnter={handleSubmitEndpoint}
                   placeholder={t('plugins.accounts.custom.endpointsModal.addBaseUrlPlaceholder')}
                   aria-label={t('plugins.accounts.custom.endpointsModal.addBaseUrlPlaceholder')}
                   className={styles.endpointUrlInput}
@@ -646,8 +832,8 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                     setAddPath(event.target.value);
                     setAddError(null);
                   }}
-                  onPressEnter={handleAddEndpoint}
-                  placeholder={t('plugins.accounts.custom.endpointsModal.addPathPlaceholder')}
+                  onPressEnter={handleSubmitEndpoint}
+                  placeholder={pathPlaceholder}
                   aria-label={t('plugins.accounts.custom.endpointsModal.addPathPlaceholder')}
                   className={styles.endpointPathInput}
                   disabled={saving}
@@ -658,14 +844,41 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                   disabled={
                     saving
                     || !addProtocol
-                    || availableAddProtocols.length === 0
+                    || (!editingEndpointProtocol && availableAddProtocols.length === 0)
                   }
-                  onClick={handleAddEndpoint}
+                  onClick={handleSubmitEndpoint}
                 >
-                  <Plus size={13} aria-hidden="true" />
-                  <span>{t('plugins.accounts.custom.endpointsModal.add')}</span>
+                  {editingEndpointProtocol ? (
+                    <Check size={13} aria-hidden="true" />
+                  ) : (
+                    <Plus size={13} aria-hidden="true" />
+                  )}
+                  <span>
+                    {editingEndpointProtocol
+                      ? t('plugins.accounts.custom.endpointsModal.saveEndpointEdit')
+                      : t('plugins.accounts.custom.endpointsModal.add')}
+                  </span>
                 </button>
+                {editingEndpointProtocol ? (
+                  <button
+                    type="button"
+                    className={styles.smallButton}
+                    disabled={saving}
+                    onClick={resetEndpointDraft}
+                  >
+                    <X size={13} aria-hidden="true" />
+                    <span>{t('plugins.accounts.custom.endpointsModal.cancelEdit')}</span>
+                  </button>
+                ) : null}
               </div>
+
+              {selectedDefaultPath.includes('{model}') ? (
+                <span className={styles.endpointPathHint}>
+                  {t('plugins.accounts.custom.endpointsModal.pathModelHint', {
+                    placeholder: '{model}',
+                  })}
+                </span>
+              ) : null}
 
               {addError ? <InlineNotice type="error" title={addError} /> : null}
             </div>
@@ -702,7 +915,7 @@ const CustomChannelEndpointsModal: React.FC<CustomChannelEndpointsModalProps> = 
                     setProtocolDraft(values);
                     setModelError(null);
                   }}
-                  options={protocolOptions}
+                  options={modelProtocolOptions}
                   placeholder={t('plugins.accounts.custom.endpointsModal.modelProtocolsPlaceholder')}
                   aria-label={t('plugins.accounts.custom.endpointsModal.modelProtocolsPlaceholder')}
                   className={styles.modelProtocolSelect}

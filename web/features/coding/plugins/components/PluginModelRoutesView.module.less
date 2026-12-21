@@ -621,13 +621,34 @@
   align-items: center;
 }
 
+.nameCell {
+  gap: 6px;
+}
+
 .modelName {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   color: var(--pl-text-primary);
   font-size: 12.5px;
   font-weight: 600;
   line-height: 1.4;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelTypeTag {
+  display: inline-flex;
+  min-height: 18px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  line-height: 16px;
   white-space: nowrap;
 }
 
@@ -772,7 +793,7 @@
 /* Once the minimum 96px search box no longer fits beside the summary and
    action cluster, let the filter bar wrap instead of overflowing. The sidebar
    auto-collapses at 860px, so the expanded range needs its own bound. */
-@media (max-width: 790px), (min-width: 861px) and (max-width: 940px) {
+@media (max-width: 790px), (min-width: 861px) and (max-width: 1040px) {
   .filterBar {
     flex-wrap: wrap;
   }

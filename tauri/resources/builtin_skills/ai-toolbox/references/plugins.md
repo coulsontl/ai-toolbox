@@ -103,7 +103,9 @@ http://127.0.0.1:<gateway_port>/plugin/<provider_id>/v1
 
 网关会自动做跨协议转换，并使用该 Provider 账号的凭据与多账号轮询。
 
-声明 `page.service` 的页面插件还可以使用 Magpie 兼容根路由（`/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/magpie/quotas`、`/v1/magpie/route`），详见 §5.10。该面只聚合插件渠道与自定义渠道，鉴权与远端访问规则与 `/plugin/*` 一致。
+除对话协议外，**非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口**：`/plugin/<provider_id>` 提供非对话能力路由（共享路径：`/v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`，以及 Jina `/jina/v1/embeddings`、`/jina/v1/rerank`、Typesafe `/typesafe/v1/systemone`、Gemini `/v1beta/models/{model}:embedContent|batchEmbedContents`、豆包 Seedance `/doubao/v3/contents/generations/tasks`），`/plugin/model-router` 则按模型路由 target 分发同一批能力。它们不进入聊天转换器：创建/动作类端点只接受 `POST`，视频任务单条路径（`/v1/videos/{id}`、`/doubao/v3/contents/generations/tasks/{id}`）只接受 `GET`/`DELETE`，其它方法返回 405。自定义渠道按能力端点解析协议，支持 OpenAI Video ↔ Seedance 双向适配与视频任务归属校验（任务记录存 SQLite `plugin_entity` 的 `video_task` kind，零迁移、7 天惰性清理；非本密钥任务或跨渠道直连返回 404，密钥失去所属渠道权限返回 403）。
+
+根路径 `/v1/*` 是 Magpie `<provider>/<model>` 兼容面（含非对话根路径与 `/v1/videos[/{id}]`，见 §5.10）；单端口部署时反代把 `/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀直通给网关路由使用。声明 `page.service` 的页面插件还可以使用 Magpie 兼容根路由（`/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/magpie/quotas`、`/v1/magpie/route` 以及共享非对话根路径），详见 §5.10。该面只聚合插件渠道与自定义渠道，鉴权与远端访问规则与 `/plugin/*` 一致。
 
 ### 2.5 API 密钥（网关鉴权）
 
@@ -114,7 +116,7 @@ http://127.0.0.1:<gateway_port>/plugin/<provider_id>/v1
 - **非本机访问默认关闭**：网关只监听 `127.0.0.1`。打开「允许非本机访问」后监听切到 `0.0.0.0`（运行中的网关会热重启），关闭后切回回环。该开关**强绑定密钥验证**：验证关闭时不能打开（服务端在授权前拒绝）；反过来关闭验证时，后端会自动关闭非本机访问并把监听切回 `127.0.0.1`，避免开放无鉴权的 `/plugin/*` 模型列表与推理路由。
 - **来源 IP 白名单分两层**：全局白名单作用于所有远程连接，单条密钥还可以有自己的 `allowedIps`；任一层为空表示不额外限制，**回环连接始终豁免**，白名单配置错误不会把本机锁在外面。非本机来源不在全局白名单或该密钥白名单内，返回 403 `api_key_ip_forbidden`。IP 支持单个地址与 CIDR，主机位会规范化为网络地址，非法值在授权前 400。
 - **非本机路由隔离**：即使监听 `0.0.0.0`，非本机来源也只能访问 `/plugin/*` 路由（模型列表、推理与探活端点），且必须先开启密钥验证；验证关闭时返回 403 `remote_auth_required`。普通 provider 路由、WebSocket 升级等仍返回 403 `remote_route_forbidden`；`GET /health` 对任何来源都返回 200；插件工具 MCP 端点（`/mcp/plugins`、`/mcp/magpie/tools`）只接受回环连接，非本机来源返回 403 `loopback_only`。`/plugin/<provider>` 的 `GET`/`HEAD` 探活端点不校验密钥，但仍受全局 IP 白名单限制。控制面（`127.0.0.1` 的 Control API）不随网关监听地址变化。
-- `allowedChannelIds` 限定密钥可调用的渠道；省略或空列表表示全部渠道。直连 `/plugin/<provider>/...` 的模型列表与推理路由（`GET`/`HEAD` 探活端点除外）调用未授权渠道返回 403 `api_key_channel_forbidden`。内置模型路由（`/plugin/model-router`）同样按密钥过滤 target：当路由存在满足请求条件的启用 target、但最终没有可调用 target（例如全部 target 都被密钥的渠道限制排除）时返回 403 `api_key_channel_forbidden`；路由没有满足请求条件的 target 时返回 503 `model_router_no_matching_targets`，完全没有启用的 target 时返回 502 `model_router_targets_unavailable`。`GET /plugin/model-router/v1/models` 也只返回至少有一个启用且渠道可用的 target 在允许渠道内的路由。
+- `allowedChannelIds` 限定密钥可调用的渠道；省略或空列表表示全部渠道。直连 `/plugin/<provider>/...` 的模型列表与推理路由（`GET`/`HEAD` 探活端点除外）调用未授权渠道返回 403 `api_key_channel_forbidden`。视频任务单条路径（`/v1/videos/{id}`、`/doubao/v3/contents/generations/tasks/{id}`）按创建任务的 API Key id 与所属渠道校验归属：其它密钥访问返回 404 `video_task_not_found`（不暴露任务是否存在），密钥仍归属该任务但已失去所属渠道权限时返回 403 `api_key_channel_forbidden`，单渠道直连访问其它渠道任务返回 404。内置模型路由（`/plugin/model-router`）同样按密钥过滤 target：当路由存在满足请求条件的启用 target、但最终没有可调用 target（例如全部 target 都被密钥的渠道限制排除）时返回 403 `api_key_channel_forbidden`；路由没有满足请求条件的 target 时返回 503 `model_router_no_matching_targets`，完全没有启用的 target 时返回 502 `model_router_targets_unavailable`。`GET /plugin/model-router/v1/models` 也只返回至少有一个启用且渠道可用的 target 在允许渠道内的路由。
 - 每条密钥统计请求数、成功数、输入/输出/缓存读/缓存写 token 与费用，支持今日/近 7 天/近 30 天/全部窗口，并按模型与渠道拆分。数据来自网关请求明细与每日汇总，删除密钥不会删除历史用量。
 - 「添加到 CLI」的 `link-cli` body 可选 `apiKeyId`：选择一条已启用的密钥后，直连型 CLI 配置会写入该密钥的真实值；省略时沿用历史 `PLUGIN_API_KEY` 占位符。网关接管型与动态 `agent:<id>` CLI 不会把该密钥写入配置，但只要显式传入 `apiKeyId`，后端都会先校验密钥存在且已启用。验证开启时，桌面端只列出允许该渠道的已启用密钥（模型路由虚拟渠道除外）；直接用 `--json-body` 传 `apiKeyId` 时后端只校验密钥已启用、不校验渠道覆盖，因此不覆盖该渠道的密钥会在实际调用时 403 `api_key_channel_forbidden`。
 - 对应 CLI 为 `aitoolbox plugin api-keys list|get|auth|network|create|update|enable|disable|rotate|delete|usage`：`network` 用 `--allow-remote true|false`、`--allow-ip <IP_OR_CIDR>`（可重复）与 `--clear-ips` 管理非本机访问和全局白名单；`create` / `update` 的 `--allow-ip` 管理单密钥白名单，`update` 的 `--clear-ips` 清空。验证开关、非本机访问/白名单、创建、更新、启停是 L1，轮换与删除是 L2。
@@ -877,13 +879,15 @@ Magpie 兼容根路由只服务**插件渠道与自定义渠道**，6 个原生 
 | `GET/HEAD /v1/magpie/quotas` | 本地启用账号列表，条目 `{ provider, user, alias, kind: "subscription" }`；只读 `plugin-auth.json` + 账号元数据，不刷新上游、不启动 Bun。 |
 | `GET/HEAD /v1/magpie/route?session=<id>` | 查询最近一次带 `X-Magpie-Session` 的推理走了哪个 `provider` / `model` / `account`；进程内最多 256 条，不持久化。缺失 `session` 返回 400 `invalid_session`，未命中返回 404 `route_not_found`。 |
 
+根面还接受与 `/plugin/<provider>/` 共享的非对话端点（`POST /v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`）：JSON body 或 multipart 的 `model` 必须写成 `<provider>/<model>`，只接受 `POST`（非 POST 返回 405）。视频任务单条路径 `/v1/videos/{id}` 也支持根面 `GET`/`DELETE`：按创建任务的 API Key 归属与 `allowed_channel_ids` 校验，并按任务记录里的渠道转发与转换响应；非 `GET`/`DELETE` 返回 405，跨 API Key 返回 404 `video_task_not_found`，密钥失去所属渠道权限返回 403 `api_key_channel_forbidden`。
+
 推理请求的行为：
 
 - 模型名在第一个 `/` 拆分，模型 id 可以继续包含 `/`；缺失、任一侧为空、使用 `group` 或 `model-router`（大小写不敏感）返回 400 `invalid_model`。
 - `X-Magpie-Account` 指定该 provider 的启用账号：依次按账号 key、`user`、`email`、`display_name` 精确匹配，再做一次大小写不敏感匹配。provider 有账号列表但未命中时返回 404 `account_not_found`，**绝不静默换到其他账号**；provider 没有本地账号（无密钥渠道、自定义渠道、插件运行时缺失）时该头被忽略，禁用账号不参与匹配。
 - 响应回显 `X-Magpie-Provider` 与 `X-Magpie-Model: <provider>/<model>`；后者必须是请求的复合模型，而不是供应商映射后的 `upstream_model_id`。页面插件会用它和 `/v1/magpie/route` 校验路由一致性。
 - 请求体改写为供应商模型 id 后复用 `/plugin/<provider>` 的完整链路：API 密钥、渠道白名单、协议转换、账号策略（钉选账号固定 `Single`，不轮换）、请求日志与用量统计。`x-magpie-account` / `x-magpie-session` / `x-ai-toolbox-host-token` 均不会转发给外部上游；其中 `x-magpie-account` 与 `x-ai-toolbox-host-token` 也不会进入插件宿主看到的请求头（`x-magpie-session` 仍留给插件宿主提取 session，绝不外泄给供应商）。
-- 鉴权与远端规则同 `/plugin/*`：开启插件 API 密钥验证后，**所有**调用（含回环与远端）都必须带有效密钥；非本机来源还必须通过全局 / 单密钥 IP 白名单，否则返回 403（`remote_auth_required` / `api_key_ip_forbidden`）或 401 `invalid_api_key`。唯一例外是 Bun 宿主托管的 `page.service`：仅在本机回环、未携带显式用户密钥、且 `X-AI-Toolbox-Host-Token` 与进程内令牌匹配时免配置放行。显式用户密钥仍按正常密钥校验并受 `allowed_channel_ids` 约束；非本机连接即使带内部令牌也不放行。读取路由只接受 GET/HEAD，推理只接受 POST，其它方法 405。
+- 鉴权与远端规则同 `/plugin/*`：开启插件 API 密钥验证后，**所有**调用（含回环与远端）都必须带有效密钥；非本机来源还必须通过全局 / 单密钥 IP 白名单，否则返回 403（`remote_auth_required` / `api_key_ip_forbidden`）或 401 `invalid_api_key`。唯一例外是 Bun 宿主托管的 `page.service`：仅在本机回环、未携带显式用户密钥、且 `X-AI-Toolbox-Host-Token` 与进程内令牌匹配时免配置放行。显式用户密钥仍按正常密钥校验并受 `allowed_channel_ids` 约束；非本机连接即使带内部令牌也不放行。读取路由只接受 GET/HEAD，推理与非对话创建只接受 POST，视频任务单条路径 `/v1/videos/{id}` 只接受 GET/DELETE，其它方法 405。
 - 读取路由（目录、配额、会话路由）不写请求日志 / 统计；根推理按正常请求记录，响应 `route_name` 统一为 `"magpie"`，`app_type` 为对应 CLI key。
 
 ## 6. 插件工具与 MCP

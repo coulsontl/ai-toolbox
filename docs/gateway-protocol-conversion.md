@@ -44,6 +44,8 @@ Proxy Gateway 的协议转换由两层组成：
 
 同协议请求不进入结构转换器。`ConversionRoute` 只有在 `source_protocol != provider.target_protocol` 时才创建；source 与 target 相同则走直通链路，但 runtime 仍可能做模型名改写、`[1M]` 标记剥离、header/auth 注入和 provider 兼容。
 
+非对话能力（Embedding、Rerank、SystemOne、Decisions、图像生成/编辑、视频、语音合成、转写、翻译）不在这四协议矩阵内，也不经过 `transformer/`：它们由 runtime 的独立非对话管线（`runtime/non_chat.rs`，详见 §3.3）处理，转换只发生在 OpenAI 与相应供应商 wire 形态之间，不建立 `ConversionRoute`。
+
 ```mermaid
 flowchart LR
   Client[CLI 请求] --> Route[runtime/routes.rs 匹配 CLI 路由]
@@ -132,6 +134,58 @@ flowchart LR
 - 配置来源：直连 `/plugin/*`（含 `/plugin/model-router`、插件渠道与自定义渠道）使用 `ProxyGatewaySettings::global_app_config()`，不继承借用的 `cli_key` 在 `app_configs` 中的超时/重试覆盖；CLI/Agent 接管仍使用 `effective_app_config(route.cli_key)`。直连单渠道内部多账号（Bun 宿主 401/429 切号）与自定义渠道多 Key（401/429 切 Key）切换仍由 `send_upstream_request` 先行执行，外层单渠道重试循环在其之后。
 - Codex WebSocket 握手路径复用同一套判定；等待必须用 `tokio::select!` 同时监听 shutdown，不能阻塞停网关。
 - 每次 provider attempt 的 `started_at` / `duration_ms` / `retry_wait_ms` 只写入 JSONL 请求详情（HTTP 的 `duration_ms` 覆盖发送与首块校验），旧详情缺字段时前端直接省略；不修改 SQLite schema。回归测试见 `runtime/model_router_tests.rs`（路由 target 与直连 `/plugin/<channel_id>` 的 502 重试、429 预算/硬配额、借用 `cli_key` 隔离）及 `runtime/upstream.rs` 的 `custom_channel_key_failover_*` 用例。
+
+### 3.3 非对话能力路由（Non-Chat Pipeline）
+
+非对话请求走独立管线 `runtime/non_chat.rs`，不进入聊天协议的 `transformer`、SSE 流包装、隐私还原或会话日志链路。非对话接口以 `/plugin/model-router/...`（按模型路由 target 分发）与 `/plugin/<channel_id>/...` 为主入口；插件直连（`/plugin/<provider_id>/...`）与 Magpie 根路径（`/v1/...` 兼容面，`model` 写 `<provider>/<model>`，含 `/v1/videos[/{id}]`）共用同一套入站解析、能力端点解析、请求适配、上游发送、响应转换与元数据挂载。
+
+**路由表**
+
+| 入口 | 请求类型 | 入站 format | 方法 |
+|---|---|---|---|
+| `/plugin/<id>` 或 Magpie 根 `/v1/embeddings` | Embedding | `openai-embeddings` | POST |
+| `/plugin/<id>/jina/v1/embeddings` | Embedding | `jina-embeddings` | POST |
+| `/plugin/<id>/v1beta/...:embedContent` / `:batchEmbedContents` | Embedding | `gemini-embeddings` | POST |
+| `/plugin/<id>` 或 Magpie 根 `/v1/rerank`、`/plugin/<id>/jina/v1/rerank` | Rerank | `jina-rerank` | POST |
+| `/plugin/<id>` 或 Magpie 根 `/v1/systemone`、`/plugin/<id>/typesafe/v1/systemone` | SystemOne | `typesafe-systemone` | POST |
+| `/plugin/<id>` 或 Magpie 根 `/v1/decisions` | Decisions | `openai-decisions` | POST |
+| `/plugin/<id>` 或 Magpie 根 `/v1/images/generations` | 图像生成 | `openai-image-generation` | POST |
+| `/plugin/<id>` 或 Magpie 根 `/v1/images/edits` | 图像编辑 | `openai-image-edit` | POST |
+| `/plugin/<id>` 或 Magpie 根 `/v1/videos`、`/plugin/<id>/doubao/v3/contents/generations/tasks` | 视频创建 | `openai-video` / `seedance-video` | POST |
+| `/plugin/<id>/v1/videos/{id}`、`/plugin/<id>/doubao/v3/contents/generations/tasks/{id}`、Magpie 根 `/v1/videos/{id}` | 视频任务查询/删除 | 对应入站 format（根面为 OpenAI Video） | GET / DELETE |
+| `/plugin/<id>` 或 Magpie 根 `/v1/audio/speech`、`/transcriptions`、`/translations` | 语音合成/转写/翻译 | `openai-audio-*` | POST |
+
+- 路径匹配源是 `runtime/routes.rs::match_shared_non_chat_path`（插件与 Magpie 根共用）；单端口反代还会把 `/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀直通给网关路由。Magpie 根创建/动作路径只接受 POST，单条视频任务 `/v1/videos/{id}` 只接受 GET/DELETE；插件非对话/推理路径的 `route_plugin_request` 方法门控为：视频单条任务路径（`PluginRoute.video_task_id` 非空）仅允许 GET/DELETE，其余仅允许 POST，否则 405。
+- 视频任务 id 由 `match_video_task_item_path` 解析并校验：percent-decode 后必须非空、不是 `.`、不含 `/`、`\\`、`..`；不合法返回 404/未匹配。Magpie 根 `/v1/videos/{id}` 复用同一校验并把任务 id 挂到 `MagpieCompatRoute.video_task_id`。
+- Magpie 根非对话请求体为 JSON 或 multipart，`model` 字段必须是 `<provider>/<model>`（在第一个 `/` 拆分，模型 id 保留后续 `/`）；改写为供应商模型 id 后合成 `PluginRoute`（`allow_gateway_host_token = true`）交给 `route_plugin_request`，响应 `route_name` 改写为 `"magpie"` 并附加 `X-Magpie-Provider` / `X-Magpie-Model` 响应头（与聊天根推理一致）。
+- Magpie 根 `GET`/`DELETE /v1/videos/{id}` 复用 Magpie 根鉴权（`authorize_magpie_compat_request`）与 `route_video_task_request`：按任务记录里的 `channel_id` / `endpoint_format` 转发给原渠道，完成 OpenAI GET/DELETE 响应转换与删除清理；跨 API Key 返回 404，密钥失去所属渠道权限返回 403，非 GET/DELETE 返回 405。
+
+**端点解析与模型路由**
+
+- 自定义渠道经 `plugins::custom_channels::resolve_custom_channel_endpoint_for_request(db, provider_id, requested_model, request_type, Some(inbound_format))` 解析端点：先按模型协议规则收窄候选，优先选择与入站 format 相同的协议端点实现同协议直通，否则取首个具备 `capable_protocols(request_type)` 的端点；能力映射为固定白名单（Embedding → `openai-embeddings` / `jina-embeddings` / `gemini-embeddings`，Rerank → `jina-rerank`，SystemOne → `typesafe-systemone`，Decisions → `openai-decisions`，ImageGeneration → `openai-image-generation`，ImageEdit → `openai-image-edit`，Video → `openai-video` / `seedance-video`，Audio* 各对应单一协议）。无能力端点返回 `NotCapable`：插件直连映射为 501 `unsupported_endpoint`，模型路由记 skipped attempt 并 failover。
+- `/plugin/model-router` 的 8 种模型路由类型（`chat` / `embedding` / `rerank` / `image` / `video` / `audio` / `systemone` / `decisions`，别名 `system_one` / `image_generation` / `video_generation` 归一）中，非 `chat` 类型由 `forward_non_chat_model_router` 处理：按 target 复用同一端点解析、API Key 渠道权限过滤、优先级/权重选路与失败 failover，全部 target 无能力时返回 501 `unsupported_endpoint`。
+
+**请求/响应适配与 multipart**
+
+- 同协议直通保留原 JSON 字段，仅改写 `model` 并应用渠道的 `headerOverrides` / 代理 / 多 Key 轮换；multipart 同协议直通使用 `runtime/multipart.rs::rewrite_multipart_text_field` 字节级无损改写文本字段，不解码、不重编码二进制 part。
+- 图像编辑、音频转写/翻译等 OpenAI multipart 请求解析文本字段与文件 part（`MultipartPart` 携带 `name` / `filename` / `content_type` / byte range）。OpenAI Video → 豆包 Seedance Video（`build_video_upstream_body`）：
+  - OpenAI `prompt` 或 JSON/multipart 中的文本 content → Seedance `content: [{ type: "text", text }]`，参考图 URL / data URL（multipart 文件转 `data:<media>;base64,...`，缺 content-type 按魔数识别）追加 `image_url` item（`role: "first_frame"`）。
+  - `seconds` / `duration` → 整数 `duration`；透传 `ratio`、`resolution`、`frames`、`seed`、`generate_audio`、`camera_fixed`、`watermark`、`draft`、`service_tier`、`execution_expires_after`；未显式给 `ratio` / `resolution` 但有 `size` 时按映射表转换（`1280x720`→16:9+720p、`720x1280`→9:16+720p、`1920x1080`→16:9+1080p、`1080x1920`→9:16+1080p、`1024x1024` / `720x720`→1:1+720p、`1080x1080`→1:1+1080p、`640x480`→4:3+480p、`480x640`→3:4+480p）。
+  - Seedance 创建响应 `{id}` → OpenAI `{id, object: "video", model, status: "queued", created_at}`。
+- 豆包 Seedance → OpenAI：`content[]` 中文本 item 用 `\n` 拼接为 `prompt`，首个 `image_url` 回填参考图字段，`duration` → 秒数，`ratio` + `resolution` 反查 `size`；OpenAI 响应的 `id` 直接作为 Seedance 创建响应 `{id}`。Seedance 入站仅接受 JSON，并校验 `model` 与非空 `content` 数组；OpenAI 入站支持 JSON 与 multipart。
+- 视频任务 GET 跨协议互转状态、`video_url` 与 `usage`：OpenAI `queued` / `in_progress` / `completed` / `failed` ↔ Seedance `queued` / `running` / `succeeded` / `failed` / `cancelled`（空或 pending → `queued`，cancelled 保持 `cancelled`）；`usage` 只保留 `completion_tokens` / `total_tokens`。同协议 GET 原样返回上游 JSON（校验可解析）。
+- 视频任务 DELETE 上游 2xx 后删除本地记录：OpenAI 入站返回 200 `{id, object: "video.deleted", deleted: true}`，Seedance 入站返回 204 无正文。
+- 自定义渠道 `baseUrl` / `path`（含 `{model}` 展开与 base URL 版本段去重）在非对话路径继续生效；视频任务单条 URL 使用 `build_video_task_url`：`custom_path` 含 `{id}` 时替换为编码后的上游任务 id，否则末尾追加 `/{id}`；未配置 path 时基于 `default_non_chat_path(Video)` 追加 `/{id}`（并做版本段去重）。
+
+**视频任务持久化与归属**
+
+- 视频创建成功后从上游响应 `id` 写入 `plugin_entity` / `video_task`（`PluginEntityKind::VideoTask`，`as_str = "video_task"`，零 schema 迁移；实现 `runtime/video_tasks.rs`）；字段包括 `task_id`（主键，默认即上游任务 id）、`channel_id`、`endpoint_format`（`openai-video` / `seedance-video`）、`upstream_task_id`、`requested_model`、`upstream_model`、`api_key_id`、`created_at`（RFC3339）。写入口只接受 HTTP 2xx 响应（4xx/5xx 错误体即使带顶层 `id` 也不记录幽灵任务）；每次写入顺带惰性清理 `created_at` 超过 7 天的记录；任务状态不缓存，始终向原渠道上游查询。
+- `GET` / `DELETE` 单条任务由 `route_video_task_request` 前置分派：记录不存在 → 404 `video_task_not_found`；携带 `AuthenticatedApiKey` 时先要求 `task.api_key_id == Some(key.id)`（不匹配同样 404），再校验 key 仍允许访问 `task.channel_id`（否则 403 `api_key_channel_forbidden`）；非 `model-router` 的单渠道直连要求 `task.channel_id == provider_id`（否则 404）。查询/删除按记录中的 `channel_id` + `endpoint_format` 解析原渠道视频端点，并复用 `send_non_chat_upstream_request` 的多 Key 轮换（401/429 冷却）、代理、`header_overrides` 与防回环校验。
+
+**二进制流终态与观测脱敏**
+
+- `runtime/http_io.rs` 的 `normalized_media_type` / `response_is_binary` 识别音频、图片、视频等二进制响应：二进制流跳过 SSE/文本解析、首 token 探针与 body snapshot；非 SSE 流的终态由 `classify_non_sse_stream_outcome` 依据写入结果、idle 超时与上游流错误判定。
+- `runtime/observability.rs` 对 `multipart/form-data` 请求体只写 `[multipart body omitted: content_type=..., bytes=...]`，对二进制响应体只写 `[binary body omitted: content_type=..., bytes=...]`（未知类型写 `content_type=unknown`）；二进制原字节与 multipart 原文不得进入请求详情或日志。
 
 ## 4. Provider target protocol
 
@@ -641,6 +695,8 @@ SQLite v17 只新增可空 `reasoning_effort`，列表和 SQLite 摘要详情回
 
 - 选择顺序：启用的模型协议规则先把候选端点收窄到声明的协议（规则内顺序即优先级）→ 入站协议与候选端点精确匹配时同协议直通（`ConversionRoute=None`）→ 否则回退候选第一项或主协议端点，再进入既有转换矩阵。
 - `custom_path` 替换该协议的主推理路径，`{model}` 展开为实际上游模型 id；Anthropic `/v1/messages/count_tokens`、OpenAI Responses `/v1/responses/compact` 等子动作后缀会追加保留（已含则不重复），Gemini 的 `:generateContent` / `:streamGenerateContent` / `:countTokens` / `:embedContent` / `:batchEmbedContents` 会替换为本次请求 action，不含 action 的 vendor path 原样使用；custom path 自带的 `?query` 与请求 query 合并，`build_target_url` 的版本段去重继续生效。
+- 非对话端点（§3.3）在无 `custom_path` 时使用 `default_non_chat_path(format, request_type, upstream_model, gemini_batch)`：OpenAI/Jina embeddings `/v1/embeddings`、Gemini embeddings `/v1beta/models/{model}:embedContent`（批量 `:batchEmbedContents`，模型段做 path 编码）、Jina rerank `/v1/rerank`、Typesafe systemone `/v1/systemone`、OpenAI decisions `/v1/decisions`、图像 `/v1/images/generations` / `/v1/images/edits`、OpenAI video `/v1/videos`、Seedance video `/api/v3/contents/generations/tasks`、音频 `/v1/audio/{speech,transcriptions,translations}`；base URL 末段是 `v<数字>` 版本段时同样剥离默认路径的前导版本段（`apply_base_version_dedupe`；对 `/api/v<数字>/...` 形式剥离整个 `/api/v<数字>` 前缀，因此 base 已含 `/api/v3` 或 `/v3` 时得到 `.../api/v3/contents/generations/tasks` 或 `.../v3/contents/generations/tasks`），并合并 `custom_path` / 请求 query。
+- 视频任务单条查询/删除（`build_video_task_url`）：沿用同一渠道对应视频端点的 `baseUrl` / `path`；`custom_path` 含 `{id}` 时把占位符替换为 percent-encode 的上游任务 id，否则在 path 末尾追加 `/{encoded_id}`；未配置 `custom_path` 时用 `default_non_chat_path(Video)` 经同样的版本段去重后追加 `/{encoded_id}`（默认得到 `/v1/videos/{id}` 或 `/api/v3/contents/generations/tasks/{id}`，base 已含版本段时自动去掉重复的版本前缀）。
 - 探测、模型拉取与连通性测试的鉴权与网关一致：Anthropic 使用 `x-api-key`（不发送 Bearer），Gemini 使用 `x-goog-api-key`（URL `?key=` 可保留），`openai-chat` / `openai-responses` 使用 Bearer；`headerOverrides` 最后应用。
 - `plugins_detect_custom_channel_endpoints` 是只读探测（并发四种协议、不写数据库）；Control API 的 `POST /v1/plugins/custom-channels/:id/detect-endpoints` 只接受存量渠道和可选 `model`，不接受 `baseUrl` / `apiKey`，避免凭据被用于调用方指定的 URL。
 
@@ -1166,7 +1222,11 @@ single/failover 接管写入的 `supports_websockets` 描述本机网关能力�
 | `tauri/src/plugins/model_router.rs` | 模型路由记录、策略校验、sticky/priority/负载均衡选择与进程内路由状态（§3.1） |
 | `tauri/src/coding/proxy_gateway/runtime/model_router_tests.rs` | 模型路由 gateway HTTP 回归：目录列表、404、sticky、failover、接管 |
 | `tauri/src/coding/proxy_gateway/runtime/websocket.rs` | Codex 同协议 WS 握手/回退、一对一 relay、逐轮生命周期与现有 observability 对接 |
-| `tauri/src/coding/proxy_gateway/runtime/routes.rs` | CLI 路由匹配、forwarded path、基础 URL 拼接 |
+| `tauri/src/coding/proxy_gateway/runtime/routes.rs` | CLI 路由匹配、forwarded path、基础 URL 拼接；非对话共享路径（`match_shared_non_chat_path`）与视频任务单条路径（`match_video_task_item_path`） |
+| `tauri/src/coding/proxy_gateway/runtime/non_chat.rs` | 非对话网关管线：入站解析/校验、能力端点解析、OpenAI↔Jina/Gemini/Seedance 请求与响应适配、统一上游发送（多 Key 轮换/代理/header overrides）、视频任务 GET/DELETE 分派（§3.3） |
+| `tauri/src/coding/proxy_gateway/runtime/non_chat_tests.rs` | 非对话管线 HTTP mock 回归：同协议/跨协议闭环、multipart、视频任务归属、model-router failover、自定义 path、7 天清理 |
+| `tauri/src/coding/proxy_gateway/runtime/multipart.rs` | multipart/form-data 字节级无损解析与文本字段改写（不做 UTF-8 重编码，保留文件 part 的 filename/content_type/byte range） |
+| `tauri/src/coding/proxy_gateway/runtime/video_tasks.rs` | `plugin_entity` / `video_task` 记录读写与 7 天惰性清理 |
 | `tauri/src/coding/proxy_gateway/runtime/providers.rs` | provider 读取、target protocol、auth strategy、model mapping |
 | `tauri/src/coding/proxy_gateway/runtime/middleware.rs` | request-scoped middleware context 和 middleware 实现 |
 | `tauri/src/plugins/middleware_rt/` | rquickjs 插件中间件运行时：钩子时限/sit-out、Web 全局对象（`builtins.rs`）、大整数保护（`bigint.rs`）、`onProvider`/`onAccount` 契约（§14.8） |

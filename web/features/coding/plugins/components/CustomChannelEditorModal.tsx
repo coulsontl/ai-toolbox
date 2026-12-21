@@ -14,8 +14,12 @@ import {
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import {
   CHANNEL_SCHEDULE_STRATEGIES,
+  CUSTOM_CHANNEL_CHAT_PROTOCOLS,
   CUSTOM_CHANNEL_PRESETS,
+  CUSTOM_CHANNEL_PROTOCOLS,
   customChannelKeyStrategyLabel,
+  defaultEndpointPathForProtocol,
+  groupCustomChannelProtocols,
   normalizeChannelTags,
   normalizeCustomChannelModel,
   parseCustomChannelApiKeys,
@@ -25,6 +29,10 @@ import { formatPluginError } from '../utils/pluginFormatters';
 import ChannelTagsInput from './ChannelTagsInput';
 import ChannelProxySelect from './ChannelProxySelect';
 import CustomChannelModelsWorkspace from './CustomChannelModelsWorkspace';
+import {
+  endpointProtocolGroupLabel,
+  endpointProtocolLabel,
+} from './EndpointProtocolBadges';
 import styles from './CustomChannelModals.module.less';
 
 interface CustomChannelEditorModalProps {
@@ -114,15 +122,18 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
     }
   };
 
-  const protocolOptions = React.useMemo<Array<{
-    value: CustomChannelProtocol;
-    label: string;
-  }>>(() => [
-    { value: 'openai-chat', label: t('plugins.accounts.custom.protocol.openaiChat') },
-    { value: 'openai-responses', label: t('plugins.accounts.custom.protocol.openaiResponses') },
-    { value: 'anthropic', label: t('plugins.accounts.custom.protocol.anthropic') },
-    { value: 'gemini', label: t('plugins.accounts.custom.protocol.gemini') },
-  ], [t]);
+  const protocolOptions = React.useMemo(() => (
+    groupCustomChannelProtocols(CUSTOM_CHANNEL_PROTOCOLS).map((group) => ({
+      label: endpointProtocolGroupLabel(t, group.id),
+      options: group.protocols.map((value) => ({
+        value,
+        label: endpointProtocolLabel(t, value),
+      })),
+    }))
+  ), [t]);
+
+  const protocolDefaultPath = defaultEndpointPathForProtocol(protocol);
+  const isChatProtocol = CUSTOM_CHANNEL_CHAT_PROTOCOLS.includes(protocol);
 
   const keyStrategyOptions = React.useMemo<Array<{
     value: ChannelScheduleStrategy;
@@ -325,17 +336,28 @@ const CustomChannelEditorModal: React.FC<CustomChannelEditorModalProps> = ({
             </div>
           ) : null}
 
-          <div className={`${styles.formFieldRow} ${styles.editorFieldRow}`}>
+          <div className={`${styles.formFieldRow} ${styles.editorFieldRow} ${styles.apiKeyFieldRow}`}>
             <span className={styles.formLabel}>
               {t('plugins.accounts.custom.editor.protocol')}
             </span>
-            <div className={styles.formControl}>
+            <div className={styles.formControlStack}>
               <Select<CustomChannelProtocol>
                 value={protocol}
                 options={protocolOptions}
                 onChange={setProtocol}
                 className={styles.selectWide}
+                popupMatchSelectWidth={false}
               />
+              <span className={styles.sectionHint}>
+                {t('plugins.accounts.custom.editor.protocolDefaultPath', {
+                  path: protocolDefaultPath,
+                })}
+              </span>
+              {!isChatProtocol ? (
+                <span className={styles.sectionHint}>
+                  {t('plugins.accounts.custom.editor.nonChatProtocolHint')}
+                </span>
+              ) : null}
             </div>
           </div>
 

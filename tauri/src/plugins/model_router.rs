@@ -67,7 +67,16 @@ const ROUTE_STICKY_MODES: &[&str] = &[
     "prefer_previous_within_priority",
 ];
 const POLICY_INHERIT: &str = "default";
-const MODEL_ROUTE_TYPES: &[&str] = &["chat", "embedding", "rerank", "image"];
+const MODEL_ROUTE_TYPES: &[&str] = &[
+    "chat",
+    "embedding",
+    "rerank",
+    "image",
+    "video",
+    "audio",
+    "systemone",
+    "decisions",
+];
 const DEFAULT_MODEL_TYPE: &str = "chat";
 const ALLOWED_INPUT_MODALITIES: &[&str] = &["text", "image", "audio", "video", "pdf"];
 const ALLOWED_OUTPUT_MODALITIES: &[&str] = &["text", "image", "audio"];
@@ -490,13 +499,18 @@ fn normalize_model_type(value: &str) -> Result<String, String> {
     let value = if trimmed.is_empty() {
         DEFAULT_MODEL_TYPE
     } else {
-        trimmed.as_str()
+        match trimmed.as_str() {
+            "system_one" => "systemone",
+            "image_generation" => "image",
+            "video_generation" => "video",
+            other => other,
+        }
     };
     if MODEL_ROUTE_TYPES.contains(&value) {
         Ok(value.to_string())
     } else {
         Err(format!(
-            "Invalid model route model type '{value}'; expected chat, embedding, rerank or image"
+            "Invalid model route model type '{value}'; expected chat, embedding, rerank, image, video, audio, systemone or decisions"
         ))
     }
 }
@@ -2272,9 +2286,24 @@ mod tests {
     fn model_type_and_card_values_are_validated_and_cleaned() {
         let db = test_db();
         let mut bad_type = route_input("bad-type", vec![target("a", "m")]);
-        bad_type.model_type = Some("video".to_string());
+        bad_type.model_type = Some("bogus".to_string());
         let error = upsert_model_route(&db, bad_type).expect_err("invalid model type");
         assert!(error.contains("model type"), "{error}");
+
+        for (input_type, expected) in [
+            ("systemone", "systemone"),
+            ("system_one", "systemone"),
+            ("decisions", "decisions"),
+            ("image_generation", "image"),
+            ("video_generation", "video"),
+            ("video", "video"),
+            ("audio", "audio"),
+        ] {
+            let mut input = route_input(&format!("type-{input_type}"), vec![target("a", "m")]);
+            input.model_type = Some(input_type.to_string());
+            let saved = upsert_model_route(&db, input).expect("valid model type");
+            assert_eq!(saved.model_type, expected);
+        }
 
         let mut developer = route_input("bad-developer", vec![target("a", "m")]);
         developer.developer = Some("bad\u{7}vendor".to_string());

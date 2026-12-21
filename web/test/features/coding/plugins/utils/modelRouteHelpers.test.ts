@@ -13,6 +13,7 @@ import {
   buildGlobalPricingUpsert,
   buildModelRouteProviderModelIds,
   buildModelRouteTableGridLayout,
+  collectModelRouteModelTypeOptions,
   collectModelRouteProviderOptions,
   collectModelRouteTagOptions,
   collectPresetModelsForDeveloper,
@@ -48,11 +49,14 @@ import {
   MODEL_ROUTE_CONDITION_FIELD_KEYS,
   MODEL_ROUTE_DAILY_TIME_PATTERN,
   MODEL_ROUTE_HEADER_SUGGESTIONS,
+  MODEL_ROUTE_MODEL_TYPES,
   MODEL_ROUTE_OPTIONAL_COLUMNS,
   MODEL_ROUTE_REASONING_EFFORTS,
   MODEL_ROUTE_REQUEST_FORMATS,
+  modelRouteModelTypeLabel,
   normalizeModelRouteCard,
   normalizeModelRouteColumnVisibility,
+  normalizeModelRouteModelType,
   normalizePricingDraftValue,
   presetModelToRouteFields,
   pricingDraftFromResolved,
@@ -352,6 +356,119 @@ test('filterModelRoutes matches developer, model type and remark', () => {
   assert.deepEqual(search('embedding'), ['route-vector']);
   assert.deepEqual(search('向量模型'), ['route-vector']);
   assert.deepEqual(search('my gateway'), ['route-custom']);
+});
+
+test('MODEL_ROUTE_MODEL_TYPES and labels cover all eight route kinds', () => {
+  assert.deepEqual(
+    [...MODEL_ROUTE_MODEL_TYPES],
+    ['chat', 'embedding', 'rerank', 'image', 'video', 'audio', 'systemone', 'decisions'],
+  );
+  const t = ((key: string) => key) as unknown as TFunction;
+  assert.equal(modelRouteModelTypeLabel('chat', t), 'plugins.routes.modelType.chat');
+  assert.equal(modelRouteModelTypeLabel('embedding', t), 'plugins.routes.modelType.embedding');
+  assert.equal(modelRouteModelTypeLabel('rerank', t), 'plugins.routes.modelType.rerank');
+  assert.equal(modelRouteModelTypeLabel('image', t), 'plugins.routes.modelType.image');
+  assert.equal(modelRouteModelTypeLabel('video', t), 'plugins.routes.modelType.video');
+  assert.equal(modelRouteModelTypeLabel('audio', t), 'plugins.routes.modelType.audio');
+  assert.equal(
+    modelRouteModelTypeLabel('systemone', t),
+    'plugins.routes.modelType.systemone',
+  );
+  assert.equal(
+    modelRouteModelTypeLabel('decisions', t),
+    'plugins.routes.modelType.decisions',
+  );
+  assert.equal(modelRouteModelTypeLabel('custom-kind', t), 'custom-kind');
+  assert.equal(normalizeModelRouteModelType(undefined), 'chat');
+  assert.equal(normalizeModelRouteModelType('  '), 'chat');
+  assert.equal(normalizeModelRouteModelType(' video '), 'video');
+});
+
+test('collectModelRouteModelTypeOptions counts routes and filterModelRoutes filters by type', () => {
+  const routes = [
+    routeFixture({
+      id: 'video-1',
+      modelId: 'video-model',
+      modelType: 'video',
+      providerId: 'p-video',
+      targetModel: 'video-upstream',
+    }),
+    routeFixture({
+      id: 'audio-1',
+      modelId: 'audio-model',
+      modelType: 'audio',
+      providerId: 'p-audio',
+      targetModel: 'audio-upstream',
+    }),
+    routeFixture({
+      id: 'systemone-1',
+      modelId: 'jev-model',
+      modelType: 'systemone',
+      providerId: 'p-jev',
+      targetModel: 'jev-upstream',
+    }),
+    routeFixture({
+      id: 'decisions-1',
+      modelId: 'decision-a',
+      modelType: 'decisions',
+      providerId: 'p-dec',
+      targetModel: 'dec-a',
+    }),
+    routeFixture({
+      id: 'decisions-2',
+      modelId: 'decision-b',
+      modelType: 'decisions',
+      providerId: 'p-dec',
+      targetModel: 'dec-b',
+    }),
+    routeFixture({
+      id: 'chat-default',
+      modelId: 'chat-model',
+      providerId: 'p-chat',
+      targetModel: 'chat-upstream',
+    }),
+    routeFixture({
+      id: 'legacy',
+      modelId: 'legacy-model',
+      modelType: 'legacy',
+      providerId: 'p-legacy',
+      targetModel: 'legacy-upstream',
+    }),
+  ];
+
+  assert.deepEqual(collectModelRouteModelTypeOptions(routes), [
+    { modelType: 'chat', count: 1 },
+    { modelType: 'video', count: 1 },
+    { modelType: 'audio', count: 1 },
+    { modelType: 'systemone', count: 1 },
+    { modelType: 'decisions', count: 2 },
+    { modelType: 'legacy', count: 1 },
+  ]);
+  assert.deepEqual(
+    filterModelRoutes(routes, { modelType: 'decisions' }).map((route) => route.id),
+    ['decisions-1', 'decisions-2'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { modelType: 'video' }).map((route) => route.id),
+    ['video-1'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { modelType: 'audio' }).map((route) => route.id),
+    ['audio-1'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { modelType: 'systemone' }).map((route) => route.id),
+    ['systemone-1'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { modelType: 'chat' }).map((route) => route.id),
+    ['chat-default'],
+  );
+  assert.deepEqual(
+    filterModelRoutes(routes, { modelType: 'legacy' }).map((route) => route.id),
+    ['legacy'],
+  );
+  assert.deepEqual(filterModelRoutes(routes, { modelType: 'audio', search: 'zzz' }), []);
 });
 
 test('filterModelRoutes applies the enabled and disabled status segments', () => {

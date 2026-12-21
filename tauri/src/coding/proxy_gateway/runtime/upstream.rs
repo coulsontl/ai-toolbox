@@ -141,11 +141,11 @@ const STREAM_SEMANTIC_PROBE_MAX_BYTES: usize = 1024 * 1024;
 /// Upper bound on in-place API-key switches for one custom-channel request.
 /// Matches the plugin account rotation cap so a channel can never multiply one
 /// client request into an unbounded burst of vendor calls.
-const MAX_CUSTOM_CHANNEL_KEY_SWITCHES: usize = 4;
+pub(super) const MAX_CUSTOM_CHANNEL_KEY_SWITCHES: usize = 4;
 /// Cooldown for a custom-channel key the vendor answered `401` for.
-const CUSTOM_CHANNEL_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
+pub(super) const CUSTOM_CHANNEL_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
 /// Cooldown for a `429` without a usable `Retry-After`.
-const CUSTOM_CHANNEL_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+pub(super) const CUSTOM_CHANNEL_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Hard cap for the body a plugin host hands back as `wire_request.body`.
 /// Mirrors the host-side default; the setting can only lower it.
@@ -2751,7 +2751,9 @@ fn plugin_denied_response(
 /// never runs for these routes.
 fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
     let cli_key = match plugin_route.kind {
-        PluginRouteKind::Probe | PluginRouteKind::Models { .. } => GatewayCliKey::OpenCode,
+        PluginRouteKind::Probe
+        | PluginRouteKind::Models { .. }
+        | PluginRouteKind::NonChat { .. } => GatewayCliKey::OpenCode,
         PluginRouteKind::Inference { cli_key, .. } => cli_key,
     };
     GatewayRoute {
@@ -2879,7 +2881,7 @@ fn authenticate_plugin_api_key(
 
 /// Answer a direct plugin route: local probe, model list, or a forwarded
 /// inference request that reuses the gateway's conversion pipeline.
-async fn route_plugin_request(
+pub(super) async fn route_plugin_request(
     request: &DebugHttpRequest,
     context: &GatewayRuntimeContext,
     plugin_route: &PluginRoute,
@@ -2958,7 +2960,10 @@ async fn route_plugin_request(
     // so an unknown model cannot be probed and the rejection is not billed.
     if auth_key.as_ref().is_some_and(|key| {
         key.channel_scope == ApiKeyAccessScope::None
-            && matches!(plugin_route.kind, PluginRouteKind::Inference { .. })
+            && matches!(
+                plugin_route.kind,
+                PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. }
+            )
     }) {
         return plugin_denied_response(
             &route,
@@ -2968,17 +2973,32 @@ async fn route_plugin_request(
         );
     }
 
-    if matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) && request.method != "POST" {
-        // A count_tokens / compact / messages path is an inference action, not
-        // a health probe; only POST may reach a provider.
-        return json_response(
-            405,
-            "Method Not Allowed",
-            json!({"error": "method_not_allowed"}),
-            route.route_name,
-            None,
-            "plugin inference endpoints only accept POST",
-        );
+    if matches!(
+        plugin_route.kind,
+        PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. }
+    ) {
+        let allowed = if plugin_route.video_task_id.is_some() {
+            // Video task items are queried (GET) or cancelled/deleted (DELETE).
+            // Creating a task and every other non-chat action stay POST-only.
+            matches!(request.method.as_str(), "GET" | "DELETE")
+        } else {
+            request.method == "POST"
+        };
+        if !allowed {
+            let note = if plugin_route.video_task_id.is_some() {
+                "plugin video task endpoints only accept GET and DELETE"
+            } else {
+                "plugin inference endpoints only accept POST"
+            };
+            return json_response(
+                405,
+                "Method Not Allowed",
+                json!({"error": "method_not_allowed"}),
+                route.route_name,
+                None,
+                note,
+            );
+        }
     }
 
     // The built-in model router has no Bun-hosted plugin, so its catalog is
@@ -3078,7 +3098,12 @@ async fn route_plugin_request(
     }
 
     let manager = context.plugin_manager.as_ref();
-    if manager.is_none() && !matches!(plugin_route.kind, PluginRouteKind::Inference { .. }) {
+    if manager.is_none()
+        && !matches!(
+            plugin_route.kind,
+            PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. }
+        )
+    {
         return plugin_failure_response(
             &route,
             503,
@@ -3152,14 +3177,45 @@ async fn route_plugin_request(
             }
             response
         }
+        PluginRouteKind::NonChat {
+            request_type,
+            inbound_format,
+        } => {
+            let Some(db) = context.db.as_ref() else {
+                return plugin_failure_response(
+                    &route,
+                    503,
+                    "gateway_provider_state_missing",
+                    "Proxy gateway was started without database access",
+                );
+            };
+            let mut response = super::non_chat::route_plugin_non_chat_request(
+                request,
+                db,
+                context,
+                &route,
+                plugin_route,
+                request_type,
+                inbound_format,
+                auth_key.as_ref(),
+                options,
+            )
+            .await;
+            if let Some(key) = auth_key.as_ref() {
+                if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
+                    response.api_key_id = Some(key.id.clone());
+                }
+            }
+            response
+        }
     }
 }
 
 // ---- Magpie-compatible root routes -----------------------------------------
 
-const MAGPIE_ROUTE_NAME: &str = "magpie";
+pub(super) const MAGPIE_ROUTE_NAME: &str = "magpie";
 
-fn magpie_error_response(
+pub(super) fn magpie_error_response(
     status: u16,
     error: &str,
     message: &str,
@@ -3178,7 +3234,7 @@ fn magpie_error_response(
     response
 }
 
-fn magpie_method_not_allowed(allowed: &str) -> DebugHttpResponse {
+pub(super) fn magpie_method_not_allowed(allowed: &str) -> DebugHttpResponse {
     magpie_error_response(
         405,
         "method_not_allowed",
@@ -3223,7 +3279,7 @@ fn is_trusted_gateway_host_request(
 /// The one exception is the in-process Bun host serving a plugin page: see
 /// [`is_trusted_gateway_host_request`]. It requires loopback, the internal
 /// token, and no explicit user key.
-fn authorize_magpie_compat_request(
+pub(super) fn authorize_magpie_compat_request(
     context: &GatewayRuntimeContext,
     request: &DebugHttpRequest,
     options: &GatewayRequestOptions,
@@ -3626,14 +3682,13 @@ fn route_magpie_session_request(
     response
 }
 
-/// Split the Magpie `<provider>/<model>` body field.
+/// Split a Magpie `<provider>/<model>` composite model string.
 ///
 /// The first `/` separates the provider; the model id keeps any further `/`.
 /// A missing or empty side and the built-in `group` router are invalid: this
 /// surface never resolves a route group.
-fn split_magpie_model(body: &[u8]) -> Option<(String, String)> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let model = value.get("model")?.as_str()?.trim();
+pub(super) fn split_magpie_composite_model(model: &str) -> Option<(String, String)> {
+    let model = model.trim();
     let (provider_id, model_id) = model.split_once('/')?;
     let provider_id = provider_id.trim();
     let model_id = model_id.trim();
@@ -3647,8 +3702,15 @@ fn split_magpie_model(body: &[u8]) -> Option<(String, String)> {
     Some((provider_id.to_string(), model_id.to_string()))
 }
 
+/// Split the Magpie `<provider>/<model>` body field.
+pub(super) fn split_magpie_model(body: &[u8]) -> Option<(String, String)> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let model = value.get("model")?.as_str()?;
+    split_magpie_composite_model(model)
+}
+
 /// Replace the body's composite model with the plugin provider's own model id.
-fn rewrite_magpie_model(body: &[u8], model_id: &str) -> Option<Vec<u8>> {
+pub(super) fn rewrite_magpie_model(body: &[u8], model_id: &str) -> Option<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
     value
         .as_object_mut()?
@@ -3656,7 +3718,7 @@ fn rewrite_magpie_model(body: &[u8], model_id: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
-fn magpie_session_header(request: &DebugHttpRequest) -> Option<String> {
+pub(super) fn magpie_session_header(request: &DebugHttpRequest) -> Option<String> {
     header_value_ci(&request.headers, "x-magpie-session")
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -3701,7 +3763,7 @@ fn find_magpie_account(
 /// no plugin runtime) ignores the selector. A provider that does have accounts
 /// but no match is a `404`: silently using another account would betray the
 /// caller's explicit choice.
-fn resolve_magpie_account(
+pub(super) fn resolve_magpie_account(
     context: &GatewayRuntimeContext,
     request: &DebugHttpRequest,
     provider_id: &str,
@@ -3738,7 +3800,7 @@ fn resolve_magpie_account(
     }
 }
 
-fn attach_magpie_route_headers(response: &mut DebugHttpResponse, provider_id: &str, model: &str) {
+pub(super) fn attach_magpie_route_headers(response: &mut DebugHttpResponse, provider_id: &str, model: &str) {
     for (name, value) in [
         ("X-Magpie-Provider", provider_id),
         ("X-Magpie-Model", model),
@@ -3808,6 +3870,7 @@ async fn route_magpie_inference_request(
         },
         account_key: pinned_account,
         allow_gateway_host_token: true,
+        video_task_id: None,
     };
     let mut response =
         route_plugin_request(&rewritten_request, context, &plugin_route, options).await;
@@ -3855,6 +3918,20 @@ async fn route_magpie_compat_request(
                 magpie_route,
                 source_protocol,
                 cli_key,
+                options,
+            )
+            .await
+        }
+        MagpieCompatRouteKind::NonChat {
+            request_type,
+            inbound_format,
+        } => {
+            super::non_chat::route_magpie_non_chat_request(
+                request,
+                context,
+                magpie_route,
+                request_type,
+                inbound_format,
                 options,
             )
             .await
@@ -3933,7 +4010,7 @@ pub(super) fn plugin_gemini_models_response(
     plugin_gemini_models_response_for(&endpoint.models)
 }
 
-fn plugin_failure_response(
+pub(super) fn plugin_failure_response(
     route: &GatewayRoute,
     status: u16,
     code: &str,
@@ -3952,7 +4029,7 @@ fn plugin_failure_response(
     response
 }
 
-fn status_text_for(status: u16) -> &'static str {
+pub(super) fn status_text_for(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
@@ -3964,6 +4041,7 @@ fn status_text_for(status: u16) -> &'static str {
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
@@ -5012,7 +5090,7 @@ fn is_model_router_upstream_provider(
     )
 }
 
-fn model_router_health_key(
+pub(super) fn model_router_health_key(
     route: &GatewayRoute,
     target: &ModelRouteTarget,
 ) -> ProviderModelHealthKey {
@@ -5082,7 +5160,7 @@ fn model_router_models_response(
     response
 }
 
-fn model_router_not_found_response(
+pub(super) fn model_router_not_found_response(
     route: &GatewayRoute,
     requested_model: &str,
 ) -> DebugHttpResponse {
@@ -8029,7 +8107,7 @@ impl AttemptTiming {
 /// Timeout/retry configuration for one route. Direct plugin routes borrow a
 /// native CLI pipeline only for protocol conversion, so they use the global
 /// defaults instead of that borrowed CLI's per-app override.
-fn effective_app_config_for_route(
+pub(super) fn effective_app_config_for_route(
     settings: &ProxyGatewaySettings,
     route: &GatewayRoute,
 ) -> EffectiveAppProxyConfig {
@@ -15352,7 +15430,7 @@ fn redact_attempt_credential_fragments(text: &str) -> String {
     output.join(" ")
 }
 
-fn sanitize_attempt_error_text(context: &GatewayRuntimeContext, text: &str) -> String {
+pub(super) fn sanitize_attempt_error_text(context: &GatewayRuntimeContext, text: &str) -> String {
     let privacy_redacted = context.privacy.redact_log_text(text);
     let credential_redacted = redact_attempt_credential_fragments(&privacy_redacted);
     truncate_attempt_error_chars(credential_redacted.trim(), ATTEMPT_ERROR_SUMMARY_MAX_CHARS)
@@ -15383,7 +15461,7 @@ fn json_error_message(value: &Value) -> Option<String> {
 /// common JSON error envelopes, and falls back to compressed UTF-8 text or the
 /// response note. The result is redacted, collapsed to a single line and
 /// capped at [`ATTEMPT_ERROR_SUMMARY_MAX_CHARS`] characters.
-fn extract_attempt_error_summary(
+pub(super) fn extract_attempt_error_summary(
     response: &DebugHttpResponse,
     context: &GatewayRuntimeContext,
 ) -> Option<String> {
@@ -21634,7 +21712,7 @@ fn inject_cache_control_into_body(body: Vec<u8>) -> Result<Vec<u8>, GatewayForwa
     })
 }
 
-fn strip_one_m_context_marker(model: &str) -> &str {
+pub(super) fn strip_one_m_context_marker(model: &str) -> &str {
     let trimmed = model.trim_end();
     let bytes = trimmed.as_bytes();
     for marker in [
@@ -23840,7 +23918,7 @@ fn anthropic_header_version(provider: &UpstreamProvider) -> &'static str {
     }
 }
 
-fn filtered_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+pub(super) fn filtered_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .filter_map(|(name, value)| {
@@ -24628,7 +24706,7 @@ pub(super) fn record_health_success(
         .unwrap_or(false)
 }
 
-fn save_health_registry_if_needed(context: &GatewayRuntimeContext, changed: bool) {
+pub(super) fn save_health_registry_if_needed(context: &GatewayRuntimeContext, changed: bool) {
     if !changed {
         return;
     }
@@ -44603,7 +44681,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 /// Reject forwarding an upstream request back into this gateway's own listener
 /// (cc-switch cd9c7210) to prevent infinite loopback recursion and OOM. The
 /// error message deliberately omits the URL so query-string API keys never leak.
-async fn ensure_not_self_loopback(
+pub(super) async fn ensure_not_self_loopback(
     upstream_url: &reqwest::Url,
     listen_addr: Option<std::net::SocketAddr>,
 ) -> Result<(), String> {

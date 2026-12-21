@@ -1,5 +1,5 @@
 use super::compat::codex_aux_task::classify_codex_aux_task;
-use super::http_io::{DebugHttpRequest, DebugHttpResponse};
+use super::http_io::{header_value, normalized_media_type, DebugHttpRequest, DebugHttpResponse};
 use super::routes::split_request_target;
 use super::upstream::request_skips_privacy;
 use super::GatewayRuntimeContext;
@@ -484,33 +484,49 @@ fn maybe_write_request_detail(
         && !privacy_skipped
         && context.privacy.enabled()
         && !request_skips_privacy(request);
-    let store_body = |body: &[u8], original_len: u64, enabled: bool, capture_truncated: bool| {
-        // An intentional skip has no mapping to redact with; persist no body at
-        // all rather than the raw payload.
-        if !enabled || privacy_skipped {
-            return None;
-        }
-        if let Some(privacy) = &response.privacy {
-            let redacted = privacy.log_body(body, original_len);
-            return stored_body_text(
-                redacted.as_bytes(),
-                redacted.len() as u64,
+    let request_content_type = header_value(&request.headers, "content-type");
+    let response_content_type = header_value(&response.headers, "content-type");
+    let request_is_multipart = request_content_type.is_some_and(|content_type| {
+        normalized_media_type(content_type) == "multipart/form-data"
+    });
+    let store_body =
+        |body: &[u8],
+         original_len: u64,
+         enabled: bool,
+         capture_truncated: bool,
+         content_type: Option<&str>,
+         is_multipart: bool| {
+            // An intentional skip has no mapping to redact with; persist no body at
+            // all rather than the raw payload.
+            if !enabled || privacy_skipped {
+                return None;
+            }
+            if let Some(metadata) =
+                binary_body_metadata(body, original_len, content_type, is_multipart)
+            {
+                return Some(metadata);
+            }
+            if let Some(privacy) = &response.privacy {
+                let redacted = privacy.log_body(body, original_len);
+                return stored_body_text(
+                    redacted.as_bytes(),
+                    redacted.len() as u64,
+                    true,
+                    settings.log_max_body_size_kb,
+                    capture_truncated && (redacted.len() as u64) < original_len,
+                );
+            }
+            if privacy_blocked || privacy_unavailable {
+                return Some("[privacy: blocked request body omitted]".into());
+            }
+            stored_body_text(
+                body,
+                original_len,
                 true,
                 settings.log_max_body_size_kb,
-                capture_truncated && (redacted.len() as u64) < original_len,
-            );
-        }
-        if privacy_blocked || privacy_unavailable {
-            return Some("[privacy: blocked request body omitted]".into());
-        }
-        stored_body_text(
-            body,
-            original_len,
-            true,
-            settings.log_max_body_size_kb,
-            capture_truncated,
-        )
-    };
+                capture_truncated,
+            )
+        };
     detail.privacy = if let Some(skip) = &response.privacy_skip {
         Some(super::super::privacy::PrivacyDetail {
             provider_skipped: skip.provider_skipped_id().map(str::to_string),
@@ -544,11 +560,21 @@ fn maybe_write_request_detail(
         request.body.len() as u64,
         settings.store_request_body,
         false,
+        request_content_type,
+        request_is_multipart,
     );
-    detail.upstream_request_body = response
-        .upstream_request_body
-        .as_deref()
-        .and_then(|body| store_body(body, body.len() as u64, settings.store_request_body, false));
+    detail.upstream_request_body = response.upstream_request_body.as_deref().and_then(|body| {
+        store_body(
+            body,
+            body.len() as u64,
+            settings.store_request_body,
+            false,
+            request_is_multipart
+                .then_some(request_content_type)
+                .flatten(),
+            request_is_multipart,
+        )
+    });
     // Headers actually sent upstream are *always* redacted: the values are
     // raw at this point, unlike `request_headers` which came from the client.
     detail.upstream_request_headers =
@@ -568,6 +594,8 @@ fn maybe_write_request_detail(
             response.plugin_request_body_bytes,
             settings.store_request_body,
             response.plugin_request_body_truncated,
+            None,
+            false,
         )
     });
     let effective_upstream_body = detail
@@ -581,12 +609,21 @@ fn maybe_write_request_detail(
         .then(|| request_log::redact_headers(&response.headers));
     detail.upstream_response_body =
         upstream_response_body_snapshot.and_then(|(body, original_len)| {
-            store_body(body, *original_len, settings.store_response_body, false)
+            store_body(
+                body,
+                *original_len,
+                settings.store_response_body,
+                false,
+                response_content_type,
+                false,
+            )
         });
     detail.response_body = store_body(
         &response.body,
         response.response_body_bytes,
         settings.store_response_body,
+        false,
+        response_content_type,
         false,
     );
     if let Some(privacy) = &response.privacy {
@@ -940,6 +977,59 @@ fn process_local_trace_id(request: &DebugHttpRequest) -> String {
 
 fn is_success_status(status_code: u16) -> bool {
     (200..=399).contains(&status_code)
+}
+
+fn is_binary_log_content_type(content_type: &str) -> bool {
+    let media_type = normalized_media_type(content_type);
+    if media_type.is_empty() {
+        return false;
+    }
+    if media_type == "application/json" || media_type.ends_with("+json") {
+        return false;
+    }
+    if media_type.starts_with("text/") {
+        return false;
+    }
+    true
+}
+
+fn looks_like_binary_bytes(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    body.contains(&0) || std::str::from_utf8(body).is_err()
+}
+
+/// Compact JSONL metadata for bodies that must not be stored as UTF-8 text:
+/// multipart uploads and binary responses. The caller still keeps the numeric
+/// summary fields (`status_code`, `response_body_bytes`, token usage, ...).
+fn binary_body_metadata(
+    body: &[u8],
+    original_len: u64,
+    content_type: Option<&str>,
+    is_multipart: bool,
+) -> Option<String> {
+    if is_multipart {
+        let media_type = content_type
+            .map(normalized_media_type)
+            .filter(|media_type| !media_type.is_empty())
+            .unwrap_or_else(|| "multipart/form-data".to_string());
+        return Some(format!(
+            "[multipart body omitted: content_type={media_type}, bytes={original_len}]"
+        ));
+    }
+    if let Some(content_type) = content_type.filter(|value| !value.trim().is_empty()) {
+        if is_binary_log_content_type(content_type) {
+            return Some(format!(
+                "[binary body omitted: content_type={}, bytes={original_len}]",
+                normalized_media_type(content_type)
+            ));
+        }
+        return None;
+    }
+    looks_like_binary_bytes(body).then(|| {
+        format!("[binary body omitted: content_type=unknown, bytes={original_len}]")
+    })
 }
 
 fn stored_body_text(

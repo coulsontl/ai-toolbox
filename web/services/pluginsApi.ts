@@ -1348,7 +1348,15 @@ export interface ModelRouteTargetInput {
 }
 
 /** Kind of model a route exposes; mirrors the Rust whitelist. */
-export type ModelRouteModelType = 'chat' | 'embedding' | 'rerank' | 'image';
+export type ModelRouteModelType =
+  | 'chat'
+  | 'embedding'
+  | 'rerank'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'systemone'
+  | 'decisions';
 
 /** Capability metadata shown on the model-center card. */
 export interface PluginModelRouteCard {
@@ -2264,10 +2272,30 @@ export const getPluginApiKeyUsage = (
 
 /** Wire protocol a user-defined channel speaks upstream. */
 export type CustomChannelProtocol =
+  // Chat
   | 'openai-chat'
   | 'openai-responses'
   | 'anthropic'
-  | 'gemini';
+  | 'gemini'
+  // Embedding
+  | 'openai-embeddings'
+  | 'jina-embeddings'
+  | 'gemini-embeddings'
+  // Rerank
+  | 'jina-rerank'
+  // Decision
+  | 'typesafe-systemone'
+  | 'openai-decisions'
+  // Image
+  | 'openai-image-generation'
+  | 'openai-image-edit'
+  // Video
+  | 'openai-video'
+  | 'seedance-video'
+  // Audio
+  | 'openai-audio-speech'
+  | 'openai-audio-transcriptions'
+  | 'openai-audio-translations';
 
 /** One per-protocol base URL / path override of a custom channel. */
 export interface CustomChannelEndpointOverride {

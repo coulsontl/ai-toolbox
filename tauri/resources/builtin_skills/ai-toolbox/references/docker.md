@@ -42,7 +42,8 @@ docker compose logs -f ai-toolbox
 
 - 面板：`http://<主机IP>:37123`
 - 网关：`http://<主机IP>:37123/v1`（OpenAI 兼容；其他协议与插件入口见面板展示，如 `/plugin/<id>/...`、`/anthropic`、`/v1beta`）
-- 面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板进程把网关路径（`/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/mcp`、`/agent`、`/chat/completions`、`/responses`、`/messages`、`/api/hello` 等）反向代理到只监听 `127.0.0.1` 随机端口的内部网关。面板监听与内部网关监听分离，热重启网关不会中断面板访问。
+- 面板与网关共用 `AI_TOOLBOX_GATEWAY_PORT`（默认 `37123`）。面板进程把网关路径（`/v1/*`、`/plugin/*`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/jina`、`/typesafe`、`/doubao`、`/v1beta`、`/mcp`、`/agent`、`/chat/completions`、`/responses`、`/messages`、`/api/hello` 等）反向代理到只监听 `127.0.0.1` 随机端口的内部网关。面板监听与内部网关监听分离，热重启网关不会中断面板访问。
+- **非对话接口入口**：embeddings、rerank、systemone、decisions、图像、音频与视频等非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口（视频任务单条路径同样是 `/plugin/<channel_id>/v1/videos/{id}` 或 `/plugin/<channel_id>/doubao/v3/contents/generations/tasks/{id}`）。根路径 `/v1/*` 是 Magpie `<provider>/<model>` 兼容面，包含 `/v1/videos`（`model` 写 `<provider>/<model>`）与 `/v1/videos/{id}`（`GET`/`DELETE`）。`/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀供单端口反代把这类网关路径直通给内部网关路由使用，避免被面板 SPA fallback 吞掉。
 - 单端口代理在读取最大 200 MB 请求体前先执行 Fail-Closed 轻量预认证。
 
 ### 2.2 分端口（面板与网关分开暴露）

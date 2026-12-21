@@ -7,6 +7,10 @@ mod header_preserving_client;
 mod http_io;
 mod live_requests;
 mod middleware;
+mod multipart;
+mod non_chat;
+#[cfg(test)]
+mod non_chat_tests;
 mod observability;
 mod observations;
 mod pipeline;
@@ -20,6 +24,7 @@ mod routes;
 mod side_stores;
 mod thinking_budget;
 mod upstream;
+mod video_tasks;
 mod websocket;
 
 #[cfg(test)]
@@ -1724,6 +1729,12 @@ fn begin_live_request(
                     cli_key.as_str().to_string(),
                     plugin_route.forwarded_path.clone(),
                 ),
+                PluginRouteKind::NonChat { .. } => (
+                    GatewayCliKey::OpenCode.into(),
+                    "plugin".to_string(),
+                    GatewayCliKey::OpenCode.as_str().to_string(),
+                    plugin_route.forwarded_path.clone(),
+                ),
             }
         } else if let Some(magpie_route) = match_magpie_compat_route(&request.path) {
             match magpie_route.kind {
@@ -1734,6 +1745,12 @@ fn begin_live_request(
                     cli_key.into(),
                     "magpie".to_string(),
                     cli_key.as_str().to_string(),
+                    magpie_route.forwarded_path.clone(),
+                ),
+                MagpieCompatRouteKind::NonChat { .. } => (
+                    GatewayCliKey::OpenCode.into(),
+                    "magpie".to_string(),
+                    GatewayCliKey::OpenCode.as_str().to_string(),
                     magpie_route.forwarded_path.clone(),
                 ),
             }

@@ -7627,7 +7627,20 @@
           "openaiChat": "OpenAI Chat",
           "openaiResponses": "OpenAI Responses",
           "anthropic": "Anthropic",
-          "gemini": "Gemini"
+          "gemini": "Gemini",
+          "openaiEmbeddings": "OpenAI Embeddings",
+          "jinaEmbeddings": "Jina Embeddings",
+          "geminiEmbeddings": "Gemini Embeddings",
+          "jinaRerank": "Jina Rerank",
+          "typesafeSystemone": "TypeSafe Jev",
+          "openaiDecisions": "OpenAI Decisions",
+          "openaiImageGeneration": "OpenAI Image Generation",
+          "openaiImageEdit": "OpenAI Image Edit",
+          "openaiVideo": "OpenAI Video",
+          "seedanceVideo": "Seedance Video",
+          "openaiAudioSpeech": "OpenAI Audio Speech",
+          "openaiAudioTranscriptions": "OpenAI Audio Transcriptions",
+          "openaiAudioTranslations": "OpenAI Audio Translations"
         },
         "editor": {
           "createTitle": "Add custom channel",
@@ -7660,7 +7673,9 @@
           "save": "Save",
           "create": "Create channel",
           "saving": "Saving...",
-          "proxy": "Network proxy"
+          "proxy": "Network proxy",
+          "protocolDefaultPath": "Default path: {{path}}",
+          "nonChatProtocolHint": "Non-chat capability protocol: the gateway forwards requests through the matching capability endpoint."
         },
         "modelsModal": {
           "title": "Manage models · {{name}}",
@@ -7897,7 +7912,8 @@
         "endpointsBadge": {
           "custom": "Custom endpoint",
           "baseUrl": "Base URL: {{url}}",
-          "path": "Path: {{path}}"
+          "path": "Path: {{path}}",
+          "allConfigured": "{{count}} configured endpoints"
         },
         "endpointsModal": {
           "title": "Endpoint settings · {{name}}",
@@ -7953,7 +7969,24 @@
           "save": "Save endpoints",
           "saving": "Saving…",
           "saved": "Endpoint settings saved",
-          "saveFailed": "Failed to save endpoint settings: {{error}}"
+          "saveFailed": "Failed to save endpoint settings: {{error}}",
+          "editEndpoint": "Edit the {{protocol}} endpoint",
+          "saveEndpointEdit": "Save changes",
+          "editingTag": "Editing",
+          "quickAdd": "Quick add",
+          "quickAddHint": "Add missing endpoints as a preset group; blank base URL and path inherit the defaults.",
+          "presetAdded": "Added {{count}} endpoint(s)",
+          "presetMissingCount": "{{count}} to add",
+          "presetAllConfigured": "All configured",
+          "addPathDefaultPlaceholder": "Path (blank uses {{path}})",
+          "pathModelHint": "{{placeholder}} in the path is replaced with the requested model ID",
+          "preset": {
+            "openaiMultimodal": "OpenAI Multimodal",
+            "openaiRag": "OpenAI Embeddings + Rerank",
+            "jinaSuite": "Jina Suite",
+            "jevDecision": "TypeSafe Decisions",
+            "seedanceVideo": "Seedance Video"
+          }
         },
         "usageModal": {
           "title": "Usage query · {{name}}",
@@ -8060,6 +8093,15 @@
           "saved": "Usage query configuration saved",
           "saveFailed": "Failed to save usage query configuration: {{error}}",
           "resetsAt": "Resets at: {{time}}"
+        },
+        "protocolGroup": {
+          "chat": "Chat",
+          "embedding": "Embedding",
+          "rerank": "Rerank",
+          "decision": "Decision",
+          "image": "Image",
+          "video": "Video",
+          "audio": "Audio"
         }
       },
       "modelTest": {
@@ -8190,7 +8232,8 @@
         "emptyTags": "No matching tags",
         "clear": "Clear filter",
         "reset": "Reset",
-        "selectedCount": "{{count}} selected"
+        "selectedCount": "{{count}} selected",
+        "modelType": "Model type"
       },
       "copySuccess": "Endpoint copied",
       "copyFailed": "Copy failed: {{error}}",
@@ -8513,7 +8556,11 @@
         "chat": "Chat",
         "embedding": "Embedding",
         "rerank": "Rerank",
-        "image": "Image"
+        "image": "Image",
+        "video": "Video",
+        "audio": "Audio",
+        "systemone": "SystemOne Decisions",
+        "decisions": "Decisions"
       },
       "associations": {
         "title": "Model associations — {{modelId}}",

@@ -47,7 +47,7 @@ aitoolbox cli list --json
 - 数据源读取器：`aitoolbox reader list|probe|runtime-probe` 查看 `aiToolbox.readers` 声明的只读 sidecar worker。插件的启用状态就是唯一开关：启用后，其 `supports[].tools` 中精确声明的 `(toolKey, sourceKind)` 自动生效，`*` / `agent:*` 通配不会自动接管；多个启用插件声明同一目标时按已安装顺序先到先得，后来的显示为冲突（`shadowed`）；禁用插件即恢复内置读取。导入、费用核查与会话浏览都走生效的 reader，启动失败不会回退内置读取器。`reader probe` 会握手并可选抽样 `discover`，失败常以 `ok:false` + `errorCode` 返回；`reader runtime-probe node|bun [--path <PATH>]` 在保存前验证运行时可执行文件（5 秒内执行 `--version`），失败同样以 `ok:false` 返回。Node 路径用 `plugin settings --node-path <PATH>` / `--clear-node-path` 设置。
 - 扩展插件（`kind: "extension"`，`aiToolbox.tabs` / `aiToolbox.gatewayWidgets` / `aiToolbox.readers` / `aiToolbox.tray` / `aiToolbox.tasks`）：同一个插件包可以在主顶栏注册全屏自定义工作台 Tab（`aiToolbox.tabs`，最多 32 个，`keepAlive` 默认 `true`），在网关首页自定义画布注册 HTML 组件（`aiToolbox.gatewayWidgets`，最多 32 个，支持 `replaces`、`defaultSpan`、`defaultHeight`；组件页面可通过 `window.aiToolbox.gateway` 在声明 `gateway:stats:read` 后只读查询与网关首页同口径的统计，并用 `onFilterChange` / `resize` 跟随宿主筛选与高度），组合只读数据源读取器，在系统托盘挂一个插件自己的快捷菜单（`aiToolbox.tray`，最多 64 项；声明 `tray:menu` 后可用 `window.aiToolbox.tray.setItems/clear/getItems/onClick` 在运行时替换），并声明由宿主调度的定时/手动任务（`aiToolbox.tasks`，最多 32 条；`sandbox` / `event` / `host` 三种 runner，只有 `host` 会按需启动 Bun；`sandbox` 任务的通知需 `tasks:notify`）。页面可用 `window.aiToolbox.tasks` 管理自己的动态任务（`list` / `get` / `getRuns` 需 `tasks:read`，`register` / `update` / `unregister` / `runNow` / `stop` 需 `tasks:manage`；单插件动态任务上限 32 条），`event` 任务通过 `tasks.onTrigger` 接收并自动回传结果。Tab 页面运行在宿主本机静态服务 + 沙箱 iframe 中，通过 `window.aiToolbox` Bridge 使用私有 KV/文件（`storage:kv` / `storage:files`）、经用户授权的本机文件读写（`aiToolbox.fsRoots`，最多 64 条；`fs:read` / `fs:write`；支持声明式预设根与运行时选目录/文件）、只读 SQLite（`aiToolbox.sqlite` / `sqlite:read`）、域名白名单外部 HTTP（`aiToolbox.net.fetch` / `net:fetch`，`allowHosts` 最多 256 个）、隔离的原生子 Webview 嵌入/独立窗口（`aiToolbox.webview` / `webview:embed`，每插件最多 64 个）、本机可执行文件启动/执行（`window.aiToolbox.process` / `process:spawn`：每次启动需用户逐次确认或记住相同组合，不经过 shell，Windows 提权走 UAC）以及渠道额度快照（`window.aiToolbox.channels`：`listQuotas` 需 `channels:quota:read`，`reportQuota` 需 `channels:quota:write`；沙箱任务可用 `ctx.channels.reportQuota`，同样需 `channels:quota:write`）。纯扩展包不启动 Bun；完整清单、权限、目录授权、托盘菜单、定时任务与 Bridge API 见 `references/plugins.md` §8。
 - 定时任务操作：`aitoolbox plugin tasks list --json` 返回的 `id` 是宿主数据库 UUID，`get` / `runs` / `set` / `run` / `stop` 和 `window.aiToolbox.tasks` 都传它；`pluginTaskId` 只是清单/动态任务的逻辑标识，拿来当参数会 `not_found`。`plugin tasks run` 的退出码 `0` 只代表请求完成，必须看 `outcome.status` / `outcome.success`（`skipped` / `failed` 同样是 0）。沙箱任务通知需要脚本或插件声明 `tasks:notify`；新建清单任务默认 `notifyAllowed=true`，但用户在任务设置里关掉或试跑时 `ctx.notify.send` 只写日志、不真实外发。`.task.js` 可在「任务脚本」与内置编辑器之间双向编辑（可视化 ↔ 代码），导出后再导入即可复用；完整字段、`ctx` API 与示例见 `references/plugins.md` §8.8。
-- 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由）；`aitoolbox channel list|get|create|update|delete|fetch-models|detect-endpoints|test|usage-templates|quotas|usage-config|refresh-usage|detect-usage` 管理 OpenAI/Anthropic/Gemini 自定义上游及其用量/额度查询；`create` / `update` 支持 `--tag <tag>`（可重复）、`--clear-tags` 与 `--json-body` 的 `tags` 字符串数组，`--json-body` 还支持 `endpoints`（按协议覆盖 baseUrl/path）与 `modelProtocols`（按模型收窄可用协议），`detect-endpoints` 用已存凭据只读探测每种协议是否可用。用量查询：`usage-templates` / `quotas` / `refresh-usage` / `detect-usage` 是 L0（只读或仅刷新本机额度缓存，只用已存凭据，不写配置），`usage-config <id>` 是 L1 局部更新用量查询配置（`***` 不得回写）。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
+- 模型路由与自定义渠道：`aitoolbox route list|get|create|update|enable|disable|delete|import|set-when|settings` 管理内置 `model-router`（公开模型 id → 多渠道 target，支持优先级/权重/粘性/条件路由，`modelType` 支持 `chat|embedding|rerank|image|video|audio|systemone|decisions` 8 种）；`aitoolbox channel list|get|create|update|delete|fetch-models|detect-endpoints|test|usage-templates|quotas|usage-config|refresh-usage|detect-usage` 管理 17 种协议（4 种对话 + 13 种非对话：embeddings / rerank / systemone / decisions / image / video / audio）的自定义上游及其用量/额度查询；`create` / `update` 支持 `--tag <tag>`（可重复）、`--clear-tags` 与 `--json-body` 的 `tags` 字符串数组，`--json-body` 还支持 `endpoints`（按协议覆盖 baseUrl/path）与 `modelProtocols`（按模型收窄可用协议），`detect-endpoints` 用已存凭据只读探测 4 种对话协议是否可用。用量查询：`usage-templates` / `quotas` / `refresh-usage` / `detect-usage` 是 L0（只读或仅刷新本机额度缓存，只用已存凭据，不写配置），`usage-config <id>` 是 L1 局部更新用量查询配置（`***` 不得回写）。`route set-when` 按请求内容（token 量、流式、图片/文档、请求格式、推理档位、本地时段、请求头）筛选 target，敏感请求头条件值在响应中显示为 `***`。删除是 L2；渠道 API Key 只走 `--api-key-env`、`--api-key-stdin` 或 `--json-body`，不要写进 argv。
 - 全局模型定价：`aitoolbox pricing list|resolve|set|delete|sync`。全局 `model_pricing` 表是**全系统唯一的价格事实源**，网关统计、请求明细、本地 Session 估算、模型路由以及 Pi / OMP / OMO Native / OpenClaw 等同步共用这一份定价；模型路由的 `modelCard` 只描述模型能力，不存独立价格副本。`list` / `resolve` 是 L0（`resolve` 会显示命中行与 `exact` / `fallback`），`set` / `sync` 是 L1，`delete` 是 L2。
 - 模型目录：`aitoolbox catalog status|sync`。`status`（L0）查看当前 `models.dev` 动态目录的来源（`cache` / `bundled`）、更新时间与供应商/模型规模；`sync`（L1）同步最新 `models.dev` 动态目录并热刷新预设索引。该目录与全局 `model_pricing` 解耦，不会覆盖 L1 精校预设或价格表；导入供应商/拉取模型时仍自动按模型 ID 补齐能力预设。
 - Skills：`aitoolbox skills list`（L0）查看已托管 Skill、来源与各工具目标状态；`aitoolbox skills update <id>`（L1）从源更新单个 Skill 并同步受影响工具，返回 `content_changed` 与每目标 `targets[]`。部分目标失败时退出码 5、`error.code=skill_sync_failed`，完整结果在 `error.details`；按 `targets[].error` 修复后重跑同一条命令即可自动重试失败目标。
@@ -90,7 +90,7 @@ aitoolbox cli list --json
 | 模型路由 | 把一个公开模型 id 映射到多条上游渠道 target，支持优先级、权重、粘性会话、条件路由（token/模态/请求头/时段等）与自适应/加权轮询/故障切换策略 | 插件中心的模型路由，或 `aitoolbox route` |
 | 全局模型定价 | 统一维护每百万 token 的输入/输出/缓存读写价格；网关统计、请求明细、Session 估算与模型路由共用同一份定价 | Gateway 的模型定价，或 `aitoolbox pricing` |
 | 模型目录（models.dev） | 独立于应用版本从 `models.dev` 更新全量模型目录；导入 CC Switch / DeepLink / OpenCode 供应商及拉取模型时自动按模型 ID 补齐能力预设 | `设置 → 数据`，或 `aitoolbox catalog` |
-| 自定义渠道 | 直接配置 OpenAI Chat/Responses、Anthropic、Gemini 兼容上游，支持多 Key 轮换、header/body 覆盖、按协议的端点覆盖（`endpoints`）、按模型的协议收窄（`modelProtocols`）、端点自动探测与模型发现/测试，以及用量/余额查询模板与额度快照（`channels:quota:read` / `channels:quota:write`） | 插件中心的自定义渠道，或 `aitoolbox channel` |
+| 自定义渠道 | 直接配置 17 种协议的兼容上游：4 种对话（OpenAI Chat/Responses、Anthropic、Gemini）与 13 种非对话（OpenAI/Jina/Gemini embeddings、Jina rerank、Typesafe SystemOne、OpenAI decisions、图像生成/编辑、OpenAI/Seedance 视频、音频 speech/transcriptions/translations），支持多 Key 轮换、header/body 覆盖、按协议的端点覆盖（`endpoints`）、按模型的协议收窄（`modelProtocols`）、对话端点自动探测与模型发现/测试，以及用量/余额查询模板与额度快照（`channels:quota:read` / `channels:quota:write`） | 插件中心的自定义渠道，或 `aitoolbox channel` |
 | 人设 | 保存可编辑的系统提示词，启用后在网关请求中替换/追加（replace/strict/append/off），可从 GitHub / 本地目录 / agent-purge 导入并推送到各 CLI 的提示词方案 | 插件中心的人设页面，或 `aitoolbox persona` |
 | 本地控制 API | 让本机 Agent 通过 `127.0.0.1` + Bearer Token 调用同一套配置能力，写操作默认弹窗授权 | `Settings` → Agent 集成 |
 | Docker / Headless 部署 | 零 GUI 依赖的 `ai-toolbox-server` 容器形态：单容器提供浏览器面板、OpenAI 兼容代理网关、内置 Bun 与 `aitoolbox` CLI，单卷 `/data`；默认单端口 `37123`，可选分端口 | 浏览器访问面板，或 `docker exec ai-toolbox aitoolbox`；见 `references/docker.md` |
@@ -136,7 +136,7 @@ aitoolbox route set-when <id> --target <targetId> --cond prompt_tokens:lt:4000 -
 aitoolbox route settings        # 全局负载均衡/粘性策略（GET）
 aitoolbox channel list          # 自定义渠道（Key 只显示掩码与计数）
 aitoolbox channel fetch-models <id>  # 用已存凭据拉取上游模型（L0）
-aitoolbox channel detect-endpoints <id> [--model <id>]  # 探测 4 种协议是否可用（L0）
+aitoolbox channel detect-endpoints <id> [--model <id>]  # 探测 4 种对话协议是否可用（L0）
 aitoolbox channel update <id> --tag cn --tag gpt  # 设置渠道标签（--clear-tags 清空，L1）
 aitoolbox channel usage-templates  # 内置用量查询模板（L0）
 aitoolbox channel quotas        # 本机缓存的额度快照（L0）
@@ -145,7 +145,7 @@ aitoolbox channel refresh-usage <id> [--key-ref <ref>]  # 刷新额度快照缓�
 aitoolbox channel usage-config <id> --json-body config.json  # 更新用量查询配置（L1）
 ```
 
-条件路由用 `targets[].when` 表达：`--cond <field>:<op>:<value>` 可重复（`--logic and|or` 组合），`--clear` 清空，`--json-body` 提交完整 `when`。敏感请求头条件（如 `request_header.Authorization`）在响应中脱敏为 `***`，不能回写。删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。端点覆盖（`endpoints`）与模型协议规则（`modelProtocols`）也通过 `--json-body` 提交，更新时是整体替换、省略保留原值；`channel detect-endpoints` 只读探测，不写配置也不触发授权。
+条件路由用 `targets[].when` 表达：`--cond <field>:<op>:<value>` 可重复（`--logic and|or` 组合），`--clear` 清空，`--json-body` 提交完整 `when`。敏感请求头条件（如 `request_header.Authorization`）在响应中脱敏为 `***`，不能回写。删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。端点覆盖（`endpoints`）与模型协议规则（`modelProtocols`）也通过 `--json-body` 提交，覆盖协议可使用全部 17 种协议，更新时是整体替换、省略保留原值；`channel detect-endpoints` 只读探测 4 种对话协议，不写配置也不触发授权。
 
 全局模型定价速览（`model_pricing` 是全系统唯一价格事实源；模型路由 `modelCard` 不存价格副本）：
 
@@ -212,12 +212,12 @@ aitoolbox provider test --cli codex --id <providerId>
 
 1. 打开 `Gateway` Tab，确认监听端口（默认 `37123`）和启动状态。
 2. 在「接管 / 应用」区域选择要接管的 CLI。接管后，该 CLI 的请求会先进入本机网关。
-3. 在供应商上配置目标协议。网关支持四类协议的互转：
+3. 在供应商上配置目标协议。网关的聊天转换器支持四类协议的互转：
    - Anthropic Messages：`/v1/messages`
    - OpenAI Chat Completions：`/v1/chat/completions`
    - OpenAI Responses：`/v1/responses`
-   - Gemini Native：`/v1beta/...`
-4. 外部客户端也可以直接调用网关，不需要经过 CLI 接管。
+   - Gemini Native：`/v1beta/...`（非生成类 `:embedContent` / `:batchEmbedContents` 归入非对话嵌入路由）
+4. 外部客户端也可以直接调用网关，不需要经过 CLI 接管。除对话协议外，`/plugin/<id>/...` 与 Magpie 根路径还提供非对话能力路由（embeddings、rerank、systemone、decisions、图像生成/编辑、音视频生成与视频任务查询/删除）；它们走独立的非对话管线与自定义渠道能力端点，不进入聊天转换器。详见 `references/plugins.md` §2.4 与 `references/control-cli.md` §2.9。
 5. 请求日志和用量统计在 `Gateway` 的统计/明细页查看；后台事件只静默刷新数据。
 
 客户端连接网关时，Base URL 通常填写：

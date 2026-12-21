@@ -84,6 +84,52 @@ export function isBuiltinModelRouteDeveloper(value: string): value is ModelRoute
   return (MODEL_ROUTE_DEVELOPER_ORDER as readonly string[]).includes(value);
 }
 
+/** Model route kinds in editor and filter display order; mirrors the Rust whitelist. */
+export const MODEL_ROUTE_MODEL_TYPES: readonly ModelRouteModelType[] = [
+  'chat',
+  'embedding',
+  'rerank',
+  'image',
+  'video',
+  'audio',
+  'systemone',
+  'decisions',
+];
+
+export function isBuiltinModelRouteModelType(value: string): value is ModelRouteModelType {
+  return (MODEL_ROUTE_MODEL_TYPES as readonly string[]).includes(value);
+}
+
+/** Stored model type normalized for display/filtering; missing values fall back to chat. */
+export function normalizeModelRouteModelType(value: string | null | undefined): string {
+  const trimmed = (value ?? '').trim();
+  return trimmed || 'chat';
+}
+
+/** Localized label for a model route kind; unknown stored values pass through. */
+export function modelRouteModelTypeLabel(modelType: string, t: TFunction): string {
+  switch (modelType) {
+    case 'chat':
+      return t('plugins.routes.modelType.chat');
+    case 'embedding':
+      return t('plugins.routes.modelType.embedding');
+    case 'rerank':
+      return t('plugins.routes.modelType.rerank');
+    case 'image':
+      return t('plugins.routes.modelType.image');
+    case 'video':
+      return t('plugins.routes.modelType.video');
+    case 'audio':
+      return t('plugins.routes.modelType.audio');
+    case 'systemone':
+      return t('plugins.routes.modelType.systemone');
+    case 'decisions':
+      return t('plugins.routes.modelType.decisions');
+    default:
+      return modelType;
+  }
+}
+
 /** Localized label for a built-in developer; custom names pass through. */
 export function modelRouteDeveloperLabel(developer: string, t: TFunction): string {
   if (!isBuiltinModelRouteDeveloper(developer)) {
@@ -421,6 +467,8 @@ export interface ModelRouteFilterOptions {
   providerId?: string;
   /** Keep only routes with a target channel carrying this tag. */
   tag?: string;
+  /** Keep only routes of this model type (missing stored types count as `chat`). */
+  modelType?: string;
   /** Channel display names keyed by plugin provider id. */
   providerNameById?: ReadonlyMap<string, string>;
   /** Channel tags keyed by plugin provider id. */
@@ -542,6 +590,7 @@ export function filterModelRoutes<T extends SearchableModelRoute>(
     : null;
   const providerId = options.providerId?.trim() ?? '';
   const tag = options.tag?.trim() ?? '';
+  const modelType = options.modelType?.trim() ?? '';
   return routes.filter((route) => {
     if (statusSet) {
       if (route.enabled ? !statusSet.has('enabled') : !statusSet.has('disabled')) {
@@ -559,6 +608,9 @@ export function filterModelRoutes<T extends SearchableModelRoute>(
       providerId
       && !route.targets.some((target) => target.providerId.trim() === providerId)
     ) {
+      return false;
+    }
+    if (modelType && normalizeModelRouteModelType(route.modelType) !== modelType) {
       return false;
     }
     if (tag) {
@@ -590,6 +642,39 @@ export function filterModelRoutes<T extends SearchableModelRoute>(
     }
     return parts.join(' ').toLowerCase().includes(needle);
   });
+}
+
+export interface ModelRouteModelTypeOption {
+  modelType: string;
+  count: number;
+}
+
+/**
+ * Distinct model types across routes with their route counts.
+ *
+ * Output follows {@link MODEL_ROUTE_MODEL_TYPES}; unknown stored values are
+ * kept after the built-in order so legacy data stays filterable.
+ */
+export function collectModelRouteModelTypeOptions(
+  routes: ReadonlyArray<{ modelType?: string | null }>,
+): ModelRouteModelTypeOption[] {
+  const counts = new Map<string, number>();
+  for (const route of routes) {
+    const modelType = normalizeModelRouteModelType(route.modelType);
+    counts.set(modelType, (counts.get(modelType) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([modelType, count]) => ({ modelType, count }))
+    .sort((left, right) => {
+      const leftIndex = MODEL_ROUTE_MODEL_TYPES.indexOf(left.modelType as ModelRouteModelType);
+      const rightIndex = MODEL_ROUTE_MODEL_TYPES.indexOf(right.modelType as ModelRouteModelType);
+      const leftRank = leftIndex === -1 ? MODEL_ROUTE_MODEL_TYPES.length : leftIndex;
+      const rightRank = rightIndex === -1 ? MODEL_ROUTE_MODEL_TYPES.length : rightIndex;
+      if (leftRank !== rightRank) {
+        return leftRank - rightRank;
+      }
+      return left.modelType.localeCompare(right.modelType);
+    });
 }
 
 // ---- table columns ----------------------------------------------------------

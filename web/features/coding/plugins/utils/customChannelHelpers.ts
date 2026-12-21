@@ -158,15 +158,81 @@ export const CUSTOM_CHANNEL_PROTOCOL_NPM: Readonly<Record<CustomChannelProtocol,
   'openai-responses': '@ai-sdk/openai',
   anthropic: '@ai-sdk/anthropic',
   gemini: '@ai-sdk/google',
+  'openai-embeddings': '@ai-sdk/openai',
+  'jina-embeddings': '@ai-sdk/openai-compatible',
+  'gemini-embeddings': '@ai-sdk/google',
+  'jina-rerank': '@ai-sdk/openai-compatible',
+  'typesafe-systemone': '@ai-sdk/openai-compatible',
+  'openai-decisions': '@ai-sdk/openai',
+  'openai-image-generation': '@ai-sdk/openai',
+  'openai-image-edit': '@ai-sdk/openai',
+  'openai-video': '@ai-sdk/openai',
+  'seedance-video': '@ai-sdk/openai-compatible',
+  'openai-audio-speech': '@ai-sdk/openai',
+  'openai-audio-transcriptions': '@ai-sdk/openai',
+  'openai-audio-translations': '@ai-sdk/openai',
 };
 
-/** Protocol choices shown in the editor, in a stable display order. */
-export const CUSTOM_CHANNEL_PROTOCOLS: readonly CustomChannelProtocol[] = [
+/** Chat protocols; automatic endpoint probing only supports these four. */
+export const CUSTOM_CHANNEL_CHAT_PROTOCOLS: readonly CustomChannelProtocol[] = [
   'openai-chat',
   'openai-responses',
   'anthropic',
   'gemini',
 ];
+
+/** Capability group shown in protocol selectors. */
+export type CustomChannelProtocolGroupId =
+  | 'chat'
+  | 'embedding'
+  | 'rerank'
+  | 'decision'
+  | 'image'
+  | 'video'
+  | 'audio';
+
+export interface CustomChannelProtocolGroup {
+  id: CustomChannelProtocolGroupId;
+  protocols: readonly CustomChannelProtocol[];
+}
+
+/** Protocol catalog grouped by capability, in stable display order. */
+export const CUSTOM_CHANNEL_PROTOCOL_GROUPS: readonly CustomChannelProtocolGroup[] = [
+  { id: 'chat', protocols: CUSTOM_CHANNEL_CHAT_PROTOCOLS },
+  {
+    id: 'embedding',
+    protocols: ['openai-embeddings', 'jina-embeddings', 'gemini-embeddings'],
+  },
+  { id: 'rerank', protocols: ['jina-rerank'] },
+  { id: 'decision', protocols: ['typesafe-systemone', 'openai-decisions'] },
+  { id: 'image', protocols: ['openai-image-generation', 'openai-image-edit'] },
+  { id: 'video', protocols: ['openai-video', 'seedance-video'] },
+  {
+    id: 'audio',
+    protocols: [
+      'openai-audio-speech',
+      'openai-audio-transcriptions',
+      'openai-audio-translations',
+    ],
+  },
+];
+
+/** Protocol choices shown in selectors, flattened in stable display order. */
+export const CUSTOM_CHANNEL_PROTOCOLS: readonly CustomChannelProtocol[] =
+  CUSTOM_CHANNEL_PROTOCOL_GROUPS.flatMap((group) => group.protocols);
+
+/** Keep only protocols present in `protocols`, grouped in fixed group order. */
+export function groupCustomChannelProtocols(
+  protocols: readonly CustomChannelProtocol[] = CUSTOM_CHANNEL_PROTOCOLS,
+): CustomChannelProtocolGroup[] {
+  const included = new Set(protocols);
+  return CUSTOM_CHANNEL_PROTOCOL_GROUPS
+    .map((group) => ({
+      id: group.id,
+      protocols: group.protocols.filter((protocol) => included.has(protocol)),
+    }))
+    .filter((group) => group.protocols.length > 0);
+}
 
 /** Default upstream path each protocol uses when no override supplies one. */
 export const CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS: Readonly<
@@ -176,7 +242,117 @@ export const CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS: Readonly<
   'openai-responses': '/v1/responses',
   anthropic: '/v1/messages',
   gemini: '/v1beta/models/{model}:generateContent',
+  'openai-embeddings': '/v1/embeddings',
+  'jina-embeddings': '/v1/embeddings',
+  'gemini-embeddings': '/v1beta/models/{model}:embedContent',
+  'jina-rerank': '/v1/rerank',
+  'typesafe-systemone': '/v1/systemone',
+  'openai-decisions': '/v1/decisions',
+  'openai-image-generation': '/v1/images/generations',
+  'openai-image-edit': '/v1/images/edits',
+  'openai-video': '/v1/videos',
+  'seedance-video': '/api/v3/contents/generations/tasks',
+  'openai-audio-speech': '/v1/audio/speech',
+  'openai-audio-transcriptions': '/v1/audio/transcriptions',
+  'openai-audio-translations': '/v1/audio/translations',
 };
+
+/** One-click endpoint group offered by the endpoint dialog. */
+export type CustomChannelEndpointPresetId =
+  | 'openai-multimodal'
+  | 'openai-rag'
+  | 'jina-suite'
+  | 'jev-decision'
+  | 'seedance-video';
+
+export interface CustomChannelEndpointPreset {
+  id: CustomChannelEndpointPresetId;
+  protocols: readonly CustomChannelProtocol[];
+}
+
+/** Quick-add endpoint groups; every protocol is added explicitly to the draft. */
+export const CUSTOM_CHANNEL_ENDPOINT_PRESETS: readonly CustomChannelEndpointPreset[] = [
+  {
+    id: 'openai-multimodal',
+    protocols: [
+      'openai-embeddings',
+      'openai-image-generation',
+      'openai-image-edit',
+      'openai-audio-speech',
+      'openai-audio-transcriptions',
+      'openai-audio-translations',
+      'openai-video',
+    ],
+  },
+  { id: 'openai-rag', protocols: ['openai-embeddings', 'jina-rerank'] },
+  { id: 'jina-suite', protocols: ['jina-embeddings', 'jina-rerank'] },
+  { id: 'jev-decision', protocols: ['typesafe-systemone', 'openai-decisions'] },
+  { id: 'seedance-video', protocols: ['seedance-video'] },
+];
+
+/**
+ * Append every protocol in a preset that is not configured yet.
+ *
+ * Existing overrides keep their order and fields; new rows start blank so they
+ * inherit the channel base URL and the protocol default path.
+ */
+export function applyEndpointPreset(
+  existingEndpoints: readonly CustomChannelEndpointOverride[],
+  presetProtocols: readonly CustomChannelProtocol[],
+): CustomChannelEndpointOverride[] {
+  const next = [...existingEndpoints];
+  const present = new Set<CustomChannelProtocol>(
+    existingEndpoints.map((endpoint) => endpoint.protocol),
+  );
+  for (const protocol of presetProtocols) {
+    if (present.has(protocol)) {
+      continue;
+    }
+    present.add(protocol);
+    next.push({ protocol, baseUrl: '', path: '' });
+  }
+  return next;
+}
+
+/** Maximum badge slots (visible badges plus the `+N` overflow chip). */
+export const ENDPOINT_PROTOCOL_BADGE_LIMIT = 4;
+
+export interface EndpointProtocolBadgeSummary {
+  visible: CustomChannelProtocol[];
+  hidden: CustomChannelProtocol[];
+  overflowCount: number;
+  collapsed: boolean;
+}
+
+/**
+ * Keep the badge strip within a fixed slot count.
+ *
+ * Up to `limit` protocols render every badge; beyond that the last slot turns
+ * into a `+N` overflow chip so the table row never overflows.
+ */
+export function summarizeEndpointProtocolBadges(
+  protocols: readonly CustomChannelProtocol[],
+  limit: number = ENDPOINT_PROTOCOL_BADGE_LIMIT,
+): EndpointProtocolBadgeSummary {
+  const normalizedLimit = Math.max(1, Math.floor(limit));
+  if (protocols.length <= normalizedLimit) {
+    return {
+      visible: [...protocols],
+      hidden: [],
+      overflowCount: 0,
+      collapsed: false,
+    };
+  }
+  const visibleCount = Math.max(1, normalizedLimit - 1);
+  const visible = protocols.slice(0, visibleCount);
+  const hidden = protocols.slice(visibleCount);
+  return {
+    visible,
+    hidden,
+    overflowCount: hidden.length,
+    collapsed: true,
+  };
+}
 
 /** Default upstream path for one protocol, shown read-only in the endpoint dialog. */
 export function defaultEndpointPathForProtocol(
@@ -290,16 +466,20 @@ function isHttpUrl(value: string): boolean {
  *
  * `baseUrl` may be empty (inherits the channel URL), and `path` may be empty
  * (inherits the protocol default); a supplied path must be relative and start
- * with `/` so it can never smuggle a second origin.
+ * with `/` so it can never smuggle a second origin. `editingProtocol` excludes
+ * the row being edited from the duplicate check.
  */
 export function validateCustomChannelEndpointOverride(
   existing: readonly Pick<CustomChannelEndpointOverride, 'protocol'>[],
   draft: CustomChannelEndpointDraft,
+  editingProtocol?: CustomChannelProtocol | null,
 ): CustomChannelEndpointValidationIssue | null {
   if (!draft.protocol) {
     return 'protocolRequired';
   }
-  if (existing.some((endpoint) => endpoint.protocol === draft.protocol)) {
+  if (existing.some(
+    (endpoint) => endpoint.protocol === draft.protocol && endpoint.protocol !== editingProtocol,
+  )) {
     return 'duplicateProtocol';
   }
   const baseUrl = draft.baseUrl?.trim() ?? '';
@@ -359,7 +539,7 @@ export function mergeDetectedChannelEndpoints(
     currentOverrides.map((endpoint) => endpoint.protocol),
   );
   present.add(primaryProtocol);
-  for (const protocol of CUSTOM_CHANNEL_PROTOCOLS) {
+  for (const protocol of CUSTOM_CHANNEL_CHAT_PROTOCOLS) {
     const result = detectedResults.find((entry) => entry.protocol === protocol);
     if (result?.supported && !present.has(protocol)) {
       present.add(protocol);
@@ -534,10 +714,22 @@ export const CUSTOM_CHANNEL_PRESETS: readonly CustomChannelPreset[] = [
     protocol: 'openai-chat',
     baseUrl: 'http://localhost:1234/v1',
   },
+  {
+    id: 'jina',
+    label: 'Jina AI',
+    protocol: 'jina-embeddings',
+    baseUrl: 'https://api.jina.ai/v1',
+  },
+  {
+    id: 'typesafe',
+    label: 'TypeSafe (Jev)',
+    protocol: 'typesafe-systemone',
+    baseUrl: '',
+  },
 ];
 
 /** npm group that supplies quick-add preset models for one protocol. */
-const PROTOCOL_PRESET_NPM: Readonly<Record<CustomChannelProtocol, string>> = {
+const PROTOCOL_PRESET_NPM: Readonly<Partial<Record<CustomChannelProtocol, string>>> = {
   'openai-chat': '@ai-sdk/openai-compatible',
   'openai-responses': '@ai-sdk/openai',
   anthropic: '@ai-sdk/anthropic',
@@ -1178,6 +1370,9 @@ export function collectPresetModelsForProtocol(
   protocol: CustomChannelProtocol,
 ): PresetModel[] {
   const npm = PROTOCOL_PRESET_NPM[protocol];
+  if (!npm) {
+    return [];
+  }
   const seen = new Set<string>();
   const presets: PresetModel[] = [];
   for (const preset of presetModelsByNpm[npm] ?? []) {

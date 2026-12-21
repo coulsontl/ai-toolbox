@@ -1,6 +1,8 @@
 use super::http_io::DebugHttpRequest;
+use super::upstream::percent_decode;
 use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::GatewayCliKey;
+use crate::plugins::custom_channels::{ChannelEndpointFormat, GatewayRequestType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GatewayRoute {
@@ -343,6 +345,10 @@ pub(super) struct PluginRoute {
     /// key. Only Magpie's root inference surface sets this; direct
     /// `/plugin/*` routes keep requiring a user key when authentication is on.
     pub(super) allow_gateway_host_token: bool,
+    /// Decoded video task id for `/v1/videos/{id}` and
+    /// `/doubao/v3/contents/generations/tasks/{id}`. `None` on every other
+    /// route, including video creation paths.
+    pub(super) video_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +365,93 @@ pub(super) enum PluginRouteKind {
         source_protocol: AiProtocol,
         cli_key: GatewayCliKey,
     },
+    /// A non-chat endpoint (embeddings, rerank, systemone, decisions, image
+    /// generation/edits, audio speech/transcriptions/translations).
+    /// `request_type` names the capability and `inbound_format` the wire
+    /// format the client used.
+    NonChat {
+        request_type: GatewayRequestType,
+        inbound_format: ChannelEndpointFormat,
+    },
+}
+
+/// Match a non-chat endpoint path shared by `/plugin/<id>` and Magpie root
+/// routes.
+fn match_shared_non_chat_path(
+    path: &str,
+) -> Option<(GatewayRequestType, ChannelEndpointFormat)> {
+    match path {
+        "/v1/embeddings" => Some((
+            GatewayRequestType::Embedding,
+            ChannelEndpointFormat::OpenAiEmbeddings,
+        )),
+        "/v1/rerank" => Some((GatewayRequestType::Rerank, ChannelEndpointFormat::JinaRerank)),
+        "/v1/systemone" => Some((
+            GatewayRequestType::SystemOne,
+            ChannelEndpointFormat::TypesafeSystemOne,
+        )),
+        "/v1/decisions" => Some((
+            GatewayRequestType::Decisions,
+            ChannelEndpointFormat::OpenAiDecisions,
+        )),
+        "/v1/images/generations" => Some((
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        )),
+        "/v1/images/edits" => Some((
+            GatewayRequestType::ImageEdit,
+            ChannelEndpointFormat::OpenAiImageEdit,
+        )),
+        "/v1/audio/speech" => Some((
+            GatewayRequestType::AudioSpeech,
+            ChannelEndpointFormat::OpenAiAudioSpeech,
+        )),
+        "/v1/audio/transcriptions" => Some((
+            GatewayRequestType::AudioTranscriptions,
+            ChannelEndpointFormat::OpenAiAudioTranscriptions,
+        )),
+        "/v1/audio/translations" => Some((
+            GatewayRequestType::AudioTranslations,
+            ChannelEndpointFormat::OpenAiAudioTranslations,
+        )),
+        "/v1/videos" => Some((
+            GatewayRequestType::Video,
+            ChannelEndpointFormat::OpenAiVideo,
+        )),
+        _ => None,
+    }
+}
+
+/// Match a single video task path shared by the plugin surface:
+/// `/v1/videos/{id}` (OpenAI) or
+/// `/doubao/v3/contents/generations/tasks/{id}` (Seedance).
+///
+/// The id must be non-empty after percent-decoding and must not smuggle path
+/// separators or traversal segments upstream.
+fn match_video_task_item_path(
+    path: &str,
+) -> Option<(GatewayRequestType, ChannelEndpointFormat, String)> {
+    let (prefix, inbound_format) = if path.starts_with("/v1/videos/") {
+        ("/v1/videos/", ChannelEndpointFormat::OpenAiVideo)
+    } else if path.starts_with("/doubao/v3/contents/generations/tasks/") {
+        (
+            "/doubao/v3/contents/generations/tasks/",
+            ChannelEndpointFormat::SeedanceVideo,
+        )
+    } else {
+        return None;
+    };
+    let raw_id = path.strip_prefix(prefix)?;
+    let task_id = percent_decode(raw_id);
+    if task_id.is_empty()
+        || task_id == "."
+        || task_id.contains('/')
+        || task_id.contains('\\')
+        || task_id.contains("..")
+    {
+        return None;
+    }
+    Some((GatewayRequestType::Video, inbound_format, task_id))
 }
 
 pub(super) fn match_plugin_route(request_target: &str) -> Option<PluginRoute> {
@@ -398,6 +491,67 @@ pub(super) fn match_plugin_route(request_target: &str) -> Option<PluginRoute> {
             },
             tail.clone(),
         ),
+        "/jina/v1/embeddings" => (
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::Embedding,
+                inbound_format: ChannelEndpointFormat::JinaEmbeddings,
+            },
+            tail.clone(),
+        ),
+        "/jina/v1/rerank" => (
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::Rerank,
+                inbound_format: ChannelEndpointFormat::JinaRerank,
+            },
+            tail.clone(),
+        ),
+        "/typesafe/v1/systemone" => (
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::SystemOne,
+                inbound_format: ChannelEndpointFormat::TypesafeSystemOne,
+            },
+            tail.clone(),
+        ),
+        "/doubao/v3/contents/generations/tasks" => (
+            PluginRouteKind::NonChat {
+                request_type: GatewayRequestType::Video,
+                inbound_format: ChannelEndpointFormat::SeedanceVideo,
+            },
+            tail.clone(),
+        ),
+        tail if match_video_task_item_path(tail).is_some() => {
+            let (request_type, inbound_format, _) =
+                match_video_task_item_path(tail).expect("path matched above");
+            (
+                PluginRouteKind::NonChat {
+                    request_type,
+                    inbound_format,
+                },
+                tail.to_string(),
+            )
+        }
+        tail if match_shared_non_chat_path(tail).is_some() => {
+            let (request_type, inbound_format) = match_shared_non_chat_path(tail)
+                .expect("path matched above");
+            (
+                PluginRouteKind::NonChat {
+                    request_type,
+                    inbound_format,
+                },
+                tail.to_string(),
+            )
+        }
+        tail if is_gemini_versioned_path(tail)
+            && (tail.ends_with(":embedContent") || tail.ends_with(":batchEmbedContents")) =>
+        {
+            (
+                PluginRouteKind::NonChat {
+                    request_type: GatewayRequestType::Embedding,
+                    inbound_format: ChannelEndpointFormat::GeminiEmbeddings,
+                },
+                tail.to_string(),
+            )
+        }
         tail if is_gemini_versioned_path(tail)
             && (tail.contains(":generateContent") || tail.contains(":streamGenerateContent")) =>
         {
@@ -418,6 +572,7 @@ pub(super) fn match_plugin_route(request_target: &str) -> Option<PluginRoute> {
         kind,
         account_key: None,
         allow_gateway_host_token: false,
+        video_task_id: match_video_task_item_path(&tail).map(|(_, _, task_id)| task_id),
     })
 }
 
@@ -433,6 +588,9 @@ pub(super) struct MagpieCompatRoute {
     pub(super) forwarded_path: String,
     pub(super) query: Option<String>,
     pub(super) kind: MagpieCompatRouteKind,
+    /// Decoded video task id for `/v1/videos/{id}`. `None` on every other
+    /// route, including video creation.
+    pub(super) video_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,10 +605,20 @@ pub(super) enum MagpieCompatRouteKind {
         source_protocol: AiProtocol,
         cli_key: GatewayCliKey,
     },
+    /// A root non-chat endpoint (`/v1/embeddings`, `/v1/rerank`,
+    /// `/v1/systemone`, `/v1/decisions`, `/v1/images/generations`,
+    /// `/v1/images/edits`, `/v1/audio/speech`, `/v1/audio/transcriptions`,
+    /// `/v1/audio/translations`, `/v1/videos`) or a single video task path
+    /// (`/v1/videos/{id}`).
+    NonChat {
+        request_type: GatewayRequestType,
+        inbound_format: ChannelEndpointFormat,
+    },
 }
 
 pub(super) fn match_magpie_compat_route(request_target: &str) -> Option<MagpieCompatRoute> {
     let (path, query) = split_request_target(request_target);
+    let mut video_task_id = None;
     let kind = match path.as_str() {
         "/v1/models" => MagpieCompatRouteKind::Models,
         "/v1/chat/completions" => MagpieCompatRouteKind::Inference {
@@ -467,12 +635,27 @@ pub(super) fn match_magpie_compat_route(request_target: &str) -> Option<MagpieCo
         },
         "/v1/magpie/quotas" => MagpieCompatRouteKind::Quotas,
         "/v1/magpie/route" => MagpieCompatRouteKind::Route,
-        _ => return None,
+        other if other.starts_with("/v1/videos/") => {
+            let (request_type, inbound_format, task_id) = match_video_task_item_path(other)?;
+            video_task_id = Some(task_id);
+            MagpieCompatRouteKind::NonChat {
+                request_type,
+                inbound_format,
+            }
+        }
+        other => match match_shared_non_chat_path(other) {
+            Some((request_type, inbound_format)) => MagpieCompatRouteKind::NonChat {
+                request_type,
+                inbound_format,
+            },
+            None => return None,
+        },
     };
     Some(MagpieCompatRoute {
         forwarded_path: path,
         query,
         kind,
+        video_task_id,
     })
 }
 
@@ -624,6 +807,263 @@ mod tests {
         assert!(match_magpie_compat_route("/openai/v1/models").is_none());
         assert!(match_magpie_compat_route("/plugin/demo/v1/models").is_none());
         assert!(match_magpie_compat_route("/v1").is_none());
+    }
+
+    #[test]
+    fn plugin_routes_cover_non_chat_endpoints() {
+        for (path, request_type, inbound_format) in [
+            (
+                "/plugin/demo/v1/embeddings",
+                GatewayRequestType::Embedding,
+                ChannelEndpointFormat::OpenAiEmbeddings,
+            ),
+            (
+                "/plugin/demo/jina/v1/embeddings",
+                GatewayRequestType::Embedding,
+                ChannelEndpointFormat::JinaEmbeddings,
+            ),
+            (
+                "/plugin/demo/v1/rerank",
+                GatewayRequestType::Rerank,
+                ChannelEndpointFormat::JinaRerank,
+            ),
+            (
+                "/plugin/demo/jina/v1/rerank",
+                GatewayRequestType::Rerank,
+                ChannelEndpointFormat::JinaRerank,
+            ),
+            (
+                "/plugin/demo/v1/systemone",
+                GatewayRequestType::SystemOne,
+                ChannelEndpointFormat::TypesafeSystemOne,
+            ),
+            (
+                "/plugin/demo/typesafe/v1/systemone",
+                GatewayRequestType::SystemOne,
+                ChannelEndpointFormat::TypesafeSystemOne,
+            ),
+            (
+                "/plugin/demo/v1/decisions",
+                GatewayRequestType::Decisions,
+                ChannelEndpointFormat::OpenAiDecisions,
+            ),
+            (
+                "/plugin/demo/v1/images/generations",
+                GatewayRequestType::ImageGeneration,
+                ChannelEndpointFormat::OpenAiImageGeneration,
+            ),
+            (
+                "/plugin/demo/v1/images/edits",
+                GatewayRequestType::ImageEdit,
+                ChannelEndpointFormat::OpenAiImageEdit,
+            ),
+            (
+                "/plugin/demo/v1/audio/speech",
+                GatewayRequestType::AudioSpeech,
+                ChannelEndpointFormat::OpenAiAudioSpeech,
+            ),
+            (
+                "/plugin/demo/v1/audio/transcriptions",
+                GatewayRequestType::AudioTranscriptions,
+                ChannelEndpointFormat::OpenAiAudioTranscriptions,
+            ),
+            (
+                "/plugin/demo/v1/audio/translations",
+                GatewayRequestType::AudioTranslations,
+                ChannelEndpointFormat::OpenAiAudioTranslations,
+            ),
+            (
+                "/plugin/demo/v1/videos",
+                GatewayRequestType::Video,
+                ChannelEndpointFormat::OpenAiVideo,
+            ),
+            (
+                "/plugin/demo/doubao/v3/contents/generations/tasks",
+                GatewayRequestType::Video,
+                ChannelEndpointFormat::SeedanceVideo,
+            ),
+            (
+                "/plugin/demo/v1beta/models/text-embedding-004:embedContent",
+                GatewayRequestType::Embedding,
+                ChannelEndpointFormat::GeminiEmbeddings,
+            ),
+            (
+                "/plugin/demo/v1beta/models/text-embedding-004:batchEmbedContents?key=x",
+                GatewayRequestType::Embedding,
+                ChannelEndpointFormat::GeminiEmbeddings,
+            ),
+        ] {
+            let route = match_plugin_route(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(
+                route.kind,
+                PluginRouteKind::NonChat {
+                    request_type,
+                    inbound_format,
+                },
+                "{path}"
+            );
+        }
+        // The chat surface keeps its own paths; non-chat routes never leak in.
+        assert!(matches!(
+            match_plugin_route("/plugin/demo/v1/chat/completions").expect("chat").kind,
+            PluginRouteKind::Inference { .. }
+        ));
+        assert!(match_plugin_route("/plugin/demo/v1/embeddings/extra").is_none());
+        assert!(match_plugin_route("/plugin/demo/v1beta/models/x:generateContent").is_some());
+        assert!(match_plugin_route("/plugin/demo/v1beta/models/x:embedContents").is_none());
+    }
+
+    #[test]
+    fn plugin_routes_cover_video_task_items_and_reject_bad_ids() {
+        for (path, forwarded_path, inbound_format, task_id, query) in [
+            (
+                "/plugin/demo/v1/videos/video_123?trace=1",
+                "/v1/videos/video_123",
+                ChannelEndpointFormat::OpenAiVideo,
+                "video_123",
+                Some("trace=1"),
+            ),
+            (
+                "/plugin/demo/doubao/v3/contents/generations/tasks/task-abc",
+                "/doubao/v3/contents/generations/tasks/task-abc",
+                ChannelEndpointFormat::SeedanceVideo,
+                "task-abc",
+                None,
+            ),
+        ] {
+            let route = match_plugin_route(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(
+                route.kind,
+                PluginRouteKind::NonChat {
+                    request_type: GatewayRequestType::Video,
+                    inbound_format,
+                },
+                "{path}"
+            );
+            assert_eq!(route.forwarded_path, forwarded_path);
+            assert_eq!(route.video_task_id.as_deref(), Some(task_id));
+            assert_eq!(route.query.as_deref(), query);
+        }
+
+        let encoded = match_plugin_route("/plugin/demo/v1/videos/task%201").expect("encoded id");
+        assert_eq!(encoded.video_task_id.as_deref(), Some("task 1"));
+        assert_eq!(
+            match_plugin_route("/plugin/demo/v1/videos")
+                .expect("create path")
+                .video_task_id,
+            None
+        );
+
+        for bad_path in [
+            "/plugin/demo/v1/videos/",
+            "/plugin/demo/doubao/v3/contents/generations/tasks/",
+            "/plugin/demo/v1/videos/..",
+            "/plugin/demo/v1/videos/a..b",
+            "/plugin/demo/v1/videos/a%2Fb",
+            "/plugin/demo/v1/videos/a/b",
+            "/plugin/demo/doubao/v3/contents/generations/tasks/..%2Fsecret",
+        ] {
+            assert!(match_plugin_route(bad_path).is_none(), "{bad_path}");
+        }
+    }
+
+    #[test]
+    fn magpie_compat_routes_cover_non_chat_endpoints() {
+        for (path, request_type, inbound_format) in [
+            (
+                "/v1/embeddings",
+                GatewayRequestType::Embedding,
+                ChannelEndpointFormat::OpenAiEmbeddings,
+            ),
+            (
+                "/v1/rerank",
+                GatewayRequestType::Rerank,
+                ChannelEndpointFormat::JinaRerank,
+            ),
+            (
+                "/v1/systemone",
+                GatewayRequestType::SystemOne,
+                ChannelEndpointFormat::TypesafeSystemOne,
+            ),
+            (
+                "/v1/decisions",
+                GatewayRequestType::Decisions,
+                ChannelEndpointFormat::OpenAiDecisions,
+            ),
+            (
+                "/v1/images/generations",
+                GatewayRequestType::ImageGeneration,
+                ChannelEndpointFormat::OpenAiImageGeneration,
+            ),
+            (
+                "/v1/images/edits",
+                GatewayRequestType::ImageEdit,
+                ChannelEndpointFormat::OpenAiImageEdit,
+            ),
+            (
+                "/v1/audio/speech",
+                GatewayRequestType::AudioSpeech,
+                ChannelEndpointFormat::OpenAiAudioSpeech,
+            ),
+            (
+                "/v1/audio/transcriptions",
+                GatewayRequestType::AudioTranscriptions,
+                ChannelEndpointFormat::OpenAiAudioTranscriptions,
+            ),
+            (
+                "/v1/audio/translations",
+                GatewayRequestType::AudioTranslations,
+                ChannelEndpointFormat::OpenAiAudioTranslations,
+            ),
+            (
+                "/v1/videos",
+                GatewayRequestType::Video,
+                ChannelEndpointFormat::OpenAiVideo,
+            ),
+        ] {
+            assert_eq!(
+                match_magpie_compat_route(path).unwrap_or_else(|| panic!("{path}")).kind,
+                MagpieCompatRouteKind::NonChat {
+                    request_type,
+                    inbound_format,
+                },
+                "{path}"
+            );
+        }
+        let task_route =
+            match_magpie_compat_route("/v1/videos/video_123?trace=1").expect("video task");
+        assert_eq!(
+            task_route.kind,
+            MagpieCompatRouteKind::NonChat {
+                request_type: GatewayRequestType::Video,
+                inbound_format: ChannelEndpointFormat::OpenAiVideo,
+            }
+        );
+        assert_eq!(task_route.video_task_id.as_deref(), Some("video_123"));
+        assert_eq!(task_route.query.as_deref(), Some("trace=1"));
+        let encoded = match_magpie_compat_route("/v1/videos/task%201").expect("encoded id");
+        assert_eq!(encoded.video_task_id.as_deref(), Some("task 1"));
+        assert_eq!(
+            match_magpie_compat_route("/v1/videos")
+                .expect("video create path")
+                .video_task_id,
+            None
+        );
+
+        assert!(match_magpie_compat_route("/v1/embeddings/extra").is_none());
+        for bad_path in [
+            "/v1/videos/",
+            "/v1/videos/..",
+            "/v1/videos/a..b",
+            "/v1/videos/a%2Fb",
+            "/v1/videos/a/b",
+            "/doubao/v3/contents/generations/tasks/task-abc",
+        ] {
+            assert!(
+                match_magpie_compat_route(bad_path).is_none(),
+                "{bad_path}"
+            );
+        }
     }
 
     #[test]

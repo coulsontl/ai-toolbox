@@ -194,6 +194,45 @@ fn response_is_sse(headers: &[(String, String)]) -> bool {
         .unwrap_or(false)
 }
 
+/// Lowercase media type of a `Content-Type` value, without parameters.
+pub(super) fn normalized_media_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Whether these response headers describe a binary media type whose stream
+/// must bypass SSE/text parsing and body snapshots.
+pub(super) fn response_is_binary(headers: &[(String, String)]) -> bool {
+    header_value(headers, "content-type").is_some_and(|value| {
+        let media = normalized_media_type(value);
+        media.starts_with("audio/")
+            || media.starts_with("image/")
+            || media.starts_with("video/")
+            || media == "application/octet-stream"
+    })
+}
+
+/// Classify how a non-SSE streaming body ended. There is no protocol terminal
+/// event to observe, so a clean transport EOF is a completed stream.
+fn classify_non_sse_stream_outcome(
+    write_result: &std::io::Result<()>,
+    idle_timeout: bool,
+    upstream_stream_error: bool,
+) -> GatewayStreamOutcome {
+    if idle_timeout || upstream_stream_error {
+        return GatewayStreamOutcome::Failed;
+    }
+    match write_result {
+        Ok(()) => GatewayStreamOutcome::Completed,
+        Err(error) if is_client_disconnect_error(error) => GatewayStreamOutcome::Canceled,
+        Err(_) => GatewayStreamOutcome::Failed,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct SharedBodySnapshot {
     inner: Arc<Mutex<BodySnapshot>>,
@@ -908,6 +947,7 @@ async fn write_streaming_body(
         .max(1);
     let idle_timeout = Duration::from_secs(idle_timeout_secs);
     let is_sse = response_is_sse(&response.headers);
+    let is_binary_response = response_is_binary(&response.headers);
     // Streaming bodies are forwarded verbatim, not decompressed. A compressed
     // SSE body cannot be parsed as UTF-8 by the model rewrite or the first-
     // output probe, so leave it untouched and fall back to first-chunk timing.
@@ -931,11 +971,14 @@ async fn write_streaming_body(
     // Count latency from the first event that actually carries model output;
     // lifecycle frames (`message_start`, `response.created`, role-only deltas)
     // arrive earlier and would understate TTFT. Chunks are read from the
-    // wrapped stream so this sees the client-facing protocol.
-    let mut first_output_probe = super::first_output::FirstOutputProbe::new(
-        is_sse && !content_encoded,
-        response.source_protocol.or(response.target_protocol),
-    );
+    // wrapped stream so this sees the client-facing protocol. Binary streams
+    // have no protocol events, so they skip the probe and use first chunk time.
+    let mut first_output_probe = (!is_binary_response).then(|| {
+        super::first_output::FirstOutputProbe::new(
+            is_sse && !content_encoded,
+            response.source_protocol.or(response.target_protocol),
+        )
+    });
 
     let mut write_result: std::io::Result<()> = Ok(());
     let mut client_write_failed = false;
@@ -1007,25 +1050,35 @@ async fn write_streaming_body(
         if chunk.is_empty() {
             continue;
         }
-        if response.first_token_ms.is_none() && first_output_probe.observe(&chunk) {
-            let first_token_ms = started_instant
-                .elapsed()
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            response.first_token_ms = Some(first_token_ms);
-            if let Some(live) = response.live_request.as_ref() {
-                live.note_first_token(first_token_ms);
+        if response.first_token_ms.is_none() {
+            let is_first_output = match first_output_probe.as_mut() {
+                Some(probe) => probe.observe(&chunk),
+                None => true,
+            };
+            if is_first_output {
+                let first_token_ms = started_instant
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                response.first_token_ms = Some(first_token_ms);
+                if let Some(live) = response.live_request.as_ref() {
+                    live.note_first_token(first_token_ms);
+                }
             }
         }
         response.response_body_bytes = response
             .response_body_bytes
             .saturating_add(chunk.len() as u64);
         // A compressed body cannot be scanned as text: parsing it as lossy
-        // UTF-8 could invent markers the payload never contained.
-        if !content_encoded {
+        // UTF-8 could invent markers the payload never contained. Binary bodies
+        // are never scanned as text or snapshotted either.
+        let parse_stream_text = !content_encoded && !is_binary_response;
+        if !content_encoded && !is_binary_response {
             used_tool_scanner.push_chunk(&chunk);
         }
-        append_body_snapshot(response, &chunk, settings);
+        if !is_binary_response {
+            append_body_snapshot(response, &chunk, settings);
+        }
         let chunk_header = format!("{:X}\r\n", chunk.len());
         let chunk_write_result: std::io::Result<()> = async {
             stream.write_all(chunk_header.as_bytes()).await?;
@@ -1034,11 +1087,11 @@ async fn write_streaming_body(
             stream.flush().await
         }
         .await;
-        if chunk_write_result.is_err() {
+        if chunk_write_result.is_err() && parse_stream_text {
             usage_collector.drain_terminal();
             terminal_kind_delivered = usage_collector.terminal_kind();
         }
-        if !content_encoded {
+        if parse_stream_text {
             match response.cli_key {
                 Some(cli_key) => usage_collector.push_chunk(cli_key, &chunk),
                 None => usage_collector.observe_chunk(&chunk),
@@ -1049,10 +1102,12 @@ async fn write_streaming_body(
             write_result = Err(error);
             break;
         }
-        terminal_kind_delivered = usage_collector.terminal_kind();
+        if parse_stream_text {
+            terminal_kind_delivered = usage_collector.terminal_kind();
+        }
     }
 
-    if !client_write_failed && terminal_kind_delivered.is_none() {
+    if !client_write_failed && !is_binary_response && terminal_kind_delivered.is_none() {
         usage_collector.drain_terminal();
         terminal_kind_delivered = usage_collector.terminal_kind();
     }
@@ -1096,7 +1151,9 @@ async fn write_streaming_body(
     // classifier reports; record the verbatim passthrough as completed.
     let compressed_passthrough_completed =
         content_encoded && write_result.is_ok() && !idle_timeout_hit && !upstream_stream_error;
-    let outcome = if compressed_passthrough_completed {
+    let outcome = if !is_sse {
+        classify_non_sse_stream_outcome(&write_result, idle_timeout_hit, upstream_stream_error)
+    } else if compressed_passthrough_completed {
         GatewayStreamOutcome::Completed
     } else {
         classify_stream_outcome(
@@ -1156,15 +1213,19 @@ async fn write_streaming_body(
     }
 
     if let Some(cli_key) = response.cli_key {
-        // The collector is consumed by `finish`, so read the confirmed tier first.
-        // Keep a pre-read tier (a buffered reply re-rendered as SSE, e.g. a
-        // remote-compaction summary, whose upstream body was already parsed
-        // for the tier) when the stream itself carried no tier events.
-        let streamed_tier = usage_collector.service_tier().map(ToString::to_string);
-        if streamed_tier.is_some() || response.served_service_tier.is_none() {
-            response.served_service_tier = streamed_tier;
+        if is_binary_response {
+            // Binary streams bypass text parsing; keep any pre-set usage.
+        } else {
+            // The collector is consumed by `finish`, so read the confirmed tier first.
+            // Keep a pre-read tier (a buffered reply re-rendered as SSE, e.g. a
+            // remote-compaction summary, whose upstream body was already parsed
+            // for the tier) when the stream itself carried no tier events.
+            let streamed_tier = usage_collector.service_tier().map(ToString::to_string);
+            if streamed_tier.is_some() || response.served_service_tier.is_none() {
+                response.served_service_tier = streamed_tier;
+            }
+            response.token_usage = usage_collector.finish(cli_key);
         }
-        response.token_usage = usage_collector.finish(cli_key);
     }
     response.stream_outcome = outcome;
     response.stream_terminal_delivered = terminal_kind_delivered.is_some();
@@ -1436,6 +1497,128 @@ mod tests {
     fn classify_stream_outcome_eof_without_terminal_is_incomplete() {
         let outcome = classify_stream_outcome(&Ok(()), None, false, false);
         assert_eq!(outcome, GatewayStreamOutcome::Incomplete);
+    }
+
+    #[test]
+    fn classify_non_sse_stream_outcome_uses_transport_verdict() {
+        assert_eq!(
+            classify_non_sse_stream_outcome(&Ok(()), false, false),
+            GatewayStreamOutcome::Completed
+        );
+        assert_eq!(
+            classify_non_sse_stream_outcome(&Ok(()), true, false),
+            GatewayStreamOutcome::Failed
+        );
+        assert_eq!(
+            classify_non_sse_stream_outcome(&Ok(()), false, true),
+            GatewayStreamOutcome::Failed
+        );
+        assert_eq!(
+            classify_non_sse_stream_outcome(
+                &Err(io_error(std::io::ErrorKind::BrokenPipe, "broken pipe")),
+                false,
+                false
+            ),
+            GatewayStreamOutcome::Canceled
+        );
+        assert_eq!(
+            classify_non_sse_stream_outcome(
+                &Err(io_error(std::io::ErrorKind::Other, "write failed")),
+                false,
+                false
+            ),
+            GatewayStreamOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn response_is_binary_matches_binary_media_types_only() {
+        for (content_type, expected) in [
+            ("audio/mpeg", true),
+            ("audio/pcm; rate=24000", true),
+            ("image/png", true),
+            ("video/mp4", true),
+            ("application/octet-stream", true),
+            ("application/json", false),
+            ("text/plain; charset=utf-8", false),
+            ("text/event-stream", false),
+        ] {
+            let headers = vec![("Content-Type".to_string(), content_type.to_string())];
+            assert_eq!(response_is_binary(&headers), expected, "{content_type}");
+        }
+        assert!(!response_is_binary(&[]));
+    }
+
+    #[tokio::test]
+    async fn binary_non_sse_stream_completes_without_text_capture() {
+        let chunks = vec![
+            Ok(vec![0x00_u8, 0xFF, 0xFE, b'A']),
+            Ok(vec![0x89, 0x50, 0x00, b'Z']),
+        ];
+        let expected_total = 8_u64;
+        let (mut client, reader) = connect_write_pair().await;
+        let mut response = test_streaming_response(chunks);
+        response.headers = vec![("Content-Type".to_string(), "audio/mpeg".to_string())];
+        response.cli_key = Some(GatewayCliKey::OpenCode);
+        let settings = ProxyGatewaySettings {
+            store_response_body: true,
+            log_max_body_size_kb: 64,
+            ..ProxyGatewaySettings::default()
+        };
+        let result = write_streaming_body(
+            &mut client,
+            &mut response,
+            Instant::now(),
+            &settings,
+        )
+        .await;
+        drop(client);
+        let received = reader.await.unwrap();
+
+        assert!(result.is_ok());
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+        assert_eq!(response.response_body_bytes, expected_total);
+        assert!(response.first_token_ms.is_some());
+        assert!(response.body.is_empty(), "binary stream must not snapshot text");
+        assert_eq!(response.token_usage.total_tokens(), None);
+        let mut expected_wire = Vec::new();
+        for chunk in [vec![0x00_u8, 0xFF, 0xFE, b'A'], vec![0x89, 0x50, 0x00, b'Z']] {
+            expected_wire.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+            expected_wire.extend_from_slice(&chunk);
+            expected_wire.extend_from_slice(b"\r\n");
+        }
+        expected_wire.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(received, expected_wire);
+    }
+
+    #[tokio::test]
+    async fn non_sse_text_stream_eof_completes_without_synthetic_error() {
+        let chunks = vec![
+            Ok(br#"{"object":"list","#.to_vec()),
+            Ok(br#""data":[]}"#.to_vec()),
+        ];
+        let (mut client, reader) = connect_write_pair().await;
+        let mut response = test_streaming_response(chunks);
+        response.headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let result = write_streaming_body(
+            &mut client,
+            &mut response,
+            Instant::now(),
+            &ProxyGatewaySettings::default(),
+        )
+        .await;
+        drop(client);
+        let received = reader.await.unwrap();
+
+        assert!(result.is_ok());
+        assert_eq!(response.stream_outcome, GatewayStreamOutcome::Completed);
+        assert!(response.first_token_ms.is_some());
+        assert_eq!(
+            response.response_body_bytes,
+            br#"{"object":"list","data":[]}"#.len() as u64
+        );
+        assert!(received.ends_with(b"0\r\n\r\n"));
+        assert!(!received.windows(17).any(|window| window == b"stream_incomplete"));
     }
 
     #[test]

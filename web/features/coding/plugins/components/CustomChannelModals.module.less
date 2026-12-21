@@ -115,7 +115,7 @@
 }
 
 .selectWide {
-  min-width: 260px;
+  min-width: 280px;
   max-width: 100%;
 }
 
@@ -479,19 +479,20 @@
 
 .smallButton {
   display: inline-flex;
-  min-height: 26px;
+  min-height: 30px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 0 8px;
+  gap: 5px;
+  padding: 0 10px;
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-tag);
   background: var(--pl-surface);
   color: var(--pl-text-secondary);
   cursor: pointer;
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 18px;
   white-space: nowrap;
   transition:
     color 150ms var(--pl-ease),
@@ -1831,7 +1832,7 @@
 .endpointRow {
   display: grid;
   min-width: 0;
-  grid-template-columns: 160px minmax(0, 1fr) auto;
+  grid-template-columns: 220px minmax(0, 1fr) auto;
   align-items: start;
   gap: 10px;
   padding: 8px 10px;
@@ -1840,6 +1841,26 @@
   &:last-child {
     border-bottom: none;
   }
+}
+
+.endpointRowEditing {
+  background: var(--pl-accent-bg);
+  box-shadow: inset 2px 0 0 var(--pl-accent);
+}
+
+.editingTag {
+  display: inline-flex;
+  min-height: 18px;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--pl-accent-border);
+  border-radius: var(--pl-radius-tag);
+  background: var(--pl-accent-bg);
+  color: var(--pl-accent-text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
 }
 
 /* Keep the Base URL / path columns on one vertical line even when protocol
@@ -1880,8 +1901,27 @@
   gap: 8px;
 }
 
+.endpointPathHint {
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.presetMenuItem {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.presetMenuItemMeta {
+  opacity: 0.65;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
 .endpointProtocolSelect {
-  width: 200px;
+  width: 240px;
   flex: 0 0 auto;
 }
 
@@ -1943,6 +1983,24 @@
 @media (max-width: 700px) {
   .detectGrid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .endpointRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .endpointIdentity {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .endpointRowActions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .endpointValues {
+    grid-column: 1 / -1;
   }
 
   .endpointProtocolSelect,

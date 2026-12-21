@@ -7624,7 +7624,20 @@
           "openaiChat": "OpenAI Chat",
           "openaiResponses": "OpenAI Responses",
           "anthropic": "Anthropic",
-          "gemini": "Gemini"
+          "gemini": "Gemini",
+          "openaiEmbeddings": "OpenAI 嵌入",
+          "jinaEmbeddings": "Jina 嵌入",
+          "geminiEmbeddings": "Gemini 嵌入",
+          "jinaRerank": "Jina 重排",
+          "typesafeSystemone": "TypeSafe Jev",
+          "openaiDecisions": "OpenAI 决策",
+          "openaiImageGeneration": "OpenAI 图像生成",
+          "openaiImageEdit": "OpenAI 图像编辑",
+          "openaiVideo": "OpenAI 视频",
+          "seedanceVideo": "Seedance 视频",
+          "openaiAudioSpeech": "OpenAI 语音合成",
+          "openaiAudioTranscriptions": "OpenAI 语音转写",
+          "openaiAudioTranslations": "OpenAI 语音翻译"
         },
         "editor": {
           "createTitle": "添加自定义渠道",
@@ -7657,7 +7670,9 @@
           "save": "保存",
           "create": "创建渠道",
           "saving": "保存中...",
-          "proxy": "网络代理"
+          "proxy": "网络代理",
+          "protocolDefaultPath": "默认路径：{{path}}",
+          "nonChatProtocolHint": "非对话能力协议：网关会通过对应的能力端点转发请求。"
         },
         "modelsModal": {
           "title": "管理模型 · {{name}}",
@@ -7894,7 +7909,8 @@
         "endpointsBadge": {
           "custom": "自定义端点",
           "baseUrl": "Base URL：{{url}}",
-          "path": "路径：{{path}}"
+          "path": "路径：{{path}}",
+          "allConfigured": "已配置 {{count}} 个端点"
         },
         "endpointsModal": {
           "title": "端点配置 · {{name}}",
@@ -7950,7 +7966,24 @@
           "save": "保存端点配置",
           "saving": "保存中…",
           "saved": "端点配置已保存",
-          "saveFailed": "保存端点配置失败：{{error}}"
+          "saveFailed": "保存端点配置失败：{{error}}",
+          "editEndpoint": "编辑 {{protocol}} 端点",
+          "saveEndpointEdit": "保存修改",
+          "editingTag": "编辑中",
+          "quickAdd": "快捷添加",
+          "quickAddHint": "按预设批量添加缺失的端点；基础 URL 与路径留空时沿用默认值。",
+          "presetAdded": "已添加 {{count}} 个端点",
+          "presetMissingCount": "可添加 {{count}} 个",
+          "presetAllConfigured": "已全部配置",
+          "addPathDefaultPlaceholder": "路径（留空使用 {{path}}）",
+          "pathModelHint": "路径中的 {{placeholder}} 会在请求时替换为模型 ID",
+          "preset": {
+            "openaiMultimodal": "OpenAI 多模态",
+            "openaiRag": "OpenAI 向量 + 重排",
+            "jinaSuite": "Jina 套件",
+            "jevDecision": "TypeSafe 决策接口",
+            "seedanceVideo": "Seedance 视频"
+          }
         },
         "usageModal": {
           "title": "用量查询 · {{name}}",
@@ -8057,6 +8090,15 @@
           "saved": "用量查询配置已保存",
           "saveFailed": "保存用量查询配置失败：{{error}}",
           "resetsAt": "重置时间：{{time}}"
+        },
+        "protocolGroup": {
+          "chat": "对话",
+          "embedding": "向量",
+          "rerank": "重排",
+          "decision": "决策",
+          "image": "图片",
+          "video": "视频",
+          "audio": "音频"
         }
       },
       "modelTest": {
@@ -8187,7 +8229,8 @@
         "emptyTags": "没有匹配的标签",
         "clear": "清除筛选",
         "reset": "重置",
-        "selectedCount": "已选 {{count}} 项"
+        "selectedCount": "已选 {{count}} 项",
+        "modelType": "模型类型"
       },
       "copySuccess": "已复制入口地址",
       "copyFailed": "复制失败：{{error}}",
@@ -8510,7 +8553,11 @@
         "chat": "对话",
         "embedding": "嵌入",
         "rerank": "重排",
-        "image": "图像"
+        "image": "图像",
+        "video": "视频",
+        "audio": "音频",
+        "systemone": "SystemOne 决策",
+        "decisions": "决策"
       },
       "associations": {
         "title": "模型关联 — {{modelId}}",

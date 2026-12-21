@@ -1,12 +1,32 @@
 import React from 'react';
 import { Tooltip } from 'antd';
 import { Google } from '@lobehub/icons';
+import {
+  Binary,
+  Boxes,
+  BrainCircuit,
+  Captions,
+  Clapperboard,
+  GitBranch,
+  ImagePlus,
+  Languages,
+  Layers3,
+  ListOrdered,
+  Video,
+  Volume2,
+  WandSparkles,
+} from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import type {
   CustomChannelEndpointOverride,
   CustomChannelProtocol,
 } from '@/services';
+import {
+  ENDPOINT_PROTOCOL_BADGE_LIMIT,
+  summarizeEndpointProtocolBadges,
+  type CustomChannelProtocolGroupId,
+} from '../utils/customChannelHelpers';
 import styles from './EndpointProtocolBadges.module.less';
 
 const PROTOCOL_BADGE_CLASS: Record<CustomChannelProtocol, string> = {
@@ -14,6 +34,19 @@ const PROTOCOL_BADGE_CLASS: Record<CustomChannelProtocol, string> = {
   'openai-responses': styles.badgeResponses,
   anthropic: styles.badgeAnthropic,
   gemini: styles.badgeGemini,
+  'openai-embeddings': styles.badgeEmbedding,
+  'jina-embeddings': styles.badgeEmbedding,
+  'gemini-embeddings': styles.badgeEmbedding,
+  'jina-rerank': styles.badgeRerank,
+  'typesafe-systemone': styles.badgeDecision,
+  'openai-decisions': styles.badgeDecision,
+  'openai-image-generation': styles.badgeImage,
+  'openai-image-edit': styles.badgeImage,
+  'openai-video': styles.badgeVideo,
+  'seedance-video': styles.badgeVideo,
+  'openai-audio-speech': styles.badgeAudio,
+  'openai-audio-transcriptions': styles.badgeAudio,
+  'openai-audio-translations': styles.badgeAudio,
 };
 
 /** Localized protocol name shared by the table tooltips and the endpoint dialog. */
@@ -30,8 +63,59 @@ export function endpointProtocolLabel(
       return t('plugins.accounts.custom.protocol.anthropic');
     case 'gemini':
       return t('plugins.accounts.custom.protocol.gemini');
+    case 'openai-embeddings':
+      return t('plugins.accounts.custom.protocol.openaiEmbeddings');
+    case 'jina-embeddings':
+      return t('plugins.accounts.custom.protocol.jinaEmbeddings');
+    case 'gemini-embeddings':
+      return t('plugins.accounts.custom.protocol.geminiEmbeddings');
+    case 'jina-rerank':
+      return t('plugins.accounts.custom.protocol.jinaRerank');
+    case 'typesafe-systemone':
+      return t('plugins.accounts.custom.protocol.typesafeSystemone');
+    case 'openai-decisions':
+      return t('plugins.accounts.custom.protocol.openaiDecisions');
+    case 'openai-image-generation':
+      return t('plugins.accounts.custom.protocol.openaiImageGeneration');
+    case 'openai-image-edit':
+      return t('plugins.accounts.custom.protocol.openaiImageEdit');
+    case 'openai-video':
+      return t('plugins.accounts.custom.protocol.openaiVideo');
+    case 'seedance-video':
+      return t('plugins.accounts.custom.protocol.seedanceVideo');
+    case 'openai-audio-speech':
+      return t('plugins.accounts.custom.protocol.openaiAudioSpeech');
+    case 'openai-audio-transcriptions':
+      return t('plugins.accounts.custom.protocol.openaiAudioTranscriptions');
+    case 'openai-audio-translations':
+      return t('plugins.accounts.custom.protocol.openaiAudioTranslations');
     default:
       return protocol;
+  }
+}
+
+/** Localized capability group heading for grouped protocol selectors. */
+export function endpointProtocolGroupLabel(
+  t: TFunction,
+  group: CustomChannelProtocolGroupId,
+): string {
+  switch (group) {
+    case 'chat':
+      return t('plugins.accounts.custom.protocolGroup.chat');
+    case 'embedding':
+      return t('plugins.accounts.custom.protocolGroup.embedding');
+    case 'rerank':
+      return t('plugins.accounts.custom.protocolGroup.rerank');
+    case 'decision':
+      return t('plugins.accounts.custom.protocolGroup.decision');
+    case 'image':
+      return t('plugins.accounts.custom.protocolGroup.image');
+    case 'video':
+      return t('plugins.accounts.custom.protocolGroup.video');
+    case 'audio':
+      return t('plugins.accounts.custom.protocolGroup.audio');
+    default:
+      return group;
   }
 }
 
@@ -89,6 +173,12 @@ const MessagesProtocolIcon: React.FC = () => (
   </svg>
 );
 
+const LUCIDE_ICON_PROPS = {
+  size: 14,
+  strokeWidth: 1.9,
+  'aria-hidden': true,
+} as const;
+
 function ProtocolMark({ protocol }: { protocol: CustomChannelProtocol }) {
   switch (protocol) {
     case 'openai-chat':
@@ -99,6 +189,32 @@ function ProtocolMark({ protocol }: { protocol: CustomChannelProtocol }) {
       return <MessagesProtocolIcon />;
     case 'gemini':
       return <Google size={14} />;
+    case 'openai-embeddings':
+      return <Binary {...LUCIDE_ICON_PROPS} />;
+    case 'jina-embeddings':
+      return <Layers3 {...LUCIDE_ICON_PROPS} />;
+    case 'gemini-embeddings':
+      return <Boxes {...LUCIDE_ICON_PROPS} />;
+    case 'jina-rerank':
+      return <ListOrdered {...LUCIDE_ICON_PROPS} />;
+    case 'typesafe-systemone':
+      return <BrainCircuit {...LUCIDE_ICON_PROPS} />;
+    case 'openai-decisions':
+      return <GitBranch {...LUCIDE_ICON_PROPS} />;
+    case 'openai-image-generation':
+      return <ImagePlus {...LUCIDE_ICON_PROPS} />;
+    case 'openai-image-edit':
+      return <WandSparkles {...LUCIDE_ICON_PROPS} />;
+    case 'openai-video':
+      return <Video {...LUCIDE_ICON_PROPS} />;
+    case 'seedance-video':
+      return <Clapperboard {...LUCIDE_ICON_PROPS} />;
+    case 'openai-audio-speech':
+      return <Volume2 {...LUCIDE_ICON_PROPS} />;
+    case 'openai-audio-transcriptions':
+      return <Captions {...LUCIDE_ICON_PROPS} />;
+    case 'openai-audio-translations':
+      return <Languages {...LUCIDE_ICON_PROPS} />;
     default:
       return null;
   }
@@ -162,6 +278,41 @@ const ProtocolTooltipContent: React.FC<ProtocolTooltipContentProps> = ({
   );
 };
 
+interface EndpointOverflowTooltipContentProps {
+  protocols: readonly CustomChannelProtocol[];
+  primaryProtocol?: CustomChannelProtocol;
+  overrides?: readonly CustomChannelEndpointOverride[];
+}
+
+/** Overflow tooltip lists every configured endpoint, not only the hidden ones. */
+const EndpointOverflowTooltipContent: React.FC<EndpointOverflowTooltipContentProps> = ({
+  protocols,
+  primaryProtocol,
+  overrides,
+}) => {
+  const { t } = useTranslation();
+  return (
+    <span className={styles.tooltipList}>
+      <span className={styles.tooltipListTitle}>
+        {t('plugins.accounts.custom.endpointsBadge.allConfigured', {
+          count: protocols.length,
+        })}
+      </span>
+      {protocols.map((protocol) => (
+        <span key={protocol} className={styles.tooltipListItem}>
+          <ProtocolTooltipContent
+            protocol={protocol}
+            isPrimary={primaryProtocol === undefined
+              ? undefined
+              : protocol === primaryProtocol}
+            override={overrides?.find((entry) => entry.protocol === protocol)}
+          />
+        </span>
+      ))}
+    </span>
+  );
+};
+
 interface EndpointProtocolBadgesProps {
   protocols: readonly CustomChannelProtocol[];
   /** Custom channels: the channel's primary protocol (default endpoint). */
@@ -171,12 +322,15 @@ interface EndpointProtocolBadgesProps {
   /** Makes the badge strip a button that opens the endpoint dialog. */
   onActivate?: () => void;
   activateLabel?: string;
+  /** Badge slots before the strip collapses the tail into a `+N` chip. */
+  maxVisibleBadges?: number;
   className?: string;
 }
 
 /**
  * Renders only the protocols a channel actually supports; unsupported protocols
- * are never shown greyed out.
+ * are never shown greyed out. Long strips collapse to a fixed slot count with a
+ * `+N` chip whose tooltip lists every configured endpoint.
  */
 const EndpointProtocolBadges: React.FC<EndpointProtocolBadgesProps> = ({
   protocols,
@@ -184,13 +338,17 @@ const EndpointProtocolBadges: React.FC<EndpointProtocolBadgesProps> = ({
   overrides,
   onActivate,
   activateLabel,
+  maxVisibleBadges = ENDPOINT_PROTOCOL_BADGE_LIMIT,
   className,
 }) => {
+  const { t } = useTranslation();
   if (protocols.length === 0) {
     return <span className={styles.placeholder}>—</span>;
   }
 
-  const badges = protocols.map((protocol) => {
+  const summary = summarizeEndpointProtocolBadges(protocols, maxVisibleBadges);
+
+  const badges = summary.visible.map((protocol) => {
     const isPrimary = primaryProtocol === undefined
       ? undefined
       : protocol === primaryProtocol;
@@ -215,6 +373,37 @@ const EndpointProtocolBadges: React.FC<EndpointProtocolBadgesProps> = ({
       </Tooltip>
     );
   });
+
+  if (summary.collapsed) {
+    badges.push(
+      <Tooltip
+        key="endpoint-overflow"
+        trigger={['hover', 'focus']}
+        title={(
+          <EndpointOverflowTooltipContent
+            protocols={protocols}
+            primaryProtocol={primaryProtocol}
+            overrides={overrides}
+          />
+        )}
+      >
+        <span
+          className={styles.badgeWrap}
+          tabIndex={onActivate ? undefined : 0}
+        >
+          <span
+            className={styles.overflowBadge}
+            role="img"
+            aria-label={t('plugins.accounts.custom.endpointsBadge.allConfigured', {
+              count: protocols.length,
+            })}
+          >
+            {`+${summary.overflowCount}`}
+          </span>
+        </span>
+      </Tooltip>,
+    );
+  }
 
   if (!onActivate) {
     return (

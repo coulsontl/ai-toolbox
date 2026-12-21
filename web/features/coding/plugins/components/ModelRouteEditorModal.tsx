@@ -29,8 +29,10 @@ import {
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
   MODEL_ROUTE_DEVELOPER_ORDER,
+  MODEL_ROUTE_MODEL_TYPES,
   MODEL_ROUTE_REASONING_EFFORTS,
   modelRouteDeveloperLabel,
+  modelRouteModelTypeLabel,
   normalizeModelRouteCard,
   normalizePricingDraftValue,
   presetModelToRouteFields,
@@ -68,8 +70,6 @@ const formatTokenCount = (value: number): string => {
   }
   return String(value);
 };
-
-const MODEL_TYPE_OPTIONS: ModelRouteModelType[] = ['chat', 'embedding', 'rerank', 'image'];
 
 /** How long a hand-edited model ID waits before its pricing lookup runs. */
 const PRICING_LOOKUP_DEBOUNCE_MS = 250;
@@ -262,15 +262,9 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     [t],
   );
 
-  const modelTypeOptions = React.useMemo(() => MODEL_TYPE_OPTIONS.map((value) => ({
+  const modelTypeOptions = React.useMemo(() => MODEL_ROUTE_MODEL_TYPES.map((value) => ({
     value,
-    label: value === 'embedding'
-      ? t('plugins.routes.modelType.embedding')
-      : value === 'rerank'
-        ? t('plugins.routes.modelType.rerank')
-        : value === 'image'
-          ? t('plugins.routes.modelType.image')
-          : t('plugins.routes.modelType.chat'),
+    label: modelRouteModelTypeLabel(value, t),
   })), [t]);
 
   const presetModels = React.useMemo(() => {

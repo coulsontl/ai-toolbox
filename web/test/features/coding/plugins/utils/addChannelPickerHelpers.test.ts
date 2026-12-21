@@ -88,20 +88,38 @@ test('isPluginProviderLoginDisabled only locks single-account channels with an a
   assert.equal(isPluginProviderLoginDisabled({ single: false }, 3), false);
 });
 
-test('default presets hide blank and expose the 18 built-in API templates', () => {
-  assert.equal(CUSTOM_CHANNEL_PRESETS.length, 19);
+test('default presets hide blank and expose the 20 built-in API templates', () => {
+  assert.equal(CUSTOM_CHANNEL_PRESETS.length, 21);
   const result = filterAddChannelPickerItems({
     providers: [],
     customChannels: [],
     accountCountByProvider: {},
   });
-  assert.equal(result.filteredPresets.length, 18);
-  assert.equal(result.counts.template, 18);
-  assert.equal(result.counts.all, 18);
+  assert.equal(result.filteredPresets.length, 20);
+  assert.equal(result.counts.template, 20);
+  assert.equal(result.counts.all, 20);
   assert.equal(result.filteredPresets.some((preset) => preset.id === 'blank'), false);
   assert.equal(result.filteredPresets.some((preset) => preset.id === 'xai'), true);
   assert.equal(result.filteredPresets.some((preset) => preset.id === 'newapi'), true);
   assert.equal(result.filteredPresets[0]?.id, 'newapi');
+  assert.deepEqual(
+    result.filteredPresets.find((preset) => preset.id === 'jina'),
+    {
+      id: 'jina',
+      label: 'Jina AI',
+      protocol: 'jina-embeddings',
+      baseUrl: 'https://api.jina.ai/v1',
+    },
+  );
+  assert.deepEqual(
+    result.filteredPresets.find((preset) => preset.id === 'typesafe'),
+    {
+      id: 'typesafe',
+      label: 'TypeSafe (Jev)',
+      protocol: 'typesafe-systemone',
+      baseUrl: '',
+    },
+  );
   assert.equal(
     result.filteredPresets.find((preset) => preset.id === 'minimax')?.baseUrl,
     'https://api.minimaxi.com/v1',
@@ -129,7 +147,7 @@ test('category selects visible sections while counts stay independent of categor
     ],
     accountCountByProvider: {},
   };
-  const expectedCounts = { all: 22, plugin: 2, template: 18, existing: 2 };
+  const expectedCounts = { all: 24, plugin: 2, template: 20, existing: 2 };
 
   const all = filterAddChannelPickerItems({ ...input, category: 'all' });
   assert.equal(all.showPlugins, true);
@@ -142,7 +160,7 @@ test('category selects visible sections while counts stay independent of categor
   assert.equal(pluginOnly.showTemplates, false);
   assert.equal(pluginOnly.showExisting, false);
   assert.deepEqual(pluginOnly.counts, expectedCounts);
-  assert.equal(pluginOnly.filteredPresets.length, 18);
+  assert.equal(pluginOnly.filteredPresets.length, 20);
   assert.equal(pluginOnly.filteredCustomChannels.length, 2);
 
   const templateOnly = filterAddChannelPickerItems({ ...input, category: 'template' });

@@ -492,6 +492,17 @@ impl SseUsageCollector {
         if let Some(tier) = service_tier_from_value(value) {
             self.service_tier = Some(tier);
         }
+        // OpenAI image-generation streams carry usage on the terminal
+        // `image_generation.completed` event, in the same non-chat `usage`
+        // shape (prompt/input + total tokens) as the non-streaming endpoint.
+        if matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("image_generation.completed")
+        ) {
+            let parsed = non_chat_usage(value);
+            self.usage.merge_non_anthropic_snapshot(parsed);
+            return;
+        }
         // A converted stream's `message_start` carries the client-facing
         // request estimate, not upstream usage; recording it would replace the
         // real trailing counts with a guess (the estimate can exceed them).
@@ -851,10 +862,11 @@ fn is_responses_delta_event(event_name: Option<&str>, value: &Value) -> bool {
 /// cross-protocol non-success outcomes, and those must not collapse to Success.
 fn classify_terminal_event_name(name: &str) -> Option<SseTerminalKind> {
     match name.trim() {
-        "message_stop" | "speech.audio.done" | "transcript.text.done" => {
-            Some(SseTerminalKind::Success)
-        }
-        "error" | "response.failed" => Some(SseTerminalKind::Failed),
+        "message_stop"
+        | "speech.audio.done"
+        | "transcript.text.done"
+        | "image_generation.completed" => Some(SseTerminalKind::Success),
+        "error" | "response.failed" | "image_generation.failed" => Some(SseTerminalKind::Failed),
         "response.incomplete" => Some(SseTerminalKind::Incomplete),
         "response.cancelled" | "response.canceled" => Some(SseTerminalKind::Canceled),
         "response.completed" => None,
@@ -1006,6 +1018,63 @@ pub(super) fn flattened_flush_boundary(buffer: &[u8]) -> usize {
         };
     }
     boundary
+}
+
+/// Parse usage from a non-chat JSON or SSE response body.
+///
+/// Supports the `usage` envelope used by embeddings, rerank, SystemOne,
+/// decisions and image generation (`prompt_tokens` / `input_tokens`,
+/// `completion_tokens` / `output_tokens`, `total_tokens`) as well as Gemini's
+/// `usageMetadata`. When one side is omitted but `total_tokens` is present, the
+/// missing side is derived so the recorded total stays equal to the upstream
+/// total.
+pub fn from_non_chat_response_body(body: &[u8]) -> TokenUsage {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        return non_chat_usage(&value);
+    }
+    let text = String::from_utf8_lossy(body).replace("\r\n", "\n");
+    let mut usage = TokenUsage::default();
+    for block in text.split("\n\n") {
+        let data = block
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|line| line.strip_prefix(' ').unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.trim().is_empty() || data.trim() == "[DONE]" {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(&data) {
+            usage.merge_non_anthropic_snapshot(non_chat_usage(&value));
+        }
+    }
+    usage
+}
+
+fn non_chat_usage(value: &Value) -> TokenUsage {
+    if value.get("usageMetadata").is_some() {
+        return gemini_usage(value);
+    }
+    let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) else {
+        return TokenUsage::default();
+    };
+    let prompt = first_u64_at_paths(usage, &["/prompt_tokens", "/input_tokens"]);
+    let completion = first_u64_at_paths(usage, &["/completion_tokens", "/output_tokens"]);
+    let total = first_u64_at_paths(usage, &["/total_tokens"]);
+    let (input_tokens, output_tokens) = match (prompt, completion, total) {
+        (Some(input), Some(output), _) => (Some(input), Some(output)),
+        (Some(input), None, Some(total)) => (Some(input), Some(total.saturating_sub(input))),
+        (None, Some(output), Some(total)) => (Some(total.saturating_sub(output)), Some(output)),
+        (Some(input), None, None) => (Some(input), None),
+        (None, Some(output), None) => (None, Some(output)),
+        (None, None, Some(total)) => (Some(total), Some(0)),
+        (None, None, None) => (None, None),
+    };
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        ..Default::default()
+    }
 }
 
 pub fn from_response_body(cli_key: GatewayCliKey, body: &[u8]) -> TokenUsage {
@@ -3144,5 +3213,73 @@ data: [DONE]
         );
         assert_eq!(parsed.input_tokens, Some(7));
         assert_eq!(parsed.output_tokens, Some(3));
+    }
+
+    #[test]
+    fn non_chat_usage_parses_prompt_total_and_input_tokens() {
+        let full = serde_json::to_vec(&serde_json::json!({
+            "data": [{"embedding": [0.1]}],
+            "usage": {"prompt_tokens": 12, "total_tokens": 12}
+        }))
+        .unwrap();
+        let usage = from_non_chat_response_body(&full);
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.output_tokens, Some(0));
+        assert_eq!(usage.total_tokens(), Some(12));
+
+        let input_only = serde_json::to_vec(&serde_json::json!({
+            "answers": {},
+            "usage": {"input_tokens": 40, "output_tokens": 5}
+        }))
+        .unwrap();
+        let usage = from_non_chat_response_body(&input_only);
+        assert_eq!(usage.input_tokens, Some(40));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.total_tokens(), Some(45));
+
+        let total_only = serde_json::to_vec(&serde_json::json!({
+            "usage": {"total_tokens": 33}
+        }))
+        .unwrap();
+        let usage = from_non_chat_response_body(&total_only);
+        assert_eq!(usage.input_tokens, Some(33));
+        assert_eq!(usage.total_tokens(), Some(33));
+
+        let derived = serde_json::to_vec(&serde_json::json!({
+            "usage": {"input_tokens": 10, "total_tokens": 25}
+        }))
+        .unwrap();
+        let usage = from_non_chat_response_body(&derived);
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(15));
+        assert_eq!(usage.total_tokens(), Some(25));
+
+        let sse = b"event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"AA\"}\n\n\
+event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"BB\",\"usage\":{\"input_tokens\":10,\"output_tokens\":90,\"total_tokens\":100}}\n\n";
+        let usage = from_non_chat_response_body(sse);
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(90));
+        assert_eq!(usage.total_tokens(), Some(100));
+    }
+
+    #[test]
+    fn image_generation_stream_completed_event_is_terminal_success() {
+        let mut collector = SseUsageCollector::default();
+        collector.push_chunk(
+            GatewayCliKey::OpenCode,
+            b"event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"BB\",\"usage\":{\"total_tokens\":100,\"input_tokens\":10,\"output_tokens\":90}}\n\n",
+        );
+        assert_eq!(collector.terminal_kind(), Some(SseTerminalKind::Success));
+        let usage = collector.finish(GatewayCliKey::OpenCode);
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(90));
+        assert_eq!(usage.total_tokens(), Some(100));
+
+        let mut failed = SseUsageCollector::default();
+        failed.push_chunk(
+            GatewayCliKey::OpenCode,
+            b"event: image_generation.failed\ndata: {\"type\":\"image_generation.failed\",\"error\":{\"message\":\"boom\"}}\n\n",
+        );
+        assert_eq!(failed.terminal_kind(), Some(SseTerminalKind::Failed));
     }
 }

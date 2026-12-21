@@ -300,6 +300,8 @@ pub enum PluginEntityKind {
     ApiKey,
     /// The singleton plugin check-in orchestration schedule record.
     CheckinSchedule,
+    /// One asynchronous video generation task routed through a custom channel.
+    VideoTask,
 }
 
 impl PluginEntityKind {
@@ -320,6 +322,7 @@ impl PluginEntityKind {
             Self::TaskNotifySettings => "task_notify_settings",
             Self::ApiKey => "api_key",
             Self::CheckinSchedule => "checkin_schedule",
+            Self::VideoTask => "video_task",
         }
     }
 }
@@ -936,6 +939,7 @@ mod tests {
                     DbTable::PluginEntity(PluginEntityKind::ScheduledTask),
                     DbTable::PluginEntity(PluginEntityKind::TaskNotifySettings),
                     DbTable::PluginEntity(PluginEntityKind::CheckinSchedule),
+                    DbTable::PluginEntity(PluginEntityKind::VideoTask),
                 ],
             ),
         ];

@@ -13,6 +13,7 @@ import type {
   CustomBodyOverride,
   CustomChannelEndpointOverride,
   CustomChannelModelProtocol,
+  CustomChannelProtocol,
   CustomChannelView,
   CustomHeaderOverride,
   DetectedCustomChannelEndpoint,
@@ -25,6 +26,7 @@ import type {
 } from '../../../../../services/pluginsApi.ts';
 import {
   appendCustomChannelApiKeys,
+  applyEndpointPreset,
   buildChannelTableGridLayout,
   canDeleteCustomChannelApiKeys,
   canDisableCustomChannelApiKey,
@@ -39,6 +41,12 @@ import {
   computeChannelStats,
   computeCommonChannelTags,
   countEnabledCustomChannelApiKeys,
+  CUSTOM_CHANNEL_CHAT_PROTOCOLS,
+  CUSTOM_CHANNEL_ENDPOINT_PRESETS,
+  CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS,
+  CUSTOM_CHANNEL_PROTOCOL_GROUPS,
+  CUSTOM_CHANNEL_PROTOCOL_NPM,
+  CUSTOM_CHANNEL_PROTOCOLS,
   customChannelKeyStrategyLabel,
   customChannelKeyStrategyShortLabel,
   customChannelModelAliasLabel,
@@ -46,6 +54,7 @@ import {
   DEFAULT_CHANNEL_COLUMN_VISIBILITY,
   defaultEndpointPathForProtocol,
   diffBulkChannelTags,
+  ENDPOINT_PROTOCOL_BADGE_LIMIT,
   filterChannelRows,
   filterCustomChannelModels,
   filterFetchedCustomChannelModels,
@@ -60,6 +69,7 @@ import {
   getChannelRowStatus,
   getChannelRowTags,
   getCustomChannelOrigin,
+  groupCustomChannelProtocols,
   isBlankHeaderOverride,
   isCustomChannelProvider,
   isMeaningfulBodyOverride,
@@ -81,6 +91,7 @@ import {
   sanitizeHeaderOverrides,
   summarizeChannelQuotaSnapshot,
   summarizeCustomChannelQuota,
+  summarizeEndpointProtocolBadges,
   summarizePluginChannelQuota,
   validateCustomChannelEndpointOverride,
   validateCustomChannelModelProtocol,
@@ -196,6 +207,12 @@ test('customChannelToProviderRow maps every protocol to its AI SDK package', () 
     );
     assert.equal(row.npm, npm);
     assert.equal(row.models[0].npm, npm);
+  }
+  for (const protocol of CUSTOM_CHANNEL_PROTOCOLS) {
+    const row = customChannelToProviderRow(channelFixture({ protocol }));
+    assert.equal(row.npm, CUSTOM_CHANNEL_PROTOCOL_NPM[protocol]);
+    assert.equal(row.models[0].npm, CUSTOM_CHANNEL_PROTOCOL_NPM[protocol]);
+    assert.ok(row.npm.length > 0);
   }
 });
 
@@ -553,6 +570,7 @@ test('collectPresetModelsForProtocol reads the protocol npm group and dedupes', 
     ['claude-test'],
   );
   assert.deepEqual(collectPresetModelsForProtocol(presetMap, 'gemini'), []);
+  assert.deepEqual(collectPresetModelsForProtocol(presetMap, 'seedance-video'), []);
 });
 
 test('formatCustomChannelKeyPreview appends the hidden-key count', () => {
@@ -859,13 +877,218 @@ test('plugin provider protocols derive from npm, model npm and also lists', () =
   );
 });
 
+test('custom channel protocol catalog covers all 17 capability protocols', () => {
+  const expected: CustomChannelProtocol[] = [
+    'openai-chat',
+    'openai-responses',
+    'anthropic',
+    'gemini',
+    'openai-embeddings',
+    'jina-embeddings',
+    'gemini-embeddings',
+    'jina-rerank',
+    'typesafe-systemone',
+    'openai-decisions',
+    'openai-image-generation',
+    'openai-image-edit',
+    'openai-video',
+    'seedance-video',
+    'openai-audio-speech',
+    'openai-audio-transcriptions',
+    'openai-audio-translations',
+  ];
+
+  assert.deepEqual([...CUSTOM_CHANNEL_PROTOCOLS], expected);
+  assert.equal(new Set(CUSTOM_CHANNEL_PROTOCOLS).size, 17);
+  assert.deepEqual(
+    [...CUSTOM_CHANNEL_CHAT_PROTOCOLS],
+    ['openai-chat', 'openai-responses', 'anthropic', 'gemini'],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_PROTOCOL_GROUPS.map((group) => [group.id, group.protocols.length]),
+    [
+      ['chat', 4],
+      ['embedding', 3],
+      ['rerank', 1],
+      ['decision', 2],
+      ['image', 2],
+      ['video', 2],
+      ['audio', 3],
+    ],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_PROTOCOL_GROUPS.flatMap((group) => [...group.protocols]),
+    expected,
+  );
+  for (const protocol of expected) {
+    assert.ok(CUSTOM_CHANNEL_PROTOCOL_NPM[protocol].length > 0);
+    assert.ok(CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS[protocol].startsWith('/'));
+  }
+});
+
+test('groupCustomChannelProtocols filters to the requested subset in group order', () => {
+  assert.deepEqual(
+    groupCustomChannelProtocols(['seedance-video', 'openai-chat', 'jina-embeddings']),
+    [
+      { id: 'chat', protocols: ['openai-chat'] },
+      { id: 'embedding', protocols: ['jina-embeddings'] },
+      { id: 'video', protocols: ['seedance-video'] },
+    ],
+  );
+  assert.deepEqual(groupCustomChannelProtocols([]), []);
+  assert.deepEqual(
+    groupCustomChannelProtocols(CUSTOM_CHANNEL_PROTOCOLS),
+    CUSTOM_CHANNEL_PROTOCOL_GROUPS.map((group) => ({
+      id: group.id,
+      protocols: [...group.protocols],
+    })),
+  );
+});
+
 test('default endpoint paths cover every custom channel protocol', () => {
-  assert.equal(defaultEndpointPathForProtocol('openai-chat'), '/v1/chat/completions');
-  assert.equal(defaultEndpointPathForProtocol('openai-responses'), '/v1/responses');
-  assert.equal(defaultEndpointPathForProtocol('anthropic'), '/v1/messages');
-  assert.equal(
-    defaultEndpointPathForProtocol('gemini'),
-    '/v1beta/models/{model}:generateContent',
+  const expected: Record<CustomChannelProtocol, string> = {
+    'openai-chat': '/v1/chat/completions',
+    'openai-responses': '/v1/responses',
+    anthropic: '/v1/messages',
+    gemini: '/v1beta/models/{model}:generateContent',
+    'openai-embeddings': '/v1/embeddings',
+    'jina-embeddings': '/v1/embeddings',
+    'gemini-embeddings': '/v1beta/models/{model}:embedContent',
+    'jina-rerank': '/v1/rerank',
+    'typesafe-systemone': '/v1/systemone',
+    'openai-decisions': '/v1/decisions',
+    'openai-image-generation': '/v1/images/generations',
+    'openai-image-edit': '/v1/images/edits',
+    'openai-video': '/v1/videos',
+    'seedance-video': '/api/v3/contents/generations/tasks',
+    'openai-audio-speech': '/v1/audio/speech',
+    'openai-audio-transcriptions': '/v1/audio/transcriptions',
+    'openai-audio-translations': '/v1/audio/translations',
+  };
+  for (const [protocol, path] of Object.entries(expected)) {
+    const typedProtocol = protocol as CustomChannelProtocol;
+    assert.equal(CUSTOM_CHANNEL_PROTOCOL_DEFAULT_PATHS[typedProtocol], path);
+    assert.equal(defaultEndpointPathForProtocol(typedProtocol), path);
+  }
+});
+
+test('endpoint presets batch add missing protocols with blank overrides', () => {
+  assert.deepEqual(
+    CUSTOM_CHANNEL_ENDPOINT_PRESETS.map((preset) => preset.id),
+    ['openai-multimodal', 'openai-rag', 'jina-suite', 'jev-decision', 'seedance-video'],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_ENDPOINT_PRESETS.find((preset) => preset.id === 'openai-multimodal')
+      ?.protocols,
+    [
+      'openai-embeddings',
+      'openai-image-generation',
+      'openai-image-edit',
+      'openai-audio-speech',
+      'openai-audio-transcriptions',
+      'openai-audio-translations',
+      'openai-video',
+    ],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_ENDPOINT_PRESETS.find((preset) => preset.id === 'openai-rag')?.protocols,
+    ['openai-embeddings', 'jina-rerank'],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_ENDPOINT_PRESETS.find((preset) => preset.id === 'jina-suite')?.protocols,
+    ['jina-embeddings', 'jina-rerank'],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_ENDPOINT_PRESETS.find((preset) => preset.id === 'jev-decision')?.protocols,
+    ['typesafe-systemone', 'openai-decisions'],
+  );
+  assert.deepEqual(
+    CUSTOM_CHANNEL_ENDPOINT_PRESETS.find((preset) => preset.id === 'seedance-video')?.protocols,
+    ['seedance-video'],
+  );
+
+  const existing: CustomChannelEndpointOverride[] = [
+    { protocol: 'openai-embeddings', baseUrl: 'https://api.example.com', path: '/embeddings' },
+  ];
+  const next = applyEndpointPreset(existing, [
+    'openai-embeddings',
+    'jina-rerank',
+    'jina-rerank',
+    'seedance-video',
+  ]);
+  assert.deepEqual(next, [
+    existing[0],
+    { protocol: 'jina-rerank', baseUrl: '', path: '' },
+    { protocol: 'seedance-video', baseUrl: '', path: '' },
+  ]);
+  assert.equal(next[0], existing[0]);
+  assert.equal(existing.length, 1);
+
+  const unchanged = applyEndpointPreset(existing, ['openai-embeddings']);
+  assert.deepEqual(unchanged, [existing[0]]);
+  assert.notEqual(unchanged, existing);
+});
+
+test('endpoint badge summary collapses long strips into an overflow slot', () => {
+  assert.equal(ENDPOINT_PROTOCOL_BADGE_LIMIT, 4);
+  const four: CustomChannelProtocol[] = [
+    'openai-chat',
+    'openai-responses',
+    'anthropic',
+    'gemini',
+  ];
+  assert.deepEqual(summarizeEndpointProtocolBadges(four), {
+    visible: four,
+    hidden: [],
+    overflowCount: 0,
+    collapsed: false,
+  });
+
+  const five: CustomChannelProtocol[] = [...four, 'openai-embeddings'];
+  assert.deepEqual(summarizeEndpointProtocolBadges(five), {
+    visible: ['openai-chat', 'openai-responses', 'anthropic'],
+    hidden: ['gemini', 'openai-embeddings'],
+    overflowCount: 2,
+    collapsed: true,
+  });
+
+  const seven: CustomChannelProtocol[] = [
+    ...five,
+    'jina-rerank',
+    'seedance-video',
+  ];
+  assert.deepEqual(summarizeEndpointProtocolBadges(seven, 1), {
+    visible: ['openai-chat'],
+    hidden: seven.slice(1),
+    overflowCount: 6,
+    collapsed: true,
+  });
+  assert.deepEqual(summarizeEndpointProtocolBadges([]), {
+    visible: [],
+    hidden: [],
+    overflowCount: 0,
+    collapsed: false,
+  });
+});
+
+test('custom channel supported protocols include non-chat capabilities', () => {
+  assert.deepEqual(
+    resolveCustomChannelSupportedProtocols({
+      protocol: 'seedance-video',
+      endpoints: [
+        { protocol: 'jina-rerank', baseUrl: '', path: '' },
+        { protocol: 'openai-embeddings', baseUrl: '', path: '' },
+        { protocol: 'openai-chat', baseUrl: '', path: '' },
+      ],
+    }),
+    ['openai-chat', 'openai-embeddings', 'jina-rerank', 'seedance-video'],
+  );
+  assert.deepEqual(
+    resolveCustomChannelSupportedProtocols({
+      protocol: 'jina-embeddings',
+      endpoints: [],
+    }),
+    ['jina-embeddings'],
   );
 });
 
@@ -940,6 +1163,34 @@ test('endpoint override validation rejects duplicates, bad URLs and absolute pat
       protocol: 'openai-chat',
       baseUrl: '   ',
       path: '   ',
+    }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      path: '/v1/messages',
+    }, 'anthropic'),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'anthropic',
+    }, 'gemini'),
+    'duplicateProtocol',
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'seedance-video',
+      path: '/api/v3/contents/generations/tasks',
+    }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelEndpointOverride(existing, {
+      protocol: 'openai-audio-translations',
+      path: '/v1/audio/translations',
     }),
     null,
   );
@@ -1046,6 +1297,36 @@ test('model protocol validation enforces model, uniqueness and endpoint availabi
       protocols: ['anthropic', 'openai-chat'],
     }),
     null,
+  );
+
+  const multimodal: CustomChannelProtocol[] = [
+    'jina-embeddings',
+    'jina-rerank',
+    'typesafe-systemone',
+    'openai-decisions',
+    'seedance-video',
+    'openai-audio-speech',
+  ];
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, multimodal, {
+      model: 'embed-model',
+      protocols: ['jina-embeddings', 'jina-rerank'],
+    }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, multimodal, {
+      model: 'decision-model',
+      protocols: ['typesafe-systemone', 'openai-decisions'],
+    }),
+    null,
+  );
+  assert.equal(
+    validateCustomChannelModelProtocol(existing, multimodal, {
+      model: 'video-model',
+      protocols: ['openai-video'],
+    }),
+    'protocolUnavailable',
   );
 });
 

@@ -55,6 +55,49 @@
   --ep-color: var(--pl-protocol-gemini);
 }
 
+.badgeEmbedding {
+  --ep-color: var(--pl-protocol-embedding);
+}
+
+.badgeRerank {
+  --ep-color: var(--pl-protocol-rerank);
+}
+
+.badgeDecision {
+  --ep-color: var(--pl-protocol-decision);
+}
+
+.badgeImage {
+  --ep-color: var(--pl-protocol-image);
+}
+
+.badgeVideo {
+  --ep-color: var(--pl-protocol-video);
+}
+
+.badgeAudio {
+  --ep-color: var(--pl-protocol-audio);
+}
+
+.overflowBadge {
+  display: inline-flex;
+  min-width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0 5px;
+  border: 1px solid var(--pl-border-strong);
+  border-radius: 999px;
+  background: var(--pl-surface-raised);
+  color: var(--pl-text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 1;
+}
+
 .placeholder {
   color: var(--pl-text-muted);
   font-size: 12px;
@@ -115,6 +158,25 @@
   opacity: 0.78;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10.5px;
+}
+
+.tooltipList {
+  display: flex;
+  min-width: 0;
+  max-width: 340px;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tooltipListTitle {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.tooltipListItem {
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

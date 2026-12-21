@@ -49,6 +49,7 @@ import {
   buildModelRouteProviderModelIds,
   buildModelRouteTableGridLayout,
   collectModelRouteProviderOptions,
+  collectModelRouteModelTypeOptions,
   collectModelRouteTagOptions,
   countRouteChannelAvailability,
   DEFAULT_MODEL_ROUTE_COLUMN_VISIBILITY,
@@ -57,7 +58,9 @@ import {
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
   modelRouteDeveloperLabel,
+  modelRouteModelTypeLabel,
   normalizeModelRouteCard,
+  normalizeModelRouteModelType,
   normalizeModelRouteColumnVisibility,
   resolveModelRouteTargetStatus,
   type ModelRouteChannelAvailability,
@@ -158,6 +161,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
   const [statusFilters, setStatusFilters] = React.useState<ModelRouteStatusOption[]>([]);
   const [providerFilter, setProviderFilter] = React.useState('');
   const [tagFilter, setTagFilter] = React.useState('');
+  const [modelTypeFilter, setModelTypeFilter] = React.useState('');
   const [columnVisibility, setColumnVisibility] = React.useState<ModelRouteColumnVisibility>(
     () => loadStoredColumnVisibility(),
   );
@@ -685,6 +689,11 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     [providerTagsById, routes],
   );
 
+  const modelTypeOptions = React.useMemo(
+    () => collectModelRouteModelTypeOptions(routes),
+    [routes],
+  );
+
   React.useEffect(() => {
     if (
       providerFilter
@@ -700,14 +709,25 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     }
   }, [tagFilter, tagOptions]);
 
+  React.useEffect(() => {
+    if (
+      modelTypeFilter
+      && !modelTypeOptions.some((option) => option.modelType === modelTypeFilter)
+    ) {
+      setModelTypeFilter('');
+    }
+  }, [modelTypeFilter, modelTypeOptions]);
+
   const filteredRoutes = React.useMemo(() => filterModelRoutes(routes, {
     search,
     statuses: statusFilters,
     providerId: providerFilter || undefined,
     tag: tagFilter || undefined,
+    modelType: modelTypeFilter || undefined,
     providerNameById,
     providerTagsById,
   }), [
+    modelTypeFilter,
     providerFilter,
     providerNameById,
     providerTagsById,
@@ -753,6 +773,15 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     [tagOptions],
   );
 
+  const modelTypeFilterOptions = React.useMemo<FacetedFilterOption[]>(
+    () => modelTypeOptions.map((option) => ({
+      value: option.modelType,
+      label: modelRouteModelTypeLabel(option.modelType, t),
+      count: option.count,
+    })),
+    [modelTypeOptions, t],
+  );
+
   const tableGridLayout = React.useMemo(
     () => buildModelRouteTableGridLayout(columnVisibility),
     [columnVisibility],
@@ -789,7 +818,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const hasActiveFilters = statusFilters.length > 0
     || providerFilter !== ''
-    || tagFilter !== '';
+    || tagFilter !== ''
+    || modelTypeFilter !== '';
 
   const handleStatusFilterChange = React.useCallback((nextValues: string[]) => {
     setStatusFilters(nextValues.filter(isValidStatusFilterOption));
@@ -799,6 +829,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
     setStatusFilters([]);
     setProviderFilter('');
     setTagFilter('');
+    setModelTypeFilter('');
   };
 
   const handleColumnVisibilityChange = React.useCallback(
@@ -1172,6 +1203,8 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
 
   const renderRouteRow = (route: PluginModelRouteRecord) => {
     const displayName = route.displayName.trim() || route.modelId;
+    const modelType = normalizeModelRouteModelType(route.modelType);
+    const modelTypeLabel = modelRouteModelTypeLabel(modelType, t);
     const { strategy: strategyText, sticky: stickyText } = formatRouteStrategy(route);
     const enabledTargetCount = route.targets.filter((target) => target.enabled).length;
     const { availableCount, unavailableChannelCount } = channelCountsByRoute.get(route.id) ?? {
@@ -1216,6 +1249,7 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             <span className={styles.modelName} title={displayName}>
               {displayName}
             </span>
+            <span className={styles.modelTypeTag}>{modelTypeLabel}</span>
           </div>
           {columnVisibility.modelId ? (
             <div className={styles.modelIdCell}>
@@ -1372,6 +1406,18 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
             clearText={t('plugins.routes.filters.clear')}
             selectedCountLabel={(count) =>
               t('plugins.routes.filters.selectedCount', { count })}
+          />
+          <ChannelFacetedFilter
+            title={t('plugins.routes.filters.modelType')}
+            options={modelTypeFilterOptions}
+            selectedValues={modelTypeFilter ? [modelTypeFilter] : []}
+            onChange={(nextValues) => setModelTypeFilter(nextValues[0] ?? '')}
+            singleSelect
+            searchable={false}
+            clearText={t('plugins.routes.filters.clear')}
+            selectedCountLabel={(count) =>
+              t('plugins.routes.filters.selectedCount', { count })}
+            popoverWidth={200}
           />
           <ChannelFacetedFilter
             title={t('plugins.routes.filters.channels')}
