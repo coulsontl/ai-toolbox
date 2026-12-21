@@ -2492,6 +2492,50 @@ async fn single_port_router_serves_spa_for_exact_mcp_path() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_port_start_registers_public_listener_for_self_loopback_guard() {
+    let _lock = GLOBAL_STATE_LOCK.lock().await;
+    let _guard = GlobalGatewayStateGuard;
+    let server = TestServer::start(TestServerOptions::default()).await;
+    assert!(server.state.config.single_port());
+    set_internal_peer_secret(TEST_INTERNAL_PEER_SECRET.to_string());
+
+    // Simulate the bootstrap panel listener that accepts public traffic and
+    // reverse-proxies gateway paths to the internal loopback listener.
+    let public_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let public_addr = public_listener.local_addr().unwrap();
+    let status = crate::bootstrap::start_gateway(
+        &server.app,
+        &server.db,
+        server.state.config.as_ref(),
+        &server.data_dir,
+        public_addr,
+    )
+    .expect("start single-port gateway");
+    let internal_addr: SocketAddr = format!(
+        "127.0.0.1:{}",
+        status.listen_port.expect("gateway listening port")
+    )
+    .parse()
+    .unwrap();
+    assert_ne!(internal_addr.port(), public_addr.port());
+
+    let gateway_state = server.app.state::<ProxyGatewayState>();
+    let guarded = gateway_state.self_loopback_listen_addrs();
+    assert!(
+        guarded.contains(&public_addr),
+        "public proxy listener {public_addr} must be registered for self-loopback checks: {guarded:?}"
+    );
+    assert!(
+        guarded.contains(&internal_addr),
+        "internal gateway listener {internal_addr} must stay guarded: {guarded:?}"
+    );
+    if let Ok(mut manager) = gateway_state.manager.lock() {
+        manager.clear_extra_loopback_addrs();
+    }
+    drop(public_listener);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_port_gateway_proxy_routing_and_fail_closed_401() {
     let _lock = GLOBAL_STATE_LOCK.lock().await;
     let _guard = GlobalGatewayStateGuard;

@@ -26,6 +26,9 @@ pub(super) struct VideoTaskRecord {
     pub requested_model: String,
     pub upstream_model: String,
     pub api_key_id: Option<String>,
+    /// The plugin provider account that created the task, when it went
+    /// through a plugin channel.
+    pub account_key: Option<String>,
     /// RFC3339 timestamp.
     pub created_at: String,
 }
@@ -46,6 +49,7 @@ pub(super) fn put_video_task(
         "requested_model": record.requested_model,
         "upstream_model": record.upstream_model,
         "api_key_id": record.api_key_id,
+        "account_key": record.account_key,
         "created_at": record.created_at,
     });
     db.with_conn(|conn| {
@@ -96,6 +100,14 @@ pub(super) fn get_video_task(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        // Older rows predate account binding: a missing or blank value is a
+        // plain `None`, never an error.
+        account_key: row
+            .get("account_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
         created_at: required("created_at")?,
     }))
 }
@@ -130,4 +142,103 @@ fn prune_expired_video_tasks(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(task_id: &str) -> VideoTaskRecord {
+        VideoTaskRecord {
+            task_id: task_id.to_string(),
+            channel_id: "channel-1".to_string(),
+            endpoint_format: ChannelEndpointFormat::OpenAiVideo,
+            upstream_task_id: "upstream-1".to_string(),
+            requested_model: "public-video".to_string(),
+            upstream_model: "vendor-video".to_string(),
+            api_key_id: Some("key-1".to_string()),
+            account_key: Some("account-a".to_string()),
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    #[test]
+    fn video_task_account_key_round_trips() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let record = sample_record("task-account");
+        put_video_task(&db, &record).unwrap();
+        let stored = get_video_task(&db, "task-account")
+            .unwrap()
+            .expect("stored task");
+        assert_eq!(stored, record);
+        assert_eq!(stored.account_key.as_deref(), Some("account-a"));
+
+        let without_account = VideoTaskRecord {
+            account_key: None,
+            ..sample_record("task-no-account")
+        };
+        put_video_task(&db, &without_account).unwrap();
+        let stored = get_video_task(&db, "task-no-account")
+            .unwrap()
+            .expect("stored task");
+        assert_eq!(stored.account_key, None);
+    }
+
+    #[test]
+    fn legacy_video_task_without_account_key_reads_as_none() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                video_task_table(),
+                "legacy-task",
+                &json!({
+                    "task_id": "legacy-task",
+                    "channel_id": "channel-1",
+                    "endpoint_format": ChannelEndpointFormat::OpenAiVideo.protocol(),
+                    "upstream_task_id": "upstream-legacy",
+                    "requested_model": "public-video",
+                    "upstream_model": "vendor-video",
+                    "api_key_id": null,
+                    "created_at": Utc::now().to_rfc3339(),
+                }),
+            )
+        })
+        .unwrap();
+        let stored = get_video_task(&db, "legacy-task")
+            .unwrap()
+            .expect("legacy task");
+        assert_eq!(stored.account_key, None);
+        assert_eq!(stored.api_key_id, None);
+        assert_eq!(stored.upstream_task_id, "upstream-legacy");
+    }
+
+    #[test]
+    fn blank_account_key_reads_as_none() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                video_task_table(),
+                "blank-account-task",
+                &json!({
+                    "task_id": "blank-account-task",
+                    "channel_id": "channel-1",
+                    "endpoint_format": ChannelEndpointFormat::OpenAiVideo.protocol(),
+                    "upstream_task_id": "upstream-blank",
+                    "requested_model": "public-video",
+                    "upstream_model": "vendor-video",
+                    "api_key_id": "key-1",
+                    "account_key": "  ",
+                    "created_at": Utc::now().to_rfc3339(),
+                }),
+            )
+        })
+        .unwrap();
+        let stored = get_video_task(&db, "blank-account-task")
+            .unwrap()
+            .expect("stored task");
+        assert_eq!(stored.account_key, None);
+        assert_eq!(stored.api_key_id.as_deref(), Some("key-1"));
+    }
 }

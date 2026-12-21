@@ -36,6 +36,7 @@ use crate::settings::proxy_pool::{find_proxy_profile_by_id, ProxySelection};
 use super::bun_host::auth::{list_accounts, PluginAccountSummary};
 use super::bun_host::protocol::CapturedWireRequest;
 use super::credential_schedule::{ChannelScheduleStrategy, CredentialSlotRouter};
+use super::custom_channels::{ChannelEndpointFormat, GatewayRequestType};
 use super::store;
 use super::types::PluginAccountMetaRecord;
 use super::PluginManagerState;
@@ -108,6 +109,9 @@ pub struct PluginModelInfo {
     /// Whether the plugin actually said what the model outputs. A model that
     /// said nothing is treated as chat-capable.
     pub outputs_said: bool,
+    /// Whether the plugin marks this model as a decision model
+    /// (`decides: true`).
+    pub decides: bool,
 }
 
 /// Whether a model can serve a chat CLI. Models that never declared their
@@ -262,6 +266,9 @@ pub struct PluginFetchReply {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: PluginGatewayBody,
+    /// The account that actually served this reply, after any 401/429 account
+    /// switch.
+    pub account: String,
     /// Present when the caller asked for a capture and the plugin's fetch
     /// reached the vendor through the host's `fetch`.
     pub wire_request: Option<CapturedPluginRequest>,
@@ -674,6 +681,8 @@ pub struct PluginProviderRow {
     pub passthrough: bool,
     /// Usage needs the provider's own usage command (`usageCmdOnly`).
     pub usage_cmd_only: bool,
+    /// The plugin's provider declares a decision API (`decide: true`).
+    pub decide: bool,
     /// Whether the provider's auth hook declares card actions (`auth.action`).
     pub actions: bool,
     /// Per-account plan labels the listing declared (`plan`).
@@ -1035,6 +1044,10 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                                     .get("outputsSaid")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
+                                decides: model
+                                    .get("decides")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
                             })
                         })
                         .collect::<Vec<_>>()
@@ -1104,6 +1117,10 @@ fn parse_provider_rows(listing: &Value) -> Vec<PluginProviderRow> {
                     .unwrap_or(false),
                 usage_cmd_only: entry
                     .get("usageCmdOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                decide: entry
+                    .get("decide")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 actions: entry
@@ -1275,6 +1292,424 @@ fn endpoint_model<'a>(
                 .iter()
                 .find(|model| !model.api_id.is_empty() && model.api_id == requested_model)
         })
+}
+
+/// How the gateway sends a non-chat request to a plugin provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginNonChatTransport {
+    /// Standard OpenAI-compatible paths under the plugin's API base
+    /// (`/embeddings`, `/rerank`, `/systemone`, `/images/generations`,
+    /// `/images/edits`, `/videos`, `/audio/speech`, ...).
+    StandardOpenAiCompat,
+    /// Gemini's own `models/{model}:generateContent` path, used for
+    /// `@ai-sdk/google` image models that are not Imagen.
+    GeminiGenerateContentImage,
+}
+
+/// One plugin model resolved for a non-chat gateway request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginNonChatTarget {
+    pub provider_id: String,
+    pub plugin_spec: String,
+    pub provider_name: String,
+    /// Effective AI SDK package: the model's own `npm`, else the provider's.
+    pub npm: String,
+    /// The model id sent upstream: `api_id` when the plugin declared one,
+    /// otherwise the public model id.
+    pub upstream_model_id: String,
+    /// The wire format the plugin answers.
+    pub target_format: ChannelEndpointFormat,
+    pub transport: PluginNonChatTransport,
+    /// Whether a System One request may carry `images` for this target.
+    /// Plugin providers are reached through their own fetch, whose upstream
+    /// contract does not advertise image inputs, so this stays `false`.
+    pub supports_systemone_images: bool,
+}
+
+/// Why a plugin model cannot serve a non-chat request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginNonChatResolveError {
+    /// The plugin marks the model as a decision model (`decides: true`) but
+    /// the provider does not declare `decide: true`, so there is no System One
+    /// endpoint to ask it on.
+    DecideUnsaid(String),
+    /// The model does not declare (and cannot be inferred to serve) the
+    /// requested capability.
+    NotCapable { available_capabilities: Vec<String> },
+}
+
+impl std::fmt::Display for PluginNonChatResolveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DecideUnsaid(message) => formatter.write_str(message),
+            Self::NotCapable {
+                available_capabilities,
+            } => {
+                let capabilities = if available_capabilities.is_empty() {
+                    "none".to_string()
+                } else {
+                    available_capabilities.join(", ")
+                };
+                write!(
+                    formatter,
+                    "the plugin model does not expose this non-chat capability (available capabilities: {capabilities})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PluginNonChatResolveError {}
+
+/// Resolve the plugin non-chat target for one request.
+///
+/// Mirrors Magpie's plugin capability rules: a model that declared its outputs
+/// (`outputsSaid`) is taken at its word and never guessed by name; a model
+/// that said nothing falls back to its served kind, derived from its name.
+pub fn resolve_plugin_non_chat_target(
+    row: &PluginProviderRow,
+    requested_model: &str,
+    request_type: GatewayRequestType,
+    _inbound_format: ChannelEndpointFormat,
+) -> Result<PluginNonChatTarget, PluginNonChatResolveError> {
+    let Some(model) = endpoint_model(row, requested_model) else {
+        return Err(PluginNonChatResolveError::NotCapable {
+            available_capabilities: Vec::new(),
+        });
+    };
+    let not_capable = || PluginNonChatResolveError::NotCapable {
+        available_capabilities: available_plugin_non_chat_capabilities(row, model),
+    };
+
+    let (target_format, transport) = match request_type {
+        GatewayRequestType::SystemOne | GatewayRequestType::Decisions => {
+            if !model.decides {
+                return Err(not_capable());
+            }
+            if !row.decide {
+                return Err(PluginNonChatResolveError::DecideUnsaid(
+                    decide_unsaid_message(row, &model.id),
+                ));
+            }
+            (
+                ChannelEndpointFormat::TypesafeSystemOne,
+                PluginNonChatTransport::StandardOpenAiCompat,
+            )
+        }
+        GatewayRequestType::ImageGeneration | GatewayRequestType::ImageEdit => {
+            if !model_supports_drawing(model) {
+                return Err(not_capable());
+            }
+            let effective_npm = effective_model_npm(row, model);
+            let uses_gemini_transport =
+                first_npm_package(&effective_npm).eq_ignore_ascii_case("@ai-sdk/google")
+                    && !model_name_matches(model, |name| name.contains("imagen"));
+            let target_format = if request_type == GatewayRequestType::ImageEdit {
+                ChannelEndpointFormat::OpenAiImageEdit
+            } else {
+                ChannelEndpointFormat::OpenAiImageGeneration
+            };
+            let transport = if uses_gemini_transport {
+                PluginNonChatTransport::GeminiGenerateContentImage
+            } else {
+                PluginNonChatTransport::StandardOpenAiCompat
+            };
+            (target_format, transport)
+        }
+        GatewayRequestType::Video => {
+            if !model_supports_video(model) {
+                return Err(not_capable());
+            }
+            (
+                ChannelEndpointFormat::OpenAiVideo,
+                PluginNonChatTransport::StandardOpenAiCompat,
+            )
+        }
+        GatewayRequestType::AudioSpeech => {
+            if !model_supports_audio_speech(model) {
+                return Err(not_capable());
+            }
+            (
+                ChannelEndpointFormat::OpenAiAudioSpeech,
+                PluginNonChatTransport::StandardOpenAiCompat,
+            )
+        }
+        GatewayRequestType::AudioTranscriptions | GatewayRequestType::AudioTranslations => {
+            if !model_supports_transcription(model) {
+                return Err(not_capable());
+            }
+            let target_format = if request_type == GatewayRequestType::AudioTranslations {
+                ChannelEndpointFormat::OpenAiAudioTranslations
+            } else {
+                ChannelEndpointFormat::OpenAiAudioTranscriptions
+            };
+            (target_format, PluginNonChatTransport::StandardOpenAiCompat)
+        }
+        GatewayRequestType::Embedding => {
+            if !model_supports_embedding(model) {
+                return Err(not_capable());
+            }
+            (
+                ChannelEndpointFormat::OpenAiEmbeddings,
+                PluginNonChatTransport::StandardOpenAiCompat,
+            )
+        }
+        GatewayRequestType::Rerank => {
+            if !model_supports_rerank(model) {
+                return Err(not_capable());
+            }
+            (
+                ChannelEndpointFormat::JinaRerank,
+                PluginNonChatTransport::StandardOpenAiCompat,
+            )
+        }
+        GatewayRequestType::Chat => return Err(not_capable()),
+    };
+
+    let provider_name = {
+        let trimmed = row.name.trim();
+        if trimmed.is_empty() {
+            row.id.clone()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let upstream_model_id = {
+        let api_id = model.api_id.trim();
+        if api_id.is_empty() {
+            model.id.trim().to_string()
+        } else {
+            api_id.to_string()
+        }
+    };
+    Ok(PluginNonChatTarget {
+        provider_id: row.id.clone(),
+        plugin_spec: row.spec.clone(),
+        provider_name,
+        npm: effective_model_npm(row, model),
+        upstream_model_id,
+        target_format,
+        transport,
+        supports_systemone_images: false,
+    })
+}
+
+/// The non-chat capabilities a plugin model currently exposes, used for
+/// diagnostics when a request cannot be served.
+pub fn available_plugin_non_chat_capabilities(
+    row: &PluginProviderRow,
+    model: &PluginModelInfo,
+) -> Vec<String> {
+    let mut capabilities = Vec::new();
+    if model_supports_embedding(model) {
+        capabilities.push(GatewayRequestType::Embedding.as_str().to_string());
+    }
+    if model_supports_rerank(model) {
+        capabilities.push(GatewayRequestType::Rerank.as_str().to_string());
+    }
+    if model.decides && row.decide {
+        capabilities.push(GatewayRequestType::SystemOne.as_str().to_string());
+        capabilities.push(GatewayRequestType::Decisions.as_str().to_string());
+    }
+    if model_supports_drawing(model) {
+        capabilities.push(GatewayRequestType::ImageGeneration.as_str().to_string());
+        capabilities.push(GatewayRequestType::ImageEdit.as_str().to_string());
+    }
+    if model_supports_video(model) {
+        capabilities.push(GatewayRequestType::Video.as_str().to_string());
+    }
+    if model_supports_audio_speech(model) {
+        capabilities.push(GatewayRequestType::AudioSpeech.as_str().to_string());
+    }
+    if model_supports_transcription(model) {
+        capabilities.push(GatewayRequestType::AudioTranscriptions.as_str().to_string());
+        capabilities.push(GatewayRequestType::AudioTranslations.as_str().to_string());
+    }
+    capabilities
+}
+
+fn decide_unsaid_message(row: &PluginProviderRow, model_id: &str) -> String {
+    let provider_name = {
+        let trimmed = row.name.trim();
+        if trimmed.is_empty() {
+            row.id.as_str()
+        } else {
+            trimmed
+        }
+    };
+    format!(
+        "{provider_name}'s plugin marks {model_id} a decision model (decides: true), but its config hook doesn't say decide: true on the provider (cfg.provider[\"{}\"].decide = true), so the gateway has no System One to ask it on. The plugin sets it, and the gateway asks POST {{baseURL}}/systemone through its fetch",
+        row.id
+    )
+}
+
+fn effective_model_npm(row: &PluginProviderRow, model: &PluginModelInfo) -> String {
+    let model_npm = model.npm.trim();
+    if !model_npm.is_empty() {
+        model_npm.to_string()
+    } else {
+        row.npm.trim().to_string()
+    }
+}
+
+fn first_npm_package(npm: &str) -> &str {
+    npm.split([',', ' ', ';'])
+        .map(str::trim)
+        .find(|part| !part.is_empty())
+        .unwrap_or("")
+}
+
+fn outputs_has(model: &PluginModelInfo, kind: &str) -> bool {
+    model
+        .outputs
+        .iter()
+        .any(|output| output.eq_ignore_ascii_case(kind))
+}
+
+fn model_outputs_only(model: &PluginModelInfo, kinds: &[&str]) -> bool {
+    model.outputs_said
+        && !model.outputs.is_empty()
+        && model.outputs.iter().all(|output| {
+            kinds
+                .iter()
+                .any(|kind| output.eq_ignore_ascii_case(kind))
+        })
+}
+
+/// Whether one of the model's names (public id or vendor api id) matches.
+/// Matching runs on the last `/` path segment of the lowercase name, matching
+/// Magpie's `catalog.ServesOf`.
+fn model_name_matches(model: &PluginModelInfo, predicate: impl Fn(&str) -> bool) -> bool {
+    let mut names = vec![model.id.trim().to_ascii_lowercase()];
+    let api_id = model.api_id.trim().to_ascii_lowercase();
+    if !api_id.is_empty() && api_id != names[0] {
+        names.push(api_id);
+    }
+    names.iter().any(|name| {
+        let bare = name.rsplit('/').next().unwrap_or(name.as_str());
+        predicate(bare)
+    })
+}
+
+fn model_name_is_rerank(model: &PluginModelInfo) -> bool {
+    model_name_matches(model, |name| {
+        name.contains("rerank")
+            || name.starts_with("bge-reranker")
+            || name.starts_with("jina-reranker")
+            || name.starts_with("cohere-rerank")
+    })
+}
+
+fn model_supports_drawing(model: &PluginModelInfo) -> bool {
+    if outputs_has(model, "image") {
+        return true;
+    }
+    if model.outputs_said {
+        return false;
+    }
+    model_name_matches(model, |name| {
+        name.starts_with("dall-e")
+            || name.starts_with("gpt-image")
+            || name.starts_with("imagen")
+            || name.starts_with("flux")
+            || name.starts_with("seedream")
+            || name.contains("-image")
+            || name.starts_with("ideogram")
+            || name.starts_with("recraft")
+            || name.starts_with("cogview")
+            || name.starts_with("wanx")
+            || name.starts_with("jimeng")
+            || name.starts_with("midjourney")
+            || name.starts_with("qwen-image")
+    })
+}
+
+fn model_supports_video(model: &PluginModelInfo) -> bool {
+    if outputs_has(model, "video") {
+        return true;
+    }
+    if model.outputs_said {
+        return false;
+    }
+    model_name_matches(model, |name| {
+        name.starts_with("sora")
+            || name.starts_with("veo")
+            || name.starts_with("seedance")
+            || name.starts_with("kling")
+            || (name.starts_with("wan") && name.contains("video"))
+            || name.starts_with("vidu")
+            || name.starts_with("hailuo")
+            || name.starts_with("minimax-video")
+            || name.contains("-video")
+    })
+}
+
+fn model_supports_audio_speech(model: &PluginModelInfo) -> bool {
+    if model.outputs_said {
+        // A declared audio output means speech only when audio is the sole
+        // output: a chat model that also speaks (`["text", "audio"]`) must not
+        // be mistaken for a text-to-speech model.
+        return model.outputs.len() == 1 && model.outputs[0].eq_ignore_ascii_case("audio");
+    }
+    model_name_matches(model, |name| {
+        name.starts_with("tts-")
+            || name.ends_with("-tts")
+            || name.contains("-tts-")
+            || name.starts_with("speech-")
+            || name.starts_with("eleven_")
+            || name.starts_with("cosyvoice")
+            || name.starts_with("fish-speech")
+    })
+}
+
+fn model_supports_transcription(model: &PluginModelInfo) -> bool {
+    if model_outputs_only(model, &["image", "video"]) {
+        return false;
+    }
+    // A model that declares audio as its sole output is a speech model,
+    // whatever its id says; never expose it as a transcription model too.
+    if model.outputs_said
+        && model.outputs.len() == 1
+        && model.outputs[0].eq_ignore_ascii_case("audio")
+    {
+        return false;
+    }
+    model_name_matches(model, |name| {
+        name.contains("whisper")
+            || name.contains("transcribe")
+            || name.contains("transcription")
+            || name.starts_with("paraformer")
+            || name.starts_with("sensevoice")
+            || name.starts_with("fun-asr")
+            || name.starts_with("voxtral")
+            || (name.starts_with("mimo-") && name.contains("-asr"))
+    })
+}
+
+fn model_supports_embedding(model: &PluginModelInfo) -> bool {
+    if model_name_is_rerank(model) {
+        return false;
+    }
+    if model.outputs_said {
+        // `{ text: false }` is how a plugin declares a pure retrieval model.
+        return model.outputs.is_empty();
+    }
+    model_name_matches(model, |name| {
+        name.contains("embed")
+            || name.starts_with("bge-")
+            || name.starts_with("gte-")
+            || name.starts_with("e5-")
+            || name.starts_with("text-embedding")
+            || name.starts_with("jina-embeddings")
+            || name.starts_with("voyage-")
+    })
+}
+
+fn model_supports_rerank(model: &PluginModelInfo) -> bool {
+    if model_outputs_only(model, &["image", "video", "audio"]) {
+        return false;
+    }
+    model_name_is_rerank(model)
 }
 
 fn static_base_url(row: &PluginProviderRow, model: Option<&PluginModelInfo>) -> String {
@@ -1734,6 +2169,7 @@ where
                     .body
                     .map(|chunk| chunk.map(|bytes: Bytes| bytes.to_vec())),
             ),
+            account,
             wire_request: response.wire_request,
         });
     }
@@ -3815,5 +4251,526 @@ mod tests {
                 .unwrap(),
             "http://other.proxy.test:1080"
         );
+    }
+
+    fn non_chat_model(
+        id: &str,
+        npm: &str,
+        outputs_said: bool,
+        outputs: &[&str],
+    ) -> PluginModelInfo {
+        PluginModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            npm: npm.to_string(),
+            outputs: outputs.iter().map(|output| output.to_string()).collect(),
+            outputs_said,
+            ..PluginModelInfo::default()
+        }
+    }
+
+    fn non_chat_row(models: Vec<PluginModelInfo>) -> PluginProviderRow {
+        PluginProviderRow {
+            id: "demo".to_string(),
+            spec: "demo-plugin".to_string(),
+            name: "Demo".to_string(),
+            api: "https://api.example.com/v1".to_string(),
+            npm: "@ai-sdk/openai-compatible".to_string(),
+            models,
+            decide: true,
+            ..PluginProviderRow::default()
+        }
+    }
+
+    #[test]
+    fn provider_rows_carry_decide_and_model_decides_flags() {
+        let rows = parse_provider_rows(&json!([{
+            "id": "decision-provider",
+            "name": "Decision Provider",
+            "decide": true,
+            "models": [
+                { "id": "judge", "decides": true },
+                { "id": "chat", "decides": false },
+                { "id": "unmarked" },
+            ],
+        }]));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].decide);
+        assert!(rows[0].models[0].decides);
+        assert!(!rows[0].models[1].decides);
+        assert!(!rows[0].models[2].decides);
+
+        let rows = parse_provider_rows(&json!([{
+            "id": "plain",
+            "models": [{ "id": "chat" }],
+        }]));
+        assert!(!rows[0].decide);
+        assert!(!rows[0].models[0].decides);
+    }
+
+    #[test]
+    fn decision_models_resolve_to_system_one_when_the_provider_says_decide() {
+        let mut judge = non_chat_model("judge", "", false, &[]);
+        judge.decides = true;
+        let row = non_chat_row(vec![judge]);
+        for request_type in [GatewayRequestType::SystemOne, GatewayRequestType::Decisions] {
+            let target = resolve_plugin_non_chat_target(
+                &row,
+                "judge",
+                request_type,
+                ChannelEndpointFormat::OpenAiDecisions,
+            )
+            .unwrap();
+            assert_eq!(target.provider_id, "demo");
+            assert_eq!(target.plugin_spec, "demo-plugin");
+            assert_eq!(target.provider_name, "Demo");
+            assert_eq!(target.npm, "@ai-sdk/openai-compatible");
+            assert_eq!(target.upstream_model_id, "judge");
+            assert_eq!(target.target_format, ChannelEndpointFormat::TypesafeSystemOne);
+            assert_eq!(target.transport, PluginNonChatTransport::StandardOpenAiCompat);
+            assert!(!target.supports_systemone_images);
+        }
+    }
+
+    #[test]
+    fn a_decision_model_without_the_provider_decide_flag_says_why() {
+        let mut model = non_chat_model("judge", "", false, &[]);
+        model.decides = true;
+        let mut row = non_chat_row(vec![model]);
+        row.decide = false;
+        let error = resolve_plugin_non_chat_target(
+            &row,
+            "judge",
+            GatewayRequestType::SystemOne,
+            ChannelEndpointFormat::OpenAiChat,
+        )
+        .unwrap_err();
+        let PluginNonChatResolveError::DecideUnsaid(message) = error else {
+            panic!("expected DecideUnsaid, got {error:?}");
+        };
+        assert!(message.contains("Demo's plugin marks judge a decision model"));
+        assert!(message.contains("cfg.provider[\"demo\"].decide = true"));
+        assert!(message.contains("POST {baseURL}/systemone"));
+    }
+
+    #[test]
+    fn non_decision_models_are_not_capable_of_system_one_or_decisions() {
+        let row = non_chat_row(vec![non_chat_model("chat", "", true, &["text"])]);
+        for request_type in [GatewayRequestType::SystemOne, GatewayRequestType::Decisions] {
+            let error = resolve_plugin_non_chat_target(
+                &row,
+                "chat",
+                request_type,
+                ChannelEndpointFormat::OpenAiChat,
+            )
+            .unwrap_err();
+            assert!(matches!(error, PluginNonChatResolveError::NotCapable { .. }));
+        }
+
+        let mut model = non_chat_model("judge", "", false, &[]);
+        model.decides = true;
+        let mut row = non_chat_row(vec![model]);
+        row.decide = false;
+        assert!(available_plugin_non_chat_capabilities(&row, &row.models[0]).is_empty());
+    }
+
+    #[test]
+    fn image_models_use_gemini_transport_only_for_google_non_imagen() {
+        let row = non_chat_row(vec![
+            non_chat_model(
+                "gemini-3-pro-image-preview",
+                "@ai-sdk/google",
+                true,
+                &["image"],
+            ),
+            non_chat_model("imagen-4.0-generate-001", "@ai-sdk/google", true, &["image"]),
+            non_chat_model("gpt-image-1", "@ai-sdk/openai", true, &["image"]),
+        ]);
+
+        let gemini = resolve_plugin_non_chat_target(
+            &row,
+            "gemini-3-pro-image-preview",
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        )
+        .unwrap();
+        assert_eq!(
+            gemini.transport,
+            PluginNonChatTransport::GeminiGenerateContentImage
+        );
+        assert_eq!(
+            gemini.target_format,
+            ChannelEndpointFormat::OpenAiImageGeneration
+        );
+
+        let gemini_edit = resolve_plugin_non_chat_target(
+            &row,
+            "gemini-3-pro-image-preview",
+            GatewayRequestType::ImageEdit,
+            ChannelEndpointFormat::OpenAiImageEdit,
+        )
+        .unwrap();
+        assert_eq!(
+            gemini_edit.target_format,
+            ChannelEndpointFormat::OpenAiImageEdit
+        );
+        assert_eq!(
+            gemini_edit.transport,
+            PluginNonChatTransport::GeminiGenerateContentImage
+        );
+
+        let imagen = resolve_plugin_non_chat_target(
+            &row,
+            "imagen-4.0-generate-001",
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        )
+        .unwrap();
+        assert_eq!(
+            imagen.transport,
+            PluginNonChatTransport::StandardOpenAiCompat
+        );
+
+        let openai = resolve_plugin_non_chat_target(
+            &row,
+            "gpt-image-1",
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        )
+        .unwrap();
+        assert_eq!(
+            openai.transport,
+            PluginNonChatTransport::StandardOpenAiCompat
+        );
+        assert_eq!(openai.npm, "@ai-sdk/openai");
+    }
+
+    #[test]
+    fn a_model_npm_overrides_the_provider_npm() {
+        let row = non_chat_row(vec![non_chat_model(
+            "gemini-3-pro-image-preview",
+            "@ai-sdk/google",
+            true,
+            &["image"],
+        )]);
+        let target = resolve_plugin_non_chat_target(
+            &row,
+            "gemini-3-pro-image-preview",
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        )
+        .unwrap();
+        assert_eq!(
+            target.transport,
+            PluginNonChatTransport::GeminiGenerateContentImage
+        );
+        assert_eq!(target.npm, "@ai-sdk/google");
+        assert_eq!(row.npm, "@ai-sdk/openai-compatible");
+    }
+
+    #[test]
+    fn declared_outputs_win_over_model_names() {
+        let row = non_chat_row(vec![
+            non_chat_model("gpt-image-1", "", true, &["text"]),
+            non_chat_model("sora-2", "", true, &["text"]),
+            non_chat_model("whisper-1", "", true, &["image"]),
+            non_chat_model("tts-1", "", true, &["text", "audio"]),
+        ]);
+        for (model, request_type) in [
+            ("gpt-image-1", GatewayRequestType::ImageGeneration),
+            ("sora-2", GatewayRequestType::Video),
+            ("whisper-1", GatewayRequestType::AudioTranscriptions),
+            ("tts-1", GatewayRequestType::AudioSpeech),
+        ] {
+            let error = resolve_plugin_non_chat_target(
+                &row,
+                model,
+                request_type,
+                ChannelEndpointFormat::OpenAiChat,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, PluginNonChatResolveError::NotCapable { .. }),
+                "{model} {request_type:?} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn models_that_said_nothing_fall_back_to_their_names() {
+        let row = non_chat_row(vec![
+            non_chat_model("dall-e-3", "", false, &[]),
+            non_chat_model("sora-2", "", false, &[]),
+            non_chat_model("tts-1", "", false, &[]),
+            non_chat_model("gpt-4o-mini-tts", "", false, &[]),
+            non_chat_model("whisper-1", "", false, &[]),
+            non_chat_model("text-embedding-3-small", "", false, &[]),
+            non_chat_model("bge-reranker-v2-m3", "", false, &[]),
+        ]);
+        let check =
+            |model: &str, request_type: GatewayRequestType, format: ChannelEndpointFormat| {
+                let target = resolve_plugin_non_chat_target(
+                    &row,
+                    model,
+                    request_type,
+                    ChannelEndpointFormat::OpenAiChat,
+                )
+                .unwrap_or_else(|error| panic!("{model} should resolve: {error:?}"));
+                assert_eq!(target.target_format, format, "{model}");
+                assert_eq!(
+                    target.transport,
+                    PluginNonChatTransport::StandardOpenAiCompat
+                );
+            };
+        check(
+            "dall-e-3",
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        );
+        check(
+            "dall-e-3",
+            GatewayRequestType::ImageEdit,
+            ChannelEndpointFormat::OpenAiImageEdit,
+        );
+        check(
+            "sora-2",
+            GatewayRequestType::Video,
+            ChannelEndpointFormat::OpenAiVideo,
+        );
+        check(
+            "tts-1",
+            GatewayRequestType::AudioSpeech,
+            ChannelEndpointFormat::OpenAiAudioSpeech,
+        );
+        check(
+            "gpt-4o-mini-tts",
+            GatewayRequestType::AudioSpeech,
+            ChannelEndpointFormat::OpenAiAudioSpeech,
+        );
+        check(
+            "whisper-1",
+            GatewayRequestType::AudioTranscriptions,
+            ChannelEndpointFormat::OpenAiAudioTranscriptions,
+        );
+        check(
+            "whisper-1",
+            GatewayRequestType::AudioTranslations,
+            ChannelEndpointFormat::OpenAiAudioTranslations,
+        );
+        check(
+            "text-embedding-3-small",
+            GatewayRequestType::Embedding,
+            ChannelEndpointFormat::OpenAiEmbeddings,
+        );
+        check(
+            "bge-reranker-v2-m3",
+            GatewayRequestType::Rerank,
+            ChannelEndpointFormat::JinaRerank,
+        );
+    }
+
+    #[test]
+    fn declared_empty_outputs_mean_a_retrieval_model() {
+        let row = non_chat_row(vec![
+            non_chat_model("gemini-embedding-001", "@ai-sdk/google", true, &[]),
+            non_chat_model("bge-reranker-v2-m3", "", true, &[]),
+            non_chat_model("chat", "", true, &["text"]),
+        ]);
+        let embedding = resolve_plugin_non_chat_target(
+            &row,
+            "gemini-embedding-001",
+            GatewayRequestType::Embedding,
+            ChannelEndpointFormat::OpenAiEmbeddings,
+        )
+        .unwrap();
+        assert_eq!(
+            embedding.target_format,
+            ChannelEndpointFormat::OpenAiEmbeddings
+        );
+        assert!(resolve_plugin_non_chat_target(
+            &row,
+            "bge-reranker-v2-m3",
+            GatewayRequestType::Embedding,
+            ChannelEndpointFormat::OpenAiEmbeddings,
+        )
+        .is_err());
+        assert!(resolve_plugin_non_chat_target(
+            &row,
+            "chat",
+            GatewayRequestType::Embedding,
+            ChannelEndpointFormat::OpenAiEmbeddings,
+        )
+        .is_err());
+        let rerank = resolve_plugin_non_chat_target(
+            &row,
+            "bge-reranker-v2-m3",
+            GatewayRequestType::Rerank,
+            ChannelEndpointFormat::JinaRerank,
+        )
+        .unwrap();
+        assert_eq!(rerank.target_format, ChannelEndpointFormat::JinaRerank);
+    }
+
+    #[test]
+    fn declared_audio_outputs_only_mean_speech_when_audio_is_the_only_output() {
+        let row = non_chat_row(vec![
+            non_chat_model("speech-model", "", true, &["audio"]),
+            non_chat_model("chat-with-voice", "", true, &["text", "audio"]),
+        ]);
+        let speech = resolve_plugin_non_chat_target(
+            &row,
+            "speech-model",
+            GatewayRequestType::AudioSpeech,
+            ChannelEndpointFormat::OpenAiAudioSpeech,
+        )
+        .unwrap();
+        assert_eq!(
+            speech.target_format,
+            ChannelEndpointFormat::OpenAiAudioSpeech
+        );
+        assert!(resolve_plugin_non_chat_target(
+            &row,
+            "chat-with-voice",
+            GatewayRequestType::AudioSpeech,
+            ChannelEndpointFormat::OpenAiAudioSpeech,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn transcription_names_match_whisper_anywhere_and_mimo_asr() {
+        let row = non_chat_row(vec![
+            non_chat_model("omni-whisper", "", false, &[]),
+            non_chat_model("mimo-v2-asr", "", false, &[]),
+            non_chat_model("whisper-pure-tts", "", true, &["audio"]),
+        ]);
+        for model in ["omni-whisper", "mimo-v2-asr"] {
+            let transcriptions = resolve_plugin_non_chat_target(
+                &row,
+                model,
+                GatewayRequestType::AudioTranscriptions,
+                ChannelEndpointFormat::OpenAiAudioTranscriptions,
+            )
+            .unwrap_or_else(|error| panic!("{model} transcriptions: {error:?}"));
+            assert_eq!(
+                transcriptions.target_format,
+                ChannelEndpointFormat::OpenAiAudioTranscriptions
+            );
+            let translations = resolve_plugin_non_chat_target(
+                &row,
+                model,
+                GatewayRequestType::AudioTranslations,
+                ChannelEndpointFormat::OpenAiAudioTranslations,
+            )
+            .unwrap_or_else(|error| panic!("{model} translations: {error:?}"));
+            assert_eq!(
+                translations.target_format,
+                ChannelEndpointFormat::OpenAiAudioTranslations
+            );
+        }
+
+        // Audio as the sole declared output wins over a "whisper" name: the
+        // model is speech-only and must not be advertised for transcription.
+        let speech = resolve_plugin_non_chat_target(
+            &row,
+            "whisper-pure-tts",
+            GatewayRequestType::AudioSpeech,
+            ChannelEndpointFormat::OpenAiAudioSpeech,
+        )
+        .unwrap();
+        assert_eq!(speech.target_format, ChannelEndpointFormat::OpenAiAudioSpeech);
+        let error = resolve_plugin_non_chat_target(
+            &row,
+            "whisper-pure-tts",
+            GatewayRequestType::AudioTranscriptions,
+            ChannelEndpointFormat::OpenAiAudioTranscriptions,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, PluginNonChatResolveError::NotCapable { .. }),
+            "unexpected error: {error:?}"
+        );
+        let capabilities = available_plugin_non_chat_capabilities(&row, &row.models[2]);
+        assert_eq!(capabilities, vec!["audio_speech".to_string()]);
+    }
+
+    #[test]
+    fn api_id_lookup_sends_the_vendor_model_id() {
+        let mut model = non_chat_model("public-video", "", true, &["video"]);
+        model.api_id = "vendor/video-v2".to_string();
+        let row = non_chat_row(vec![model]);
+        let target = resolve_plugin_non_chat_target(
+            &row,
+            "public-video",
+            GatewayRequestType::Video,
+            ChannelEndpointFormat::OpenAiVideo,
+        )
+        .unwrap();
+        assert_eq!(target.upstream_model_id, "vendor/video-v2");
+
+        let by_api_id = resolve_plugin_non_chat_target(
+            &row,
+            "vendor/video-v2",
+            GatewayRequestType::Video,
+            ChannelEndpointFormat::OpenAiVideo,
+        )
+        .unwrap();
+        assert_eq!(by_api_id.upstream_model_id, "vendor/video-v2");
+
+        let no_api_id_row =
+            non_chat_row(vec![non_chat_model("public-video", "", true, &["video"])]);
+        let target = resolve_plugin_non_chat_target(
+            &no_api_id_row,
+            "public-video",
+            GatewayRequestType::Video,
+            ChannelEndpointFormat::OpenAiVideo,
+        )
+        .unwrap();
+        assert_eq!(target.upstream_model_id, "public-video");
+    }
+
+    #[test]
+    fn unsupported_requests_report_the_available_capabilities() {
+        let row = non_chat_row(vec![non_chat_model("model-x", "", true, &["image"])]);
+        let error = resolve_plugin_non_chat_target(
+            &row,
+            "model-x",
+            GatewayRequestType::Video,
+            ChannelEndpointFormat::OpenAiVideo,
+        )
+        .unwrap_err();
+        let PluginNonChatResolveError::NotCapable {
+            available_capabilities,
+        } = error
+        else {
+            panic!("expected NotCapable");
+        };
+        assert_eq!(
+            available_capabilities,
+            vec!["image_generation".to_string(), "image_edit".to_string()]
+        );
+
+        let error = resolve_plugin_non_chat_target(
+            &row,
+            "missing-model",
+            GatewayRequestType::ImageGeneration,
+            ChannelEndpointFormat::OpenAiImageGeneration,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PluginNonChatResolveError::NotCapable {
+                available_capabilities: Vec::new()
+            }
+        );
+
+        let error = resolve_plugin_non_chat_target(
+            &row,
+            "model-x",
+            GatewayRequestType::Chat,
+            ChannelEndpointFormat::OpenAiChat,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PluginNonChatResolveError::NotCapable { .. }));
     }
 }

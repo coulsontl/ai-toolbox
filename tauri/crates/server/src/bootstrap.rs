@@ -250,6 +250,9 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
         .map_err(|error| {
             format!("Failed to bind panel listener on {}:{panel_port}: {error}", config.host)
         })?;
+    let public_listen_addr = panel_listener
+        .local_addr()
+        .map_err(|error| format!("Failed to read panel listener address: {error}"))?;
 
     let internal_peer_secret = if config.single_port() {
         let secret = generate_internal_peer_secret()?;
@@ -261,7 +264,7 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     };
     coding::proxy_gateway::set_server_fail_closed(!config.allow_no_key);
 
-    let gateway_status = start_gateway(&app, &db, &config, &data_dir)?;
+    let gateway_status = start_gateway(&app, &db, &config, &data_dir, public_listen_addr)?;
     let gateway_port = gateway_status
         .listen_port
         .ok_or_else(|| "Proxy gateway started without a listening port".to_string())?;
@@ -357,11 +360,12 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
     }
 }
 
-fn start_gateway(
+pub(crate) fn start_gateway(
     app: &AppHandle,
     db: &SqliteDbState,
     config: &ServerConfig,
     data_dir: &Path,
+    public_listen_addr: SocketAddr,
 ) -> Result<coding::proxy_gateway::types::ProxyGatewayStatus, String> {
     let settings = coding::proxy_gateway::settings::load_settings_from_sqlite_state(db)
         .map_err(|error| format!("Failed to load proxy gateway settings: {error}"))?;
@@ -373,8 +377,12 @@ fn start_gateway(
         .map_err(|_| "Proxy gateway manager lock poisoned".to_string())?;
     if config.single_port() {
         manager.set_server_listen_override("127.0.0.1", 0)?;
+        // Single-port traffic reaches the internal gateway through this public
+        // reverse-proxy listener, so guard it against self-loopback too.
+        manager.set_extra_loopback_addrs(vec![public_listen_addr]);
     } else {
         manager.set_server_listen_override(config.host.to_string(), config.gateway_port)?;
+        manager.clear_extra_loopback_addrs();
     }
     manager
         .start_with_context_and_app(settings, db.clone(), paths, app.clone())
@@ -503,6 +511,7 @@ async fn run_shutdown_sequence(
                 if let Err(error) = manager.stop() {
                     log::warn!("[server] Proxy gateway stop reported an error: {error}");
                 }
+                manager.clear_extra_loopback_addrs();
             }
         }
     });

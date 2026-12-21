@@ -2,7 +2,9 @@ mod cache_injector;
 mod compat;
 mod connectivity_test;
 mod content_encoding;
+mod decisions_bridge;
 mod first_output;
+mod gemini_image;
 mod header_preserving_client;
 mod http_io;
 mod live_requests;
@@ -281,6 +283,20 @@ impl ProxyGatewayState {
         let manager = self.manager.lock().ok()?;
         manager.runtime.as_ref().map(|runtime| runtime.addr)
     }
+
+    /// Every local listener address the running gateway rejects as a
+    /// self-loopback target: its own listener plus any extra listener
+    /// registered for single-port public traffic.
+    pub fn self_loopback_listen_addrs(&self) -> Vec<SocketAddr> {
+        let Ok(manager) = self.manager.lock() else {
+            return Vec::new();
+        };
+        manager
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.context.self_loopback_listen_addrs())
+            .unwrap_or_default()
+    }
 }
 
 pub struct ProxyGatewayManager {
@@ -294,6 +310,10 @@ pub struct ProxyGatewayManager {
     /// Headless server bind override. `None` keeps desktop behavior driven by
     /// persisted settings.
     server_listen_override: Option<ServerListenOverride>,
+    /// Extra local listeners guarded against self-loopback forwards, such as
+    /// the single-port server's public reverse-proxy listener. Held on the
+    /// manager so hot restarts keep the protection.
+    extra_loopback_addrs: Vec<SocketAddr>,
 }
 
 impl Default for ProxyGatewayManager {
@@ -304,6 +324,7 @@ impl Default for ProxyGatewayManager {
             last_error: None,
             privacy_model_store: None,
             server_listen_override: None,
+            extra_loopback_addrs: Vec::new(),
         }
     }
 }
@@ -391,6 +412,26 @@ impl ProxyGatewayManager {
     /// Clear a previously installed server listen override (used by tests).
     pub fn clear_server_listen_override(&mut self) {
         self.server_listen_override = None;
+    }
+
+    /// Register extra local listener addresses that must be rejected as
+    /// self-loopback upstream targets in addition to the gateway's own
+    /// listener (for example the single-port public reverse proxy).
+    pub fn set_extra_loopback_addrs(&mut self, addrs: Vec<SocketAddr>) {
+        self.extra_loopback_addrs = addrs;
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime
+                .context
+                .set_extra_loopback_addrs(self.extra_loopback_addrs.clone());
+        }
+    }
+
+    /// Remove every extra loopback listener address (server shutdown cleanup).
+    pub fn clear_extra_loopback_addrs(&mut self) {
+        self.extra_loopback_addrs.clear();
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.context.set_extra_loopback_addrs(Vec::new());
+        }
     }
 
     /// Reserve the live gateway port so loopback OAuth callback replay cannot
@@ -570,6 +611,7 @@ impl ProxyGatewayManager {
             Some(db),
             Some(paths),
         );
+        context.set_extra_loopback_addrs(self.extra_loopback_addrs.clone());
         if let Some(app_handle) = app_handle {
             context = context.with_app_handle(app_handle);
         }
@@ -649,6 +691,7 @@ impl ProxyGatewayManager {
         // The context was built from the original settings; publish the values
         // actually used to bind so the host guard and health registry agree.
         context.adopt_bind_settings(settings.clone());
+        context.set_extra_loopback_addrs(self.extra_loopback_addrs.clone());
 
         let context = self.attach_privacy_model_store(context);
         let plugin_manager = context.plugin_manager.clone();
@@ -925,6 +968,10 @@ struct GatewayRuntimeContext {
     privacy: super::privacy::PrivacyRuntime,
     websocket_shutdown: tokio::sync::watch::Sender<bool>,
     listen_addr: Arc<RwLock<Option<SocketAddr>>>,
+    /// Extra local listener addresses (the single-port public reverse proxy)
+    /// that must also be rejected when forwarding upstream, so a plugin or
+    /// custom channel cannot loop back through the public port.
+    extra_loopback_addrs: Arc<RwLock<Vec<SocketAddr>>>,
     /// The route each Magpie root session took, bounded and never persisted.
     /// A page plugin asks `/v1/magpie/route` right after its request finishes.
     magpie_sessions: Arc<Mutex<MagpieSessionCache>>,
@@ -1039,6 +1086,7 @@ impl GatewayRuntimeContext {
             live_requests: Arc::new(live_requests::LiveRequestRegistry::new()),
             websocket_shutdown: tokio::sync::watch::channel(false).0,
             listen_addr: Arc::new(RwLock::new(None)),
+            extra_loopback_addrs: Arc::new(RwLock::new(Vec::new())),
             magpie_sessions: Arc::new(Mutex::new(MagpieSessionCache::default())),
             plugin_manager: None,
         }
@@ -1072,6 +1120,34 @@ impl GatewayRuntimeContext {
 
     pub(super) fn listen_addr(&self) -> Option<SocketAddr> {
         self.listen_addr.read().ok().and_then(|guard| *guard)
+    }
+
+    fn set_extra_loopback_addrs(&self, addrs: Vec<SocketAddr>) {
+        if let Ok(mut guard) = self.extra_loopback_addrs.write() {
+            *guard = addrs;
+        }
+    }
+
+    pub(super) fn extra_loopback_addrs(&self) -> Vec<SocketAddr> {
+        self.extra_loopback_addrs
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// The gateway listener first, followed by every registered extra local
+    /// listener (deduplicated), for self-loopback rejection.
+    pub(super) fn self_loopback_listen_addrs(&self) -> Vec<SocketAddr> {
+        let mut addrs = Vec::new();
+        if let Some(addr) = self.listen_addr() {
+            addrs.push(addr);
+        }
+        for addr in self.extra_loopback_addrs() {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        addrs
     }
 
     /// Rebuild the privacy runtime around the management store handle. Called

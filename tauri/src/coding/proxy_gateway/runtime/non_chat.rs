@@ -1,12 +1,14 @@
-//! Non-chat JSON gateway endpoints: embeddings, rerank, SystemOne, decisions
-//! and image generation.
+//! Non-chat JSON gateway endpoints: embeddings, rerank, SystemOne, decisions,
+//! images, video and audio.
 //!
-//! The module owns request validation, protocol adaptation between the three
-//! embedding dialects (OpenAI / Jina / Gemini), upstream URL/header/body
-//! construction for custom channels, response shaping, and the model-router
-//! fan-out for non-chat request types. It reuses the gateway's existing API
-//! key authentication, custom-channel key rotation, health registry,
-//! observability and Magpie root-route conventions.
+//! The module owns request validation, protocol adaptation between the
+//! supported dialects (embeddings, Decisions <-> System One, Gemini
+//! generateContent image generation), upstream URL/header/body construction
+//! for custom channels and plugin providers, response shaping, video task
+//! persistence, and the model-router fan-out for non-chat request types. It
+//! reuses the gateway's existing API key authentication, custom-channel key
+//! rotation, plugin account routing, health registry, observability and
+//! Magpie root-route conventions.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,9 +23,11 @@ use super::content_encoding::{
     get_content_encoding_from_pairs, maybe_decompress_encoded_body, strip_decoded_entity_headers,
     MAX_DECOMPRESSED_BODY_BYTES,
 };
+use super::decisions_bridge::{self, DecisionQuestionSpec};
+use super::gemini_image;
 use super::http_io::{
-    empty_response, header_value, json_response, normalized_media_type, DebugHttpRequest,
-    DebugHttpResponse,
+    empty_response, header_value, json_response, normalized_media_type, DebugBodyStream,
+    DebugHttpRequest, DebugHttpResponse,
 };
 use super::multipart::{
     is_multipart_form_data, multipart_field_from_parts, multipart_has_non_empty_part,
@@ -48,6 +52,7 @@ use super::upstream::{
 };
 use super::GatewayRuntimeContext;
 use crate::coding::proxy_gateway::model_health::{self, GatewayFailureKind};
+use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
     CustomHeaderOverride, GatewayCliKey, GatewayProviderAttempt,
 };
@@ -58,9 +63,14 @@ use crate::plugins::custom_channels::{
     self, ChannelEndpointFormat, CustomChannelEndpointResolveError,
     CustomChannelRequestEndpoint, GatewayRequestType, PROTOCOL_GEMINI_EMBEDDINGS,
 };
-use crate::plugins::{gateway_bridge, model_router};
+use crate::plugins::gateway_bridge::{
+    PluginAccountStrategy, PluginNonChatResolveError, PluginNonChatTarget, PluginNonChatTransport,
+    PluginProviderRef,
+};
+use crate::plugins::{gateway_bridge, model_router, PluginManagerState};
 
 const SYSTEMONE_UPSTREAM_ERROR_CODE: &str = "systemone_upstream_error";
+const DECISIONS_UPSTREAM_ERROR_CODE: &str = "decisions_upstream_error";
 
 // ---- Inbound request parsing ------------------------------------------------
 
@@ -77,7 +87,7 @@ enum InboundBodyFormat {
 }
 
 #[derive(Debug, Clone)]
-struct InboundNonChatRequest {
+pub(super) struct InboundNonChatRequest {
     request_type: GatewayRequestType,
     inbound_format: ChannelEndpointFormat,
     body_format: InboundBodyFormat,
@@ -92,7 +102,7 @@ struct InboundNonChatRequest {
     speech_stream_format: Option<AudioSpeechStreamFormat>,
 }
 
-fn parse_inbound_request(
+pub(super) fn parse_inbound_request(
     request: &DebugHttpRequest,
     request_type: GatewayRequestType,
     inbound_format: ChannelEndpointFormat,
@@ -128,6 +138,21 @@ fn parse_json_non_chat_inbound(
     if !raw_body.is_object() {
         return Err("request body must be a JSON object".to_string());
     }
+    // A System One-shaped body sent to `/v1/decisions` is routed as a System
+    // One request directly: the plugin/custom target resolution and response
+    // shaping then follow the System One path instead of trying to translate
+    // the body as an OpenAI Decisions request.
+    let (request_type, inbound_format) = if request_type == GatewayRequestType::Decisions
+        && inbound_format == ChannelEndpointFormat::OpenAiDecisions
+        && decisions_bridge::is_system_one_shaped_body(&raw_body)
+    {
+        (
+            GatewayRequestType::SystemOne,
+            ChannelEndpointFormat::TypesafeSystemOne,
+        )
+    } else {
+        (request_type, inbound_format)
+    };
     let (requested_model, gemini_batch) = if inbound_format == ChannelEndpointFormat::GeminiEmbeddings
     {
         let model = extract_gemini_embedding_model(forwarded_path).ok_or_else(|| {
@@ -508,6 +533,67 @@ enum PreparedRequestBody {
         content_type: String,
         body: Vec<u8>,
     },
+}
+
+/// How the successful upstream answer has to be translated back into the
+/// shape the inbound request used.
+enum NonChatResponseBridge {
+    /// A Decisions request was translated to System One questions.
+    DecisionsToSystemOne(Vec<DecisionQuestionSpec>),
+    /// A System One request was translated to Decisions questions.
+    SystemOneToDecisions(Vec<String>),
+}
+
+struct PreparedNonChatUpstream {
+    body: PreparedRequestBody,
+    response_bridge: Option<NonChatResponseBridge>,
+}
+
+/// Build the outgoing upstream body for one non-chat request, including the
+/// Decisions <-> System One cross-protocol bridge.
+fn prepare_non_chat_upstream(
+    inbound: &InboundNonChatRequest,
+    raw_request_body: &[u8],
+    upstream_format: ChannelEndpointFormat,
+    upstream_model: &str,
+    supports_systemone_images: bool,
+) -> Result<PreparedNonChatUpstream, String> {
+    match (inbound.request_type, upstream_format) {
+        (GatewayRequestType::Decisions, ChannelEndpointFormat::TypesafeSystemOne) => {
+            let (body, specs) = decisions_bridge::decisions_to_system_one_request(
+                &inbound.raw_body,
+                upstream_model,
+                supports_systemone_images,
+            )?;
+            Ok(PreparedNonChatUpstream {
+                body: PreparedRequestBody::Json(body),
+                response_bridge: Some(NonChatResponseBridge::DecisionsToSystemOne(specs)),
+            })
+        }
+        (GatewayRequestType::SystemOne, ChannelEndpointFormat::OpenAiDecisions) => {
+            let (mut body, keys) =
+                decisions_bridge::system_one_to_decisions_request(&inbound.raw_body)?;
+            if let Some(object) = body.as_object_mut() {
+                object.insert(
+                    "model".to_string(),
+                    Value::String(upstream_model.to_string()),
+                );
+            }
+            Ok(PreparedNonChatUpstream {
+                body: PreparedRequestBody::Json(body),
+                response_bridge: Some(NonChatResponseBridge::SystemOneToDecisions(keys)),
+            })
+        }
+        _ => Ok(PreparedNonChatUpstream {
+            body: build_upstream_body(
+                inbound,
+                raw_request_body,
+                upstream_format,
+                upstream_model,
+            )?,
+            response_bridge: None,
+        }),
+    }
 }
 
 fn build_upstream_body(
@@ -1708,11 +1794,36 @@ fn systemone_error(message: impl Into<String>) -> NonChatResponseError {
     }
 }
 
+fn decisions_error(message: impl Into<String>) -> NonChatResponseError {
+    NonChatResponseError {
+        code: DECISIONS_UPSTREAM_ERROR_CODE,
+        message: message.into(),
+    }
+}
+
 fn adapt_success_body(
     inbound: &InboundNonChatRequest,
     upstream_format: ChannelEndpointFormat,
     upstream_body: &[u8],
+    response_bridge: Option<&NonChatResponseBridge>,
 ) -> Result<Vec<u8>, NonChatResponseError> {
+    match response_bridge {
+        Some(NonChatResponseBridge::DecisionsToSystemOne(specs)) => {
+            let unwrapped = adapt_systemone_body(upstream_body)
+                .map_err(|error| decisions_error(error.message))?;
+            return decisions_bridge::system_one_to_decisions_response(
+                &unwrapped,
+                specs,
+                &inbound.requested_model,
+            )
+            .map_err(decisions_error);
+        }
+        Some(NonChatResponseBridge::SystemOneToDecisions(keys)) => {
+            return decisions_bridge::decisions_to_system_one_response(upstream_body, keys)
+                .map_err(systemone_error);
+        }
+        None => {}
+    }
     match inbound.request_type {
         GatewayRequestType::Embedding => {
             adapt_embedding_response(inbound, upstream_format, upstream_body)
@@ -2275,18 +2386,41 @@ fn systemone_envelope_message(value: &Value) -> Option<String> {
 
 // ---- Endpoint transport -----------------------------------------------------
 
+/// The channel identity every non-chat response carries in its metadata.
+#[derive(Debug, Clone)]
+struct NonChatEndpointIdentity {
+    provider_id: String,
+    provider_name: String,
+}
+
+impl NonChatEndpointIdentity {
+    fn from_custom(endpoint: &CustomChannelRequestEndpoint) -> Self {
+        Self {
+            provider_id: endpoint.provider_id.clone(),
+            provider_name: endpoint.provider_name.clone(),
+        }
+    }
+
+    fn from_plugin(target: &PluginNonChatTarget) -> Self {
+        Self {
+            provider_id: target.provider_id.clone(),
+            provider_name: target.provider_name.clone(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_endpoint_metadata(
     response: &mut DebugHttpResponse,
     route: &GatewayRoute,
-    endpoint: &CustomChannelRequestEndpoint,
+    identity: &NonChatEndpointIdentity,
     requested_model: &str,
     upstream_model_id: &str,
-    upstream_url: &reqwest::Url,
+    upstream_url: &str,
 ) {
     response.cli_key = Some(route.cli_key);
-    response.provider_id = Some(endpoint.provider_id.clone());
-    response.provider_name = Some(endpoint.provider_name.clone());
+    response.provider_id = Some(identity.provider_id.clone());
+    response.provider_name = Some(identity.provider_name.clone());
     response.requested_model = Some(requested_model.to_string());
     response.upstream_model_id = Some(upstream_model_id.to_string());
     response.upstream_url = Some(upstream_url.to_string());
@@ -2347,14 +2481,15 @@ fn streaming_fallback_content_type(inbound: &InboundNonChatRequest) -> &'static 
 #[allow(clippy::too_many_arguments)]
 fn non_chat_adapt_failure_response(
     route: &GatewayRoute,
-    endpoint: &CustomChannelRequestEndpoint,
+    identity: &NonChatEndpointIdentity,
     requested_model: &str,
     upstream_model_id: &str,
-    url: &reqwest::Url,
+    url: &str,
     status: u16,
     body_bytes: &[u8],
     capture_headers: Option<Vec<(String, String)>>,
     decoded_body: Vec<u8>,
+    plugin_account: Option<&str>,
     error: NonChatResponseError,
 ) -> DebugHttpResponse {
     let mut response = plugin_failure_response(route, 502, error.code, &error.message);
@@ -2364,10 +2499,11 @@ fn non_chat_adapt_failure_response(
     response.upstream_response_body = Some(decoded_body);
     response.upstream_status_code = Some(status);
     response.upstream_url = Some(url.to_string());
-    response.provider_id = Some(endpoint.provider_id.clone());
-    response.provider_name = Some(endpoint.provider_name.clone());
+    response.provider_id = Some(identity.provider_id.clone());
+    response.provider_name = Some(identity.provider_name.clone());
     response.requested_model = Some(requested_model.to_string());
     response.upstream_model_id = Some(upstream_model_id.to_string());
+    response.plugin_account = plugin_account.map(str::to_string);
     response.note = error.message;
     response
 }
@@ -2496,8 +2632,690 @@ async fn send_non_chat_upstream_request(
     }
 }
 
+// ---- Non-chat endpoint routing types ---------------------------------------
+
+struct PluginNonChatEndpoint {
+    target: PluginNonChatTarget,
+    base_url: String,
+    npm: String,
+    reference: PluginProviderRef,
+    initial_account: String,
+}
+
+enum NonChatEndpoint {
+    Custom(CustomChannelRequestEndpoint),
+    Plugin(PluginNonChatEndpoint),
+}
+
+impl NonChatEndpoint {
+    fn identity(&self) -> NonChatEndpointIdentity {
+        match self {
+            Self::Custom(endpoint) => NonChatEndpointIdentity::from_custom(endpoint),
+            Self::Plugin(endpoint) => NonChatEndpointIdentity::from_plugin(&endpoint.target),
+        }
+    }
+
+    fn format(&self) -> ChannelEndpointFormat {
+        match self {
+            Self::Custom(endpoint) => endpoint.format,
+            Self::Plugin(endpoint) => endpoint.target.target_format,
+        }
+    }
+
+    fn upstream_model_id(&self, fallback: &str) -> String {
+        match self {
+            Self::Custom(endpoint) => endpoint
+                .upstream_model_id
+                .clone()
+                .unwrap_or_else(|| fallback.to_string()),
+            Self::Plugin(endpoint) => endpoint.target.upstream_model_id.clone(),
+        }
+    }
+
+    fn supports_systemone_images(&self) -> bool {
+        match self {
+            Self::Custom(_) => true,
+            Self::Plugin(endpoint) => endpoint.target.supports_systemone_images,
+        }
+    }
+
+    fn plugin_account_hint(&self) -> Option<&str> {
+        match self {
+            Self::Custom(_) => None,
+            Self::Plugin(endpoint) => Some(endpoint.initial_account.as_str()),
+        }
+    }
+}
+
+/// Build the gateway reference for one plugin provider. A pinned account is
+/// authoritative and never rotates (Single); no pin keeps the provider's
+/// configured auto-rotation.
+pub(super) fn plugin_provider_reference(
+    plugin_spec: &str,
+    provider_id: &str,
+    pinned_account: Option<&str>,
+) -> PluginProviderRef {
+    match pinned_account
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    {
+        Some(account) => PluginProviderRef {
+            plugin_spec: plugin_spec.to_string(),
+            provider_id: provider_id.to_string(),
+            account_key: Some(account.to_string()),
+            account_strategy: PluginAccountStrategy::Single,
+        },
+        None => PluginProviderRef {
+            plugin_spec: plugin_spec.to_string(),
+            provider_id: provider_id.to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        },
+    }
+}
+
+async fn build_plugin_non_chat_endpoint(
+    manager: &PluginManagerState,
+    target: PluginNonChatTarget,
+    lookup_model: &str,
+    pinned_account: Option<&str>,
+    session_key: Option<&str>,
+) -> Result<PluginNonChatEndpoint, String> {
+    let reference =
+        plugin_provider_reference(&target.plugin_spec, &target.provider_id, pinned_account);
+    let initial_account =
+        gateway_bridge::select_plugin_account_with_session(manager, &reference, session_key);
+    let resolved = gateway_bridge::resolve_plugin_provider_endpoint_for_account(
+        manager,
+        Some(&reference.plugin_spec),
+        &reference.provider_id,
+        lookup_model,
+        AiProtocol::OpenAiChat,
+        Some(initial_account.as_str()),
+    )
+    .await?;
+    Ok(PluginNonChatEndpoint {
+        target,
+        base_url: resolved.base_url,
+        npm: resolved.npm,
+        reference,
+        initial_account,
+    })
+}
+
+fn merge_non_chat_queries(base: Option<&str>, request: Option<&str>) -> Option<String> {
+    match (
+        base.map(str::trim).filter(|query| !query.is_empty()),
+        request.map(str::trim).filter(|query| !query.is_empty()),
+    ) {
+        (Some(base), Some(request)) => Some(format!("{base}&{request}")),
+        (Some(base), None) => Some(base.to_string()),
+        (None, Some(request)) => Some(request.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// A plugin provider's base URL already carries the API version (for example
+/// `.../v1` or `.../v2`), so the leading `/v1` of the default non-chat path is
+/// dropped before joining it onto the base path.
+fn plugin_relative_path(default_path: &str) -> String {
+    if default_path == "/v1" {
+        return String::new();
+    }
+    if let Some(rest) = default_path.strip_prefix("/v1/") {
+        return format!("/{rest}");
+    }
+    default_path.to_string()
+}
+
+fn build_plugin_url(
+    base_url: &str,
+    relative_path: &str,
+    query: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("Plugin provider base URL is empty".to_string());
+    }
+    let mut url = reqwest::Url::parse(trimmed)
+        .map_err(|error| format!("Invalid plugin upstream base URL '{trimmed}': {error}"))?;
+    let base_query = url.query().map(str::to_string);
+    let base_path = url.path().trim_end_matches('/').to_string();
+    let relative_suffix = relative_path.to_ascii_lowercase();
+    let already_ends_with_relative = relative_path.len() > 1
+        && relative_path.starts_with('/')
+        && base_path.to_ascii_lowercase().ends_with(&relative_suffix);
+    let appended_path = if already_ends_with_relative {
+        ""
+    } else {
+        relative_path
+    };
+    let mut combined_path = String::with_capacity(base_path.len() + appended_path.len() + 1);
+    combined_path.push_str(&base_path);
+    combined_path.push_str(appended_path);
+    if combined_path.is_empty() {
+        combined_path.push('/');
+    }
+    if !combined_path.starts_with('/') {
+        combined_path.insert(0, '/');
+    }
+    url.set_path(&combined_path);
+    let merged_query = merge_non_chat_queries(base_query.as_deref(), query);
+    url.set_query(merged_query.as_deref());
+    Ok(url)
+}
+
+pub(super) fn build_plugin_non_chat_url(
+    base_url: &str,
+    format: ChannelEndpointFormat,
+    request_type: GatewayRequestType,
+    upstream_model: &str,
+    gemini_batch: bool,
+    query: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let default_path =
+        default_non_chat_path(format, request_type, upstream_model, gemini_batch).ok_or_else(
+            || {
+                format!(
+                    "Unsupported non-chat endpoint protocol '{}'",
+                    format.protocol()
+                )
+            },
+        )?;
+    build_plugin_url(base_url, &plugin_relative_path(&default_path), query)
+}
+
+pub(super) fn build_plugin_video_task_url(
+    base_url: &str,
+    upstream_task_id: &str,
+    query: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let relative_path = format!("/videos/{}", encode_path_segment(upstream_task_id));
+    build_plugin_url(base_url, &relative_path, query)
+}
+
+pub(super) fn is_plugin_placeholder_url(url: &reqwest::Url) -> bool {
+    reqwest::Url::parse(gateway_bridge::PLUGIN_LOADER_FETCH_PLACEHOLDER_BASE_URL)
+        .ok()
+        .is_some_and(|placeholder| url.host_str() == placeholder.host_str())
+}
+
+/// Only real HTTP(S) URLs are checked for a self-loop. Virtual schemes
+/// (`agy://...`) and the loader-fetch placeholder URL are owned by the plugin
+/// host and never hit this gateway over TCP.
+async fn ensure_plugin_non_chat_loopback(
+    url: &reqwest::Url,
+    context: &GatewayRuntimeContext,
+) -> Result<(), GatewayForwardError> {
+    if !matches!(url.scheme(), "http" | "https") || is_plugin_placeholder_url(url) {
+        return Ok(());
+    }
+    ensure_not_self_loopback(url, &context.self_loopback_listen_addrs())
+        .await
+        .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))
+}
+
+async fn ensure_plugin_url_string_loopback(
+    upstream_url: &str,
+    context: &GatewayRuntimeContext,
+) -> Result<(), GatewayForwardError> {
+    if let Ok(url) = reqwest::Url::parse(upstream_url) {
+        ensure_plugin_non_chat_loopback(&url, context).await?;
+    }
+    Ok(())
+}
+
+const PLUGIN_FORWARDED_SESSION_HEADERS: [&str; 6] = [
+    "x-magpie-session",
+    "x-claude-code-session-id",
+    "x-session-id",
+    "session_id",
+    "x-openai-conversation-id",
+    "conversation-id",
+];
+
+/// Headers sent to the plugin host. Credentials never leave the host, so only
+/// the content type, Accept and the session/caller headers the plugin may need
+/// are forwarded.
+pub(super) fn build_plugin_request_headers(
+    request: &DebugHttpRequest,
+    content_type: &str,
+    accept_header: &str,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if !content_type.trim().is_empty() {
+        if let Ok(value) = HeaderValue::from_str(content_type) {
+            headers.insert(HeaderName::from_static("content-type"), value);
+        }
+    }
+    if !accept_header.trim().is_empty() {
+        if let Ok(value) = HeaderValue::from_str(accept_header) {
+            headers.insert(HeaderName::from_static("accept"), value);
+        }
+    }
+    for (name, value) in &request.headers {
+        let lower = name.trim().to_ascii_lowercase();
+        let forward = PLUGIN_FORWARDED_SESSION_HEADERS.contains(&lower.as_str())
+            || lower.starts_with("x-magpie-caller-");
+        if !forward {
+            continue;
+        }
+        let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        headers.insert(header_name, header_value);
+    }
+    headers
+}
+
+fn header_map_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Collect a whole plugin reply body with the same timeout and size guard as
+/// a direct upstream response. Bun already decoded any content encoding.
+async fn collect_plugin_reply_body(
+    body: DebugBodyStream,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, GatewayForwardError> {
+    let mut stream = body;
+    let collected = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), async {
+        let mut collected = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                GatewayForwardError::new(
+                    format!("Failed to read plugin response body: {error}"),
+                    GatewayFailureKind::Connection,
+                )
+            })?;
+            if collected.len().saturating_add(chunk.len()) > MAX_DECOMPRESSED_BODY_BYTES {
+                return Err(GatewayForwardError::new(
+                    format!(
+                        "Plugin response body exceeded {MAX_DECOMPRESSED_BODY_BYTES} bytes"
+                    ),
+                    GatewayFailureKind::GatewayParse,
+                ));
+            }
+            collected.extend_from_slice(&chunk);
+        }
+        Ok(collected)
+    })
+    .await;
+    match collected {
+        Ok(result) => result,
+        Err(_) => Err(GatewayForwardError::new(
+            "Timed out waiting for the plugin response body".to_string(),
+            GatewayFailureKind::Timeout,
+        )),
+    }
+}
+
+struct BufferedNonChatResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    upstream_request_body: Vec<u8>,
+    upstream_request_headers: Option<Vec<(String, String)>>,
+    plugin_account: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_non_chat_streaming_response(
+    route: &GatewayRoute,
+    identity: &NonChatEndpointIdentity,
+    inbound: &InboundNonChatRequest,
+    upstream_model_id: &str,
+    upstream_url: &str,
+    status: u16,
+    mut headers: Vec<(String, String)>,
+    stream: DebugBodyStream,
+    upstream_request_body: Vec<u8>,
+    upstream_request_headers: Option<Vec<(String, String)>>,
+    plugin_account: Option<String>,
+) -> DebugHttpResponse {
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push((
+            "Content-Type".to_string(),
+            streaming_fallback_content_type(inbound).to_string(),
+        ));
+    }
+    let mut response = json_response(
+        status,
+        status_text_for(status),
+        Value::Null,
+        &route.route_name,
+        Some(upstream_url.to_string()),
+        "non-chat streaming upstream response",
+    );
+    response.headers = headers;
+    response.body.clear();
+    response.response_body_bytes = 0;
+    response.is_streaming = true;
+    response.body_stream = Some(stream);
+    response.upstream_request_body = Some(upstream_request_body);
+    response.upstream_request_headers = upstream_request_headers;
+    response.upstream_status_code = Some(status);
+    response.plugin_account = plugin_account;
+    apply_endpoint_metadata(
+        &mut response,
+        route,
+        identity,
+        &inbound.requested_model,
+        upstream_model_id,
+        upstream_url,
+    );
+    response
+}
+
+/// Shape an upstream non-2xx answer while preserving its status, headers and
+/// body for the client.
+#[allow(clippy::too_many_arguments)]
+fn non_chat_status_error_response(
+    route: &GatewayRoute,
+    identity: &NonChatEndpointIdentity,
+    requested_model: &str,
+    upstream_model_id: &str,
+    upstream_url: &str,
+    status: u16,
+    response_headers: Vec<(String, String)>,
+    decoded_body: Vec<u8>,
+    upstream_request_body: Option<&[u8]>,
+    capture_headers: Option<Vec<(String, String)>>,
+    plugin_account: Option<&str>,
+    note: String,
+) -> DebugHttpResponse {
+    let failure_kind =
+        classify_status_failure(status).unwrap_or(GatewayFailureKind::UpstreamBadRequest);
+    let category = model_health::classify_failure(failure_kind).category;
+    let decoded_len = decoded_body.len() as u64;
+    let mut response = json_response(
+        status,
+        status_text_for(status),
+        Value::Null,
+        &route.route_name,
+        Some(upstream_url.to_string()),
+        &note,
+    );
+    response.headers = response_headers;
+    if response.headers.is_empty() {
+        response
+            .headers
+            .push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    response.body = decoded_body.clone();
+    response.response_body_bytes = decoded_len;
+    response.upstream_request_body = upstream_request_body.map(|body| body.to_vec());
+    response.upstream_request_headers = capture_headers;
+    response.upstream_response_body = Some(decoded_body);
+    response.upstream_response_body_bytes = decoded_len;
+    response.upstream_status_code = Some(status);
+    response.error_category = Some(category.to_string());
+    response.plugin_account = plugin_account.map(str::to_string);
+    response.note = note;
+    apply_endpoint_metadata(
+        &mut response,
+        route,
+        identity,
+        requested_model,
+        upstream_model_id,
+        upstream_url,
+    );
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_non_chat_buffered_response(
+    route: &GatewayRoute,
+    identity: &NonChatEndpointIdentity,
+    inbound: &InboundNonChatRequest,
+    upstream_format: ChannelEndpointFormat,
+    upstream_model_id: &str,
+    upstream_url: &str,
+    response: BufferedNonChatResponse,
+    response_bridge: Option<&NonChatResponseBridge>,
+) -> DebugHttpResponse {
+    let BufferedNonChatResponse {
+        status,
+        mut headers,
+        body: decoded_body,
+        upstream_request_body,
+        upstream_request_headers: capture_headers,
+        plugin_account,
+    } = response;
+    let is_success_status = (200..400).contains(&status);
+    if !is_success_status {
+        return non_chat_status_error_response(
+            route,
+            identity,
+            &inbound.requested_model,
+            upstream_model_id,
+            upstream_url,
+            status,
+            headers,
+            decoded_body,
+            Some(&upstream_request_body),
+            capture_headers,
+            plugin_account.as_deref(),
+            format!("non-chat upstream returned status {status}"),
+        );
+    }
+    match inbound.request_type {
+        GatewayRequestType::AudioSpeech => {
+            if !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push(("Content-Type".to_string(), "audio/mpeg".to_string()));
+            }
+            let body_len = decoded_body.len() as u64;
+            let mut response = json_response(
+                status,
+                status_text_for(status),
+                Value::Null,
+                &route.route_name,
+                Some(upstream_url.to_string()),
+                "non-chat audio speech upstream response",
+            );
+            response.headers = headers;
+            response.body = decoded_body;
+            response.response_body_bytes = body_len;
+            response.upstream_request_body = Some(upstream_request_body);
+            response.upstream_request_headers = capture_headers;
+            response.upstream_response_body_bytes = body_len;
+            response.upstream_status_code = Some(status);
+            response.plugin_account = plugin_account;
+            apply_endpoint_metadata(
+                &mut response,
+                route,
+                identity,
+                &inbound.requested_model,
+                upstream_model_id,
+                upstream_url,
+            );
+            response
+        }
+        GatewayRequestType::AudioTranscriptions | GatewayRequestType::AudioTranslations => {
+            let media_type = headers
+                .iter()
+                .find_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-type")
+                        .then(|| normalized_media_type(value))
+                })
+                .unwrap_or_default();
+            let is_json_content_type =
+                media_type == "application/json" || media_type.ends_with("+json");
+            let token_usage: TokenUsage = if is_json_content_type {
+                match parse_json_object(&decoded_body) {
+                    Ok(_) => from_non_chat_response_body(&decoded_body),
+                    Err(error) => {
+                        return non_chat_adapt_failure_response(
+                            route,
+                            identity,
+                            &inbound.requested_model,
+                            upstream_model_id,
+                            upstream_url,
+                            status,
+                            &upstream_request_body,
+                            capture_headers,
+                            decoded_body,
+                            plugin_account.as_deref(),
+                            error,
+                        )
+                    }
+                }
+            } else if media_type.is_empty()
+                && serde_json::from_slice::<Value>(&decoded_body)
+                    .ok()
+                    .is_some_and(|value| value.is_object())
+            {
+                from_non_chat_response_body(&decoded_body)
+            } else {
+                TokenUsage::default()
+            };
+            let body_len = decoded_body.len() as u64;
+            let mut response = json_response(
+                status,
+                status_text_for(status),
+                Value::Null,
+                &route.route_name,
+                Some(upstream_url.to_string()),
+                "non-chat audio response",
+            );
+            response.headers = headers;
+            response.token_usage = token_usage;
+            response.body = decoded_body.clone();
+            response.response_body_bytes = body_len;
+            response.upstream_request_body = Some(upstream_request_body);
+            response.upstream_request_headers = capture_headers;
+            response.upstream_response_body = Some(decoded_body);
+            response.upstream_response_body_bytes = body_len;
+            response.upstream_status_code = Some(status);
+            response.plugin_account = plugin_account;
+            apply_endpoint_metadata(
+                &mut response,
+                route,
+                identity,
+                &inbound.requested_model,
+                upstream_model_id,
+                upstream_url,
+            );
+            response
+        }
+        _ => match adapt_success_body(inbound, upstream_format, &decoded_body, response_bridge) {
+            Ok(adapted_body) => {
+                let adapted_len = adapted_body.len() as u64;
+                let decoded_len = decoded_body.len() as u64;
+                set_json_content_type(&mut headers);
+                let mut response = json_response(
+                    status,
+                    status_text_for(status),
+                    Value::Null,
+                    &route.route_name,
+                    Some(upstream_url.to_string()),
+                    "non-chat upstream response",
+                );
+                response.headers = headers;
+                response.token_usage = from_non_chat_response_body(&adapted_body);
+                response.body = adapted_body;
+                response.response_body_bytes = adapted_len;
+                response.upstream_request_body = Some(upstream_request_body);
+                response.upstream_request_headers = capture_headers;
+                response.upstream_response_body = Some(decoded_body);
+                response.upstream_response_body_bytes = decoded_len;
+                response.upstream_status_code = Some(status);
+                response.plugin_account = plugin_account;
+                apply_endpoint_metadata(
+                    &mut response,
+                    route,
+                    identity,
+                    &inbound.requested_model,
+                    upstream_model_id,
+                    upstream_url,
+                );
+                response
+            }
+            Err(error) => non_chat_adapt_failure_response(
+                route,
+                identity,
+                &inbound.requested_model,
+                upstream_model_id,
+                upstream_url,
+                status,
+                &upstream_request_body,
+                capture_headers,
+                decoded_body,
+                plugin_account.as_deref(),
+                error,
+            ),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_non_chat_endpoint(
+    context: &GatewayRuntimeContext,
+    manager: Option<&PluginManagerState>,
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    route: &GatewayRoute,
+    endpoint: &NonChatEndpoint,
+    inbound: &InboundNonChatRequest,
+    prepared: &PreparedNonChatUpstream,
+    upstream_model_id: &str,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    match endpoint {
+        NonChatEndpoint::Custom(custom_endpoint) => {
+            execute_custom_non_chat_endpoint(
+                context,
+                request,
+                db,
+                route,
+                custom_endpoint,
+                inbound,
+                &prepared.body,
+                prepared.response_bridge.as_ref(),
+                upstream_model_id,
+            )
+            .await
+        }
+        NonChatEndpoint::Plugin(plugin_endpoint) => {
+            let Some(manager) = manager else {
+                return Err(GatewayForwardError::new(
+                    "The plugin runtime is not available in this build session.",
+                    GatewayFailureKind::Connection,
+                ));
+            };
+            execute_plugin_non_chat_endpoint(
+                context,
+                manager,
+                request,
+                route,
+                plugin_endpoint,
+                inbound,
+                prepared,
+                upstream_model_id,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_custom_non_chat_endpoint(
     context: &GatewayRuntimeContext,
     request: &DebugHttpRequest,
     db: &SqliteDbState,
@@ -2505,6 +3323,7 @@ async fn execute_non_chat_endpoint(
     endpoint: &CustomChannelRequestEndpoint,
     inbound: &InboundNonChatRequest,
     prepared_body: &PreparedRequestBody,
+    response_bridge: Option<&NonChatResponseBridge>,
     upstream_model_id: &str,
 ) -> Result<DebugHttpResponse, GatewayForwardError> {
     let settings = context.settings_snapshot();
@@ -2521,10 +3340,11 @@ async fn execute_non_chat_endpoint(
         query.as_deref(),
     )
     .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::GatewayParse))?;
-    ensure_not_self_loopback(&url, context.listen_addr())
+    ensure_not_self_loopback(&url, &context.self_loopback_listen_addrs())
         .await
         .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?;
 
+    let identity = NonChatEndpointIdentity::from_custom(endpoint);
     let accept_header = accept_header_for(inbound);
     let (body_bytes, request_content_type) = match prepared_body {
         PreparedRequestBody::Json(value) => {
@@ -2569,39 +3389,24 @@ async fn execute_non_chat_endpoint(
     let capture_headers = settings.store_headers.then(|| sent_headers.clone());
 
     if is_success_status && stream_requested {
-        let mut headers = upstream_headers;
-        if !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        {
-            headers.push((
-                "Content-Type".to_string(),
-                streaming_fallback_content_type(inbound).to_string(),
-            ));
-        }
         let stream = http_response.bytes_stream().map(|chunk| {
             chunk
                 .map(|bytes| bytes.to_vec())
                 .map_err(|error| describe_reqwest_error(&error))
         });
-        let mut response = json_response(
+        return Ok(build_non_chat_streaming_response(
+            route,
+            &identity,
+            inbound,
+            upstream_model_id,
+            url.as_str(),
             status,
-            status_text_for(status),
-            Value::Null,
-            &route.route_name,
-            Some(url.to_string()),
-            "non-chat streaming upstream response",
-        );
-        response.headers = headers;
-        response.body.clear();
-        response.response_body_bytes = 0;
-        response.is_streaming = true;
-        response.body_stream = Some(Box::pin(stream));
-        response.upstream_request_body = Some(body_bytes.clone());
-        response.upstream_request_headers = capture_headers;
-        response.upstream_status_code = Some(status);
-        apply_endpoint_metadata(&mut response, route, endpoint, &inbound.requested_model, upstream_model_id, &url);
-        return Ok(response);
+            upstream_headers,
+            Box::pin(stream),
+            body_bytes,
+            capture_headers,
+            None,
+        ));
     }
 
     let content_encoding = get_content_encoding_from_pairs(&upstream_headers);
@@ -2630,193 +3435,340 @@ async fn execute_non_chat_endpoint(
     if decompressed {
         strip_decoded_entity_headers(&mut response_headers);
     }
-
-    if !is_success_status {
-        let failure_kind =
-            classify_status_failure(status).unwrap_or(GatewayFailureKind::UpstreamBadRequest);
-        let category = model_health::classify_failure(failure_kind).category;
-        let decoded_len = decoded_body.len() as u64;
-        let mut response = json_response(
+    Ok(shape_non_chat_buffered_response(
+        route,
+        &identity,
+        inbound,
+        endpoint.format,
+        upstream_model_id,
+        url.as_str(),
+        BufferedNonChatResponse {
             status,
-            status_text_for(status),
-            Value::Null,
-            &route.route_name,
-            Some(url.to_string()),
-            "non-chat upstream returned an error status",
-        );
-        response.headers = response_headers;
-        if response.headers.is_empty() {
-            response
-                .headers
-                .push(("Content-Type".to_string(), "application/json".to_string()));
-        }
-        response.body = decoded_body.clone();
-        response.response_body_bytes = decoded_len;
-        response.upstream_request_body = Some(body_bytes.clone());
-        response.upstream_request_headers = capture_headers;
-        response.upstream_response_body = Some(decoded_body);
-        response.upstream_response_body_bytes = decoded_len;
-        response.upstream_status_code = Some(status);
-        response.error_category = Some(category.to_string());
-        response.note = format!("non-chat upstream returned status {status}");
-        apply_endpoint_metadata(&mut response, route, endpoint, &inbound.requested_model, upstream_model_id, &url);
-        return Ok(response);
-    }
-
-    match inbound.request_type {
-        GatewayRequestType::AudioSpeech => {
-            if !response_headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            {
-                response_headers.push(("Content-Type".to_string(), "audio/mpeg".to_string()));
-            }
-            let body_len = decoded_body.len() as u64;
-            let mut response = json_response(
-                status,
-                status_text_for(status),
-                Value::Null,
-                &route.route_name,
-                Some(url.to_string()),
-                "non-chat audio speech upstream response",
-            );
-            response.headers = response_headers;
-            response.body = decoded_body;
-            response.response_body_bytes = body_len;
-            response.upstream_request_body = Some(body_bytes.clone());
-            response.upstream_request_headers = capture_headers;
-            response.upstream_response_body_bytes = body_len;
-            response.upstream_status_code = Some(status);
-            apply_endpoint_metadata(
-                &mut response,
-                route,
-                endpoint,
-                &inbound.requested_model,
-                upstream_model_id,
-                &url,
-            );
-            Ok(response)
-        }
-        GatewayRequestType::AudioTranscriptions | GatewayRequestType::AudioTranslations => {
-            let media_type = response_headers
-                .iter()
-                .find_map(|(name, value)| {
-                    name.eq_ignore_ascii_case("content-type")
-                        .then(|| normalized_media_type(value))
-                })
-                .unwrap_or_default();
-            let is_json_content_type =
-                media_type == "application/json" || media_type.ends_with("+json");
-            let token_usage: TokenUsage = if is_json_content_type {
-                match parse_json_object(&decoded_body) {
-                    Ok(_) => from_non_chat_response_body(&decoded_body),
-                    Err(error) => {
-                        return Ok(non_chat_adapt_failure_response(
-                            route,
-                            endpoint,
-                            &inbound.requested_model,
-                            upstream_model_id,
-                            &url,
-                            status,
-                            &body_bytes,
-                            capture_headers,
-                            decoded_body,
-                            error,
-                        ))
-                    }
-                }
-            } else if media_type.is_empty()
-                && serde_json::from_slice::<Value>(&decoded_body)
-                    .ok()
-                    .is_some_and(|value| value.is_object())
-            {
-                from_non_chat_response_body(&decoded_body)
-            } else {
-                TokenUsage::default()
-            };
-            let body_len = decoded_body.len() as u64;
-            let mut response = json_response(
-                status,
-                status_text_for(status),
-                Value::Null,
-                &route.route_name,
-                Some(url.to_string()),
-                "non-chat audio response",
-            );
-            response.headers = response_headers;
-            response.token_usage = token_usage;
-            response.body = decoded_body.clone();
-            response.response_body_bytes = body_len;
-            response.upstream_request_body = Some(body_bytes.clone());
-            response.upstream_request_headers = capture_headers;
-            response.upstream_response_body = Some(decoded_body);
-            response.upstream_response_body_bytes = body_len;
-            response.upstream_status_code = Some(status);
-            apply_endpoint_metadata(
-                &mut response,
-                route,
-                endpoint,
-                &inbound.requested_model,
-                upstream_model_id,
-                &url,
-            );
-            Ok(response)
-        }
-        _ => match adapt_success_body(inbound, endpoint.format, &decoded_body) {
-            Ok(adapted_body) => {
-                let adapted_len = adapted_body.len() as u64;
-                let decoded_len = decoded_body.len() as u64;
-                set_json_content_type(&mut response_headers);
-                let mut response = json_response(
-                    status,
-                    status_text_for(status),
-                    Value::Null,
-                    &route.route_name,
-                    Some(url.to_string()),
-                    "non-chat upstream response",
-                );
-                response.headers = response_headers;
-                response.token_usage = from_non_chat_response_body(&adapted_body);
-                response.body = adapted_body;
-                response.response_body_bytes = adapted_len;
-                response.upstream_request_body = Some(body_bytes.clone());
-                response.upstream_request_headers = capture_headers;
-                response.upstream_response_body = Some(decoded_body);
-                response.upstream_response_body_bytes = decoded_len;
-                response.upstream_status_code = Some(status);
-                apply_endpoint_metadata(
-                    &mut response,
-                    route,
-                    endpoint,
-                    &inbound.requested_model,
-                    upstream_model_id,
-                    &url,
-                );
-                Ok(response)
-            }
-            Err(error) => Ok(non_chat_adapt_failure_response(
-                route,
-                endpoint,
-                &inbound.requested_model,
-                upstream_model_id,
-                &url,
-                status,
-                &body_bytes,
-                capture_headers,
-                decoded_body,
-                error,
-            )),
+            headers: response_headers,
+            body: decoded_body,
+            upstream_request_body: body_bytes,
+            upstream_request_headers: capture_headers,
+            plugin_account: None,
         },
-    }
+        response_bridge,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_plugin_non_chat_endpoint(
+    context: &GatewayRuntimeContext,
+    manager: &PluginManagerState,
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    endpoint: &PluginNonChatEndpoint,
+    inbound: &InboundNonChatRequest,
+    prepared: &PreparedNonChatUpstream,
+    upstream_model_id: &str,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    match endpoint.target.transport {
+        PluginNonChatTransport::GeminiGenerateContentImage => {
+            return execute_plugin_gemini_image_endpoint(
+                context,
+                manager,
+                request,
+                route,
+                endpoint,
+                inbound,
+                upstream_model_id,
+            )
+            .await;
+        }
+        PluginNonChatTransport::StandardOpenAiCompat => {}
+    }
+    let settings = context.settings_snapshot();
+    let identity = NonChatEndpointIdentity::from_plugin(&endpoint.target);
+    let stream_requested = inbound.stream_requested;
+    let query = strip_gateway_api_key_query(route.query.as_deref());
+    let upstream_format = endpoint.target.target_format;
+    let gemini_batch = gemini_batch_for_upstream(inbound, upstream_format);
+    let url = build_plugin_non_chat_url(
+        &endpoint.base_url,
+        upstream_format,
+        inbound.request_type,
+        upstream_model_id,
+        gemini_batch,
+        query.as_deref(),
+    )
+    .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::GatewayParse))?;
+    ensure_plugin_non_chat_loopback(&url, context).await?;
+
+    let accept_header = accept_header_for(inbound);
+    let (body_bytes, request_content_type) = match &prepared.body {
+        PreparedRequestBody::Json(value) => {
+            let body_bytes = serde_json::to_vec(value).map_err(|error| {
+                GatewayForwardError::new(
+                    format!("Failed to serialize non-chat request body: {error}"),
+                    GatewayFailureKind::GatewayParse,
+                )
+            })?;
+            (body_bytes, "application/json".to_string())
+        }
+        PreparedRequestBody::Multipart { content_type, body } => {
+            (body.clone(), content_type.clone())
+        }
+    };
+    let headers = build_plugin_request_headers(request, &request_content_type, accept_header);
+    let session_key = model_router::extract_session_key(&request.headers, &request.body);
+    let timeout_secs = effective_app_config_for_route(&settings, route)
+        .non_streaming_timeout_secs
+        .max(1);
+    let reply = gateway_bridge::send_via_plugin_host_with_account_check(
+        manager,
+        &endpoint.reference,
+        &endpoint.npm,
+        upstream_model_id,
+        url.as_str(),
+        "POST",
+        &headers,
+        &body_bytes,
+        None,
+        &endpoint.initial_account,
+        session_key.as_deref(),
+        None,
+        |_account| std::future::ready(true),
+    )
+    .await
+    .map_err(|message| {
+        GatewayForwardError::new(
+            format!("Plugin upstream request failed: {message}"),
+            GatewayFailureKind::Connection,
+        )
+    })?;
+    let plugin_account = Some(reply.account.clone());
+    let status = reply.status;
+    let upstream_headers = filtered_response_headers(&reply.headers);
+    let capture_headers = settings.store_headers.then(|| header_map_pairs(&headers));
+    let is_success_status = (200..400).contains(&status);
+    if is_success_status && stream_requested {
+        return Ok(build_non_chat_streaming_response(
+            route,
+            &identity,
+            inbound,
+            upstream_model_id,
+            url.as_str(),
+            status,
+            upstream_headers,
+            reply.body,
+            body_bytes,
+            capture_headers,
+            plugin_account,
+        ));
+    }
+    let decoded_body = collect_plugin_reply_body(reply.body, timeout_secs).await?;
+    Ok(shape_non_chat_buffered_response(
+        route,
+        &identity,
+        inbound,
+        upstream_format,
+        upstream_model_id,
+        url.as_str(),
+        BufferedNonChatResponse {
+            status,
+            headers: upstream_headers,
+            body: decoded_body,
+            upstream_request_body: body_bytes,
+            upstream_request_headers: capture_headers,
+            plugin_account,
+        },
+        prepared.response_bridge.as_ref(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_plugin_gemini_image_endpoint(
+    context: &GatewayRuntimeContext,
+    manager: &PluginManagerState,
+    request: &DebugHttpRequest,
+    route: &GatewayRoute,
+    endpoint: &PluginNonChatEndpoint,
+    inbound: &InboundNonChatRequest,
+    upstream_model_id: &str,
+) -> Result<DebugHttpResponse, GatewayForwardError> {
+    if inbound.stream_requested {
+        return Ok(bad_request_response(
+            route,
+            "streaming is not supported for Gemini generateContent image models",
+        ));
+    }
+    let parse_result = match inbound.request_type {
+        GatewayRequestType::ImageGeneration => match &inbound.body_format {
+            InboundBodyFormat::Json => {
+                gemini_image::parse_openai_image_generation_input(&inbound.raw_body)
+            }
+            InboundBodyFormat::Multipart { .. } => {
+                Err("image generation requests must use application/json".to_string())
+            }
+        },
+        GatewayRequestType::ImageEdit => match &inbound.body_format {
+            InboundBodyFormat::Json => {
+                gemini_image::parse_openai_image_edit_json_input(&inbound.raw_body)
+            }
+            InboundBodyFormat::Multipart { content_type } => {
+                gemini_image::parse_openai_image_edit_multipart_input(content_type, &request.body)
+            }
+        },
+        _ => Err(format!(
+            "Gemini image transport does not serve {} requests",
+            inbound.request_type.as_str()
+        )),
+    };
+    let input = match parse_result {
+        Ok(input) => input,
+        Err(message) => return Ok(bad_request_response(route, &message)),
+    };
+    let settings = context.settings_snapshot();
+    let identity = NonChatEndpointIdentity::from_plugin(&endpoint.target);
+    let upstream_body_value =
+        gemini_image::build_gemini_generate_content_body(&input, upstream_model_id);
+    let request_body_bytes = serde_json::to_vec(&upstream_body_value).map_err(|error| {
+        GatewayForwardError::new(
+            format!("Failed to serialize Gemini image request body: {error}"),
+            GatewayFailureKind::GatewayParse,
+        )
+    })?;
+    let target_url =
+        gemini_image::build_gemini_image_target_url(&endpoint.base_url, upstream_model_id);
+    ensure_plugin_url_string_loopback(&target_url, context).await?;
+    let headers = build_plugin_request_headers(request, "application/json", "application/json");
+    let capture_headers = settings.store_headers.then(|| header_map_pairs(&headers));
+    let session_key = model_router::extract_session_key(&request.headers, &request.body);
+    let timeout_secs = effective_app_config_for_route(&settings, route)
+        .non_streaming_timeout_secs
+        .max(1);
+    let mut current_account = endpoint.initial_account.clone();
+    let mut results = Vec::with_capacity(input.n);
+    let mut last_status = 200_u16;
+    let mut last_plugin_account: Option<String> = None;
+    let mut last_raw_body: Option<Vec<u8>> = None;
+    for _ in 0..input.n {
+        let reply = gateway_bridge::send_via_plugin_host_with_account_check(
+            manager,
+            &endpoint.reference,
+            &endpoint.npm,
+            upstream_model_id,
+            &target_url,
+            "POST",
+            &headers,
+            &request_body_bytes,
+            None,
+            &current_account,
+            session_key.as_deref(),
+            None,
+            |_account| std::future::ready(true),
+        )
+        .await
+        .map_err(|message| {
+            GatewayForwardError::new(
+                format!("Plugin upstream request failed: {message}"),
+                GatewayFailureKind::Connection,
+            )
+        })?;
+        let plugin_account = reply.account.clone();
+        let status = reply.status;
+        let reply_headers = filtered_response_headers(&reply.headers);
+        let response_body = collect_plugin_reply_body(reply.body, timeout_secs).await?;
+        last_status = status;
+        last_plugin_account = Some(plugin_account.clone());
+        current_account = plugin_account;
+        last_raw_body = Some(response_body.clone());
+        if !(200..300).contains(&status) {
+            return Ok(non_chat_status_error_response(
+                route,
+                &identity,
+                &inbound.requested_model,
+                upstream_model_id,
+                &target_url,
+                status,
+                reply_headers,
+                response_body,
+                Some(&request_body_bytes),
+                capture_headers,
+                last_plugin_account.as_deref(),
+                format!("Gemini image upstream returned status {status}"),
+            ));
+        }
+        let content_type = reply_headers
+            .iter()
+            .find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type")
+                    .then_some(value.as_str())
+            })
+            .unwrap_or_default()
+            .to_string();
+        match gemini_image::parse_gemini_image_response(&content_type, &response_body) {
+            Ok(result) => results.push(result),
+            Err(message) => {
+                return Ok(non_chat_adapt_failure_response(
+                    route,
+                    &identity,
+                    &inbound.requested_model,
+                    upstream_model_id,
+                    &target_url,
+                    status,
+                    &request_body_bytes,
+                    capture_headers,
+                    response_body,
+                    last_plugin_account.as_deref(),
+                    invalid_upstream(message),
+                ));
+            }
+        }
+    }
+    let response_body_value = gemini_image::build_openai_images_response(&results);
+    let response_body = serde_json::to_vec(&response_body_value).map_err(|error| {
+        GatewayForwardError::new(
+            format!("Failed to serialize Gemini image response: {error}"),
+            GatewayFailureKind::GatewayParse,
+        )
+    })?;
+    let response_body_len = response_body.len() as u64;
+    let token_usage = from_non_chat_response_body(&response_body);
+    let upstream_response_body_bytes = last_raw_body
+        .as_ref()
+        .map_or(0, |body| body.len() as u64);
+    let mut response = json_response(
+        200,
+        status_text_for(200),
+        Value::Null,
+        &route.route_name,
+        Some(target_url.clone()),
+        "non-chat Gemini image upstream response",
+    );
+    response.headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    response.token_usage = token_usage;
+    response.body = response_body;
+    response.response_body_bytes = response_body_len;
+    response.upstream_request_body = Some(request_body_bytes);
+    response.upstream_request_headers = capture_headers;
+    response.upstream_response_body = last_raw_body;
+    response.upstream_response_body_bytes = upstream_response_body_bytes;
+    response.upstream_status_code = Some(last_status);
+    response.plugin_account = last_plugin_account;
+    apply_endpoint_metadata(
+        &mut response,
+        route,
+        &identity,
+        &inbound.requested_model,
+        upstream_model_id,
+        &target_url,
+    );
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn transport_failure_response(
     route: &GatewayRoute,
-    endpoint: &CustomChannelRequestEndpoint,
+    identity: &NonChatEndpointIdentity,
     requested_model: &str,
     upstream_model_id: &str,
     message: &str,
     category: &str,
+    plugin_account: Option<&str>,
 ) -> DebugHttpResponse {
     let mut response = json_response(
         502,
@@ -2827,11 +3779,12 @@ fn transport_failure_response(
         "non-chat upstream request failed before a response was available",
     );
     response.cli_key = Some(route.cli_key);
-    response.provider_id = Some(endpoint.provider_id.clone());
-    response.provider_name = Some(endpoint.provider_name.clone());
+    response.provider_id = Some(identity.provider_id.clone());
+    response.provider_name = Some(identity.provider_name.clone());
     response.requested_model = Some(requested_model.to_string());
     response.upstream_model_id = Some(upstream_model_id.to_string());
     response.error_category = Some(category.to_string());
+    response.plugin_account = plugin_account.map(str::to_string);
     response
 }
 
@@ -2850,9 +3803,10 @@ fn video_task_not_found_response(route: &GatewayRoute) -> DebugHttpResponse {
     )
 }
 
-fn record_video_task_from_response(
+pub(super) fn record_video_task_from_response(
     db: &SqliteDbState,
-    endpoint: &CustomChannelRequestEndpoint,
+    provider_id: &str,
+    endpoint_format: ChannelEndpointFormat,
     inbound: &InboundNonChatRequest,
     upstream_model_id: &str,
     api_key_id: Option<&str>,
@@ -2880,12 +3834,15 @@ fn record_video_task_from_response(
     };
     let record = VideoTaskRecord {
         task_id: task_id.to_string(),
-        channel_id: endpoint.provider_id.clone(),
-        endpoint_format: endpoint.format,
+        channel_id: provider_id.to_string(),
+        endpoint_format,
         upstream_task_id: task_id.to_string(),
         requested_model: inbound.requested_model.clone(),
         upstream_model: upstream_model_id.to_string(),
         api_key_id: api_key_id.map(str::to_string),
+        // Plugin replies name the account that served them; custom channels
+        // have no plugin account and stay unpinned.
+        account_key: response.plugin_account.clone(),
         created_at: Utc::now().to_rfc3339(),
     };
     if let Err(error) = video_tasks::put_video_task(db, &record) {
@@ -2921,154 +3878,23 @@ fn authorize_video_task_access(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn route_video_task_request(
-    request: &DebugHttpRequest,
+fn finish_video_task_response(
     db: &SqliteDbState,
-    context: &GatewayRuntimeContext,
     route: &GatewayRoute,
-    plugin_route: &PluginRoute,
     inbound_format: ChannelEndpointFormat,
-    task_id: &str,
-    auth_key: Option<&AuthenticatedApiKey>,
+    task: &VideoTaskRecord,
+    requested_model: &str,
+    upstream_model: &str,
+    method: &reqwest::Method,
+    identity: &NonChatEndpointIdentity,
+    upstream_format: ChannelEndpointFormat,
+    upstream_url: &str,
+    status: u16,
+    mut response_headers: Vec<(String, String)>,
+    decoded_body: Vec<u8>,
+    capture_headers: Option<Vec<(String, String)>>,
+    plugin_account: Option<String>,
 ) -> DebugHttpResponse {
-    let task = match video_tasks::get_video_task(db, task_id) {
-        Ok(Some(task)) => task,
-        Ok(None) => return video_task_not_found_response(route),
-        Err(error) => {
-            return plugin_failure_response(route, 502, "video_task_store_unavailable", &error)
-        }
-    };
-    if let Err(response) = authorize_video_task_access(route, &task, auth_key) {
-        return response;
-    }
-    if !model_router::is_model_router_provider(&plugin_route.provider_id, None)
-        && plugin_route.provider_id != task.channel_id
-    {
-        return video_task_not_found_response(route);
-    }
-    let endpoint = match custom_channels::resolve_custom_channel_endpoint_for_request(
-        db,
-        &task.channel_id,
-        &task.requested_model,
-        GatewayRequestType::Video,
-        Some(task.endpoint_format),
-    ) {
-        Ok(endpoint) => endpoint,
-        Err(error @ CustomChannelEndpointResolveError::NotCapable { .. }) => {
-            return plugin_failure_response(
-                route,
-                501,
-                "unsupported_endpoint",
-                &error.to_string(),
-            );
-        }
-        Err(error) => {
-            return plugin_failure_response(
-                route,
-                502,
-                "custom_channel_unavailable",
-                &error.to_string(),
-            )
-        }
-    };
-    let query = strip_gateway_api_key_query(route.query.as_deref());
-    let url = match build_video_task_url(
-        &endpoint.base_url,
-        endpoint.custom_path.as_deref(),
-        endpoint.format,
-        &task.upstream_task_id,
-        query.as_deref(),
-    ) {
-        Ok(url) => url,
-        Err(message) => {
-            return plugin_failure_response(route, 502, "upstream_forward_failed", &message)
-        }
-    };
-    if let Err(message) = ensure_not_self_loopback(&url, context.listen_addr()).await {
-        return transport_failure_response(
-            route,
-            &endpoint,
-            &task.requested_model,
-            &task.upstream_model,
-            &message,
-            "connection",
-        );
-    }
-    let method = if request.method == "DELETE" {
-        reqwest::Method::DELETE
-    } else {
-        reqwest::Method::GET
-    };
-    let settings = context.settings_snapshot();
-    let (http_response, sent_headers) = match send_non_chat_upstream_request(
-        context,
-        request,
-        db,
-        route,
-        &endpoint,
-        &url,
-        method.clone(),
-        "",
-        "application/json",
-        None,
-        false,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(error) => {
-            let category = model_health::classify_failure(error.kind).category;
-            let message = sanitize_attempt_error_text(context, &error.message);
-            return transport_failure_response(
-                route,
-                &endpoint,
-                &task.requested_model,
-                &task.upstream_model,
-                &message,
-                category,
-            );
-        }
-    };
-    let capture_headers = settings.store_headers.then(|| sent_headers.clone());
-    let status = http_response.status().as_u16();
-    let upstream_headers = filtered_response_headers(http_response.headers());
-    let content_encoding = get_content_encoding_from_pairs(&upstream_headers);
-    let raw_body = match http_response.bytes().await {
-        Ok(bytes) => bytes.to_vec(),
-        Err(error) => {
-            let failure_kind = classify_transport_error(&error);
-            let category = model_health::classify_failure(failure_kind).category;
-            let message =
-                sanitize_attempt_error_text(context, &describe_reqwest_error(&error));
-            return transport_failure_response(
-                route,
-                &endpoint,
-                &task.requested_model,
-                &task.upstream_model,
-                &message,
-                category,
-            );
-        }
-    };
-    let (decoded_body, decompressed) = match maybe_decompress_encoded_body(
-        content_encoding.as_deref(),
-        raw_body,
-        MAX_DECOMPRESSED_BODY_BYTES,
-    ) {
-        Ok(pair) => pair,
-        Err(error) => {
-            return plugin_failure_response(
-                route,
-                502,
-                "invalid_upstream_response",
-                &format!("Failed to decompress video upstream response: {error}"),
-            );
-        }
-    };
-    let mut response_headers = upstream_headers;
-    if decompressed {
-        strip_decoded_entity_headers(&mut response_headers);
-    }
     let is_success = (200..300).contains(&status);
     if !is_success {
         let mut response = json_response(
@@ -3076,7 +3902,7 @@ async fn route_video_task_request(
             status_text_for(status),
             Value::Null,
             &route.route_name,
-            Some(url.to_string()),
+            Some(upstream_url.to_string()),
             "video task upstream returned an error status",
         );
         response.headers = response_headers;
@@ -3096,19 +3922,20 @@ async fn route_video_task_request(
         response.upstream_response_body_bytes = decoded_len;
         response.upstream_status_code = Some(status);
         response.error_category = Some(category.to_string());
+        response.plugin_account = plugin_account;
         response.note = format!("video task upstream returned status {status}");
         apply_endpoint_metadata(
             &mut response,
             route,
-            &endpoint,
-            &task.requested_model,
-            &task.upstream_model,
-            &url,
+            identity,
+            requested_model,
+            upstream_model,
+            upstream_url,
         );
         return response;
     }
-    match method {
-        reqwest::Method::DELETE => {
+    match method.as_str() {
+        "DELETE" => {
             if let Err(error) = video_tasks::delete_video_task(db, &task.task_id) {
                 log::warn!(
                     "Failed to delete video task '{}' record: {}",
@@ -3138,7 +3965,7 @@ async fn route_video_task_request(
                         "deleted": true,
                     }),
                     &route.route_name,
-                    Some(url.to_string()),
+                    Some(upstream_url.to_string()),
                     "video task deleted",
                 );
                 response.upstream_request_headers = capture_headers;
@@ -3148,74 +3975,426 @@ async fn route_video_task_request(
                 response.token_usage = from_non_chat_response_body(&response.body);
                 response
             };
+            response.plugin_account = plugin_account;
             apply_endpoint_metadata(
                 &mut response,
                 route,
-                &endpoint,
-                &task.requested_model,
-                &task.upstream_model,
-                &url,
+                identity,
+                requested_model,
+                upstream_model,
+                upstream_url,
             );
             response
         }
-        _ => {
-            match adapt_video_task_get_response(
-                inbound_format,
-                endpoint.format,
-                &task,
-                &decoded_body,
-            ) {
-                Ok(adapted_body) => {
-                    let adapted_len = adapted_body.len() as u64;
-                    let decoded_len = decoded_body.len() as u64;
-                    set_json_content_type(&mut response_headers);
-                    let mut response = json_response(
-                        status,
-                        status_text_for(status),
-                        Value::Null,
-                        &route.route_name,
-                        Some(url.to_string()),
-                        "video task upstream response",
-                    );
-                    response.headers = response_headers;
-                    response.token_usage = from_non_chat_response_body(&adapted_body);
-                    response.body = adapted_body;
-                    response.response_body_bytes = adapted_len;
-                    response.upstream_request_headers = capture_headers;
-                    response.upstream_response_body = Some(decoded_body);
-                    response.upstream_response_body_bytes = decoded_len;
-                    response.upstream_status_code = Some(status);
-                    apply_endpoint_metadata(
-                        &mut response,
-                        route,
-                        &endpoint,
-                        &task.requested_model,
-                        &task.upstream_model,
-                        &url,
-                    );
-                    response
-                }
-                Err(error) => {
-                    let mut response =
-                        plugin_failure_response(route, 502, error.code, &error.message);
-                    response.upstream_request_headers = capture_headers;
-                    response.upstream_response_body_bytes = decoded_body.len() as u64;
-                    response.upstream_response_body = Some(decoded_body);
-                    response.upstream_status_code = Some(status);
-                    response.note = error.message;
-                    apply_endpoint_metadata(
-                        &mut response,
-                        route,
-                        &endpoint,
-                        &task.requested_model,
-                        &task.upstream_model,
-                        &url,
-                    );
-                    response
-                }
+        _ => match adapt_video_task_get_response(
+            inbound_format,
+            upstream_format,
+            task,
+            &decoded_body,
+        ) {
+            Ok(adapted_body) => {
+                let adapted_len = adapted_body.len() as u64;
+                let decoded_len = decoded_body.len() as u64;
+                set_json_content_type(&mut response_headers);
+                let mut response = json_response(
+                    status,
+                    status_text_for(status),
+                    Value::Null,
+                    &route.route_name,
+                    Some(upstream_url.to_string()),
+                    "video task upstream response",
+                );
+                response.headers = response_headers;
+                response.token_usage = from_non_chat_response_body(&adapted_body);
+                response.body = adapted_body;
+                response.response_body_bytes = adapted_len;
+                response.upstream_request_headers = capture_headers;
+                response.upstream_response_body = Some(decoded_body);
+                response.upstream_response_body_bytes = decoded_len;
+                response.upstream_status_code = Some(status);
+                response.plugin_account = plugin_account;
+                apply_endpoint_metadata(
+                    &mut response,
+                    route,
+                    identity,
+                    requested_model,
+                    upstream_model,
+                    upstream_url,
+                );
+                response
             }
-        }
+            Err(error) => {
+                let mut response = plugin_failure_response(route, 502, error.code, &error.message);
+                response.upstream_request_headers = capture_headers;
+                response.upstream_response_body_bytes = decoded_body.len() as u64;
+                response.upstream_response_body = Some(decoded_body);
+                response.upstream_status_code = Some(status);
+                response.plugin_account = plugin_account;
+                response.note = error.message;
+                apply_endpoint_metadata(
+                    &mut response,
+                    route,
+                    identity,
+                    requested_model,
+                    upstream_model,
+                    upstream_url,
+                );
+                response
+            }
+        },
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_video_task_request(
+    request: &DebugHttpRequest,
+    db: &SqliteDbState,
+    context: &GatewayRuntimeContext,
+    route: &GatewayRoute,
+    plugin_route: &PluginRoute,
+    inbound_format: ChannelEndpointFormat,
+    task_id: &str,
+    auth_key: Option<&AuthenticatedApiKey>,
+) -> DebugHttpResponse {
+    let task = match video_tasks::get_video_task(db, task_id) {
+        Ok(Some(task)) => task,
+        Ok(None) => return video_task_not_found_response(route),
+        Err(error) => {
+            return plugin_failure_response(route, 502, "video_task_store_unavailable", &error)
+        }
+    };
+    if let Err(response) = authorize_video_task_access(route, &task, auth_key) {
+        return response;
+    }
+    if !model_router::is_model_router_provider(&plugin_route.provider_id, None)
+        && plugin_route.provider_id != task.channel_id
+    {
+        return video_task_not_found_response(route);
+    }
+    let method = if request.method == "DELETE" {
+        reqwest::Method::DELETE
+    } else {
+        reqwest::Method::GET
+    };
+    let query = strip_gateway_api_key_query(route.query.as_deref());
+    let settings = context.settings_snapshot();
+    if custom_channels::is_custom_provider(&task.channel_id, None) {
+        let endpoint = match custom_channels::resolve_custom_channel_endpoint_for_request(
+            db,
+            &task.channel_id,
+            &task.requested_model,
+            GatewayRequestType::Video,
+            Some(task.endpoint_format),
+        ) {
+            Ok(endpoint) => endpoint,
+            Err(error @ CustomChannelEndpointResolveError::NotCapable { .. }) => {
+                return plugin_failure_response(
+                    route,
+                    501,
+                    "unsupported_endpoint",
+                    &error.to_string(),
+                );
+            }
+            Err(error) => {
+                return plugin_failure_response(
+                    route,
+                    502,
+                    "custom_channel_unavailable",
+                    &error.to_string(),
+                )
+            }
+        };
+        let identity = NonChatEndpointIdentity::from_custom(&endpoint);
+        let url = match build_video_task_url(
+            &endpoint.base_url,
+            endpoint.custom_path.as_deref(),
+            endpoint.format,
+            &task.upstream_task_id,
+            query.as_deref(),
+        ) {
+            Ok(url) => url,
+            Err(message) => {
+                return plugin_failure_response(route, 502, "upstream_forward_failed", &message)
+            }
+        };
+        if let Err(message) =
+            ensure_not_self_loopback(&url, &context.self_loopback_listen_addrs()).await
+        {
+            return transport_failure_response(
+                route,
+                &identity,
+                &task.requested_model,
+                &task.upstream_model,
+                &message,
+                "connection",
+                None,
+            );
+        }
+        let (http_response, sent_headers) = match send_non_chat_upstream_request(
+            context,
+            request,
+            db,
+            route,
+            &endpoint,
+            &url,
+            method.clone(),
+            "",
+            "application/json",
+            None,
+            false,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                let category = model_health::classify_failure(error.kind).category;
+                let message = sanitize_attempt_error_text(context, &error.message);
+                return transport_failure_response(
+                    route,
+                    &identity,
+                    &task.requested_model,
+                    &task.upstream_model,
+                    &message,
+                    category,
+                    None,
+                );
+            }
+        };
+        let capture_headers = settings.store_headers.then(|| sent_headers.clone());
+        let status = http_response.status().as_u16();
+        let upstream_headers = filtered_response_headers(http_response.headers());
+        let content_encoding = get_content_encoding_from_pairs(&upstream_headers);
+        let raw_body = match http_response.bytes().await {
+            Ok(bytes) => bytes.to_vec(),
+            Err(error) => {
+                let failure_kind = classify_transport_error(&error);
+                let category = model_health::classify_failure(failure_kind).category;
+                let message =
+                    sanitize_attempt_error_text(context, &describe_reqwest_error(&error));
+                return transport_failure_response(
+                    route,
+                    &identity,
+                    &task.requested_model,
+                    &task.upstream_model,
+                    &message,
+                    category,
+                    None,
+                );
+            }
+        };
+        let (decoded_body, decompressed) = match maybe_decompress_encoded_body(
+            content_encoding.as_deref(),
+            raw_body,
+            MAX_DECOMPRESSED_BODY_BYTES,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                return plugin_failure_response(
+                    route,
+                    502,
+                    "invalid_upstream_response",
+                    &format!("Failed to decompress video upstream response: {error}"),
+                );
+            }
+        };
+        let mut response_headers = upstream_headers;
+        if decompressed {
+            strip_decoded_entity_headers(&mut response_headers);
+        }
+        return finish_video_task_response(
+            db,
+            route,
+            inbound_format,
+            &task,
+            &task.requested_model,
+            &task.upstream_model,
+            &method,
+            &identity,
+            endpoint.format,
+            url.as_str(),
+            status,
+            response_headers,
+            decoded_body,
+            capture_headers,
+            None,
+        );
+    }
+
+    let Some(manager) = context.plugin_manager.as_ref() else {
+        return plugin_failure_response(
+            route,
+            503,
+            "plugin_runtime_missing",
+            "The plugin runtime is not available in this build session.",
+        );
+    };
+    let rows = match gateway_bridge::list_plugin_provider_rows(manager, false).await {
+        Ok(rows) => rows,
+        Err(message) => {
+            return plugin_failure_response(route, 502, "plugin_provider_unavailable", &message)
+        }
+    };
+    let row = match gateway_bridge::find_plugin_provider_row(&rows, None, &task.channel_id) {
+        Ok(row) => row,
+        Err(message) => {
+            return plugin_failure_response(route, 502, "plugin_provider_unavailable", &message)
+        }
+    };
+    let lookup_model = if task.upstream_model.trim().is_empty() {
+        task.requested_model.as_str()
+    } else {
+        task.upstream_model.as_str()
+    };
+    let target = match gateway_bridge::resolve_plugin_non_chat_target(
+        row,
+        lookup_model,
+        GatewayRequestType::Video,
+        inbound_format,
+    ) {
+        Ok(target) => target,
+        Err(PluginNonChatResolveError::DecideUnsaid(message)) => {
+            return bad_request_response(route, &message);
+        }
+        Err(PluginNonChatResolveError::NotCapable {
+            available_capabilities,
+        }) => {
+            let message = format!(
+                "Plugin channel '{}' has no endpoint capable of {} requests for model '{}' (available capabilities: {}).",
+                task.channel_id,
+                GatewayRequestType::Video.as_str(),
+                lookup_model,
+                if available_capabilities.is_empty() {
+                    "none".to_string()
+                } else {
+                    available_capabilities.join(", ")
+                }
+            );
+            return plugin_failure_response(route, 501, "unsupported_endpoint", &message);
+        }
+    };
+    let session_key = model_router::extract_session_key(&request.headers, &request.body);
+    // The account that created the task is pinned: a stored `account_key`
+    // makes the reference Single, so a 401/429 never switches to another
+    // account for this task's GET/DELETE.
+    let endpoint = match build_plugin_non_chat_endpoint(
+        manager,
+        target,
+        lookup_model,
+        task.account_key.as_deref(),
+        session_key.as_deref(),
+    )
+    .await
+    {
+        Ok(endpoint) => endpoint,
+        Err(message) => {
+            return plugin_failure_response(route, 502, "plugin_provider_unavailable", &message)
+        }
+    };
+    let identity = NonChatEndpointIdentity::from_plugin(&endpoint.target);
+    let upstream_model_id = if task.upstream_model.trim().is_empty() {
+        endpoint.target.upstream_model_id.clone()
+    } else {
+        task.upstream_model.clone()
+    };
+    let url = match build_plugin_video_task_url(
+        &endpoint.base_url,
+        &task.upstream_task_id,
+        query.as_deref(),
+    ) {
+        Ok(url) => url,
+        Err(message) => {
+            return plugin_failure_response(route, 502, "upstream_forward_failed", &message)
+        }
+    };
+    if let Err(error) = ensure_plugin_non_chat_loopback(&url, context).await {
+        let message = sanitize_attempt_error_text(context, &error.message);
+        return transport_failure_response(
+            route,
+            &identity,
+            &task.requested_model,
+            &upstream_model_id,
+            &message,
+            "connection",
+            Some(endpoint.initial_account.as_str()),
+        );
+    }
+    let headers = build_plugin_request_headers(request, "", "application/json");
+    let timeout_secs = effective_app_config_for_route(&settings, route)
+        .non_streaming_timeout_secs
+        .max(1);
+    let reply = match gateway_bridge::send_via_plugin_host_with_account_check(
+        manager,
+        &endpoint.reference,
+        &endpoint.npm,
+        &upstream_model_id,
+        url.as_str(),
+        method.as_str(),
+        &headers,
+        &[],
+        None,
+        &endpoint.initial_account,
+        session_key.as_deref(),
+        None,
+        |_account| std::future::ready(true),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(message) => {
+            let message = sanitize_attempt_error_text(
+                context,
+                &format!("Plugin upstream request failed: {message}"),
+            );
+            return transport_failure_response(
+                route,
+                &identity,
+                &task.requested_model,
+                &upstream_model_id,
+                &message,
+                "connection",
+                Some(endpoint.initial_account.as_str()),
+            );
+        }
+    };
+    let plugin_account = Some(reply.account.clone());
+    let capture_headers = settings
+        .store_headers
+        .then(|| header_map_pairs(&headers));
+    let status = reply.status;
+    let upstream_headers = filtered_response_headers(&reply.headers);
+    let decoded_body = match collect_plugin_reply_body(reply.body, timeout_secs).await {
+        Ok(body) => body,
+        Err(error) => {
+            let category = model_health::classify_failure(error.kind).category;
+            let message = sanitize_attempt_error_text(context, &error.message);
+            return transport_failure_response(
+                route,
+                &identity,
+                &task.requested_model,
+                &upstream_model_id,
+                &message,
+                category,
+                plugin_account.as_deref(),
+            );
+        }
+    };
+    finish_video_task_response(
+        db,
+        route,
+        inbound_format,
+        &task,
+        &task.requested_model,
+        &upstream_model_id,
+        &method,
+        &identity,
+        endpoint.target.target_format,
+        url.as_str(),
+        status,
+        upstream_headers,
+        decoded_body,
+        capture_headers,
+        plugin_account,
+    )
 }
 
 // ---- Direct plugin route handler -------------------------------------------
@@ -3262,13 +4441,15 @@ pub(super) async fn route_plugin_non_chat_request(
         )
         .await;
     }
+    let manager = context.plugin_manager.as_ref();
+    let endpoint: NonChatEndpoint;
     if custom_channels::is_custom_provider(&plugin_route.provider_id, None) {
-        let endpoint = match custom_channels::resolve_custom_channel_endpoint_for_request(
+        let resolved = match custom_channels::resolve_custom_channel_endpoint_for_request(
             db,
             &plugin_route.provider_id,
             &inbound.requested_model,
-            request_type,
-            Some(inbound_format),
+            inbound.request_type,
+            Some(inbound.inbound_format),
         ) {
             Ok(endpoint) => endpoint,
             Err(error @ CustomChannelEndpointResolveError::NotCapable { .. }) => {
@@ -3288,68 +4469,157 @@ pub(super) async fn route_plugin_non_chat_request(
                 )
             }
         };
-        let upstream_model_id = endpoint
-            .upstream_model_id
-            .clone()
-            .unwrap_or_else(|| inbound.requested_model.clone());
-        let prepared_body = match build_upstream_body(
-            &inbound,
-            &request.body,
-            endpoint.format,
-            &upstream_model_id,
-        ) {
-            Ok(body) => body,
-            Err(message) => return bad_request_response(route, &message),
+        endpoint = NonChatEndpoint::Custom(resolved);
+    } else {
+        let Some(manager) = manager else {
+            return plugin_failure_response(
+                route,
+                503,
+                "plugin_runtime_missing",
+                "The plugin runtime is not available in this build session.",
+            );
         };
-        return match execute_non_chat_endpoint(
-            context,
-            request,
-            db,
-            route,
-            &endpoint,
-            &inbound,
-            &prepared_body,
-            &upstream_model_id,
-        )
-        .await
-        {
-            Ok(response) => {
-                if inbound.request_type == GatewayRequestType::Video {
-                    record_video_task_from_response(
-                        db,
-                        &endpoint,
-                        &inbound,
-                        &upstream_model_id,
-                        auth_key.map(|key| key.id.as_str()),
-                        &response,
-                    );
-                }
-                response
-            }
-            Err(error) => {
-                let category = model_health::classify_failure(error.kind).category;
-                let message = sanitize_attempt_error_text(context, &error.message);
-                transport_failure_response(
+        let rows = match gateway_bridge::list_plugin_provider_rows(manager, false).await {
+            Ok(rows) => rows,
+            Err(message) => {
+                return plugin_failure_response(
                     route,
-                    &endpoint,
-                    &inbound.requested_model,
-                    &upstream_model_id,
+                    502,
+                    "plugin_provider_unavailable",
                     &message,
-                    category,
                 )
             }
         };
+        let row = match gateway_bridge::find_plugin_provider_row(
+            &rows,
+            None,
+            &plugin_route.provider_id,
+        ) {
+            Ok(row) => row,
+            Err(message) => {
+                return plugin_failure_response(route, 404, "plugin_provider_not_found", &message)
+            }
+        };
+        let target = match gateway_bridge::resolve_plugin_non_chat_target(
+            row,
+            &inbound.requested_model,
+            inbound.request_type,
+            inbound.inbound_format,
+        ) {
+            Ok(target) => target,
+            Err(PluginNonChatResolveError::DecideUnsaid(message)) => {
+                let mut response = bad_request_response(route, &message);
+                response.provider_id = Some(row.id.clone());
+                response.provider_name = Some(if row.name.trim().is_empty() {
+                    row.id.clone()
+                } else {
+                    row.name.clone()
+                });
+                response.requested_model = Some(inbound.requested_model.clone());
+                return response;
+            }
+            Err(PluginNonChatResolveError::NotCapable {
+                available_capabilities,
+            }) => {
+                let message = format!(
+                    "Plugin channel '{}' has no endpoint capable of {} requests for model '{}' (available capabilities: {}).",
+                    plugin_route.provider_id,
+                    inbound.request_type.as_str(),
+                    inbound.requested_model,
+                    if available_capabilities.is_empty() {
+                        "none".to_string()
+                    } else {
+                        available_capabilities.join(", ")
+                    }
+                );
+                let mut response =
+                    plugin_failure_response(route, 501, "unsupported_endpoint", &message);
+                response.provider_id = Some(row.id.clone());
+                response.provider_name = Some(if row.name.trim().is_empty() {
+                    row.id.clone()
+                } else {
+                    row.name.clone()
+                });
+                response.requested_model = Some(inbound.requested_model.clone());
+                return response;
+            }
+        };
+        let lookup_model = target.upstream_model_id.clone();
+        let session_key = model_router::extract_session_key(&request.headers, &request.body);
+        let resolved = match build_plugin_non_chat_endpoint(
+            manager,
+            target,
+            &lookup_model,
+            plugin_route.account_key.as_deref(),
+            session_key.as_deref(),
+        )
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                return plugin_failure_response(
+                    route,
+                    502,
+                    "plugin_provider_unavailable",
+                    &message,
+                )
+            }
+        };
+        endpoint = NonChatEndpoint::Plugin(resolved);
     }
-    plugin_failure_response(
+    let upstream_model_id = endpoint.upstream_model_id(&inbound.requested_model);
+    let prepared = match prepare_non_chat_upstream(
+        &inbound,
+        &request.body,
+        endpoint.format(),
+        &upstream_model_id,
+        endpoint.supports_systemone_images(),
+    ) {
+        Ok(prepared) => prepared,
+        Err(message) => return bad_request_response(route, &message),
+    };
+    let identity = endpoint.identity();
+    match execute_non_chat_endpoint(
+        context,
+        manager,
+        request,
+        db,
         route,
-        501,
-        "unsupported_endpoint",
-        &format!(
-            "Channel '{}' does not expose {} endpoints through the gateway.",
-            plugin_route.provider_id,
-            request_type.as_str()
-        ),
+        &endpoint,
+        &inbound,
+        &prepared,
+        &upstream_model_id,
     )
+    .await
+    {
+        Ok(response) => {
+            if inbound.request_type == GatewayRequestType::Video {
+                record_video_task_from_response(
+                    db,
+                    &identity.provider_id,
+                    endpoint.format(),
+                    &inbound,
+                    &upstream_model_id,
+                    auth_key.map(|key| key.id.as_str()),
+                    &response,
+                );
+            }
+            response
+        }
+        Err(error) => {
+            let category = model_health::classify_failure(error.kind).category;
+            let message = sanitize_attempt_error_text(context, &error.message);
+            transport_failure_response(
+                route,
+                &identity,
+                &inbound.requested_model,
+                &upstream_model_id,
+                &message,
+                category,
+                endpoint.plugin_account_hint(),
+            )
+        }
+    }
 }
 
 // ---- Model router fan-out ---------------------------------------------------
@@ -3565,7 +4835,7 @@ async fn forward_non_chat_model_router(
             &target.provider_id,
             (!plugin_spec.is_empty()).then_some(plugin_spec),
         );
-        let endpoint = if is_custom {
+        let endpoint: NonChatEndpoint = if is_custom {
             match custom_channels::resolve_custom_channel_endpoint_for_request(
                 db,
                 &target.provider_id,
@@ -3573,7 +4843,15 @@ async fn forward_non_chat_model_router(
                 inbound.request_type,
                 Some(inbound.inbound_format),
             ) {
-                Ok(endpoint) => endpoint,
+                Ok(endpoint) => {
+                    if !model_router::custom_models_contain_target(
+                        &endpoint.models,
+                        &target.target_model,
+                    ) {
+                        continue;
+                    }
+                    NonChatEndpoint::Custom(endpoint)
+                }
                 Err(CustomChannelEndpointResolveError::NotCapable {
                     available_protocols,
                     ..
@@ -3635,50 +4913,192 @@ async fn forward_non_chat_model_router(
                 }
             }
         } else {
-            let message = format!(
-                "Channel '{}' is not a custom channel and does not expose {} endpoints.",
-                target.provider_id,
-                inbound.request_type.as_str()
-            );
-            log::warn!("Model route target '{}': {}", target.id, message);
-            push_skipped_attempt(
-                &mut provider_attempts,
-                &mut total_attempt_count,
-                SkippedAttemptInfo {
-                    provider_id: target.provider_id.clone(),
-                    provider_name: None,
-                    upstream_model_id: target.target_model.clone(),
-                    error_category: "unsupported_endpoint",
-                    error_message: message,
-                    sticky_hit,
-                },
-                context,
-            );
-            unsupported_endpoint.get_or_insert((target.provider_id.clone(), Vec::new()));
-            continue;
+            let rows = match gateway_bridge::list_plugin_provider_rows(manager, false).await {
+                Ok(rows) => rows,
+                Err(message) => {
+                    if !options.disable_health_mutation {
+                        manager.model_router().record_failure(&target.id);
+                    }
+                    log::warn!(
+                        "Model route target '{}' (channel '{}', model '{}') failed to resolve its channel: {}",
+                        target.id,
+                        target.provider_id,
+                        target.target_model,
+                        sanitize_attempt_error_text(context, &message),
+                    );
+                    push_skipped_attempt(
+                        &mut provider_attempts,
+                        &mut total_attempt_count,
+                        SkippedAttemptInfo {
+                            provider_id: target.provider_id.clone(),
+                            provider_name: None,
+                            upstream_model_id: target.target_model.clone(),
+                            error_category: "channel_resolve_failed",
+                            error_message: message,
+                            sticky_hit,
+                        },
+                        context,
+                    );
+                    continue;
+                }
+            };
+            let row = match gateway_bridge::find_plugin_provider_row(
+                &rows,
+                (!plugin_spec.is_empty()).then_some(plugin_spec),
+                &target.provider_id,
+            ) {
+                Ok(row) => row,
+                Err(message) => {
+                    if !options.disable_health_mutation {
+                        manager.model_router().record_failure(&target.id);
+                    }
+                    log::warn!(
+                        "Model route target '{}' (channel '{}', model '{}') failed to resolve its channel: {}",
+                        target.id,
+                        target.provider_id,
+                        target.target_model,
+                        sanitize_attempt_error_text(context, &message),
+                    );
+                    push_skipped_attempt(
+                        &mut provider_attempts,
+                        &mut total_attempt_count,
+                        SkippedAttemptInfo {
+                            provider_id: target.provider_id.clone(),
+                            provider_name: None,
+                            upstream_model_id: target.target_model.clone(),
+                            error_category: "channel_resolve_failed",
+                            error_message: message,
+                            sticky_hit,
+                        },
+                        context,
+                    );
+                    continue;
+                }
+            };
+            let plugin_target = match gateway_bridge::resolve_plugin_non_chat_target(
+                row,
+                &target.target_model,
+                inbound.request_type,
+                inbound.inbound_format,
+            ) {
+                Ok(plugin_target) => plugin_target,
+                Err(PluginNonChatResolveError::NotCapable {
+                    available_capabilities,
+                }) => {
+                    let message = format!(
+                        "Channel '{}' has no endpoint capable of {} requests for model '{}' (available capabilities: {}).",
+                        target.provider_id,
+                        inbound.request_type.as_str(),
+                        target.target_model,
+                        if available_capabilities.is_empty() {
+                            "none".to_string()
+                        } else {
+                            available_capabilities.join(", ")
+                        }
+                    );
+                    log::warn!("Model route target '{}': {}", target.id, message);
+                    push_skipped_attempt(
+                        &mut provider_attempts,
+                        &mut total_attempt_count,
+                        SkippedAttemptInfo {
+                            provider_id: target.provider_id.clone(),
+                            provider_name: None,
+                            upstream_model_id: target.target_model.clone(),
+                            error_category: "unsupported_endpoint",
+                            error_message: message,
+                            sticky_hit,
+                        },
+                        context,
+                    );
+                    unsupported_endpoint
+                        .get_or_insert((target.provider_id.clone(), available_capabilities));
+                    continue;
+                }
+                Err(PluginNonChatResolveError::DecideUnsaid(message)) => {
+                    log::warn!("Model route target '{}': {}", target.id, message);
+                    push_skipped_attempt(
+                        &mut provider_attempts,
+                        &mut total_attempt_count,
+                        SkippedAttemptInfo {
+                            provider_id: target.provider_id.clone(),
+                            provider_name: (!row.name.trim().is_empty()).then(|| row.name.clone()),
+                            upstream_model_id: target.target_model.clone(),
+                            error_category: "invalid_request",
+                            error_message: message.clone(),
+                            sticky_hit,
+                        },
+                        context,
+                    );
+                    let mut response =
+                        plugin_failure_response(route, 400, "invalid_request", &message);
+                    response.provider_id = Some(target.provider_id.clone());
+                    response.provider_name = (!row.name.trim().is_empty())
+                        .then(|| row.name.clone());
+                    response.requested_model = Some(requested_model.clone());
+                    response.upstream_model_id = Some(target.target_model.clone());
+                    response.attempt_count = total_attempt_count;
+                    response.provider_attempt_count = 1;
+                    response.provider_attempts = provider_attempts.clone();
+                    local_bad_request = Some(response);
+                    continue;
+                }
+            };
+            let lookup_model = plugin_target.upstream_model_id.clone();
+            match build_plugin_non_chat_endpoint(
+                manager,
+                plugin_target,
+                &lookup_model,
+                None,
+                session_key.as_deref(),
+            )
+            .await
+            {
+                Ok(endpoint) => NonChatEndpoint::Plugin(endpoint),
+                Err(message) => {
+                    if !options.disable_health_mutation {
+                        manager.model_router().record_failure(&target.id);
+                    }
+                    log::warn!(
+                        "Model route target '{}' (channel '{}', model '{}') failed to resolve its channel: {}",
+                        target.id,
+                        target.provider_id,
+                        target.target_model,
+                        sanitize_attempt_error_text(context, &message),
+                    );
+                    push_skipped_attempt(
+                        &mut provider_attempts,
+                        &mut total_attempt_count,
+                        SkippedAttemptInfo {
+                            provider_id: target.provider_id.clone(),
+                            provider_name: None,
+                            upstream_model_id: target.target_model.clone(),
+                            error_category: "channel_resolve_failed",
+                            error_message: message,
+                            sticky_hit,
+                        },
+                        context,
+                    );
+                    continue;
+                }
+            }
         };
 
-        let target_model_available =
-            model_router::custom_models_contain_target(&endpoint.models, &target.target_model);
-        if !target_model_available {
-            continue;
-        }
-        let upstream_model_id = endpoint
-            .upstream_model_id
-            .clone()
-            .unwrap_or_else(|| target.target_model.clone());
-        let prepared_body = match build_upstream_body(
+        let upstream_model_id = endpoint.upstream_model_id(&target.target_model);
+        let prepared = match prepare_non_chat_upstream(
             inbound,
             &request.body,
-            endpoint.format,
+            endpoint.format(),
             &upstream_model_id,
+            endpoint.supports_systemone_images(),
         ) {
-            Ok(body) => body,
+            Ok(prepared) => prepared,
             Err(message) => {
                 total_attempt_count = total_attempt_count.saturating_add(1);
-                let mut response = plugin_failure_response(route, 400, "invalid_request", &message);
-                response.provider_id = Some(endpoint.provider_id.clone());
-                response.provider_name = Some(endpoint.provider_name.clone());
+                let identity = endpoint.identity();
+                let mut response =
+                    plugin_failure_response(route, 400, "invalid_request", &message);
+                response.provider_id = Some(identity.provider_id.clone());
+                response.provider_name = Some(identity.provider_name.clone());
                 response.requested_model = Some(requested_model.clone());
                 response.upstream_model_id = Some(upstream_model_id.clone());
                 response.attempt_count = total_attempt_count;
@@ -3688,6 +5108,7 @@ async fn forward_non_chat_model_router(
                 continue;
             }
         };
+        let identity = endpoint.identity();
 
         total_attempt_count = total_attempt_count.saturating_add(1);
         let attempt_number = total_attempt_count;
@@ -3697,12 +5118,13 @@ async fn forward_non_chat_model_router(
         let started = Instant::now();
         match execute_non_chat_endpoint(
             context,
+            Some(manager),
             request,
             db,
             route,
             &endpoint,
             inbound,
-            &prepared_body,
+            &prepared,
             &upstream_model_id,
         )
         .await
@@ -3724,8 +5146,8 @@ async fn forward_non_chat_model_router(
                         "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed ({}): {}",
                         route_record.model_id,
                         target.id,
-                        endpoint.provider_id,
-                        endpoint.provider_name,
+                        identity.provider_id,
+                        identity.provider_name,
                         upstream_model_id,
                         entry.error_category.as_deref().unwrap_or("unknown"),
                         entry
@@ -3750,7 +5172,8 @@ async fn forward_non_chat_model_router(
                 if inbound.request_type == GatewayRequestType::Video {
                     record_video_task_from_response(
                         db,
-                        &endpoint,
+                        &identity.provider_id,
+                        endpoint.format(),
                         inbound,
                         &upstream_model_id,
                         auth_key.map(|key| key.id.as_str()),
@@ -3778,11 +5201,12 @@ async fn forward_non_chat_model_router(
                 let message = sanitize_attempt_error_text(context, &error.message);
                 let mut response = transport_failure_response(
                     route,
-                    &endpoint,
+                    &identity,
                     &requested_model,
                     &upstream_model_id,
                     &message,
                     category,
+                    endpoint.plugin_account_hint(),
                 );
                 response.attempt_count = attempt_number;
                 response.provider_attempt_count = 1;
@@ -3791,8 +5215,8 @@ async fn forward_non_chat_model_router(
                     "Model route '{}' target '{}' (channel '{}' / '{}', model '{}') failed before a response was available ({}): {}",
                     route_record.model_id,
                     target.id,
-                    endpoint.provider_id,
-                    endpoint.provider_name,
+                    identity.provider_id,
+                    identity.provider_name,
                     upstream_model_id,
                     category,
                     message,
@@ -3849,20 +5273,20 @@ async fn forward_non_chat_model_router(
         response.provider_attempts = provider_attempts;
         return response;
     }
-    let mut response = if let Some((provider_id, available_protocols)) = unsupported_endpoint {
+    let mut response = if let Some((provider_id, available_capabilities)) = unsupported_endpoint {
         plugin_failure_response(
             route,
             501,
             "unsupported_endpoint",
             &format!(
-                "No model route target for '{}' exposes an endpoint capable of {} requests (target '{}', available protocols: {}).",
+                "No model route target for '{}' exposes an endpoint capable of {} requests (target '{}', available capabilities: {}).",
                 requested_model,
                 inbound.request_type.as_str(),
                 provider_id,
-                if available_protocols.is_empty() {
+                if available_capabilities.is_empty() {
                     "none".to_string()
                 } else {
-                    available_protocols.join(", ")
+                    available_capabilities.join(", ")
                 }
             ),
         )
@@ -3994,6 +5418,13 @@ async fn route_magpie_video_task_request(
         auth_key.as_ref(),
     )
     .await;
+    // Attribute the request to the key that authenticated it, matching the
+    // `/plugin/*` path: a 403 channel rejection is not usage.
+    if let Some(key) = auth_key.as_ref() {
+        if response.error_category.as_deref() != Some("api_key_channel_forbidden") {
+            response.api_key_id = Some(key.id.clone());
+        }
+    }
     // Only successful responses carry the Magpie route headers: a `404`/`403`
     // for another key's task must not reveal the task's channel or model.
     if (200..300).contains(&response.status_code) {

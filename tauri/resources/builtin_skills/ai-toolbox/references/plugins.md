@@ -103,7 +103,7 @@ http://127.0.0.1:<gateway_port>/plugin/<provider_id>/v1
 
 网关会自动做跨协议转换，并使用该 Provider 账号的凭据与多账号轮询。
 
-除对话协议外，**非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口**：`/plugin/<provider_id>` 提供非对话能力路由（共享路径：`/v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`，以及 Jina `/jina/v1/embeddings`、`/jina/v1/rerank`、Typesafe `/typesafe/v1/systemone`、Gemini `/v1beta/models/{model}:embedContent|batchEmbedContents`、豆包 Seedance `/doubao/v3/contents/generations/tasks`），`/plugin/model-router` 则按模型路由 target 分发同一批能力。它们不进入聊天转换器：创建/动作类端点只接受 `POST`，视频任务单条路径（`/v1/videos/{id}`、`/doubao/v3/contents/generations/tasks/{id}`）只接受 `GET`/`DELETE`，其它方法返回 405。自定义渠道按能力端点解析协议，支持 OpenAI Video ↔ Seedance 双向适配与视频任务归属校验（任务记录存 SQLite `plugin_entity` 的 `video_task` kind，零迁移、7 天惰性清理；非本密钥任务或跨渠道直连返回 404，密钥失去所属渠道权限返回 403）。
+除对话协议外，**非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口**：`/plugin/<provider_id>` 提供非对话能力路由（共享路径：`/v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`，以及 Jina `/jina/v1/embeddings`、`/jina/v1/rerank`、Typesafe `/typesafe/v1/systemone`、Gemini `/v1beta/models/{model}:embedContent|batchEmbedContents`、豆包 Seedance `/doubao/v3/contents/generations/tasks`），`/plugin/model-router` 则按模型路由 target 分发同一批能力。它们不进入聊天转换器：创建/动作类端点只接受 `POST`，视频任务单条路径（`/v1/videos/{id}`、`/doubao/v3/contents/generations/tasks/{id}`）只接受 `GET`/`DELETE`，其它方法返回 405。**自定义渠道与插件渠道都支持这批非对话能力**：自定义渠道按配置的能力协议端点解析（同协议直通，Decisions ↔ System One 双向桥接，OpenAI Video ↔ Seedance 双向适配）；插件渠道按 Magpie 原生元数据开箱即用判定（模型 `capabilities.output` / 名字推断、决策模型 `decides: true` 与 provider 配置 `decide: true`，见 §3.3；`@ai-sdk/google` 非 imagen 模型走 Gemini `generateContent` 生图/改图）。插件渠道找不到 provider 返回 404 `plugin_provider_not_found`，模型不具备对应能力返回 501 `unsupported_endpoint`（附可用能力），`decides` 但未声明 `decide` 返回 400 `invalid_request`；`/plugin/model-router` 可在自定义渠道与插件渠道 target 间混合 failover（无能力或 `decide` 缺失的 target 记录 skipped attempt 后继续）。视频任务记录存 SQLite `plugin_entity` 的 `video_task` kind，零迁移、7 天惰性清理；插件创建的任务会绑定实际服务的账号 `account_key`，后续查询/删除固定该账号（Single，不轮换）；非本密钥任务或跨渠道直连返回 404，密钥失去所属渠道权限返回 403。
 
 根路径 `/v1/*` 是 Magpie `<provider>/<model>` 兼容面（含非对话根路径与 `/v1/videos[/{id}]`，见 §5.10）；单端口部署时反代把 `/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀直通给网关路由使用。声明 `page.service` 的页面插件还可以使用 Magpie 兼容根路由（`/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/magpie/quotas`、`/v1/magpie/route` 以及共享非对话根路径），详见 §5.10。该面只聚合插件渠道与自定义渠道，鉴权与远端访问规则与 `/plugin/*` 一致。
 
@@ -264,7 +264,7 @@ export default async function plugin(input) {
 | `@ai-sdk/openai-compatible`、`@ai-sdk/openrouter`、`@ai-sdk/deepseek`、`@ai-sdk/xai`、`@ai-sdk/github-copilot` | OpenAI Chat |
 | `@ai-sdk/google`、`@ai-sdk/google-vertex` | Gemini Native |
 
-模型级 `api.npm` 优先于 provider 默认 `npm`；模型级 `api.url` 优先于 provider 的 `api` 基址。`npm` 值可以用逗号、分号或空格分隔多个包，宿主取第一个非空项。
+模型级 `api.npm` 优先于 provider 默认 `npm`；模型级 `api.url` 优先于 provider 的 `api` 基址。`npm` 值可以用逗号、分号或空格分隔多个包，宿主取第一个非空项。非对话请求中，插件 provider 的 `base_url` 已是 API 根（如 `.../v1` 或 `.../v2`），网关会剥离非对话默认路径前导 `/v1` 后拼接（不再二次追加 `/v1`）；`@ai-sdk/google` 且模型名不含 `imagen` 的图像生成/编辑模型走 Gemini `models/{model}:generateContent`（仅支持非流式 JSON/multipart 生图/改图，返回 OpenAI Images JSON），其余非对话能力走同一 `base_url` 下的标准 OpenAI 兼容路径（`/embeddings`、`/rerank`、`/systemone`、`/images/generations`、`/images/edits`、`/videos`、`/audio/...`）。
 
 ### 3.2 `auth.options`
 
@@ -314,13 +314,14 @@ export default async function plugin(input) {
 | `api.url` | 模型自己的 API 基址 | 优先于 provider 的 `api` 基址 |
 | `api.id` | 厂商自己的模型 id | 与公开 `id` 不同时作为真正发往上游的模型 ID（用户显式模型映射优先） |
 | `api.npm` | 模型使用的 AI SDK 包 | 优先于 provider 默认 npm，决定目标协议 |
-| `capabilities.output` / `outputsSaid` | 模型输出类型 | 未声明时视为可对话；声明后必须包含 `text` 才会出现在聊天 CLI 的模型列表 |
+| `capabilities.output` / `outputsSaid` | 模型输出类型 | 未声明时视为可对话；声明后必须包含 `text` 才会出现在聊天 CLI 的模型列表。非对话能力优先按声明判定：`outputsSaid` 为真时含 `image` 可生图/改图、含 `video` 可生成视频、唯一输出为 `audio` 才是语音合成、纯检索模型声明空输出（`{ text: false }`）；未声明时才按模型名推断 |
+| `decides`（模型级） | 模型是决策模型（回答 System One） | System One / Decisions 路由要求模型 `decides: true` 且 provider 配置 `decide: true`；模型标了而 provider 未声明时请求返回 400 `invalid_request` 并提示补 provider 的 `decide: true` |
 | `accounts[].models` | 每个账号可用的模型 | `Single` 策略下按固定账号的列表收窄 |
 | `auth.single` | 渠道只允许一个账号 | 界面禁用再次登录 |
 | `auth.keepAlive` / `refreshLead` | 后台续期与提前量 | 宿主报告 `renews` / `renewLead`，后台调度按提前量续期；缺失时按 15 分钟 |
 | `auth.rotating` | refresh token 一次性 | 不跨机器复制登录态 |
 
-`outputsSaid` 是宿主根据插件是否真的声明了 `capabilities.output` 生成的布尔值。**非对话模型不会静默消失**：它们在插件的模型列表里仍可见，只是不会进入聊天 CLI 的模型下拉。
+`outputsSaid` 是宿主根据插件是否真的声明了 `capabilities.output` 生成的布尔值。**非对话模型不会静默消失**：它们在插件的模型列表里仍可见，只是不会进入聊天 CLI 的模型下拉。Provider 的 `decide: true` 写在插件配置钩子返回的 provider 配置里（`cfg.provider[providerId].decide = true`），表示插件真实提供 `POST {baseURL}/systemone`；模型级 `decides: true` 只声明这是一个决策模型。网关按照这两个字段做非对话能力判定，模型输出类型优先于名字推断；`@ai-sdk/google` 的图像模型按 Gemini `generateContent` 生图/改图，其余插件模型走标准 OpenAI 兼容非对话路径。插件请求由 Bun 宿主注入账号凭据，网关不向插件转发 API Key，仅转发 `Content-Type`、`Accept`、会话头与 caller 头。
 
 ### 3.4 代理、`caller` 与 `session` 透传
 
@@ -879,7 +880,7 @@ Magpie 兼容根路由只服务**插件渠道与自定义渠道**，6 个原生 
 | `GET/HEAD /v1/magpie/quotas` | 本地启用账号列表，条目 `{ provider, user, alias, kind: "subscription" }`；只读 `plugin-auth.json` + 账号元数据，不刷新上游、不启动 Bun。 |
 | `GET/HEAD /v1/magpie/route?session=<id>` | 查询最近一次带 `X-Magpie-Session` 的推理走了哪个 `provider` / `model` / `account`；进程内最多 256 条，不持久化。缺失 `session` 返回 400 `invalid_session`，未命中返回 404 `route_not_found`。 |
 
-根面还接受与 `/plugin/<provider>/` 共享的非对话端点（`POST /v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`）：JSON body 或 multipart 的 `model` 必须写成 `<provider>/<model>`，只接受 `POST`（非 POST 返回 405）。视频任务单条路径 `/v1/videos/{id}` 也支持根面 `GET`/`DELETE`：按创建任务的 API Key 归属与 `allowed_channel_ids` 校验，并按任务记录里的渠道转发与转换响应；非 `GET`/`DELETE` 返回 405，跨 API Key 返回 404 `video_task_not_found`，密钥失去所属渠道权限返回 403 `api_key_channel_forbidden`。
+根面还接受与 `/plugin/<provider>/` 共享的非对话端点（`POST /v1/embeddings`、`/v1/rerank`、`/v1/systemone`、`/v1/decisions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/videos`）：JSON body 或 multipart 的 `model` 必须写成 `<provider>/<model>`，只接受 `POST`（非 POST 返回 405）。它同样服务插件渠道与自定义渠道：`<provider>/<model>` 命中插件渠道时走插件能力判定（`outputs` / `decides` + provider `decide`，不可用返回 501 `unsupported_endpoint` 或 400 `invalid_request`）、插件宿主发送与账号策略，Decisions/System One 可跨协议桥接，`@ai-sdk/google` 绘图走 Gemini `generateContent`；响应同样回显 `X-Magpie-Provider` / `X-Magpie-Model`。视频任务单条路径 `/v1/videos/{id}` 也支持根面 `GET`/`DELETE`：按创建任务的 API Key 归属与 `allowed_channel_ids` 校验，并按任务记录里的渠道转发与转换响应（插件渠道按 `account_key` 固定创建账号，不轮换）；非 `GET`/`DELETE` 返回 405，跨 API Key 返回 404 `video_task_not_found`，密钥失去所属渠道权限返回 403 `api_key_channel_forbidden`。
 
 推理请求的行为：
 

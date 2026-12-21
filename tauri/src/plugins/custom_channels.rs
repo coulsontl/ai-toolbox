@@ -973,8 +973,8 @@ pub fn capable_protocols(request_type: GatewayRequestType) -> &'static [&'static
             PROTOCOL_GEMINI_EMBEDDINGS,
         ],
         GatewayRequestType::Rerank => &[PROTOCOL_JINA_RERANK],
-        GatewayRequestType::SystemOne => &[PROTOCOL_TYPESAFE_SYSTEMONE],
-        GatewayRequestType::Decisions => &[PROTOCOL_OPENAI_DECISIONS],
+        GatewayRequestType::SystemOne => &[PROTOCOL_TYPESAFE_SYSTEMONE, PROTOCOL_OPENAI_DECISIONS],
+        GatewayRequestType::Decisions => &[PROTOCOL_OPENAI_DECISIONS, PROTOCOL_TYPESAFE_SYSTEMONE],
         GatewayRequestType::ImageGeneration => &[PROTOCOL_OPENAI_IMAGE_GENERATION],
         GatewayRequestType::ImageEdit => &[PROTOCOL_OPENAI_IMAGE_EDIT],
         GatewayRequestType::Video => &[PROTOCOL_OPENAI_VIDEO, PROTOCOL_SEEDANCE_VIDEO],
@@ -2669,6 +2669,7 @@ pub fn provider_row_for_cli(
             also: Vec::new(),
             outputs: vec!["text".to_string()],
             outputs_said: true,
+            decides: false,
         })
         .collect::<Vec<_>>();
     Ok(PluginProviderRow {
@@ -3057,6 +3058,7 @@ pub fn plugin_endpoint_from_custom(endpoint: &CustomChannelEndpoint) -> PluginPr
                 also: Vec::new(),
                 outputs: vec!["text".to_string()],
                 outputs_said: true,
+                decides: false,
             })
             .collect(),
     }
@@ -6921,6 +6923,135 @@ mod tests {
                 );
             }
             other => panic!("expected NotCapable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn systemone_and_decisions_protocols_bridge_in_both_directions() {
+        let db = test_db();
+        let systemone_only = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                ..create_input(
+                    "SystemOne only",
+                    PROTOCOL_TYPESAFE_SYSTEMONE,
+                    "https://sys.example.com",
+                )
+            },
+        )
+        .expect("create systemone channel");
+        let decisions_only = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                ..create_input(
+                    "Decisions only",
+                    PROTOCOL_OPENAI_DECISIONS,
+                    "https://dec.example.com",
+                )
+            },
+        )
+        .expect("create decisions channel");
+        let both = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                endpoints: Some(vec![endpoint_override(
+                    PROTOCOL_TYPESAFE_SYSTEMONE,
+                    "https://sys.example.com",
+                    "",
+                )]),
+                ..create_input("Both", PROTOCOL_OPENAI_DECISIONS, "https://dec.example.com")
+            },
+        )
+        .expect("create dual-protocol channel");
+        let chat_only = create_custom_channel(
+            &db,
+            CustomChannelCreateInput {
+                ..create_input("Chat only", PROTOCOL_OPENAI_CHAT, "https://chat.example.com")
+            },
+        )
+        .expect("create chat channel");
+
+        // A Decisions request lands on a SystemOne-only channel in SystemOne
+        // wire format.
+        let bridged = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &systemone_only.id,
+            "model-a",
+            GatewayRequestType::Decisions,
+            Some(ChannelEndpointFormat::OpenAiDecisions),
+        )
+        .expect("decisions to systemone endpoint");
+        assert_eq!(bridged.format, ChannelEndpointFormat::TypesafeSystemOne);
+        assert_eq!(bridged.protocol, PROTOCOL_TYPESAFE_SYSTEMONE);
+
+        // A System One request lands on a Decisions-only channel in Decisions
+        // wire format.
+        let bridged = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &decisions_only.id,
+            "model-a",
+            GatewayRequestType::SystemOne,
+            Some(ChannelEndpointFormat::TypesafeSystemOne),
+        )
+        .expect("systemone to decisions endpoint");
+        assert_eq!(bridged.format, ChannelEndpointFormat::OpenAiDecisions);
+        assert_eq!(bridged.protocol, PROTOCOL_OPENAI_DECISIONS);
+
+        // When both endpoints exist the inbound wire format wins.
+        let decisions_inbound = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &both.id,
+            "model-a",
+            GatewayRequestType::Decisions,
+            Some(ChannelEndpointFormat::OpenAiDecisions),
+        )
+        .expect("pass-through decisions endpoint");
+        assert_eq!(
+            decisions_inbound.format,
+            ChannelEndpointFormat::OpenAiDecisions
+        );
+        let systemone_inbound = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &both.id,
+            "model-a",
+            GatewayRequestType::SystemOne,
+            Some(ChannelEndpointFormat::TypesafeSystemOne),
+        )
+        .expect("pass-through systemone endpoint");
+        assert_eq!(
+            systemone_inbound.format,
+            ChannelEndpointFormat::TypesafeSystemOne
+        );
+        let decisions_without_inbound_hint = resolve_custom_channel_endpoint_for_request(
+            &db,
+            &both.id,
+            "model-a",
+            GatewayRequestType::Decisions,
+            None,
+        )
+        .expect("default capable endpoint");
+        assert_eq!(
+            decisions_without_inbound_hint.format,
+            ChannelEndpointFormat::OpenAiDecisions
+        );
+
+        // A chat-only channel remains incapable of both.
+        for request_type in [
+            GatewayRequestType::SystemOne,
+            GatewayRequestType::Decisions,
+        ] {
+            let error = resolve_custom_channel_endpoint_for_request(
+                &db,
+                &chat_only.id,
+                "model-a",
+                request_type,
+                None,
+            )
+            .expect_err("chat-only channel is not capable");
+            assert!(matches!(
+                error,
+                CustomChannelEndpointResolveError::NotCapable { .. }
+            ));
         }
     }
 

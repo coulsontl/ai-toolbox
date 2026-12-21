@@ -29,7 +29,7 @@ use crate::plugins::api_keys::types::{
 };
 use crate::plugins::custom_channels::{
     self, ChannelEndpointFormat, CustomChannelCreateInput, CustomChannelEndpointOverride,
-    CustomChannelModel,
+    CustomChannelModel, GatewayRequestType,
 };
 use crate::plugins::gateway_bridge::{PluginModelInfo, PluginProviderRow};
 use crate::plugins::model_router::{
@@ -4757,6 +4757,7 @@ fn video_tasks_prune_records_older_than_seven_days_on_put() {
         requested_model: "public".to_string(),
         upstream_model: "vendor".to_string(),
         api_key_id: None,
+        account_key: None,
         created_at: (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
     };
     super::video_tasks::put_video_task(&db, &old_record).expect("put old task");
@@ -5104,6 +5105,11 @@ fn magpie_root_video_task_get_delete_lifecycle_and_ownership() {
         ),
     );
     assert_eq!(response.status_code, 200);
+    assert_eq!(
+        response.api_key_id.as_deref(),
+        Some(key_a_id.as_str()),
+        "Magpie root GET must attribute the authenticated key"
+    );
     assert_eq!(response_json(&response)["status"], "in_progress");
     assert_eq!(response.route_name, "magpie");
     assert_eq!(
@@ -5199,6 +5205,10 @@ fn magpie_root_video_task_get_delete_lifecycle_and_ownership() {
         response_json(&response)["error"],
         "api_key_channel_forbidden"
     );
+    assert_eq!(
+        response.api_key_id, None,
+        "a channel-forbidden rejection must not be attributed to the key"
+    );
     assert_eq!(upstream.request_count(), 3);
 
     let response = send(
@@ -5209,6 +5219,11 @@ fn magpie_root_video_task_get_delete_lifecycle_and_ownership() {
         ),
     );
     assert_eq!(response.status_code, 200);
+    assert_eq!(
+        response.api_key_id.as_deref(),
+        Some(key_a_id.as_str()),
+        "Magpie root DELETE must attribute the authenticated key"
+    );
     let deleted = response_json(&response);
     assert_eq!(deleted["id"], "magpie-life-1");
     assert_eq!(deleted["object"], "video.deleted");
@@ -5227,4 +5242,869 @@ fn magpie_root_video_task_get_delete_lifecycle_and_ownership() {
     );
     assert_eq!(response.status_code, 404);
     assert_eq!(upstream.request_count(), 4);
+}
+
+// ---- Decisions <-> System One bridging and plugin boundaries ----------------
+
+#[test]
+fn decisions_bridges_to_typesafe_systemone_channel_and_rejects_unmappable_fields() {
+    let upstream = spawn_mock_upstream(vec![
+        json_reply(
+            "200 OK",
+            r#"{"success":true,"result":{"model":"vendor-sys","answers":{"safe":{"type":"noul","noul":0.8},"kind":{"type":"choice","choice":false,"confidence":0.5,"probabilities":{"yes":0.25,"false":0.75}},"rank":{"type":"score","score":1.0,"confidence":0.5,"probabilities":{"low":0.25,"high":0.75}}},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        ),
+        json_reply(
+            "200 OK",
+            r#"{"success":false,"error":{"message":"upstream exploded"}}"#,
+        ),
+        json_reply(
+            "200 OK",
+            r#"{"model":"vendor-sys","answers":"not-an-object"}"#,
+        ),
+    ]);
+    let (_dir, db, context) = setup();
+    let channel_id = create_channel(
+        &db,
+        "SystemOne Only",
+        "typesafe-systemone",
+        &upstream.base_url,
+        "sk-sys-bridge",
+        vec![channel_model("public-dec", "vendor-sys")],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let path = format!("/plugin/{channel_id}/v1/decisions");
+    let request_body = json!({
+        "model": "public-dec",
+        "input": "is this safe?",
+        "questions": [
+            {"type": "predicate", "name": "safe", "instructions": "is it safe"},
+            {"type": "choice", "name": "kind", "instructions": "pick one",
+             "choices": [{"value": "yes", "description": "it is"}, {"value": false}]},
+            {"type": "score", "name": "rank", "instructions": "how sure",
+             "levels": [{"label": "low"}, {"label": "high"}]},
+        ],
+    });
+
+    let response = send(&context, debug_request(&path, &request_body));
+    assert_eq!(response.status_code, 200);
+    let body = response_json(&response);
+    assert_eq!(body["model"], "vendor-sys");
+    assert_eq!(body["usage"]["input_tokens"], 10);
+    assert_eq!(body["usage"]["output_tokens"], 5);
+    assert_eq!(body["usage"]["total_tokens"], 15);
+    let answers = body["answers"].as_array().expect("answers array");
+    assert_eq!(answers.len(), 3);
+    assert_eq!(answers[0]["type"], "predicate");
+    assert_eq!(answers[0]["name"], "safe");
+    assert_eq!(answers[0]["probability"], 0.8);
+    assert_eq!(answers[1]["type"], "choice");
+    assert_eq!(answers[1]["name"], "kind");
+    assert_eq!(answers[1]["choice"], false);
+    assert_eq!(answers[1]["confidence"], 0.5);
+    assert_eq!(
+        answers[1]["probabilities"],
+        json!([
+            {"value": "yes", "probability": 0.25},
+            {"value": false, "probability": 0.75}
+        ])
+    );
+    assert_eq!(answers[2]["type"], "score");
+    assert_eq!(answers[2]["name"], "rank");
+    assert_eq!(answers[2]["score"], 1.0);
+    assert_eq!(response.token_usage.input_tokens, Some(10));
+    assert_eq!(response.token_usage.output_tokens, Some(5));
+    assert_eq!(response.token_usage.total_tokens(), Some(15));
+    let captured = upstream.last_request();
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.target, "/v1/systemone");
+    assert_eq!(captured.header("authorization"), Some("Bearer sk-sys-bridge"));
+    let upstream_body = captured.json();
+    assert_eq!(upstream_body["model"], "vendor-sys");
+    assert_eq!(upstream_body["state"], "is this safe?");
+    assert_eq!(upstream_body["questions"]["safe"]["type"], "noul");
+    assert_eq!(
+        upstream_body["questions"]["safe"]["instructions"],
+        "is it safe"
+    );
+    assert_eq!(upstream_body["questions"]["kind"]["type"], "choice");
+    assert_eq!(
+        upstream_body["questions"]["kind"]["criteria"],
+        json!({"yes": "it is", "false": null})
+    );
+    assert_eq!(upstream_body["questions"]["rank"]["type"], "score");
+    assert_eq!(
+        upstream_body["questions"]["rank"]["criteria"],
+        json!(["low", "high"])
+    );
+    assert!(upstream_body.get("input").is_none());
+
+    // Unmappable Decisions fields fail locally and never reach the upstream.
+    let calls_before = upstream.request_count();
+    let mut unmappable = request_body.clone();
+    unmappable["temperature"] = json!(0.2);
+    let response = send(&context, debug_request(&path, &unmappable));
+    assert_eq!(response.status_code, 400);
+    assert_eq!(response_json(&response)["error"], "invalid_request");
+    assert!(response_json(&response)["message"]
+        .as_str()
+        .is_some_and(|message| message
+            .contains("\"temperature\" has no counterpart in System One")));
+    assert_eq!(upstream.request_count(), calls_before);
+
+    // A System One error envelope and an unreadable System One answer both map
+    // to `decisions_upstream_error`.
+    let response = send(&context, debug_request(&path, &request_body));
+    assert_eq!(response.status_code, 502);
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("decisions_upstream_error")
+    );
+    assert_eq!(response_json(&response)["message"], "upstream exploded");
+
+    let response = send(&context, debug_request(&path, &request_body));
+    assert_eq!(response.status_code, 502);
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("decisions_upstream_error")
+    );
+    assert!(response_json(&response)["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("is not a System One answer")));
+}
+
+#[test]
+fn decisions_endpoint_passes_through_system_one_shaped_body() {
+    let upstream = spawn_mock_upstream(vec![json_reply(
+        "200 OK",
+        r#"{"model":"vendor-sys","answers":{"q":{"type":"noul","noul":0.9}}}"#,
+    )]);
+    let (_dir, db, context) = setup();
+    let channel_id = create_channel(
+        &db,
+        "SystemOne Only",
+        "typesafe-systemone",
+        &upstream.base_url,
+        "sk-sys",
+        vec![channel_model("public-dec", "vendor-sys")],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let response = send(
+        &context,
+        debug_request(
+            &format!("/plugin/{channel_id}/v1/decisions"),
+            &json!({
+                "model": "public-dec",
+                "state": "hello",
+                "questions": {"q": {"type": "noul", "instructions": "ok?"}}
+            }),
+        ),
+    );
+    assert_eq!(response.status_code, 200);
+    let body = response_json(&response);
+    assert_eq!(body["answers"]["q"]["noul"], 0.9);
+    assert!(body.get("success").is_none());
+    let captured = upstream.last_request();
+    assert_eq!(captured.target, "/v1/systemone");
+    let upstream_body = captured.json();
+    assert_eq!(upstream_body["model"], "vendor-sys");
+    assert_eq!(upstream_body["state"], "hello");
+    assert_eq!(upstream_body["questions"]["q"]["type"], "noul");
+}
+
+#[test]
+fn systemone_bridges_to_openai_decisions_channel_and_rejects_unmappable_fields() {
+    let upstream = spawn_mock_upstream(vec![
+        json_reply(
+            "200 OK",
+            r#"{"model":"vendor-dec","answers":[{"type":"predicate","name":"p","probability":0.9},{"type":"choice","name":"c","choice":false,"confidence":0.75,"probabilities":[{"value":"yes","probability":0.25},{"value":false,"probability":0.75}]},{"type":"score","name":"s","score":0.5,"confidence":0.6,"probabilities":[{"label":"low","probability":0.4},{"label":"high","probability":0.6}]},{"type":"refusal"}],"usage":{"input_tokens":7,"output_tokens":3}}"#,
+        ),
+        json_reply(
+            "200 OK",
+            r#"{"model":"vendor-dec","answers":"not-an-array"}"#,
+        ),
+    ]);
+    let (_dir, db, context) = setup();
+    let channel_id = create_channel(
+        &db,
+        "Decisions Only",
+        "openai-decisions",
+        &upstream.base_url,
+        "sk-dec",
+        vec![channel_model("public-sys", "vendor-dec")],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let path = format!("/plugin/{channel_id}/v1/systemone");
+    let request_body = json!({
+        "model": "public-sys",
+        "state": "is this safe?",
+        "questions": {
+            "p": {"type": "noul", "instructions": "p?"},
+            "c": {"type": "choice", "instructions": "c?", "criteria": {"yes": "yes", "false": null}},
+            "s": {"type": "score", "instructions": "s?", "criteria": ["low", "high"]},
+            "r": {"type": "noul", "instructions": "r?"}
+        }
+    });
+    let response = send(&context, debug_request(&path, &request_body));
+    assert_eq!(response.status_code, 200);
+    let body = response_json(&response);
+    assert_eq!(body["model"], "vendor-dec");
+    assert_eq!(
+        body["usage"],
+        json!({"input_tokens": 7, "output_tokens": 3})
+    );
+    assert_eq!(
+        body["answers"]["p"],
+        json!({"type": "noul", "noul": 0.9})
+    );
+    assert_eq!(body["answers"]["c"]["type"], "choice");
+    assert_eq!(body["answers"]["c"]["choice"], "false");
+    assert_eq!(body["answers"]["c"]["confidence"], 0.75);
+    assert_eq!(body["answers"]["s"]["type"], "score");
+    assert_eq!(body["answers"]["s"]["score"], 0.5);
+    assert_eq!(body["answers"]["r"], json!({"type": "refusal"}));
+    assert_eq!(response.token_usage.input_tokens, Some(7));
+    assert_eq!(response.token_usage.output_tokens, Some(3));
+    let captured = upstream.last_request();
+    assert_eq!(captured.target, "/v1/decisions");
+    assert_eq!(captured.header("authorization"), Some("Bearer sk-dec"));
+    let upstream_body = captured.json();
+    assert_eq!(upstream_body["model"], "vendor-dec");
+    assert_eq!(upstream_body["input"], "is this safe?");
+    let questions = upstream_body["questions"].as_array().expect("questions");
+    assert_eq!(questions.len(), 4);
+    assert_eq!(
+        questions[0],
+        json!({"name": "p", "instructions": "p?", "type": "predicate"})
+    );
+    assert_eq!(questions[1]["type"], "choice");
+    assert_eq!(
+        questions[1]["choices"],
+        json!([
+            {"value": "yes", "description": "yes"},
+            {"value": "false"}
+        ])
+    );
+    assert_eq!(questions[2]["type"], "score");
+    assert_eq!(
+        questions[2]["levels"],
+        json!([{"label": "low"}, {"label": "high"}])
+    );
+    assert_eq!(questions[3]["name"], "r");
+
+    // Unmappable System One fields fail locally.
+    let calls_before = upstream.request_count();
+    let mut unmappable = request_body.clone();
+    unmappable["temperature"] = json!(0.5);
+    let response = send(&context, debug_request(&path, &unmappable));
+    assert_eq!(response.status_code, 400);
+    assert_eq!(response_json(&response)["error"], "invalid_request");
+    assert!(response_json(&response)["message"]
+        .as_str()
+        .is_some_and(|message| message
+            .contains("\"temperature\" has no counterpart in OpenAI's Decisions API")));
+    assert_eq!(upstream.request_count(), calls_before);
+
+    // A malformed Decisions answer maps to `systemone_upstream_error`.
+    let response = send(&context, debug_request(&path, &request_body));
+    assert_eq!(response.status_code, 502);
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("systemone_upstream_error")
+    );
+    assert!(response_json(&response)["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("is not a Decisions answer")));
+}
+
+#[test]
+fn model_router_fails_over_across_decisions_and_systemone_protocols() {
+    let failing_decisions_upstream = spawn_mock_upstream(vec![json_reply(
+        "500 Internal Server Error",
+        r#"{"error":"decisions boom"}"#,
+    )]);
+    let systemone_upstream = spawn_mock_upstream(vec![json_reply(
+        "200 OK",
+        r#"{"model":"vendor-sys","answers":{"safe":{"type":"noul","noul":0.8}},"usage":{"input_tokens":4,"output_tokens":2}}"#,
+    )]);
+    let failing_systemone_upstream = spawn_mock_upstream(vec![json_reply(
+        "500 Internal Server Error",
+        r#"{"error":"systemone boom"}"#,
+    )]);
+    let decisions_upstream = spawn_mock_upstream(vec![json_reply(
+        "200 OK",
+        r#"{"model":"vendor-dec","answers":[{"type":"predicate","name":"ok","probability":0.7}],"usage":{"input_tokens":3,"output_tokens":1}}"#,
+    )]);
+    let (_dir, db, context) = setup();
+    let failing_decisions = create_channel(
+        &db,
+        "Decisions Fails",
+        "openai-decisions",
+        &failing_decisions_upstream.base_url,
+        "sk-fail",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let systemone = create_channel(
+        &db,
+        "SystemOne",
+        "typesafe-systemone",
+        &systemone_upstream.base_url,
+        "sk-sys",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let failing_systemone = create_channel(
+        &db,
+        "SystemOne Fails",
+        "typesafe-systemone",
+        &failing_systemone_upstream.base_url,
+        "sk-sys-fail",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let decisions = create_channel(
+        &db,
+        "Decisions",
+        "openai-decisions",
+        &decisions_upstream.base_url,
+        "sk-dec",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    install_route(
+        &db,
+        "decisions-route",
+        "decisions",
+        vec![
+            route_target("t-fail", &failing_decisions, "decisions-fail", 0),
+            route_target("t-sys", &systemone, "vendor-sys", 1),
+        ],
+    );
+    install_route(
+        &db,
+        "systemone-route",
+        "systemone",
+        vec![
+            route_target("t-sys-fail", &failing_systemone, "systemone-fail", 0),
+            route_target("t-dec", &decisions, "vendor-dec", 1),
+        ],
+    );
+
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/model-router/v1/decisions",
+            &json!({
+                "model": "decisions-route",
+                "input": "safe?",
+                "questions": [
+                    {"type": "predicate", "name": "safe", "instructions": "safe?"}
+                ]
+            }),
+        ),
+    );
+    assert_eq!(response.status_code, 200);
+    let body = response_json(&response);
+    assert_eq!(body["answers"][0]["type"], "predicate");
+    assert_eq!(body["answers"][0]["probability"], 0.8);
+    assert_eq!(response.provider_id.as_deref(), Some(systemone.as_str()));
+    assert!(response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert!(!response.provider_attempts[0].success);
+    assert_eq!(response.provider_attempts[0].status_code, Some(500));
+    assert!(response.provider_attempts[1].success);
+    let captured = systemone_upstream.last_request();
+    assert_eq!(captured.target, "/v1/systemone");
+    assert_eq!(captured.json()["state"], "safe?");
+
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/model-router/v1/systemone",
+            &json!({
+                "model": "systemone-route",
+                "state": "safe?",
+                "questions": {
+                    "ok": {"type": "noul", "instructions": "ok?"}
+                }
+            }),
+        ),
+    );
+    assert_eq!(response.status_code, 200);
+    let body = response_json(&response);
+    assert_eq!(body["answers"]["ok"], json!({"type": "noul", "noul": 0.7}));
+    assert_eq!(response.provider_id.as_deref(), Some(decisions.as_str()));
+    assert!(response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert!(!response.provider_attempts[0].success);
+    assert!(response.provider_attempts[1].success);
+    let captured = decisions_upstream.last_request();
+    assert_eq!(captured.target, "/v1/decisions");
+    assert_eq!(captured.json()["input"], "safe?");
+}
+
+#[test]
+fn chat_only_custom_channel_returns_501_for_decisions_and_systemone() {
+    let (_dir, db, context) = setup();
+    let chat_only = create_channel(
+        &db,
+        "Chat Only",
+        "openai-chat",
+        "https://chat-only.example.com",
+        "sk-chat",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let decisions = send(
+        &context,
+        debug_request(
+            &format!("/plugin/{chat_only}/v1/decisions"),
+            &json!({
+                "model": "m",
+                "input": "x",
+                "questions": [
+                    {"type": "predicate", "name": "p", "instructions": "p?"}
+                ]
+            }),
+        ),
+    );
+    assert_eq!(decisions.status_code, 501);
+    assert_eq!(response_json(&decisions)["error"], "unsupported_endpoint");
+    assert_eq!(
+        decisions.error_category.as_deref(),
+        Some("unsupported_endpoint")
+    );
+    let systemone = send(
+        &context,
+        debug_request(
+            &format!("/plugin/{chat_only}/v1/systemone"),
+            &json!({
+                "model": "m",
+                "state": "x",
+                "questions": {"p": {"type": "noul", "instructions": "p?"}}
+            }),
+        ),
+    );
+    assert_eq!(systemone.status_code, 501);
+    assert_eq!(response_json(&systemone)["error"], "unsupported_endpoint");
+    assert_eq!(
+        systemone.error_category.as_deref(),
+        Some("unsupported_endpoint")
+    );
+}
+
+#[test]
+fn plugin_non_chat_direct_route_enforces_decide_and_capability_boundaries() {
+    let mut row = plugin_row("decider-plugin", &["decision-model", "chat-model"]);
+    row.decide = false;
+    row.models[0].decides = true;
+    row.models[1].outputs_said = true;
+    row.models[1].outputs = vec!["text".to_string()];
+    let (_dir, _db, context) = setup_with(vec![row], |_| {});
+
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/decider-plugin/v1/decisions",
+            &json!({
+                "model": "decision-model",
+                "input": "x",
+                "questions": [
+                    {"type": "predicate", "name": "p", "instructions": "p?"}
+                ]
+            }),
+        ),
+    );
+    assert_eq!(response.status_code, 400);
+    assert_eq!(response_json(&response)["error"], "invalid_request");
+    assert!(response_json(&response)["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("decides: true")
+            && message.contains("decide: true")));
+    assert_eq!(response.provider_id.as_deref(), Some("decider-plugin"));
+
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/decider-plugin/v1/embeddings",
+            &json!({"model": "chat-model", "input": "hello"}),
+        ),
+    );
+    assert_eq!(response.status_code, 501);
+    assert_eq!(response_json(&response)["error"], "unsupported_endpoint");
+    assert_eq!(
+        response.error_category.as_deref(),
+        Some("unsupported_endpoint")
+    );
+    assert_eq!(response.provider_id.as_deref(), Some("decider-plugin"));
+
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/ghost-plugin/v1/embeddings",
+            &json!({"model": "any-model", "input": "hello"}),
+        ),
+    );
+    assert_eq!(response.status_code, 404);
+    assert_eq!(
+        response_json(&response)["error"],
+        "plugin_provider_not_found"
+    );
+}
+
+#[test]
+fn model_router_skips_uncapable_plugin_and_handles_decide_unsaid_failover() {
+    let upstream = spawn_mock_upstream(vec![
+        json_reply(
+            "200 OK",
+            r#"{"object":"list","data":[{"object":"embedding","embedding":[0.5],"index":0}],"model":"vendor-embed","usage":{"prompt_tokens":2,"total_tokens":2}}"#,
+        ),
+        json_reply(
+            "200 OK",
+            r#"{"success":true,"result":{"model":"vendor-sys","answers":{"safe":{"type":"noul","noul":0.8}},"usage":{"input_tokens":6,"output_tokens":2}}}"#,
+        ),
+    ]);
+    let mut row = plugin_row("explicit-plugin", &["chat-only-model", "decision-model"]);
+    row.decide = false;
+    row.models[0].outputs_said = true;
+    row.models[0].outputs = vec!["text".to_string()];
+    row.models[1].decides = true;
+    let (_dir, db, context) = setup_with(vec![row], |_| {});
+    let embeddings = create_channel(
+        &db,
+        "Embeddings",
+        "openai-embeddings",
+        &upstream.base_url,
+        "sk-embed",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let systemone = create_channel(
+        &db,
+        "SystemOne",
+        "typesafe-systemone",
+        &upstream.base_url,
+        "sk-sys",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    install_route(
+        &db,
+        "embed-plugin-route",
+        "embedding",
+        vec![
+            route_target("t-plugin-embed", "explicit-plugin", "chat-only-model", 0),
+            route_target("t-custom-embed", &embeddings, "vendor-embed", 1),
+        ],
+    );
+    install_route(
+        &db,
+        "decisions-plugin-only",
+        "decisions",
+        vec![route_target(
+            "t-plugin-decide",
+            "explicit-plugin",
+            "decision-model",
+            0,
+        )],
+    );
+    install_route(
+        &db,
+        "decisions-plugin-failover",
+        "decisions",
+        vec![
+            route_target("t-plugin-decide-2", "explicit-plugin", "decision-model", 0),
+            route_target("t-custom-sys", &systemone, "vendor-sys", 1),
+        ],
+    );
+
+    // Embedding route: the plugin lacks the capability, the custom channel succeeds.
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/model-router/v1/embeddings",
+            &json!({"model": "embed-plugin-route", "input": "hello"}),
+        ),
+    );
+    assert_eq!(response.status_code, 200);
+    assert_eq!(
+        response_json(&response)["data"][0]["embedding"],
+        json!([0.5])
+    );
+    assert!(response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(
+        response.provider_attempts[0].provider_id.as_deref(),
+        Some("explicit-plugin")
+    );
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("unsupported_endpoint")
+    );
+    assert!(response.provider_attempts[1].success);
+    let captured = upstream.last_request();
+    assert_eq!(captured.target, "/v1/embeddings");
+
+    // A Decisions route with only the mislabeled plugin returns its DecideUnsaid 400.
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/model-router/v1/decisions",
+            &json!({
+                "model": "decisions-plugin-only",
+                "input": "safe?",
+                "questions": [
+                    {"type": "predicate", "name": "safe", "instructions": "safe?"}
+                ]
+            }),
+        ),
+    );
+    assert_eq!(response.status_code, 400);
+    assert_eq!(response_json(&response)["error"], "invalid_request");
+    assert!(response_json(&response)["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("decides: true")));
+    assert_eq!(response.provider_attempts.len(), 1);
+    assert_eq!(
+        response.provider_attempts[0].provider_id.as_deref(),
+        Some("explicit-plugin")
+    );
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("invalid_request")
+    );
+
+    // With a capable typesafe-systemone target after the plugin, the route
+    // continues and succeeds through the bridged System One request.
+    let response = send(
+        &context,
+        debug_request(
+            "/plugin/model-router/v1/decisions",
+            &json!({
+                "model": "decisions-plugin-failover",
+                "input": "safe?",
+                "questions": [
+                    {"type": "predicate", "name": "safe", "instructions": "safe?"}
+                ]
+            }),
+        ),
+    );
+    assert_eq!(response.status_code, 200);
+    let body = response_json(&response);
+    assert_eq!(body["answers"][0]["type"], "predicate");
+    assert_eq!(body["answers"][0]["probability"], 0.8);
+    assert!(response.failover);
+    assert_eq!(response.provider_attempts.len(), 2);
+    assert_eq!(
+        response.provider_attempts[0].error_category.as_deref(),
+        Some("invalid_request")
+    );
+    assert!(response.provider_attempts[1].success);
+    let captured = upstream.last_request();
+    assert_eq!(captured.target, "/v1/systemone");
+}
+
+#[test]
+fn plugin_url_and_reference_helpers_follow_the_plugin_contract() {
+    use super::non_chat::{
+        build_plugin_non_chat_url, build_plugin_request_headers, build_plugin_video_task_url,
+        is_plugin_placeholder_url, plugin_provider_reference,
+    };
+    use crate::plugins::gateway_bridge::PluginAccountStrategy;
+
+    let url = build_plugin_non_chat_url(
+        "https://plugin.example/v1",
+        ChannelEndpointFormat::OpenAiEmbeddings,
+        GatewayRequestType::Embedding,
+        "text-embedding-3",
+        false,
+        None,
+    )
+    .expect("v1 base");
+    assert_eq!(url.as_str(), "https://plugin.example/v1/embeddings");
+
+    let url = build_plugin_non_chat_url(
+        "https://plugin.example/v2",
+        ChannelEndpointFormat::OpenAiEmbeddings,
+        GatewayRequestType::Embedding,
+        "text-embedding-3",
+        false,
+        Some("request=1"),
+    )
+    .expect("v2 base");
+    assert_eq!(url.as_str(), "https://plugin.example/v2/embeddings?request=1");
+
+    let url = build_plugin_non_chat_url(
+        "https://plugin.invalid",
+        ChannelEndpointFormat::OpenAiEmbeddings,
+        GatewayRequestType::Embedding,
+        "m",
+        false,
+        None,
+    )
+    .expect("placeholder base");
+    assert_eq!(url.as_str(), "https://plugin.invalid/embeddings");
+    assert!(is_plugin_placeholder_url(&url));
+
+    let url = build_plugin_non_chat_url(
+        "https://plugin.example/v1?base=1",
+        ChannelEndpointFormat::OpenAiEmbeddings,
+        GatewayRequestType::Embedding,
+        "m",
+        false,
+        Some("request=1"),
+    )
+    .expect("query merge");
+    assert_eq!(
+        url.as_str(),
+        "https://plugin.example/v1/embeddings?base=1&request=1"
+    );
+    assert!(!is_plugin_placeholder_url(&url));
+
+    let url = build_plugin_non_chat_url(
+        "agy://local/v1",
+        ChannelEndpointFormat::OpenAiAudioSpeech,
+        GatewayRequestType::AudioSpeech,
+        "tts-1",
+        false,
+        None,
+    )
+    .expect("virtual scheme");
+    assert_eq!(url.as_str(), "agy://local/v1/audio/speech");
+    assert!(!is_plugin_placeholder_url(&url));
+
+    let video =
+        build_plugin_video_task_url("https://plugin.example/v1", "task-1", Some("key=2"))
+            .expect("video task");
+    assert_eq!(
+        video.as_str(),
+        "https://plugin.example/v1/videos/task-1?key=2"
+    );
+    let video = build_plugin_video_task_url("https://plugin.example/v2", "task-1", None)
+        .expect("video task v2");
+    assert_eq!(video.as_str(), "https://plugin.example/v2/videos/task-1");
+
+    let pinned = plugin_provider_reference("plugin-demo", "provider-a", Some("account-b"));
+    assert_eq!(pinned.plugin_spec, "plugin-demo");
+    assert_eq!(pinned.provider_id, "provider-a");
+    assert_eq!(pinned.account_key.as_deref(), Some("account-b"));
+    assert_eq!(pinned.account_strategy, PluginAccountStrategy::Single);
+    let auto = plugin_provider_reference("plugin-demo", "provider-a", Some("  "));
+    assert_eq!(auto.account_key, None);
+    assert_eq!(auto.account_strategy, PluginAccountStrategy::AutoRotate);
+
+    let mut request = debug_request(
+        "/plugin/provider-a/v1/images/edits",
+        &json!({"model": "m"}),
+    );
+    request
+        .headers
+        .push(("Authorization".to_string(), "Bearer sk-client".to_string()));
+    request
+        .headers
+        .push(("x-api-key".to_string(), "sk-other".to_string()));
+    request
+        .headers
+        .push(("X-Magpie-Session".to_string(), "session-1".to_string()));
+    request.headers.push((
+        "X-Magpie-Caller-Agent".to_string(),
+        "upstream-gateway".to_string(),
+    ));
+    request
+        .headers
+        .push(("X-Unrelated".to_string(), "drop-me".to_string()));
+    let headers = build_plugin_request_headers(
+        &request,
+        "multipart/form-data; boundary=abc123",
+        "application/json",
+    );
+    assert_eq!(
+        headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("multipart/form-data; boundary=abc123")
+    );
+    assert_eq!(
+        headers.get("accept").and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        headers
+            .get("x-magpie-session")
+            .and_then(|value| value.to_str().ok()),
+        Some("session-1")
+    );
+    assert_eq!(
+        headers
+            .get("x-magpie-caller-agent")
+            .and_then(|value| value.to_str().ok()),
+        Some("upstream-gateway")
+    );
+    assert!(headers.get("authorization").is_none());
+    assert!(headers.get("x-api-key").is_none());
+    assert!(headers.get("x-unrelated").is_none());
+}
+
+#[test]
+fn plugin_video_task_record_binds_the_serving_account() {
+    let (_dir, db, _context) = setup();
+    let request = debug_request(
+        "/plugin/demo-plugin/v1/videos",
+        &json!({"model": "public-video", "prompt": "a cat"}),
+    );
+    let inbound = super::non_chat::parse_inbound_request(
+        &request,
+        GatewayRequestType::Video,
+        ChannelEndpointFormat::OpenAiVideo,
+        "",
+    )
+    .expect("parse video inbound");
+    let mut response = super::http_io::json_response(
+        200,
+        "OK",
+        json!({"id": "task-123", "status": "queued"}),
+        "test",
+        None,
+        "ok",
+    );
+    response.plugin_account = Some("account-b".to_string());
+    super::non_chat::record_video_task_from_response(
+        &db,
+        "demo-plugin",
+        ChannelEndpointFormat::OpenAiVideo,
+        &inbound,
+        "vendor-video",
+        Some("api-key-1"),
+        &response,
+    );
+    let task = super::video_tasks::get_video_task(&db, "task-123")
+        .expect("read task")
+        .expect("task recorded");
+    assert_eq!(task.channel_id, "demo-plugin");
+    assert_eq!(task.endpoint_format, ChannelEndpointFormat::OpenAiVideo);
+    assert_eq!(task.upstream_task_id, "task-123");
+    assert_eq!(task.requested_model, "public-video");
+    assert_eq!(task.upstream_model, "vendor-video");
+    assert_eq!(task.api_key_id.as_deref(), Some("api-key-1"));
+    assert_eq!(task.account_key.as_deref(), Some("account-b"));
 }

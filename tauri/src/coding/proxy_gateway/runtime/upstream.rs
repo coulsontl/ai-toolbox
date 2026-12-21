@@ -2793,6 +2793,22 @@ fn plugin_denied_response(
     response
 }
 
+/// Build a local `405` for a `/plugin/*` method gate, attributed to the
+/// route's CLI key and error category so request observability records it.
+fn plugin_method_not_allowed_response(route: &GatewayRoute, note: &str) -> DebugHttpResponse {
+    let mut response = json_response(
+        405,
+        "Method Not Allowed",
+        json!({"error": "method_not_allowed"}),
+        route.route_name,
+        None,
+        note,
+    );
+    response.cli_key = Some(route.cli_key);
+    response.error_category = Some("method_not_allowed".to_string());
+    response
+}
+
 /// Build the gateway route view of a `/plugin/<provider_id>/...` request.
 /// The CLI key only selects the matching source protocol; provider selection
 /// never runs for these routes.
@@ -2979,12 +2995,8 @@ pub(super) async fn route_plugin_request(
                 "local plugin route probe endpoint",
             );
         }
-        return json_response(
-            405,
-            "Method Not Allowed",
-            json!({"error": "method_not_allowed"}),
-            route.route_name,
-            None,
+        return plugin_method_not_allowed_response(
+            &route,
             "plugin probe endpoints only accept GET and HEAD",
         );
     }
@@ -3037,14 +3049,7 @@ pub(super) async fn route_plugin_request(
             } else {
                 "plugin inference endpoints only accept POST"
             };
-            return json_response(
-                405,
-                "Method Not Allowed",
-                json!({"error": "method_not_allowed"}),
-                route.route_name,
-                None,
-                note,
-            );
+            return plugin_method_not_allowed_response(&route, note);
         }
     }
 
@@ -3053,12 +3058,8 @@ pub(super) async fn route_plugin_request(
     if let PluginRouteKind::Models { gemini } = plugin_route.kind {
         if is_model_router_provider(&plugin_route.provider_id, None) {
             if !matches!(request.method.as_str(), "GET" | "HEAD") {
-                return json_response(
-                    405,
-                    "Method Not Allowed",
-                    json!({"error": "method_not_allowed"}),
-                    route.route_name,
-                    None,
+                return plugin_method_not_allowed_response(
+                    &route,
                     "the plugin model list only accepts GET and HEAD",
                 );
             }
@@ -3095,12 +3096,8 @@ pub(super) async fn route_plugin_request(
     if let PluginRouteKind::Models { gemini } = plugin_route.kind {
         if custom_channels::is_custom_provider(&plugin_route.provider_id, None) {
             if !matches!(request.method.as_str(), "GET" | "HEAD") {
-                return json_response(
-                    405,
-                    "Method Not Allowed",
-                    json!({"error": "method_not_allowed"}),
-                    route.route_name,
-                    None,
+                return plugin_method_not_allowed_response(
+                    &route,
                     "the plugin model list only accepts GET and HEAD",
                 );
             }
@@ -3164,12 +3161,8 @@ pub(super) async fn route_plugin_request(
         PluginRouteKind::Models { gemini } => {
             let manager = manager.expect("checked above");
             if !matches!(request.method.as_str(), "GET" | "HEAD") {
-                return json_response(
-                    405,
-                    "Method Not Allowed",
-                    json!({"error": "method_not_allowed"}),
-                    route.route_name,
-                    None,
+                return plugin_method_not_allowed_response(
+                    &route,
                     "the plugin model list only accepts GET and HEAD",
                 );
             }
@@ -5142,12 +5135,19 @@ async fn finish_plugin_inference_response(
 }
 
 /// Current gateway listening addresses for URL classification. The live
-/// listener comes first, merged with the configured ports.
+/// listener comes first, merged with the configured ports and any registered
+/// extra local listeners (single-port public proxy).
 fn gateway_addrs_for_context(context: &GatewayRuntimeContext) -> Vec<SocketAddr> {
-    super::super::self_loop::gateway_addrs_with_active(
+    let mut addrs = super::super::self_loop::gateway_addrs_with_active(
         context.listen_addr(),
         Some(&context.settings_snapshot()),
-    )
+    );
+    for addr in context.extra_loopback_addrs() {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    addrs
 }
 
 /// Whether an upstream provider entry is the built-in model router. Takeover
@@ -9870,7 +9870,9 @@ async fn send_upstream_request(
         force_aux_non_streaming_headers(&mut headers);
     }
 
-    if let Err(message) = ensure_not_self_loopback(&upstream_url, context.listen_addr()).await {
+    if let Err(message) =
+        ensure_not_self_loopback(&upstream_url, &context.self_loopback_listen_addrs()).await
+    {
         return Err(GatewayForwardError::new(
             message,
             GatewayFailureKind::RequestSchema,
@@ -36655,23 +36657,65 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
         let listener: std::net::SocketAddr = "127.0.0.1:37123".parse().unwrap();
         let self_v4 =
             reqwest::Url::parse("http://127.0.0.1:37123/openai/v1/responses?key=secret").unwrap();
-        let err = ensure_not_self_loopback(&self_v4, Some(listener))
+        let err = ensure_not_self_loopback(&self_v4, &[listener])
             .await
             .unwrap_err();
         assert!(!err.contains("secret"), "error must not leak query key");
 
         let self_localhost = reqwest::Url::parse("http://localhost:37123/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&self_localhost, Some(listener))
+        assert!(ensure_not_self_loopback(&self_localhost, &[listener])
             .await
             .is_err());
 
         let other_port = reqwest::Url::parse("http://127.0.0.1:38000/v1/messages").unwrap();
-        assert!(ensure_not_self_loopback(&other_port, Some(listener))
+        assert!(ensure_not_self_loopback(&other_port, &[listener])
             .await
             .is_ok());
 
         let external = reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap();
-        assert!(ensure_not_self_loopback(&external, Some(listener))
+        assert!(ensure_not_self_loopback(&external, &[listener])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ensure_not_self_loopback_blocks_extra_public_proxy_listener() {
+        let listener: std::net::SocketAddr = "127.0.0.1:37123".parse().unwrap();
+        let public_proxy: std::net::SocketAddr = "127.0.0.1:19876".parse().unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), None, None);
+        context.set_listen_addr(listener);
+        context.set_extra_loopback_addrs(vec![public_proxy]);
+        assert_eq!(
+            context.self_loopback_listen_addrs(),
+            vec![listener, public_proxy]
+        );
+
+        let self_listener =
+            reqwest::Url::parse("http://127.0.0.1:37123/v1/messages").unwrap();
+        assert!(ensure_not_self_loopback(&self_listener, &context.self_loopback_listen_addrs())
+            .await
+            .is_err());
+
+        let self_public_v4 =
+            reqwest::Url::parse("http://127.0.0.1:19876/plugin/demo/v1/messages").unwrap();
+        assert!(ensure_not_self_loopback(&self_public_v4, &context.self_loopback_listen_addrs())
+            .await
+            .is_err());
+        let self_public_localhost =
+            reqwest::Url::parse("http://localhost:19876/v1/embeddings").unwrap();
+        assert!(ensure_not_self_loopback(
+            &self_public_localhost,
+            &context.self_loopback_listen_addrs()
+        )
+        .await
+        .is_err());
+
+        let other_port = reqwest::Url::parse("http://127.0.0.1:38000/v1/messages").unwrap();
+        assert!(ensure_not_self_loopback(&other_port, &context.self_loopback_listen_addrs())
+            .await
+            .is_ok());
+        let external = reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap();
+        assert!(ensure_not_self_loopback(&external, &context.self_loopback_listen_addrs())
             .await
             .is_ok());
     }
@@ -38584,6 +38628,34 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             path: path.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_method_not_allowed_responses_carry_cli_key_and_category() {
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), None, None);
+        for (method, path, expected_cli_key) in [
+            ("GET", "/plugin/demo/v1/embeddings", GatewayCliKey::OpenCode),
+            ("GET", "/plugin/demo/v1/messages", GatewayCliKey::Claude),
+            ("POST", "/plugin/demo/v1", GatewayCliKey::OpenCode),
+        ] {
+            let response = route_request_with_options(
+                &request_with_method(method, path),
+                &context,
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+            assert_eq!(response.status_code, 405, "{method} {path}");
+            assert_eq!(
+                response.cli_key,
+                Some(expected_cli_key),
+                "{method} {path} must attribute the 405 to its CLI key"
+            );
+            assert_eq!(
+                response.error_category.as_deref(),
+                Some("method_not_allowed"),
+                "{method} {path}"
+            );
         }
     }
 
@@ -41231,6 +41303,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             also: also.iter().map(|value| value.to_string()).collect(),
             outputs: outputs.iter().map(|value| value.to_string()).collect(),
             outputs_said,
+            decides: false,
         }
     }
 
@@ -44920,13 +44993,16 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 /// error message deliberately omits the URL so query-string API keys never leak.
 pub(super) async fn ensure_not_self_loopback(
     upstream_url: &reqwest::Url,
-    listen_addr: Option<std::net::SocketAddr>,
+    listen_addrs: &[std::net::SocketAddr],
 ) -> Result<(), String> {
-    let Some(listen_addr) = listen_addr else {
-        return Ok(());
-    };
-    super::super::self_loop::ensure_url_not_self_loopback_async(upstream_url.as_str(), listen_addr)
-        .await
+    for &listen_addr in listen_addrs {
+        super::super::self_loop::ensure_url_not_self_loopback_async(
+            upstream_url.as_str(),
+            listen_addr,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub(super) fn header_preserving_fallback_allowed(
