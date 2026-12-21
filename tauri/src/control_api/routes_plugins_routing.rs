@@ -1759,6 +1759,226 @@ mod tests {
     }
 
     #[test]
+    fn custom_channel_create_and_update_cover_non_chat_protocols_and_endpoints() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let create_body = json!({
+            "name": "Non Chat Channel",
+            "protocol": "typesafe-systemone",
+            "baseUrl": "https://main.example.com",
+            "apiKey": "sk-non-chat-secret-0001",
+            "endpoints": [
+                {"protocol": "openai-embeddings", "path": "/v1/embeddings"},
+                {
+                    "protocol": "seedance-video",
+                    "baseUrl": "https://ark.example.com/api/v3",
+                    "path": "/contents/generations/tasks",
+                },
+                {
+                    "protocol": "openai-audio-speech",
+                    "baseUrl": "https://tts.example.com",
+                    "path": "/v1/audio/speech",
+                },
+            ],
+            "modelProtocols": [
+                {"model": "embed-model", "protocols": ["openai-embeddings"]},
+                {"model": "video-model", "protocols": ["seedance-video"]},
+                {
+                    "model": "tts-model",
+                    "protocols": ["openai-audio-speech", "typesafe-systemone"],
+                },
+            ],
+        });
+        let input = parse_custom_channel_create(&create_body).unwrap();
+        assert_eq!(input.protocol, "typesafe-systemone");
+        assert_eq!(input.endpoints.as_ref().unwrap().len(), 3);
+        assert_eq!(input.model_protocols.as_ref().unwrap().len(), 3);
+
+        let created =
+            custom_channels::create_custom_channel(&db, input).expect("create non-chat channel");
+        assert_eq!(created.protocol, "typesafe-systemone");
+        assert_eq!(
+            created.endpoints,
+            vec![
+                CustomChannelEndpointOverride {
+                    protocol: "openai-embeddings".to_string(),
+                    base_url: String::new(),
+                    path: "/v1/embeddings".to_string(),
+                },
+                CustomChannelEndpointOverride {
+                    protocol: "seedance-video".to_string(),
+                    base_url: "https://ark.example.com/api/v3".to_string(),
+                    path: "/contents/generations/tasks".to_string(),
+                },
+                CustomChannelEndpointOverride {
+                    protocol: "openai-audio-speech".to_string(),
+                    base_url: "https://tts.example.com".to_string(),
+                    path: "/v1/audio/speech".to_string(),
+                },
+            ]
+        );
+        assert_eq!(created.model_protocols.len(), 3);
+        assert_eq!(
+            created.model_protocols[2].protocols,
+            vec![
+                "openai-audio-speech".to_string(),
+                "typesafe-systemone".to_string()
+            ]
+        );
+        let created_value = public_custom_channel_value(created.clone()).unwrap();
+        assert_eq!(created_value["protocol"], "typesafe-systemone");
+        assert_eq!(
+            created_value["endpoints"],
+            json!([
+                {"protocol": "openai-embeddings", "baseUrl": "", "path": "/v1/embeddings"},
+                {
+                    "protocol": "seedance-video",
+                    "baseUrl": "https://ark.example.com/api/v3",
+                    "path": "/contents/generations/tasks",
+                },
+                {
+                    "protocol": "openai-audio-speech",
+                    "baseUrl": "https://tts.example.com",
+                    "path": "/v1/audio/speech",
+                },
+            ])
+        );
+        assert_eq!(created_value["modelProtocols"].as_array().unwrap().len(), 3);
+        assert!(!created_value.to_string().contains("sk-non-chat-secret-0001"));
+
+        // Update replaces the primary protocol and the whole endpoint surface.
+        let update_body = json!({
+            "protocol": "openai-audio-speech",
+            "endpoints": [
+                {"protocol": "openai-embeddings", "path": "/v1/embeddings"},
+                {
+                    "protocol": "seedance-video",
+                    "baseUrl": "https://ark.example.com/api/v3",
+                    "path": "/contents/generations/tasks",
+                },
+            ],
+            "modelProtocols": [
+                {"model": "embed-model", "protocols": ["openai-embeddings"]},
+                {"model": "video-model", "protocols": ["seedance-video"]},
+            ],
+        });
+        let input = parse_custom_channel_update(&update_body, &created.id).unwrap();
+        let updated = custom_channels::update_custom_channel(&db, input).expect("update channel");
+        assert_eq!(updated.protocol, "openai-audio-speech");
+        assert_eq!(
+            updated
+                .endpoints
+                .iter()
+                .map(|endpoint| endpoint.protocol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["openai-embeddings", "seedance-video"]
+        );
+        assert_eq!(updated.model_protocols.len(), 2);
+        let updated_value = public_custom_channel_value(updated).unwrap();
+        assert_eq!(updated_value["protocol"], "openai-audio-speech");
+        assert_eq!(
+            updated_value["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|endpoint| endpoint["protocol"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            vec!["openai-embeddings", "seedance-video"]
+        );
+        assert_eq!(
+            updated_value["modelProtocols"][1]["protocols"],
+            json!(["seedance-video"])
+        );
+
+        // Empty arrays clear both lists through the same update contract.
+        let input = parse_custom_channel_update(
+            &json!({"endpoints": [], "modelProtocols": []}),
+            &created.id,
+        )
+        .unwrap();
+        let cleared = custom_channels::update_custom_channel(&db, input).expect("clear endpoints");
+        assert!(cleared.endpoints.is_empty());
+        assert!(cleared.model_protocols.is_empty());
+    }
+
+    #[test]
+    fn public_channel_view_serializes_non_chat_protocols_and_multiple_endpoints() {
+        let mut view = channel_view();
+        view.protocol = "typesafe-systemone".to_string();
+        view.endpoints = vec![
+            CustomChannelEndpointOverride {
+                protocol: "openai-embeddings".to_string(),
+                base_url: "https://embed.example.com".to_string(),
+                path: "/v1/embeddings".to_string(),
+            },
+            CustomChannelEndpointOverride {
+                protocol: "seedance-video".to_string(),
+                base_url: "https://ark.example.com/api/v3".to_string(),
+                path: "/contents/generations/tasks".to_string(),
+            },
+            CustomChannelEndpointOverride {
+                protocol: "openai-audio-speech".to_string(),
+                base_url: String::new(),
+                path: "/v1/audio/speech".to_string(),
+            },
+        ];
+        view.model_protocols = vec![
+            CustomChannelModelProtocol {
+                model: "embed-model".to_string(),
+                protocols: vec!["openai-embeddings".to_string()],
+                enabled: true,
+            },
+            CustomChannelModelProtocol {
+                model: "tts-model".to_string(),
+                protocols: vec![
+                    "openai-audio-speech".to_string(),
+                    "typesafe-systemone".to_string(),
+                ],
+                enabled: false,
+            },
+        ];
+        let value = public_custom_channel_value(view).unwrap();
+        assert_eq!(value["protocol"], "typesafe-systemone");
+        assert_eq!(
+            value["endpoints"],
+            json!([
+                {
+                    "protocol": "openai-embeddings",
+                    "baseUrl": "https://embed.example.com",
+                    "path": "/v1/embeddings",
+                },
+                {
+                    "protocol": "seedance-video",
+                    "baseUrl": "https://ark.example.com/api/v3",
+                    "path": "/contents/generations/tasks",
+                },
+                {
+                    "protocol": "openai-audio-speech",
+                    "baseUrl": "",
+                    "path": "/v1/audio/speech",
+                },
+            ])
+        );
+        assert_eq!(
+            value["modelProtocols"],
+            json!([
+                {
+                    "model": "embed-model",
+                    "protocols": ["openai-embeddings"],
+                    "enabled": true,
+                },
+                {
+                    "model": "tts-model",
+                    "protocols": ["openai-audio-speech", "typesafe-systemone"],
+                    "enabled": false,
+                },
+            ])
+        );
+        let text = value.to_string();
+        assert!(!text.contains("sk-first-0001"));
+        assert!(!text.contains("sk-second-0002"));
+    }
+
+    #[test]
     fn public_channel_view_and_tag_parsing_handle_channel_tags() {
         let mut view = channel_view();
         view.tags = vec!["vip".to_string(), "fast".to_string()];
@@ -2080,6 +2300,66 @@ mod tests {
         assert_eq!(input.model_id, "public-model");
         assert_eq!(input.id.as_deref(), Some("route-1"));
         assert_eq!(input.display_name.as_deref(), Some("Renamed"));
+    }
+
+    #[test]
+    fn model_route_create_and_update_accept_new_model_types() {
+        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let mut created_ids = Vec::new();
+        for model_type in ["video", "audio", "systemone", "decisions"] {
+            let create = json!({
+                "modelId": format!("non-chat-{model_type}"),
+                "modelType": model_type,
+                "targets": [{
+                    "providerId": "channel-a",
+                    "targetModel": format!("vendor-{model_type}"),
+                }],
+            });
+            let input: PluginModelRouteUpsertInput =
+                parse_json_input(&create, "model route").unwrap();
+            assert_eq!(input.model_type.as_deref(), Some(model_type));
+            let created = model_router::upsert_model_route(&db, input)
+                .unwrap_or_else(|error| panic!("create {model_type}: {error}"));
+            assert_eq!(created.model_type, model_type);
+            assert_eq!(created.model_id, format!("non-chat-{model_type}"));
+            created_ids.push((created, model_type));
+        }
+
+        // Update omits modelId (filled from the stored route like the route
+        // handler does) and changes modelType through the backend normalizer.
+        for (created, original_type) in created_ids {
+            let next_type = match original_type {
+                "video" => "systemone",
+                "audio" => "decisions",
+                "systemone" => "audio",
+                _ => "video",
+            };
+            let update = json!({
+                "modelType": next_type,
+                "displayName": format!("Updated {next_type}"),
+            });
+            let mut input: PluginModelRouteUpsertInput =
+                parse_json_input(&update, "model route").unwrap();
+            if input.model_id.trim().is_empty() {
+                input.model_id = created.model_id.clone();
+            }
+            input.id = Some(created.id.clone());
+            let updated = model_router::upsert_model_route(&db, input)
+                .unwrap_or_else(|error| panic!("update {next_type}: {error}"));
+            assert_eq!(updated.id, created.id);
+            assert_eq!(updated.model_type, next_type);
+            assert_eq!(updated.display_name, format!("Updated {next_type}"));
+            assert_eq!(updated.targets.len(), 1);
+        }
+
+        // Unknown model types still come back as a 400 validation error.
+        let bad: PluginModelRouteUpsertInput = parse_json_input(
+            &json!({"modelId": "bad-type-model", "modelType": "bogus"}),
+            "model route",
+        )
+        .unwrap();
+        let error = model_router::upsert_model_route(&db, bad).unwrap_err();
+        assert_eq!(command_error(error).status, 400);
     }
 
     #[test]

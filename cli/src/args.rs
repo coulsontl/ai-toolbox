@@ -1474,7 +1474,7 @@ pub struct RouteFields {
     /// Developer / vendor label
     #[arg(long)]
     pub developer: Option<String>,
-    /// Model type: chat, embedding, rerank or image
+    /// Model type: chat, embedding, rerank, image, video, audio, systemone or decisions
     #[arg(long)]
     pub model_type: Option<String>,
     #[arg(long)]
@@ -1577,7 +1577,11 @@ pub enum RouteCommand {
 pub struct ChannelFields {
     #[arg(long)]
     pub name: Option<String>,
-    /// Protocol: openai-chat, openai-responses, anthropic or gemini
+    /// Protocol: chat: openai-chat, openai-responses, anthropic, gemini;
+    /// non-chat: openai-embeddings, jina-embeddings, gemini-embeddings, jina-rerank,
+    /// typesafe-systemone, openai-decisions, openai-image-generation, openai-image-edit,
+    /// openai-video, seedance-video, openai-audio-speech, openai-audio-transcriptions or
+    /// openai-audio-translations
     #[arg(long)]
     pub protocol: Option<String>,
     #[arg(long)]
@@ -1602,6 +1606,12 @@ pub struct ChannelFields {
     /// Clear all tags on the channel
     #[arg(long, conflicts_with = "tags")]
     pub clear_tags: bool,
+    /// Endpoint override `<protocol>[@<baseUrl>][=<path>]` (repeatable, replaces the whole endpoints list; e.g. --endpoint openai-embeddings, --endpoint jina-rerank=/v2/rerank, --endpoint seedance-video@https://ark.example.com/api/v3=/contents/generations/tasks)
+    #[arg(long = "endpoint", value_name = "SPEC")]
+    pub endpoints: Vec<String>,
+    /// Clear all custom endpoint overrides on the channel
+    #[arg(long, conflicts_with = "endpoints")]
+    pub clear_endpoints: bool,
     /// Full custom-channel JSON (file path or - for stdin)
     #[arg(long, value_name = "PATH|-")]
     pub json_body: Option<String>,
@@ -2638,6 +2648,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_route_non_chat_model_types() {
+        for model_type in ["systemone", "video", "audio", "decisions"] {
+            let parsed = Cli::try_parse_from([
+                "aitoolbox",
+                "route",
+                "create",
+                "--model-id",
+                "m",
+                "--model-type",
+                model_type,
+            ])
+            .unwrap();
+            let Command::Route {
+                command: RouteCommand::Create { fields },
+            } = parsed.command
+            else {
+                panic!("expected `route create`");
+            };
+            assert_eq!(fields.model_type.as_deref(), Some(model_type));
+        }
+    }
+
+    #[test]
     fn parses_route_set_when_flags_and_conflicts() {
         let parsed = Cli::try_parse_from([
             "aitoolbox",
@@ -2857,6 +2890,8 @@ mod tests {
                             api_key_stdin,
                             tags,
                             clear_tags,
+                            endpoints,
+                            clear_endpoints,
                             json_body,
                         },
                 },
@@ -2874,6 +2909,8 @@ mod tests {
         assert!(!api_key_stdin);
         assert_eq!(tags, vec!["cn".to_string(), "gpt".to_string()]);
         assert!(!clear_tags);
+        assert!(endpoints.is_empty());
+        assert!(!clear_endpoints);
         assert!(json_body.is_none());
 
         let parsed = Cli::try_parse_from([
@@ -2935,6 +2972,91 @@ mod tests {
             } if api_id == "vendor-a"
         ));
         assert!(Cli::try_parse_from(["aitoolbox", "channel", "test", "custom-1"]).is_err());
+    }
+
+    #[test]
+    fn parses_channel_endpoint_flags_and_conflicts() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "create",
+            "--name",
+            "SystemOne",
+            "--protocol",
+            "typesafe-systemone",
+            "--base-url",
+            "https://api.example.com",
+            "--api-key-env",
+            "DEMO_KEY",
+            "--endpoint",
+            "openai-embeddings",
+            "--endpoint",
+            "jina-rerank=/v2/rerank",
+            "--endpoint",
+            "seedance-video@https://ark.example.com/api/v3=/contents/generations/tasks",
+        ])
+        .unwrap();
+        let Command::Channel {
+            command: ChannelCommand::Create { fields },
+        } = parsed.command
+        else {
+            panic!("expected `channel create`");
+        };
+        assert_eq!(fields.protocol.as_deref(), Some("typesafe-systemone"));
+        assert_eq!(
+            fields.endpoints,
+            vec![
+                "openai-embeddings".to_string(),
+                "jina-rerank=/v2/rerank".to_string(),
+                "seedance-video@https://ark.example.com/api/v3=/contents/generations/tasks"
+                    .to_string(),
+            ]
+        );
+        assert!(!fields.clear_endpoints);
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "channel",
+            "update",
+            "custom-1",
+            "--clear-endpoints",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Channel {
+                command: ChannelCommand::Update {
+                    id,
+                    fields: ChannelFields {
+                        clear_endpoints: true,
+                        ref endpoints,
+                        ..
+                    },
+                },
+            } if id == "custom-1" && endpoints.is_empty()
+        ));
+
+        for argv in [
+            vec![
+                "aitoolbox",
+                "channel",
+                "create",
+                "--endpoint",
+                "openai-embeddings",
+                "--clear-endpoints",
+            ],
+            vec![
+                "aitoolbox",
+                "channel",
+                "update",
+                "custom-1",
+                "--endpoint",
+                "openai-embeddings",
+                "--clear-endpoints",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]

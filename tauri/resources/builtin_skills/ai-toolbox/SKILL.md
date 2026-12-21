@@ -138,6 +138,7 @@ aitoolbox channel list          # 自定义渠道（Key 只显示掩码与计数
 aitoolbox channel fetch-models <id>  # 用已存凭据拉取上游模型（L0）
 aitoolbox channel detect-endpoints <id> [--model <id>]  # 探测 4 种对话协议是否可用（L0）
 aitoolbox channel update <id> --tag cn --tag gpt  # 设置渠道标签（--clear-tags 清空，L1）
+aitoolbox channel update <id> --endpoint seedance-video@https://ark.example.com/api/v3=/contents/generations/tasks  # 整体替换端点覆盖（--endpoint 可重复，--clear-endpoints 清空，L1）
 aitoolbox channel usage-templates  # 内置用量查询模板（L0）
 aitoolbox channel quotas        # 本机缓存的额度快照（L0）
 aitoolbox channel detect-usage <id>  # 探测适合的用量模板（L0，只用已存凭据）
@@ -145,7 +146,7 @@ aitoolbox channel refresh-usage <id> [--key-ref <ref>]  # 刷新额度快照缓�
 aitoolbox channel usage-config <id> --json-body config.json  # 更新用量查询配置（L1）
 ```
 
-条件路由用 `targets[].when` 表达：`--cond <field>:<op>:<value>` 可重复（`--logic and|or` 组合），`--clear` 清空，`--json-body` 提交完整 `when`。敏感请求头条件（如 `request_header.Authorization`）在响应中脱敏为 `***`，不能回写。删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。端点覆盖（`endpoints`）与模型协议规则（`modelProtocols`）也通过 `--json-body` 提交，覆盖协议可使用全部 17 种协议，更新时是整体替换、省略保留原值；`channel detect-endpoints` 只读探测 4 种对话协议，不写配置也不触发授权。
+条件路由用 `targets[].when` 表达：`--cond <field>:<op>:<value>` 可重复（`--logic and|or` 组合），`--clear` 清空，`--json-body` 提交完整 `when`。敏感请求头条件（如 `request_header.Authorization`）在响应中脱敏为 `***`，不能回写。删除路由/渠道是 L2；`channel create/update` 的 Key 只能通过 `--api-key-env`、`--api-key-stdin` 或 `--json-body` 传入。端点覆盖（`endpoints`）可用 `--endpoint <protocol>[@<baseUrl>][=<path>]`（可重复，`--clear-endpoints` 清空）或 `--json-body` 提交，模型协议规则（`modelProtocols`）通过 `--json-body` 提交；覆盖协议可使用全部 17 种协议，更新时是整体替换、省略保留原值；`channel detect-endpoints` 只读探测 4 种对话协议，不写配置也不触发授权。
 
 全局模型定价速览（`model_pricing` 是全系统唯一价格事实源；模型路由 `modelCard` 不存价格副本）：
 

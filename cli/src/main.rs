@@ -3646,6 +3646,57 @@ fn route_settings_patch(
     Ok(patch)
 }
 
+/// Parse one repeatable `--endpoint <protocol>[@<baseUrl>][=<path>]` spec.
+///
+/// The earliest `@` or `=` splits the protocol; an `=` first keeps the rest
+/// (including any later `@` or `=`) verbatim as the path so query strings
+/// survive. Protocol whitelist and URL/path validation stay in the backend.
+fn parse_channel_endpoint_spec(raw: &str) -> Result<Value, Failure> {
+    let spec = raw.trim();
+    if spec.is_empty() {
+        return Err(Failure::Usage(
+            "--endpoint requires a non-empty <protocol>[@<baseUrl>][=<path>] spec".to_string(),
+        ));
+    }
+    let at = spec.find('@');
+    let eq = spec.find('=');
+    let (protocol, base_url, path, has_at, has_eq) = match (at, eq) {
+        (Some(at), Some(eq)) if at < eq => {
+            let rest = &spec[at + 1..];
+            match rest.find('=') {
+                Some(eq) => (&spec[..at], &rest[..eq], &rest[eq + 1..], true, true),
+                None => (&spec[..at], rest, "", true, false),
+            }
+        }
+        (Some(at), None) => (&spec[..at], &spec[at + 1..], "", true, false),
+        (_, Some(eq)) => (&spec[..eq], "", &spec[eq + 1..], false, true),
+        (None, None) => (spec, "", "", false, false),
+    };
+    let protocol = protocol.trim();
+    let base_url = base_url.trim();
+    let path = path.trim();
+    if protocol.is_empty() {
+        return Err(Failure::Usage(format!(
+            "--endpoint '{raw}' requires a non-empty protocol (<protocol>[@<baseUrl>][=<path>])"
+        )));
+    }
+    if has_at && base_url.is_empty() {
+        return Err(Failure::Usage(format!(
+            "--endpoint '{raw}' has an empty baseUrl after '@'"
+        )));
+    }
+    if has_eq && path.is_empty() {
+        return Err(Failure::Usage(format!(
+            "--endpoint '{raw}' has an empty path after '='"
+        )));
+    }
+    Ok(json!({
+        "protocol": protocol,
+        "baseUrl": base_url,
+        "path": path,
+    }))
+}
+
 fn channel_body(fields: &ChannelFields) -> Result<Value, Failure> {
     if fields.api_key_stdin && fields.json_body.as_deref() == Some("-") {
         return Err(Failure::Usage(
@@ -3678,6 +3729,16 @@ fn channel_body(fields: &ChannelFields) -> Result<Value, Failure> {
         body["tags"] = json!([]);
     } else if !fields.tags.is_empty() {
         body["tags"] = json!(&fields.tags);
+    }
+    if fields.clear_endpoints {
+        body["endpoints"] = json!([]);
+    } else if !fields.endpoints.is_empty() {
+        let parsed = fields
+            .endpoints
+            .iter()
+            .map(|spec| parse_channel_endpoint_spec(spec))
+            .collect::<Result<Vec<_>, _>>()?;
+        body["endpoints"] = Value::Array(parsed);
     }
     Ok(body)
 }
@@ -4585,6 +4646,12 @@ fn print_human(value: &Value) {
         // nested arrays (`models`, `targets`) and must be matched BEFORE the
         // generic collection loop below; otherwise `channel get/create/update`
         // would print `(none)` or a bare model list instead of the channel.
+        if object.contains_key("referencedRouteCount") && object.contains_key("name") {
+            for line in format_channel_detail(object) {
+                println!("{line}");
+            }
+            return;
+        }
         if let Some(line) = format_routing_object_human(value, object) {
             println!("{line}");
             return;
@@ -5983,7 +6050,7 @@ fn summarize_model_route(object: &Map<String, Value>) -> String {
     line
 }
 
-/// `<name>  <id>  <protocol>  keys=N  routes=N  [tags=a,b]  [enabled|disabled]`
+/// `<name>  <id>  <protocol>  keys=N  routes=N  [endpoints=N]  [tags=a,b]  [enabled|disabled]`
 fn summarize_custom_channel(object: &Map<String, Value>) -> String {
     let id = text(object.get("id"));
     let name = object
@@ -6011,6 +6078,14 @@ fn summarize_custom_channel(object: &Map<String, Value>) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     ));
+    if let Some(endpoint_count) = object
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .filter(|count| *count > 0)
+    {
+        line.push_str(&format!("  endpoints={endpoint_count}"));
+    }
     if let Some(tags) = tags_summary_suffix(object) {
         line.push_str(&tags);
     }
@@ -6019,6 +6094,40 @@ fn summarize_custom_channel(object: &Map<String, Value>) -> String {
         _ => "  [enabled]",
     });
     line
+}
+
+/// Detail view for `channel get/create/update`: the summary line plus one line
+/// per endpoint override (`protocol`, optional non-empty `baseUrl` and `path`).
+fn format_channel_detail(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![summarize_custom_channel(object)];
+    let endpoints = object
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if endpoints.is_empty() {
+        return lines;
+    }
+    lines.push("endpoints:".to_string());
+    for endpoint in endpoints {
+        let Some(endpoint) = endpoint.as_object() else {
+            lines.push(format!("  {endpoint}"));
+            continue;
+        };
+        let mut line = format!("  {}", text(endpoint.get("protocol")));
+        for (label, key) in [("baseUrl", "baseUrl"), ("path", "path")] {
+            if let Some(value) = endpoint
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                line.push_str(&format!("  {label}={value}"));
+            }
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// `<id>  <label>  (<category>)  [account]  [needs access token]  hosts=...`
@@ -8265,6 +8374,8 @@ mod tests {
             api_key_stdin: false,
             tags: vec!["cn".to_string(), "gpt".to_string()],
             clear_tags: false,
+            endpoints: Vec::new(),
+            clear_endpoints: false,
             json_body: None,
         };
         let body = channel_body(&fields).unwrap();
@@ -8292,6 +8403,232 @@ mod tests {
             ..fields
         };
         assert_eq!(channel_body(&tags_only).unwrap()["tags"], json!(["cn"]));
+    }
+
+    #[test]
+    fn parses_channel_endpoint_specs_and_rejects_empty_parts() {
+        assert_eq!(
+            parse_channel_endpoint_spec("openai-embeddings").unwrap(),
+            json!({"protocol": "openai-embeddings", "baseUrl": "", "path": ""})
+        );
+        assert_eq!(
+            parse_channel_endpoint_spec("  jina-rerank=/v2/rerank  ").unwrap(),
+            json!({"protocol": "jina-rerank", "baseUrl": "", "path": "/v2/rerank"})
+        );
+        assert_eq!(
+            parse_channel_endpoint_spec("seedance-video@https://ark.example.com/api/v3").unwrap(),
+            json!({
+                "protocol": "seedance-video",
+                "baseUrl": "https://ark.example.com/api/v3",
+                "path": "",
+            })
+        );
+        assert_eq!(
+            parse_channel_endpoint_spec(
+                "seedance-video@https://ark.example.com/api/v3=/contents/generations/tasks"
+            )
+            .unwrap(),
+            json!({
+                "protocol": "seedance-video",
+                "baseUrl": "https://ark.example.com/api/v3",
+                "path": "/contents/generations/tasks",
+            })
+        );
+        // Once '=' comes first, later '=' and '@' belong to the path.
+        assert_eq!(
+            parse_channel_endpoint_spec("openai-chat=/v1/chat?api-version=1&user=a@b").unwrap(),
+            json!({
+                "protocol": "openai-chat",
+                "baseUrl": "",
+                "path": "/v1/chat?api-version=1&user=a@b",
+            })
+        );
+        assert_eq!(
+            parse_channel_endpoint_spec(" openai-audio-speech @ https://tts.example.com = /v1/audio/speech ")
+                .unwrap(),
+            json!({
+                "protocol": "openai-audio-speech",
+                "baseUrl": "https://tts.example.com",
+                "path": "/v1/audio/speech",
+            })
+        );
+
+        for raw in [
+            "",
+            "   ",
+            "@https://api.example.com",
+            "  =/v1/x",
+            "openai-chat@",
+            "openai-chat@   ",
+            "openai-chat=",
+            "openai-chat@https://api.example.com=",
+            "openai-chat@=/v1/chat",
+        ] {
+            let error = parse_channel_endpoint_spec(raw).unwrap_err();
+            assert!(matches!(error, Failure::Usage(_)), "{raw:?}: {error:?}");
+            assert_eq!(error.exit_code(), 2, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn channel_body_merges_and_clears_endpoints() {
+        let path = write_temp_json(
+            "channel-endpoints-body",
+            &json!({
+                "name": "Demo",
+                "protocol": "typesafe-systemone",
+                "baseUrl": "https://api.example.com",
+                "apiKey": "sk-test",
+                "endpoints": [{
+                    "protocol": "openai-embeddings",
+                    "baseUrl": "https://embed.example.com",
+                    "path": "/v1/embeddings",
+                }],
+            }),
+        );
+        let fields = ChannelFields {
+            name: None,
+            protocol: None,
+            base_url: None,
+            key_strategy: None,
+            remark: None,
+            enabled: None,
+            api_key_env: None,
+            api_key_stdin: false,
+            tags: Vec::new(),
+            clear_tags: false,
+            endpoints: Vec::new(),
+            clear_endpoints: false,
+            json_body: Some(path.to_string_lossy().to_string()),
+        };
+
+        // Neither flag keeps the --json-body endpoints untouched.
+        let body = channel_body(&fields).unwrap();
+        assert_eq!(
+            body["endpoints"],
+            json!([{
+                "protocol": "openai-embeddings",
+                "baseUrl": "https://embed.example.com",
+                "path": "/v1/embeddings",
+            }])
+        );
+
+        // Explicit --endpoint flags replace the whole array.
+        let replaced = ChannelFields {
+            endpoints: vec![
+                "seedance-video@https://ark.example.com/api/v3=/contents/generations/tasks"
+                    .to_string(),
+                "openai-audio-speech=/v1/audio/speech".to_string(),
+            ],
+            ..fields.clone()
+        };
+        let body = channel_body(&replaced).unwrap();
+        assert_eq!(
+            body["endpoints"],
+            json!([
+                {
+                    "protocol": "seedance-video",
+                    "baseUrl": "https://ark.example.com/api/v3",
+                    "path": "/contents/generations/tasks",
+                },
+                {
+                    "protocol": "openai-audio-speech",
+                    "baseUrl": "",
+                    "path": "/v1/audio/speech",
+                },
+            ])
+        );
+
+        // --clear-endpoints overrides the --json-body array with [].
+        let cleared = ChannelFields {
+            clear_endpoints: true,
+            ..fields.clone()
+        };
+        assert_eq!(channel_body(&cleared).unwrap()["endpoints"], json!([]));
+
+        // An invalid spec fails locally before any request.
+        let invalid = ChannelFields {
+            endpoints: vec!["openai-chat=".to_string()],
+            ..fields
+        };
+        assert_eq!(channel_body(&invalid).unwrap_err().exit_code(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn channel_summary_and_detail_show_endpoints() {
+        let base = json!({
+            "id": "custom-demo",
+            "name": "Demo",
+            "protocol": "typesafe-systemone",
+            "keyCount": 1,
+            "referencedRouteCount": 0,
+            "enabled": true,
+        });
+        assert_eq!(
+            summarize_custom_channel(base.as_object().unwrap()),
+            "Demo  custom-demo  typesafe-systemone  keys=1  routes=0  [enabled]"
+        );
+
+        let with_empty = json!({
+            "id": "custom-demo",
+            "name": "Demo",
+            "protocol": "typesafe-systemone",
+            "keyCount": 1,
+            "referencedRouteCount": 0,
+            "endpoints": [],
+            "enabled": true,
+        });
+        assert_eq!(
+            summarize_custom_channel(with_empty.as_object().unwrap()),
+            "Demo  custom-demo  typesafe-systemone  keys=1  routes=0  [enabled]"
+        );
+
+        let with_endpoints = json!({
+            "id": "custom-demo",
+            "name": "Demo",
+            "protocol": "typesafe-systemone",
+            "keyCount": 1,
+            "referencedRouteCount": 0,
+            "endpoints": [
+                {
+                    "protocol": "openai-embeddings",
+                    "baseUrl": "https://embed.example.com",
+                    "path": "/v1/embeddings",
+                },
+                {
+                    "protocol": "jina-rerank",
+                    "baseUrl": "",
+                    "path": "/v2/rerank",
+                },
+                {
+                    "protocol": "seedance-video",
+                    "baseUrl": "",
+                    "path": "",
+                },
+            ],
+            "tags": ["cn"],
+            "enabled": true,
+        });
+        let object = with_endpoints.as_object().unwrap();
+        assert_eq!(
+            summarize_custom_channel(object),
+            "Demo  custom-demo  typesafe-systemone  keys=1  routes=0  endpoints=3  tags=cn  [enabled]"
+        );
+        assert_eq!(
+            format_channel_detail(object),
+            vec![
+                "Demo  custom-demo  typesafe-systemone  keys=1  routes=0  endpoints=3  tags=cn  [enabled]".to_string(),
+                "endpoints:".to_string(),
+                "  openai-embeddings  baseUrl=https://embed.example.com  path=/v1/embeddings".to_string(),
+                "  jina-rerank  path=/v2/rerank".to_string(),
+                "  seedance-video".to_string(),
+            ]
+        );
+        assert_eq!(
+            format_channel_detail(base.as_object().unwrap()),
+            vec!["Demo  custom-demo  typesafe-systemone  keys=1  routes=0  [enabled]".to_string()]
+        );
     }
 
     #[test]
