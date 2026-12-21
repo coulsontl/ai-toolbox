@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::SocketAddr;
 use crate::host::Emitter;
 
 use crate::coding::open_code::models_api::{
@@ -13,7 +14,7 @@ use crate::coding::open_code::models_api::{
 };
 use crate::coding::proxy_gateway::cli_proxy::agent as agent_proxy;
 use crate::coding::proxy_gateway::paths::ProxyGatewayPaths;
-use crate::coding::proxy_gateway::ProxyGatewayState;
+use crate::coding::proxy_gateway::{self_loop, ProxyGatewayState};
 use crate::plugins::agent_rt::store::{
     AgentModelDto, AgentModelRecord, AgentProviderDto, AgentProviderInput, AgentProviderRecord,
 };
@@ -210,15 +211,29 @@ fn emit_config_changed(app: &crate::host::AppHandle) {
 /// Whether `base_url` points at this app's plugin route
 /// (`/plugin/<provider_id>/...`). Such providers only exist inside the gateway
 /// bridge, so a direct projection would point the CLI at nothing.
-fn base_url_targets_plugin_route(base_url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
-        return false;
-    };
-    let Some(segments) = url.path_segments() else {
-        return false;
-    };
-    let mut segments = segments.filter(|segment| !segment.is_empty());
-    segments.next() == Some("plugin") && segments.next().is_some()
+fn base_url_targets_plugin_route(base_url: &str, gateway_addrs: &[SocketAddr]) -> bool {
+    if gateway_addrs.is_empty() {
+        return self_loop::is_loopback_plugin_route_url(base_url);
+    }
+    self_loop::extract_local_gateway_plugin_provider_id(base_url, gateway_addrs).is_some()
+}
+
+fn agent_gateway_addrs(
+    manager: &PluginManagerState,
+    gateway_state: &ProxyGatewayState,
+) -> Vec<SocketAddr> {
+    let active_status = gateway_state
+        .manager
+        .lock()
+        .ok()
+        .map(|manager| manager.status());
+    let configured =
+        crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state(manager.db())
+            .ok();
+    self_loop::gateway_addrs_from_status_and_settings(
+        active_status.as_ref(),
+        configured.as_ref(),
+    )
 }
 
 /// Map `provider.api_format` onto the wire protocol the agent's config writes.
@@ -245,16 +260,23 @@ fn api_format_matches_gateway_protocol(api_format: &str, protocol: &str) -> bool
 pub(crate) fn agent_provider_needs_gateway(
     agent: &AgentManifest,
     provider: &AgentProviderRecord,
+    gateway_addrs: &[SocketAddr],
 ) -> bool {
     if agent.providers.mode == "gateway_only" {
         return true;
     }
     let meta_has_plugin = provider.meta.as_ref().is_some_and(|meta| {
-        meta.get("pluginProvider").is_some() || meta.get("plugin_provider").is_some()
+        ["pluginProvider", "plugin_provider"].iter().any(|key| {
+            meta.get(*key)
+                .is_some_and(|value| !value.is_null())
+        })
     });
     if meta_has_plugin
-        || provider.plugin_provider_id.is_some()
-        || base_url_targets_plugin_route(&provider.base_url)
+        || provider
+            .plugin_provider_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        || base_url_targets_plugin_route(&provider.base_url, gateway_addrs)
     {
         return true;
     }
@@ -338,9 +360,10 @@ fn engage_provider(
     use_gateway: bool,
     gateway_origin: Option<&str>,
     model: &str,
+    gateway_addrs: &[SocketAddr],
 ) -> Result<agent_proxy::AgentTakeoverStatus, String> {
     let models = if use_gateway {
-        store::gateway_provider_models_json(manager.db(), provider, Some(manager))?
+        store::gateway_provider_models_json(manager.db(), provider, Some(manager), gateway_addrs)?
     } else {
         provider_models_json(provider)
     };
@@ -531,6 +554,7 @@ pub(crate) fn save_agent_provider_internal(
 ) -> Result<AgentProviderSaveResult, String> {
     let agent = find_agent(manager, agent_id)?;
     let scope = agent.provider_scope();
+    let gateway_addrs = agent_gateway_addrs(manager, gateway_state);
     let Some(provider_id) = provider_id else {
         let record = store::create_agent_provider_in_scope(manager.db(), &scope, input)?;
         return Ok(AgentProviderSaveResult {
@@ -552,7 +576,7 @@ pub(crate) fn save_agent_provider_internal(
         meta: input.meta.clone().or_else(|| existing.meta.clone()),
         ..AgentProviderRecord::default()
     };
-    let next_needs_gateway = agent_provider_needs_gateway(&agent, &predicted);
+    let next_needs_gateway = agent_provider_needs_gateway(&agent, &predicted, &gateway_addrs);
     let (running, origin) = gateway_origin(gateway_state)?;
     let status = existing.is_applied.then(|| {
         agent_proxy::agent_status(
@@ -649,6 +673,7 @@ pub(crate) fn save_agent_provider_internal(
                     !was_direct,
                     origin.as_deref(),
                     &old_model,
+                    &gateway_addrs,
                 );
                 return Err(error);
             }
@@ -661,6 +686,7 @@ pub(crate) fn save_agent_provider_internal(
         use_gateway,
         origin.as_deref(),
         &new_model,
+        &gateway_addrs,
     ) {
         Ok(status) => status,
         Err(error) => {
@@ -996,7 +1022,8 @@ pub(crate) fn apply_agent_provider_internal_with_mode(
     if provider.is_disabled {
         return Err("This provider is disabled".to_string());
     }
-    let needs_gateway = agent_provider_needs_gateway(agent, &provider);
+    let gateway_addrs = agent_gateway_addrs(manager, gateway_state);
+    let needs_gateway = agent_provider_needs_gateway(agent, &provider, &gateway_addrs);
     if use_gateway == Some(false) && needs_gateway {
         return Err(
             "This provider must be applied through the proxy gateway (plugin-backed or requires protocol conversion); start the gateway and apply it there"
@@ -1028,6 +1055,7 @@ pub(crate) fn apply_agent_provider_internal_with_mode(
         should_use_gateway,
         origin.as_deref(),
         &model,
+        &gateway_addrs,
     )?;
     status.gateway_running = running;
     store::set_applied_agent_provider_in_scope(manager.db(), &scope, Some(provider_id))?;
@@ -1089,6 +1117,7 @@ pub fn plugins_cli_preview_config(
 ) -> Result<Vec<agent_proxy::AgentConfigPreview>, String> {
     let agent = find_agent(&manager, &agent_id)?;
     require_cli_tab_agent(&agent)?;
+    let gateway_addrs = agent_gateway_addrs(&manager, &gateway_state);
     let mut use_gateway = false;
     let applied_input = match store::applied_agent_provider_in_scope(
         manager.db(),
@@ -1101,7 +1130,9 @@ pub fn plugins_cli_preview_config(
                 &gateway_paths(&manager),
                 agent.takeover_scope(),
             )
-            .unwrap_or_else(|| agent_provider_needs_gateway(&agent, &provider));
+            .unwrap_or_else(|| {
+                agent_provider_needs_gateway(&agent, &provider, &gateway_addrs)
+            });
             let model = if provider.default_model.trim().is_empty() {
                 provider
                     .models
@@ -1117,6 +1148,7 @@ pub fn plugins_cli_preview_config(
                     manager.db(),
                     &provider,
                     Some(manager.inner()),
+                    &gateway_addrs,
                 )?
             } else {
                 provider_models_json(&provider)
@@ -1730,43 +1762,88 @@ mod tests {
         let db = SqliteDbState::in_memory_for_test().unwrap();
         let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
         let antigravity = find_agent(&manager, "antigravity_app").unwrap();
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
         assert_eq!(antigravity.providers.mode, "single_active");
         assert_eq!(antigravity.gateway.protocol, "chat");
 
         // Only the package's own protocol can be written directly.
         assert!(!agent_provider_needs_gateway(
             &antigravity,
-            &provider_record("https://api.example.com/v1", "openai_chat")
+            &provider_record("https://api.example.com/v1", "openai_chat"),
+            &addrs,
         ));
         for format in ["openai_responses", "anthropic", "gemini"] {
             assert!(
                 agent_provider_needs_gateway(
                     &antigravity,
-                    &provider_record("https://api.example.com", format)
+                    &provider_record("https://api.example.com", format),
+                    &addrs,
                 ),
                 "{format} requires protocol conversion"
             );
         }
 
         // Plugin-backed providers only exist inside the gateway bridge, both
-        // through the metadata marker and through the `/plugin/` endpoint.
+        // through the metadata marker and through a local `/plugin/` endpoint.
         let plugin_meta = AgentProviderRecord {
             meta: Some(serde_json::json!({
                 "pluginProvider": { "providerId": "p", "pluginSpec": "demo" }
             })),
             ..provider_record("https://api.example.com/v1", "openai_chat")
         };
-        assert!(agent_provider_needs_gateway(&antigravity, &plugin_meta));
+        assert!(agent_provider_needs_gateway(&antigravity, &plugin_meta, &addrs));
         let plugin_meta_snake = AgentProviderRecord {
             meta: Some(serde_json::json!({
                 "plugin_provider": { "provider_id": "p", "plugin_spec": "demo" }
             })),
             ..provider_record("https://api.example.com/v1", "openai_chat")
         };
-        assert!(agent_provider_needs_gateway(&antigravity, &plugin_meta_snake));
         assert!(agent_provider_needs_gateway(
             &antigravity,
-            &provider_record("http://127.0.0.1:3425/plugin/demo/v1", "openai_chat")
+            &plugin_meta_snake,
+            &addrs
+        ));
+        assert!(agent_provider_needs_gateway(
+            &antigravity,
+            &provider_record("http://127.0.0.1:37123/plugin/demo/v1", "openai_chat"),
+            &addrs,
+        ));
+
+        // Remote `/plugin/` URLs are never this gateway's plugin route.
+        for remote in [
+            "http://192.0.2.10:37123/plugin/model-router",
+            "http://192.0.2.10:37123/plugin/demo/v1",
+        ] {
+            let remote_record = provider_record(remote, "openai_chat");
+            assert!(
+                !agent_provider_needs_gateway(&antigravity, &remote_record, &addrs),
+                "{remote} must not be treated as a local plugin route"
+            );
+            assert!(
+                !agent_provider_needs_gateway(&antigravity, &remote_record, &[]),
+                "{remote} must not match the loopback fallback either"
+            );
+        }
+        // Same host on a different port is not this gateway while the real
+        // addresses are known.
+        assert!(!agent_provider_needs_gateway(
+            &antigravity,
+            &provider_record("http://127.0.0.1:47123/plugin/model-router", "openai_chat"),
+            &addrs,
+        ));
+        // Without known gateway addresses only loopback routes are assumed.
+        assert!(agent_provider_needs_gateway(
+            &antigravity,
+            &provider_record("http://127.0.0.1:3425/plugin/demo/v1", "openai_chat"),
+            &[],
+        ));
+        assert!(base_url_targets_plugin_route(
+            "http://127.0.0.1:37123/plugin/model-router",
+            &addrs
+        ));
+        assert!(!base_url_targets_plugin_route(
+            "http://192.0.2.10:37123/plugin/model-router",
+            &addrs
         ));
 
         // `gateway_only` packages always route through the gateway.
@@ -1776,7 +1853,8 @@ mod tests {
         gateway_only.providers.mode = "gateway_only".to_string();
         assert!(agent_provider_needs_gateway(
             &gateway_only,
-            &provider_record("https://api.example.com/v1", "openai_chat")
+            &provider_record("https://api.example.com/v1", "openai_chat"),
+            &addrs,
         ));
     }
 

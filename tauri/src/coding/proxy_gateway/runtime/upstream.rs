@@ -109,7 +109,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::host::Emitter;
@@ -1480,11 +1480,13 @@ async fn route_agent_models_request(
             "no agent package declares this id",
         );
     };
+    let gateway_addrs = gateway_addrs_for_context(context);
     let catalog = match agent_model_catalog(
         db,
         &agent.provider_scope(),
         agent.ui.supports_failover,
         Some(manager),
+        &gateway_addrs,
     ) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -1580,6 +1582,7 @@ fn agent_model_catalog(
     scope: &str,
     supports_failover: bool,
     plugin_manager: Option<&crate::plugins::PluginManagerState>,
+    gateway_addrs: &[SocketAddr],
 ) -> Result<AgentModelCatalog, String> {
     use crate::plugins::agent_rt::store::{
         list_agent_providers_in_scope, AgentModelRecord, AgentProviderRecord,
@@ -1612,7 +1615,7 @@ fn agent_model_catalog(
     let mut seen = std::collections::BTreeSet::new();
     let mut models = Vec::new();
     for provider in &effective {
-        if agent_provider_is_model_router(provider) {
+        if crate::plugins::agent_rt::store::agent_provider_is_model_router(provider, gateway_addrs) {
             let live = match live_router_models.as_ref() {
                 Some(live) => live,
                 None => {
@@ -1666,17 +1669,6 @@ fn agent_model_catalog(
     })
 }
 
-/// Whether an agent provider row points at the built-in model router.
-fn agent_provider_is_model_router(
-    provider: &crate::plugins::agent_rt::store::AgentProviderRecord,
-) -> bool {
-    provider
-        .plugin_provider_id
-        .as_deref()
-        .is_some_and(|provider_id| is_model_router_provider(provider_id, None))
-        || base_url_targets_model_router(&provider.base_url)
-}
-
 /// `GET/HEAD /openai/v1/models` answered from the gateway's own provider
 /// declarations when the first candidate is plugin-backed. The request would
 /// otherwise enter the inference/forwarding pipeline and fail with an error or
@@ -1709,10 +1701,11 @@ async fn route_local_openai_models(
     // have changed long after the takeover record was written. The router may
     // sit anywhere in the failover chain, and its chain can serve the request,
     // so it owns the catalog regardless of its position.
+    let gateway_addrs = gateway_addrs_for_context(context);
     if candidates
         .providers
         .iter()
-        .any(is_model_router_upstream_provider)
+        .any(|provider| is_model_router_upstream_provider(provider, &gateway_addrs))
     {
         let mut response = match model_router::list_enabled_model_infos_with_manager(
             db,
@@ -2475,7 +2468,10 @@ async fn route_to_target_is_safe(
     context: &GatewayRuntimeContext,
 ) -> bool {
     match context.load_candidate_providers(db, route.cli_key).await {
-        Ok(candidates) => route_to_candidates_are_safe(db, target, candidates).await,
+        Ok(candidates) => {
+            let gateway_addrs = gateway_addrs_for_context(context);
+            route_to_candidates_are_safe(db, target, candidates, &gateway_addrs).await
+        }
         Err(_) => false,
     }
 }
@@ -2484,6 +2480,7 @@ async fn route_to_candidates_are_safe(
     db: &SqliteDbState,
     target: &str,
     candidates: ProviderCandidates,
+    gateway_addrs: &[SocketAddr],
 ) -> bool {
     if candidates.providers.is_empty() {
         return false;
@@ -2491,14 +2488,15 @@ async fn route_to_candidates_are_safe(
     let (router_providers, providers): (Vec<_>, Vec<_>) = candidates
         .providers
         .into_iter()
-        .partition(is_model_router_upstream_provider);
+        .partition(|provider| is_model_router_upstream_provider(provider, gateway_addrs));
     // A model router forwards to its own channels, so each enabled target of
     // the route for `target` must be provably unmasked. The backing provider
     // rows live among the non-router candidates (their CLI ids may be
     // `plugin-<channel id>`); an unknown route (or one without enabled
     // targets) cannot be proven safe.
     let router_is_safe =
-        router_providers.is_empty() || model_router_targets_are_safe(db, target, &providers).await;
+        router_providers.is_empty()
+            || model_router_targets_are_safe(db, target, &providers, gateway_addrs).await;
     if !router_is_safe {
         return false;
     }
@@ -2543,6 +2541,7 @@ async fn model_router_targets_are_safe(
     db: &SqliteDbState,
     target: &str,
     candidates: &[UpstreamProvider],
+    gateway_addrs: &[SocketAddr],
 ) -> bool {
     let Ok(Some(route)) = model_router::get_model_route_by_model_id(db, target) else {
         return false;
@@ -2559,7 +2558,7 @@ async fn model_router_targets_are_safe(
         return false;
     }
     for channel_target in enabled_targets {
-        if !model_router_target_channel_is_safe(db, channel_target, candidates) {
+        if !model_router_target_channel_is_safe(db, channel_target, candidates, gateway_addrs) {
             return false;
         }
     }
@@ -2570,6 +2569,7 @@ fn model_router_target_channel_is_safe(
     db: &SqliteDbState,
     target: &ModelRouteTarget,
     candidates: &[UpstreamProvider],
+    gateway_addrs: &[SocketAddr],
 ) -> bool {
     if custom_channels::is_custom_provider(&target.provider_id, Some(&target.plugin_spec)) {
         match custom_channels::get_custom_channel_record(db, &target.provider_id) {
@@ -2579,7 +2579,7 @@ fn model_router_target_channel_is_safe(
     }
     candidates
         .iter()
-        .find(|provider| provider_backs_model_route_target(provider, target))
+        .find(|provider| provider_backs_model_route_target(provider, target, gateway_addrs))
         .is_some_and(|provider| provider.meta.skip_privacy)
 }
 
@@ -2590,8 +2590,9 @@ fn model_router_target_channel_is_safe(
 fn provider_backs_model_route_target(
     provider: &UpstreamProvider,
     target: &ModelRouteTarget,
+    gateway_addrs: &[SocketAddr],
 ) -> bool {
-    if is_model_router_upstream_provider(provider) {
+    if is_model_router_upstream_provider(provider, gateway_addrs) {
         return false;
     }
     provider.id == target.provider_id
@@ -4984,25 +4985,31 @@ async fn finish_plugin_inference_response(
     response
 }
 
+/// Current gateway listening addresses for URL classification. The live
+/// listener comes first, merged with the configured ports.
+fn gateway_addrs_for_context(context: &GatewayRuntimeContext) -> Vec<SocketAddr> {
+    super::super::self_loop::gateway_addrs_with_active(
+        context.listen_addr(),
+        Some(&context.settings_snapshot()),
+    )
+}
+
 /// Whether an upstream provider entry is the built-in model router. Takeover
 /// records carry `meta.pluginProvider`; custom records may only carry the
-/// direct-route base URL.
-fn is_model_router_upstream_provider(provider: &UpstreamProvider) -> bool {
+/// direct-route base URL, which must belong to this gateway's own listener.
+fn is_model_router_upstream_provider(
+    provider: &UpstreamProvider,
+    gateway_addrs: &[SocketAddr],
+) -> bool {
     if provider.plugin_provider.as_ref().is_some_and(|reference| {
         is_model_router_provider(&reference.provider_id, Some(&reference.plugin_spec))
     }) {
         return true;
     }
-    base_url_targets_model_router(&provider.base_url)
-}
-
-fn base_url_targets_model_router(base_url: &str) -> bool {
-    let base_url = base_url.trim().trim_end_matches('/');
-    let Some((_, tail)) = base_url.split_once("/plugin/") else {
-        return false;
-    };
-    let provider_id = tail.split('/').next().unwrap_or_default();
-    is_model_router_provider(provider_id, None)
+    super::super::self_loop::is_local_gateway_model_router_url(
+        &provider.base_url,
+        gateway_addrs,
+    )
 }
 
 fn model_router_health_key(
@@ -8297,6 +8304,7 @@ async fn forward_to_upstream(
             .any(|provider| !provider.meta.declared_models.is_empty());
     let candidate_count = providers.len();
     let mut skipped_by_aux_config: Vec<(String, String, Option<String>)> = Vec::new();
+    let gateway_addrs = gateway_addrs_for_context(context);
 
     'providers: for (candidate_index, provider) in providers.into_iter().enumerate() {
         let current_is_last_candidate = is_last_candidate(candidate_index, candidate_count);
@@ -8305,7 +8313,7 @@ async fn forward_to_upstream(
         // plugin host could never resolve. It joins the same request-wide retry
         // budget as every other candidate, and a router-level failure that is
         // retryable may still degrade to the next outer CLI candidate.
-        if is_model_router_upstream_provider(&provider) {
+        if is_model_router_upstream_provider(&provider, &gateway_addrs) {
             if retry_state.attempt_count > 0
                 && retry_state.retry_count >= app_config.max_retry_count
             {
@@ -9332,19 +9340,7 @@ async fn send_upstream_request(
     // route so they dispatch in-process to the Bun host instead of looping
     // back over HTTP.
     if provider.plugin_provider.is_none() {
-        let mut gateway_addrs = Vec::new();
-        if let Some(listen_addr) = context.listen_addr() {
-            gateway_addrs.push(listen_addr);
-        }
-        let settings_snapshot = context.settings_snapshot();
-        for addr in super::super::self_loop::gateway_addrs_from_status_and_settings(
-            None,
-            Some(&settings_snapshot),
-        ) {
-            if !gateway_addrs.contains(&addr) {
-                gateway_addrs.push(addr);
-            }
-        }
+        let gateway_addrs = gateway_addrs_for_context(context);
         if let Some(provider_id) = super::super::self_loop::extract_local_gateway_plugin_provider_id(
             &provider.base_url,
             &gateway_addrs,
@@ -38596,7 +38592,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         insert_agent_test_route(&db, "shared");
         insert_agent_test_route(&db, "live");
 
-        let catalog = agent_model_catalog(&db, "agent:demo", true, None).expect("agent catalog");
+        let catalog = agent_model_catalog(&db, "agent:demo", true, None, &[])
+            .expect("agent catalog");
         let ids: Vec<&str> = catalog
             .models
             .iter()
@@ -38627,7 +38624,8 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
         insert_agent_test_route(&db, "live");
 
-        let catalog = agent_model_catalog(&db, "agent:demo", false, None).expect("agent catalog");
+        let catalog = agent_model_catalog(&db, "agent:demo", false, None, &[])
+            .expect("agent catalog");
         let ids: Vec<&str> = catalog
             .models
             .iter()
@@ -38635,6 +38633,219 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .collect();
         assert_eq!(ids, vec!["direct"]);
         assert_eq!(catalog.default_model.as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn agent_model_catalog_only_treats_local_gateway_urls_as_model_router() {
+        use crate::plugins::agent_rt::store::{
+            create_agent_provider_in_scope, set_applied_agent_provider_in_scope, AgentModelDto,
+            AgentProviderInput,
+        };
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_agent_test_route(&db, "live");
+        let create = |name: &str, base_url: &str, model: &str| {
+            create_agent_provider_in_scope(
+                &db,
+                "agent:demo",
+                &AgentProviderInput {
+                    name: name.to_string(),
+                    base_url: base_url.to_string(),
+                    api_key: "k".to_string(),
+                    api_format: "openai_chat".to_string(),
+                    default_model: model.to_string(),
+                    models: vec![AgentModelDto {
+                        id: model.to_string(),
+                        ..AgentModelDto::default()
+                    }],
+                    notes: None,
+                    meta: None,
+                },
+            )
+            .unwrap()
+        };
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        fn model_ids(catalog: &AgentModelCatalog) -> Vec<&str> {
+            catalog
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>()
+        }
+
+        // A remote host on the same port is not this gateway's router.
+        let remote = create(
+            "Remote",
+            "http://192.0.2.10:37123/plugin/model-router/v1",
+            "remote-model",
+        );
+        set_applied_agent_provider_in_scope(&db, "agent:demo", Some(&remote.id)).unwrap();
+        let catalog = agent_model_catalog(&db, "agent:demo", false, None, &addrs).unwrap();
+        assert_eq!(model_ids(&catalog), vec!["remote-model"]);
+
+        // Same host on a different port is not this gateway either.
+        let other_port = create(
+            "Other port",
+            "http://127.0.0.1:47123/plugin/model-router/v1",
+            "other-port-model",
+        );
+        set_applied_agent_provider_in_scope(&db, "agent:demo", Some(&other_port.id)).unwrap();
+        let catalog = agent_model_catalog(&db, "agent:demo", false, None, &addrs).unwrap();
+        assert_eq!(model_ids(&catalog), vec!["other-port-model"]);
+
+        // The local gateway's own router route uses its live routes.
+        let local = create(
+            "Local",
+            "http://127.0.0.1:37123/plugin/model-router/v1",
+            "stale",
+        );
+        set_applied_agent_provider_in_scope(&db, "agent:demo", Some(&local.id)).unwrap();
+        let catalog = agent_model_catalog(&db, "agent:demo", false, None, &addrs).unwrap();
+        assert_eq!(model_ids(&catalog), vec!["live"]);
+
+        // A recorded plugin_provider_id wins even when the base URL port no
+        // longer matches the current gateway port.
+        insert_agent_test_provider(
+            &db,
+            "agent:demo",
+            "model-router",
+            "http://127.0.0.1:47123/plugin/model-router/v1",
+            &["stale-linked"],
+            true,
+        );
+        let catalog = agent_model_catalog(&db, "agent:demo", false, None, &addrs).unwrap();
+        assert_eq!(model_ids(&catalog), vec!["live"]);
+    }
+
+    #[test]
+    fn model_router_upstream_provider_matches_only_local_gateway_addresses() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let provider = |base_url: &str, plugin_provider: Option<PluginProviderRef>| {
+            let mut provider = provider_for_cli(GatewayCliKey::Codex);
+            provider.base_url = base_url.to_string();
+            provider.plugin_provider = plugin_provider;
+            provider
+        };
+        let router_ref = || PluginProviderRef {
+            plugin_spec: String::new(),
+            provider_id: "model-router".to_string(),
+            account_key: None,
+            account_strategy: PluginAccountStrategy::AutoRotate,
+        };
+
+        assert!(is_model_router_upstream_provider(
+            &provider("http://127.0.0.1:37123/plugin/model-router", None),
+            &addrs
+        ));
+        assert!(!is_model_router_upstream_provider(
+            &provider("http://192.0.2.10:37123/plugin/model-router", None),
+            &addrs
+        ));
+        assert!(!is_model_router_upstream_provider(
+            &provider("http://127.0.0.1:47123/plugin/model-router", None),
+            &addrs
+        ));
+        assert!(!is_model_router_upstream_provider(
+            &provider("http://192.0.2.10:37123/plugin/demo/v1", None),
+            &addrs
+        ));
+        assert!(is_model_router_upstream_provider(
+            &provider(
+                "http://127.0.0.1:47123/plugin/model-router/v1",
+                Some(router_ref())
+            ),
+            &addrs
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_openai_models_ignores_remote_model_router_urls() {
+        use crate::db::helpers::db_create;
+        use crate::db::schema::{Cli, DbTable};
+
+        let insert_codex_provider = |db: &SqliteDbState, id: &str, base_url: &str| {
+            let config = format!(
+                "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"{base_url}\"\nwire_api = \"chat\"\n"
+            );
+            db.with_conn(|conn| {
+                db_create(
+                    conn,
+                    DbTable::CliProvider(Cli::Codex),
+                    &json!({
+                        "name": id,
+                        "category": "custom",
+                        "settings_config": json!({
+                            "auth": {"OPENAI_API_KEY": "key"},
+                            "config": config,
+                            "modelCatalog": {"models": [{"model": "normal-model"}]},
+                        })
+                        .to_string(),
+                        "extra_settings_config": "{}",
+                        "is_applied": false,
+                        "is_disabled": false,
+                        "sort_index": 0,
+                        "meta": {"apiFormat": "openai_chat"},
+                    }),
+                )
+            })
+            .expect("insert codex provider");
+        };
+        let settings = ProxyGatewaySettings {
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: 37123,
+            ..gateway_test_settings()
+        };
+        let request = request_with_method("GET", "/openai/v1/models");
+        let route = gateway_route(GatewayCliKey::Codex, "/v1/models");
+
+        // Remote host on the same port: treated as a normal upstream.
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_codex_provider(&db, "remote-router", "http://192.0.2.10:37123/plugin/model-router");
+        let context = GatewayRuntimeContext::new(settings.clone(), Some(db.clone()), None);
+        let candidates = context
+            .load_candidate_providers(&db, GatewayCliKey::Codex)
+            .await
+            .expect("candidates load");
+        assert!(candidates.providers[0].plugin_provider.is_none());
+        assert!(route_local_openai_models(
+            &request,
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await
+        .is_none());
+
+        // Same host on a different port: also a normal upstream.
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_codex_provider(&db, "other-port", "http://127.0.0.1:47123/plugin/model-router");
+        let context = GatewayRuntimeContext::new(settings.clone(), Some(db.clone()), None);
+        assert!(route_local_openai_models(
+            &request,
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await
+        .is_none());
+
+        // The local gateway's own model-router route answers with its live
+        // catalog instead of forwarding.
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        insert_agent_test_route(&db, "routed-model");
+        insert_codex_provider(&db, "local-router", "http://127.0.0.1:37123/plugin/model-router");
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), None);
+        let response = route_local_openai_models(
+            &request,
+            &context,
+            &route,
+            &GatewayRequestOptions::default(),
+        )
+        .await
+        .expect("local model router catalog");
+        assert_eq!(response.status_code, 200);
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("routed-model"), "{body}");
     }
 
     #[tokio::test]
@@ -40308,6 +40519,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 &db,
                 "target-model",
                 route_to_candidates(None, vec![skip_a.clone(), skip_b.clone()]),
+                &[],
             )
             .await
         );
@@ -40319,6 +40531,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 &db,
                 "target-model",
                 route_to_candidates(None, vec![skip_a, masked_b]),
+                &[],
             )
             .await
         );
@@ -40327,6 +40540,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 &db,
                 "target-model",
                 route_to_candidates(None, Vec::new()),
+                &[],
             )
             .await
         );
@@ -40350,6 +40564,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     Some(selection.clone()),
                     vec![site_a.clone(), site_b.clone()],
                 ),
+                &[],
             )
             .await
         );
@@ -40363,6 +40578,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     Some(selection.clone()),
                     vec![site_a.clone(), site_b.clone()],
                 ),
+                &[],
             )
             .await
         );
@@ -40375,6 +40591,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 &db,
                 "site-a.gpt-5.6-terra",
                 route_to_candidates(Some(selection), vec![masked_site]),
+                &[],
             )
             .await
         );
@@ -40453,6 +40670,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 &db,
                 "target-model",
                 route_to_candidates(None, vec![model_router_candidate()]),
+                &[],
             )
             .await
         );
@@ -40491,6 +40709,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     None,
                     vec![model_router_candidate(), first_target, second_target],
                 ),
+                &[],
             )
             .await
         );
@@ -40514,6 +40733,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     None,
                     vec![model_router_candidate(), first_target, second_target],
                 ),
+                &[],
             )
             .await
         );
@@ -40532,6 +40752,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 &db,
                 "target-model",
                 route_to_candidates(None, vec![model_router_candidate()]),
+                &[],
             )
             .await
         );

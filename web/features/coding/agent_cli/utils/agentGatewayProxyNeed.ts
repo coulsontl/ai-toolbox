@@ -1,7 +1,7 @@
 import {
   isPluginRoutedProvider,
   normalizeGatewayApiFormat,
-} from '../../shared/gateway/providerProtocol';
+} from '../../shared/gateway/providerProtocol.ts';
 import type {
   AgentProvider,
   AgentProviderMode,

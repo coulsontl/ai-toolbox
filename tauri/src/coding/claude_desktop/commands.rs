@@ -8,7 +8,7 @@ use super::constants::{COMMON_CONFIG_ID, OFFICIAL_PROVIDER_ID};
 use super::types::*;
 use crate::coding::db_id::db_new_id;
 use crate::coding::proxy_gateway::{
-    cli_proxy, paths::ProxyGatewayPaths, provider_protocol, settings as gateway_settings,
+    cli_proxy, paths::ProxyGatewayPaths, provider_protocol, self_loop, settings as gateway_settings,
     types::GatewayCliKey,
 };
 use crate::db::helpers::{db_delete, db_get, db_list, db_put};
@@ -356,7 +356,7 @@ pub async fn toggle_claude_desktop_provider_disabled(
     // taking the CLI over — that leaves a profile that looks applied but cannot
     // serve.
     if is_applied {
-        ensure_claude_desktop_provider_native_for_direct(&db, &provider_id)?;
+        ensure_claude_desktop_provider_native_for_direct(&db, Some(&app), &provider_id)?;
         apply_config_internal(&db, &app, &provider_id, false).await?;
     }
 
@@ -487,18 +487,21 @@ pub async fn select_claude_desktop_provider(
 /// apply path below would silently write a gateway profile while leaving the
 /// gateway un-engaged — a provider that looks applied but cannot serve.
 /// Mirrors `ensure_claude_provider_native_for_direct` on the Claude Code side.
-fn ensure_claude_desktop_provider_native_for_direct(
+fn ensure_claude_desktop_provider_native_for_direct<R: crate::host::Runtime>(
     db: &SqliteDbState,
+    app: Option<&crate::host::AppHandle<R>>,
     provider_id: &str,
 ) -> Result<(), String> {
     let Some(provider) = get_provider_from_sqlite(db, provider_id)? else {
         return Ok(());
     };
-    if provider_protocol::provider_needs_gateway_proxy(
+    let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db, app);
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
         GatewayCliKey::ClaudeDesktop,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
+        &gateway_addrs,
     ) {
         return Err(
             "该渠道的模型映射需要通过本地网关转发，请使用「应用并代理」或先开启网关接管"
@@ -516,7 +519,7 @@ pub async fn apply_claude_desktop_provider(
     provider_id: String,
 ) -> Result<(), String> {
     let db = state.db();
-    ensure_claude_desktop_provider_native_for_direct(&db, &provider_id)?;
+    ensure_claude_desktop_provider_native_for_direct(&db, Some(&app), &provider_id)?;
     apply_config_internal(&db, &app, &provider_id, false).await
 }
 

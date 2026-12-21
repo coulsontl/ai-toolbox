@@ -1241,6 +1241,7 @@ impl GatewayRuntimeContext {
             cli_key,
             Some(&settings),
             selection.as_ref(),
+            self.listen_addr(),
         )
         .await?;
         if let Ok(mut cache) = self.provider_cache.lock() {
@@ -1296,6 +1297,7 @@ impl GatewayRuntimeContext {
             cli_key,
             Some(&settings),
             supports_failover,
+            self.listen_addr(),
         )
         .await?;
         Ok(ProviderCandidates {
@@ -1402,7 +1404,7 @@ async fn handle_connection(
 
 /// Read the peer address of one gateway connection.
 ///
-/// IPv4-mapped IPv6 (`::ffff:192.168.31.3`) is unwrapped so every later check
+/// IPv4-mapped IPv6 (`::ffff:192.0.2.10`) is unwrapped so every later check
 /// sees the IPv4 form the user configured.
 fn peer_ip_addr(stream: &TokioTcpStream) -> Option<IpAddr> {
     stream

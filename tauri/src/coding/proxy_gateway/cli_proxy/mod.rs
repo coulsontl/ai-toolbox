@@ -1973,7 +1973,7 @@ async fn proxy_details_for_manifest(
         aggregate_slug_table: aggregate.slug_table,
         cross_site_failover: aggregate.cross_site_failover,
     };
-    match load_candidate_providers_with_settings_and_selection(db, cli_key, None, Some(&selection))
+    match load_candidate_providers_with_settings_and_selection(db, cli_key, None, Some(&selection), None)
         .await
     {
         Ok(providers) => {

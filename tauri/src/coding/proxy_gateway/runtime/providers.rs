@@ -26,6 +26,7 @@ use crate::db::SqliteDbState;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -137,7 +138,7 @@ pub(crate) async fn load_candidate_providers_with_settings(
     cli_key: GatewayCliKey,
     settings: Option<&ProxyGatewaySettings>,
 ) -> Result<Vec<UpstreamProvider>, String> {
-    load_candidate_providers_with_settings_and_selection(db, cli_key, settings, None).await
+    load_candidate_providers_with_settings_and_selection(db, cli_key, settings, None, None).await
 }
 
 pub(crate) async fn load_candidate_providers_with_settings_and_selection(
@@ -145,6 +146,7 @@ pub(crate) async fn load_candidate_providers_with_settings_and_selection(
     cli_key: GatewayCliKey,
     settings: Option<&ProxyGatewaySettings>,
     selection: Option<&GatewayProviderSelection>,
+    listen_addr: Option<SocketAddr>,
 ) -> Result<Vec<UpstreamProvider>, String> {
     let table = match cli_key {
         GatewayCliKey::Claude => DbTable::CliProvider(Cli::Claude),
@@ -171,7 +173,7 @@ pub(crate) async fn load_candidate_providers_with_settings_and_selection(
     let mut providers = Vec::new();
     let mut parse_errors = Vec::new();
     for record in records {
-        match provider_from_record(cli_key, record, settings) {
+        match provider_from_record_with_listen_addr(cli_key, record, settings, listen_addr) {
             Ok(Some(provider)) => providers.push(provider),
             Ok(None) => {}
             Err(error) => parse_errors.push(error),
@@ -201,6 +203,7 @@ pub(crate) async fn load_agent_candidate_providers(
     cli_key: GatewayCliKey,
     settings: Option<&ProxyGatewaySettings>,
     supports_failover: bool,
+    listen_addr: Option<SocketAddr>,
 ) -> Result<Vec<UpstreamProvider>, String> {
     let table = ScopedTable::new(
         "cli_provider",
@@ -215,7 +218,7 @@ pub(crate) async fn load_agent_candidate_providers(
     let mut parse_errors = Vec::new();
     let mut applied_provider_ids = std::collections::HashSet::new();
     let gateway_addrs =
-        super::super::self_loop::gateway_addrs_from_status_and_settings(None, settings);
+        super::super::self_loop::gateway_addrs_with_active(listen_addr, settings);
     for record in records {
         let record: crate::plugins::agent_rt::store::AgentProviderRecord =
             match serde_json::from_value(record) {
@@ -234,20 +237,56 @@ pub(crate) async fn load_agent_candidate_providers(
         if record.is_applied {
             applied_provider_ids.insert(record.id.clone());
         }
-        let (base_url, is_full_url) = normalize_provider_base_url(record.base_url, false);
-        // A provider added from the plugin center points at this gateway's own
-        // `/plugin/<id>/v1`. Resolve it through the Bun host in-process instead
-        // of sending an HTTP request back into this listener.
-        let plugin_provider = super::super::self_loop::extract_local_gateway_plugin_provider_id(
-            &base_url,
-            &gateway_addrs,
-        )
-        .map(|plugin_provider_id| crate::plugins::gateway_bridge::PluginProviderRef {
-            plugin_spec: String::new(),
-            provider_id: plugin_provider_id,
-            account_key: None,
-            account_strategy: crate::plugins::gateway_bridge::PluginAccountStrategy::AutoRotate,
-        });
+        let (base_url, mut is_full_url) = normalize_provider_base_url(record.base_url, false);
+        // Agent providers may carry the same gateway metadata as native CLI
+        // providers (`customHeaders`, `modelRewrites`, `costMultiplier`, …).
+        // Reuse the one parser so both record shapes cannot drift. The record's
+        // `models[]` is projected into the `settings_config.modelCatalog`
+        // shape so per-model image capability reaches `meta` exactly like a
+        // native provider (the parser reads that shape, not `models[]`).
+        let metadata = provider_meta_from_record(
+            cli_key,
+            &agent_provider_meta_record(record.meta.as_ref(), &record.models),
+            settings,
+        );
+        // A provider added from the plugin center carries its plugin link on
+        // the record itself; trust it even if the gateway port changed later.
+        // Only records without any plugin link fall back to matching this
+        // gateway's own `/plugin/<id>/v1` route in-process.
+        let plugin_provider = record
+            .plugin_provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider_id| !provider_id.is_empty())
+            .map(|plugin_provider_id| crate::plugins::gateway_bridge::PluginProviderRef {
+                plugin_spec: String::new(),
+                provider_id: plugin_provider_id.to_string(),
+                account_key: None,
+                account_strategy:
+                    crate::plugins::gateway_bridge::PluginAccountStrategy::AutoRotate,
+            })
+            .or_else(|| metadata.plugin_provider.clone())
+            .or_else(|| {
+                super::super::self_loop::extract_local_gateway_plugin_provider_id(
+                    &base_url,
+                    &gateway_addrs,
+                )
+                .map(|plugin_provider_id| {
+                    crate::plugins::gateway_bridge::PluginProviderRef {
+                        plugin_spec: String::new(),
+                        provider_id: plugin_provider_id,
+                        account_key: None,
+                        account_strategy:
+                            crate::plugins::gateway_bridge::PluginAccountStrategy::AutoRotate,
+                    }
+                })
+            });
+        if plugin_provider.is_some() {
+            // Plugin endpoints replace the stored URL, so a `##` full-URL
+            // marker must not suppress protocol path appending (matches
+            // `provider_from_record_with_listen_addr` / upstream dispatch).
+            is_full_url = false;
+        }
         let target_protocol =
             AiProtocol::from_api_format(&record.api_format).unwrap_or(AiProtocol::OpenAiChat);
         let default_auth = match target_protocol {
@@ -261,17 +300,6 @@ pub(crate) async fn load_agent_candidate_providers(
             .default_model
             .trim()
             .to_string();
-        // Agent providers may carry the same gateway metadata as native CLI
-        // providers (`customHeaders`, `modelRewrites`, `costMultiplier`, …).
-        // Reuse the one parser so both record shapes cannot drift. The record's
-        // `models[]` is projected into the `settings_config.modelCatalog`
-        // shape so per-model image capability reaches `meta` exactly like a
-        // native provider (the parser reads that shape, not `models[]`).
-        let metadata = provider_meta_from_record(
-            cli_key,
-            &agent_provider_meta_record(record.meta.as_ref(), &record.models),
-            settings,
-        );
         providers.push(UpstreamProvider {
             cli_key,
             id: record.id,
@@ -812,12 +840,20 @@ fn provider_from_record(
     record: Value,
     settings: Option<&ProxyGatewaySettings>,
 ) -> Result<Option<UpstreamProvider>, String> {
+    provider_from_record_with_listen_addr(cli_key, record, settings, None)
+}
+
+fn provider_from_record_with_listen_addr(
+    cli_key: GatewayCliKey,
+    record: Value,
+    settings: Option<&ProxyGatewaySettings>,
+    listen_addr: Option<SocketAddr>,
+) -> Result<Option<UpstreamProvider>, String> {
     let mut provider = provider_from_record_inner(cli_key, record, settings)?;
     if let Some(ref mut upstream) = provider {
         if upstream.plugin_provider.is_none() {
-            let gateway_addrs = super::super::self_loop::gateway_addrs_from_status_and_settings(
-                None, settings,
-            );
+            let gateway_addrs =
+                super::super::self_loop::gateway_addrs_with_active(listen_addr, settings);
             if let Some(provider_id) =
                 super::super::self_loop::extract_local_gateway_plugin_provider_id(
                     &upstream.base_url,
@@ -4093,6 +4129,7 @@ base_url = "https://api.anthropic.com"
             GatewayCliKey::Claude,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -4107,6 +4144,7 @@ base_url = "https://api.anthropic.com"
             GatewayCliKey::Claude,
             None,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -4148,7 +4186,7 @@ base_url = "https://api.anthropic.com"
         store::create_agent_provider(&db, "demo", &input).unwrap();
 
         let candidates =
-            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true)
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true, None)
                 .await
                 .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -4196,7 +4234,7 @@ base_url = "https://api.anthropic.com"
         store::create_agent_provider(&db, "demo", &input).unwrap();
 
         let candidates =
-            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true)
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true, None)
                 .await
                 .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -4239,5 +4277,216 @@ base_url = "https://api.anthropic.com"
                 body("default-model"),
             );
         assert_eq!(unknown_auto["messages"][0]["content"][0]["type"], "image_url");
+    }
+
+    fn gateway_settings_on(port: u16) -> ProxyGatewaySettings {
+        ProxyGatewaySettings {
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: port,
+            ..ProxyGatewaySettings::default()
+        }
+    }
+
+    fn claude_plugin_route_record(base_url: &str) -> Value {
+        serde_json::json!({
+            "id": "plugin-route",
+            "name": "Plugin route",
+            "category": "custom",
+            "settings_config": serde_json::json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": base_url,
+                    "ANTHROPIC_AUTH_TOKEN": "placeholder"
+                }
+            }).to_string(),
+            "is_disabled": false
+        })
+    }
+
+    #[test]
+    fn remote_plugin_urls_are_not_treated_as_local_plugin_routes() {
+        let settings = gateway_settings_on(37123);
+
+        for remote in [
+            "http://192.0.2.10:37123/plugin/model-router",
+            "http://192.0.2.10:37123/plugin/demo/v1",
+            "http://127.0.0.1:47123/plugin/model-router",
+        ] {
+            let result = provider_from_record(
+                GatewayCliKey::Claude,
+                claude_plugin_route_record(remote),
+                Some(&settings),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                result.plugin_provider.is_none(),
+                "{remote} must not be treated as a local plugin route"
+            );
+        }
+
+        let local = provider_from_record(
+            GatewayCliKey::Claude,
+            claude_plugin_route_record("http://127.0.0.1:37123/plugin/model-router"),
+            Some(&settings),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            local
+                .plugin_provider
+                .as_ref()
+                .map(|reference| reference.provider_id.as_str()),
+            Some("model-router")
+        );
+
+        // The live listener address is honored alongside the persisted port.
+        let active = provider_from_record_with_listen_addr(
+            GatewayCliKey::Claude,
+            claude_plugin_route_record("http://127.0.0.1:41234/plugin/demo"),
+            Some(&settings),
+            Some("127.0.0.1:41234".parse().unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            active
+                .plugin_provider
+                .as_ref()
+                .map(|reference| reference.provider_id.as_str()),
+            Some("demo")
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_candidates_prefer_record_plugin_link_over_base_url() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = gateway_settings_on(37123);
+        let input = |name: &str, base_url: &str, meta: Option<Value>| AgentProviderInput {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            api_key: "k".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: "m".to_string(),
+            models: vec![AgentModelDto {
+                id: "m".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta,
+        };
+
+        // Remote `/plugin/model-router` without any plugin link is not local.
+        let remote = store::create_agent_provider_in_scope(
+            &db,
+            "agent:demo",
+            &input(
+                "Remote",
+                "http://192.0.2.10:37123/plugin/model-router/v1",
+                None,
+            ),
+        )
+        .unwrap();
+        store::create_agent_provider_in_scope(
+            &db,
+            "agent:demo",
+            &input("Remote demo", "http://192.0.2.10:37123/plugin/demo/v1", None),
+        )
+        .unwrap();
+        // A plugin-center record keeps its plugin link even when its base URL
+        // port no longer matches the current gateway port.
+        let linked = store::upsert_plugin_provider_in_scope(
+            &db,
+            "agent:demo",
+            "model-router",
+            "Linked router",
+            "http://127.0.0.1:47123/plugin/model-router/v1",
+            vec![crate::plugins::agent_rt::store::AgentModelRecord {
+                id: "m".to_string(),
+                name: "m".to_string(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        // A meta pluginProvider reference is also trusted.
+        let meta_linked = store::create_agent_provider_in_scope(
+            &db,
+            "agent:demo",
+            &input(
+                "Meta linked",
+                "http://192.0.2.10:37123/plugin/demo/v1",
+                Some(serde_json::json!({
+                    "pluginProvider": { "pluginSpec": "demo-plugin", "providerId": "demo" }
+                })),
+            ),
+        )
+        .unwrap();
+        // A plain local `/plugin/<id>` URL is recognized at runtime.
+        let local = store::create_agent_provider_in_scope(
+            &db,
+            "agent:demo",
+            &input(
+                "Local",
+                "http://127.0.0.1:37123/plugin/model-router/v1",
+                None,
+            ),
+        )
+        .unwrap();
+        // A local `/plugin/<id>##` endpoint must not stay a full URL, or the
+        // plugin bridge cannot append protocol paths.
+        let local_full_marker = store::create_agent_provider_in_scope(
+            &db,
+            "agent:demo",
+            &input(
+                "Local raw full url",
+                "http://127.0.0.1:37123/plugin/model-router/v1##",
+                None,
+            ),
+        )
+        .unwrap();
+
+        let candidates = load_agent_candidate_providers(
+            &db,
+            "agent:demo",
+            GatewayCliKey::Claude,
+            Some(&settings),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let by_id = |id: &str| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .unwrap_or_else(|| panic!("missing candidate {id}"))
+        };
+
+        assert!(by_id(&remote.id).plugin_provider.is_none());
+        assert!(by_id(&linked.id).plugin_provider.as_ref().is_some_and(|reference| {
+            reference.provider_id == "model-router"
+        }));
+        assert_eq!(
+            by_id(&meta_linked.id)
+                .plugin_provider
+                .as_ref()
+                .map(|reference| (reference.plugin_spec.as_str(), reference.provider_id.as_str())),
+            Some(("demo-plugin", "demo"))
+        );
+        assert_eq!(
+            by_id(&local.id)
+                .plugin_provider
+                .as_ref()
+                .map(|reference| reference.provider_id.as_str()),
+            Some("model-router")
+        );
+        let local_full_marker_candidate = by_id(&local_full_marker.id);
+        assert!(!local_full_marker_candidate.is_full_url);
+        assert_eq!(
+            local_full_marker_candidate.base_url,
+            "http://127.0.0.1:37123/plugin/model-router/v1"
+        );
+        assert!(local_full_marker_candidate.plugin_provider.is_some());
     }
 }

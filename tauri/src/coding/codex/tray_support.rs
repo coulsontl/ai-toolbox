@@ -3,8 +3,8 @@
 //! Provides standardized API for tray menu integration.
 
 use crate::coding::proxy_gateway::{
-    cli_proxy, paths::ProxyGatewayPaths, provider_protocol, provider_switch, types::GatewayCliKey,
-    ProxyGatewayState,
+    cli_proxy, paths::ProxyGatewayPaths, provider_protocol, provider_switch, self_loop,
+    types::GatewayCliKey, ProxyGatewayState,
 };
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -70,15 +70,18 @@ pub async fn get_codex_tray_data<R: Runtime>(
     let providers = super::commands::list_codex_providers(app.state()).await?;
     let gateway_switch_locked = gateway_provider_switch_locked(app);
     let gateway_running = gateway_running(app);
+    let db_state = app.state::<crate::db::SqliteDbState>();
+    let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db_state.inner(), Some(app));
     let mut items: Vec<TrayProviderItem> = providers
         .into_iter()
         .filter(|provider| provider.id != CODEX_LOCAL_PROVIDER_ID)
         .map(|provider| {
-            let provider_needs_proxy = provider_protocol::provider_needs_gateway_proxy(
+            let provider_needs_proxy = provider_protocol::provider_needs_gateway_proxy_with_addrs(
                 GatewayCliKey::Codex,
                 &provider.category,
                 provider.meta.as_ref(),
                 &provider.settings_config,
+                &gateway_addrs,
             );
             TrayProviderItem {
                 id: provider.id,

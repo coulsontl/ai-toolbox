@@ -11,6 +11,7 @@
 //! `installed` flag that is false until the user installs them from the market.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -954,23 +955,50 @@ pub fn gateway_agent_model_json(
 }
 
 /// Whether an agent provider row points at the built-in model router.
-pub fn agent_provider_is_model_router(provider: &AgentProviderRecord) -> bool {
-    let by_provider_id = provider
+///
+/// The record's own plugin link (`plugin_provider_id` or a `pluginProvider` /
+/// `plugin_provider` metadata reference) is authoritative and works even after
+/// the gateway port changes. Only records without any link fall back to the
+/// base URL, which must belong to this gateway's own listener.
+pub fn agent_provider_is_model_router(
+    provider: &AgentProviderRecord,
+    gateway_addrs: &[SocketAddr],
+) -> bool {
+    if provider
         .plugin_provider_id
         .as_deref()
-        .is_some_and(|provider_id| {
-            crate::plugins::model_router::is_model_router_provider(provider_id, None)
-        });
-    if by_provider_id {
-        return true;
-    }
-    let base_url = provider.base_url.trim().trim_end_matches('/');
-    base_url
-        .split_once("/plugin/")
-        .and_then(|(_, tail)| tail.split('/').next())
+        .map(str::trim)
+        .filter(|provider_id| !provider_id.is_empty())
         .is_some_and(|provider_id| {
             crate::plugins::model_router::is_model_router_provider(provider_id, None)
         })
+    {
+        return true;
+    }
+    if let Some(reference) = provider.meta.as_ref().and_then(|meta| {
+        meta.get("pluginProvider")
+            .or_else(|| meta.get("plugin_provider"))
+    }) {
+        let provider_id = reference
+            .get("providerId")
+            .or_else(|| reference.get("provider_id"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let plugin_spec = reference
+            .get("pluginSpec")
+            .or_else(|| reference.get("plugin_spec"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if provider_id.is_some_and(|provider_id| {
+            crate::plugins::model_router::is_model_router_provider(provider_id, plugin_spec)
+        }) {
+            return true;
+        }
+    }
+    crate::coding::proxy_gateway::self_loop::is_local_gateway_model_router_url(
+        &provider.base_url,
+        gateway_addrs,
+    )
 }
 
 /// Merge live model-router catalog entries with one provider's stored model
@@ -1028,8 +1056,9 @@ pub fn gateway_provider_models_json(
     db: &SqliteDbState,
     provider: &AgentProviderRecord,
     plugin_manager: Option<&crate::plugins::PluginManagerState>,
+    gateway_addrs: &[SocketAddr],
 ) -> Result<Vec<Value>, String> {
-    if !agent_provider_is_model_router(provider) {
+    if !agent_provider_is_model_router(provider, gateway_addrs) {
         return Ok(provider
             .models
             .iter()
@@ -2612,7 +2641,7 @@ mod tests {
         )
         .unwrap();
 
-        let models = gateway_provider_models_json(&db, &provider, None).unwrap();
+        let models = gateway_provider_models_json(&db, &provider, None, &[]).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "gemini-4-neon");
         assert_eq!(models[0]["name"], "Gemini 4 Neon");
@@ -2691,7 +2720,7 @@ mod tests {
             }),
         );
 
-        let models = gateway_provider_models_json(&db, &provider, None).unwrap();
+        let models = gateway_provider_models_json(&db, &provider, None, &[]).unwrap();
         assert_eq!(models.len(), 4);
         let find_model = |id: &str| {
             models
@@ -2719,5 +2748,124 @@ mod tests {
         assert_eq!(snapshot_off["supportsThinking"], false);
         assert_eq!(snapshot_off["efforts"], json!([]));
         assert_eq!(snapshot_off["defaultEffort"], Value::Null);
+    }
+
+    #[test]
+    fn agent_provider_is_model_router_checks_link_and_local_gateway_address() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let record = |plugin_provider_id: Option<&str>,
+                      meta: Option<Value>,
+                      base_url: &str| AgentProviderRecord {
+            plugin_provider_id: plugin_provider_id.map(str::to_string),
+            meta,
+            base_url: base_url.to_string(),
+            ..AgentProviderRecord::default()
+        };
+
+        assert!(agent_provider_is_model_router(
+            &record(
+                Some("model-router"),
+                None,
+                "http://127.0.0.1:47123/plugin/model-router/v1"
+            ),
+            &addrs
+        ));
+        assert!(agent_provider_is_model_router(
+            &record(
+                None,
+                Some(json!({ "pluginProvider": { "providerId": "model-router" } })),
+                "https://api.example.com/v1"
+            ),
+            &addrs
+        ));
+        assert!(agent_provider_is_model_router(
+            &record(
+                None,
+                Some(json!({
+                    "plugin_provider": {
+                        "provider_id": "other",
+                        "plugin_spec": crate::plugins::model_router::MODEL_ROUTER_PLUGIN_SPEC
+                    }
+                })),
+                "https://api.example.com/v1"
+            ),
+            &addrs
+        ));
+        assert!(agent_provider_is_model_router(
+            &record(None, None, "http://127.0.0.1:37123/plugin/model-router/v1"),
+            &addrs
+        ));
+        assert!(!agent_provider_is_model_router(
+            &record(None, None, "http://192.0.2.10:37123/plugin/model-router/v1"),
+            &addrs
+        ));
+        assert!(!agent_provider_is_model_router(
+            &record(None, None, "http://127.0.0.1:47123/plugin/model-router/v1"),
+            &addrs
+        ));
+        assert!(!agent_provider_is_model_router(
+            &record(
+                Some("other-provider"),
+                None,
+                "http://192.0.2.10:37123/plugin/model-router/v1"
+            ),
+            &addrs
+        ));
+    }
+
+    #[test]
+    fn gateway_provider_models_json_ignores_remote_model_router_urls() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        crate::plugins::model_router::upsert_model_route(
+            &db,
+            crate::plugins::model_router::PluginModelRouteUpsertInput {
+                model_id: "live".to_string(),
+                targets: Some(vec![crate::plugins::model_router::ModelRouteTargetInput {
+                    provider_id: "demo-target".to_string(),
+                    target_model: "upstream-model".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let create = |name: &str, base_url: &str| {
+            let mut input = provider_input(name, "openai_chat", "snapshot", &["snapshot"]);
+            input.base_url = base_url.to_string();
+            create_agent_provider(&db, "agent_demo", &input).unwrap()
+        };
+
+        let remote = create("Remote", "http://192.0.2.10:37123/plugin/model-router/v1");
+        let models = gateway_provider_models_json(&db, &remote, None, &addrs).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "snapshot");
+
+        let other_port = create("Other port", "http://127.0.0.1:47123/plugin/model-router/v1");
+        let models = gateway_provider_models_json(&db, &other_port, None, &addrs).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "snapshot");
+
+        let local = create("Local", "http://127.0.0.1:37123/plugin/model-router/v1");
+        let models = gateway_provider_models_json(&db, &local, None, &addrs).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "live");
+
+        let linked = upsert_plugin_provider_in_scope(
+            &db,
+            "agent:agent_demo",
+            "model-router",
+            "Linked",
+            "http://127.0.0.1:47123/plugin/model-router/v1",
+            vec![AgentModelRecord {
+                id: "snapshot".to_string(),
+                name: "snapshot".to_string(),
+                ..AgentModelRecord::default()
+            }],
+        )
+        .unwrap();
+        let models = gateway_provider_models_json(&db, &linked, None, &addrs).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "live");
     }
 }

@@ -1,6 +1,6 @@
 use crate::coding::proxy_gateway::{
-    cli_proxy, paths::ProxyGatewayPaths, provider_protocol, provider_switch, types::GatewayCliKey,
-    ProxyGatewayState,
+    cli_proxy, paths::ProxyGatewayPaths, provider_protocol, provider_switch, self_loop,
+    types::GatewayCliKey, ProxyGatewayState,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
@@ -73,16 +73,19 @@ pub async fn get_grok_tray_data<R: Runtime>(
 ) -> Result<TrayProviderData, String> {
     let gateway_switch_locked = gateway_provider_switch_locked(app);
     let gateway_running = gateway_running(app);
+    let db_state = app.state::<crate::db::SqliteDbState>();
+    let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db_state.inner(), Some(app));
     let mut items = super::commands::list_grok_providers(app.state())
         .await?
         .into_iter()
         .filter(|provider| provider.id != GROK_LOCAL_PROVIDER_ID)
         .map(|provider| {
-            let provider_needs_proxy = provider_protocol::provider_needs_gateway_proxy(
+            let provider_needs_proxy = provider_protocol::provider_needs_gateway_proxy_with_addrs(
                 GatewayCliKey::Grok,
                 &provider.category,
                 provider.meta.as_ref(),
                 &provider.settings_config,
+                &gateway_addrs,
             );
             let is_disabled = provider.is_disabled
                 || (provider_needs_proxy && !gateway_running)

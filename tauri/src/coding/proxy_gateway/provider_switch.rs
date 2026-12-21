@@ -33,7 +33,7 @@ pub async fn apply_or_switch_provider<R: Runtime>(
                 "Restore direct mode before switching Gateway proxy providers".to_string()
             }));
         }
-        if provider_needs_gateway_proxy_for_switch(db, cli_key, provider_id)? {
+        if provider_needs_gateway_proxy_for_switch(db, Some(app), cli_key, provider_id)? {
             crate::app_paths::ensure_no_pending_data_dir_change()?;
             if !gateway_status.running {
                 return Err(
@@ -326,8 +326,9 @@ async fn reengage_cli_with_snapshot(
     }
 }
 
-fn provider_needs_gateway_proxy_for_switch(
+fn provider_needs_gateway_proxy_for_switch<R: Runtime>(
     db: &SqliteDbState,
+    app: Option<&AppHandle<R>>,
     cli_key: GatewayCliKey,
     provider_id: &str,
 ) -> Result<bool, String> {
@@ -346,12 +347,15 @@ fn provider_needs_gateway_proxy_for_switch(
         .or_else(|| record.get("settingsConfig"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("{}");
+    let gateway_addrs =
+        super::self_loop::configured_and_active_gateway_addrs(db, app);
 
-    Ok(provider_protocol::provider_needs_gateway_proxy(
+    Ok(provider_protocol::provider_needs_gateway_proxy_with_addrs(
         cli_key,
         category,
         record.get("meta"),
         settings_config,
+        &gateway_addrs,
     ))
 }
 

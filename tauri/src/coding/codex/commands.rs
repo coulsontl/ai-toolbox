@@ -29,7 +29,7 @@ use crate::coding::prompt_file::{read_prompt_content_file, write_prompt_content_
 use crate::coding::proxy_gateway::aggregate_naming::AggregateSlugEntry;
 use crate::coding::proxy_gateway::{
     cli_proxy, paths::ProxyGatewayPaths, provider_profiles, provider_protocol, provider_switch,
-    types::GatewayCliKey,
+    self_loop, types::GatewayCliKey,
 };
 use crate::coding::runtime_location;
 use crate::coding::skills::commands::resync_all_skills_if_tool_path_changed;
@@ -879,18 +879,21 @@ fn codex_gateway_takeover_active<R: Runtime>(_app: &crate::host::AppHandle<R>) -
     cli_proxy::provider_switch_locked_by_manifest(&paths, GatewayCliKey::Codex)
 }
 
-fn ensure_codex_provider_native_for_direct(
+fn ensure_codex_provider_native_for_direct<R: crate::host::Runtime>(
     db: &SqliteDbState,
+    app: Option<&crate::host::AppHandle<R>>,
     provider_id: &str,
 ) -> Result<(), String> {
     let Some(provider) = get_codex_provider_from_sqlite(db, provider_id)? else {
         return Ok(());
     };
-    if provider_protocol::provider_needs_gateway_proxy(
+    let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db, app);
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
         GatewayCliKey::Codex,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
+        &gateway_addrs,
     ) {
         return Err("该渠道协议不是 Codex 原生协议，请先开启网关后使用“应用并代理”".to_string());
     }
@@ -960,11 +963,14 @@ pub async fn launch_codex_provider_cli(
 
     // A launch is a direct connection: there is no local transformer in the
     // loop, so a provider that needs the gateway cannot be launched this way.
-    if provider_protocol::provider_needs_gateway_proxy(
+    let gateway_addrs =
+        self_loop::configured_and_active_gateway_addrs::<crate::host::DefaultRuntime>(&db, None);
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
         GatewayCliKey::Codex,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
+        &gateway_addrs,
     ) {
         return Err(
             "该渠道协议不是 Codex 原生 Responses，暂不支持直接启动 CLI；请开启网关代理后使用"
@@ -974,7 +980,8 @@ pub async fn launch_codex_provider_cli(
 
     let runtime_location = runtime_location::get_codex_runtime_location_async(&db).await?;
     let resolved_cwd = crate::coding::cli_launch_terminal::resolve_launch_cwd(cwd)?;
-    let catalog_tool_profile = codex_catalog_tool_profile_for_provider(&provider);
+    let catalog_tool_profile =
+        codex_catalog_tool_profile_for_provider(&provider, &gateway_addrs);
 
     super::cli_launch::launch_codex_provider_cli_session(
         &runtime_location,
@@ -5306,16 +5313,20 @@ fn codex_tool_profile_from_preset(meta: Option<&Value>) -> Option<CodexCatalogTo
 /// 3. A direct native Responses provider uses the user's explicit override.
 /// 4. Otherwise it uses the selected preset's declared default.
 /// 5. A custom provider with no declaration keeps the full template.
-fn codex_catalog_tool_profile_for_provider(provider: &CodexProvider) -> CodexCatalogToolProfile {
+fn codex_catalog_tool_profile_for_provider(
+    provider: &CodexProvider,
+    gateway_addrs: &[std::net::SocketAddr],
+) -> CodexCatalogToolProfile {
     if provider.category.eq_ignore_ascii_case("official") || provider.id == CODEX_LOCAL_PROVIDER_ID
     {
         return CodexCatalogToolProfile::Full;
     }
-    if provider_protocol::provider_needs_gateway_proxy(
+    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
         GatewayCliKey::Codex,
         &provider.category,
         provider.meta.as_ref(),
         &provider.settings_config,
+        gateway_addrs,
     ) {
         return CodexCatalogToolProfile::Full;
     }
@@ -5447,10 +5458,15 @@ async fn get_managed_codex_config_for_provider(
     provider: &CodexProvider,
 ) -> Result<String, String> {
     let common_toml = get_codex_common_toml(db).await?;
+    let gateway_addrs =
+        self_loop::configured_and_active_gateway_addrs::<crate::host::DefaultRuntime>(db, None);
     build_managed_codex_config(
         &provider.settings_config,
         common_toml.as_deref(),
-        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(provider)),
+        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
+            provider,
+            &gateway_addrs,
+        )),
     )
 }
 
@@ -5873,6 +5889,8 @@ async fn apply_config_to_file_with_previous_managed_config(
     };
 
     let provider = query_codex_provider_by_id(db, provider_id).await?;
+    let gateway_addrs =
+        self_loop::configured_and_active_gateway_addrs::<crate::host::DefaultRuntime>(db, None);
 
     // Check if provider is disabled
     if provider.is_disabled {
@@ -5898,7 +5916,10 @@ async fn apply_config_to_file_with_previous_managed_config(
     let managed_config = build_managed_codex_config(
         &provider.settings_config,
         common_toml.as_deref(),
-        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(&provider)),
+        codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
+            &provider,
+            &gateway_addrs,
+        )),
     )?;
     let requires_openai_auth_mode = provider_config
         .as_object()
@@ -5925,7 +5946,7 @@ async fn apply_config_to_file_with_previous_managed_config(
         previous_managed_config_toml.as_deref(),
         &final_config,
         Some(&provider_config),
-        codex_catalog_tool_profile_for_provider(&provider),
+        codex_catalog_tool_profile_for_provider(&provider, &gateway_addrs),
         preserve_official_auth,
         // Same predicate the projection used to strip `env_key` from
         // `final_config`; the live file still needs its own clear for a line
@@ -6054,7 +6075,7 @@ pub async fn apply_codex_config(
         );
     }
     let db = state.db();
-    ensure_codex_provider_native_for_direct(&db, &provider_id)?;
+    ensure_codex_provider_native_for_direct(&db, Some(&app), &provider_id)?;
     apply_config_internal(&db, &app, &provider_id, false).await
 }
 
@@ -7244,7 +7265,7 @@ wire_api = "responses"
             Some(json!({ "codexResponsesToolProfile": "safe" })),
         );
         assert_eq!(
-            codex_catalog_tool_profile_for_provider(&safe_provider),
+            codex_catalog_tool_profile_for_provider(&safe_provider, &[]),
             CodexCatalogToolProfile::NativeSafe
         );
 
@@ -7254,7 +7275,7 @@ wire_api = "responses"
             Some(json!({ "codexResponsesToolProfile": "full" })),
         );
         assert_eq!(
-            codex_catalog_tool_profile_for_provider(&full_provider),
+            codex_catalog_tool_profile_for_provider(&full_provider, &[]),
             CodexCatalogToolProfile::Full
         );
     }
@@ -7272,6 +7293,7 @@ wire_api = "responses"
             None,
             codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
                 &safe_provider,
+                &[],
             )),
         )
         .unwrap();
@@ -7291,6 +7313,7 @@ wire_api = "responses"
             None,
             codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
                 &full_provider,
+                &[],
             )),
         )
         .unwrap();
@@ -7314,6 +7337,7 @@ wire_api = "responses"
             Some("[features]\nuntrusted_as_tool_output = true\n"),
             codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
                 &safe_provider,
+                &[],
             )),
         )
         .unwrap();
@@ -7337,6 +7361,7 @@ wire_api = "responses"
             None,
             codex_feature_overrides_for_tool_profile(codex_catalog_tool_profile_for_provider(
                 &safe_provider,
+                &[],
             )),
         )
         .unwrap();
@@ -7388,7 +7413,7 @@ wire_api = "chat"
             Some(json!({ "codexResponsesToolProfile": "safe" })),
         );
         assert_eq!(
-            codex_catalog_tool_profile_for_provider(&gateway_provider),
+            codex_catalog_tool_profile_for_provider(&gateway_provider, &[]),
             CodexCatalogToolProfile::Full
         );
 
@@ -7398,7 +7423,7 @@ wire_api = "chat"
             Some(json!({ "codexResponsesToolProfile": "safe" })),
         );
         assert_eq!(
-            codex_catalog_tool_profile_for_provider(&official_provider),
+            codex_catalog_tool_profile_for_provider(&official_provider, &[]),
             CodexCatalogToolProfile::Full
         );
     }
@@ -7411,7 +7436,7 @@ wire_api = "chat"
             None,
         );
         assert_eq!(
-            codex_catalog_tool_profile_for_provider(&provider),
+            codex_catalog_tool_profile_for_provider(&provider, &[]),
             CodexCatalogToolProfile::Full
         );
     }

@@ -120,31 +120,132 @@ export const isPluginBackedProvider = (
   meta?: Record<string, unknown> | null,
 ): boolean => getPluginProviderRef(meta) !== null;
 
+export interface ExtractPluginProviderIdOptions {
+  /** When provided, an absolute URL must target this gateway port. */
+  gatewayPort?: number | null;
+}
+
+const LOCAL_GATEWAY_HOSTS = new Set([
+  'localhost',
+  '127.0.0.1',
+  '0.0.0.0',
+  '::1',
+  '::',
+  '::ffff:127.0.0.1',
+  '::ffff:0.0.0.0',
+  // WHATWG URL canonicalizes IPv4-mapped IPv6 hosts to these forms.
+  '::ffff:7f00:1',
+  '::ffff:0:0',
+]);
+
+const normalizeUrlHost = (hostname: string): string =>
+  hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .replace(/\.+$/, '');
+
+const isLocalGatewayHost = (hostname: string): boolean => {
+  const normalized = normalizeUrlHost(hostname);
+  if (!normalized) {
+    return false;
+  }
+  return LOCAL_GATEWAY_HOSTS.has(normalized)
+    || normalized.endsWith('.localhost');
+};
+
+const resolveUrlPort = (parsed: URL): number | null => {
+  if (parsed.port) {
+    const explicitPort = Number(parsed.port);
+    return Number.isInteger(explicitPort) ? explicitPort : null;
+  }
+  if (parsed.protocol === 'http:') {
+    return 80;
+  }
+  if (parsed.protocol === 'https:') {
+    return 443;
+  }
+  return null;
+};
+
+const isValidGatewayPort = (value: number | null | undefined): value is number =>
+  typeof value === 'number'
+  && Number.isInteger(value)
+  && value > 0
+  && value <= 65535;
+
 /**
- * The plugin provider id a direct gateway endpoint names:
+ * The plugin provider id a local gateway endpoint names:
  * `http://127.0.0.1:<port>/plugin/<provider_id>/...`.
  *
  * File-config CLIs (OpenCode, Pi, dsh, …) have no provider row of their own to
  * stamp with `meta`, so a provider added there is recognized by the endpoint
- * the gateway wrote. Returns `null` for every other URL.
+ * the gateway wrote. Only local gateway hosts (loopback, wildcard, `localhost`
+ * and `*.localhost`, matching `web/utils/publicUrl.ts`) or host-less relative
+ * paths are accepted: a remote AI Toolbox instance (e.g.
+ * `http://192.0.2.10:37123/plugin/model-router`) is not this machine's
+ * plugin channel. A trailing AxonHub `##` full-URL marker is ignored.
+ *
+ * When `options.gatewayPort` is a valid port and the input is an absolute URL,
+ * the URL's port (explicit, or `http:`→80 / `https:`→443) must match it.
+ * Returns `null` for every other URL.
  */
 export const extractPluginProviderIdFromUrl = (
   baseUrl?: string | null,
+  options?: ExtractPluginProviderIdOptions,
 ): string | null => {
-  const trimmed = baseUrl?.trim();
+  const trimmed = baseUrl?.trim().replace(/(?:##)+$/, '').trim();
   if (!trimmed) {
     return null;
   }
-  try {
-    const parsed = new URL(trimmed);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments[0] !== 'plugin' || !segments[1]) {
+
+  let parsed: URL;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    // Relative gateway paths (e.g. `/plugin/model-router/v1`) have no host or
+    // port to validate, so only the path is inspected.
+    try {
+      parsed = new URL(trimmed, 'http://localhost');
+    } catch {
       return null;
     }
-    return decodeURIComponent(segments[1]);
+  } else {
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (!isLocalGatewayHost(parsed.hostname)) {
+      return null;
+    }
+    if (
+      isValidGatewayPort(options?.gatewayPort)
+      && resolveUrlPort(parsed) !== options.gatewayPort
+    ) {
+      return null;
+    }
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments[0] !== 'plugin' || !segments[1]) {
+    return null;
+  }
+  let providerId: string;
+  try {
+    providerId = decodeURIComponent(segments[1]).trim();
   } catch {
     return null;
   }
+  if (
+    !providerId
+    || providerId === '.'
+    || providerId === '..'
+    || providerId.includes('/')
+    || providerId.includes('\\')
+  ) {
+    return null;
+  }
+  return providerId;
 };
 
 /** What a provider row can tell us about a plugin origin: its meta or its endpoint. */

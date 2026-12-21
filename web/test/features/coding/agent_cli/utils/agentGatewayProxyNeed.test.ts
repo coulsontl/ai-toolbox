@@ -100,6 +100,42 @@ test('an endpoint written by the gateway plugin bridge needs the gateway', () =>
   );
 });
 
+test('a remote AI Toolbox plugin URL is not treated as the local gateway', () => {
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'gemini',
+        baseUrl: 'http://192.0.2.10:37123/plugin/model-router',
+      }),
+      'single_active',
+      'gemini',
+    ),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'openai_chat',
+        baseUrl: 'http://192.0.2.10:37123/plugin/model-router',
+      }),
+      'single_active',
+      'chat',
+    ),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'gemini',
+        baseUrl: 'http://192.0.2.10:37123/plugin/model-router',
+      }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+});
+
 test('an unknown provider API format fails safe to the gateway', () => {
   // The backend's `agent_provider_needs_gateway` treats an unrecognized format
   // as "cannot project directly" (and refuses a forced direct restore), so the

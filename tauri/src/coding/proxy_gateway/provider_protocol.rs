@@ -1,7 +1,9 @@
 use super::provider_profiles;
+use super::self_loop;
 use super::transformer::AiProtocol;
 use super::types::GatewayCliKey;
 use serde_json::Value;
+use std::net::SocketAddr;
 use toml_edit::{DocumentMut, Item};
 
 /// Tool key used by `GatewayProviderProfileReference.tool`, when the CLI has a
@@ -42,11 +44,22 @@ pub(crate) fn native_cli_protocol(cli_key: GatewayCliKey) -> Option<AiProtocol> 
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn provider_needs_gateway_proxy(
     cli_key: GatewayCliKey,
     category: &str,
     meta: Option<&Value>,
     settings_config: &str,
+) -> bool {
+    provider_needs_gateway_proxy_with_addrs(cli_key, category, meta, settings_config, &[])
+}
+
+pub(crate) fn provider_needs_gateway_proxy_with_addrs(
+    cli_key: GatewayCliKey,
+    category: &str,
+    meta: Option<&Value>,
+    settings_config: &str,
+    gateway_addrs: &[SocketAddr],
 ) -> bool {
     if category.trim().eq_ignore_ascii_case("official") {
         return false;
@@ -54,10 +67,10 @@ pub(crate) fn provider_needs_gateway_proxy(
 
     // A plugin-backed provider always needs the gateway: its upstream transport
     // only exists inside the gateway's plugin bridge, so a "direct" config
-    // would point the CLI at an endpoint nothing serves. This mirrors the
-    // frontend `isPluginRoutedProvider` predicate (meta marker or `/plugin/`
-    // endpoint).
-    if provider_has_plugin_marker(meta, settings_config) {
+    // would point the CLI at an endpoint nothing serves. A `/plugin/` endpoint
+    // only counts when it belongs to this gateway (or, without known gateway
+    // addresses, to a loopback host).
+    if provider_has_plugin_marker(meta, settings_config, gateway_addrs) {
         return true;
     }
 
@@ -97,7 +110,11 @@ pub(crate) fn provider_needs_gateway_proxy(
 /// snake_case in older rows). File-config CLIs have no provider row, so their
 /// marker is the gateway endpoint `/plugin/<provider_id>` written into a base
 /// URL — checked recursively because each CLI stores it in a different field.
-fn provider_has_plugin_marker(meta: Option<&Value>, settings_config: &str) -> bool {
+fn provider_has_plugin_marker(
+    meta: Option<&Value>,
+    settings_config: &str,
+    gateway_addrs: &[SocketAddr],
+) -> bool {
     if let Some(meta) = meta {
         let reference = meta
             .get("pluginProvider")
@@ -123,20 +140,24 @@ fn provider_has_plugin_marker(meta: Option<&Value>, settings_config: &str) -> bo
     }
 
     let settings = serde_json::from_str::<Value>(settings_config).unwrap_or(Value::Null);
-    value_has_plugin_route(&settings)
+    value_has_plugin_route(&settings, gateway_addrs)
 }
 
-fn value_has_plugin_route(value: &Value) -> bool {
+fn value_has_plugin_route(value: &Value, gateway_addrs: &[SocketAddr]) -> bool {
     match value {
-        Value::String(text) => url::Url::parse(text)
-            .ok()
-            .and_then(|url| {
-                let mut segments = url.path_segments()?;
-                Some(segments.next() == Some("plugin") && segments.next().is_some())
-            })
-            .unwrap_or(false),
-        Value::Array(items) => items.iter().any(value_has_plugin_route),
-        Value::Object(map) => map.values().any(value_has_plugin_route),
+        Value::String(text) => {
+            if gateway_addrs.is_empty() {
+                self_loop::is_loopback_plugin_route_url(text)
+            } else {
+                self_loop::extract_local_gateway_plugin_provider_id(text, gateway_addrs).is_some()
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_has_plugin_route(item, gateway_addrs)),
+        Value::Object(map) => map
+            .values()
+            .any(|value| value_has_plugin_route(value, gateway_addrs)),
         _ => false,
     }
 }
@@ -694,6 +715,89 @@ base_url = "https://api.deepseek.com/v1"
             "custom",
             None,
             &settings,
+        ));
+    }
+
+    #[test]
+    fn remote_plugin_urls_do_not_require_gateway_proxy() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+        let settings = |url: &str| {
+            json!({ "env": { "ANTHROPIC_BASE_URL": url } }).to_string()
+        };
+
+        for remote in [
+            "http://192.0.2.10:37123/plugin/model-router",
+            "http://192.0.2.10:37123/plugin/demo/v1",
+            "http://127.0.0.1:47123/plugin/model-router",
+            "https://example.com/plugin/model-router",
+        ] {
+            assert!(
+                !provider_needs_gateway_proxy_with_addrs(
+                    GatewayCliKey::Claude,
+                    "custom",
+                    None,
+                    &settings(remote),
+                    &addrs,
+                ),
+                "{remote} must not be treated as a local plugin route"
+            );
+        }
+
+        assert!(provider_needs_gateway_proxy_with_addrs(
+            GatewayCliKey::Claude,
+            "custom",
+            None,
+            &settings("http://127.0.0.1:37123/plugin/model-router"),
+            &addrs,
+        ));
+
+        // Without known gateway addresses only loopback hosts are accepted.
+        assert!(!provider_needs_gateway_proxy(
+            GatewayCliKey::Claude,
+            "custom",
+            None,
+            &settings("http://192.0.2.10:37123/plugin/model-router"),
+        ));
+        assert!(!provider_needs_gateway_proxy(
+            GatewayCliKey::Claude,
+            "custom",
+            None,
+            &settings("http://192.0.2.10:37123/plugin/demo/v1"),
+        ));
+        assert!(provider_needs_gateway_proxy(
+            GatewayCliKey::Claude,
+            "custom",
+            None,
+            &settings("http://127.0.0.1:47123/plugin/model-router"),
+        ));
+
+        // Nested URL fields follow the same rule.
+        let nested_remote = json!({
+            "providerConfigs": {
+                "managed:kimi-code": {
+                    "base_url": "http://192.0.2.10:37123/plugin/model-router"
+                }
+            }
+        })
+        .to_string();
+        assert!(!provider_needs_gateway_proxy_with_addrs(
+            GatewayCliKey::Kimi,
+            "custom",
+            None,
+            &nested_remote,
+            &addrs,
+        ));
+
+        // A pluginProvider metadata marker still forces the gateway regardless
+        // of the base URL.
+        assert!(provider_needs_gateway_proxy_with_addrs(
+            GatewayCliKey::Claude,
+            "custom",
+            Some(&json!({
+                "pluginProvider": { "providerId": "p", "pluginSpec": "demo" }
+            })),
+            &settings("https://api.example.com/v1"),
+            &addrs,
         ));
     }
 }

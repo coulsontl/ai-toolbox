@@ -81,6 +81,14 @@ fn decode_percent_segment(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+fn decode_plugin_provider_id_segment(raw_id: &str) -> Option<String> {
+    let decoded = decode_percent_segment(raw_id)?.trim().to_string();
+    if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains(['/', '\\']) {
+        return None;
+    }
+    Some(decoded)
+}
+
 /// Extract `<provider_id>` when `url` targets this gateway's own listener at
 /// `/plugin/<provider_id>(/...)`. Returns `None` for any other host, port or
 /// route so external URLs and true self-loop routes are never misclassified.
@@ -95,12 +103,7 @@ pub(crate) fn extract_plugin_provider_id_from_gateway_url(
     if segments.next()? != "plugin" {
         return None;
     }
-    let raw_id = segments.next()?;
-    let decoded = decode_percent_segment(raw_id)?.trim().to_string();
-    if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains(['/', '\\']) {
-        return None;
-    }
-    Some(decoded)
+    decode_plugin_provider_id_segment(segments.next()?)
 }
 
 /// Extract `<provider_id>` when a configured `base_url` points to any of this
@@ -120,6 +123,65 @@ pub(crate) fn extract_local_gateway_plugin_provider_id(
         }
     }
     None
+}
+
+/// Whether `base_url` points at this gateway's own built-in model router
+/// route. Remote `/plugin/<id>` URLs are never matched, even when they share
+/// the gateway port.
+pub(crate) fn is_local_gateway_model_router_url(
+    base_url: &str,
+    gateway_addrs: &[SocketAddr],
+) -> bool {
+    extract_local_gateway_plugin_provider_id(base_url, gateway_addrs)
+        .is_some_and(|provider_id| {
+            crate::plugins::model_router::is_model_router_provider(&provider_id, None)
+        })
+}
+
+fn url_host_is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    let Ok(ip) = normalized.parse::<IpAddr>() else {
+        return false;
+    };
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// Conservative fallback used only when the gateway's listening addresses are
+/// unknown: accept loopback-hosted `/plugin/<provider_id>(/...)` routes.
+/// Remote IPs and domains are never matched.
+pub(crate) fn is_loopback_plugin_route_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim().trim_end_matches("##").trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url_host_is_loopback(&parsed) {
+        return false;
+    }
+    let Some(segments) = parsed.path_segments() else {
+        return false;
+    };
+    let mut segments = segments.filter(|segment| !segment.is_empty());
+    if segments.next() != Some("plugin") {
+        return false;
+    }
+    let Some(raw_id) = segments.next() else {
+        return false;
+    };
+    decode_plugin_provider_id_segment(raw_id).is_some()
 }
 
 fn self_loopback_error(listen_addr: SocketAddr) -> String {
@@ -222,6 +284,18 @@ pub(crate) fn gateway_addrs_from_status_and_settings(
             &mut addrs,
             parse_gateway_socket_addr(&settings.listen_host, settings.listen_port),
         );
+    }
+    addrs
+}
+
+pub(crate) fn gateway_addrs_with_active(
+    listen_addr: Option<SocketAddr>,
+    settings: Option<&ProxyGatewaySettings>,
+) -> Vec<SocketAddr> {
+    let mut addrs = Vec::new();
+    push_unique_addr(&mut addrs, listen_addr);
+    for addr in gateway_addrs_from_status_and_settings(None, settings) {
+        push_unique_addr(&mut addrs, Some(addr));
     }
     addrs
 }
@@ -801,5 +875,76 @@ mod tests {
             exercised_dns_alias,
             "expected at least one localhost hostname alias to resolve for the DNS check"
         );
+    }
+
+    #[test]
+    fn local_model_router_url_checks_host_and_port() {
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+
+        assert!(is_local_gateway_model_router_url(
+            "http://127.0.0.1:37123/plugin/model-router",
+            &addrs
+        ));
+        assert!(is_local_gateway_model_router_url(
+            "http://127.0.0.1:37123/plugin/model-router/v1##",
+            &addrs
+        ));
+        assert!(!is_local_gateway_model_router_url(
+            "http://127.0.0.1:37123/plugin/demo/v1",
+            &addrs
+        ));
+        // A remote host on the same port is never this gateway.
+        assert!(!is_local_gateway_model_router_url(
+            "http://192.0.2.10:37123/plugin/model-router",
+            &addrs
+        ));
+        // Same host on a different port is not this gateway either.
+        assert!(!is_local_gateway_model_router_url(
+            "http://127.0.0.1:47123/plugin/model-router",
+            &addrs
+        ));
+    }
+
+    #[test]
+    fn loopback_plugin_route_fallback_only_matches_loopback_hosts() {
+        for url in [
+            "http://127.0.0.1:47123/plugin/model-router",
+            "http://localhost:37123/plugin/demo/v1",
+            "http://[::1]:37123/plugin/demo",
+            "http://[::ffff:127.0.0.1]:37123/plugin/demo##",
+            "http://0.0.0.0:37123/plugin/demo",
+        ] {
+            assert!(is_loopback_plugin_route_url(url), "{url}");
+        }
+        for url in [
+            "http://192.0.2.10:37123/plugin/model-router",
+            "https://example.com/plugin/model-router",
+            "http://127.0.0.1:37123/not-plugin/x",
+            "http://127.0.0.1:37123/plugin",
+            "http://127.0.0.1:37123/plugin/..",
+        ] {
+            assert!(!is_loopback_plugin_route_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn gateway_addrs_with_active_puts_listen_addr_first_and_dedupes() {
+        let settings = gateway_settings_on(37123);
+        let active: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            gateway_addrs_with_active(Some(active), Some(&settings)),
+            vec![active, "127.0.0.1:37123".parse().unwrap()]
+        );
+
+        let same: SocketAddr = "127.0.0.1:37123".parse().unwrap();
+        assert_eq!(
+            gateway_addrs_with_active(Some(same), Some(&settings)),
+            vec![same]
+        );
+        assert_eq!(
+            gateway_addrs_with_active(None, Some(&settings)),
+            vec![same]
+        );
+        assert!(gateway_addrs_with_active(None, None).is_empty());
     }
 }
