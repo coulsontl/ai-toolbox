@@ -41,6 +41,8 @@ import {
   modelRouteDeveloperLabel,
   resolveModelRouteDeveloper,
   resolveModelRouteTargetChannelStatus,
+  resolveModelRouteTargetModelIdFromInput,
+  resolveModelRouteTargetModelInputValue,
   resolveModelRouteTargetStatus,
   sortModelRouteTargets,
   targetWhenFromDraft,
@@ -939,12 +941,17 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                     },
                   ]
                   : baseProviderOptions;
-                const modelOptions = (provider?.models ?? []).map((model) => ({
+                const providerModels = provider?.models ?? [];
+                const modelOptions = providerModels.map((model) => ({
                   value: model.id,
                   label: model.name && model.name !== model.id
                     ? `${model.name} · ${model.id}`
                     : model.id,
                 }));
+                const modelInputValue = resolveModelRouteTargetModelInputValue(
+                  target.targetModel,
+                  providerModels,
+                );
                 const savedWhen = targetWhenFromDraft(target.when);
                 const conditionSummary = formatModelRouteConditionSummary(
                   savedWhen?.condition,
@@ -1077,13 +1084,18 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                       <ImeSafeAutoComplete
                         allowClear
                         status={targetUnavailable && targetStatus === 'model_missing' ? 'warning' : undefined}
-                        value={target.targetModel}
+                        value={modelInputValue}
                         options={modelOptions}
                         placeholder={t('plugins.routes.editor.modelPlaceholder')}
                         style={{ width: '100%' }}
                         onChange={(value) => updateTarget(
                           target.key,
-                          { targetModel: value ?? '' },
+                          {
+                            targetModel: resolveModelRouteTargetModelIdFromInput(
+                              value ?? '',
+                              providerModels,
+                            ),
+                          },
                         )}
                         filterOption={(inputValue, option) => {
                           const label = String(option?.label ?? '').toLowerCase();
@@ -1254,6 +1266,10 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                           && !(providersReloading && targetStatus === 'model_missing')
                           && targetStatus !== 'available';
                         const protocol = inferPluginProtocolLabel(provider, target.targetModel);
+                        const previewModelText = resolveModelRouteTargetModelInputValue(
+                          target.targetModel,
+                          provider?.models ?? [],
+                        );
                         const savedWhen = targetWhenFromDraft(target.when);
                         const conditionCount = savedWhen?.enabled
                           ? countModelRouteConditions(savedWhen.condition)
@@ -1323,7 +1339,7 @@ const ModelRouteAssociationsModal: React.FC<ModelRouteAssociationsModalProps> = 
                                 className={styles.previewModel}
                                 title={target.targetModel || undefined}
                               >
-                                {target.targetModel || '—'}
+                                {previewModelText || '—'}
                               </code>
                               {conditionCount > 0 ? (
                                 <Tooltip

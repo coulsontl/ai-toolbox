@@ -1055,6 +1055,50 @@ export function resolveModelRouteTargetStatus(
   return 'available';
 }
 
+/** Channel display name when a model has a distinct upstream alias. */
+function upstreamModelAlias(model: Pick<PluginProviderModel, 'id' | 'name'>): string {
+  return model.name && model.name !== model.id ? model.name : '';
+}
+
+/**
+ * Text shown inside the upstream model AutoComplete for a stored model id.
+ *
+ * The rule keeps storing the upstream model id; only the input swaps in the
+ * channel's display name when the model has one. Models without an alias and
+ * free-typed ids render as stored.
+ */
+export function resolveModelRouteTargetModelInputValue(
+  targetModel: string,
+  models: ReadonlyArray<Pick<PluginProviderModel, 'id' | 'name'>>,
+): string {
+  if (!targetModel) {
+    return '';
+  }
+  const matched = models.find((model) => model.id === targetModel);
+  return matched ? upstreamModelAlias(matched) || targetModel : targetModel;
+}
+
+/**
+ * Map upstream model input text back to the stored upstream model id.
+ *
+ * Picking an option or typing the exact id keeps the id; typing the exact
+ * alias resolves to its model id so the stored rule and right-hand preview
+ * never keep an alias as if it were an id. Any other text stays as typed.
+ */
+export function resolveModelRouteTargetModelIdFromInput(
+  inputText: string,
+  models: ReadonlyArray<Pick<PluginProviderModel, 'id' | 'name'>>,
+): string {
+  if (!inputText) {
+    return '';
+  }
+  if (models.some((model) => model.id === inputText)) {
+    return inputText;
+  }
+  const byAlias = models.find((model) => upstreamModelAlias(model) === inputText);
+  return byAlias ? byAlias.id : inputText;
+}
+
 export interface ModelRouteChannelAvailabilityCounts {
   /** Distinct channels of enabled rules that can currently serve traffic. */
   availableCount: number;

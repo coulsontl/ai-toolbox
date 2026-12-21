@@ -546,31 +546,36 @@
 }
 
 .slotMain {
-  display: flex;
+  display: grid;
   min-width: 0;
-  flex-wrap: wrap;
+  grid-template-columns: minmax(0, 1fr) 104px 104px;
   align-items: center;
-  gap: 6px;
+  column-gap: 8px;
 }
 
 .slotAccount {
   min-width: 0;
+  overflow: hidden;
   color: var(--pl-text-primary);
   font-size: 11.5px;
   font-weight: 500;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .slotScheduled {
+  overflow: hidden;
   color: var(--pl-text-muted);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .slotBadge {
   display: inline-flex;
   align-items: center;
+  justify-self: start;
   height: 18px;
   padding: 0 6px;
   border: 1px solid transparent;
@@ -684,6 +689,16 @@
   line-height: 1.4;
 }
 
+.formFieldRow.formFieldRowTop {
+  align-items: start;
+}
+
+.formFieldRowTop .formLabel {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+}
+
 .formControl {
   display: flex;
   min-width: 0;
@@ -761,35 +776,69 @@
   line-height: 1.45;
 }
 
-.timeTagList {
+.timeList {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  width: min(100%, 280px);
+  min-width: 0;
+  flex-direction: column;
+  border: 1px solid var(--pl-border);
+  border-radius: 10px;
+  background: var(--pl-surface-raised);
 }
 
-.timeTag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 4px 0 8px;
-  border: 1px solid var(--pl-border);
-  border-radius: 999px;
-  background: var(--pl-surface-raised);
-  color: var(--pl-text-primary);
-  font-size: 11px;
+.timeListHead {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--pl-divider);
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
 
-.timeTagRemove {
+.timeListBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+}
+
+.timeListItem {
+  display: flex;
+  min-width: 0;
+  height: 28px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 8px;
+  border-radius: 6px;
+  color: var(--pl-text-primary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+
+  &:hover {
+    background: var(--pl-surface-hover);
+  }
+}
+
+.timeListItemIcon {
+  flex-shrink: 0;
+  color: var(--pl-text-muted);
+}
+
+.timeListItemValue {
+  min-width: 0;
+  flex: 1;
+}
+
+.timeListItemRemove {
   display: inline-flex;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 6px;
   background: transparent;
   color: var(--pl-text-muted);
   font: inherit;
@@ -811,7 +860,8 @@
   }
 }
 
-.timesEmpty {
+.timeListEmpty {
+  padding: 8px 10px;
   color: var(--pl-text-muted);
   font-size: 11px;
   line-height: 1.5;

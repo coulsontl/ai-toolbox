@@ -63,6 +63,8 @@ import {
   pricingDraftsEqual,
   resolveModelRouteDeveloper,
   resolveModelRouteTargetChannelStatus,
+  resolveModelRouteTargetModelIdFromInput,
+  resolveModelRouteTargetModelInputValue,
   resolveModelRouteTargetStatus,
   sortModelRouteTargets,
   targetWhenFromDraft,
@@ -2282,4 +2284,60 @@ test('formatModelRouterRetrySummary renders retry values and disabled 429 budget
     ),
     'Per-channel 2 · Max 5 · Interval 1s · 429 wait off',
   );
+});
+
+test('resolveModelRouteTargetModelInputValue shows aliases only for named models', () => {
+  const models = [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    { id: 'claude-sonnet-4-6', name: '' },
+    { id: 'same-name', name: 'same-name' },
+  ];
+
+  assert.equal(
+    resolveModelRouteTargetModelInputValue('gemini-4-neon', models),
+    'Gemini 4 Neon',
+  );
+  assert.equal(
+    resolveModelRouteTargetModelInputValue('claude-sonnet-4-6', models),
+    'claude-sonnet-4-6',
+  );
+  assert.equal(
+    resolveModelRouteTargetModelInputValue('same-name', models),
+    'same-name',
+  );
+  assert.equal(
+    resolveModelRouteTargetModelInputValue('hand-typed-custom-id', models),
+    'hand-typed-custom-id',
+  );
+  assert.equal(resolveModelRouteTargetModelInputValue('', models), '');
+  assert.equal(
+    resolveModelRouteTargetModelInputValue('gemini-4-neon', []),
+    'gemini-4-neon',
+  );
+});
+
+test('resolveModelRouteTargetModelIdFromInput maps aliases back to model ids', () => {
+  const models = [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    { id: 'claude-sonnet-4-6', name: '' },
+    { id: 'alias-collision', name: 'claude-sonnet-4-6' },
+  ];
+
+  assert.equal(
+    resolveModelRouteTargetModelIdFromInput('gemini-4-neon', models),
+    'gemini-4-neon',
+  );
+  assert.equal(
+    resolveModelRouteTargetModelIdFromInput('Gemini 4 Neon', models),
+    'gemini-4-neon',
+  );
+  assert.equal(
+    resolveModelRouteTargetModelIdFromInput('claude-sonnet-4-6', models),
+    'claude-sonnet-4-6',
+  );
+  assert.equal(
+    resolveModelRouteTargetModelIdFromInput('hand-typed-custom-id', models),
+    'hand-typed-custom-id',
+  );
+  assert.equal(resolveModelRouteTargetModelIdFromInput('', models), '');
 });
