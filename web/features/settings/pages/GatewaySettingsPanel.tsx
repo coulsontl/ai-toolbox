@@ -22,6 +22,9 @@ import {
   getProxyGatewayCliStatuses,
   getProxyGatewaySettings,
   getProxyGatewayStatus,
+  listCustomChannels,
+  listPluginModelRoutes,
+  listPluginProviders,
   updateProxyGatewaySettings,
   type GatewayCliTakeoverStatus,
   type GatewayCliKey,
@@ -29,8 +32,22 @@ import {
   type ProxyGatewaySettings,
   type ProxyGatewayStatus,
 } from '@/services';
+import { listClaudeProviders } from '@/services/claudeCodeApi';
+import InlineNotice from '@/components/common/InlineNotice';
 import GatewayPrivacySettings from '@/features/coding/gateway/components/GatewayPrivacySettings';
 import GatewayAggregateSettings from '@/features/coding/gateway/components/GatewayAggregateSettings';
+import {
+  CLAUDE_SAFEGUARDS_MODEL_MAX_LEN,
+  CLAUDE_SAFEGUARDS_TIMEOUT_DEFAULT,
+  CLAUDE_SAFEGUARDS_TIMEOUT_MAX,
+  CLAUDE_SAFEGUARDS_TIMEOUT_MIN,
+  buildClaudeSafeguardsModelGroups,
+  parseClaudeSafeguardsTimeout,
+  validateClaudeSafeguardsModel,
+  type ClaudeSafeguardsModelGroupKey,
+  type ClaudeSafeguardsModelSources,
+  type ClaudeSafeguardsModelValidationError,
+} from '@/features/coding/gateway/utils/claudeAutoModeOptions';
 import {
   DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS,
   SESSION_USAGE_SYNC_INTERVAL_PRESETS,
@@ -112,6 +129,41 @@ const SESSION_SYNC_INTERVAL_OPTION_LABEL_KEYS: Record<number, string> = {
   60: 'settings.gateway.sessionSyncInterval.options.seconds60',
   120: 'settings.gateway.sessionSyncInterval.options.seconds120',
   300: 'settings.gateway.sessionSyncInterval.options.seconds300',
+};
+
+/** Literal keys for the safeguard-model dropdown group headings. */
+const CLAUDE_SAFEGUARDS_GROUP_LABEL_KEYS: Record<ClaudeSafeguardsModelGroupKey, string> = {
+  modelRoutes: 'settings.gateway.claudeAutoMode.groups.modelRoutes',
+  pluginProviders: 'settings.gateway.claudeAutoMode.groups.pluginProviders',
+  customChannels: 'settings.gateway.claudeAutoMode.groups.customChannels',
+  claudeProviders: 'settings.gateway.claudeAutoMode.groups.claudeProviders',
+};
+
+interface ClaudeSafeguardsOptionShape {
+  value?: string | number | null;
+  label?: React.ReactNode;
+  options?: ClaudeSafeguardsOptionShape[];
+}
+
+/**
+ * Filter grouped AutoComplete options by label or value. Group headings match
+ * as a whole (typing a group name shows every option in it); otherwise rc-select
+ * filters each group's children with this same function.
+ */
+const filterClaudeSafeguardsModelOption = (
+  inputValue: string,
+  option?: ClaudeSafeguardsOptionShape,
+) => {
+  const needle = inputValue.trim().toLowerCase();
+  if (!needle) {
+    return true;
+  }
+  const label = typeof option?.label === 'string' ? option.label.toLowerCase() : '';
+  if (option?.options) {
+    return label.includes(needle);
+  }
+  const value = option?.value == null ? '' : String(option.value);
+  return label.includes(needle) || value.toLowerCase().includes(needle);
 };
 
 const joinClassNames = (...classNames: Array<string | false | null | undefined>) =>
@@ -328,6 +380,127 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
     },
     [],
   );
+
+  const [claudeSafeguardsSources, setClaudeSafeguardsSources] =
+    React.useState<ClaudeSafeguardsModelSources>({});
+  const claudeSafeguardsSourcesLoadedRef = React.useRef(false);
+  const [claudeSafeguardsModelInput, setClaudeSafeguardsModelInput] = React.useState('');
+  const [claudeSafeguardsModelError, setClaudeSafeguardsModelError] =
+    React.useState<ClaudeSafeguardsModelValidationError | null>(null);
+  const [claudeSafeguardsTimeoutInput, setClaudeSafeguardsTimeoutInput] = React.useState(
+    String(CLAUDE_SAFEGUARDS_TIMEOUT_DEFAULT),
+  );
+  const [claudeSafeguardsTimeoutInvalid, setClaudeSafeguardsTimeoutInvalid] = React.useState(false);
+
+  const savedClaudeSafeguardsModel = draftSettings?.claude_safeguards_classifier_model ?? '';
+  const savedClaudeSafeguardsTimeoutSecs = draftSettings?.claude_safeguards_timeout_secs
+    ?? CLAUDE_SAFEGUARDS_TIMEOUT_DEFAULT;
+
+  // The backend trims the saved model and clamps the timeout, so the inputs
+  // follow the persisted draft instead of keeping a second source of truth.
+  React.useEffect(() => {
+    setClaudeSafeguardsModelInput(savedClaudeSafeguardsModel);
+    setClaudeSafeguardsModelError(null);
+  }, [savedClaudeSafeguardsModel]);
+
+  React.useEffect(() => {
+    setClaudeSafeguardsTimeoutInput(String(savedClaudeSafeguardsTimeoutSecs));
+    setClaudeSafeguardsTimeoutInvalid(false);
+  }, [savedClaudeSafeguardsTimeoutSecs]);
+
+  // Load the grouped dropdown sources lazily on the first visit to the
+  // resilience section. Each source degrades independently to an empty list;
+  // failures never block manual model entry or saving.
+  React.useEffect(() => {
+    if (activeSection !== 'resilience' || claudeSafeguardsSourcesLoadedRef.current) {
+      return;
+    }
+    claudeSafeguardsSourcesLoadedRef.current = true;
+    void Promise.allSettled([
+      listPluginModelRoutes(),
+      listPluginProviders(),
+      listCustomChannels(),
+      listClaudeProviders(),
+    ]).then(([modelRoutesResult, pluginProvidersResult, customChannelsResult, claudeProvidersResult]) => {
+      setClaudeSafeguardsSources({
+        modelRoutes: modelRoutesResult.status === 'fulfilled' ? modelRoutesResult.value : [],
+        pluginProviders: pluginProvidersResult.status === 'fulfilled' ? pluginProvidersResult.value : [],
+        customChannels: customChannelsResult.status === 'fulfilled' ? customChannelsResult.value : [],
+        claudeProviders: claudeProvidersResult.status === 'fulfilled' ? claudeProvidersResult.value : [],
+      });
+    });
+  }, [activeSection]);
+
+  const claudeSafeguardsModelGroups = React.useMemo(
+    () => buildClaudeSafeguardsModelGroups(claudeSafeguardsSources),
+    [claudeSafeguardsSources],
+  );
+
+  const claudeSafeguardsModelOptions = React.useMemo(
+    () => claudeSafeguardsModelGroups
+      .filter((group) => group.options.length > 0)
+      .map((group) => ({
+        key: group.key,
+        label: t(CLAUDE_SAFEGUARDS_GROUP_LABEL_KEYS[group.key]),
+        options: group.options.map((option) => ({
+          key: `${group.key}:${option.value}`,
+          value: option.value,
+          label: option.label,
+        })),
+      })),
+    [claudeSafeguardsModelGroups, t],
+  );
+
+  const handleClaudeSafeguardsModelChange = (nextValue: string) => {
+    setClaudeSafeguardsModelInput(nextValue);
+    const validationError = validateClaudeSafeguardsModel(nextValue);
+    if (validationError) {
+      setClaudeSafeguardsModelError(validationError);
+      return;
+    }
+    setClaudeSafeguardsModelError(null);
+    if (!draftSettings || nextValue === draftSettings.claude_safeguards_classifier_model) {
+      return;
+    }
+    pendingSaveRef.current = true;
+    updateDraftSetting('claude_safeguards_classifier_model', nextValue);
+  };
+
+  const commitClaudeSafeguardsTimeout = (rawInput: string) => {
+    if (!draftSettings) {
+      return;
+    }
+    const currentSecs = draftSettings.claude_safeguards_timeout_secs;
+    const nextSecs = parseClaudeSafeguardsTimeout(rawInput, currentSecs);
+    setClaudeSafeguardsTimeoutInput(String(nextSecs));
+    setClaudeSafeguardsTimeoutInvalid(false);
+    if (nextSecs === currentSecs) {
+      return;
+    }
+    pendingSaveRef.current = true;
+    updateDraftSetting('claude_safeguards_timeout_secs', nextSecs);
+  };
+
+  const handleClaudeSafeguardsTimeoutChange = (rawInput: string) => {
+    setClaudeSafeguardsTimeoutInput(rawInput);
+    if (!draftSettings) {
+      return;
+    }
+    const currentSecs = draftSettings.claude_safeguards_timeout_secs;
+    const trimmed = rawInput.trim();
+    const parsedSecs = parseClaudeSafeguardsTimeout(rawInput, currentSecs);
+    const isValid = /^\d+$/.test(trimmed) && Number(trimmed) === parsedSecs;
+    if (!isValid) {
+      setClaudeSafeguardsTimeoutInvalid(true);
+      return;
+    }
+    setClaudeSafeguardsTimeoutInvalid(false);
+    if (parsedSecs === currentSecs) {
+      return;
+    }
+    pendingSaveRef.current = true;
+    updateDraftSetting('claude_safeguards_timeout_secs', parsedSecs);
+  };
 
   React.useEffect(() => {
     let disposed = false;
@@ -826,6 +999,109 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
                     />
                   </FieldRow>
                 </div>
+              </div>
+
+              <div className={styles.subGroup}>
+                <div className={styles.subGroupLabel}>{t('settings.gateway.subGroups.claudeAutoMode')}</div>
+                <div className={styles.fieldPairGrid}>
+                  <FieldRow
+                    label={t('settings.gateway.fields.claudeAutoModeForceLocalClassifier')}
+                    description={t('settings.gateway.hints.claudeAutoModeForceLocalClassifierDefault')}
+                    help={t('settings.gateway.hints.claudeAutoModeForceLocalClassifier')}
+                  >
+                    <SwitchControl
+                      checked={draftSettings.claude_auto_mode_force_local_classifier}
+                      ariaLabel={t('settings.gateway.fields.claudeAutoModeForceLocalClassifier')}
+                      onChange={(checked) =>
+                        updateDraftAndSave('claude_auto_mode_force_local_classifier', checked)
+                      }
+                    />
+                  </FieldRow>
+                  <FieldRow
+                    label={t('settings.gateway.fields.claudeSafeguardsEnabled')}
+                    description={t('settings.gateway.hints.claudeSafeguardsEnabledDefault')}
+                    help={t('settings.gateway.hints.claudeSafeguardsEnabled')}
+                  >
+                    <SwitchControl
+                      checked={draftSettings.claude_safeguards_enabled}
+                      ariaLabel={t('settings.gateway.fields.claudeSafeguardsEnabled')}
+                      onChange={(checked) => updateDraftAndSave('claude_safeguards_enabled', checked)}
+                    />
+                  </FieldRow>
+                  <FieldRow
+                    label={t('settings.gateway.fields.claudeSafeguardsClassifierModel')}
+                    help={t('settings.gateway.hints.claudeSafeguardsClassifierModel')}
+                  >
+                    <div className={styles.claudeSafeguardsModelControl}>
+                      <AutoComplete
+                        size="small"
+                        className={styles.claudeSafeguardsModelInput}
+                        popupMatchSelectWidth={false}
+                        allowClear
+                        value={claudeSafeguardsModelInput}
+                        options={claudeSafeguardsModelOptions}
+                        showSearch={{ filterOption: filterClaudeSafeguardsModelOption }}
+                        placeholder={t('settings.gateway.claudeAutoMode.modelPlaceholder')}
+                        aria-label={t('settings.gateway.fields.claudeSafeguardsClassifierModel')}
+                        status={claudeSafeguardsModelError ? 'error' : undefined}
+                        onChange={(value) => handleClaudeSafeguardsModelChange(String(value ?? ''))}
+                      />
+                      {claudeSafeguardsModelError ? (
+                        <span className={styles.fieldError} role="alert">
+                          {claudeSafeguardsModelError === 'tooLong'
+                            ? t('settings.gateway.claudeAutoMode.modelTooLong', {
+                                max: CLAUDE_SAFEGUARDS_MODEL_MAX_LEN,
+                              })
+                            : t('settings.gateway.claudeAutoMode.modelControlChar')}
+                        </span>
+                      ) : null}
+                    </div>
+                  </FieldRow>
+                  <FieldRow
+                    label={t('settings.gateway.fields.claudeSafeguardsTimeout')}
+                    help={t('settings.gateway.hints.claudeSafeguardsTimeout')}
+                  >
+                    <div className={styles.claudeSafeguardsTimeoutControl}>
+                      <input
+                        className={styles.numberInput}
+                        type="number"
+                        min={CLAUDE_SAFEGUARDS_TIMEOUT_MIN}
+                        max={CLAUDE_SAFEGUARDS_TIMEOUT_MAX}
+                        step={1}
+                        value={claudeSafeguardsTimeoutInput}
+                        aria-label={t('settings.gateway.fields.claudeSafeguardsTimeout')}
+                        aria-invalid={claudeSafeguardsTimeoutInvalid || undefined}
+                        onChange={(event) =>
+                          handleClaudeSafeguardsTimeoutChange(event.currentTarget.value)
+                        }
+                        onBlur={(event) => commitClaudeSafeguardsTimeout(event.currentTarget.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            commitClaudeSafeguardsTimeout(event.currentTarget.value);
+                          }
+                        }}
+                      />
+                      {claudeSafeguardsTimeoutInvalid ? (
+                        <span className={styles.fieldError} role="alert">
+                          {t('settings.gateway.claudeAutoMode.timeoutInvalid', {
+                            min: CLAUDE_SAFEGUARDS_TIMEOUT_MIN,
+                            max: CLAUDE_SAFEGUARDS_TIMEOUT_MAX,
+                          })}
+                        </span>
+                      ) : null}
+                    </div>
+                  </FieldRow>
+                </div>
+                {draftSettings.claude_safeguards_enabled
+                  && draftSettings.claude_safeguards_classifier_model.trim() === '' ? (
+                  <InlineNotice
+                    type="warning"
+                    className={styles.claudeSafeguardsNotice}
+                    title={t('settings.gateway.claudeAutoMode.missingModelTitle')}
+                    description={t('settings.gateway.claudeAutoMode.missingModelDescription')}
+                  />
+                ) : null}
               </div>
 
               <div className={styles.subGroup}>

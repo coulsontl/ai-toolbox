@@ -4326,6 +4326,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             headers: Vec::new(),
             body: Vec::new(),
             body_stream: None,
+            stream_idle_timeout_override_secs: None,
             response_body_bytes: 0,
             token_usage: Default::default(),
             first_token_ms: None,

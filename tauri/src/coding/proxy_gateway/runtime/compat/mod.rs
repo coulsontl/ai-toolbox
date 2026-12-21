@@ -1,4 +1,6 @@
 pub(super) mod anthropic_response_model;
+pub(super) mod claude_auto_mode;
+pub(super) mod claude_safeguards;
 pub(super) mod classifier_guard;
 pub(super) mod codex_aux_response;
 pub(super) mod codex_aux_task;

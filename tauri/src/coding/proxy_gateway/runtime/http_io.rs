@@ -297,6 +297,11 @@ pub(super) struct DebugHttpResponse {
     pub(super) headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
     pub(super) body_stream: Option<DebugBodyStream>,
+    /// Minimum idle budget for this response's body stream when a wrapper may
+    /// legitimately pause it longer than the CLI's configured
+    /// `streaming_idle_timeout_secs` (e.g. Claude safeguards holding terminal
+    /// frames while the classifier runs). `None` keeps the configured value.
+    pub(super) stream_idle_timeout_override_secs: Option<u64>,
     pub(super) response_body_bytes: u64,
     pub(super) token_usage: TokenUsage,
     pub(super) first_token_ms: Option<u64>,
@@ -473,6 +478,12 @@ pub(super) async fn read_http_request_with_limit(
     let headers: Vec<(String, String)> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .filter(|(name, _)| {
+            // The internal-safeguards marker may only be set by in-process
+            // classifier requests. External clients must never be able to
+            // spoof it and bypass guards or privacy handling.
+            !name.eq_ignore_ascii_case(super::compat::claude_safeguards::INTERNAL_SAFEGUARD_HEADER)
+        })
         .collect();
 
     let body_start = header_end.min(raw.len());
@@ -691,6 +702,7 @@ pub(super) fn json_response(
         response_body_bytes: body.len() as u64,
         body,
         body_stream: None,
+        stream_idle_timeout_override_secs: None,
         token_usage: TokenUsage::default(),
         first_token_ms: None,
         is_streaming: false,
@@ -753,6 +765,7 @@ pub(super) fn empty_response(
         response_body_bytes: 0,
         body: Vec::new(),
         body_stream: None,
+        stream_idle_timeout_override_secs: None,
         token_usage: TokenUsage::default(),
         first_token_ms: None,
         is_streaming: false,
@@ -936,7 +949,7 @@ async fn write_streaming_body(
     );
     response.response_body_bytes = 0;
     response.body.clear();
-    let idle_timeout_secs = response
+    let configured_idle_timeout_secs = response
         .cli_key
         .map(|cli_key| {
             settings
@@ -945,6 +958,13 @@ async fn write_streaming_body(
         })
         .unwrap_or(settings.streaming_idle_timeout_secs)
         .max(1);
+    // A wrapped stream can legitimately pause longer than the CLI's idle budget
+    // (the Claude safeguards wrapper waits for the classifier at EOF).
+    let idle_timeout_secs = configured_idle_timeout_secs.max(
+        response
+            .stream_idle_timeout_override_secs
+            .unwrap_or(0),
+    );
     let idle_timeout = Duration::from_secs(idle_timeout_secs);
     let is_sse = response_is_sse(&response.headers);
     let is_binary_response = response_is_binary(&response.headers);
@@ -1756,6 +1776,7 @@ mod tests {
             headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
             body: Vec::new(),
             body_stream: Some(Box::pin(futures_util::stream::iter(chunks))),
+            stream_idle_timeout_override_secs: None,
             response_body_bytes: 0,
             token_usage: TokenUsage::default(),
             first_token_ms: None,

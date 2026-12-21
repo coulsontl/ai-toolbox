@@ -1,8 +1,9 @@
 use super::listen::validate_settings;
 use super::types::{
     configured_gateway_listen_port_override, ProxyGatewaySettings,
-    DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
-    MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    DEFAULT_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
 };
 use crate::db::helpers::{db_get, db_put};
 use crate::db::schema::DbTable;
@@ -78,6 +79,10 @@ fn normalize_common_settings(settings: &mut ProxyGatewaySettings) -> Result<(), 
     settings.retryable_status_codes = super::retryable_status::normalize_retryable_status_codes(
         &settings.retryable_status_codes,
     )?;
+    settings.claude_safeguards_classifier_model = settings
+        .claude_safeguards_classifier_model
+        .trim()
+        .to_string();
     Ok(())
 }
 
@@ -95,6 +100,16 @@ fn clamp_legacy_settings_defaults(settings: &mut ProxyGatewaySettings) {
         settings.session_usage_sync_interval_secs.clamp(
             MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
             MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+        )
+    };
+    // Records written before the Claude safeguards fields existed deserialize
+    // the timeout to 0; the user never chose that, so restore the default.
+    settings.claude_safeguards_timeout_secs = if settings.claude_safeguards_timeout_secs == 0 {
+        DEFAULT_CLAUDE_SAFEGUARDS_TIMEOUT_SECS
+    } else {
+        settings.claude_safeguards_timeout_secs.clamp(
+            MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS,
+            MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS,
         )
     };
     if settings.streaming_first_byte_timeout_secs == 0 {
@@ -653,5 +668,92 @@ mod tests {
         assert_eq!(codex_config.streaming_first_byte_timeout_secs, 2);
         assert_eq!(codex_config.streaming_idle_timeout_secs, 3);
         assert_eq!(codex_config.non_streaming_timeout_secs, 4);
+    }
+
+    #[test]
+    fn claude_auto_mode_and_safeguards_settings_default_to_off_empty_and_twenty() {
+        let settings = ProxyGatewaySettings::default();
+        assert!(!settings.claude_auto_mode_force_local_classifier);
+        assert!(!settings.claude_safeguards_enabled);
+        assert_eq!(settings.claude_safeguards_classifier_model, "");
+        assert_eq!(settings.claude_safeguards_timeout_secs, 20);
+    }
+
+    #[test]
+    fn claude_auto_mode_and_safeguards_settings_round_trip_without_resetting_others() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut settings = load_settings_from_sqlite_state(&db).unwrap();
+        settings.listen_port = 38129;
+        settings.metrics_enabled = false;
+        settings.claude_auto_mode_force_local_classifier = true;
+        settings.claude_safeguards_enabled = true;
+        settings.claude_safeguards_classifier_model = "  12345678/claude-haiku-4-5  ".to_string();
+        settings.claude_safeguards_timeout_secs = 45;
+
+        let saved = save_settings_to_sqlite_state(&db, settings).unwrap();
+        assert_eq!(
+            saved.claude_safeguards_classifier_model,
+            "12345678/claude-haiku-4-5"
+        );
+        let loaded = load_settings_from_sqlite_state(&db).unwrap();
+        assert_eq!(loaded, saved);
+        assert!(loaded.claude_auto_mode_force_local_classifier);
+        assert!(loaded.claude_safeguards_enabled);
+        assert_eq!(
+            loaded.claude_safeguards_classifier_model,
+            "12345678/claude-haiku-4-5"
+        );
+        assert_eq!(loaded.claude_safeguards_timeout_secs, 45);
+        assert_eq!(loaded.listen_port, 38129);
+        assert!(!loaded.metrics_enabled);
+    }
+
+    #[test]
+    fn legacy_settings_missing_claude_safeguards_fields_use_defaults_and_clamp_timeout() {
+        let settings = settings_from_value(json!({})).unwrap();
+        assert!(!settings.claude_auto_mode_force_local_classifier);
+        assert!(!settings.claude_safeguards_enabled);
+        assert_eq!(settings.claude_safeguards_classifier_model, "");
+        assert_eq!(settings.claude_safeguards_timeout_secs, 20);
+
+        // A legacy record deserializing the timeout to 0 converges on 20.
+        let zero = settings_from_value(json!({"claude_safeguards_timeout_secs": 0})).unwrap();
+        assert_eq!(zero.claude_safeguards_timeout_secs, 20);
+
+        // Other out-of-range legacy values clamp into 5..=120.
+        let low = settings_from_value(json!({"claude_safeguards_timeout_secs": 4})).unwrap();
+        assert_eq!(low.claude_safeguards_timeout_secs, 5);
+        let high = settings_from_value(json!({"claude_safeguards_timeout_secs": 121})).unwrap();
+        assert_eq!(high.claude_safeguards_timeout_secs, 120);
+    }
+
+    #[test]
+    fn claude_safeguards_validation_rejects_bad_model_and_timeout() {
+        let mut settings = ProxyGatewaySettings::default();
+        assert!(normalize_settings(settings.clone()).is_ok());
+
+        settings.claude_safeguards_classifier_model = "a".repeat(257);
+        let error = normalize_settings(settings.clone()).expect_err("overlong model must fail");
+        assert!(error.contains("256"), "{error}");
+
+        settings.claude_safeguards_classifier_model = "a".repeat(256);
+        assert!(normalize_settings(settings.clone()).is_ok());
+
+        settings.claude_safeguards_classifier_model = "bad\u{0001}model".to_string();
+        let error = normalize_settings(settings.clone()).expect_err("control char must fail");
+        assert!(error.contains("control"), "{error}");
+
+        // An empty classifier model stays savable even when enabled: the
+        // runtime fails closed with `unsupported` instead of blocking saves.
+        settings.claude_safeguards_classifier_model = String::new();
+        settings.claude_safeguards_enabled = true;
+        assert!(normalize_settings(settings.clone()).is_ok());
+
+        for illegal in [0_u64, 4, 121] {
+            let mut invalid = settings.clone();
+            invalid.claude_safeguards_timeout_secs = illegal;
+            let error = normalize_settings(invalid).expect_err("out-of-range timeout must fail");
+            assert!(error.contains("5-120"), "{error}");
+        }
     }
 }

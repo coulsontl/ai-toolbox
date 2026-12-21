@@ -175,6 +175,19 @@ export interface ProxyGatewaySettings {
   show_usage_in_status_bar: boolean;
   /** Skip candidates whose model catalog does not list the requested model (issue #414). */
   skip_undeclared_models: boolean;
+  /**
+   * Claude Code Auto mode: write `env.CLAUDE_CODE_AUTO_MODE_SERVER = "0"` into
+   * a taken-over settings.json so Auto mode uses the client-side local
+   * classifier. Ignored when the user already set the key, for direct official
+   * Anthropic candidates, and while server-side safeguards are enabled.
+   */
+  claude_auto_mode_force_local_classifier: boolean;
+  /** Claude Code Auto mode: evaluate `dangerous_tool_use` with the guard model. */
+  claude_safeguards_enabled: boolean;
+  /** Guard model: `<channel_id>/<model>`, a model-route name, or a bare model id. */
+  claude_safeguards_classifier_model: string;
+  /** Per-call guard model timeout in seconds (backend range 5..=120, default 20). */
+  claude_safeguards_timeout_secs: number;
   store_request_body: boolean;
   store_headers: boolean;
   store_response_body: boolean;

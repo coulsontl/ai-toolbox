@@ -238,6 +238,94 @@
   }
 }
 
+/* Two fields per row for the Claude Code auto-mode switches and guard model
+   controls; keeps the same bordered compact language as fieldTripleGrid. */
+.fieldPairGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  overflow: hidden;
+
+  .fieldRow {
+    position: relative;
+    min-height: 34px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 4px 8px;
+
+    &:not(:nth-child(2n)):not(:last-child)::after {
+      position: absolute;
+      top: 8px;
+      right: -7px;
+      bottom: 8px;
+      width: 1px;
+      background: var(--color-border);
+      content: '';
+    }
+  }
+
+  .numberInput {
+    width: 80px;
+  }
+}
+
+.claudeSafeguardsModelControl,
+.claudeSafeguardsTimeoutControl {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.claudeSafeguardsModelInput {
+  width: 210px;
+  max-width: 100%;
+
+  /* antd 6 removed .ant-select-selector: border, background and padding live on
+     the .ant-select root and its small variant sizes the box to 24px via
+     padding. Fix the root to the sibling .numberInput height and reuse page
+     theme variables so light/dark themes stay visually consistent. */
+  &:global(.ant-select.ant-select-sm) {
+    height: 29px;
+    align-items: center;
+    padding-block: 0;
+    font-size: 12px;
+  }
+
+  &:global(.ant-select.ant-select-outlined) {
+    --ant-select-border-color: var(--color-border);
+    --ant-select-background-color: var(--color-bg-base);
+    --ant-select-color: var(--color-text-primary);
+    --ant-select-padding-horizontal: 8px;
+    border-radius: 4px;
+  }
+
+  :global(.ant-select-content),
+  :global(.ant-select-input) {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    font-size: 11px;
+  }
+
+  :global(.ant-select-placeholder) {
+    color: var(--color-text-tertiary);
+  }
+}
+
+.fieldError {
+  max-width: 100%;
+  color: var(--color-status-error);
+  font-size: 10px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.claudeSafeguardsNotice {
+  margin-top: 8px;
+}
+
 .fieldRow {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -808,6 +896,33 @@
 
   .fieldTripleGrid .fieldRow:not(:nth-child(3n)):not(:last-child)::after {
     display: none;
+  }
+
+  .fieldPairGrid {
+    grid-template-columns: 1fr;
+    gap: 0;
+
+    .fieldRow {
+      grid-template-columns: 1fr;
+      border-bottom: 1px solid var(--color-border);
+
+      &:last-child {
+        border-bottom: none;
+      }
+    }
+
+    .fieldRow:not(:nth-child(2n)):not(:last-child)::after {
+      display: none;
+    }
+
+    .claudeSafeguardsModelControl,
+    .claudeSafeguardsTimeoutControl {
+      align-items: flex-start;
+    }
+
+    .fieldError {
+      text-align: left;
+    }
   }
 
   .logParts {

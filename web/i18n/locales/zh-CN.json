@@ -1293,7 +1293,8 @@
         "retry": "重试策略",
         "health": "健康管理",
         "healthHint": "仅在故障转移模式下生效",
-        "transport": "传输方式"
+        "transport": "传输方式",
+        "claudeAutoMode": "Claude Code 自动模式"
       },
       "status": {
         "running": "运行中",
@@ -1342,7 +1343,11 @@
         "codexCompactionNativePassthrough": "Codex 透传 v2 远程压缩",
         "skipUndeclaredModels": "跳过未声明该模型的站点",
         "rateLimitRetryBudget": "429 自动等待重试预算",
-        "sessionUsageSyncInterval": "本地会话扫描间隔"
+        "sessionUsageSyncInterval": "本地会话扫描间隔",
+        "claudeAutoModeForceLocalClassifier": "接管时使用客户端本地分类器",
+        "claudeSafeguardsEnabled": "启用服务器端安全检查（Guard Model）",
+        "claudeSafeguardsClassifierModel": "安全审核模型",
+        "claudeSafeguardsTimeout": "单次审核超时（秒）"
       },
       "fieldHelp": {
         "perProviderRetry": "当前渠道失败后，最多在同一渠道额外重试多少次；达到后在故障转移模式下切到下一个渠道，单渠道代理则返回错误。对模型路由指单个目标渠道的重试次数；直连插件渠道与自定义渠道同样适用。",
@@ -1379,7 +1384,13 @@
         "codexCompactionNativePassthrough": "开启后，Codex 压缩轮次先把 compaction_trigger 原样转发给上游：上游回了自己的 compaction 项就原样返回（原生压缩），否则网关改写为摘要请求自行封装，并在日志里标注 native / fallback / simulated；关闭后所有压缩轮次直接由网关模拟，不再探测上游。需要协议转换的上游始终由网关模拟。",
         "skipUndeclaredModels": "开启后，模型目录里没有列出本次请求模型的站点会被直接跳过（不产生错误请求、不计入健康度），而不是先试一次再失败。前提是至少有一个站点维护了模型目录，否则该开关不生效。",
         "sessionUsageSyncInterval": "后台扫描本地 CLI 会话日志的间隔，默认 30 秒，允许 5–3600 秒；修改后即时生效。",
-        "perCliOverride": "按 CLI 覆盖仅作用于经网关接管的对应 CLI 流量；直连 /plugin/*（模型路由与单渠道直连）始终使用「转发与容错」中的全局默认，不受按 CLI 覆盖影响。"
+        "perCliOverride": "按 CLI 覆盖仅作用于经网关接管的对应 CLI 流量；直连 /plugin/*（模型路由与单渠道直连）始终使用「转发与容错」中的全局默认，不受按 CLI 覆盖影响。",
+        "claudeAutoModeForceLocalClassifierDefault": "默认关闭；仅对经网关接管的 Claude Code 生效。",
+        "claudeAutoModeForceLocalClassifier": "开启后，网关接管 Claude Code 时会向 settings.json 的 env 写入 CLAUDE_CODE_AUTO_MODE_SERVER=0，让 Auto mode 使用网关本地分类器适配，第三方渠道与推理模型也能正常使用 Auto mode。不会覆盖你原文件里的 CLAUDE_CODE_AUTO_MODE_SERVER；纯官方 Anthropic 直连渠道或已开启服务器端安全检查时会自动让位，不写入该值。",
+        "claudeSafeguardsEnabledDefault": "默认关闭；开启后需指定下方审核模型。",
+        "claudeSafeguardsEnabled": "开启后，本机网关会调用下方指定的审核模型评估 Auto mode 的 dangerous_tool_use 调用，并把结果以 safeguard_results 回注给 Claude Code。审核模型异常或超时会按安全优先拒绝自动放行；每次审核调用都会记入请求明细与统计。",
+        "claudeSafeguardsClassifierModel": "从分组下拉选择模型路由、插件渠道、自定义渠道或 Claude 供应商模型，也可直接输入自定义模型 ID（如 12345678/claude-haiku-4-5）；留空时安全检查返回 unsupported。",
+        "claudeSafeguardsTimeout": "单次调用审核模型的超时时间，范围 5–120 秒，默认 20 秒；超时按安全优先拒绝自动放行。"
       },
       "perCli": {
         "firstByte": "首包",
@@ -1475,6 +1486,20 @@
           "seconds60": "60 秒",
           "seconds120": "2 分钟",
           "seconds300": "5 分钟"
+        }
+      },
+      "claudeAutoMode": {
+        "modelPlaceholder": "选择或输入审核模型 ID",
+        "modelTooLong": "模型 ID 不能超过 {{max}} 个字符",
+        "modelControlChar": "模型 ID 不能包含控制字符",
+        "timeoutInvalid": "请输入 {{min}}–{{max}} 之间的整数秒数",
+        "missingModelTitle": "尚未指定审核模型",
+        "missingModelDescription": "已开启服务器端安全检查，但审核模型为空，安全检查会返回 unsupported，Claude Code 将退回手动确认。",
+        "groups": {
+          "modelRoutes": "模型路由",
+          "pluginProviders": "插件渠道",
+          "customChannels": "自定义渠道",
+          "claudeProviders": "Claude 供应商模型"
         }
       }
     },

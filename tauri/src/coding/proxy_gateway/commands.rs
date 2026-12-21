@@ -201,6 +201,9 @@ pub async fn proxy_gateway_update_settings(
     let previous = settings::load_settings_from_sqlite_state(&sqlite_state)?;
     let saved = settings::save_settings(&sqlite_state, settings)?;
     let websocket_gate_changed = saved.codex_websocket_enabled != previous.codex_websocket_enabled;
+    let claude_auto_mode_env_changed = saved.claude_auto_mode_force_local_classifier
+        != previous.claude_auto_mode_force_local_classifier
+        || saved.claude_safeguards_enabled != previous.claude_safeguards_enabled;
     // The status bar title and the usage range both live in the tray; refresh
     // immediately instead of waiting for the periodic tick.
     let tray_usage_changed = saved.show_usage_in_status_bar != previous.show_usage_in_status_bar
@@ -235,6 +238,24 @@ pub async fn proxy_gateway_update_settings(
             Ok(false) => {}
             Err(error) => log::warn!(
                 "Failed to project the Codex WebSocket setting onto the taken-over config: {error}"
+            ),
+        }
+    }
+    // The Claude Code Auto mode switches project onto a taken-over
+    // `settings.json`: keep it in sync without rolling back the saved settings
+    // if the projection fails.
+    if claude_auto_mode_env_changed {
+        let sync_result = match proxy_gateway_paths(&app) {
+            Ok(paths) => {
+                cli_proxy::sync_claude_auto_mode_env_if_engaged(&sqlite_state, &paths, &saved).await
+            }
+            Err(error) => Err(error),
+        };
+        match sync_result {
+            Ok(true) => emit_gateway_cli_wsl_sync_request(&app, GatewayCliKey::Claude),
+            Ok(false) => {}
+            Err(error) => log::warn!(
+                "Failed to sync the Claude Code auto-mode env after updating gateway settings: {error}"
             ),
         }
     }

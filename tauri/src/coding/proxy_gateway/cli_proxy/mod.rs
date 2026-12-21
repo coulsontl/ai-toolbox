@@ -41,6 +41,11 @@ const CLAUDE_STANDARD_SONNET_MODEL: &str = "claude-sonnet-5";
 const CLAUDE_STANDARD_OPUS_MODEL: &str = "claude-opus-5";
 const CLAUDE_STANDARD_FABLE_MODEL: &str = "claude-fable-5";
 const CLAUDE_SETTINGS_KIND: &str = "claude_settings_json";
+/// Claude Code reads this env switch in Auto mode: `"0"` forces the local
+/// client-side classifier instead of asking the server for `safeguard_results`.
+const CLAUDE_AUTO_MODE_SERVER_ENV_KEY: &str = "CLAUDE_CODE_AUTO_MODE_SERVER";
+const CLAUDE_AUTO_MODE_SERVER_POINTER: &str = "/env/CLAUDE_CODE_AUTO_MODE_SERVER";
+const CLAUDE_AUTO_MODE_SERVER_MANAGED_FIELD: &str = "env.CLAUDE_CODE_AUTO_MODE_SERVER";
 const CODEX_CONFIG_KIND: &str = "codex_config_toml";
 const CODEX_AUTH_KIND: &str = "codex_auth_json";
 const GROK_CONFIG_KIND: &str = "grok_config_toml";
@@ -87,7 +92,7 @@ const DESKTOP_META_MANAGED_FIELDS: [&str; 2] = ["appliedId", "entries"];
 /// profile remains syntactically complete; the local gateway does not require it.
 const DESKTOP_GATEWAY_API_KEY: &str = GATEWAY_API_KEY;
 
-const CLAUDE_MANAGED_FIELDS: [&str; 15] = [
+const CLAUDE_MANAGED_FIELDS: [&str; 16] = [
     "env.ANTHROPIC_BASE_URL",
     "env.ANTHROPIC_AUTH_TOKEN",
     "env.ANTHROPIC_API_KEY",
@@ -103,6 +108,7 @@ const CLAUDE_MANAGED_FIELDS: [&str; 15] = [
     "env.CLAUDE_CODE_SUBAGENT_MODEL",
     "env.ANTHROPIC_CUSTOM_MODEL_OPTION",
     "env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
+    CLAUDE_AUTO_MODE_SERVER_MANAGED_FIELD,
 ];
 
 const CLAUDE_MODEL_FIELD_POINTERS: [&str; 12] = [
@@ -685,7 +691,9 @@ pub async fn engage_single_cli(
         codex_auth_backup_content.as_deref(),
         codex_auth_preservation_enabled_for_cli(db, cli_key)?,
         &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
-    ) {
+    )
+    .await
+    {
         // Early enabled manifest protects the original .bak, but a failed apply must not leave
         // the CLI looking "taken over" with a half-patched runtime config.
         let _ = restore_gateway_config(cli_key, paths, &targets, &manifest);
@@ -909,7 +917,9 @@ pub async fn engage_aggregate_cli(
         codex_auth_backup_content.as_deref(),
         codex_auth_preservation_enabled_for_cli(db, cli_key)?,
         &subagent_defaults,
-    ) {
+    )
+    .await
+    {
         let _ = restore_gateway_config(cli_key, paths, &targets_for_apply, &manifest);
         manifest.enabled = false;
         manifest.updated_at = chrono::Utc::now().to_rfc3339();
@@ -1230,7 +1240,9 @@ pub async fn engage_failover_cli(
             codex_auth_backup_content.as_deref(),
             codex_auth_preservation_enabled_for_cli(db, cli_key)?,
             &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
-        ) {
+        )
+        .await
+        {
             // Roll back half-applied failover fields to the single-mode gateway config.
             let _ = apply_gateway_config(
                 db,
@@ -1243,7 +1255,8 @@ pub async fn engage_failover_cli(
                 codex_auth_backup_content.as_deref(),
                 codex_auth_preservation_enabled_for_cli(db, cli_key)?,
                 &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
-            );
+            )
+            .await;
             return Err(error);
         }
         sync_manifest_managed_fields(&mut manifest, &targets);
@@ -1302,7 +1315,8 @@ pub async fn disengage_failover_cli(
             codex_auth_backup_content.as_deref(),
             codex_auth_preservation_enabled_for_cli(db, cli_key)?,
             &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
-        )?;
+        )
+        .await?;
         // Stop owning the `[agents]` keys this takeover wrote. Runs before
         // `manifest.aggregate` is cleared below, because that block is what
         // records which keys we manage. Leaving them behind would point the
@@ -1424,6 +1438,116 @@ pub async fn restore_cli_direct(
     manifest.updated_at = chrono::Utc::now().to_rfc3339();
     write_manifest(paths, cli_key, &manifest)?;
     Ok(cli_takeover_status(db, paths, cli_key, gateway_status).await)
+}
+
+/// Keep a taken-over Claude Code `settings.json` in sync with the Auto mode
+/// settings after the user toggles them.
+///
+/// The gateway owns `env.CLAUDE_CODE_AUTO_MODE_SERVER` only when the original
+/// file (the backup) did not set it. When the file is rewritten, the manifest
+/// is refreshed through the same writer the takeover uses so its managed
+/// fields and backup hash/size stay consistent and status does not report
+/// drift.
+/// Returns whether `settings.json` was actually rewritten; the caller uses
+/// that to decide if the change needs propagating to a WSL-direct install.
+pub async fn sync_claude_auto_mode_env_if_engaged(
+    db: &SqliteDbState,
+    paths: &ProxyGatewayPaths,
+    settings: &ProxyGatewaySettings,
+) -> Result<bool, String> {
+    let cli_key = GatewayCliKey::Claude;
+    let Some(mut manifest) = read_manifest(paths, cli_key).map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    if !manifest.enabled {
+        return Ok(false);
+    }
+    let Some(file_index) = manifest
+        .files
+        .iter()
+        .position(|file| file.kind == CLAUDE_SETTINGS_KIND)
+    else {
+        return Ok(false);
+    };
+    let settings_path = PathBuf::from(&manifest.files[file_index].path);
+    if !settings_path.exists() {
+        // A missing runtime file is a drifted takeover; never recreate it here.
+        return Ok(false);
+    }
+    let backup_json = if manifest.files[file_index].existed {
+        backup_content(paths, cli_key, &manifest, CLAUDE_SETTINGS_KIND)?
+            .map(|content| {
+                serde_json::from_str::<Value>(&content)
+                    .map_err(|error| format!("Failed to parse Claude gateway backup: {error}"))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    // The user's own explicit value in the original file is never touched.
+    let user_owns_auto_mode_env = backup_json
+        .as_ref()
+        .is_some_and(|backup| backup.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).is_some());
+    let mut env_changed = false;
+    if !user_owns_auto_mode_env {
+        let answered_natively = claude_manifest_answered_natively(db, &manifest).await;
+        let force_local_auto_mode_classifier = settings.claude_auto_mode_force_local_classifier
+            && !settings.claude_safeguards_enabled
+            && !answered_natively;
+        let desired_value =
+            force_local_auto_mode_classifier.then(|| Value::String("0".to_string()));
+        let mut value = read_json_file(&settings_path)?;
+        let root = ensure_json_object(&mut value);
+        let env = ensure_json_object(
+            root.entry("env".to_string())
+                .or_insert_with(|| Value::Object(Map::new())),
+        );
+        if env.get(CLAUDE_AUTO_MODE_SERVER_ENV_KEY) != desired_value.as_ref() {
+            match desired_value {
+                Some(next_value) => {
+                    env.insert(CLAUDE_AUTO_MODE_SERVER_ENV_KEY.to_string(), next_value);
+                }
+                None => {
+                    env.remove(CLAUDE_AUTO_MODE_SERVER_ENV_KEY);
+                }
+            }
+            write_json_file(&settings_path, &value)?;
+            env_changed = true;
+        }
+    }
+    let mut manifest_changed = false;
+    {
+        let file = &mut manifest.files[file_index];
+        if !file
+            .managed_fields
+            .iter()
+            .any(|field| field == CLAUDE_AUTO_MODE_SERVER_MANAGED_FIELD)
+        {
+            file.managed_fields
+                .push(CLAUDE_AUTO_MODE_SERVER_MANAGED_FIELD.to_string());
+            manifest_changed = true;
+        }
+        if file.existed && !file.backup_rel_path.is_empty() {
+            let backup_path = paths.backup_dir(cli_key).join(&file.backup_rel_path);
+            if let Ok(bytes) = fs::read(&backup_path) {
+                let size = bytes.len() as u64;
+                let sha256 = sha256_hex(&bytes);
+                if file.backup_size != Some(size)
+                    || file.backup_sha256.as_deref() != Some(sha256.as_str())
+                {
+                    file.backup_size = Some(size);
+                    file.backup_sha256 = Some(sha256);
+                    manifest_changed = true;
+                }
+            }
+        }
+    }
+    if manifest_changed {
+        manifest.updated_at = chrono::Utc::now().to_rfc3339();
+        write_manifest(paths, cli_key, &manifest)?;
+    }
+    Ok(env_changed)
 }
 
 /// Re-project the Codex WebSocket capability after the gateway setting changed.
@@ -2421,7 +2545,69 @@ fn sync_manifest_managed_fields(manifest: &mut CliProxyManifest, targets: &CliPr
     }
 }
 
-fn apply_gateway_config(
+/// Whether a candidate always answers Auto mode `safeguard_results` itself:
+/// a direct, non-plugin Anthropic Messages channel whose host is exactly
+/// `api.anthropic.com` (case-insensitive).
+fn provider_answered_natively_by_anthropic(provider: &UpstreamProvider) -> bool {
+    provider.target_protocol == AiProtocol::AnthropicMessages
+        && provider.plugin_provider.is_none()
+        && reqwest::Url::parse(provider.base_url.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"))
+}
+
+/// Whether every Claude candidate reachable in the taken-over mode is a
+/// native official Anthropic endpoint. Empty or unreadable candidate sets
+/// fail closed (`false`) so the local classifier stays forced.
+async fn claude_takeover_answered_natively(
+    db: &SqliteDbState,
+    mode: GatewayProxyMode,
+    primary_provider: &UpstreamProvider,
+) -> bool {
+    match mode {
+        GatewayProxyMode::Single => provider_answered_natively_by_anthropic(primary_provider),
+        GatewayProxyMode::Failover => {
+            if !provider_answered_natively_by_anthropic(primary_provider) {
+                return false;
+            }
+            match load_candidate_providers(db, GatewayCliKey::Claude).await {
+                Ok(candidates) if !candidates.is_empty() => candidates
+                    .iter()
+                    .all(provider_answered_natively_by_anthropic),
+                _ => false,
+            }
+        }
+        GatewayProxyMode::Aggregate => false,
+    }
+}
+
+async fn claude_manifest_answered_natively(
+    db: &SqliteDbState,
+    manifest: &CliProxyManifest,
+) -> bool {
+    match manifest.mode {
+        GatewayProxyMode::Single => {
+            match load_proxyable_provider(db, GatewayCliKey::Claude, &manifest.primary_provider_id)
+                .await
+            {
+                Ok(provider) => provider_answered_natively_by_anthropic(&provider),
+                Err(_) => false,
+            }
+        }
+        GatewayProxyMode::Failover => {
+            match load_candidate_providers(db, GatewayCliKey::Claude).await {
+                Ok(candidates) if !candidates.is_empty() => candidates
+                    .iter()
+                    .all(provider_answered_natively_by_anthropic),
+                _ => false,
+            }
+        }
+        GatewayProxyMode::Aggregate => false,
+    }
+}
+
+async fn apply_gateway_config(
     db: &SqliteDbState,
     cli_key: GatewayCliKey,
     targets: &mut CliProxyTargets,
@@ -2438,12 +2624,20 @@ fn apply_gateway_config(
             let Some(primary_provider) = primary_provider else {
                 return Err("Claude Gateway proxy requires a primary provider".to_string());
             };
+            let gateway_settings = settings::load_settings_from_sqlite_state(db)?;
+            let candidates_answered_natively =
+                claude_takeover_answered_natively(db, mode, primary_provider).await;
+            let force_local_auto_mode_classifier = gateway_settings
+                .claude_auto_mode_force_local_classifier
+                && !gateway_settings.claude_safeguards_enabled
+                && !candidates_answered_natively;
             patch_claude_settings(
                 required_target_path(targets, CLAUDE_SETTINGS_KIND)?,
                 &cli_gateway_endpoint(cli_key, base_origin),
                 primary_provider,
                 mode == GatewayProxyMode::Failover,
                 claude_backup_content,
+                force_local_auto_mode_classifier,
             )
         }
         GatewayCliKey::ClaudeDesktop => {
@@ -3239,11 +3433,23 @@ fn patch_claude_settings(
     primary_provider: &UpstreamProvider,
     write_model_fields: bool,
     backup_content: Option<&str>,
+    force_local_auto_mode_classifier: bool,
 ) -> Result<(), String> {
     let mut value = if path.exists() {
         read_json_file(path)?
     } else {
         Value::Object(Map::new())
+    };
+    let backup = backup_content
+        .map(|content| serde_json::from_str::<Value>(content))
+        .transpose()
+        .map_err(|error| format!("Failed to parse Claude gateway backup: {error}"))?;
+    // A value the user wrote in the original settings.json always wins: the
+    // backup is authoritative when present, and the on-disk value is the
+    // pre-takeover original when no backup content is supplied.
+    let user_auto_mode_value = match backup.as_ref() {
+        Some(backup) => backup.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).cloned(),
+        None => value.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).cloned(),
     };
     let root = ensure_json_object(&mut value);
     let env = root
@@ -3259,6 +3465,16 @@ fn patch_claude_settings(
         "ANTHROPIC_AUTH_TOKEN".to_string(),
         Value::String(GATEWAY_API_KEY.to_string()),
     );
+    if let Some(user_value) = user_auto_mode_value {
+        env.insert(CLAUDE_AUTO_MODE_SERVER_ENV_KEY.to_string(), user_value);
+    } else if force_local_auto_mode_classifier {
+        env.insert(
+            CLAUDE_AUTO_MODE_SERVER_ENV_KEY.to_string(),
+            Value::String("0".to_string()),
+        );
+    } else {
+        env.remove(CLAUDE_AUTO_MODE_SERVER_ENV_KEY);
+    }
 
     if write_model_fields {
         env.insert(
@@ -3331,10 +3547,8 @@ fn patch_claude_settings(
                 Value::String(model_name),
             );
         }
-    } else if let Some(backup_content) = backup_content {
-        let backup = serde_json::from_str::<Value>(backup_content)
-            .map_err(|error| format!("Failed to parse Claude gateway backup: {error}"))?;
-        restore_json_pointer_fields(&mut value, Some(&backup), &CLAUDE_MODEL_FIELD_POINTERS);
+    } else if let Some(backup) = backup.as_ref() {
+        restore_json_pointer_fields(&mut value, Some(backup), &CLAUDE_MODEL_FIELD_POINTERS);
     }
     write_json_file(path, &value)
 }
@@ -3376,6 +3590,7 @@ fn restore_claude_settings(path: &Path, backup_content: Option<&str>) -> Result<
             "/env/CLAUDE_CODE_SUBAGENT_MODEL",
             "/env/ANTHROPIC_CUSTOM_MODEL_OPTION",
             "/env/ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
+            CLAUDE_AUTO_MODE_SERVER_POINTER,
         ],
     );
     // Older gateway takeovers wrote reasoning model as a managed field.
@@ -4622,6 +4837,7 @@ mod tests {
             &primary_provider,
             true,
             None,
+            false,
         )
         .unwrap();
         let patched = read_json_file(&settings_path).unwrap();
@@ -4756,6 +4972,7 @@ mod tests {
             &primary_provider,
             true,
             None,
+            false,
         )
         .unwrap();
 
@@ -4798,6 +5015,7 @@ mod tests {
             &primary_provider,
             true,
             None,
+            false,
         )
         .unwrap();
 
@@ -4834,6 +5052,7 @@ mod tests {
             &primary_provider,
             true,
             None,
+            false,
         )
         .unwrap();
 
@@ -4883,6 +5102,7 @@ mod tests {
             &primary_provider,
             false,
             Some("{}"),
+            false,
         )
         .unwrap();
 
@@ -6205,7 +6425,7 @@ base_url = "http://127.0.0.1:9999/openai/v1"
         )
         .unwrap();
         let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
-        apply_gateway_config(
+        crate::host::async_runtime::block_on(apply_gateway_config(
             &db,
             GatewayCliKey::Claude,
             &mut targets,
@@ -6216,7 +6436,7 @@ base_url = "http://127.0.0.1:9999/openai/v1"
             None,
             false,
             &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
-        )
+        ))
         .unwrap();
         write_manifest(&paths, GatewayCliKey::Claude, &single_manifest).unwrap();
 
@@ -7585,5 +7805,488 @@ api_backend = "responses"
             file_path.exists(),
             "pre-existing file must be untouched by the delete path"
         );
+    }
+
+    fn claude_relay_provider() -> UpstreamProvider {
+        let mut provider = claude_test_provider(Some("provider-default"), None, None, None);
+        provider.base_url = "https://relay.example.com/anthropic".to_string();
+        provider
+    }
+
+    fn claude_official_provider() -> UpstreamProvider {
+        let mut provider = claude_test_provider(None, None, None, None);
+        provider.base_url = "https://api.anthropic.com".to_string();
+        provider
+    }
+
+    fn claude_single_targets(settings_path: &Path) -> CliProxyTargets {
+        CliProxyTargets {
+            runtime_root: settings_path.parent().unwrap().to_path_buf(),
+            is_wsl_direct: false,
+            files: vec![CliProxyTarget {
+                kind: CLAUDE_SETTINGS_KIND,
+                path: settings_path.to_path_buf(),
+                managed_fields: static_managed_fields(&CLAUDE_MANAGED_FIELDS),
+            }],
+        }
+    }
+
+    fn claude_auto_mode_gateway_settings(
+        force_local_classifier: bool,
+        safeguards_enabled: bool,
+    ) -> ProxyGatewaySettings {
+        let mut settings = ProxyGatewaySettings::default();
+        settings.claude_auto_mode_force_local_classifier = force_local_classifier;
+        settings.claude_safeguards_enabled = safeguards_enabled;
+        settings
+    }
+
+    fn apply_claude_single_config_for_test(
+        provider: &UpstreamProvider,
+        settings: ProxyGatewaySettings,
+        settings_path: &Path,
+        backup_content: Option<&str>,
+    ) {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut targets = claude_single_targets(settings_path);
+        crate::host::async_runtime::block_on(async {
+            settings::save_settings(&db, settings).unwrap();
+            apply_gateway_config(
+                &db,
+                GatewayCliKey::Claude,
+                &mut targets,
+                "http://127.0.0.1:37123",
+                Some(provider),
+                GatewayProxyMode::Single,
+                backup_content,
+                None,
+                false,
+                &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
+            )
+            .await
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_auto_mode_force_off_does_not_write_auto_mode_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        write_json_file(
+            &settings_path,
+            &json!({"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": false}}),
+        )
+        .unwrap();
+        let backup = fs::read_to_string(&settings_path).unwrap();
+        let provider = claude_relay_provider();
+
+        patch_claude_settings(
+            &settings_path,
+            "http://127.0.0.1:37123/anthropic",
+            &provider,
+            true,
+            Some(&backup),
+            false,
+        )
+        .unwrap();
+
+        let patched = read_json_file(&settings_path).unwrap();
+        assert!(patched.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).is_none());
+        assert_eq!(
+            patched
+                .pointer("/env/CLAUDE_CODE_ENABLE_TELEMETRY")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn claude_auto_mode_force_writes_zero_for_non_native_candidates_and_restore_removes_it() {
+        let mut cross_protocol_provider = claude_official_provider();
+        cross_protocol_provider.target_protocol = AiProtocol::OpenAiChat;
+
+        for provider in [claude_relay_provider(), cross_protocol_provider] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings_path = dir.path().join("settings.json");
+            write_json_file(
+                &settings_path,
+                &json!({
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://original.example.com",
+                        "KEEP_ME": "1"
+                    }
+                }),
+            )
+            .unwrap();
+            let backup = fs::read_to_string(&settings_path).unwrap();
+
+            apply_claude_single_config_for_test(
+                &provider,
+                claude_auto_mode_gateway_settings(true, false),
+                &settings_path,
+                Some(&backup),
+            );
+
+            let patched = read_json_file(&settings_path).unwrap();
+            assert_eq!(
+                patched
+                    .pointer(CLAUDE_AUTO_MODE_SERVER_POINTER)
+                    .and_then(Value::as_str),
+                Some("0"),
+                "non-native candidate {:?} must force the local classifier",
+                provider.base_url
+            );
+            assert_eq!(
+                patched.pointer("/env/KEEP_ME").and_then(Value::as_str),
+                Some("1")
+            );
+
+            restore_claude_settings(&settings_path, Some(&backup)).unwrap();
+            let restored = read_json_file(&settings_path).unwrap();
+            assert!(restored.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).is_none());
+            assert_eq!(
+                restored
+                    .pointer("/env/ANTHROPIC_BASE_URL")
+                    .and_then(Value::as_str),
+                Some("https://original.example.com")
+            );
+        }
+    }
+
+    #[test]
+    fn claude_auto_mode_force_is_suppressed_when_safeguards_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        write_json_file(
+            &settings_path,
+            &json!({"env": {"ANTHROPIC_BASE_URL": "https://original.example.com"}}),
+        )
+        .unwrap();
+        let backup = fs::read_to_string(&settings_path).unwrap();
+
+        apply_claude_single_config_for_test(
+            &claude_relay_provider(),
+            claude_auto_mode_gateway_settings(true, true),
+            &settings_path,
+            Some(&backup),
+        );
+
+        let patched = read_json_file(&settings_path).unwrap();
+        assert!(patched.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).is_none());
+    }
+
+    #[test]
+    fn claude_auto_mode_force_is_suppressed_for_official_native_anthropic_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        write_json_file(
+            &settings_path,
+            &json!({"env": {"ANTHROPIC_BASE_URL": "https://original.example.com"}}),
+        )
+        .unwrap();
+        let backup = fs::read_to_string(&settings_path).unwrap();
+
+        apply_claude_single_config_for_test(
+            &claude_official_provider(),
+            claude_auto_mode_gateway_settings(true, false),
+            &settings_path,
+            Some(&backup),
+        );
+
+        let patched = read_json_file(&settings_path).unwrap();
+        assert!(patched.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).is_none());
+    }
+
+    #[test]
+    fn claude_auto_mode_user_value_is_preserved_through_takeover_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let original = json!({
+            "env": {
+                "CLAUDE_CODE_AUTO_MODE_SERVER": "1",
+                "ANTHROPIC_BASE_URL": "https://original.example.com"
+            }
+        });
+        write_json_file(&settings_path, &original).unwrap();
+        let backup = write_json_value_to_string(&original).unwrap();
+        let provider = claude_relay_provider();
+
+        patch_claude_settings(
+            &settings_path,
+            "http://127.0.0.1:37123/anthropic",
+            &provider,
+            true,
+            Some(&backup),
+            true,
+        )
+        .unwrap();
+        let patched = read_json_file(&settings_path).unwrap();
+        assert_eq!(
+            patched
+                .pointer(CLAUDE_AUTO_MODE_SERVER_POINTER)
+                .and_then(Value::as_str),
+            Some("1")
+        );
+
+        restore_claude_settings(&settings_path, Some(&backup)).unwrap();
+        let restored = read_json_file(&settings_path).unwrap();
+        assert_eq!(
+            restored
+                .pointer(CLAUDE_AUTO_MODE_SERVER_POINTER)
+                .and_then(Value::as_str),
+            Some("1")
+        );
+
+        // Without backup content, the pre-takeover value already on disk is
+        // still treated as the user's own value.
+        let no_backup_path = dir.path().join("settings-no-backup.json");
+        write_json_file(&no_backup_path, &original).unwrap();
+        patch_claude_settings(
+            &no_backup_path,
+            "http://127.0.0.1:37123/anthropic",
+            &provider,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        let patched = read_json_file(&no_backup_path).unwrap();
+        assert_eq!(
+            patched
+                .pointer(CLAUDE_AUTO_MODE_SERVER_POINTER)
+                .and_then(Value::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn sync_claude_auto_mode_env_rewrites_engaged_settings_and_refreshes_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path().join("app-data"));
+        let runtime_dir = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let settings_path = runtime_dir.join("settings.json");
+        let original = json!({"env": {"ANTHROPIC_BASE_URL": "https://original.example.com"}});
+        let backup_text = format!("{}\n", write_json_value_to_string(&original).unwrap());
+        fs::create_dir_all(paths.backup_dir(GatewayCliKey::Claude)).unwrap();
+        fs::write(
+            paths
+                .backup_dir(GatewayCliKey::Claude)
+                .join(format!("{CLAUDE_SETTINGS_KIND}.bak")),
+            &backup_text,
+        )
+        .unwrap();
+        write_json_file(
+            &settings_path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123/anthropic",
+                    "ANTHROPIC_AUTH_TOKEN": GATEWAY_API_KEY
+                }
+            }),
+        )
+        .unwrap();
+
+        let mut manifest = CliProxyManifest::new(
+            GatewayCliKey::Claude,
+            "http://127.0.0.1:37123".to_string(),
+            "2026-06-01T00:00:00Z".to_string(),
+            GatewayProxyMode::Single,
+            "provider-1".to_string(),
+        );
+        // Simulate a manifest written before this field existed.
+        let legacy_managed_fields = CLAUDE_MANAGED_FIELDS
+            .iter()
+            .filter(|field| **field != CLAUDE_AUTO_MODE_SERVER_MANAGED_FIELD)
+            .map(|field| (*field).to_string())
+            .collect();
+        manifest.files = vec![CliProxyManifestFile {
+            kind: CLAUDE_SETTINGS_KIND.to_string(),
+            path: path_to_string(&settings_path),
+            existed: true,
+            backup_rel_path: format!("{CLAUDE_SETTINGS_KIND}.bak"),
+            backup_sha256: None,
+            backup_size: None,
+            managed_fields: legacy_managed_fields,
+        }];
+        write_manifest(&paths, GatewayCliKey::Claude, &manifest).unwrap();
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let mut settings = claude_auto_mode_gateway_settings(true, false);
+        let changed = crate::host::async_runtime::block_on(sync_claude_auto_mode_env_if_engaged(
+            &db, &paths, &settings,
+        ))
+        .unwrap();
+        assert!(changed, "rewriting the auto-mode env must report a change");
+
+        let patched = read_json_file(&settings_path).unwrap();
+        assert_eq!(
+            patched
+                .pointer(CLAUDE_AUTO_MODE_SERVER_POINTER)
+                .and_then(Value::as_str),
+            Some("0")
+        );
+
+        let refreshed = read_manifest(&paths, GatewayCliKey::Claude)
+            .unwrap()
+            .unwrap();
+        let file = &refreshed.files[0];
+        assert!(file
+            .managed_fields
+            .iter()
+            .any(|field| field == CLAUDE_AUTO_MODE_SERVER_MANAGED_FIELD));
+        assert_eq!(file.backup_size, Some(backup_text.len() as u64));
+        assert_eq!(
+            file.backup_sha256.as_deref(),
+            Some(sha256_hex(backup_text.as_bytes()).as_str())
+        );
+        assert!(manifest_restore_available(
+            &paths,
+            GatewayCliKey::Claude,
+            &refreshed
+        ));
+
+        // Turning the switch off clears the gateway-owned env value and leaves
+        // the manifest's recorded backup hash/size identical (no drift).
+        settings.claude_auto_mode_force_local_classifier = false;
+        let cleared_changed =
+            crate::host::async_runtime::block_on(sync_claude_auto_mode_env_if_engaged(
+                &db, &paths, &settings,
+            ))
+            .unwrap();
+        assert!(
+            cleared_changed,
+            "clearing the auto-mode env must report a change"
+        );
+        let cleared = read_json_file(&settings_path).unwrap();
+        assert!(cleared.pointer(CLAUDE_AUTO_MODE_SERVER_POINTER).is_none());
+        let unchanged =
+            crate::host::async_runtime::block_on(sync_claude_auto_mode_env_if_engaged(
+                &db, &paths, &settings,
+            ))
+            .unwrap();
+        assert!(
+            !unchanged,
+            "an already-synced settings.json must report no change"
+        );
+        let after_clear = read_manifest(&paths, GatewayCliKey::Claude)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_clear.files[0].backup_sha256,
+            refreshed.files[0].backup_sha256
+        );
+        assert_eq!(
+            after_clear.files[0].backup_size,
+            refreshed.files[0].backup_size
+        );
+    }
+
+    #[test]
+    fn sync_claude_auto_mode_env_leaves_user_supplied_value_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path().join("app-data"));
+        let runtime_dir = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let settings_path = runtime_dir.join("settings.json");
+        let original = json!({
+            "env": {
+                "CLAUDE_CODE_AUTO_MODE_SERVER": "1",
+                "ANTHROPIC_BASE_URL": "https://original.example.com"
+            }
+        });
+        let backup_text = format!("{}\n", write_json_value_to_string(&original).unwrap());
+        fs::create_dir_all(paths.backup_dir(GatewayCliKey::Claude)).unwrap();
+        fs::write(
+            paths
+                .backup_dir(GatewayCliKey::Claude)
+                .join(format!("{CLAUDE_SETTINGS_KIND}.bak")),
+            &backup_text,
+        )
+        .unwrap();
+        write_json_file(
+            &settings_path,
+            &json!({
+                "env": {
+                    "CLAUDE_CODE_AUTO_MODE_SERVER": "1",
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:37123/anthropic",
+                    "ANTHROPIC_AUTH_TOKEN": GATEWAY_API_KEY
+                }
+            }),
+        )
+        .unwrap();
+
+        let mut manifest = CliProxyManifest::new(
+            GatewayCliKey::Claude,
+            "http://127.0.0.1:37123".to_string(),
+            "2026-06-01T00:00:00Z".to_string(),
+            GatewayProxyMode::Single,
+            "provider-1".to_string(),
+        );
+        manifest.files = vec![CliProxyManifestFile {
+            kind: CLAUDE_SETTINGS_KIND.to_string(),
+            path: path_to_string(&settings_path),
+            existed: true,
+            backup_rel_path: format!("{CLAUDE_SETTINGS_KIND}.bak"),
+            backup_sha256: None,
+            backup_size: None,
+            managed_fields: static_managed_fields(&CLAUDE_MANAGED_FIELDS),
+        }];
+        write_manifest(&paths, GatewayCliKey::Claude, &manifest).unwrap();
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = claude_auto_mode_gateway_settings(false, false);
+        let changed = crate::host::async_runtime::block_on(sync_claude_auto_mode_env_if_engaged(
+            &db, &paths, &settings,
+        ))
+        .unwrap();
+        assert!(
+            !changed,
+            "a user-supplied auto-mode value must report no change"
+        );
+
+        let current = read_json_file(&settings_path).unwrap();
+        assert_eq!(
+            current
+                .pointer(CLAUDE_AUTO_MODE_SERVER_POINTER)
+                .and_then(Value::as_str),
+            Some("1"),
+            "a user-supplied value from the backup must never be removed or overwritten"
+        );
+    }
+
+    #[test]
+    fn claude_native_answer_predicate_requires_official_anthropic_messages_without_plugin() {
+        let official = claude_official_provider();
+        assert!(provider_answered_natively_by_anthropic(&official));
+
+        let mut uppercase = official.clone();
+        uppercase.base_url = "https://API.Anthropic.COM/v1".to_string();
+        assert!(provider_answered_natively_by_anthropic(&uppercase));
+
+        let mut relay = official.clone();
+        relay.base_url = "https://relay.example.com".to_string();
+        assert!(!provider_answered_natively_by_anthropic(&relay));
+
+        let mut lookalike = official.clone();
+        lookalike.base_url = "https://api.anthropic.com.evil.example".to_string();
+        assert!(!provider_answered_natively_by_anthropic(&lookalike));
+
+        let mut cross_protocol = official.clone();
+        cross_protocol.target_protocol = AiProtocol::OpenAiChat;
+        assert!(!provider_answered_natively_by_anthropic(&cross_protocol));
+
+        let mut plugin = official.clone();
+        plugin.plugin_provider = Some(crate::plugins::gateway_bridge::PluginProviderRef {
+            plugin_spec: "demo".to_string(),
+            provider_id: "claude".to_string(),
+            account_key: None,
+            account_strategy: crate::plugins::gateway_bridge::PluginAccountStrategy::AutoRotate,
+        });
+        assert!(!provider_answered_natively_by_anthropic(&plugin));
+
+        let mut invalid = official;
+        invalid.base_url = "not a url".to_string();
+        assert!(!provider_answered_natively_by_anthropic(&invalid));
     }
 }

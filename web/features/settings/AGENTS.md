@@ -16,6 +16,7 @@
 - WSL 的持久化警告不只来自 Skills：后端已把文件/MCP/Onboarding 的非致命问题也并入同一次 `lastSyncWarnings` 快照，因此 WSL 侧该字段的标题是「上次同步警告」（`settings.wsl.lastSyncWarnings`），SSH 侧仍只承载 Skills 警告。不要把 WSL 文案改回「上次 Skills 同步警告」。
 - Claude Onboarding 同步失败属于 warning 而非 error（issue #449）：后端把它 push 进 `warnings`，前端经 `Onboarding sync: …` 前缀进入 `onboardingSyncFailed`，再由 `onboardingSyncParseFailed` / `onboardingSyncNotObject` 拆出 distro、目标路径和“原文件未修改”。文案必须保留“其余同步结果不受影响”的语义，不能写成整轮同步失败。
 - 同一段 claude.json 诊断有两条到达路径：onboarding 同步用 `Onboarding sync: ` 包装，MCP 同步用 `Claude Code: ` 包装后又套进旧的 `WSL ~/.claude.json 同步已跳过：…` 句子。`translateClaudeJsonWarning` 必须同时接受这两种前缀（并且整体解析先于通用的 `"; "` 拆串），否则中文界面会嵌进一整段英文。`Claude plugins metadata rewrite` 属于 best-effort，走 warning 通道而不是 error，否则同一次同步会同时显示成功图标和红色错误横幅。
+- 网关设置「转发与容错」分区新增「Claude Code 自动模式」子组（实际分区为 `resilience`，`GatewaySettingsPanel.tsx`）：独立开关「强制本地分类器」、服务端 Guard Model 开关、可搜索分组下拉 + 手填审核模型、超时输入。四类模型候选源（模型路由 / 插件渠道 / 自定义渠道 / Claude Code 渠道）首次进入该分区时用 `Promise.allSettled` 并行加载，单个源失败静默降级为空组，不阻塞手填与保存；模型候选构建、模型校验（≤256 字符且无控制字符）与超时解析（5–120 秒）的纯函数与常量统一收口在 `web/features/coding/gateway/utils/claudeAutoModeOptions.ts`（`buildClaudeSafeguardsModelGroups` / `validateClaudeSafeguardsModel` / `parseClaudeSafeguardsTimeout`），不要在组件内重复实现。开启服务端 Guard Model 但审核模型为空时必须展示自绘 `InlineNotice` 警告（禁止 antd `<Alert>`），后端此时会 fail-closed 返回 `unsupported`。回归测试在 `web/test/features/coding/gateway/utils/claudeAutoModeOptions.test.ts`（覆盖四类源降级、过滤/去重/稳定排序、模型校验与超时解析）。
 
 ## 核心设计决策（Why）
 

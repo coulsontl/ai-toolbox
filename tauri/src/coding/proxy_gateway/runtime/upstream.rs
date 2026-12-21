@@ -1,4 +1,6 @@
 use super::compat::classifier_guard;
+use super::compat::claude_auto_mode;
+use super::compat::claude_safeguards;
 use super::compat::codex_aux_response::{build_aux_sse, shape_aux_response};
 use super::compat::codex_aux_task::{classify_codex_aux_task, CodexAuxTask};
 use super::compat::codex_remote_compaction::{
@@ -1349,6 +1351,16 @@ async fn begin_request_middleware(
     is_loopback_peer: bool,
 ) -> Result<RequestMiddlewareRun, DebugHttpResponse> {
     let state = MiddlewareState::new();
+    if claude_safeguards::is_internal_safeguard_request(request) {
+        // Internal classifier calls must not be rewritten by personas, plugin
+        // hooks or request middleware; they also must not recurse into another
+        // guard review.
+        return Ok(RequestMiddlewareRun {
+            state,
+            hook_run: None,
+            rewritten_request: None,
+        });
+    }
     let mut hook_run: Option<GatewayHookRun> = None;
     let mut rewritten_request: Option<DebugHttpRequest> = None;
     // The prompt persona engine runs before any plugin hook or middleware, so
@@ -1977,6 +1989,9 @@ fn maybe_reject_classifier_retry_loop(
     request: &DebugHttpRequest,
     route: &GatewayRoute,
 ) -> Option<DebugHttpResponse> {
+    if claude_safeguards::is_internal_safeguard_request(request) {
+        return None;
+    }
     if route.is_agent()
         || !matches!(
             route.cli_key,
@@ -2178,6 +2193,29 @@ async fn route_request_with_options_inner(
     if let Some(response) = maybe_reject_classifier_retry_loop(request, &route) {
         return response;
     }
+
+    // Server-side Claude Auto mode guard: capture classifier evidence from the
+    // original request, strip only the dangerous_tool_use extension before
+    // forwarding, and later inject `safeguard_results` into the main response.
+    let safeguard_preparation = (options.provider_override_id.is_none()
+        && !route.is_agent()
+        && route.plugin_provider_id.is_none())
+    .then(|| {
+        claude_safeguards::prepare_safeguard_plan(
+            request,
+            context,
+            route.cli_key,
+            route.route_name,
+            source_protocol_from_route(&route),
+            &route.forwarded_path,
+        )
+    })
+    .flatten();
+    let (safeguard_plan, safeguard_request) = match safeguard_preparation {
+        Some((plan, cleaned)) => (Some(plan), Some(cleaned)),
+        None => (None, None),
+    };
+    let request = safeguard_request.as_ref().unwrap_or(request);
 
     // Asynchronous gateway hooks run first (they may await I/O), then the
     // in-process middleware sees the body they left. A plugin-free
@@ -2381,6 +2419,15 @@ async fn route_request_with_options_inner(
         context.notify_privacy_masked(&response);
     }
     apply_response_middleware(context, request, &route, &mut response, &middleware_state).await;
+    if let Some(plan) = safeguard_plan.as_ref() {
+        Box::pin(claude_safeguards::apply_safeguard_results(
+            &mut response,
+            plan,
+            context,
+            db,
+        ))
+        .await;
+    }
     let mut response =
         finalize_middleware_response(response, middleware_request.as_ref(), &middleware_state);
     settle_gateway_hook_run(gateway_hook_run, request, &route, &mut response);
@@ -2749,7 +2796,7 @@ fn plugin_denied_response(
 /// Build the gateway route view of a `/plugin/<provider_id>/...` request.
 /// The CLI key only selects the matching source protocol; provider selection
 /// never runs for these routes.
-fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
+pub(super) fn plugin_gateway_route(plugin_route: &PluginRoute) -> GatewayRoute {
     let cli_key = match plugin_route.kind {
         PluginRouteKind::Probe
         | PluginRouteKind::Models { .. }
@@ -3146,7 +3193,7 @@ pub(super) async fn route_plugin_request(
                 }
             }
         }
-        PluginRouteKind::Inference { .. } => {
+        PluginRouteKind::Inference { source_protocol, .. } => {
             let Some(db) = context.db.as_ref() else {
                 return plugin_failure_response(
                     &route,
@@ -3155,8 +3202,27 @@ pub(super) async fn route_plugin_request(
                     "Proxy gateway was started without database access",
                 );
             };
+            let safeguard_preparation = options
+                .provider_override_id
+                .is_none()
+                .then(|| {
+                    claude_safeguards::prepare_safeguard_plan(
+                        request,
+                        context,
+                        route.cli_key,
+                        route.route_name,
+                        Some(source_protocol),
+                        &route.forwarded_path,
+                    )
+                })
+                .flatten();
+            let (safeguard_plan, safeguard_request) = match safeguard_preparation {
+                Some((plan, cleaned)) => (Some(plan), Some(cleaned)),
+                None => (None, None),
+            };
+            let forward_request = safeguard_request.as_ref().unwrap_or(request);
             let mut response = forward_plugin_inference(
-                request,
+                forward_request,
                 db,
                 context,
                 &route,
@@ -3165,6 +3231,15 @@ pub(super) async fn route_plugin_request(
                 options,
             )
             .await;
+            if let Some(plan) = safeguard_plan.as_ref() {
+                Box::pin(claude_safeguards::apply_safeguard_results(
+                    &mut response,
+                    plan,
+                    context,
+                    db,
+                ))
+                .await;
+            }
             // Attribute the request to the key that authenticated it. Local
             // failures are attributed too: they were made on the key's behalf.
             // A 403 channel rejection is not usage: a single-channel refusal
@@ -4051,7 +4126,8 @@ pub(super) fn status_text_for(status: u16) -> &'static str {
 /// Empty-body GET/HEAD probes carry no business text; both the request path
 /// and observability must agree that they legitimately skip privacy setup.
 pub(super) fn request_skips_privacy(request: &DebugHttpRequest) -> bool {
-    matches!(request.method.as_str(), "GET" | "HEAD") && request.body.is_empty()
+    claude_safeguards::is_internal_safeguard_request(request)
+        || (matches!(request.method.as_str(), "GET" | "HEAD") && request.body.is_empty())
 }
 
 /// Gateway auth style for a custom channel's wire protocol.
@@ -4667,7 +4743,7 @@ async fn send_resolved_endpoint_request(
 /// Forward one `/plugin/<provider_id>` inference request. The provider is
 /// synthesized from the plugin listing; conversion, SSE rewriting, usage
 /// parsing and response shaping all come from `send_upstream_request`.
-async fn forward_plugin_inference(
+pub(super) async fn forward_plugin_inference(
     request: &DebugHttpRequest,
     db: &SqliteDbState,
     context: &GatewayRuntimeContext,
@@ -5057,7 +5133,9 @@ async fn finish_plugin_inference_response(
         }
         response.privacy = Some(privacy);
     }
-    apply_response_middleware(context, request, route, &mut response, middleware_state).await;
+    if !claude_safeguards::is_internal_safeguard_request(request) {
+        apply_response_middleware(context, request, route, &mut response, middleware_state).await;
+    }
     let mut response = finalize_middleware_response(response, middleware_request, middleware_state);
     settle_gateway_hook_run(gateway_hook_run, request, route, &mut response);
     response
@@ -8152,7 +8230,7 @@ enum ModelRouterOutcome {
     ContinueFailover(DebugHttpResponse),
 }
 
-async fn forward_to_upstream(
+pub(super) async fn forward_to_upstream(
     request: &DebugHttpRequest,
     db: &SqliteDbState,
     context: &GatewayRuntimeContext,
@@ -8249,7 +8327,9 @@ async fn forward_to_upstream(
         }
     }
     // Connectivity tests pin a provider and model; never rewrite those requests.
-    let allow_provider_model_mapping = options.provider_override_id.is_none();
+    // Internal Claude safeguards classifier calls also target an exact model.
+    let allow_provider_model_mapping = options.provider_override_id.is_none()
+        && !claude_safeguards::is_internal_safeguard_request(request);
     // Aggregate mode resolves the target site from the model prefix instead of
     // from the manifest's primary provider. The prefix is authoritative, so the
     // per-channel default/family mapping must not run for it.
@@ -9274,7 +9354,11 @@ impl PluginAccountGuard {
         model: &str,
     ) -> Self {
         Self {
-            middleware: context.middleware().cloned(),
+            middleware: if claude_safeguards::is_internal_safeguard_request(request) {
+                None
+            } else {
+                context.middleware().cloned()
+            },
             // `onAccount` runs during an outbound attempt, so it speaks the
             // provider's target protocol.
             info: middleware_request_info_for_protocol(
@@ -9588,12 +9672,15 @@ async fn send_upstream_request(
     // cooldown state. If every candidate is vetoed the request must fail (or
     // fail over to another provider): silently falling back to the original
     // account would send through the account the middleware excluded.
+    // Internal safeguard classifier calls never run plugin hooks.
     if let (Some(reference), Some(middleware), Some(manager)) = (
         provider.plugin_provider.clone(),
         context.middleware(),
         context.plugin_manager.as_ref(),
     ) {
-        if middleware.has_on_account_hooks() {
+        if middleware.has_on_account_hooks()
+            && !claude_safeguards::is_internal_safeguard_request(request)
+        {
             let info = middleware_request_info_for_protocol(
                 request,
                 route,
@@ -9651,7 +9738,9 @@ async fn send_upstream_request(
     let mut provider_header_mutations = HeaderMutations::default();
     let mut provider_native_body: Option<Vec<u8>> = None;
     if let Some(middleware) = context.middleware() {
-        if middleware.has_provider_hooks() {
+        if middleware.has_provider_hooks()
+            && !claude_safeguards::is_internal_safeguard_request(request)
+        {
             let info = middleware_request_info(request, route, source_protocol);
             let target = ProviderTarget {
                 id: provider.id.clone(),
@@ -11805,6 +11894,7 @@ async fn build_gateway_response(
             response_body_bytes,
             body,
             body_stream,
+            stream_idle_timeout_override_secs: None,
             token_usage,
             first_token_ms: None,
             is_streaming,
@@ -12013,6 +12103,7 @@ async fn build_gateway_response(
             headers: response_headers,
             body: Vec::new(),
             body_stream: Some(Box::pin(body_stream)),
+            stream_idle_timeout_override_secs: None,
             response_body_bytes: 0,
             token_usage: TokenUsage::default(),
             first_token_ms: None,
@@ -12301,6 +12392,7 @@ async fn build_gateway_response(
         response_body_bytes,
         body,
         body_stream,
+        stream_idle_timeout_override_secs: None,
         token_usage,
         first_token_ms: None,
         is_streaming,
@@ -15059,6 +15151,7 @@ pub(super) fn buffered_gateway_response(
         response_body_bytes: body.len() as u64,
         body,
         body_stream: None,
+        stream_idle_timeout_override_secs: None,
         token_usage,
         first_token_ms: None,
         is_streaming: false,
@@ -17153,6 +17246,28 @@ fn build_upstream_body_for_provider_with_reasoning_effort(
                 crate::coding::proxy_gateway::runtime::observations::RequestObservations::default(),
         });
     };
+    if source_protocol == Some(AiProtocol::AnthropicMessages) {
+        let strip_for_target = provider
+            .map(|provider| {
+                claude_auto_mode::should_strip_server_safeguards_for_target(
+                    provider,
+                    target_protocol,
+                    upstream_model_id,
+                )
+            })
+            .unwrap_or_else(|| {
+                target_protocol != AiProtocol::AnthropicMessages
+                    || !claude_auto_mode::is_claude_model_id(upstream_model_id)
+            });
+        if strip_for_target {
+            claude_auto_mode::strip_dangerous_tool_use_safeguards(&mut value);
+        }
+        claude_auto_mode::adapt_claude_local_classifier_body(
+            &mut value,
+            target_protocol,
+            upstream_model_id,
+        );
+    }
     // Declared tools are read from the body the client sent, before any
     // gateway rewrite. The forwarded side is read again at the end, from the
     // body actually sent upstream, so a declaration the gateway filtered is
@@ -22782,6 +22897,21 @@ pub(super) fn build_upstream_headers(
     build_upstream_headers_with_preserved_goog_api_client(request, provider, upstream_body, false)
 }
 
+fn infer_anthropic_source_protocol(request: &DebugHttpRequest) -> Option<AiProtocol> {
+    let (path, _) = split_request_target(&request.path);
+    if path == "/messages"
+        || path.ends_with("/messages")
+        || path == "/v1/messages"
+        || path.ends_with("/v1/messages")
+        || header_value_ci(&request.headers, "anthropic-version").is_some()
+        || header_value_ci(&request.headers, "anthropic-beta").is_some()
+    {
+        Some(AiProtocol::AnthropicMessages)
+    } else {
+        None
+    }
+}
+
 /// `build_upstream_headers` for a known route.
 ///
 /// Antigravity agent routes keep the inbound `x-goog-api-client` attribution
@@ -22798,11 +22928,14 @@ fn build_upstream_headers_for_route(
         .as_deref()
         .is_some_and(is_antigravity_agent_id)
         && provider.auth_strategy != ProviderAuthStrategy::GoogleOAuth;
-    build_upstream_headers_with_preserved_goog_api_client(
+    let source_protocol =
+        source_protocol_from_route(route).or_else(|| infer_anthropic_source_protocol(request));
+    build_upstream_headers_with_preserved_goog_api_client_for_source(
         request,
         provider,
         upstream_body,
         preserve_goog_api_client,
+        source_protocol,
     )
 }
 
@@ -22863,6 +22996,36 @@ fn build_upstream_headers_with_preserved_goog_api_client(
     provider: &UpstreamProvider,
     upstream_body: Option<&[u8]>,
     preserve_goog_api_client: bool,
+) -> Result<UpstreamHeaders, String> {
+    let source_protocol = infer_anthropic_source_protocol(request);
+    build_upstream_headers_with_preserved_goog_api_client_for_source(
+        request,
+        provider,
+        upstream_body,
+        preserve_goog_api_client,
+        source_protocol,
+    )
+}
+
+fn body_json_model_id(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(ToString::to_string)
+        })
+}
+
+fn build_upstream_headers_with_preserved_goog_api_client_for_source(
+    request: &DebugHttpRequest,
+    provider: &UpstreamProvider,
+    upstream_body: Option<&[u8]>,
+    preserve_goog_api_client: bool,
+    source_protocol: Option<AiProtocol>,
 ) -> Result<UpstreamHeaders, String> {
     let provider_kind =
         ProviderBodyCompat::from_provider_meta(Some(&provider.meta), provider.target_protocol);
@@ -22938,6 +23101,22 @@ fn build_upstream_headers_with_preserved_goog_api_client(
         &mut preserved,
     )?;
     inject_custom_headers(provider, &mut headers, &mut preserved)?;
+    if source_protocol == Some(AiProtocol::AnthropicMessages) {
+        let upstream_model_id = upstream_body
+            .and_then(body_json_model_id)
+            .or_else(|| body_json_model_id(&request.body))
+            .unwrap_or_default();
+        if claude_auto_mode::should_strip_server_safeguards_for_target(
+            provider,
+            provider.target_protocol,
+            &upstream_model_id,
+        ) {
+            claude_auto_mode::strip_dangerous_tool_use_beta_from_header_map(
+                &mut headers,
+                &mut preserved,
+            );
+        }
+    }
     Ok(UpstreamHeaders {
         map: headers,
         preserved,
@@ -23833,6 +24012,7 @@ fn should_skip_forwarded_request_header(name: &str) -> bool {
         "x-magpie-session",
         "x-ai-toolbox-host-token",
         "x-ai-toolbox-internal-peer",
+        "x-ai-toolbox-internal-safeguard",
     ]
     .iter()
     .any(|skip| name.eq_ignore_ascii_case(skip))
@@ -28005,6 +28185,7 @@ data: {data}\r\n\r\n"
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             body: body.to_vec(),
             body_stream: None,
+            stream_idle_timeout_override_secs: None,
             response_body_bytes: body.len() as u64,
             token_usage: TokenUsage::default(),
             first_token_ms: None,
@@ -31238,6 +31419,7 @@ data: {data}\r\n\r\n"
             headers: vec![(CONTENT_TYPE.to_string(), "text/event-stream".to_string())],
             body: Vec::new(),
             body_stream: Some(stream),
+            stream_idle_timeout_override_secs: None,
             response_body_bytes: 0,
             token_usage: TokenUsage::default(),
             first_token_ms: None,
@@ -31618,6 +31800,7 @@ data: {data}\r\n\r\n"
             headers: vec![(CONTENT_TYPE.to_string(), "text/event-stream".to_string())],
             body: Vec::new(),
             body_stream: Some(stream),
+            stream_idle_timeout_override_secs: None,
             response_body_bytes: 0,
             token_usage: TokenUsage::default(),
             first_token_ms: None,

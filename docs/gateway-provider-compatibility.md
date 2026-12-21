@@ -413,6 +413,28 @@ Copilot 的 warmup 模型和 Chat/Responses 动态 target 在每次 attempt 的�
 - 自家 capsule 已在更早步骤展开为可读上下文；Responses→Responses 原生直通完全不经过该函数，压缩项及密文原样保留；Responses→Gemini 不属于此替换路径。
 - 回归：`foreign_compaction_is_replayed_as_user_message_only_for_non_responses_conversions`。
 
+### 2.12 Claude Code Auto mode 上游兼容与本地分类器适配
+
+`runtime/compat/claude_auto_mode.rs` 负责 Claude Code Auto mode 扩展到第三方/跨协议上游时的 wire 兼容；服务端 Guard Model（`claude_safeguards_enabled=true`）的请求/响应编排见 [`gateway-protocol-conversion.md`](gateway-protocol-conversion.md) §14.9。两者都属于 runtime 层，不进入 `transformer/`。
+
+**目标剥离（未开启服务端 Guard Model 时）**：
+
+- 调用点：只在 `source_protocol == AiProtocol::AnthropicMessages` 时生效。请求 body 在 `runtime/upstream.rs::build_upstream_body_for_provider_with_reasoning_effort()` 解析入站 JSON 之后、pipeline/observations 之前调用 `should_strip_server_safeguards_for_target(provider, target_protocol, upstream_model_id)` 决定是否剥离；请求头在 `build_upstream_headers_for_route()` → `build_upstream_headers_with_preserved_goog_api_client_for_source()` 末尾以同一函数（`upstream_model_id` 取最终上游 body 或原始 body 的 `model`）决定是否剥离 `anthropic-beta`（`build_upstream_headers()` 为兼容入口）。开启服务端 Guard Model 时，`claude_safeguards.rs::prepare_safeguard_plan()` 已先对主请求剥离 `dangerous_tool_use` 与 `dangerous-tool-use-*` beta，本层不再产生变化。
+- 判定（任一命中即返回 `true`）：`target_protocol != AiProtocol::AnthropicMessages`；`provider.plugin_provider.is_some()`；`ProviderBodyCompat::from_provider_meta(Some(&provider.meta), target_protocol).is_some()`（Bedrock/Vertex/Copilot 等特殊平台）；上游模型不是 Claude 模型（`is_claude_model_id`：剥 `[1M]`/`[1m]` 后缀、取最后一个 `/` 之后的 tail、转小写并把 `.`/`_` 归一为 `-`，检查是否包含 `claude`）。无 `provider` 的测试入口按 `target_protocol != AnthropicMessages || !is_claude_model_id(upstream_model_id)` 同口径判定。
+- 改写：body 用 `strip_dangerous_tool_use_safeguards()` 只移除 `safeguards[]` 中 `type == "dangerous_tool_use"` 的条目，保留未知 safeguard 类型，数组被清空时删除顶层 `safeguards` 键；header 用 `strip_dangerous_tool_use_beta_from_headers()`（或 `HeaderMap` + preserved vec 的 `strip_dangerous_tool_use_beta_from_header_map()`）从每个 `anthropic-beta` 值中移除大小写不敏感的 `dangerous-tool-use-*` token，保留其它 beta token（以 `, ` 重连），token 全部移除时删除该 header（两条 header 路径保持 `HeaderMap` 与 preserved vec 一致）。
+- 原生 Anthropic Claude 通道（非插件、非 `ProviderBodyCompat` 特殊平台、`target_protocol == AnthropicMessages`、上游模型含 `claude`）保持 `safeguards` 与 `dangerous-tool-use-*` beta 原样透传。
+
+**客户端本地分类器请求适配**：
+
+- 识别条件（`is_claude_local_classifier_request`）：`tools` 缺失、`null` 或空数组；`system`（字符串或 text block 数组）包含 `<block>` 或 `<severity>`；`messages` 中至少一条 `role == "user"` 消息的 content（字符串或任一 text block）去前导空白后以 `<transcript>` 开头。普通请求不命中。
+- 改写（`adapt_claude_local_classifier_body`）：仅对非原生 Claude 目标生效（`target_protocol != AnthropicMessages || !is_claude_model_id(upstream_model_id)`，`upstream_model_id` 为映射后的上游模型）。`max_tokens` 为整数且 `0 < max_tokens < 2048` 时追加 `2048`（`CLASSIFIER_REASONING_ROOM`）；目标协议不是 `AnthropicMessages` 且 body 没有显式 reasoning 控制（`thinking`、`reasoning_effort`、`output_config.effort` 均缺失或为 `null`）时写入 `thinking: {"type":"disabled"}`。该改写位于协议转换之前；原生 Anthropic Claude 目标不改写 `max_tokens` 也不注入 `thinking`。
+- 源码：`runtime/compat/claude_auto_mode.rs`、`runtime/upstream.rs::build_upstream_body_for_provider_with_reasoning_effort()`、`runtime/upstream.rs::build_upstream_headers_for_route()` → `build_upstream_headers_with_preserved_goog_api_client_for_source()`（`build_upstream_headers()` 兼容入口）。
+
+测试：
+
+- 模块单测（`runtime/compat/claude_auto_mode.rs::tests`）：`beta_token_matching_is_case_insensitive`、`strip_beta_headers_keeps_other_tokens_and_drops_empty_header`、`strip_beta_header_map_matches_vec_helper`、`strip_safeguards_keeps_unknown_types_and_removes_empty_key`、`should_strip_for_non_compatible_targets_only`、`detects_local_classifier_shape_only`、`adapts_max_tokens_only_for_non_claude_or_cross_protocol`、`explicit_reasoning_control_is_not_overridden`。
+- HTTP 集成（`tauri/tests/coding/proxy_gateway/claude_safeguards_http.rs`）：`guard_disabled_strips_non_claude_target_and_expands_local_classifier_tokens`（未开 Guard Model 时非 Claude Anthropic 目标剥离 `safeguards` 与 beta header，并把本地分类器 `max_tokens=64` 扩为 `64 + 2048`）、`guard_disabled_keeps_safeguards_for_native_claude_target`（原生 Claude 目标保留 `safeguards`、`dangerous-tool-use-*` beta 与原始 `max_tokens`）。同文件其余 `guard_*` 用例覆盖服务端 Guard Model，见架构主文档 §14.9。
+
 ## 3. 通用响应侧兼容
 
 响应事实源是 `runtime/upstream.rs::build_gateway_response()`。

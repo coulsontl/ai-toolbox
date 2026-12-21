@@ -31,6 +31,7 @@ pub(super) struct RunningGateway {
     /// `SqliteDbState` is `Arc`-backed, so this clone observes those writes.
     pub(super) db: SqliteDbState,
     pub(super) url: String,
+    settings: ProxyGatewaySettings,
     _directory: tempfile::TempDir,
 }
 
@@ -38,6 +39,19 @@ impl RunningGateway {
     /// Gateway data directory, for reading the request-log files it wrote.
     pub(super) fn paths(&self) -> ProxyGatewayPaths {
         ProxyGatewayPaths::new(self._directory.path())
+    }
+
+    /// Apply a hot settings update without restarting the running listener.
+    pub(super) fn update_settings(&mut self, configure: impl FnOnce(&mut ProxyGatewaySettings)) {
+        let mut settings = self.settings.clone();
+        configure(&mut settings);
+        self.settings = settings.clone();
+        self.state
+            .manager
+            .lock()
+            .unwrap()
+            .update_runtime_settings(settings)
+            .unwrap();
     }
 }
 
@@ -112,13 +126,27 @@ impl RunningGateway {
         logging: BodyLogging,
         api_format: &str,
     ) -> Self {
+        Self::new_for_claude_with_api_format_configured(
+            upstream_url,
+            logging,
+            api_format,
+            |_| {},
+        )
+    }
+
+    pub(super) fn new_for_claude_with_api_format_configured(
+        upstream_url: &str,
+        logging: BodyLogging,
+        api_format: &str,
+        configure: impl FnOnce(&mut ProxyGatewaySettings),
+    ) -> Self {
         Self::start(
             FixtureCli::Claude,
             upstream_url,
             "custom",
             logging,
             api_format,
-            |_| {},
+            configure,
             None,
         )
     }
@@ -253,6 +281,7 @@ impl RunningGateway {
             ..ProxyGatewaySettings::default()
         };
         configure(&mut settings);
+        let stored_settings = settings.clone();
         let state = ProxyGatewayState::default();
         let status = state
             .manager
@@ -276,6 +305,7 @@ impl RunningGateway {
                 "http://127.0.0.1:{}{url_path}",
                 status.listen_port.expect("bound gateway port")
             ),
+            settings: stored_settings,
             _directory: directory,
         }
     }
@@ -295,6 +325,15 @@ impl Drop for RunningGateway {
 }
 
 pub(super) async fn read_mock_request(socket: &mut TcpStream, expected_path_prefix: &str) -> Value {
+    read_mock_request_with_headers(socket, expected_path_prefix)
+        .await
+        .1
+}
+
+pub(super) async fn read_mock_request_with_headers(
+    socket: &mut TcpStream,
+    expected_path_prefix: &str,
+) -> (String, Value) {
     let mut bytes = Vec::new();
     let mut buffer = [0; 2048];
     let header_end = loop {
@@ -324,7 +363,9 @@ pub(super) async fn read_mock_request(socket: &mut TcpStream, expected_path_pref
         assert!(size > 0, "upstream request ended before body");
         bytes.extend_from_slice(&buffer[..size]);
     }
-    serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap()
+    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+    let body = serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+    (headers, body)
 }
 
 pub(super) async fn write_mock_reply(

@@ -1293,7 +1293,8 @@
         "retry": "Retry policy",
         "health": "Health management",
         "healthHint": "Only effective in failover mode",
-        "transport": "Transport"
+        "transport": "Transport",
+        "claudeAutoMode": "Claude Code Auto mode"
       },
       "status": {
         "running": "Running",
@@ -1342,7 +1343,11 @@
         "codexCompactionNativePassthrough": "Codex v2 compaction passthrough",
         "skipUndeclaredModels": "Skip sites that don't declare the model",
         "rateLimitRetryBudget": "429 retry budget",
-        "sessionUsageSyncInterval": "Local session scan interval"
+        "sessionUsageSyncInterval": "Local session scan interval",
+        "claudeAutoModeForceLocalClassifier": "Use client-side local classifier on takeover",
+        "claudeSafeguardsEnabled": "Enable server-side safeguards (guard model)",
+        "claudeSafeguardsClassifierModel": "Safeguard model",
+        "claudeSafeguardsTimeout": "Safeguard timeout (sec)"
       },
       "fieldHelp": {
         "perProviderRetry": "Extra retries allowed on the same channel after it fails; after this limit, failover mode switches to the next channel and single-channel proxy returns an error. For model routing this is the retry count per target channel; direct plugin and custom channels use the same setting.",
@@ -1379,7 +1384,13 @@
         "codexCompactionNativePassthrough": "While on, a Codex compaction turn forwards the compaction_trigger to the upstream first: the upstream's own compaction item is relayed as-is (native compaction), otherwise the Gateway rewrites the turn into a summary request and seals its own item, labelled native / fallback / simulated in the request log. While off, every compaction turn is simulated by the Gateway without probing the upstream. Upstreams reached through a protocol conversion are always simulated.",
         "skipUndeclaredModels": "When on, a site whose model catalog does not list the requested model is skipped outright — no wasted request, no health penalty — instead of being tried and failed. Requires at least one site to maintain a model catalog, otherwise the switch does nothing.",
         "sessionUsageSyncInterval": "How often local CLI session logs are scanned in the background. Defaults to 30 seconds; allowed range is 5–3600 seconds. Changes take effect immediately.",
-        "perCliOverride": "Per-CLI overrides apply only to taken-over traffic for that CLI; direct /plugin/* requests (model routing and single-channel direct) always use the global defaults in Forwarding & Resilience and are not affected by per-CLI overrides."
+        "perCliOverride": "Per-CLI overrides apply only to taken-over traffic for that CLI; direct /plugin/* requests (model routing and single-channel direct) always use the global defaults in Forwarding & Resilience and are not affected by per-CLI overrides.",
+        "claudeAutoModeForceLocalClassifierDefault": "Off by default; applies only to Claude Code taken over by the Gateway.",
+        "claudeAutoModeForceLocalClassifier": "When enabled, taking over Claude Code writes CLAUDE_CODE_AUTO_MODE_SERVER=0 into settings.json env so Auto mode uses the Gateway's local classifier adaptation, allowing third-party channels and reasoning models to use Auto mode. Your original CLAUDE_CODE_AUTO_MODE_SERVER value is never overwritten; the write yields automatically for direct official Anthropic channels or when server-side safeguards are enabled.",
+        "claudeSafeguardsEnabledDefault": "Off by default; requires a safeguard model below.",
+        "claudeSafeguardsEnabled": "When enabled, the local Gateway asks the safeguard model below to evaluate Auto mode's dangerous_tool_use calls and injects the verdict as safeguard_results. On an error or timeout the request fails closed instead of auto-approving; every safeguard call is recorded in request details and statistics.",
+        "claudeSafeguardsClassifierModel": "Pick a model route, plugin channel, custom channel or Claude provider model from the grouped list, or type a custom model ID (e.g. 12345678/claude-haiku-4-5). Leaving it empty makes safeguards return unsupported.",
+        "claudeSafeguardsTimeout": "Timeout for one safeguard model call, 5–120 seconds, default 20 seconds; timeouts fail closed instead of auto-approving."
       },
       "perCli": {
         "firstByte": "First byte",
@@ -1475,6 +1486,20 @@
           "seconds60": "60 seconds",
           "seconds120": "2 minutes",
           "seconds300": "5 minutes"
+        }
+      },
+      "claudeAutoMode": {
+        "modelPlaceholder": "Select or type a safeguard model ID",
+        "modelTooLong": "Model ID must be at most {{max}} characters",
+        "modelControlChar": "Model ID cannot contain control characters",
+        "timeoutInvalid": "Enter a whole number of seconds between {{min}} and {{max}}",
+        "missingModelTitle": "No safeguard model selected",
+        "missingModelDescription": "Server-side safeguards are enabled but the safeguard model is empty. Safeguards will return unsupported and Claude Code falls back to manual confirmation.",
+        "groups": {
+          "modelRoutes": "Model routes",
+          "pluginProviders": "Plugin channels",
+          "customChannels": "Custom channels",
+          "claudeProviders": "Claude provider models"
         }
       }
     },

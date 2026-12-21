@@ -848,6 +848,24 @@ pub struct ProxyGatewaySettings {
     /// *something* before the filter engages, so a deployment where nobody
     /// maintains a catalog keeps its old behavior instead of failing outright.
     pub skip_undeclared_models: bool,
+    /// Claude Code Auto mode: force the client-side local classifier by writing
+    /// `env.CLAUDE_CODE_AUTO_MODE_SERVER = "0"` into a taken-over
+    /// `settings.json` when the takeover cannot guarantee every candidate is a
+    /// native official Anthropic endpoint. A user-provided value in the
+    /// original file always wins.
+    #[serde(default)]
+    pub claude_auto_mode_force_local_classifier: bool,
+    /// Claude Code Auto mode: enable the lightweight server-side guard model.
+    #[serde(default)]
+    pub claude_safeguards_enabled: bool,
+    /// Classifier model for the server-side guard (`<channel_id>/<model>`, a
+    /// model-router name, or a bare model id). Empty is allowed to save; the
+    /// runtime fails closed with `unsupported`.
+    #[serde(default)]
+    pub claude_safeguards_classifier_model: String,
+    /// Per-request timeout (seconds) for the server-side guard model call.
+    #[serde(default)]
+    pub claude_safeguards_timeout_secs: u64,
     pub app_configs: HashMap<GatewayCliKey, AppProxyConfig>,
     pub model_failure_score_threshold: i32,
     pub model_failure_window_seconds: u64,
@@ -865,6 +883,13 @@ pub const DEFAULT_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 30;
 pub const MIN_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 5;
 /// Largest accepted session-usage scan interval.
 pub const MAX_SESSION_USAGE_SYNC_INTERVAL_SECS: u64 = 3600;
+
+/// Default timeout (seconds) for the Claude Code server-side guard model.
+pub const DEFAULT_CLAUDE_SAFEGUARDS_TIMEOUT_SECS: u64 = 20;
+/// Smallest accepted Claude Code server-side guard model timeout.
+pub const MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS: u64 = 5;
+/// Largest accepted Claude Code server-side guard model timeout.
+pub const MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS: u64 = 120;
 
 #[cfg(test)]
 fn configured_gateway_listen_port(value: Option<&str>) -> u16 {
@@ -935,6 +960,10 @@ impl Default for ProxyGatewaySettings {
             retryable_status_codes: super::retryable_status::default_retryable_status_codes_compact(
             ),
             skip_undeclared_models: false,
+            claude_auto_mode_force_local_classifier: false,
+            claude_safeguards_enabled: false,
+            claude_safeguards_classifier_model: String::new(),
+            claude_safeguards_timeout_secs: DEFAULT_CLAUDE_SAFEGUARDS_TIMEOUT_SECS,
             app_configs: HashMap::new(),
             model_failure_score_threshold: 5,
             model_failure_window_seconds: 300,

@@ -1,6 +1,7 @@
 use super::types::{
     ProxyGatewayPortCheckInput, ProxyGatewayPortCheckResult, ProxyGatewaySettings,
-    MAX_SESSION_USAGE_SYNC_INTERVAL_SECS, MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MAX_SESSION_USAGE_SYNC_INTERVAL_SECS,
+    MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS, MIN_SESSION_USAGE_SYNC_INTERVAL_SECS,
 };
 use std::net::TcpListener;
 
@@ -78,6 +79,26 @@ pub fn validate_settings(settings: &ProxyGatewaySettings) -> Result<(String, u16
         return Err(format!(
             "Gateway session usage sync interval must be {MIN_SESSION_USAGE_SYNC_INTERVAL_SECS}-{MAX_SESSION_USAGE_SYNC_INTERVAL_SECS} seconds, got {}",
             settings.session_usage_sync_interval_secs
+        ));
+    }
+    let classifier_model = settings.claude_safeguards_classifier_model.trim();
+    let classifier_model_chars = classifier_model.chars().count();
+    if classifier_model_chars > 256 {
+        return Err(format!(
+            "Claude safeguards classifier model must be at most 256 characters, got {classifier_model_chars}"
+        ));
+    }
+    if classifier_model.chars().any(char::is_control) {
+        return Err(
+            "Claude safeguards classifier model cannot contain control characters".to_string(),
+        );
+    }
+    if !(MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS..=MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS)
+        .contains(&settings.claude_safeguards_timeout_secs)
+    {
+        return Err(format!(
+            "Claude safeguards timeout must be {MIN_CLAUDE_SAFEGUARDS_TIMEOUT_SECS}-{MAX_CLAUDE_SAFEGUARDS_TIMEOUT_SECS} seconds, got {}",
+            settings.claude_safeguards_timeout_secs
         ));
     }
     // Streaming/non-streaming timeouts must be positive so the runtime never
@@ -391,5 +412,41 @@ mod tests {
         );
         assert_eq!(format_listen_base_url("::1", 37123), "http://[::1]:37123");
         assert_eq!(format_listen_base_url("[::1]", 37123), "http://[::1]:37123");
+    }
+
+    #[test]
+    fn claude_safeguards_validation_rejects_long_control_and_out_of_range_timeout() {
+        let mut settings = ProxyGatewaySettings::default();
+        assert!(validate_settings(&settings).is_ok());
+
+        settings.claude_safeguards_classifier_model = "a".repeat(257);
+        let error = validate_settings(&settings).unwrap_err();
+        assert!(error.contains("256"), "{error}");
+
+        settings.claude_safeguards_classifier_model = "model\u{0007}name".to_string();
+        let error = validate_settings(&settings).unwrap_err();
+        assert!(error.contains("control"), "{error}");
+
+        // Empty model is allowed even while the guard is enabled.
+        settings.claude_safeguards_classifier_model = String::new();
+        settings.claude_safeguards_enabled = true;
+        assert!(validate_settings(&settings).is_ok());
+
+        for (timeout, expected) in [
+            (5_u64, None),
+            (120, None),
+            (4, Some("5-120")),
+            (121, Some("5-120")),
+        ] {
+            settings.claude_safeguards_timeout_secs = timeout;
+            match expected {
+                Some(fragment) => {
+                    let error = validate_settings(&settings).unwrap_err();
+                    assert!(error.contains(fragment), "{error}");
+                    assert!(error.contains(&timeout.to_string()), "{error}");
+                }
+                None => assert!(validate_settings(&settings).is_ok()),
+            }
+        }
     }
 }
