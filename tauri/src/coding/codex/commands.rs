@@ -1811,6 +1811,7 @@ async fn normalize_provider_settings_for_storage(
     db: &crate::db::SqliteDbState,
     raw_settings_config: &str,
     common_config_override: Option<&str>,
+    provider_category: Option<&str>,
 ) -> Result<String, String> {
     let parsed_settings = parse_codex_settings_config(raw_settings_config)?;
     let effective_common_config = match common_config_override {
@@ -1818,10 +1819,16 @@ async fn normalize_provider_settings_for_storage(
         None => get_codex_common_toml(db).await?,
     };
 
-    let normalized_settings = extract_provider_settings_for_storage(
+    let mut normalized_settings = extract_provider_settings_for_storage(
         &parsed_settings,
         effective_common_config.as_deref(),
     )?;
+    if provider_category == Some("official") {
+        if let Some(settings_object) = normalized_settings.as_object_mut() {
+            settings_object.remove(CODEX_MODEL_DISCOVERY_ENABLED_KEY);
+            settings_object.remove(CODEX_MODEL_DISCOVERY_ENABLED_KEY_SNAKE);
+        }
+    }
 
     serde_json::to_string(&normalized_settings)
         .map_err(|error| format!("Failed to serialize normalized provider config: {}", error))
@@ -2138,6 +2145,69 @@ impl RequiresOpenaiAuthMode {
 const CODEX_REQUIRES_OPENAI_AUTH_MODE_KEY: &str = "requiresOpenaiAuthMode";
 const CODEX_REQUIRES_OPENAI_AUTH_MODE_KEY_SNAKE: &str = "requires_openai_auth_mode";
 
+/// Per-provider opt-in for Codex model discovery (issue #501). Stored only
+/// when `true` on custom providers; absence (or `false`) means disabled.
+pub(crate) const CODEX_MODEL_DISCOVERY_ENABLED_KEY: &str = "modelDiscoveryEnabled";
+const CODEX_MODEL_DISCOVERY_ENABLED_KEY_SNAKE: &str = "model_discovery_enabled";
+
+pub(crate) fn extract_codex_model_discovery_enabled(settings: &Value) -> bool {
+    let Some(settings_object) = settings.as_object() else {
+        return false;
+    };
+    settings_object
+        .get(CODEX_MODEL_DISCOVERY_ENABLED_KEY)
+        .or_else(|| settings_object.get(CODEX_MODEL_DISCOVERY_ENABLED_KEY_SNAKE))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn is_codex_loopback_host(host: &str) -> bool {
+    let unwrapped_host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    unwrapped_host.eq_ignore_ascii_case("localhost")
+        || unwrapped_host
+            .parse::<std::net::IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Derive the same-origin models endpoint Codex should query when model
+/// discovery is enabled and the provider's default discovery URL cannot work
+/// (loopback HTTP or a `base_url` carrying a query string).
+///
+/// Standard `https://` base URLs without a query return `None` so Codex keeps
+/// its built-in `supports_gateway_catalog` behaviour and can degrade gracefully
+/// when the upstream has no discovery endpoint.
+pub(crate) fn derive_codex_model_catalog_url(base_url: &str) -> Option<String> {
+    let parsed_url = reqwest::Url::parse(base_url.trim()).ok()?;
+    let scheme = parsed_url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let has_query = parsed_url.query().is_some();
+    let is_loopback_http =
+        scheme == "http" && parsed_url.host_str().is_some_and(is_codex_loopback_host);
+    if !has_query && !is_loopback_http {
+        return None;
+    }
+    let host = parsed_url.host_str()?;
+    let mut origin = format!("{scheme}://{host}");
+    if let Some(port) = parsed_url.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    let trimmed_path = parsed_url.path().trim_end_matches('/');
+    Some(format!("{origin}{trimmed_path}/models"))
+}
+
+pub(crate) fn is_codex_ai_toolbox_model_catalog_pointer(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some(AI_TOOLBOX_CODEX_MODEL_CATALOG_FILENAME)
+}
+
 /// Unknown values and `auto` fall back to [`RequiresOpenaiAuthMode::Auto`], so a
 /// typo can never drive the projection into a state Codex rejects.
 fn normalize_codex_requires_openai_auth_mode(value: Option<&Value>) -> RequiresOpenaiAuthMode {
@@ -2352,7 +2422,49 @@ fn project_codex_auth_to_runtime_config(
         preserve_official_auth,
         provider_category,
         RequiresOpenaiAuthMode::Auto,
+        false,
     )
+}
+
+/// Project the per-provider model discovery opt-in into the managed config:
+/// `[features].api_key_model_discovery = true` plus a derived
+/// `model_catalog_url` when the active provider's `base_url` cannot rely on
+/// Codex's default discovery URL and the user did not write one explicitly.
+///
+/// Written into the managed snapshot (not only the live file) so the
+/// `previous_managed` diff removes both keys when the switch is turned off or
+/// another provider is applied.
+fn apply_codex_model_discovery_projection(config_toml: &str) -> Result<String, String> {
+    let mut document = parse_toml_document(config_toml, "managed config")?;
+    apply_codex_feature_overrides(&mut document, &[("api_key_model_discovery", true)]);
+
+    if let Some(provider_id) = active_codex_model_provider_id(&document) {
+        if let Some(provider_table) = document
+            .as_table_mut()
+            .get_mut("model_providers")
+            .and_then(|item| item.as_table_like_mut())
+            .and_then(|providers| providers.get_mut(&provider_id))
+            .and_then(|item| item.as_table_like_mut())
+        {
+            let has_explicit_catalog_url = provider_table
+                .get("model_catalog_url")
+                .and_then(|item| item.as_str())
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if !has_explicit_catalog_url {
+                if let Some(derived_url) = provider_table
+                    .get("base_url")
+                    .and_then(|item| item.as_str())
+                    .and_then(derive_codex_model_catalog_url)
+                {
+                    provider_table
+                        .insert("model_catalog_url", toml_edit::value(derived_url));
+                }
+            }
+        }
+    }
+
+    Ok(document.to_string())
 }
 
 fn project_codex_auth_to_runtime_config_with_mode(
@@ -2361,6 +2473,7 @@ fn project_codex_auth_to_runtime_config_with_mode(
     preserve_official_auth: bool,
     provider_category: &str,
     mode: RequiresOpenaiAuthMode,
+    model_discovery_enabled: bool,
 ) -> Result<String, String> {
     let api_key = extract_codex_managed_api_key(managed_auth);
     let manages_provider_credential =
@@ -2424,6 +2537,10 @@ fn project_codex_auth_to_runtime_config_with_mode(
     // ignores the key entirely (issue #401).
     if manages_provider_credential {
         config_toml = strip_active_provider_env_key(&config_toml)?;
+    }
+
+    if model_discovery_enabled && provider_category != "official" {
+        config_toml = apply_codex_model_discovery_projection(&config_toml)?;
     }
 
     if !preserve_official_auth {
@@ -2753,6 +2870,14 @@ fn extract_provider_settings_for_storage(
     {
         provider_settings[CODEX_REQUIRES_OPENAI_AUTH_MODE_KEY] =
             serde_json::Value::String(requires_openai_auth_mode.to_string());
+    }
+    // Model discovery is opt-in user intent for custom providers only: write
+    // the canonical camelCase key when enabled and drop every spelling
+    // otherwise (including snake_case input and official providers).
+    if extract_codex_model_discovery_enabled(&restored_settings_value)
+        && infer_codex_provider_category_from_settings(&provider_settings) != "official"
+    {
+        provider_settings[CODEX_MODEL_DISCOVERY_ENABLED_KEY] = serde_json::Value::Bool(true);
     }
 
     Ok(provider_settings)
@@ -5183,10 +5308,7 @@ fn set_codex_model_catalog_json_field(
         let should_remove = document
             .get("model_catalog_json")
             .and_then(|item| item.as_str())
-            .map(|path| {
-                Path::new(path).file_name().and_then(|name| name.to_str())
-                    == Some(AI_TOOLBOX_CODEX_MODEL_CATALOG_FILENAME)
-            })
+            .map(is_codex_ai_toolbox_model_catalog_pointer)
             .unwrap_or(false);
         if should_remove {
             document.as_table_mut().remove("model_catalog_json");
@@ -5218,6 +5340,17 @@ fn prepare_codex_config_with_model_catalog_for_profile(
     config_toml: &str,
     tool_profile: CodexCatalogToolProfile,
 ) -> Result<String, String> {
+    // Model discovery enabled: Codex queries the provider's own `/models`
+    // endpoint instead of a static AI Toolbox catalog. Skip writing the
+    // catalog file and drop only AI Toolbox's own pointer; a user-supplied
+    // external `model_catalog_json` stays untouched.
+    if provider_settings_config
+        .map(extract_codex_model_discovery_enabled)
+        .unwrap_or(false)
+    {
+        return set_codex_model_catalog_json_field(config_toml, false);
+    }
+
     let specs = provider_settings_config
         .map(|settings| codex_catalog_model_specs(settings, config_toml))
         .unwrap_or_default();
@@ -5491,12 +5624,15 @@ async fn get_managed_codex_config_for_provider_cleanup(
         .as_object()
         .map(resolve_codex_requires_openai_auth_mode)
         .unwrap_or(RequiresOpenaiAuthMode::Auto);
+    let model_discovery_enabled = provider.category != "official"
+        && extract_codex_model_discovery_enabled(&provider_config);
     let projected_config = project_codex_auth_to_runtime_config_with_mode(
         &managed_config,
         &auth,
         preserve_official_auth,
         &provider.category,
         requires_openai_auth_mode,
+        model_discovery_enabled,
     )?;
     if provider.category == "official" && load_codex_unified_session_history_enabled(db)? {
         unified_history::inject_unified_session_history_config(&projected_config)
@@ -5522,12 +5658,15 @@ async fn get_managed_codex_config_for_provider_cleanup_with_unified_history(
         .as_object()
         .map(resolve_codex_requires_openai_auth_mode)
         .unwrap_or(RequiresOpenaiAuthMode::Auto);
+    let model_discovery_enabled = provider.category != "official"
+        && extract_codex_model_discovery_enabled(&provider_config);
     let projected_config = project_codex_auth_to_runtime_config_with_mode(
         &managed_config,
         &auth,
         preserve_official_auth,
         &provider.category,
         requires_openai_auth_mode,
+        model_discovery_enabled,
     )?;
     if provider.category == "official" && unified_history_enabled {
         unified_history::inject_unified_session_history_config(&projected_config)
@@ -5578,8 +5717,13 @@ pub async fn create_codex_provider_inner<R: crate::host::Runtime>(
     provider: CodexProviderInput,
 ) -> Result<CodexProvider, String> {
     let db = state.db();
-    let normalized_settings_config =
-        normalize_provider_settings_for_storage(&db, &provider.settings_config, None).await?;
+    let normalized_settings_config = normalize_provider_settings_for_storage(
+        &db,
+        &provider.settings_config,
+        None,
+        Some(&provider.category),
+    )
+    .await?;
     crate::coding::proxy_gateway::self_loop::ensure_cli_provider_not_gateway_self_loop(
         state,
         Some(app),
@@ -5640,8 +5784,13 @@ pub async fn update_codex_provider(
     provider: CodexProvider,
 ) -> Result<CodexProvider, String> {
     let db = state.db();
-    let normalized_settings_config =
-        normalize_provider_settings_for_storage(&db, &provider.settings_config, None).await?;
+    let normalized_settings_config = normalize_provider_settings_for_storage(
+        &db,
+        &provider.settings_config,
+        None,
+        Some(&provider.category),
+    )
+    .await?;
     crate::coding::proxy_gateway::self_loop::ensure_cli_provider_not_gateway_self_loop(
         &state,
         Some(&app),
@@ -5925,12 +6074,15 @@ async fn apply_config_to_file_with_previous_managed_config(
         .as_object()
         .map(resolve_codex_requires_openai_auth_mode)
         .unwrap_or(RequiresOpenaiAuthMode::Auto);
+    let model_discovery_enabled = provider.category != "official"
+        && extract_codex_model_discovery_enabled(&provider_config);
     let mut final_config = project_codex_auth_to_runtime_config_with_mode(
         &managed_config,
         &auth,
         preserve_official_auth,
         &provider.category,
         requires_openai_auth_mode,
+        model_discovery_enabled,
     )?;
     if provider.category == "official" && load_codex_unified_session_history_enabled(db)? {
         final_config = unified_history::inject_unified_session_history_config(&final_config)?;
@@ -5952,6 +6104,7 @@ async fn apply_config_to_file_with_previous_managed_config(
         // `final_config`; the live file still needs its own clear for a line
         // that only exists on disk (hand-added, or written by an older version).
         codex_projection_manages_provider_credential(&provider.category, &auth),
+        model_discovery_enabled,
     )
     .await?;
     Ok(())
@@ -5991,6 +6144,7 @@ async fn write_codex_config_files(
     catalog_tool_profile: CodexCatalogToolProfile,
     preserve_official_auth: bool,
     manages_provider_credential: bool,
+    model_discovery_enabled: bool,
 ) -> Result<(), String> {
     let config_dir = if let Some(db) = db {
         get_codex_config_dir_from_db_async(db).await?
@@ -6035,12 +6189,18 @@ async fn write_codex_config_files(
     };
     let existing_config_toml =
         unified_history::strip_unified_session_history_config(&existing_config_toml)?;
-    let has_model_catalog = model_catalog_settings
-        .map(|settings| !codex_catalog_model_specs(settings, next_managed_config_toml).is_empty())
-        .unwrap_or(false);
+    let has_model_catalog = !model_discovery_enabled
+        && model_catalog_settings
+            .map(|settings| !codex_catalog_model_specs(settings, next_managed_config_toml).is_empty())
+            .unwrap_or(false);
+    let catalog_settings = if model_discovery_enabled {
+        None
+    } else {
+        model_catalog_settings
+    };
     let next_managed_config_toml = prepare_codex_config_with_model_catalog_for_profile(
         &config_dir,
-        model_catalog_settings,
+        catalog_settings,
         next_managed_config_toml,
         catalog_tool_profile,
     )?;
@@ -6742,7 +6902,7 @@ mod tests {
         codex_catalog_model_specs, codex_catalog_tool_profile_for_provider,
         codex_feature_overrides_for_tool_profile, codex_model_catalog_entry,
         codex_model_officially_offers_persistent, codex_tool_profile_from_preset_value,
-        codex_vendor_catalog_model_entry,
+        codex_vendor_catalog_model_entry, derive_codex_model_catalog_url,
         ensure_codex_model_catalog_pointer, extract_codex_common_config_from_settings_toml,
         extract_provider_settings_for_storage, fill_template_fields_from_static,
         heal_dangling_codex_model_provider, infer_codex_provider_category_from_settings,
@@ -10986,6 +11146,7 @@ wire_api = "responses"
             false,
             "custom",
             RequiresOpenaiAuthMode::Keep,
+            false,
         )
         .unwrap();
         let doc: DocumentMut = projected.parse().unwrap();
@@ -11014,6 +11175,7 @@ model = "gpt-5.4"
             false,
             "custom",
             RequiresOpenaiAuthMode::Keep,
+            false,
         )
         .unwrap();
 
@@ -11042,6 +11204,7 @@ requires_openai_auth = true
             false,
             "custom",
             RequiresOpenaiAuthMode::Strip,
+            false,
         )
         .unwrap();
         let doc: DocumentMut = projected.parse().unwrap();
@@ -11082,6 +11245,7 @@ requires_openai_auth = true
             true,
             "custom",
             RequiresOpenaiAuthMode::Keep,
+            false,
         )
         .unwrap();
         let doc: DocumentMut = projected.parse().unwrap();
@@ -11127,6 +11291,7 @@ wire_api = "responses"
                 preserve,
                 "custom",
                 mode,
+                false,
             )
             .unwrap()
         };
@@ -11626,6 +11791,7 @@ wire_api = "responses"
                 false,
                 "custom",
                 mode,
+                false,
             )
             .unwrap()
         };
@@ -11665,6 +11831,278 @@ wire_api = "responses"
                 .get("requires_openai_auth")
                 .is_none(),
             "keep -> auto must remove the line"
+        );
+    }
+
+    #[test]
+    fn model_discovery_storage_normalizes_flag_and_retains_catalog() {
+        let custom_settings = json!({
+            "auth": { "OPENAI_API_KEY": "sk-test" },
+            "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\n",
+            "modelCatalog": { "models": [{ "model": "m1", "displayName": "M1" }] },
+            "modelDiscoveryEnabled": true
+        });
+        let stored = extract_provider_settings_for_storage(&custom_settings, None).unwrap();
+        assert_eq!(stored["modelDiscoveryEnabled"], Value::Bool(true));
+        assert!(stored.get("model_discovery_enabled").is_none());
+        assert_eq!(stored["modelCatalog"]["models"][0]["model"], "m1");
+
+        let snake_settings = json!({
+            "auth": { "OPENAI_API_KEY": "sk-test" },
+            "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\n",
+            "model_discovery_enabled": true
+        });
+        let stored_snake = extract_provider_settings_for_storage(&snake_settings, None).unwrap();
+        assert_eq!(stored_snake["modelDiscoveryEnabled"], Value::Bool(true));
+        assert!(stored_snake.get("model_discovery_enabled").is_none());
+
+        let disabled_settings = json!({
+            "auth": { "OPENAI_API_KEY": "sk-test" },
+            "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\n",
+            "modelDiscoveryEnabled": false,
+            "model_discovery_enabled": true
+        });
+        let stored_disabled =
+            extract_provider_settings_for_storage(&disabled_settings, None).unwrap();
+        assert!(stored_disabled.get("modelDiscoveryEnabled").is_none());
+
+        let official_settings = json!({
+            "auth": {},
+            "config": "model = \"gpt-5.4\"\n",
+            "modelDiscoveryEnabled": true
+        });
+        let stored_official =
+            extract_provider_settings_for_storage(&official_settings, None).unwrap();
+        assert!(stored_official.get("modelDiscoveryEnabled").is_none());
+    }
+
+    #[test]
+    fn model_discovery_projection_sets_feature_and_derives_catalog_url() {
+        let config_with_loopback_base = r#"
+model_provider = "custom"
+
+[features]
+some_flag = true
+
+[model_providers.custom]
+name = "Custom"
+base_url = "http://localhost:8080/v1"
+wire_api = "responses"
+"#;
+        let managed_auth = json!({ "OPENAI_API_KEY": "sk-test" });
+        let projected = project_codex_auth_to_runtime_config_with_mode(
+            config_with_loopback_base,
+            &managed_auth,
+            false,
+            "custom",
+            RequiresOpenaiAuthMode::Auto,
+            true,
+        )
+        .unwrap();
+        let doc: DocumentMut = projected.parse().unwrap();
+        assert_eq!(
+            doc["features"]["api_key_model_discovery"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(doc["features"]["some_flag"].as_bool(), Some(true));
+        assert_eq!(
+            doc["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("http://localhost:8080/v1/models")
+        );
+
+        // Standard https without query: keep Codex's built-in discovery URL.
+        let https_config = r#"
+model_provider = "custom"
+
+[model_providers.custom]
+base_url = "https://relay.example/v1"
+"#;
+        let projected_https = project_codex_auth_to_runtime_config_with_mode(
+            https_config,
+            &managed_auth,
+            false,
+            "custom",
+            RequiresOpenaiAuthMode::Auto,
+            true,
+        )
+        .unwrap();
+        let doc_https: DocumentMut = projected_https.parse().unwrap();
+        assert!(
+            doc_https["model_providers"]["custom"]
+                .as_table_like()
+                .unwrap()
+                .get("model_catalog_url")
+                .is_none()
+        );
+
+        // Query string is stripped from the derived same-origin URL.
+        let query_config = r#"
+model_provider = "custom"
+
+[model_providers.custom]
+base_url = "https://relay.example/v1?api-version=2025-01-01"
+"#;
+        let projected_query = project_codex_auth_to_runtime_config_with_mode(
+            query_config,
+            &managed_auth,
+            false,
+            "custom",
+            RequiresOpenaiAuthMode::Auto,
+            true,
+        )
+        .unwrap();
+        let doc_query: DocumentMut = projected_query.parse().unwrap();
+        assert_eq!(
+            doc_query["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("https://relay.example/v1/models")
+        );
+
+        // Explicit user-written URL always wins.
+        let explicit_config = r#"
+model_provider = "custom"
+
+[model_providers.custom]
+base_url = "http://127.0.0.1:8080/v1"
+model_catalog_url = "https://explicit.example/catalog"
+"#;
+        let projected_explicit = project_codex_auth_to_runtime_config_with_mode(
+            explicit_config,
+            &managed_auth,
+            false,
+            "custom",
+            RequiresOpenaiAuthMode::Auto,
+            true,
+        )
+        .unwrap();
+        let doc_explicit: DocumentMut = projected_explicit.parse().unwrap();
+        assert_eq!(
+            doc_explicit["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("https://explicit.example/catalog")
+        );
+
+        // Official providers ignore the opt-in.
+        let projected_official = project_codex_auth_to_runtime_config_with_mode(
+            config_with_loopback_base,
+            &managed_auth,
+            false,
+            "official",
+            RequiresOpenaiAuthMode::Auto,
+            true,
+        )
+        .unwrap();
+        let doc_official: DocumentMut = projected_official.parse().unwrap();
+        assert!(doc_official["features"]
+            .as_table_like()
+            .unwrap()
+            .get("api_key_model_discovery")
+            .is_none());
+        assert!(doc_official["model_providers"]["custom"]
+            .as_table_like()
+            .unwrap()
+            .get("model_catalog_url")
+            .is_none());
+
+        assert_eq!(
+            derive_codex_model_catalog_url("http://[::1]:9000/api/v1/").as_deref(),
+            Some("http://[::1]:9000/api/v1/models")
+        );
+        assert_eq!(
+            derive_codex_model_catalog_url("https://api.example.com/v1"),
+            None
+        );
+    }
+
+    #[test]
+    fn model_discovery_projection_round_trips_through_managed_diff() {
+        let base_config = r#"
+model_provider = "custom"
+
+[features]
+some_flag = true
+
+[model_providers.custom]
+name = "Custom"
+base_url = "http://127.0.0.1:37123/v1"
+wire_api = "responses"
+"#;
+        let managed_auth = json!({ "OPENAI_API_KEY": "sk-test" });
+        let project = |enabled| {
+            project_codex_auth_to_runtime_config_with_mode(
+                base_config,
+                &managed_auth,
+                false,
+                "custom",
+                RequiresOpenaiAuthMode::Auto,
+                enabled,
+            )
+            .unwrap()
+        };
+
+        let previous_managed = project(true);
+        let next_managed = project(false);
+
+        // Simulate the live file containing runtime-owned plugins alongside
+        // the projection-owned discovery keys.
+        let mut live_doc: DocumentMut = previous_managed.parse().unwrap();
+        live_doc["features"]["plugins"] = toml_edit::value(true);
+        let live_toml = live_doc.to_string();
+
+        let rendered = build_written_codex_config_toml(
+            &live_toml,
+            Some(&previous_managed),
+            &next_managed,
+            true,
+        )
+        .unwrap();
+        let doc: DocumentMut = rendered.parse().unwrap();
+        assert!(doc["features"]
+            .as_table_like()
+            .unwrap()
+            .get("api_key_model_discovery")
+            .is_none());
+        assert_eq!(doc["features"]["plugins"].as_bool(), Some(true));
+        assert!(doc["model_providers"]["custom"]
+            .as_table_like()
+            .unwrap()
+            .get("model_catalog_url")
+            .is_none());
+    }
+
+    #[test]
+    fn model_discovery_prepare_skips_static_catalog_and_keeps_external_pointer() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let settings = json!({
+            "modelCatalog": {
+                "models": [{ "model": "vendor-model", "displayName": "Vendor Model" }]
+            },
+            "modelDiscoveryEnabled": true
+        });
+
+        let rendered = prepare_codex_config_with_model_catalog_for_profile(
+            temp_dir.path(),
+            Some(&settings),
+            "model_catalog_json = \"ai-toolbox-codex-model-catalog.json\"\n",
+            CodexCatalogToolProfile::Full,
+        )
+        .unwrap();
+        let doc: DocumentMut = rendered.parse().unwrap();
+        assert!(doc.get("model_catalog_json").is_none());
+        assert!(!temp_dir
+            .path()
+            .join(AI_TOOLBOX_CODEX_MODEL_CATALOG_FILENAME)
+            .exists());
+
+        let rendered_external = prepare_codex_config_with_model_catalog_for_profile(
+            temp_dir.path(),
+            Some(&settings),
+            "model_catalog_json = \"/custom/catalog.json\"\n",
+            CodexCatalogToolProfile::Full,
+        )
+        .unwrap();
+        let doc_external: DocumentMut = rendered_external.parse().unwrap();
+        assert_eq!(
+            doc_external["model_catalog_json"].as_str(),
+            Some("/custom/catalog.json")
         );
     }
 
@@ -12863,6 +13301,7 @@ pub async fn save_codex_local_config(
         &db,
         &provider_settings_config,
         Some(&common_config),
+        Some(provider_category.as_str()),
     )
     .await?;
     let provider_content = CodexProviderContent {

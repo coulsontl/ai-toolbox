@@ -207,6 +207,7 @@ aitoolbox provider test --cli codex --id <providerId>
 - 每个 CLI 的配置路径和文件格式不同，不要用同一段 JSON/TOML 到处粘贴。
 - 配置根目录可在对应 Tab 的根目录设置中修改；保存后依赖该路径的 Skills/MCP 目标也会跟着重算。
 - 官方账号与自定义供应商是两条链路：官方账号负责 OAuth/额度，自定义供应商负责 Base URL/API Key。
+- Codex 自定义供应商可用 `provider create` / `provider update --model-discovery true|false` 开关按供应商的上游模型自动发现（直连与单站点网关生效，聚合模式仍用静态模型目录；官方订阅、其他 CLI 或非布尔值会在授权前被 400 拒绝，缺省即关闭）。
 - GET 返回里的 `***` 是凭据掩码。PATCH 不传 `apiKey` 时会保留原 Key；把掩码原样回传也不会覆盖真实值。
 
 ### 3.2 开启 Gateway 接管与跨协议转换

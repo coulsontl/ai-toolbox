@@ -156,6 +156,13 @@ export interface CodexSettingsConfig {
    * ones are always automatic.
    */
   requiresOpenaiAuthMode?: CodexRequiresOpenaiAuthMode;
+  /**
+   * Per-provider opt-in for Codex's native model discovery (issue #501). Omitted
+   * means off; only stored for custom providers. When on, direct and single-site
+   * gateway projection stops writing a static `model_catalog_json` and lets
+   * Codex discover models from the upstream `/models` endpoint.
+   */
+  modelDiscoveryEnabled?: boolean;
 }
 
 /**
@@ -475,6 +482,9 @@ export interface CodexProviderFormValues {
   settingsConfig?: string;
   /** Explicit `requires_openai_auth` override; `auto` keeps deriving it. */
   requiresOpenaiAuthMode?: CodexRequiresOpenaiAuthModeSelection;
+  /** Per-provider model discovery opt-in (persisted as
+   * `settingsConfig.modelDiscoveryEnabled` for custom providers only). */
+  modelDiscoveryEnabled?: boolean;
   // 旧架构（向后兼容）
   providerEndpointKey?: string;
   providerProfileId?: string;

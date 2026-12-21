@@ -95,6 +95,7 @@ import {
 } from '../utils/codexQuotaDisplay';
 import { formatCodexOfficialAccountError } from '../utils/codexAccountRefresh';
 import { codexCatalogRowKey } from '../utils/codexCatalogModels';
+import { readCodexModelDiscoveryEnabled } from '../utils/codexSettingsConfig';
 
 const { Text } = Typography;
 
@@ -318,6 +319,10 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
       : ''),
     [settingsConfig.autoReviewModelOverride],
   );
+  const showModelDiscoveryHint =
+    provider.category === 'custom'
+    && !isLocalProvider
+    && readCodexModelDiscoveryEnabled(settingsConfig);
   const modelRows = React.useMemo(() => {
     const defaultModelId = modelName?.trim() ?? '';
     return catalogModels.map((item) => {
@@ -1165,20 +1170,35 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
               );
             }
           : undefined,
-        aboveList: codexAutoReviewModelOverride ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-            <Text type="secondary" style={{ fontSize: 10 }}>
-              {t('codex.model.autoReviewCurrent')}: {codexAutoReviewModelOverride}
-            </Text>
-            {onClearAutoReviewModel && (
-              <Button
-                type="link"
-                size="small"
-                style={{ height: 'auto', padding: 0, fontSize: 10 }}
-                onClick={() => onClearAutoReviewModel(provider)}
+        aboveList: showModelDiscoveryHint || codexAutoReviewModelOverride ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8 }}>
+            {showModelDiscoveryHint && (
+              <Text
+                style={{
+                  fontSize: 10,
+                  lineHeight: 1.5,
+                  color: 'var(--color-text-tertiary)',
+                }}
               >
-                {t('codex.model.clearAutoReview')}
-              </Button>
+                {t('codex.provider.modelDiscoveryCardHint')}
+              </Text>
+            )}
+            {codexAutoReviewModelOverride && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Text type="secondary" style={{ fontSize: 10 }}>
+                  {t('codex.model.autoReviewCurrent')}: {codexAutoReviewModelOverride}
+                </Text>
+                {onClearAutoReviewModel && (
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ height: 'auto', padding: 0, fontSize: 10 }}
+                    onClick={() => onClearAutoReviewModel(provider)}
+                  >
+                    {t('codex.model.clearAutoReview')}
+                  </Button>
+                )}
+              </div>
             )}
           </div>
         ) : undefined,

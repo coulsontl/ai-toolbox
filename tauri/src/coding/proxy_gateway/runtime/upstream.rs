@@ -38544,6 +38544,60 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
         );
     }
 
+    #[tokio::test]
+    async fn local_openai_models_forwards_client_version_query_to_codex_provider() {
+        use crate::db::helpers::db_create;
+        use crate::db::schema::{Cli, DbTable};
+
+        const CATALOG_BODY: &str =
+            r#"{"models":[{"slug":"vendor-codex-model","display_name":"Vendor Codex Model"}]}"#;
+        let (base_url, captured) = spawn_mock_json_server("200 OK", CATALOG_BODY);
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let upstream_base_url = format!("{base_url}/v1");
+        db.with_conn(|conn| {
+            db_create(
+                conn,
+                DbTable::CliProvider(Cli::Codex),
+                &json!({
+                    "name": "Catalog Provider",
+                    "category": "custom",
+                    "settings_config": json!({
+                        "auth": { "OPENAI_API_KEY": "sk-codex-catalog" },
+                        "config": format!(
+                            "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"Catalog Provider\"\nbase_url = \"{upstream_base_url}\"\nwire_api = \"responses\"\n"
+                        )
+                    })
+                    .to_string(),
+                    "extra_settings_config": "{}",
+                    "is_applied": false,
+                    "is_disabled": false,
+                    "sort_index": 0,
+                    "meta": { "apiFormat": "openai_responses" }
+                }),
+            )
+        })
+        .unwrap();
+        let context = GatewayRuntimeContext::new(gateway_test_settings(), Some(db.clone()), None);
+        let request = request_with_method("GET", "/openai/v1/models?client_version=0.179.0");
+        let response = route_request(&request, &context).await;
+
+        assert_eq!(response.status_code, 200, "{:?}", response.body);
+        assert_eq!(
+            String::from_utf8_lossy(&response.body),
+            CATALOG_BODY,
+            "the upstream Codex catalog JSON must be returned verbatim"
+        );
+        let upstream_request = captured.lock().unwrap().clone();
+        assert!(
+            upstream_request.starts_with("GET /v1/models?client_version=0.179.0 HTTP/1.1"),
+            "request line was: {upstream_request}"
+        );
+        assert_eq!(
+            authorization_of(&upstream_request),
+            "Bearer sk-codex-catalog"
+        );
+    }
+
     fn insert_local_models_test_provider(
         db: &SqliteDbState,
         id: &str,

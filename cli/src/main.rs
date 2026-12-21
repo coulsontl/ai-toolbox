@@ -3918,6 +3918,9 @@ fn provider_body(fields: &ProviderFields) -> Result<Value, Failure> {
     if let Some(api_key) = read_api_key(fields)? {
         body["apiKey"] = json!(api_key);
     }
+    if let Some(model_discovery) = fields.model_discovery {
+        body["modelDiscoveryEnabled"] = json!(model_discovery);
+    }
     Ok(body)
 }
 
@@ -7880,6 +7883,7 @@ mod tests {
             model: Some("demo-model".to_string()),
             api_key_env: Some("AITOOLBOX_TEST_KEY".to_string()),
             api_key_stdin: false,
+            model_discovery: None,
             json_body: None,
         };
         let body = provider_body(&fields).unwrap();
@@ -7896,10 +7900,58 @@ mod tests {
             model: None,
             api_key_env: None,
             api_key_stdin: false,
+            model_discovery: None,
             json_body: None,
         };
         let body = provider_body(&fields).unwrap();
         assert_eq!(body["name"], "Renamed");
+    }
+
+    #[test]
+    fn provider_body_sends_model_discovery_and_overrides_json_body() {
+        let json_path = std::env::temp_dir().join(format!(
+            "aitoolbox-provider-model-discovery-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &json_path,
+            r#"{"name":"Demo","modelDiscoveryEnabled":false}"#,
+        )
+        .unwrap();
+        let fields = ProviderFields {
+            name: None,
+            base_url: None,
+            model: None,
+            api_key_env: None,
+            api_key_stdin: false,
+            model_discovery: Some(true),
+            json_body: Some(json_path.to_string_lossy().to_string()),
+        };
+        let body = provider_body(&fields).unwrap();
+        assert_eq!(body["name"], "Demo");
+        assert_eq!(body["modelDiscoveryEnabled"], json!(true));
+
+        // Without the flag, the JSON body's own value is left untouched.
+        let passthrough = ProviderFields {
+            model_discovery: None,
+            ..fields
+        };
+        let body = provider_body(&passthrough).unwrap();
+        assert_eq!(body["modelDiscoveryEnabled"], json!(false));
+        let _ = std::fs::remove_file(&json_path);
+
+        // An update that only flips the switch is still a non-empty patch.
+        let update_only = ProviderFields {
+            name: None,
+            base_url: None,
+            model: None,
+            api_key_env: None,
+            api_key_stdin: false,
+            model_discovery: Some(false),
+            json_body: None,
+        };
+        let body = provider_body(&update_only).unwrap();
+        assert_eq!(body, json!({"modelDiscoveryEnabled": false}));
     }
 
     #[test]

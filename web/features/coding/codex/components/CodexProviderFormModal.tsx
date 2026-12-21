@@ -67,7 +67,11 @@ import { getDefaultModelsApiType } from '@/components/common/FetchModelsModal/re
 import { parse as parseToml } from 'smol-toml';
 import { useCodexConfigState, type CodexAuxiliaryModelsState } from '../hooks/useCodexConfigState';
 import { reconcileCodexAutoReviewModelOverride } from '../utils/codexCatalogModels';
-import { normalizeCodexRequiresOpenaiAuthMode } from '../utils/codexSettingsConfig';
+import {
+  normalizeCodexModelDiscoveryEnabled,
+  normalizeCodexRequiresOpenaiAuthMode,
+  readCodexModelDiscoveryEnabled,
+} from '../utils/codexSettingsConfig';
 import {
   patchCodexMemoriesModels,
   readCodexMemoriesModels,
@@ -413,6 +417,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
     setCodexCatalogModels,
     setCodexAuxiliaryModels,
     setCodexAutoReviewModelOverride,
+    setCodexModelDiscoveryEnabled,
     resetFromSettingsConfig,
     getFinalSettingsConfig,
   } = useCodexConfigState({
@@ -423,6 +428,8 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
   const isOfficialMode = activeProviderCategory === 'official';
   const watchOptions = React.useMemo(() => ({ form, preserve: true }), [form]);
   const selectedApiFormat = Form.useWatch('apiFormat', watchOptions) as CodexApiFormat | undefined;
+  const watchedModelDiscoveryEnabled = Form.useWatch('modelDiscoveryEnabled', watchOptions) as boolean | undefined;
+  const modelDiscoveryEnabled = watchedModelDiscoveryEnabled === true;
   const watchedDefaultModel = Form.useWatch('model', watchOptions) as string | undefined;
   const defaultModel = (watchedDefaultModel || codexModel || '').trim();
 
@@ -538,6 +545,11 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
     apiFormat: selectedApiFormat,
   });
 
+  // Model discovery passthrough only exists on the native Responses path; a
+  // format the gateway must convert cannot hand Codex the upstream catalog.
+  const modelDiscoveryNeedsGatewayProxy = !isOfficialMode
+    && codexApiFormatNeedsGatewayProxy(selectedApiFormat, { meta: provider?.meta });
+
   const providerEndpointOptions = React.useMemo(() => {
     if (isOfficialMode && !canSelectProviderCategory) {
       return [{
@@ -640,6 +652,9 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         notes: provider.notes || '',
         requiresOpenaiAuthMode:
           normalizeCodexRequiresOpenaiAuthMode(settingsConfig.requiresOpenaiAuthMode) ?? 'auto',
+        modelDiscoveryEnabled: lockedProviderCategory === 'official'
+          ? false
+          : readCodexModelDiscoveryEnabled(settingsConfig),
         preserveReasoningEffort: readCodexPreserveReasoningEffort(provider.meta),
         codexResponsesToolSafe:
           resolveCodexResponsesToolProfile(provider.meta, providerEndpoint) === 'safe',
@@ -660,6 +675,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         configToml: '',
         notes: '',
         requiresOpenaiAuthMode: 'auto',
+        modelDiscoveryEnabled: false,
         preserveReasoningEffort: true,
         codexResponsesToolSafe: false,
         sourceProvider: undefined,
@@ -842,6 +858,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         providerEndpointId: undefined,
         apiFormat: DEFAULT_CODEX_API_FORMAT,
         requiresOpenaiAuthMode: 'auto',
+        modelDiscoveryEnabled: false,
         codexResponsesToolSafe: false,
       });
       return;
@@ -964,6 +981,9 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
 
     setLoading(true);
     try {
+      const modelDiscoveryEnabledValue = selectedCategory === 'official'
+        ? false
+        : normalizeCodexModelDiscoveryEnabled(submittedValues.modelDiscoveryEnabled);
       const settingsConfig = getFinalSettingsConfig({
         category: selectedCategory,
         apiKey: submittedValues.apiKey || '',
@@ -973,6 +993,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         catalogModels: codexCatalogModels,
         autoReviewModelOverride: codexAutoReviewModelOverride,
         requiresOpenaiAuthMode: submittedValues.requiresOpenaiAuthMode,
+        modelDiscoveryEnabled: modelDiscoveryEnabledValue,
       });
       const selectedEndpoint = selectedCategory === 'official' || submittedValues.providerProfileId === CUSTOM_PROVIDER_PROFILE_ID
         ? undefined
@@ -1010,6 +1031,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         // Endpoint defaults initialize the form; saving always uses its current
         // model and mappings, including user edits, imports and cleared rows.
         settingsConfig,
+        modelDiscoveryEnabled: modelDiscoveryEnabledValue,
         apiFormat: selectedApiFormat,
         meta: mergeSkipPrivacyIntoMeta(
           withCodexResponsesToolProfile(
@@ -1273,6 +1295,9 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
         if ('configToml' in changedValues) {
           handleConfigChange(changedValues.configToml || '');
         }
+        if ('modelDiscoveryEnabled' in changedValues) {
+          setCodexModelDiscoveryEnabled(Boolean(changedValues.modelDiscoveryEnabled));
+        }
       }}
     >
       <Form.Item
@@ -1412,6 +1437,33 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
               }
             >
               <Switch />
+            </Form.Item>
+          )}
+
+          <Form.Item
+            name="modelDiscoveryEnabled"
+            label={t('codex.provider.modelDiscovery')}
+            valuePropName="checked"
+            extra={
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {t('codex.provider.modelDiscoveryHelp')}
+              </Text>
+            }
+          >
+            <Switch />
+          </Form.Item>
+
+          {modelDiscoveryEnabled && (
+            <Form.Item wrapperCol={{ offset: labelCol.span, span: wrapperCol.span }}>
+              <InlineNotice
+                type={modelDiscoveryNeedsGatewayProxy ? 'warning' : 'info'}
+                title={modelDiscoveryNeedsGatewayProxy
+                  ? t('codex.provider.modelDiscoveryGatewayWarning')
+                  : t('codex.provider.modelDiscoveryNoticeTitle')}
+                description={modelDiscoveryNeedsGatewayProxy
+                  ? undefined
+                  : t('codex.provider.modelDiscoveryNoticeDescription')}
+              />
             </Form.Item>
           )}
         </>

@@ -189,8 +189,10 @@ import SectionSidebarLayout, {
 import { extractCodexBaseUrl, extractCodexModel } from '@/utils/codexConfigUtils';
 import {
   buildCodexSettingsConfig,
+  normalizeCodexModelDiscoveryEnabled,
   normalizeCodexRequiresOpenaiAuthMode,
   parseCodexSettingsConfig,
+  readCodexModelDiscoveryEnabled,
   resolveCodexAutoReviewModelOverride,
 } from '../utils/codexSettingsConfig';
 import {
@@ -1398,6 +1400,10 @@ const CodexPage: React.FC = () => {
     const requiresOpenaiAuthMode = normalizeCodexRequiresOpenaiAuthMode(
       settings.requiresOpenaiAuthMode,
     );
+    // Same reason as the override above: catalog edits rebuild the whole
+    // settingsConfig, so the model discovery opt-in must be carried through or
+    // any model add/remove/reorder would silently turn it off (issue #501).
+    const modelDiscoveryEnabled = readCodexModelDiscoveryEnabled(settings);
     const settingsConfig = buildCodexSettingsConfig({
       category: provider.category,
       apiKey: settings.auth?.OPENAI_API_KEY || '',
@@ -1409,6 +1415,7 @@ const CodexPage: React.FC = () => {
       auxiliaryModels: settings.auxiliaryModels,
       autoReviewModelOverride,
       requiresOpenaiAuthMode,
+      modelDiscoveryEnabled,
       auth: settings.auth ?? {},
     });
 
@@ -2258,6 +2265,9 @@ const CodexPage: React.FC = () => {
           if (requiresOpenaiAuthMode) {
             settingsConfigObj.requiresOpenaiAuthMode = requiresOpenaiAuthMode;
           }
+          if (normalizeCodexModelDiscoveryEnabled(values.modelDiscoveryEnabled)) {
+            settingsConfigObj.modelDiscoveryEnabled = true;
+          }
           const configParts: string[] = [];
           if (values.baseUrl) {
             configParts.push(`base_url = "${values.baseUrl}"`);
@@ -2426,6 +2436,9 @@ const CodexPage: React.FC = () => {
           );
           if (requiresOpenaiAuthMode) {
             settingsConfigObj.requiresOpenaiAuthMode = requiresOpenaiAuthMode;
+          }
+          if (normalizeCodexModelDiscoveryEnabled(values.modelDiscoveryEnabled)) {
+            settingsConfigObj.modelDiscoveryEnabled = true;
           }
           const configParts: string[] = [];
           if (values.baseUrl) {

@@ -272,6 +272,7 @@ fn apply_canonical_fields(cli: &str, body: &Value, settings: &mut Map<String, Va
                     settings.insert("config".to_string(), json!(patched));
                 }
             }
+            apply_codex_model_discovery(settings, body);
         }
         "grok" => {
             let auth = ensure_object(settings, "auth");
@@ -479,6 +480,57 @@ fn canonical_string<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.contains(super::redact::REDACTED))
 }
 
+/// Projects the Codex provider-level model discovery switch into the stored
+/// `settingsConfig`. Storage keeps only `modelDiscoveryEnabled: true` when the
+/// switch is on; off is represented by the absent key, so an explicit `false`
+/// (top-level or nested in `settingsConfig`) is removed instead of stored.
+fn apply_codex_model_discovery(settings: &mut Map<String, Value>, body: &Value) {
+    let top_level = body
+        .get(MODEL_DISCOVERY_ENABLED_KEY)
+        .and_then(Value::as_bool)
+        .or_else(|| body.get(MODEL_DISCOVERY_ENABLED_ALIAS).and_then(Value::as_bool));
+    let requested = top_level.or_else(|| model_discovery_from_settings(body).ok().flatten());
+    if let Some(enabled) = requested {
+        if enabled {
+            settings.insert(
+                MODEL_DISCOVERY_ENABLED_KEY.to_string(),
+                Value::Bool(true),
+            );
+        } else {
+            settings.remove(MODEL_DISCOVERY_ENABLED_KEY);
+        }
+        // Only the canonical camelCase key is persisted; drop any legacy alias.
+        settings.remove(MODEL_DISCOVERY_ENABLED_ALIAS);
+        return;
+    }
+
+    // Neither payload field was supplied: normalize a value stored under
+    // either spelling. `true` keeps only the canonical key; `false` drops both
+    // so storage never carries the disabled key.
+    let stored = settings
+        .get(MODEL_DISCOVERY_ENABLED_KEY)
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            settings
+                .get(MODEL_DISCOVERY_ENABLED_ALIAS)
+                .and_then(Value::as_bool)
+        });
+    match stored {
+        Some(true) => {
+            settings.insert(
+                MODEL_DISCOVERY_ENABLED_KEY.to_string(),
+                Value::Bool(true),
+            );
+            settings.remove(MODEL_DISCOVERY_ENABLED_ALIAS);
+        }
+        Some(false) => {
+            settings.remove(MODEL_DISCOVERY_ENABLED_KEY);
+            settings.remove(MODEL_DISCOVERY_ENABLED_ALIAS);
+        }
+        None => {}
+    }
+}
+
 fn ensure_object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
     let value = map.entry(key.to_string()).or_insert_with(|| json!({}));
     if !value.is_object() {
@@ -556,6 +608,151 @@ fn provider_category(body: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("custom")
         .to_string()
+}
+
+pub const MODEL_DISCOVERY_ENABLED_KEY: &str = "modelDiscoveryEnabled";
+const MODEL_DISCOVERY_ENABLED_ALIAS: &str = "model_discovery_enabled";
+
+/// The provider payload carries canonical shortcuts at its top level, either
+/// flat or nested under `"provider"`; mirror the same precedence as
+/// `db_provider_input` and the update merge so validation sees exactly what the
+/// writer will see.
+fn provider_body_payload(body: &Value) -> &Value {
+    body.get("provider").unwrap_or(body)
+}
+
+fn model_discovery_bool(value: &Value, key: &str) -> ApiResult<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| ApiError::bad_request(format!("'{key}' must be a boolean")))
+}
+
+fn model_discovery_object_value(object: &Map<String, Value>) -> ApiResult<Option<bool>> {
+    let camel = object.get(MODEL_DISCOVERY_ENABLED_KEY);
+    let snake = object.get(MODEL_DISCOVERY_ENABLED_ALIAS);
+    match (camel, snake) {
+        (Some(_), Some(_)) => Err(ApiError::bad_request(format!(
+            "'{MODEL_DISCOVERY_ENABLED_KEY}' and '{MODEL_DISCOVERY_ENABLED_ALIAS}' cannot both be set"
+        ))),
+        (Some(value), None) => model_discovery_bool(value, MODEL_DISCOVERY_ENABLED_KEY).map(Some),
+        (None, Some(value)) => model_discovery_bool(value, MODEL_DISCOVERY_ENABLED_ALIAS).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn model_discovery_top_level(base: &Value) -> ApiResult<Option<bool>> {
+    match base.as_object() {
+        Some(object) => model_discovery_object_value(object),
+        None => Ok(None),
+    }
+}
+
+/// Reads the model discovery switch that a `--json-body` payload nests inside
+/// its native `settingsConfig` object (or JSON string). Returns `None` when
+/// absent so update requests leave the stored value untouched. Accepts the same
+/// camelCase / snake_case pair as the top-level payload and applies the same
+/// conflict and boolean checks.
+fn model_discovery_from_settings(base: &Value) -> ApiResult<Option<bool>> {
+    let settings = match base.get("settingsConfig") {
+        Some(Value::Object(object)) => Some(object.clone()),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|value| value.as_object().cloned()),
+        _ => None,
+    };
+    match settings {
+        Some(settings) => model_discovery_object_value(&settings),
+        None => Ok(None),
+    }
+}
+
+fn provider_create_category(body: &Value, base: &Value) -> String {
+    base.get("category")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| provider_category(body))
+}
+
+fn model_discovery_unsupported(message: String) -> ApiError {
+    ApiError::new(400, "unsupported", message)
+}
+
+/// Validates the Codex-only per-provider model discovery switch before
+/// `approve_write`, so malformed or unsupported requests return 400 without
+/// opening the desktop approval modal.
+///
+/// `existing_category` is the stored category of the provider being updated;
+/// `None` means create (or an unknown update target whose 404 comes from the
+/// normal dispatch path) and uses the category from the request body.
+pub fn validate_provider_write_request(
+    cli: &str,
+    existing_category: Option<&str>,
+    body: &Value,
+) -> ApiResult<()> {
+    let base = provider_body_payload(body);
+    let top_level = model_discovery_top_level(base)?;
+    if cli != "codex" {
+        if top_level.is_some() {
+            return Err(model_discovery_unsupported(format!(
+                "Model discovery is not supported for CLI '{cli}'; it only applies to custom Codex providers"
+            )));
+        }
+        return Ok(());
+    }
+    let settings_value = model_discovery_from_settings(base)?;
+    if top_level.or(settings_value) != Some(true) {
+        return Ok(());
+    }
+    let category = match existing_category {
+        Some(category) => category.to_string(),
+        None => provider_create_category(body, base),
+    };
+    if category == "official" {
+        return Err(model_discovery_unsupported(
+            "Model discovery is not supported for the official Codex subscription".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn existing_db_provider_category(
+    context: &ServerContext,
+    cli: &str,
+    id: &str,
+) -> ApiResult<Option<String>> {
+    match raw_db_provider(context, cli, id).await {
+        Ok(value) => Ok(value
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::to_string)),
+        Err(error) if error.status == 404 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn model_discovery_will_enable(body: &Value) -> ApiResult<bool> {
+    let base = provider_body_payload(body);
+    let top_level = model_discovery_top_level(base)?;
+    let settings_value = model_discovery_from_settings(base)?;
+    Ok(top_level.or(settings_value) == Some(true))
+}
+
+/// Route-entry pre-check paired with [`validate_provider_write_request`]; an
+/// update only needs the stored category when the request actually enables
+/// discovery on a Codex provider.
+pub async fn validate_provider_write(
+    context: &ServerContext,
+    cli: &str,
+    existing_id: Option<&str>,
+    body: &Value,
+) -> ApiResult<()> {
+    let existing_category = match existing_id {
+        Some(id) if cli == "codex" && model_discovery_will_enable(body)? => {
+            existing_db_provider_category(context, cli, id).await?
+        }
+        _ => None,
+    };
+    validate_provider_write_request(cli, existing_category.as_deref(), body)
 }
 
 fn db_provider_input(cli: &str, body: &Value) -> Value {
@@ -4471,5 +4668,303 @@ mod tests {
             serde_json::from_value::<crate::coding::open_claw::types::OpenClawConfig>(dropped)
                 .is_ok()
         );
+    }
+
+    fn codex_settings_config(value: &Value) -> Value {
+        let raw = value
+            .get("settingsConfig")
+            .and_then(Value::as_str)
+            .expect("settingsConfig must be a JSON string");
+        serde_json::from_str(raw).expect("settingsConfig must be valid JSON")
+    }
+
+    fn apply_codex_update(mut raw: Value, patch: &Value) -> Value {
+        merge_settings_config(&mut raw, patch);
+        apply_canonical_to_provider_value("codex", raw, patch)
+    }
+
+    #[test]
+    fn model_discovery_validation_rejects_non_boolean_and_unsupported_targets() {
+        // Custom Codex create/update accepts the switch.
+        assert!(validate_provider_write_request(
+            "codex",
+            None,
+            &json!({"name": "Custom", "category": "custom", "modelDiscoveryEnabled": true})
+        )
+        .is_ok());
+        assert!(validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"modelDiscoveryEnabled": true})
+        )
+        .is_ok());
+        // Snake-case alias is accepted on input.
+        assert!(validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"model_discovery_enabled": true})
+        )
+        .is_ok());
+
+        // Non-boolean top-level values (including null) are bad requests.
+        for bad in [json!("yes"), json!(1), json!(null), json!({})] {
+            let error = validate_provider_write_request(
+                "codex",
+                Some("custom"),
+                &json!({ "modelDiscoveryEnabled": bad }),
+            )
+            .unwrap_err();
+            assert_eq!((error.status, error.code), (400, "bad_request"));
+        }
+        // Providing both spellings is ambiguous.
+        let error = validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"modelDiscoveryEnabled": true, "model_discovery_enabled": true}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "bad_request"));
+
+        // Another CLI must reject the top-level switch explicitly.
+        let error = validate_provider_write_request(
+            "claudecode",
+            None,
+            &json!({"name": "Demo", "modelDiscoveryEnabled": true}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "unsupported"));
+        let error = validate_provider_write_request(
+            "claudecode",
+            None,
+            &json!({"name": "Demo", "model_discovery_enabled": false}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "unsupported"));
+
+        // The official subscription cannot enable discovery, whether the switch
+        // arrives top-level or nested in settingsConfig, on create or update.
+        for body in [
+            json!({"name": "Official", "category": "official", "modelDiscoveryEnabled": true}),
+            json!({"name": "Official", "category": "official", "settingsConfig": {"modelDiscoveryEnabled": true}}),
+        ] {
+            let error = validate_provider_write_request("codex", None, &body).unwrap_err();
+            assert_eq!((error.status, error.code), (400, "unsupported"));
+        }
+        let error = validate_provider_write_request(
+            "codex",
+            Some("official"),
+            &json!({"modelDiscoveryEnabled": true}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "unsupported"));
+        // Turning it off or leaving it untouched on official is allowed.
+        assert!(validate_provider_write_request(
+            "codex",
+            Some("official"),
+            &json!({"modelDiscoveryEnabled": false})
+        )
+        .is_ok());
+        assert!(validate_provider_write_request(
+            "codex",
+            Some("official"),
+            &json!({"name": "Renamed"})
+        )
+        .is_ok());
+
+        // Nested settingsConfig values are type-checked too.
+        let error = validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"settingsConfig": {"modelDiscoveryEnabled": "yes"}}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "bad_request"));
+
+        // The snake_case alias inside settingsConfig gets the same dual-key
+        // conflict, boolean and official-provider checks.
+        let error = validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"settingsConfig": {"model_discovery_enabled": "yes"}}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "bad_request"));
+        let error = validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"settingsConfig": {
+                "modelDiscoveryEnabled": true,
+                "model_discovery_enabled": true
+            }}),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "bad_request"));
+        let error = validate_provider_write_request(
+            "codex",
+            None,
+            &json!({
+                "name": "Official",
+                "category": "official",
+                "settingsConfig": {"model_discovery_enabled": true}
+            }),
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code), (400, "unsupported"));
+        assert!(validate_provider_write_request(
+            "codex",
+            Some("custom"),
+            &json!({"settingsConfig": {"model_discovery_enabled": true}}),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn codex_model_discovery_create_sets_settings_and_survives_public_redaction() {
+        let body = json!({
+            "name": "Custom",
+            "category": "custom",
+            "baseUrl": "https://api.example.com/v1",
+            "apiKey": "sk-test",
+            "modelDiscoveryEnabled": true,
+            "settingsConfig": {"model_discovery_enabled": true},
+        });
+        let input = db_provider_input("codex", &body);
+        let settings = codex_settings_config(&input);
+        assert_eq!(settings["modelDiscoveryEnabled"], json!(true));
+        assert!(settings.get("model_discovery_enabled").is_none());
+        assert_eq!(settings["auth"]["OPENAI_API_KEY"], json!("sk-test"));
+
+        // The public provider DTO redacts credentials, but the boolean switch
+        // is plain metadata and must stay readable.
+        let public = public_db_provider(input);
+        assert_eq!(public["settingsConfig"]["modelDiscoveryEnabled"], json!(true));
+        assert_eq!(public["hasApiKey"], json!(true));
+    }
+
+    #[test]
+    fn codex_model_discovery_update_true_false_and_omitted() {
+        let raw = json!({
+            "id": "p1",
+            "name": "Custom",
+            "category": "custom",
+            "settingsConfig": json!({
+                "auth": {"OPENAI_API_KEY": "sk-real"},
+                "config": "model_provider = \"custom\"",
+            })
+            .to_string(),
+        });
+
+        // Enabling writes the canonical key into settingsConfig.
+        let merged = apply_codex_update(raw.clone(), &json!({"modelDiscoveryEnabled": true}));
+        let settings = codex_settings_config(&merged);
+        assert_eq!(settings["modelDiscoveryEnabled"], json!(true));
+        assert_eq!(settings["auth"]["OPENAI_API_KEY"], json!("sk-real"));
+
+        // A settingsConfig value of false is dropped instead of stored.
+        let merged = apply_codex_update(
+            raw.clone(),
+            &json!({"settingsConfig": {"modelDiscoveryEnabled": false}}),
+        );
+        let settings = codex_settings_config(&merged);
+        assert!(settings.get("modelDiscoveryEnabled").is_none());
+
+        // Disabling removes the stored key and any legacy alias.
+        let enabled_raw = json!({
+            "id": "p1",
+            "name": "Custom",
+            "category": "custom",
+            "settingsConfig": json!({
+                "auth": {"OPENAI_API_KEY": "sk-real"},
+                "config": "",
+                "modelDiscoveryEnabled": true,
+                "model_discovery_enabled": true,
+            })
+            .to_string(),
+        });
+        let merged = apply_codex_update(enabled_raw.clone(), &json!({"modelDiscoveryEnabled": false}));
+        let settings = codex_settings_config(&merged);
+        assert!(settings.get("modelDiscoveryEnabled").is_none());
+        assert!(settings.get("model_discovery_enabled").is_none());
+        assert_eq!(settings["auth"]["OPENAI_API_KEY"], json!("sk-real"));
+
+        // An update that does not mention the switch keeps the stored value.
+        let merged = apply_codex_update(enabled_raw.clone(), &json!({"name": "Renamed"}));
+        assert_eq!(merged["name"], json!("Renamed"));
+        let settings = codex_settings_config(&merged);
+        assert_eq!(settings["modelDiscoveryEnabled"], json!(true));
+
+        // The top-level canonical flag overrides a value nested in settingsConfig.
+        let merged = apply_codex_update(
+            raw.clone(),
+            &json!({
+                "modelDiscoveryEnabled": false,
+                "settingsConfig": {"modelDiscoveryEnabled": true}
+            }),
+        );
+        let settings = codex_settings_config(&merged);
+        assert!(settings.get("modelDiscoveryEnabled").is_none());
+
+        // A disabled settingsConfig nested value removes an existing true.
+        let merged = apply_codex_update(
+            enabled_raw.clone(),
+            &json!({"settingsConfig": {"modelDiscoveryEnabled": false}}),
+        );
+        let settings = codex_settings_config(&merged);
+        assert!(settings.get("modelDiscoveryEnabled").is_none());
+        assert!(settings.get("model_discovery_enabled").is_none());
+
+        // A snake_case alias inside settingsConfig is normalized to the
+        // canonical key when enabled.
+        let merged = apply_codex_update(
+            raw.clone(),
+            &json!({"settingsConfig": {"model_discovery_enabled": true}}),
+        );
+        let settings = codex_settings_config(&merged);
+        assert_eq!(settings["modelDiscoveryEnabled"], json!(true));
+        assert!(settings.get("model_discovery_enabled").is_none());
+
+        // A false alias inside settingsConfig removes both spellings,
+        // overriding a stored canonical true.
+        let merged = apply_codex_update(
+            enabled_raw.clone(),
+            &json!({"settingsConfig": {"model_discovery_enabled": false}}),
+        );
+        let settings = codex_settings_config(&merged);
+        assert!(settings.get("modelDiscoveryEnabled").is_none());
+        assert!(settings.get("model_discovery_enabled").is_none());
+
+        // A legacy stored alias is normalized even when the patch does not
+        // mention the switch.
+        let legacy_alias_raw = json!({
+            "id": "p1",
+            "name": "Custom",
+            "category": "custom",
+            "settingsConfig": json!({
+                "auth": {"OPENAI_API_KEY": "sk-real"},
+                "config": "",
+                "model_discovery_enabled": true,
+            })
+            .to_string(),
+        });
+        let merged = apply_codex_update(legacy_alias_raw.clone(), &json!({"name": "Renamed"}));
+        let settings = codex_settings_config(&merged);
+        assert_eq!(settings["modelDiscoveryEnabled"], json!(true));
+        assert!(settings.get("model_discovery_enabled").is_none());
+
+        let legacy_disabled_raw = json!({
+            "id": "p1",
+            "name": "Custom",
+            "category": "custom",
+            "settingsConfig": json!({
+                "auth": {"OPENAI_API_KEY": "sk-real"},
+                "config": "",
+                "model_discovery_enabled": false,
+            })
+            .to_string(),
+        });
+        let merged = apply_codex_update(legacy_disabled_raw, &json!({"name": "Renamed"}));
+        let settings = codex_settings_config(&merged);
+        assert!(settings.get("modelDiscoveryEnabled").is_none());
+        assert!(settings.get("model_discovery_enabled").is_none());
     }
 }

@@ -28,6 +28,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value as TomlValue};
 
 use super::commands::{
     build_codex_launch_catalog, codex_feature_overrides_for_tool_profile,
+    derive_codex_model_catalog_url, extract_codex_model_discovery_enabled,
     resolve_codex_requires_openai_auth_mode, CodexCatalogToolProfile, RequiresOpenaiAuthMode,
 };
 use crate::coding::cli_launch_terminal::{launch_local, CliLaunchSpec};
@@ -499,6 +500,8 @@ fn build_launch_plan(
     }
 
     let is_official = category == "official";
+    let model_discovery_enabled =
+        !is_official && extract_codex_model_discovery_enabled(&parsed);
     let live_is_official = matches!(
         extract_top_level_string(&live, "model_provider").as_deref(),
         None | Some("openai")
@@ -524,6 +527,9 @@ fn build_launch_plan(
         &mut provider_doc,
         codex_feature_overrides_for_tool_profile(catalog_tool_profile),
     );
+    if model_discovery_enabled {
+        apply_provider_feature_overrides(&mut provider_doc, &[("api_key_model_discovery", true)]);
+    }
 
     let model = extract_top_level_string(&provider_doc, "model");
     let mut plan = CodexLaunchPlan {
@@ -599,6 +605,23 @@ fn build_launch_plan(
             provider_table.insert("supports_websockets", toml_edit::value(false));
         }
 
+        if model_discovery_enabled {
+            let has_explicit_catalog_url = provider_table
+                .get("model_catalog_url")
+                .and_then(|item| item.as_str())
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if !has_explicit_catalog_url {
+                if let Some(url) = provider_table
+                    .get("base_url")
+                    .and_then(|item| item.as_str())
+                    .and_then(derive_codex_model_catalog_url)
+                {
+                    provider_table.insert("model_catalog_url", toml_edit::value(url));
+                }
+            }
+        }
+
         if let Some(base) = live_provider_table(&live, &provider_id) {
             uncovered_keys(
                 base,
@@ -648,8 +671,9 @@ fn build_launch_plan(
 
     // Generate a launch-scoped catalog so `/model` lists this provider's
     // models instead of the applied provider's catalog. Official providers
-    // keep the built-in catalog.
-    let catalog_value: Option<Value> = if is_official {
+    // keep the built-in catalog; model discovery uses Codex's own `/models`
+    // query instead of a launch catalog.
+    let catalog_value: Option<Value> = if is_official || model_discovery_enabled {
         None
     } else {
         build_codex_launch_catalog(&parsed, config_toml, catalog_tool_profile)
@@ -1036,6 +1060,16 @@ wire_api = "responses"
         .to_string()
     }
 
+    fn settings_with_model_discovery(config: &str, models: serde_json::Value) -> String {
+        serde_json::json!({
+            "config": config,
+            "auth": {},
+            "modelCatalog": { "models": models },
+            "modelDiscoveryEnabled": true
+        })
+        .to_string()
+    }
+
     fn settings_with_requires_mode(config: &str, mode: &str) -> String {
         serde_json::json!({
             "config": config,
@@ -1200,6 +1234,175 @@ wire_api = "responses"
             .overrides
             .iter()
             .any(|item| item.starts_with("features.untrusted_as_tool_output")));
+    }
+
+    #[test]
+    fn model_discovery_launch_skips_catalog_and_injects_feature() {
+        let config = r#"
+model = "vendor-model"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Local Relay"
+base_url = "http://127.0.0.1:37123/openai/v1"
+wire_api = "responses"
+"#;
+        let settings = settings_with_model_discovery(
+            config,
+            serde_json::json!([{ "model": "vendor-model", "displayName": "Vendor Model" }]),
+        );
+        let plan = build_plan(
+            "Local Relay",
+            "custom",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan.catalog_json.is_none());
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.starts_with("model_catalog_json=")));
+        assert!(plan
+            .overrides
+            .contains(&"features.api_key_model_discovery=true".to_string()));
+        assert!(provider_table_override(&plan, "custom")
+            .contains("model_catalog_url='http://127.0.0.1:37123/openai/v1/models'"));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.starts_with("model_providers.custom.model_catalog_url=")));
+    }
+
+    #[test]
+    fn model_discovery_launch_https_without_query_keeps_builtin_catalog_url() {
+        let settings = settings_with_model_discovery(
+            RELAY_CONFIG,
+            serde_json::json!([{ "model": "gpt-5", "displayName": "GPT-5" }]),
+        );
+        let plan = build_plan(
+            "Relay",
+            "custom",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan.catalog_json.is_none());
+        assert!(plan
+            .overrides
+            .contains(&"features.api_key_model_discovery=true".to_string()));
+        let table = provider_table_override(&plan, "custom");
+        assert!(!table.contains("model_catalog_url"));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.starts_with("model_providers.custom.model_catalog_url=")));
+    }
+
+    #[test]
+    fn model_discovery_launch_query_base_derives_url_without_query() {
+        let config = r#"
+model = "vendor-model"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Query Relay"
+base_url = "https://relay.example/v1?api-version=2025-01-01"
+wire_api = "responses"
+"#;
+        let settings = settings_with_model_discovery(
+            config,
+            serde_json::json!([{ "model": "vendor-model" }]),
+        );
+        let plan = build_plan(
+            "Query Relay",
+            "custom",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&plan, "custom")
+            .contains("model_catalog_url='https://relay.example/v1/models'"));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.starts_with("model_providers.custom.model_catalog_url=")));
+    }
+
+    #[test]
+    fn model_discovery_launch_keeps_explicit_catalog_url() {
+        let config = r#"
+model = "vendor-model"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Explicit Relay"
+base_url = "http://127.0.0.1:8080/v1"
+model_catalog_url = "https://explicit.example/catalog"
+wire_api = "responses"
+"#;
+        let settings = settings_with_model_discovery(
+            config,
+            serde_json::json!([{ "model": "vendor-model" }]),
+        );
+        let plan = build_plan(
+            "Explicit Relay",
+            "custom",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(provider_table_override(&plan, "custom")
+            .contains("model_catalog_url='https://explicit.example/catalog'"));
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| !item.contains("http://127.0.0.1:8080/v1/models")));
+    }
+
+    #[test]
+    fn model_discovery_launch_rejects_live_catalog_pointer() {
+        let live = "model_catalog_json = \"/old/catalog.json\"\n";
+        let settings = settings_with_model_discovery(
+            RELAY_CONFIG,
+            serde_json::json!([{ "model": "gpt-5" }]),
+        );
+        let error = build_plan(
+            "Relay",
+            "custom",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            live,
+        )
+        .unwrap_err();
+        assert!(error.contains("model_catalog_json"), "error={error}");
+        assert!(error.contains("请先「应用」该供应商后再启动 CLI"), "error={error}");
+    }
+
+    #[test]
+    fn model_discovery_launch_official_ignores_flag() {
+        let settings = serde_json::json!({
+            "config": "model = \"gpt-5.4\"\n",
+            "auth": {},
+            "modelDiscoveryEnabled": true
+        })
+        .to_string();
+        let plan = build_plan(
+            "OpenAI",
+            "official",
+            &settings,
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        assert!(plan
+            .overrides
+            .iter()
+            .all(|item| item != "features.api_key_model_discovery=true"));
     }
 
     #[test]

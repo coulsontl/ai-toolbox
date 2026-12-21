@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 import { normalizeCodexCatalogModels } from '../../../../../features/coding/codex/utils/codexCatalogModels.ts';
 import {
   buildCodexSettingsConfig,
+  normalizeCodexModelDiscoveryEnabled,
   normalizeCodexRequiresOpenaiAuthMode,
   parseCodexSettingsConfig,
+  readCodexModelDiscoveryEnabled,
 } from '../../../../../features/coding/codex/utils/codexSettingsConfig.ts';
 import { extractCodexModel } from '../../../../../utils/codexConfigUtils.ts';
 
@@ -279,4 +281,121 @@ test('buildCodexSettingsConfig does not promote a model mapping when the default
 
   assert.equal(extractCodexModel(settingsConfig.config), undefined);
   assert.equal(settingsConfig.modelCatalog.models[0].model, 'glm-5.2');
+});
+
+test('normalizeCodexModelDiscoveryEnabled only enables an explicit boolean true', () => {
+  assert.equal(normalizeCodexModelDiscoveryEnabled(true), true);
+  assert.equal(normalizeCodexModelDiscoveryEnabled(false), false);
+  assert.equal(normalizeCodexModelDiscoveryEnabled('true'), false);
+  assert.equal(normalizeCodexModelDiscoveryEnabled(1), false);
+  assert.equal(normalizeCodexModelDiscoveryEnabled(null), false);
+  assert.equal(normalizeCodexModelDiscoveryEnabled(undefined), false);
+});
+
+test('buildCodexSettingsConfig persists model discovery only when enabled on a custom provider', () => {
+  const baseInput = {
+    category: 'custom' as const,
+    apiKey: 'sk-test',
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-5.5',
+    config: 'model_provider = "custom"',
+    catalogModels: [{ model: 'gpt-5.5', displayName: 'GPT 5.5' }],
+    auth: {},
+  };
+
+  const enabled = JSON.parse(buildCodexSettingsConfig({
+    ...baseInput,
+    modelDiscoveryEnabled: true,
+  }));
+  assert.equal(enabled.modelDiscoveryEnabled, true);
+  assert.deepEqual(enabled.modelCatalog.models, [
+    { model: 'gpt-5.5', displayName: 'GPT 5.5' },
+  ]);
+
+  const disabled = JSON.parse(buildCodexSettingsConfig({
+    ...baseInput,
+    modelDiscoveryEnabled: false,
+  }));
+  assert.equal('modelDiscoveryEnabled' in disabled, false);
+
+  const omitted = JSON.parse(buildCodexSettingsConfig(baseInput));
+  assert.equal('modelDiscoveryEnabled' in omitted, false);
+});
+
+test('buildCodexSettingsConfig ignores model discovery for official providers', () => {
+  const official = JSON.parse(buildCodexSettingsConfig({
+    category: 'official',
+    apiKey: '',
+    baseUrl: '',
+    model: 'gpt-5.5',
+    config: 'model_provider = "custom"',
+    catalogModels: [],
+    modelDiscoveryEnabled: true,
+    auth: {},
+  }));
+
+  assert.equal('modelDiscoveryEnabled' in official, false);
+});
+
+test('readCodexModelDiscoveryEnabled reads camelCase and snake_case records', () => {
+  const readRaw = (raw: Record<string, unknown>) =>
+    readCodexModelDiscoveryEnabled(
+      raw as unknown as Parameters<typeof readCodexModelDiscoveryEnabled>[0],
+    );
+
+  assert.equal(readCodexModelDiscoveryEnabled(undefined), false);
+  assert.equal(readCodexModelDiscoveryEnabled({}), false);
+  assert.equal(readRaw({ modelDiscoveryEnabled: true }), true);
+  assert.equal(readRaw({ modelDiscoveryEnabled: false }), false);
+  // camelCase wins when both spellings exist, matching the backend reader.
+  assert.equal(
+    readRaw({ modelDiscoveryEnabled: false, model_discovery_enabled: true }),
+    false,
+  );
+  assert.equal(readRaw({ model_discovery_enabled: true }), true);
+  assert.equal(readRaw({ model_discovery_enabled: false }), false);
+  assert.equal(readRaw({ modelDiscoveryEnabled: 'true' }), false);
+  assert.equal(readRaw({ model_discovery_enabled: 'true' }), false);
+});
+
+test('model discovery echoes from stored settingsConfig and survives a full rebuild', () => {
+  // Legacy/foreign spelling still turns the switch on when the form reopens.
+  const stored = parseCodexSettingsConfig(JSON.stringify({
+    auth: { OPENAI_API_KEY: 'sk-test' },
+    config: 'model_provider = "custom"\nbase_url = "https://api.example.com/v1"',
+    modelCatalog: { models: [{ model: 'gpt-5.5', displayName: 'GPT 5.5' }] },
+    model_discovery_enabled: true,
+  }));
+  const echoed = readCodexModelDiscoveryEnabled(stored);
+  assert.equal(echoed, true);
+
+  // Catalog-only edits rebuild settingsConfig via buildCodexSettingsConfig; the
+  // opt-in and catalog must both survive and be written in camelCase.
+  const rebuilt = JSON.parse(buildCodexSettingsConfig({
+    category: 'custom',
+    apiKey: stored.auth?.OPENAI_API_KEY || '',
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-5.5',
+    config: stored.config || '',
+    catalogModels: stored.modelCatalog?.models || [],
+    modelDiscoveryEnabled: echoed,
+    auth: stored.auth || {},
+  }));
+  assert.equal(rebuilt.modelDiscoveryEnabled, true);
+  assert.deepEqual(rebuilt.modelCatalog.models, [
+    { model: 'gpt-5.5', displayName: 'GPT 5.5' },
+  ]);
+
+  // Turning the switch off removes the key entirely (absent means off).
+  const turnedOff = JSON.parse(buildCodexSettingsConfig({
+    category: 'custom',
+    apiKey: stored.auth?.OPENAI_API_KEY || '',
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-5.5',
+    config: stored.config || '',
+    catalogModels: stored.modelCatalog?.models || [],
+    modelDiscoveryEnabled: false,
+    auth: stored.auth || {},
+  }));
+  assert.equal('modelDiscoveryEnabled' in turnedOff, false);
 });

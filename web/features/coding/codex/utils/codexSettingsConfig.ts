@@ -32,6 +32,8 @@ export interface BuildCodexSettingsConfigInput {
   autoReviewModelOverride?: string;
   /** Explicit `requires_openai_auth` override; `auto` means keep deriving it. */
   requiresOpenaiAuthMode?: CodexRequiresOpenaiAuthModeSelection;
+  /** Per-provider model discovery opt-in; only stored for custom providers. */
+  modelDiscoveryEnabled?: boolean;
   auth: Record<string, unknown>;
 }
 
@@ -53,6 +55,34 @@ export function normalizeCodexRequiresOpenaiAuthMode(
   value: unknown,
 ): CodexRequiresOpenaiAuthMode | undefined {
   return value === 'keep' || value === 'strip' ? value : undefined;
+}
+
+/**
+ * Normalize the per-provider model discovery opt-in (issue #501). Only an
+ * explicit boolean `true` turns it on; everything else is stored as an absent
+ * key, which means off.
+ */
+export function normalizeCodexModelDiscoveryEnabled(value: unknown): boolean {
+  return value === true;
+}
+
+/**
+ * Read the stored model discovery opt-in from an existing settingsConfig,
+ * tolerating the snake_case spelling for records written by other tools.
+ */
+export function readCodexModelDiscoveryEnabled(
+  settings: CodexSettingsConfig | undefined,
+): boolean {
+  if (!settings) {
+    return false;
+  }
+  const compatibleSettings = settings as CodexSettingsConfig & {
+    model_discovery_enabled?: unknown;
+  };
+  if (settings.modelDiscoveryEnabled !== undefined) {
+    return normalizeCodexModelDiscoveryEnabled(settings.modelDiscoveryEnabled);
+  }
+  return normalizeCodexModelDiscoveryEnabled(compatibleSettings.model_discovery_enabled);
 }
 
 /**
@@ -154,6 +184,7 @@ export function buildCodexSettingsConfig({
   auxiliaryModels,
   autoReviewModelOverride,
   requiresOpenaiAuthMode,
+  modelDiscoveryEnabled,
   auth,
 }: BuildCodexSettingsConfigInput): string {
   let finalConfig = config;
@@ -165,6 +196,9 @@ export function buildCodexSettingsConfig({
   );
   const normalizedRequiresOpenaiAuthMode = normalizeCodexRequiresOpenaiAuthMode(
     requiresOpenaiAuthMode,
+  );
+  const normalizedModelDiscoveryEnabled = normalizeCodexModelDiscoveryEnabled(
+    modelDiscoveryEnabled,
   );
 
   if (category === 'custom') {
@@ -207,6 +241,9 @@ export function buildCodexSettingsConfig({
   }
   if (category === 'custom' && normalizedRequiresOpenaiAuthMode) {
     settingsConfig.requiresOpenaiAuthMode = normalizedRequiresOpenaiAuthMode;
+  }
+  if (category === 'custom' && normalizedModelDiscoveryEnabled) {
+    settingsConfig.modelDiscoveryEnabled = true;
   }
 
   return JSON.stringify(settingsConfig);

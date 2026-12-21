@@ -28,6 +28,7 @@ import {
   buildCodexSettingsConfig,
   normalizeCodexAuxiliaryModels,
   normalizeCodexRequiresOpenaiAuthMode,
+  readCodexModelDiscoveryEnabled,
   resolveCodexAutoReviewModelOverride,
 } from '../utils/codexSettingsConfig';
 
@@ -47,6 +48,7 @@ export interface CodexSettingsConfigSnapshot {
   auxiliaryModels?: CodexSettingsConfig['auxiliaryModels'];
   autoReviewModelOverride?: string;
   requiresOpenaiAuthMode?: CodexRequiresOpenaiAuthModeSelection;
+  modelDiscoveryEnabled?: boolean;
 }
 
 /** Per-task routes currently edited in the provider form; `{}` means all auto. */
@@ -134,6 +136,7 @@ function parseInitialCodexState(initialData?: { settingsConfig?: string }) {
       auxiliaryModels: {} as CodexAuxiliaryModelsState,
       autoReviewModelOverride: '',
       requiresOpenaiAuthMode: DEFAULT_REQUIRES_OPENAI_AUTH_MODE,
+      modelDiscoveryEnabled: false,
     };
   }
 
@@ -151,6 +154,11 @@ function parseInitialCodexState(initialData?: { settingsConfig?: string }) {
         ? (normalizeCodexRequiresOpenaiAuthMode(config.requiresOpenaiAuthMode) ??
           DEFAULT_REQUIRES_OPENAI_AUTH_MODE)
         : DEFAULT_REQUIRES_OPENAI_AUTH_MODE;
+    // Model discovery is a custom-provider opt-in; an official provider always
+    // ignores a leftover key.
+    const modelDiscoveryEnabled = category === 'custom'
+      ? readCodexModelDiscoveryEnabled(config)
+      : false;
 
     return {
       category,
@@ -165,6 +173,7 @@ function parseInitialCodexState(initialData?: { settingsConfig?: string }) {
       autoReviewModelOverride:
         category === 'custom' ? (resolveCodexAutoReviewModelOverride(config) || '') : '',
       requiresOpenaiAuthMode,
+      modelDiscoveryEnabled,
     };
   } catch {
     return {
@@ -178,6 +187,7 @@ function parseInitialCodexState(initialData?: { settingsConfig?: string }) {
       auxiliaryModels: {} as CodexAuxiliaryModelsState,
       autoReviewModelOverride: '',
       requiresOpenaiAuthMode: DEFAULT_REQUIRES_OPENAI_AUTH_MODE,
+      modelDiscoveryEnabled: false,
     };
   }
 }
@@ -203,6 +213,8 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
   );
   const [codexRequiresOpenaiAuthMode, setCodexRequiresOpenaiAuthMode] =
     useState<CodexRequiresOpenaiAuthModeSelection>(parsedInitial.requiresOpenaiAuthMode);
+  const [codexModelDiscoveryEnabled, setCodexModelDiscoveryEnabled] =
+    useState(parsedInitial.modelDiscoveryEnabled);
   const [providerCategory, setProviderCategoryState] = useState<CodexProviderCategory>(parsedInitial.category);
 
   // 防止循环更新的标志位
@@ -393,6 +405,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
     setCodexAuxiliaryModels({});
     setCodexAutoReviewModelOverride('');
     setCodexRequiresOpenaiAuthMode(DEFAULT_REQUIRES_OPENAI_AUTH_MODE);
+    setCodexModelDiscoveryEnabled(false);
     setProviderCategoryState(
       apiKey.trim() || baseUrl.trim() ? 'custom' : 'official',
     );
@@ -429,6 +442,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
     setCodexAuxiliaryModels(nextState.auxiliaryModels);
     setCodexAutoReviewModelOverride(nextState.autoReviewModelOverride);
     setCodexRequiresOpenaiAuthMode(nextState.requiresOpenaiAuthMode);
+    setCodexModelDiscoveryEnabled(nextState.modelDiscoveryEnabled);
     setProviderCategoryState(nextState.category);
   }, []);
 
@@ -448,6 +462,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
       setCodexAuxiliaryModels({});
       setCodexAutoReviewModelOverride('');
       setCodexRequiresOpenaiAuthMode(DEFAULT_REQUIRES_OPENAI_AUTH_MODE);
+      setCodexModelDiscoveryEnabled(false);
       setCodexConfigState((prev) => normalizeCodexConfigForOfficialMode(prev));
     } else {
       setCodexConfigState((prev) => ensureCodexCustomProviderConfig(prev));
@@ -477,6 +492,8 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
         snapshot.autoReviewModelOverride ?? codexAutoReviewModelOverride,
       requiresOpenaiAuthMode:
         snapshot.requiresOpenaiAuthMode ?? codexRequiresOpenaiAuthMode,
+      modelDiscoveryEnabled:
+        snapshot.modelDiscoveryEnabled ?? codexModelDiscoveryEnabled,
       auth: codexAuth,
     });
   }, [
@@ -485,6 +502,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
     codexAutoReviewModelOverride,
     codexAuxiliaryModels,
     codexRequiresOpenaiAuthMode,
+    codexModelDiscoveryEnabled,
     codexBaseUrl,
     codexCatalogModels,
     codexModel,
@@ -503,6 +521,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
     codexAuxiliaryModels,
     codexAutoReviewModelOverride,
     codexRequiresOpenaiAuthMode,
+    codexModelDiscoveryEnabled,
     providerCategory,
 
     // 标志位（用于同步控制）
@@ -523,6 +542,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps = 
     setCodexAuxiliaryModels,
     setCodexAutoReviewModelOverride,
     setCodexRequiresOpenaiAuthMode,
+    setCodexModelDiscoveryEnabled,
     resetCodexConfig,
     resetFromSettingsConfig,
     getFinalSettingsConfig,

@@ -229,8 +229,8 @@ aitoolbox plugin search fetch <url>... [--channel <sourceKey>]...
 ```bash
 aitoolbox provider list --cli <cliKey>
 aitoolbox provider get --cli <cliKey> --id <providerId>
-aitoolbox provider create --cli <cliKey> --name "Demo" --base-url https://api.example.com/v1 --model demo-model --api-key-env DEMO_KEY
-aitoolbox provider update --cli <cliKey> --id <providerId> --name "Renamed" --base-url https://new.example.com/v1
+aitoolbox provider create --cli <cliKey> --name "Demo" --base-url https://api.example.com/v1 --model demo-model --api-key-env DEMO_KEY [--model-discovery true|false]
+aitoolbox provider update --cli <cliKey> --id <providerId> --name "Renamed" --base-url https://new.example.com/v1 [--model-discovery true|false]
 aitoolbox provider delete --cli <cliKey> --id <providerId>
 aitoolbox provider apply --cli <cliKey> --id <providerId> [--model <modelId>]
 aitoolbox provider test --cli <cliKey> --id <providerId> [--model <modelId>] [--prompt "say hi"]
@@ -239,6 +239,7 @@ aitoolbox provider fetch-models --cli <cliKey> --id <providerId>
 
 - **API Key 只走 `--api-key-env <ENV>` 或 `--api-key-stdin`**，不要写在 argv 里；也不要让 Agent 把 Key 写进日志。
 - 复杂原生结构用 `--json-body <path|->`，例如 OpenCode 的 `provider` 对象、OpenClaw 的 `models.providers` 对象。`--name/--base-url/--model/--api-key-*` 会覆盖 JSON 中的同名顶层字段。
+- `--model-discovery true|false` 仅适用于 `codex` 自定义供应商（官方订阅与其他 CLI 不支持）：写入该供应商 `settingsConfig.modelDiscoveryEnabled`，只有 `true` 才写入该键，`false` 会删除该键，缺省即关闭；`provider update` 可以只传 `--model-discovery`，不传时保留原值。开启后直连与单站点网关模式下放行 Codex 自动发现上游模型参数；聚合模式仍使用静态模型目录。非 `codex` CLI 传顶层 `modelDiscoveryEnabled`/`model_discovery_enabled`、`codex` 官方订阅设为 `true` 均返回 400 `unsupported`；非布尔值或同时提供两个拼写返回 400 `bad_request`（都在授权弹窗前拒绝）。`--json-body` 也可直接在顶层或 `settingsConfig` 中提供 `modelDiscoveryEnabled`，校验规则相同，其中 `settingsConfig` 里的 `false` 会在合并后移除该键。
 - `--base-url/--model/--api-key-*` 会被翻译成各 CLI 自己的 `settingsConfig` 结构（Claude 的 `env`、Codex 的 `auth` + TOML、ZCode 的 `config.api`/`config.access`、Grok/Kimi 的 `modelCatalog` 等）。Grok、Kimi、ZCode 的自定义渠道请同时给 `--model`，否则可能没有可应用/可切换的模型目录；需要完全控制时用 `--json-body`。
 - `PATCH` 语义：不传 `apiKey` 时保留原 Key；GET 返回里的 `***` 是掩码，原样回传也不会覆盖真实 Key。`create` / `update` / `canonical` 字段若整值是 `***` 会被 400 拒绝，不要用 GET 结果直接拼新 Provider。
 - Antigravity 已改为动态 `agent:` 插件（通过内置插件 Agent 页面管理），不是静态 `cliKey`；应用可连接时，`aitoolbox provider ... --cli antigravity` 会在 CLI 本地以退出码 2 拒绝，不会发出请求；`model` 命令不做本地白名单校验，会把请求发给控制面并得到 400 `bad_request`（`Unknown CLI key`）。

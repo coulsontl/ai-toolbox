@@ -961,6 +961,11 @@ pub struct ProviderFields {
     /// Read the API key from stdin
     #[arg(long, conflicts_with = "api_key_env")]
     pub api_key_stdin: bool,
+    /// Enable or disable automatic upstream model discovery for this provider
+    /// (custom Codex providers only; other CLIs and the official Codex
+    /// subscription are rejected with 400 unsupported)
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub model_discovery: Option<bool>,
     /// Full native provider JSON (file path or - for stdin)
     #[arg(long, value_name = "PATH|-")]
     pub json_body: Option<String>,
@@ -2585,6 +2590,65 @@ mod tests {
             "--api-key-env",
             "KEY",
             "--api-key-stdin",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_provider_model_discovery_flag() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "provider",
+            "create",
+            "--cli",
+            "codex",
+            "--name",
+            "Demo",
+            "--model-discovery",
+            "true",
+        ])
+        .unwrap();
+        let Command::Provider {
+            command: ProviderCommand::Create { cli, fields },
+        } = parsed.command
+        else {
+            panic!("expected `provider create`");
+        };
+        assert_eq!(cli, "codex");
+        assert_eq!(fields.model_discovery, Some(true));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "provider",
+            "update",
+            "--cli",
+            "codex",
+            "--id",
+            "p1",
+            "--model-discovery",
+            "false",
+        ])
+        .unwrap();
+        let Command::Provider {
+            command: ProviderCommand::Update { cli, id, fields },
+        } = parsed.command
+        else {
+            panic!("expected `provider update`");
+        };
+        assert_eq!(cli, "codex");
+        assert_eq!(id, "p1");
+        assert_eq!(fields.model_discovery, Some(false));
+
+        // The boolean value is required; a bare flag must not parse.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "provider",
+            "update",
+            "--cli",
+            "codex",
+            "--id",
+            "p1",
+            "--model-discovery",
         ])
         .is_err());
     }

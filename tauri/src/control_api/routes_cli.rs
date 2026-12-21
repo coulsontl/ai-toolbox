@@ -73,6 +73,7 @@ pub async fn dispatch(
         (&Method::GET, ["providers"]) => cli_dispatch::list_providers(context, cli).await,
         (&Method::GET, ["providers", id]) => cli_dispatch::get_provider(context, cli, id).await,
         (&Method::POST, ["providers"]) => {
+            cli_dispatch::validate_provider_write(context, cli, None, &body).await?;
             approve_write(
                 context,
                 RiskLevel::L1,
@@ -85,6 +86,7 @@ pub async fn dispatch(
             cli_dispatch::create_provider(context, cli, body).await
         }
         (&Method::PATCH, ["providers", id]) => {
+            cli_dispatch::validate_provider_write(context, cli, Some(id), &body).await?;
             approve_write(
                 context,
                 RiskLevel::L1,

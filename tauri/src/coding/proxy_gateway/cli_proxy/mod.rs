@@ -17,6 +17,11 @@ use super::types::{
     ProxyGatewaySettings, ProxyGatewayStatus, ProxyGatewayStopPreflight,
 };
 use crate::coding::claude_desktop::config_writer as claude_desktop_config_writer;
+use crate::coding::codex::commands::{
+    extract_codex_model_discovery_enabled, get_codex_provider_from_sqlite,
+    is_codex_ai_toolbox_model_catalog_pointer,
+};
+use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::runtime_location::{self, RuntimeLocationMode};
 use crate::db::helpers::{db_get, db_list};
 use crate::db::schema::{Cli, DbTable};
@@ -175,6 +180,8 @@ fn codex_config_managed_fields_for_provider(provider_id: &str) -> Vec<String> {
         format!("model_providers.{provider_id}.wire_api"),
         format!("model_providers.{provider_id}.supports_websockets"),
         format!("model_providers.{provider_id}.experimental_bearer_token"),
+        format!("model_providers.{provider_id}.model_catalog_url"),
+        "features.api_key_model_discovery".to_string(),
     ]
 }
 
@@ -2464,12 +2471,15 @@ fn apply_gateway_config(
             let config_path = required_target_path(targets, CODEX_CONFIG_KIND)?;
             let codex_websocket_enabled =
                 settings::load_settings_from_sqlite_state(db)?.codex_websocket_enabled;
+            let model_discovery_enabled =
+                codex_gateway_model_discovery_enabled(db, mode, primary_provider);
             let provider_id = patch_codex_config(
                 config_path,
                 &cli_gateway_endpoint(cli_key, base_origin),
                 preserve_codex_official_auth,
                 mode,
                 codex_websocket_enabled,
+                model_discovery_enabled,
             )?;
             // `[agents]` defaults only exist for aggregate mode; the empty value
             // every other mode passes makes this a no-op.
@@ -3103,6 +3113,19 @@ fn rewrite_codex_wsl_gateway_content(
             continue;
         }
         provider_table["base_url"] = value(wsl_gateway_endpoint);
+        let windows_catalog_url = format!(
+            "{}/models",
+            windows_gateway_endpoint.trim_end_matches('/')
+        );
+        let wsl_catalog_url = format!("{}/models", wsl_gateway_endpoint.trim_end_matches('/'));
+        if provider_table
+            .get("model_catalog_url")
+            .and_then(Item::as_str)
+            .map(str::trim)
+            == Some(windows_catalog_url.as_str())
+        {
+            provider_table["model_catalog_url"] = value(wsl_catalog_url.as_str());
+        }
         changed = true;
     }
 
@@ -3364,12 +3387,154 @@ fn restore_claude_settings(path: &Path, backup_content: Option<&str>) -> Result<
     write_json_file(path, &current)
 }
 
+/// Gateway-side Codex model discovery is only projected for a single,
+/// non-plugin, native Responses primary provider whose own record opted in.
+fn codex_gateway_model_discovery_enabled(
+    db: &SqliteDbState,
+    mode: GatewayProxyMode,
+    primary_provider: Option<&UpstreamProvider>,
+) -> bool {
+    if mode != GatewayProxyMode::Single {
+        return false;
+    }
+    let Some(primary_provider) = primary_provider else {
+        return false;
+    };
+    if primary_provider.plugin_provider.is_some() {
+        return false;
+    }
+    if primary_provider.target_protocol != AiProtocol::OpenAiResponses {
+        return false;
+    }
+    let Ok(Some(provider)) = get_codex_provider_from_sqlite(db, &primary_provider.id) else {
+        return false;
+    };
+    if provider.category == "official" {
+        return false;
+    }
+    let Ok(settings) = serde_json::from_str::<Value>(&provider.settings_config) else {
+        return false;
+    };
+    extract_codex_model_discovery_enabled(&settings)
+}
+
+/// Whether a Codex `model_catalog_url` has the exact shape the gateway writes:
+/// plain HTTP, no query/fragment, path `/openai/v1/models`, and a loopback /
+/// private-IP (WSL host) or `localhost` authority. Gateway takeovers only ever
+/// write this shape, so external/public catalog URLs are not misclassified.
+fn is_gateway_owned_codex_model_catalog_url(url: &str) -> bool {
+    let Ok(parsed_url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed_url.scheme() != "http"
+        || parsed_url.query().is_some()
+        || parsed_url.fragment().is_some()
+        || parsed_url.path().trim_end_matches('/') != "/openai/v1/models"
+    {
+        return false;
+    }
+    let Some(host) = parsed_url.host_str() else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => address.is_loopback() || address.is_private(),
+        Ok(std::net::IpAddr::V6(address)) => address.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn set_codex_model_discovery_feature(document: &mut DocumentMut, enabled: bool) {
+    if enabled {
+        let features = document
+            .as_table_mut()
+            .entry("features")
+            .or_insert_with(|| Item::Table(toml_edit::Table::new()));
+        let Some(features_table) = features.as_table_like_mut() else {
+            log::warn!(
+                "[Codex Gateway] config.toml [features] is not a table; model discovery feature skipped"
+            );
+            return;
+        };
+        features_table.insert("api_key_model_discovery", value(true));
+    } else {
+        if let Some(features_table) = document
+            .as_table_mut()
+            .get_mut("features")
+            .and_then(Item::as_table_like_mut)
+        {
+            features_table.remove("api_key_model_discovery");
+        }
+        remove_empty_toml_table(document, "features");
+    }
+}
+
+fn remove_ai_toolbox_model_catalog_pointer(document: &mut DocumentMut) {
+    let should_remove = document
+        .get("model_catalog_json")
+        .and_then(Item::as_str)
+        .map(is_codex_ai_toolbox_model_catalog_pointer)
+        .unwrap_or(false);
+    if should_remove {
+        document.as_table_mut().remove("model_catalog_json");
+    }
+}
+
+fn restore_codex_model_catalog_pointer(
+    document: &mut DocumentMut,
+    backup: Option<&DocumentMut>,
+) {
+    match backup.and_then(|backup_document| backup_document.get("model_catalog_json")) {
+        Some(backup_item) => {
+            document["model_catalog_json"] = backup_item.clone();
+        }
+        None => remove_ai_toolbox_model_catalog_pointer(document),
+    }
+}
+
+fn restore_codex_model_discovery_feature(
+    document: &mut DocumentMut,
+    backup: Option<&DocumentMut>,
+    removed_gateway_catalog_url: bool,
+) {
+    let backup_value = backup
+        .and_then(|backup_document| backup_document.get("features"))
+        .and_then(Item::as_table_like)
+        .and_then(|features| features.get("api_key_model_discovery"))
+        .cloned();
+    match backup_value {
+        Some(backup_item) => {
+            let features = document
+                .as_table_mut()
+                .entry("features")
+                .or_insert_with(|| Item::Table(toml_edit::Table::new()));
+            if let Some(features_table) = features.as_table_like_mut() {
+                features_table.insert("api_key_model_discovery", backup_item);
+            }
+        }
+        // With a backup the pre-takeover state is authoritative; without one
+        // only clear the feature when a gateway-owned catalog URL was actually
+        // removed, so a user's hand-written feature is never destroyed.
+        None if backup.is_some() || removed_gateway_catalog_url => {
+            set_codex_model_discovery_feature(document, false);
+        }
+        None => {}
+    }
+}
+
 fn patch_codex_config(
     path: &Path,
     gateway_endpoint: &str,
     preserve_official_auth: bool,
     mode: GatewayProxyMode,
     codex_websocket_enabled: bool,
+    model_discovery_enabled: bool,
 ) -> Result<String, String> {
     let mut document = read_or_new_toml_document(path)?;
     let provider_id = resolve_codex_takeover_provider_id(&document);
@@ -3431,6 +3596,23 @@ fn patch_codex_config(
     // a value it cannot prove.
     provider_table.remove("env_key");
 
+    let gateway_catalog_url = format!("{}/models", gateway_endpoint.trim_end_matches('/'));
+    if model_discovery_enabled {
+        provider_table["model_catalog_url"] = value(gateway_catalog_url.as_str());
+        set_codex_model_discovery_feature(&mut document, true);
+        remove_ai_toolbox_model_catalog_pointer(&mut document);
+    } else {
+        let points_to_this_gateway = provider_table
+            .get("model_catalog_url")
+            .and_then(Item::as_str)
+            .map(is_gateway_owned_codex_model_catalog_url)
+            .unwrap_or(false);
+        if points_to_this_gateway {
+            provider_table.remove("model_catalog_url");
+            set_codex_model_discovery_feature(&mut document, false);
+        }
+    }
+
     write_toml_file(path, &document)?;
     Ok(provider_id)
 }
@@ -3439,9 +3621,9 @@ fn remove_codex_gateway_managed_provider(
     document: &mut DocumentMut,
     provider_id: &str,
     backup_provider_keys: &BTreeSet<String>,
-) {
+) -> bool {
     if provider_id == GATEWAY_PROVIDER_ID || backup_provider_keys.contains(provider_id) {
-        return;
+        return false;
     }
 
     let Some(providers_table) = document
@@ -3449,9 +3631,10 @@ fn remove_codex_gateway_managed_provider(
         .get_mut("model_providers")
         .and_then(Item::as_table_mut)
     else {
-        return;
+        return false;
     };
 
+    let mut removed_gateway_catalog_url = false;
     let should_remove_provider = match providers_table
         .get_mut(provider_id)
         .and_then(Item::as_table_mut)
@@ -3462,6 +3645,15 @@ fn remove_codex_gateway_managed_provider(
             provider_table.remove("supports_websockets");
             provider_table.remove("experimental_bearer_token");
             provider_table.remove("requires_openai_auth");
+            if provider_table
+                .get("model_catalog_url")
+                .and_then(Item::as_str)
+                .map(is_gateway_owned_codex_model_catalog_url)
+                .unwrap_or(false)
+            {
+                provider_table.remove("model_catalog_url");
+                removed_gateway_catalog_url = true;
+            }
             provider_table.is_empty()
         }
         None => false,
@@ -3469,6 +3661,7 @@ fn remove_codex_gateway_managed_provider(
     if should_remove_provider {
         providers_table.remove(provider_id);
     }
+    removed_gateway_catalog_url
 }
 
 fn patch_grok_config(path: &Path, gateway_endpoint: &str) -> Result<(), String> {
@@ -3754,10 +3947,16 @@ fn restore_codex_config(
         }
     }
 
-    remove_codex_gateway_managed_provider(
+    let removed_gateway_catalog_url = remove_codex_gateway_managed_provider(
         &mut current,
         &managed_provider_id,
         &backup_provider_keys,
+    );
+    restore_codex_model_catalog_pointer(&mut current, backup.as_ref());
+    restore_codex_model_discovery_feature(
+        &mut current,
+        backup.as_ref(),
+        removed_gateway_catalog_url,
     );
 
     // Reconcile the `[agents]` keys an aggregate takeover introduced. Reading
@@ -4765,6 +4964,7 @@ mod tests {
                         false,
                         mode,
                         websocket_enabled,
+                        false,
                     )
                     .unwrap();
                     let patched = parse_toml_file(&path).unwrap();
@@ -4790,6 +4990,404 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn codex_model_discovery_takeover_writes_gateway_catalog_url_and_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        write_text_file(
+            &config_path,
+            r#"
+model_provider = "custom"
+model_catalog_json = "ai-toolbox-codex-model-catalog.json"
+
+[features]
+plugins = true
+
+[model_providers.custom]
+name = "Custom"
+base_url = "https://upstream.example/v1"
+"#,
+        )
+        .unwrap();
+        let backup = fs::read_to_string(&config_path).unwrap();
+
+        let provider_id = patch_codex_config(
+            &config_path,
+            "http://127.0.0.1:37123/openai/v1",
+            false,
+            GatewayProxyMode::Single,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(provider_id, "custom");
+        let patched = parse_toml_file(&config_path).unwrap();
+        assert_eq!(
+            patched["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("http://127.0.0.1:37123/openai/v1/models")
+        );
+        assert_eq!(
+            patched["features"]["api_key_model_discovery"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(patched["features"]["plugins"].as_bool(), Some(true));
+        assert!(patched.get("model_catalog_json").is_none());
+
+        let managed_fields = codex_config_managed_fields_for_provider("custom");
+        assert!(managed_fields
+            .contains(&"model_providers.custom.model_catalog_url".to_string()));
+        assert!(managed_fields.contains(&"features.api_key_model_discovery".to_string()));
+
+        restore_codex_config(
+            &config_path,
+            Some(&backup),
+            &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
+        )
+        .unwrap();
+        let restored = parse_toml_file(&config_path).unwrap();
+        assert_eq!(
+            restored["model_providers"]["custom"]["base_url"].as_str(),
+            Some("https://upstream.example/v1")
+        );
+        assert!(restored["model_providers"]["custom"]
+            .as_table_like()
+            .unwrap()
+            .get("model_catalog_url")
+            .is_none());
+        assert!(restored["features"]
+            .as_table_like()
+            .unwrap()
+            .get("api_key_model_discovery")
+            .is_none());
+        assert_eq!(restored["features"]["plugins"].as_bool(), Some(true));
+        assert_eq!(
+            restored["model_catalog_json"].as_str(),
+            Some("ai-toolbox-codex-model-catalog.json")
+        );
+    }
+
+    #[test]
+    fn codex_model_discovery_takeover_preserves_external_catalog_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        write_text_file(
+            &config_path,
+            r#"
+model_provider = "custom"
+model_catalog_json = "/custom/catalog.json"
+
+[model_providers.custom]
+base_url = "https://upstream.example/v1"
+"#,
+        )
+        .unwrap();
+        let backup = fs::read_to_string(&config_path).unwrap();
+
+        patch_codex_config(
+            &config_path,
+            "http://127.0.0.1:37123/openai/v1",
+            false,
+            GatewayProxyMode::Single,
+            false,
+            true,
+        )
+        .unwrap();
+        let patched = parse_toml_file(&config_path).unwrap();
+        assert_eq!(
+            patched["model_catalog_json"].as_str(),
+            Some("/custom/catalog.json")
+        );
+        assert_eq!(
+            patched["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("http://127.0.0.1:37123/openai/v1/models")
+        );
+
+        restore_codex_config(
+            &config_path,
+            Some(&backup),
+            &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS,
+        )
+        .unwrap();
+        let restored = parse_toml_file(&config_path).unwrap();
+        assert_eq!(
+            restored["model_catalog_json"].as_str(),
+            Some("/custom/catalog.json")
+        );
+    }
+
+    #[test]
+    fn codex_model_discovery_takeover_disabled_removes_only_stale_gateway_fields() {
+        for mode in [
+            GatewayProxyMode::Single,
+            GatewayProxyMode::Failover,
+            GatewayProxyMode::Aggregate,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config_path = dir.path().join("config.toml");
+            write_text_file(
+                &config_path,
+                r#"
+model_provider = "custom"
+model_catalog_json = "/custom/catalog.json"
+
+[features]
+api_key_model_discovery = true
+
+[model_providers.custom]
+base_url = "https://upstream.example/v1"
+model_catalog_url = "http://127.0.0.1:9999/openai/v1/models"
+"#,
+            )
+            .unwrap();
+
+            patch_codex_config(
+                &config_path,
+                "http://127.0.0.1:37123/openai/v1",
+                false,
+                mode,
+                false,
+                false,
+            )
+            .unwrap();
+            let patched = parse_toml_file(&config_path).unwrap();
+            assert!(patched["model_providers"]["custom"]
+                .as_table_like()
+                .unwrap()
+                .get("model_catalog_url")
+                .is_none());
+            assert!(patched
+                .get("features")
+                .and_then(Item::as_table_like)
+                .map(|features| features.get("api_key_model_discovery").is_none())
+                .unwrap_or(true));
+            assert_eq!(
+                patched["model_catalog_json"].as_str(),
+                Some("/custom/catalog.json"),
+                "external pointer is untouched in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_model_discovery_takeover_disabled_keeps_non_gateway_catalog_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        write_text_file(
+            &config_path,
+            r#"
+model_provider = "custom"
+
+[features]
+api_key_model_discovery = true
+
+[model_providers.custom]
+base_url = "https://upstream.example/v1"
+model_catalog_url = "https://keep.example/models"
+"#,
+        )
+        .unwrap();
+
+        patch_codex_config(
+            &config_path,
+            "http://127.0.0.1:37123/openai/v1",
+            false,
+            GatewayProxyMode::Single,
+            false,
+            false,
+        )
+        .unwrap();
+        let patched = parse_toml_file(&config_path).unwrap();
+        assert_eq!(
+            patched["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("https://keep.example/models")
+        );
+        assert_eq!(
+            patched["features"]["api_key_model_discovery"].as_bool(),
+            Some(true),
+            "user-written discovery feature must stay when no gateway URL is present"
+        );
+    }
+
+    #[test]
+    fn codex_model_discovery_takeover_restore_without_backup_removes_gateway_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        write_text_file(
+            &config_path,
+            r#"
+model_provider = "custom"
+model_catalog_json = "ai-toolbox-codex-model-catalog.json"
+
+[model_providers.custom]
+name = "Custom"
+base_url = "https://upstream.example/v1"
+"#,
+        )
+        .unwrap();
+
+        patch_codex_config(
+            &config_path,
+            "http://127.0.0.1:37123/openai/v1",
+            false,
+            GatewayProxyMode::Single,
+            false,
+            true,
+        )
+        .unwrap();
+
+        restore_codex_config(&config_path, None, &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS).unwrap();
+        let restored = parse_toml_file(&config_path).unwrap();
+        assert!(restored["model_providers"]["custom"]
+            .as_table_like()
+            .unwrap()
+            .get("model_catalog_url")
+            .is_none());
+        assert!(restored
+            .get("features")
+            .and_then(Item::as_table_like)
+            .map(|features| features.get("api_key_model_discovery").is_none())
+            .unwrap_or(true));
+        assert!(restored.get("model_catalog_json").is_none());
+    }
+
+    #[test]
+    fn codex_model_discovery_restore_without_backup_preserves_user_owned_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        write_text_file(
+            &config_path,
+            r#"
+model_provider = "custom"
+
+[features]
+api_key_model_discovery = true
+
+[model_providers.custom]
+name = "Custom"
+base_url = "https://upstream.example/v1"
+model_catalog_url = "https://keep.example/models"
+"#,
+        )
+        .unwrap();
+
+        restore_codex_config(&config_path, None, &DEFAULT_AGGREGATE_SUBAGENT_DEFAULTS).unwrap();
+        let restored = parse_toml_file(&config_path).unwrap();
+        assert_eq!(
+            restored["model_providers"]["custom"]["model_catalog_url"].as_str(),
+            Some("https://keep.example/models"),
+            "no-backup restore must keep a user-owned external model_catalog_url"
+        );
+        assert_eq!(
+            restored["features"]["api_key_model_discovery"].as_bool(),
+            Some(true),
+            "no-backup restore must keep a user-written discovery feature"
+        );
+    }
+
+    #[test]
+    fn codex_model_discovery_gating_requires_single_native_responses_custom_provider() {
+        use crate::coding::proxy_gateway::runtime::ProviderAuthStrategy;
+        use crate::coding::proxy_gateway::transformer::AiProtocol;
+        use crate::db::helpers::db_put;
+        use crate::db::schema::{Cli, DbTable};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let insert_provider = |id: &str, category: &str, discovery_enabled: bool| {
+            let settings = serde_json::json!({
+                "auth": { "OPENAI_API_KEY": "sk-test" },
+                "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\n",
+                "modelDiscoveryEnabled": discovery_enabled
+            })
+            .to_string();
+            db.with_conn(|conn| {
+                db_put(
+                    conn,
+                    DbTable::CliProvider(Cli::Codex),
+                    id,
+                    &json!({
+                        "name": id,
+                        "category": category,
+                        "settings_config": settings,
+                        "extra_settings_config": "{}",
+                        "is_applied": false,
+                        "is_disabled": false,
+                        "sort_index": 0,
+                        "meta": { "apiFormat": "openai_responses" }
+                    }),
+                )
+            })
+            .unwrap();
+        };
+        insert_provider("provider-enabled", "custom", true);
+        insert_provider("provider-disabled", "custom", false);
+        insert_provider("provider-official", "official", true);
+
+        let mut provider = claude_test_provider(None, None, None, None);
+        provider.cli_key = GatewayCliKey::Codex;
+        provider.id = "provider-enabled".to_string();
+        provider.target_protocol = AiProtocol::OpenAiResponses;
+        provider.auth_strategy = ProviderAuthStrategy::Bearer;
+
+        assert!(codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Single,
+            Some(&provider)
+        ));
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Failover,
+            Some(&provider)
+        ));
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Aggregate,
+            Some(&provider)
+        ));
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Single,
+            None
+        ));
+
+        let mut chat_provider = provider.clone();
+        chat_provider.target_protocol = AiProtocol::OpenAiChat;
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Single,
+            Some(&chat_provider)
+        ));
+
+        let mut plugin_provider = provider.clone();
+        plugin_provider.plugin_provider =
+            Some(crate::plugins::gateway_bridge::PluginProviderRef {
+                plugin_spec: "plugin".to_string(),
+                provider_id: "plugin-provider".to_string(),
+                account_key: None,
+                account_strategy: Default::default(),
+            });
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Single,
+            Some(&plugin_provider)
+        ));
+
+        let mut disabled_provider = provider.clone();
+        disabled_provider.id = "provider-disabled".to_string();
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Single,
+            Some(&disabled_provider)
+        ));
+
+        let mut official_provider = provider.clone();
+        official_provider.id = "provider-official".to_string();
+        assert!(!codex_gateway_model_discovery_enabled(
+            &db,
+            GatewayProxyMode::Single,
+            Some(&official_provider)
+        ));
     }
 
     /// Build a taken-over Codex runtime config plus its manifest, so the
@@ -4939,6 +5537,7 @@ command = "node"
             false,
             GatewayProxyMode::Single,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(provider_id, "custom");
@@ -5025,6 +5624,7 @@ env_key = "OPENAI_API_KEY"
                 false,
                 mode,
                 true,
+                false,
             )
             .unwrap();
             assert_eq!(provider_id, "custom");
@@ -5074,6 +5674,7 @@ env_key = "OPENAI_API_KEY"
             true,
             GatewayProxyMode::Single,
             true,
+            false,
         )
         .unwrap();
         let patched = parse_toml_file(&config_path).unwrap();
@@ -5109,6 +5710,7 @@ command = "node"
             false,
             GatewayProxyMode::Single,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(provider_id, "custom");
@@ -5145,6 +5747,7 @@ command = "node"
             false,
             GatewayProxyMode::Single,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(provider_id, "custom");
@@ -5321,6 +5924,7 @@ base_url = "http://127.0.0.1:9999/openai/v1"
             false,
             GatewayProxyMode::Single,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(provider_id, "custom");
@@ -5373,6 +5977,7 @@ base_url = "http://127.0.0.1:9999/openai/v1"
             true,
             GatewayProxyMode::Single,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(provider_id, "custom");
