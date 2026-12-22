@@ -3144,7 +3144,7 @@ fn v40_migration_adds_api_key_attribution_to_a_real_v39_database() {
             migrations::get_user_version(conn).unwrap(),
             TARGET_SCHEMA_VERSION
         );
-        assert_eq!(TARGET_SCHEMA_VERSION, 41);
+        assert_eq!(TARGET_SCHEMA_VERSION, 42);
 
         // Detail rows keep their history and stay unattributed (`NULL`), which
         // the usage queries read as "not recorded by an API key".
