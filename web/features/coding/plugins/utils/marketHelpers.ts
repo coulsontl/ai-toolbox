@@ -13,7 +13,7 @@ import type { MarketPluginListing } from '../../../../services/pluginsApi';
 export const GITHUB_DISCOVER_MARKET_ID = 'magpie-github-discover';
 
 /** Listings rendered per batch before the market page shows “load more”. */
-export const MARKET_PAGE_SIZE = 48;
+export const MARKET_PAGE_SIZE = 100;
 
 /** External link target shown by the market detail modal. */
 export interface MarketExternalLink {

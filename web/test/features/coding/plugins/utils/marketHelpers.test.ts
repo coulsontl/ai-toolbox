@@ -34,7 +34,7 @@ const listing = (
 
 test('market helpers expose the frozen discover source id and page size', () => {
   assert.equal(GITHUB_DISCOVER_MARKET_ID, 'magpie-github-discover');
-  assert.equal(MARKET_PAGE_SIZE, 48);
+  assert.equal(MARKET_PAGE_SIZE, 100);
 });
 
 test('isBuiltinMarketListing recognizes builtin packages, specs and builtin agents', () => {
