@@ -355,6 +355,7 @@ export interface GatewayLiveRequestItem {
   path: string;
   requested_model: string | null;
   upstream_model: string | null;
+  upstream_model_name?: string | null;
   reasoning_effort: string | null;
   service_tier: string | null;
   request_kind: GatewayRequestKind;
@@ -422,6 +423,7 @@ export interface GatewayRequestLogItem {
   provider_name: string | null;
   requested_model: string | null;
   upstream_model_id: string;
+  upstream_model_name?: string | null;
   reasoning_effort: string | null;
   /** Billed premium service tier ('fast' / 'ultrafast'), else null. */
   service_tier: string | null;
@@ -517,11 +519,28 @@ export interface GatewayProjectStats {
   last_active: string | null;
 }
 
+export type GatewayModelStatsGroupBy = 'requested' | 'upstream';
+
+/** One upstream (channel + model) slice of a requested-model statistics row. */
+export interface GatewayModelUpstreamBreakdown {
+  provider_id: string;
+  provider_name?: string | null;
+  upstream_model_id: string;
+  upstream_model_name?: string | null;
+  request_count: number;
+  total_tokens: number;
+  total_cost_usd: string;
+}
+
 export interface GatewayModelStats {
   cli_key: GatewayUsageTool;
   /** `agent:<id>` for plugin CLIs, else absent. */
   app_type?: string | null;
   model: string;
+  /** Human-readable alias for `model` when the model catalog declares one. */
+  model_display_name?: string | null;
+  /** Per-channel/upstream split of a `requested`-grouped row. */
+  upstream_breakdown?: GatewayModelUpstreamBreakdown[];
   request_count: number;
   total_tokens: number;
   total_cost_usd: string;
@@ -583,6 +602,7 @@ export interface GatewayRequestLogSummary {
   provider_name: string | null;
   requested_model: string | null;
   upstream_model_id: string | null;
+  upstream_model_name?: string | null;
   reasoning_effort?: string | null;
   /** Billed premium service tier ('fast' / 'ultrafast'), else null. */
   service_tier?: string | null;
@@ -617,6 +637,7 @@ export interface GatewayProviderAttempt {
   provider_id: string | null;
   provider_name: string | null;
   upstream_model_id: string | null;
+  upstream_model_name?: string | null;
   status_code: number | null;
   success: boolean;
   error_category: string | null;
@@ -1078,12 +1099,14 @@ export const getProxyGatewayProjectStats = async (
 export const getProxyGatewayModelStats = async (
   startDate?: number,
   endDate?: number,
-  cliKey?: GatewayUsageToolFilter
+  cliKey?: GatewayUsageToolFilter,
+  groupBy?: GatewayModelStatsGroupBy
 ): Promise<GatewayModelStats[]> => {
   return invoke<GatewayModelStats[]>('proxy_gateway_model_stats', {
     startDate: startDate ?? null,
     endDate: endDate ?? null,
     cliKey: cliKey ?? null,
+    groupBy: groupBy ?? null,
   });
 };
 

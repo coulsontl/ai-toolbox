@@ -572,7 +572,13 @@ const accumulateModelRows = (
 ) => {
   for (const row of rows) {
     const model = row.model?.trim() || 'unknown';
+    const displayName = row.model_display_name?.trim() || '';
     const accumulator = getOrCreateAccumulator(accumulators, model, model);
+    // A later row without an alias must not blank out an alias already picked
+    // for the same model key; keep the first non-empty display name.
+    if (displayName && (accumulator.label === model || !accumulator.label)) {
+      accumulator.label = displayName;
+    }
     const tokens = toFiniteNumber(row.total_tokens);
     const requests = toFiniteNumber(row.request_count);
     accumulator.tokens += tokens;

@@ -819,6 +819,63 @@ test('model rows aggregate the same model across CLIs and keep percent success r
   );
 });
 
+test('model rows use model_display_name as the chart label and keep aliases across duplicate keys', () => {
+  const data = dimensionData({
+    modelStats: [
+      modelStat({
+        cli_key: 'claude',
+        model: 'assistant-1',
+        model_display_name: 'Assistant-1-1214',
+        request_count: 2,
+        total_tokens: 200,
+      }),
+      // A later row for the same model without an alias must not clear the alias.
+      modelStat({
+        cli_key: 'codex',
+        model: 'assistant-1',
+        model_display_name: null,
+        request_count: 3,
+        total_tokens: 300,
+      }),
+      // An alias arriving on a later row still replaces the raw-id label.
+      modelStat({
+        cli_key: 'claude',
+        model: 'late-alias',
+        model_display_name: null,
+        request_count: 1,
+        total_tokens: 20,
+      }),
+      modelStat({
+        cli_key: 'codex',
+        model: 'late-alias',
+        model_display_name: 'Late Alias',
+        request_count: 1,
+        total_tokens: 30,
+      }),
+      modelStat({
+        cli_key: 'claude',
+        model: 'glm-5-turbo',
+        model_display_name: 'GLM-5 Turbo',
+        request_count: 1,
+        total_tokens: 100,
+      }),
+    ],
+  });
+
+  const rows = buildDimensionChartRows('models', 'tokens', data, 8, 'Other', { mode: 'rank' });
+  const assistantRow = rows.find((row) => row.key === 'assistant-1');
+  assert.ok(assistantRow);
+  assert.equal(assistantRow.label, 'Assistant-1-1214');
+  assert.equal(assistantRow.tokens, 500);
+  const lateAliasRow = rows.find((row) => row.key === 'late-alias');
+  assert.ok(lateAliasRow);
+  assert.equal(lateAliasRow.label, 'Late Alias');
+  assert.equal(lateAliasRow.tokens, 50);
+  const glmRow = rows.find((row) => row.key === 'glm-5-turbo');
+  assert.ok(glmRow);
+  assert.equal(glmRow.label, 'GLM-5 Turbo');
+});
+
 test('project rows use the last path segment, aggregate sessions and expose only project metrics', () => {
   const data = dimensionData({
     projectStats: [

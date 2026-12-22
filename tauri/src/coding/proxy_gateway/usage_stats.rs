@@ -1,19 +1,20 @@
 use super::request_log;
 use super::types::{
     normalize_pricing_model_source, CodexAuxTaskKind, GatewayDynamicUsageTool, GatewayModelStats,
-    GatewayNativeToolRecord, GatewayPaginatedRequestLogs, GatewayProviderStats,
-    GatewayRequestLogDetail, GatewayRequestLogFilters, GatewayRequestLogItem,
-    GatewayRequestLogSummary, GatewayStreamOutcome, GatewayUsageSummary, GatewayUsageSummaryByCli,
-    GatewayUsageTool, GatewayUsageToolFilter, GatewayUsageTrendPoint, ModelPricingContextTier,
-    ProxyGatewaySettings,
+    GatewayModelStatsGroupBy, GatewayModelUpstreamBreakdown, GatewayNativeToolRecord,
+    GatewayPaginatedRequestLogs, GatewayProviderStats, GatewayRequestLogDetail,
+    GatewayRequestLogFilters, GatewayRequestLogItem, GatewayRequestLogSummary,
+    GatewayStreamOutcome, GatewayUsageSummary, GatewayUsageSummaryByCli, GatewayUsageTool,
+    GatewayUsageToolFilter, GatewayUsageTrendPoint, ModelPricingContextTier, ProxyGatewaySettings,
 };
 use crate::db::SqliteDbState;
+use crate::plugins::gateway_bridge::PluginProviderRow;
 use chrono::{Duration, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, ToSql};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
@@ -452,6 +453,18 @@ pub fn record_request_summary(
             summary.service_tier_multiplier.as_deref().unwrap_or("1.0"),
             Decimal::new(1, 0),
         );
+        let upstream_model_name = summary
+            .upstream_model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != upstream_model)
+            .map(str::to_string);
+        let provider_name = summary
+            .provider_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != provider_id)
+            .map(str::to_string);
         let route_name = optional_compact_string(&summary.route_name);
         let method = optional_compact_string(&summary.method);
         let path = optional_compact_string(&request_log::redact_request_path(&summary.path));
@@ -571,7 +584,8 @@ pub fn record_request_summary(
                 detail_offset, route_name, method, path, upstream_status_code,
                 stream_outcome, error_category, attempt_count, total_attempt_count, reasoning_effort, transport, request_kind, usage_request_count,
                 service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
-                aux_task, aux_route_source, api_key_id, pricing_model, pricing_tier
+                aux_task, aux_route_source, api_key_id, pricing_model, pricing_tier,
+                upstream_model_name, provider_name
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -580,7 +594,7 @@ pub fn record_request_summary(
                 ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, 'proxy', ?26, ?27, ?28, ?29, ?30, ?31,
                 ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42,
-                ?43, ?44, ?45, ?46, ?47, ?48
+                ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50
             )"
         );
         let affected_rows = conn
@@ -638,6 +652,8 @@ pub fn record_request_summary(
                     summary.api_key_id,
                     pricing_model,
                     pricing_tier,
+                    upstream_model_name,
+                    provider_name,
                 ],
             )
             .map_err(|error| format!("Failed to record proxy gateway request summary: {error}"))?;
@@ -881,6 +897,189 @@ fn load_existing_session_id(conn: &Connection, request_id: &str) -> Result<Optio
     .map_err(|error| format!("Failed to query usage session_id: {error}"))
 }
 
+/// Read-only display-name catalog built from the live directory (provider rows,
+/// custom channels, model routes) and SQLite. Never starts the Bun host.
+#[derive(Default)]
+struct UsageDisplayCatalog {
+    provider_names: ProviderNameMap,
+    channel_model_names: HashMap<(String, String), String>,
+    route_display_names: HashMap<String, String>,
+}
+
+impl UsageDisplayCatalog {
+    fn load(conn: &Connection, plugin_rows: &[PluginProviderRow]) -> Result<Self, String> {
+        let mut provider_names = load_provider_names(conn)?;
+        for row in plugin_rows {
+            let name = row.name.trim();
+            if !name.is_empty() {
+                provider_names
+                    .entry((AGENT_ANY_APP_TYPE.to_string(), row.id.clone()))
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+        let mut channel_model_names = HashMap::new();
+        load_custom_channel_model_names(conn, &mut channel_model_names)?;
+        for row in plugin_rows {
+            for model in &row.models {
+                insert_channel_model_name(
+                    &mut channel_model_names,
+                    &row.id,
+                    &model.id,
+                    &model.api_id,
+                    &model.name,
+                );
+            }
+        }
+        let route_display_names = load_route_display_names(conn)?;
+        Ok(Self {
+            provider_names,
+            channel_model_names,
+            route_display_names,
+        })
+    }
+
+    fn channel_model_name(&self, provider_id: &str, model_key: &str) -> Option<&str> {
+        self.channel_model_names
+            .get(&(provider_id.to_string(), model_key.to_string()))
+            .map(String::as_str)
+    }
+
+    /// Live directory first, then a non-empty stored snapshot that differs from
+    /// the raw id, otherwise `None`.
+    fn resolve_provider_name(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+        stored_provider_name: Option<&str>,
+    ) -> Option<String> {
+        if let Some(name) = lookup_provider_name(&self.provider_names, app_type, provider_id) {
+            return Some(name.to_string());
+        }
+        normalized_display_name(stored_provider_name, provider_id)
+    }
+
+    fn resolve_upstream_model_name(
+        &self,
+        provider_id: &str,
+        upstream_model_id: &str,
+        stored_upstream_model_name: Option<&str>,
+    ) -> Option<String> {
+        if let Some(name) = self.channel_model_name(provider_id, upstream_model_id) {
+            return Some(name.to_string());
+        }
+        normalized_display_name(stored_upstream_model_name, upstream_model_id)
+    }
+
+    fn resolve_requested_model_name(&self, requested_model: &str) -> Option<String> {
+        self.route_display_names.get(requested_model).cloned()
+    }
+}
+
+fn normalized_display_name(value: Option<&str>, fallback_id: &str) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != fallback_id)
+        .map(str::to_string)
+}
+
+fn insert_channel_model_name(
+    target: &mut HashMap<(String, String), String>,
+    provider_id: &str,
+    model_id: &str,
+    api_id: &str,
+    model_name: &str,
+) {
+    let provider_id = provider_id.trim();
+    let name = model_name.trim();
+    if provider_id.is_empty() || name.is_empty() {
+        return;
+    }
+    for key in [model_id.trim(), api_id.trim()] {
+        if key.is_empty() || key == name {
+            continue;
+        }
+        target
+            .entry((provider_id.to_string(), key.to_string()))
+            .or_insert_with(|| name.to_string());
+    }
+}
+
+fn load_custom_channel_model_names(
+    conn: &Connection,
+    target: &mut HashMap<(String, String), String>,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, json(json_extract(data, '$.models'))
+             FROM plugin_entity WHERE kind = ?1",
+        )
+        .map_err(|error| format!("Failed to prepare custom channel model query: {error}"))?;
+    let rows = stmt
+        .query_map(
+            [crate::db::schema::PluginEntityKind::CustomChannel.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("Failed to query custom channel models: {error}"))?;
+    for row in rows {
+        let (channel_id, data) =
+            row.map_err(|error| format!("Failed to read custom channel model row: {error}"))?;
+        let Some(data) = data else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let Some(models) = value.as_array() else {
+            continue;
+        };
+        for model in models {
+            let model_id = model.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let name = model.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let api_id = model.get("apiId").and_then(serde_json::Value::as_str).unwrap_or("");
+            insert_channel_model_name(target, &channel_id, model_id, api_id, name);
+        }
+    }
+    Ok(())
+}
+
+fn load_route_display_names(conn: &Connection) -> Result<HashMap<String, String>, String> {
+    let mut display_names = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT json_extract(data, '$.modelId'), json_extract(data, '$.displayName')
+             FROM plugin_entity WHERE kind = ?1",
+        )
+        .map_err(|error| format!("Failed to prepare model route name query: {error}"))?;
+    let rows = stmt
+        .query_map(
+            [crate::db::schema::PluginEntityKind::ModelRoute.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("Failed to query model route names: {error}"))?;
+    for row in rows {
+        let (model_id, display_name) =
+            row.map_err(|error| format!("Failed to read model route row: {error}"))?;
+        let model_id = model_id.unwrap_or_default();
+        let display_name = display_name.unwrap_or_default();
+        let model_id = model_id.trim();
+        let display_name = display_name.trim();
+        if !model_id.is_empty() && !display_name.is_empty() && display_name != model_id {
+            display_names.insert(model_id.to_string(), display_name.to_string());
+        }
+    }
+    Ok(display_names)
+}
+
 pub fn request_logs(
     db: &SqliteDbState,
     filters: &GatewayRequestLogFilters,
@@ -888,11 +1087,22 @@ pub fn request_logs(
     page_size: u32,
     include_session: bool,
 ) -> Result<GatewayPaginatedRequestLogs, String> {
+    request_logs_with_plugin_rows(db, filters, page, page_size, include_session, &[])
+}
+
+pub fn request_logs_with_plugin_rows(
+    db: &SqliteDbState,
+    filters: &GatewayRequestLogFilters,
+    page: u32,
+    page_size: u32,
+    include_session: bool,
+    plugin_rows: &[PluginProviderRow],
+) -> Result<GatewayPaginatedRequestLogs, String> {
     db.with_conn(|conn| {
-        let provider_names = load_provider_names(conn)?;
+        let catalog = UsageDisplayCatalog::load(conn, plugin_rows)?;
         let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
         let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-        let where_clause = build_detail_where(filters, &provider_names, include_session, &mut params)?;
+        let where_clause = build_detail_where(filters, &catalog, include_session, &mut params)?;
 
         let count_sql = format!("SELECT COUNT(*) FROM proxy_request_logs l {where_clause}");
         let count_refs = to_param_refs(&params);
@@ -915,7 +1125,7 @@ pub fn request_logs(
                     route_name, method, path, stream_outcome, reasoning_effort,
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
                     service_tier, compaction_mode, native_tools_used, aux_task, aux_route_source,
-                    pricing_tier
+                    pricing_tier, upstream_model_name, provider_name
              FROM proxy_request_logs l
              {where_clause}
              ORDER BY created_at DESC
@@ -954,9 +1164,17 @@ pub fn request_logs(
                     method: row.get(18)?,
                     path: row.get(19)?,
                     provider_id: provider_id.clone(),
-                    provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
-                        .map(str::to_string),
+                    provider_name: catalog.resolve_provider_name(
+                        &app_type,
+                        &provider_id,
+                        row.get::<_, Option<String>>(34)?.as_deref(),
+                    ),
                     upstream_model_id: row.get(3)?,
+                    upstream_model_name: catalog.resolve_upstream_model_name(
+                        &provider_id,
+                        &row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(33)?.as_deref(),
+                    ),
                     reasoning_effort: row.get(21)?,
                     service_tier: row.get(27)?,
                     pricing_tier: row
@@ -1429,9 +1647,28 @@ pub fn provider_stats(
     cli_key: Option<&GatewayUsageToolFilter>,
     include_session: bool,
 ) -> Result<Vec<GatewayProviderStats>, String> {
+    provider_stats_with_plugin_rows(
+        db,
+        start_date,
+        end_date,
+        cli_key,
+        include_session,
+        &[],
+    )
+}
+
+pub fn provider_stats_with_plugin_rows(
+    db: &SqliteDbState,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    cli_key: Option<&GatewayUsageToolFilter>,
+    include_session: bool,
+    plugin_rows: &[PluginProviderRow],
+) -> Result<Vec<GatewayProviderStats>, String> {
     db.with_conn(|conn| {
-        let provider_names = load_provider_names(conn)?;
+        let catalog = UsageDisplayCatalog::load(conn, plugin_rows)?;
         let mut stats_map = HashMap::<(String, String), StatsAccumulator>::new();
+        let mut stored_provider_names = HashMap::<(String, String), String>::new();
         let mut params = Vec::<Box<dyn ToSql>>::new();
         let where_clause =
             build_usage_stats_where(start_date, end_date, cli_key, "l", true, include_session, &mut params);
@@ -1447,7 +1684,8 @@ pub fn provider_stats(
                         COALESCE(SUM(input_tokens), 0),
                         COALESCE(SUM(cache_read_tokens), 0),
                         COALESCE(SUM(cache_creation_tokens), 0),
-                        COALESCE(SUM(CASE WHEN COALESCE(l.data_source, 'proxy') = 'proxy' AND l.request_kind = 'request' THEN 1 ELSE 0 END), 0)
+                        COALESCE(SUM(CASE WHEN COALESCE(l.data_source, 'proxy') = 'proxy' AND l.request_kind = 'request' THEN 1 ELSE 0 END), 0),
+                        COALESCE(MAX(NULLIF(TRIM(COALESCE(l.provider_name, '')), '')), '')
                  FROM proxy_request_logs l
                  {where_clause}
                  GROUP BY app_type, provider_id
@@ -1473,6 +1711,7 @@ pub fn provider_stats(
                     row.get::<_, i64>(8)?.max(0) as u64,
                     row.get::<_, i64>(9)?.max(0) as u64,
                     row.get::<_, i64>(10)?.max(0) as u64,
+                    row.get::<_, String>(11)?,
                 ))
             })
             .map_err(|error| format!("Failed to query provider stats: {error}"))?;
@@ -1489,7 +1728,14 @@ pub fn provider_stats(
                 cache_read_tokens,
                 cache_creation_tokens,
                 latency_sample_count,
+                stored_provider_name,
             ) = row.map_err(|error| format!("Failed to read gateway stats row: {error}"))?;
+            let stored_provider_name = stored_provider_name.trim().to_string();
+            if !stored_provider_name.is_empty() {
+                stored_provider_names
+                    .entry((app_type.clone(), provider_id.clone()))
+                    .or_insert(stored_provider_name);
+            }
             let item = stats_map.entry((app_type, provider_id)).or_default();
             item.add(
                     request_count,
@@ -1506,11 +1752,17 @@ pub fn provider_stats(
             .into_iter()
             .filter_map(|((app_type, provider_id), item)| {
                 let cli_key = cli_key_from_app_type(&app_type)?;
+                let stored_provider_name = stored_provider_names
+                    .get(&(app_type.clone(), provider_id.clone()))
+                    .map(String::as_str);
                 Some(GatewayProviderStats {
                     cli_key,
                     app_type: Some(app_type.clone()),
-                    provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
-                        .map(str::to_string),
+                    provider_name: catalog.resolve_provider_name(
+                        &app_type,
+                        &provider_id,
+                        stored_provider_name,
+                    ),
                     provider_id,
                     request_count: item.request_count,
                     total_tokens: item.total_tokens,
@@ -1526,24 +1778,10 @@ pub fn provider_stats(
     })
 }
 
-pub fn model_stats(
-    db: &SqliteDbState,
-    start_date: Option<i64>,
-    end_date: Option<i64>,
-    cli_key: Option<&GatewayUsageToolFilter>,
-    include_session: bool,
-) -> Result<Vec<GatewayModelStats>, String> {
-    db.with_conn(|conn| {
-        let mut stats_map = HashMap::<(String, String), StatsAccumulator>::new();
-        let mut params = Vec::<Box<dyn ToSql>>::new();
-        let where_clause =
-            build_usage_stats_where(start_date, end_date, cli_key, "l", false, include_session, &mut params);
-        let model_expr = model_stats_detail_model_expression("l");
-        let refs = to_param_refs(&params);
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT app_type, {model_expr} AS stats_model,
-                        COALESCE(SUM(usage_request_count), 0),
+/// Aggregate columns shared by every model-stats detail query. Read back via
+/// [`ModelStatsRowAggregate::read`] starting right after the grouping columns.
+const MODEL_STATS_DETAIL_AGGREGATE_COLUMNS: &str = "\
+COALESCE(SUM(usage_request_count), 0),
                         COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens + extra_tokens), 0),
                         COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0),
                         COALESCE(SUM(CASE WHEN COALESCE(l.data_source, 'proxy') = 'proxy' AND l.request_kind = 'request' THEN l.latency_ms ELSE 0 END), 0),
@@ -1554,105 +1792,611 @@ pub fn model_stats(
                         COALESCE(SUM(CASE WHEN COALESCE(l.data_source, 'proxy') = 'proxy' THEN l.usage_request_count ELSE 0 END), 0),
                         COALESCE(SUM(input_tokens), 0),
                         COALESCE(SUM(cache_read_tokens), 0),
-                        COALESCE(SUM(cache_creation_tokens), 0)
-                 FROM proxy_request_logs l
-                 {where_clause}
-                 GROUP BY app_type, stats_model
-                 ORDER BY 3 DESC"
-            ))
-            .map_err(|error| format!("Failed to prepare model stats query: {error}"))?;
-        let rows = stmt
-            .query_map(refs.as_slice(), |row| {
-                let app_type: String = row.get(0)?;
-                let request_count = row.get::<_, i64>(2)?.max(0) as u64;
-                let latency_weighted_sum = row.get::<_, f64>(5)?.max(0.0);
-                Ok((
-                    app_type,
-                    row.get::<_, String>(1)?,
-                    request_count,
-                    row.get::<_, i64>(3)?.max(0) as u64,
-                    row_decimal(row, 4)?,
-                    latency_weighted_sum,
-                    row.get::<_, i64>(6)?.max(0) as u64,
-                    row.get::<_, i64>(7)?.max(0) as u64,
-                    row.get::<_, i64>(8)?.max(0) as u64,
-                    row.get::<_, i64>(9)?.max(0) as u64,
-                    row.get::<_, i64>(10)?.max(0) as u64,
-                    row.get::<_, i64>(11)?.max(0) as u64,
-                ))
+                        COALESCE(SUM(cache_creation_tokens), 0)";
+
+/// Aggregate columns shared by every model-stats rollup query.
+const MODEL_STATS_ROLLUP_AGGREGATE_COLUMNS: &str = "\
+COALESCE(SUM(r.request_count), 0),
+                        COALESCE(SUM(r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_creation_tokens + r.extra_tokens), 0),
+                        COALESCE(SUM(CAST(r.total_cost_usd AS REAL)), 0),
+                        COALESCE(SUM(r.avg_latency_ms * COALESCE(r.latency_sample_count, r.request_count)), 0),
+                        COALESCE(SUM(COALESCE(r.latency_sample_count, r.request_count)), 0),
+                        COALESCE(SUM(CASE WHEN r.provider_id != 'session' THEN r.success_count ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN r.provider_id != 'session' THEN r.request_count ELSE 0 END), 0),
+                        COALESCE(SUM(r.input_tokens), 0),
+                        COALESCE(SUM(r.cache_read_tokens), 0),
+                        COALESCE(SUM(r.cache_creation_tokens), 0)";
+
+#[derive(Default)]
+struct ModelStatsRowAggregate {
+    request_count: u64,
+    total_tokens: u64,
+    total_cost: Decimal,
+    latency_weighted_sum: f64,
+    latency_sample_count: u64,
+    proxy_success_count: u64,
+    proxy_request_count: u64,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+}
+
+impl ModelStatsRowAggregate {
+    fn read(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            request_count: row.get::<_, i64>(start)?.max(0) as u64,
+            total_tokens: row.get::<_, i64>(start + 1)?.max(0) as u64,
+            total_cost: row_decimal(row, start + 2)?,
+            latency_weighted_sum: row.get::<_, f64>(start + 3)?.max(0.0),
+            latency_sample_count: row.get::<_, i64>(start + 4)?.max(0) as u64,
+            proxy_success_count: row.get::<_, i64>(start + 5)?.max(0) as u64,
+            proxy_request_count: row.get::<_, i64>(start + 6)?.max(0) as u64,
+            input_tokens: row.get::<_, i64>(start + 7)?.max(0) as u64,
+            cache_read_tokens: row.get::<_, i64>(start + 8)?.max(0) as u64,
+            cache_creation_tokens: row.get::<_, i64>(start + 9)?.max(0) as u64,
+        })
+    }
+
+    fn add_to(&self, item: &mut StatsAccumulator) {
+        item.add(
+            self.request_count,
+            0,
+            self.total_tokens,
+            self.total_cost,
+            self.latency_weighted_sum,
+            self.latency_sample_count,
+        );
+        item.add_proxy_success(self.proxy_success_count, self.proxy_request_count);
+        item.add_input_usage(
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+        );
+    }
+}
+
+#[derive(Default)]
+struct UpstreamBreakdownAccumulator {
+    request_count: u64,
+    total_tokens: u64,
+    total_cost_usd: Decimal,
+    stored_upstream_model_name: Option<String>,
+    stored_provider_name: Option<String>,
+}
+
+impl UpstreamBreakdownAccumulator {
+    fn add(&mut self, aggregate: &ModelStatsRowAggregate) {
+        self.request_count = self.request_count.saturating_add(aggregate.request_count);
+        self.total_tokens = self.total_tokens.saturating_add(aggregate.total_tokens);
+        self.total_cost_usd += aggregate.total_cost;
+    }
+}
+
+#[derive(Default)]
+struct RequestedModelGroup {
+    stats: StatsAccumulator,
+    observed_pricing_model: Option<String>,
+    breakdown: HashMap<(String, String), UpstreamBreakdownAccumulator>,
+}
+
+#[derive(Default)]
+struct UpstreamModelGroupMeta {
+    provider_ids: BTreeSet<String>,
+    stored_upstream_model_names: BTreeMap<String, String>,
+    observed_pricing_model: Option<String>,
+}
+
+fn requested_model_detail_expression(alias: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN {alias}.request_model WHEN {} THEN {alias}.model ELSE 'unknown' END",
+        valid_model_column_sql_condition(Some(alias), "request_model"),
+        valid_model_column_sql_condition(Some(alias), "model"),
+    )
+}
+
+fn requested_model_rollup_expression(alias: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN {alias}.request_model ELSE {alias}.model END",
+        valid_model_column_sql_condition(Some(alias), "request_model"),
+    )
+}
+
+fn resolve_model_stats_pricing(
+    conn: &Connection,
+    model: &str,
+    observed_pricing_model: Option<&str>,
+    memo: &mut HashMap<(String, String), Option<ModelPricing>>,
+) -> Option<ModelPricing> {
+    let observed = observed_pricing_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != model)
+        .unwrap_or("")
+        .to_string();
+    memo.entry((model.to_string(), observed.clone()))
+        .or_insert_with(|| {
+            find_model_pricing(conn, model).or_else(|| {
+                (!observed.is_empty())
+                    .then(|| find_model_pricing(conn, &observed))
+                    .flatten()
             })
-            .map_err(|error| format!("Failed to query model stats: {error}"))?;
-        for row in rows {
-            let (
-                app_type,
-                model,
-                request_count,
-                total_tokens,
-                total_cost,
-                latency_weighted_sum,
-                latency_sample_count,
-                proxy_success_count,
-                proxy_request_count,
-                input_tokens,
-                cache_read_tokens,
-                cache_creation_tokens,
-            ) = row.map_err(|error| format!("Failed to read gateway stats row: {error}"))?;
-            let item = stats_map.entry((app_type, model)).or_default();
-            item.add(request_count, 0, total_tokens, total_cost, latency_weighted_sum, latency_sample_count);
-            item.add_proxy_success(proxy_success_count, proxy_request_count);
-            item.add_input_usage(input_tokens, cache_read_tokens, cache_creation_tokens);
+        })
+        .clone()
+}
+
+fn model_stats_pricing_dto(
+    model: &str,
+    pricing: Option<ModelPricing>,
+) -> Option<super::types::ModelPricing> {
+    pricing.map(|pricing| super::types::ModelPricing {
+        model_id: model.to_string(),
+        display_name: model.to_string(),
+        input_cost_per_million: pricing.input_cost_per_million.normalize().to_string(),
+        output_cost_per_million: pricing.output_cost_per_million.normalize().to_string(),
+        cache_read_cost_per_million: pricing.cache_read_cost_per_million.normalize().to_string(),
+        cache_creation_cost_per_million: pricing
+            .cache_creation_cost_per_million
+            .normalize()
+            .to_string(),
+        context_tiers: pricing.context_tier_dtos(),
+    })
+}
+
+fn requested_model_display_name(
+    catalog: &UsageDisplayCatalog,
+    requested_model: &str,
+    breakdown: &HashMap<(String, String), UpstreamBreakdownAccumulator>,
+) -> Option<String> {
+    if let Some(name) = catalog.resolve_requested_model_name(requested_model) {
+        return Some(name);
+    }
+    let mut distinct_upstream_model_ids = BTreeSet::new();
+    for (_, upstream_model_id) in breakdown.keys() {
+        if !upstream_model_id.is_empty() && upstream_model_id != "unknown" {
+            distinct_upstream_model_ids.insert(upstream_model_id.as_str());
         }
-        merge_rollup_model_stats(conn, &mut stats_map, start_date, end_date, cli_key, include_session)?;
-        // Pricing coverage is a property of the model id, so it holds for detail
-        // rows, rollup-only rows and merged groups alike. Memoised because the
-        // same model can appear under several CLIs.
-        let mut pricing_memo = HashMap::<String, Option<ModelPricing>>::new();
-        let mut items = stats_map
+    }
+    if distinct_upstream_model_ids.len() != 1 {
+        return None;
+    }
+    let upstream_model_id = *distinct_upstream_model_ids.iter().next()?;
+    breakdown.keys().find_map(|(provider_id, key)| {
+        (key == upstream_model_id)
+            .then(|| catalog.channel_model_name(provider_id, upstream_model_id))
+            .flatten()
+            .map(str::to_string)
+    })
+}
+
+fn requested_model_stats(
+    conn: &Connection,
+    catalog: &UsageDisplayCatalog,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    cli_key: Option<&GatewayUsageToolFilter>,
+    include_session: bool,
+    pricing_memo: &mut HashMap<(String, String), Option<ModelPricing>>,
+) -> Result<Vec<GatewayModelStats>, String> {
+    let mut groups = HashMap::<(String, String), RequestedModelGroup>::new();
+
+    let mut params = Vec::<Box<dyn ToSql>>::new();
+    let where_clause = build_usage_stats_where(
+        start_date,
+        end_date,
+        cli_key,
+        "l",
+        false,
+        include_session,
+        &mut params,
+    );
+    let requested_expr = requested_model_detail_expression("l");
+    let refs = to_param_refs(&params);
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT l.app_type, {requested_expr} AS requested_model,
+                    COALESCE(l.provider_id, ''),
+                    COALESCE(l.model, ''),
+                    COALESCE(MAX(NULLIF(TRIM(COALESCE(l.upstream_model_name, '')), '')), ''),
+                    COALESCE(MAX(NULLIF(TRIM(COALESCE(l.provider_name, '')), '')), ''),
+                    MAX(NULLIF(TRIM(COALESCE(l.pricing_model, '')), '')),
+                    {MODEL_STATS_DETAIL_AGGREGATE_COLUMNS}
+             FROM proxy_request_logs l
+             {where_clause}
+             GROUP BY l.app_type, requested_model, COALESCE(l.provider_id, ''), COALESCE(l.model, '')"
+        ))
+        .map_err(|error| format!("Failed to prepare requested model stats query: {error}"))?;
+    let rows = stmt
+        .query_map(refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                ModelStatsRowAggregate::read(row, 7)?,
+            ))
+        })
+        .map_err(|error| format!("Failed to query requested model stats: {error}"))?;
+    for row in rows {
+        let (
+            app_type,
+            requested_model,
+            provider_id,
+            upstream_model_id,
+            stored_upstream_model_name,
+            stored_provider_name,
+            pricing_model,
+            aggregate,
+        ) = row.map_err(|error| format!("Failed to read requested model stats row: {error}"))?;
+        let group = groups
+            .entry((app_type, requested_model))
+            .or_default();
+        aggregate.add_to(&mut group.stats);
+        let pricing_model = pricing_model.trim();
+        if !pricing_model.is_empty() && group.observed_pricing_model.is_none() {
+            group.observed_pricing_model = Some(pricing_model.to_string());
+        }
+        let bucket = group
+            .breakdown
+            .entry((provider_id, upstream_model_id))
+            .or_default();
+        bucket.add(&aggregate);
+        let stored_upstream_model_name = stored_upstream_model_name.trim();
+        if !stored_upstream_model_name.is_empty()
+            && bucket.stored_upstream_model_name.is_none()
+        {
+            bucket.stored_upstream_model_name = Some(stored_upstream_model_name.to_string());
+        }
+        let stored_provider_name = stored_provider_name.trim();
+        if !stored_provider_name.is_empty() && bucket.stored_provider_name.is_none() {
+            bucket.stored_provider_name = Some(stored_provider_name.to_string());
+        }
+    }
+
+    let mut rollup_params = Vec::<Box<dyn ToSql>>::new();
+    let mut rollup_where = build_rollup_where(
+        start_date,
+        end_date,
+        cli_key,
+        Some("r"),
+        include_session,
+        &mut rollup_params,
+    );
+    append_static_where_condition(
+        &mut rollup_where,
+        &format!("r.model != '{COMPACT_ROLLUP_MODEL}'"),
+    );
+    let rollup_expr = requested_model_rollup_expression("r");
+    let rollup_refs = to_param_refs(&rollup_params);
+    let mut rollup_stmt = conn
+        .prepare(&format!(
+            "SELECT r.app_type, {rollup_expr} AS requested_model,
+                    COALESCE(r.provider_id, ''),
+                    COALESCE(NULLIF(TRIM(r.model), ''), 'unknown'),
+                    MAX(NULLIF(TRIM(COALESCE(r.pricing_model, '')), '')),
+                    {MODEL_STATS_ROLLUP_AGGREGATE_COLUMNS}
+             FROM usage_daily_rollups r
+             {rollup_where}
+             GROUP BY r.app_type, requested_model, COALESCE(r.provider_id, ''), COALESCE(NULLIF(TRIM(r.model), ''), 'unknown')"
+        ))
+        .map_err(|error| format!("Failed to prepare requested model stats rollup query: {error}"))?;
+    let rollup_rows = rollup_stmt
+        .query_map(rollup_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                ModelStatsRowAggregate::read(row, 5)?,
+            ))
+        })
+        .map_err(|error| format!("Failed to query requested model stats rollups: {error}"))?;
+    for row in rollup_rows {
+        let (
+            app_type,
+            requested_model,
+            provider_id,
+            upstream_model_id,
+            pricing_model,
+            aggregate,
+        ) = row
+            .map_err(|error| format!("Failed to read requested model stats rollup row: {error}"))?;
+        let group = groups
+            .entry((app_type, requested_model))
+            .or_default();
+        aggregate.add_to(&mut group.stats);
+        let pricing_model = pricing_model.trim();
+        if !pricing_model.is_empty() && group.observed_pricing_model.is_none() {
+            group.observed_pricing_model = Some(pricing_model.to_string());
+        }
+        group
+            .breakdown
+            .entry((provider_id, upstream_model_id))
+            .or_default()
+            .add(&aggregate);
+    }
+
+    let mut items = Vec::new();
+    for ((app_type, requested_model), group) in groups {
+        let Some(cli_key) = cli_key_from_app_type(&app_type) else {
+            continue;
+        };
+        let pricing = resolve_model_stats_pricing(
+            conn,
+            &requested_model,
+            group.observed_pricing_model.as_deref(),
+            pricing_memo,
+        );
+        let display_name =
+            requested_model_display_name(catalog, &requested_model, &group.breakdown);
+        let mut breakdown = group
+            .breakdown
             .into_iter()
-            .filter_map(|((app_type, model), item)| {
-                let cli_key = cli_key_from_app_type(&app_type)?;
-                // The same matcher that priced the rows is reused here, so an
-                // expanded row shows exactly the prices that were billed.
-                let pricing = pricing_memo
-                    .entry(model.clone())
-                    .or_insert_with(|| find_model_pricing(conn, &model))
-                    .clone()
-                    .map(|pricing| super::types::ModelPricing {
-                        model_id: model.clone(),
-                        display_name: model.clone(),
-                        input_cost_per_million: pricing
-                            .input_cost_per_million
-                            .normalize()
-                            .to_string(),
-                        output_cost_per_million: pricing
-                            .output_cost_per_million
-                            .normalize()
-                            .to_string(),
-                        cache_read_cost_per_million: pricing
-                            .cache_read_cost_per_million
-                            .normalize()
-                            .to_string(),
-                        cache_creation_cost_per_million: pricing
-                            .cache_creation_cost_per_million
-                            .normalize()
-                            .to_string(),
-                        context_tiers: pricing.context_tier_dtos(),
-                    });
-                Some(GatewayModelStats {
-                    cli_key,
-                    app_type: Some(app_type),
-                    model,
-                    request_count: item.request_count,
-                    total_tokens: item.total_tokens,
-                    total_cost_usd: format_decimal_cost(item.total_cost_usd),
-                    success_rate: item.proxy_success_rate(),
-                    avg_latency_ms: item.avg_latency_ms(),
-                    cache_hit_rate: item.cache_hit_rate(),
-                    has_pricing: pricing.is_some(),
-                    pricing,
-                })
-            })
+            .map(
+                |((provider_id, upstream_model_id), bucket)| GatewayModelUpstreamBreakdown {
+                    provider_name: catalog.resolve_provider_name(
+                        &app_type,
+                        &provider_id,
+                        bucket.stored_provider_name.as_deref(),
+                    ),
+                    upstream_model_name: catalog.resolve_upstream_model_name(
+                        &provider_id,
+                        &upstream_model_id,
+                        bucket.stored_upstream_model_name.as_deref(),
+                    ),
+                    provider_id,
+                    upstream_model_id,
+                    request_count: bucket.request_count,
+                    total_tokens: bucket.total_tokens,
+                    total_cost_usd: format_decimal_cost(bucket.total_cost_usd),
+                },
+            )
             .collect::<Vec<_>>();
+        breakdown.sort_by(|left, right| {
+            right
+                .request_count
+                .cmp(&left.request_count)
+                .then_with(|| right.total_tokens.cmp(&left.total_tokens))
+                .then_with(|| left.provider_id.cmp(&right.provider_id))
+                .then_with(|| left.upstream_model_id.cmp(&right.upstream_model_id))
+        });
+        let pricing_dto = model_stats_pricing_dto(&requested_model, pricing.clone());
+        items.push(GatewayModelStats {
+            cli_key,
+            app_type: Some(app_type),
+            model: requested_model,
+            model_display_name: display_name,
+            upstream_breakdown: breakdown,
+            request_count: group.stats.request_count,
+            total_tokens: group.stats.total_tokens,
+            total_cost_usd: format_decimal_cost(group.stats.total_cost_usd),
+            success_rate: group.stats.proxy_success_rate(),
+            avg_latency_ms: group.stats.avg_latency_ms(),
+            cache_hit_rate: group.stats.cache_hit_rate(),
+            has_pricing: pricing.is_some(),
+            pricing: pricing_dto,
+        });
+    }
+    Ok(items)
+}
+
+fn upstream_model_stats(
+    conn: &Connection,
+    catalog: &UsageDisplayCatalog,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    cli_key: Option<&GatewayUsageToolFilter>,
+    include_session: bool,
+    pricing_memo: &mut HashMap<(String, String), Option<ModelPricing>>,
+) -> Result<Vec<GatewayModelStats>, String> {
+    let mut stats_map = HashMap::<(String, String), StatsAccumulator>::new();
+    let mut meta_map = HashMap::<(String, String), UpstreamModelGroupMeta>::new();
+
+    let mut params = Vec::<Box<dyn ToSql>>::new();
+    let where_clause = build_usage_stats_where(
+        start_date,
+        end_date,
+        cli_key,
+        "l",
+        false,
+        include_session,
+        &mut params,
+    );
+    let model_expr = model_stats_detail_model_expression("l");
+    let refs = to_param_refs(&params);
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT l.app_type, {model_expr} AS stats_model,
+                    COALESCE(l.provider_id, ''),
+                    COALESCE(MAX(NULLIF(TRIM(COALESCE(l.upstream_model_name, '')), '')), ''),
+                    MAX(NULLIF(TRIM(COALESCE(l.pricing_model, '')), '')),
+                    {MODEL_STATS_DETAIL_AGGREGATE_COLUMNS}
+             FROM proxy_request_logs l
+             {where_clause}
+             GROUP BY l.app_type, stats_model, COALESCE(l.provider_id, '')"
+        ))
+        .map_err(|error| format!("Failed to prepare model stats query: {error}"))?;
+    let rows = stmt
+        .query_map(refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                ModelStatsRowAggregate::read(row, 5)?,
+            ))
+        })
+        .map_err(|error| format!("Failed to query model stats: {error}"))?;
+    for row in rows {
+        let (app_type, model, provider_id, stored_upstream_model_name, pricing_model, aggregate) =
+            row.map_err(|error| format!("Failed to read gateway stats row: {error}"))?;
+        let key = (app_type, model);
+        aggregate.add_to(stats_map.entry(key.clone()).or_default());
+        let meta = meta_map.entry(key).or_default();
+        meta.provider_ids.insert(provider_id.clone());
+        let stored_upstream_model_name = stored_upstream_model_name.trim();
+        if !stored_upstream_model_name.is_empty() {
+            meta.stored_upstream_model_names
+                .entry(provider_id)
+                .or_insert_with(|| stored_upstream_model_name.to_string());
+        }
+        let pricing_model = pricing_model.trim();
+        if !pricing_model.is_empty() && meta.observed_pricing_model.is_none() {
+            meta.observed_pricing_model = Some(pricing_model.to_string());
+        }
+    }
+
+    let mut rollup_params = Vec::<Box<dyn ToSql>>::new();
+    let mut rollup_where = build_rollup_where(
+        start_date,
+        end_date,
+        cli_key,
+        Some("r"),
+        include_session,
+        &mut rollup_params,
+    );
+    append_static_where_condition(
+        &mut rollup_where,
+        &format!("r.model != '{COMPACT_ROLLUP_MODEL}'"),
+    );
+    let rollup_refs = to_param_refs(&rollup_params);
+    let mut rollup_stmt = conn
+        .prepare(&format!(
+            "SELECT r.app_type, r.model,
+                    COALESCE(r.provider_id, ''),
+                    MAX(NULLIF(TRIM(COALESCE(r.pricing_model, '')), '')),
+                    {MODEL_STATS_ROLLUP_AGGREGATE_COLUMNS}
+             FROM usage_daily_rollups r
+             {rollup_where}
+             GROUP BY r.app_type, r.model, COALESCE(r.provider_id, '')"
+        ))
+        .map_err(|error| format!("Failed to prepare gateway model rollup query: {error}"))?;
+    let rollup_rows = rollup_stmt
+        .query_map(rollup_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                ModelStatsRowAggregate::read(row, 4)?,
+            ))
+        })
+        .map_err(|error| format!("Failed to query gateway model rollups: {error}"))?;
+    for row in rollup_rows {
+        let (app_type, model, provider_id, pricing_model, aggregate) =
+            row.map_err(|error| format!("Failed to read model rollup row: {error}"))?;
+        let key = (app_type, model);
+        aggregate.add_to(stats_map.entry(key.clone()).or_default());
+        let meta = meta_map.entry(key).or_default();
+        meta.provider_ids.insert(provider_id);
+        let pricing_model = pricing_model.trim();
+        if !pricing_model.is_empty() && meta.observed_pricing_model.is_none() {
+            meta.observed_pricing_model = Some(pricing_model.to_string());
+        }
+    }
+
+    let mut items = Vec::new();
+    for ((app_type, model), item) in stats_map {
+        let Some(cli_key) = cli_key_from_app_type(&app_type) else {
+            continue;
+        };
+        let meta = meta_map
+            .remove(&(app_type.clone(), model.clone()))
+            .unwrap_or_default();
+        let pricing = resolve_model_stats_pricing(
+            conn,
+            &model,
+            meta.observed_pricing_model.as_deref(),
+            pricing_memo,
+        );
+        let display_name = meta
+            .provider_ids
+            .iter()
+            .find_map(|provider_id| {
+                catalog
+                    .channel_model_name(provider_id, &model)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                meta.stored_upstream_model_names
+                    .values()
+                    .map(|name| name.trim())
+                    .find(|name| !name.is_empty() && *name != model)
+                    .map(str::to_string)
+            });
+        let pricing_dto = model_stats_pricing_dto(&model, pricing.clone());
+        items.push(GatewayModelStats {
+            cli_key,
+            app_type: Some(app_type),
+            model,
+            model_display_name: display_name,
+            upstream_breakdown: Vec::new(),
+            request_count: item.request_count,
+            total_tokens: item.total_tokens,
+            total_cost_usd: format_decimal_cost(item.total_cost_usd),
+            success_rate: item.proxy_success_rate(),
+            avg_latency_ms: item.avg_latency_ms(),
+            cache_hit_rate: item.cache_hit_rate(),
+            has_pricing: pricing.is_some(),
+            pricing: pricing_dto,
+        });
+    }
+    Ok(items)
+}
+
+pub fn model_stats(
+    db: &SqliteDbState,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    cli_key: Option<&GatewayUsageToolFilter>,
+    include_session: bool,
+) -> Result<Vec<GatewayModelStats>, String> {
+    model_stats_with_options(
+        db,
+        start_date,
+        end_date,
+        cli_key,
+        include_session,
+        GatewayModelStatsGroupBy::Upstream,
+        &[],
+    )
+}
+
+pub fn model_stats_with_options(
+    db: &SqliteDbState,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+    cli_key: Option<&GatewayUsageToolFilter>,
+    include_session: bool,
+    group_by: GatewayModelStatsGroupBy,
+    plugin_rows: &[PluginProviderRow],
+) -> Result<Vec<GatewayModelStats>, String> {
+    db.with_conn(|conn| {
+        let catalog = UsageDisplayCatalog::load(conn, plugin_rows)?;
+        let mut pricing_memo = HashMap::<(String, String), Option<ModelPricing>>::new();
+        let mut items = match group_by {
+            GatewayModelStatsGroupBy::Requested => requested_model_stats(
+                conn,
+                &catalog,
+                start_date,
+                end_date,
+                cli_key,
+                include_session,
+                &mut pricing_memo,
+            )?,
+            GatewayModelStatsGroupBy::Upstream => upstream_model_stats(
+                conn,
+                &catalog,
+                start_date,
+                end_date,
+                cli_key,
+                include_session,
+                &mut pricing_memo,
+            )?,
+        };
         items.sort_by(|left, right| right.request_count.cmp(&left.request_count));
         Ok(items)
     })
@@ -2092,94 +2836,6 @@ fn merge_rollup_provider_stats(
     Ok(())
 }
 
-fn merge_rollup_model_stats(
-    conn: &Connection,
-    stats_map: &mut HashMap<(String, String), StatsAccumulator>,
-    start_date: Option<i64>,
-    end_date: Option<i64>,
-    cli_key: Option<&GatewayUsageToolFilter>,
-    include_session: bool,
-) -> Result<(), String> {
-    let mut params = Vec::<Box<dyn ToSql>>::new();
-    let mut where_clause = build_rollup_where(
-        start_date,
-        end_date,
-        cli_key,
-        Some("r"),
-        include_session,
-        &mut params,
-    );
-    append_static_where_condition(
-        &mut where_clause,
-        &format!("r.model != '{COMPACT_ROLLUP_MODEL}'"),
-    );
-    let refs = to_param_refs(&params);
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT r.app_type, r.model,
-                    COALESCE(SUM(r.request_count), 0),
-                    COALESCE(SUM(r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_creation_tokens + r.extra_tokens), 0),
-                    COALESCE(SUM(CAST(r.total_cost_usd AS REAL)), 0),
-                    COALESCE(SUM(r.avg_latency_ms * COALESCE(r.latency_sample_count, r.request_count)), 0),
-                    COALESCE(SUM(COALESCE(r.latency_sample_count, r.request_count)), 0),
-                    COALESCE(SUM(CASE WHEN r.provider_id != 'session' THEN r.success_count ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN r.provider_id != 'session' THEN r.request_count ELSE 0 END), 0),
-                    COALESCE(SUM(r.input_tokens), 0),
-                    COALESCE(SUM(r.cache_read_tokens), 0),
-                    COALESCE(SUM(r.cache_creation_tokens), 0)
-             FROM usage_daily_rollups r
-             {where_clause}
-             GROUP BY r.app_type, r.model"
-        ))
-        .map_err(|error| format!("Failed to prepare gateway model rollup query: {error}"))?;
-    let rows = stmt
-        .query_map(refs.as_slice(), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?.max(0) as u64,
-                row.get::<_, i64>(3)?.max(0) as u64,
-                row_decimal(row, 4)?,
-                row.get::<_, f64>(5)?.max(0.0),
-                row.get::<_, i64>(6)?.max(0) as u64,
-                row.get::<_, i64>(7)?.max(0) as u64,
-                row.get::<_, i64>(8)?.max(0) as u64,
-                row.get::<_, i64>(9)?.max(0) as u64,
-                row.get::<_, i64>(10)?.max(0) as u64,
-                row.get::<_, i64>(11)?.max(0) as u64,
-            ))
-        })
-        .map_err(|error| format!("Failed to query gateway model rollups: {error}"))?;
-    for row in rows {
-        let (
-            app_type,
-            model,
-            request_count,
-            total_tokens,
-            total_cost,
-            latency_weighted_sum,
-            latency_sample_count,
-            proxy_success_count,
-            proxy_request_count,
-            input_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-        ) = row.map_err(|error| format!("Failed to read model rollup row: {error}"))?;
-        let item = stats_map.entry((app_type, model)).or_default();
-        item.add(
-            request_count,
-            0,
-            total_tokens,
-            total_cost,
-            latency_weighted_sum,
-            latency_sample_count,
-        );
-        item.add_proxy_success(proxy_success_count, proxy_request_count);
-        item.add_input_usage(input_tokens, cache_read_tokens, cache_creation_tokens);
-    }
-    Ok(())
-}
-
 fn rollup_summary(
     conn: &Connection,
     start_date: Option<i64>,
@@ -2374,7 +3030,7 @@ fn local_midnight_cutoff(retain_days: i64) -> Result<i64, String> {
 
 fn build_detail_where(
     filters: &GatewayRequestLogFilters,
-    provider_names: &ProviderNameMap,
+    catalog: &UsageDisplayCatalog,
     include_session: bool,
     params: &mut Vec<Box<dyn ToSql>>,
 ) -> Result<String, String> {
@@ -2421,14 +3077,33 @@ fn build_detail_where(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
+        let needle = model.to_ascii_lowercase();
         let pattern = format!("%{model}%");
-        conditions.push(format!(
-            "(l.model LIKE ?{} OR l.request_model LIKE ?{})",
-            params.len() + 1,
-            params.len() + 2
-        ));
-        params.push(Box::new(pattern.clone()));
-        params.push(Box::new(pattern));
+        let mut parts = Vec::new();
+        for column in ["l.model", "l.request_model", "l.upstream_model_name"] {
+            params.push(Box::new(pattern.clone()));
+            parts.push(format!("{column} LIKE ?{}", params.len()));
+        }
+        for ((provider_id, model_key), alias) in catalog.channel_model_names.iter() {
+            if !alias.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            params.push(Box::new(provider_id.clone()));
+            let provider_placeholder = params.len();
+            params.push(Box::new(model_key.clone()));
+            let model_placeholder = params.len();
+            parts.push(format!(
+                "(l.provider_id = ?{provider_placeholder} AND l.model = ?{model_placeholder})"
+            ));
+        }
+        for (model_id, display_name) in catalog.route_display_names.iter() {
+            if !display_name.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            params.push(Box::new(model_id.clone()));
+            parts.push(format!("l.request_model = ?{}", params.len()));
+        }
+        conditions.push(format!("({})", parts.join(" OR ")));
     }
     if let Some(provider_name) = filters
         .provider_name
@@ -2439,7 +3114,7 @@ fn build_detail_where(
         let needle = provider_name.to_ascii_lowercase();
         let mut exact_matches = Vec::new();
         let mut agent_provider_ids = Vec::new();
-        for ((app_type, provider_id), name) in provider_names.iter() {
+        for ((app_type, provider_id), name) in catalog.provider_names.iter() {
             if !name.to_ascii_lowercase().contains(&needle) {
                 continue;
             }
@@ -2455,6 +3130,10 @@ fn build_detail_where(
         agent_provider_ids.dedup();
         let mut parts = Vec::new();
         parts.push(format!("LOWER(l.provider_id) LIKE ?{}", params.len() + 1));
+        parts.push(format!(
+            "LOWER(COALESCE(l.provider_name, '')) LIKE ?{}",
+            params.len() + 1
+        ));
         parts.push(format!(
             "LOWER(COALESCE(json_extract(l.usage_metadata, '$.native_provider'), '')) LIKE ?{}",
             params.len() + 1
@@ -3750,12 +4429,20 @@ pub fn request_log_detail_from_summary(
     db: &SqliteDbState,
     trace_id: &str,
 ) -> Result<Option<GatewayRequestLogDetail>, String> {
+    request_log_detail_from_summary_with_plugin_rows(db, trace_id, &[])
+}
+
+pub fn request_log_detail_from_summary_with_plugin_rows(
+    db: &SqliteDbState,
+    trace_id: &str,
+    plugin_rows: &[PluginProviderRow],
+) -> Result<Option<GatewayRequestLogDetail>, String> {
     let trace_id = trace_id.trim();
     if trace_id.is_empty() {
         return Ok(None);
     }
     db.with_conn(|conn| {
-        let provider_names = load_provider_names(conn)?;
+        let catalog = UsageDisplayCatalog::load(conn, plugin_rows)?;
         conn.query_row(
             "SELECT request_id, provider_id, app_type, model, request_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -3766,13 +4453,15 @@ pub fn request_log_detail_from_summary(
                     stream_outcome, error_category, attempt_count, total_attempt_count, reasoning_effort,
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
                     service_tier, service_tier_multiplier, compaction_mode, native_tools_used,
-                    aux_task, aux_route_source, pricing_model, pricing_tier
+                    aux_task, aux_route_source, pricing_model, pricing_tier,
+                    upstream_model_name, provider_name
              FROM proxy_request_logs
              WHERE request_id = ?1",
             [trace_id],
             |row| {
                 let app_type: String = row.get(2)?;
                 let provider_id: String = row.get(1)?;
+                let upstream_model_id: String = row.get(3)?;
                 let cli_key = cli_key_from_app_type(&app_type);
                 let input_tokens = row.get::<_, i64>(5)?.max(0) as u64;
                 let output_tokens = row.get::<_, i64>(6)?.max(0) as u64;
@@ -3840,8 +4529,11 @@ pub fn request_log_detail_from_summary(
                             .filter(|value| !value.trim().is_empty())
                             .unwrap_or_default(),
                         provider_id: Some(provider_id.clone()),
-                        provider_name: lookup_provider_name(&provider_names, &app_type, &provider_id)
-                            .map(str::to_string),
+                        provider_name: catalog.resolve_provider_name(
+                            &app_type,
+                            &provider_id,
+                            row.get::<_, Option<String>>(45)?.as_deref(),
+                        ),
                         provider_type: row.get(17)?,
                         cost_multiplier: row.get(18)?,
                         pricing_model_source: row.get(19)?,
@@ -3852,7 +4544,12 @@ pub fn request_log_detail_from_summary(
                             .get::<_, Option<String>>(43)?
                             .filter(|value| !value.trim().is_empty()),
                         requested_model: row.get(4)?,
-                        upstream_model_id: Some(row.get(3)?),
+                        upstream_model_id: Some(upstream_model_id.clone()),
+                        upstream_model_name: catalog.resolve_upstream_model_name(
+                            &provider_id,
+                            &upstream_model_id,
+                            row.get::<_, Option<String>>(44)?.as_deref(),
+                        ),
                         reasoning_effort: row.get(30)?,
                         service_tier: row.get(36)?,
                         service_tier_multiplier: row.get(37)?,
@@ -3909,6 +4606,148 @@ pub fn request_log_detail_from_summary(
         .optional()
         .map_err(|error| format!("Failed to load gateway request summary detail: {error}"))
     })
+}
+
+/// Fill the summary and provider-attempt display names of a request detail
+/// (including historical JSONL details) from the live catalog first, then the
+/// detail's own snapshot, then the SQLite summary snapshot.
+pub fn overlay_request_log_display_names(
+    db: &SqliteDbState,
+    trace_id: &str,
+    detail: &mut GatewayRequestLogDetail,
+    plugin_rows: &[PluginProviderRow],
+) -> Result<(), String> {
+    let trace_id = trace_id.trim();
+    if trace_id.is_empty() {
+        return Ok(());
+    }
+    db.with_conn(|conn| {
+        let catalog = UsageDisplayCatalog::load(conn, plugin_rows)?;
+        let (stored_upstream_model_name, stored_provider_name) =
+            load_stored_display_names(conn, trace_id)?.unwrap_or((None, None));
+        let app_type = summary_app_type(&detail.summary).unwrap_or_default();
+        let summary_provider_id = detail.summary.provider_id.clone().unwrap_or_default();
+        let summary_upstream_model_id = detail
+            .summary
+            .upstream_model_id
+            .clone()
+            .unwrap_or_default();
+        {
+            let provider_fallback = normalized_display_name(
+                detail.summary.provider_name.as_deref(),
+                &summary_provider_id,
+            )
+            .or_else(|| {
+                normalized_display_name(stored_provider_name.as_deref(), &summary_provider_id)
+            });
+            detail.summary.provider_name = catalog.resolve_provider_name(
+                &app_type,
+                &summary_provider_id,
+                provider_fallback.as_deref(),
+            );
+            let upstream_fallback = normalized_display_name(
+                detail.summary.upstream_model_name.as_deref(),
+                &summary_upstream_model_id,
+            )
+            .or_else(|| {
+                normalized_display_name(
+                    stored_upstream_model_name.as_deref(),
+                    &summary_upstream_model_id,
+                )
+            });
+            detail.summary.upstream_model_name = catalog.resolve_upstream_model_name(
+                &summary_provider_id,
+                &summary_upstream_model_id,
+                upstream_fallback.as_deref(),
+            );
+        }
+        for attempt in detail.provider_attempts.iter_mut() {
+            let provider_id = attempt.provider_id.clone().unwrap_or_default();
+            let upstream_model_id = attempt.upstream_model_id.clone().unwrap_or_default();
+            let same_as_summary_provider = provider_id == summary_provider_id;
+            let provider_fallback =
+                normalized_display_name(attempt.provider_name.as_deref(), &provider_id).or_else(
+                    || {
+                        same_as_summary_provider
+                            .then(|| {
+                                normalized_display_name(
+                                    stored_provider_name.as_deref(),
+                                    &provider_id,
+                                )
+                            })
+                            .flatten()
+                    },
+                );
+            if let Some(name) =
+                catalog.resolve_provider_name(&app_type, &provider_id, provider_fallback.as_deref())
+            {
+                attempt.provider_name = Some(name);
+            }
+            let upstream_fallback = normalized_display_name(
+                attempt.upstream_model_name.as_deref(),
+                &upstream_model_id,
+            )
+            .or_else(|| {
+                (same_as_summary_provider && upstream_model_id == summary_upstream_model_id)
+                    .then(|| {
+                        normalized_display_name(
+                            stored_upstream_model_name.as_deref(),
+                            &upstream_model_id,
+                        )
+                    })
+                    .flatten()
+            });
+            if let Some(name) = catalog.resolve_upstream_model_name(
+                &provider_id,
+                &upstream_model_id,
+                upstream_fallback.as_deref(),
+            ) {
+                attempt.upstream_model_name = Some(name);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn summary_app_type(summary: &GatewayRequestLogSummary) -> Option<String> {
+    summary
+        .app_type_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            summary
+                .cli_key
+                .and_then(GatewayUsageTool::gateway_cli)
+                .map(|cli_key| cli_key.as_str().to_string())
+        })
+}
+
+fn load_stored_display_names(
+    conn: &Connection,
+    trace_id: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, String> {
+    conn.query_row(
+        "SELECT upstream_model_name, provider_name
+         FROM proxy_request_logs
+         WHERE request_id = ?1
+         LIMIT 1",
+        [trace_id],
+        |row| {
+            let normalize = |value: Option<String>| {
+                value
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+            };
+            Ok((
+                normalize(row.get::<_, Option<String>>(0)?),
+                normalize(row.get::<_, Option<String>>(1)?),
+            ))
+        },
+    )
+    .optional()
+    .map_err(|error| format!("Failed to load stored gateway display names: {error}"))
 }
 
 pub fn request_exists(conn: &Connection, request_id: &str) -> Result<bool, String> {
@@ -4038,7 +4877,7 @@ mod provider_name_scope_tests {
 mod tests {
     use super::*;
     use crate::coding::proxy_gateway::types::GatewayCliKey;
-    use crate::coding::proxy_gateway::types::{DataSourceBreakdownInput, GatewayRequestLogSummary};
+    use crate::coding::proxy_gateway::types::{DataSourceBreakdownInput, GatewayProviderAttempt, GatewayRequestLogSummary};
     use crate::db::helpers::db_put;
     use crate::db::schema::{Cli, DbTable, ScopedTable, TableScope};
     use rusqlite::params;
@@ -4237,6 +5076,7 @@ mod tests {
                 pricing_tier: None,
                 requested_model: Some("claude-sonnet-4-5".to_string()),
                 upstream_model_id: Some("anthropic/claude-sonnet-4-5".to_string()),
+                upstream_model_name: None,
                 reasoning_effort: None,
                 service_tier: None,
                 service_tier_multiplier: None,
@@ -7134,9 +7974,11 @@ mod tests {
         record_request_summary(&db, &settings, &priced).expect("record priced");
 
         // A model id nobody prices yet: zero cost is allowed for it, but the
-        // stats row must say why.
+        // stats row must say why. The requested model is unpriced too so the
+        // stored pricing snapshot stays empty and no fallback price applies.
         let mut unpriced = make_detail("trace-unpriced", "provider-alpha", 200, 10, 20);
         unpriced.summary.upstream_model_id = Some("unpriced-test-model-9".to_string());
+        unpriced.summary.requested_model = Some("unpriced-requested-model-9".to_string());
         record_request_summary(&db, &settings, &unpriced).expect("record unpriced");
 
         // Rollup-only usage must be covered too: the merged path rebuilds the
@@ -7910,4 +8752,694 @@ mod tests {
             "session-only rollups must stay hidden when sessions are disabled"
         );
     }
+
+    fn plugin_provider_row_with_models(
+        id: &str,
+        name: &str,
+        models: &[(&str, &str, &str)],
+    ) -> PluginProviderRow {
+        PluginProviderRow {
+            id: id.to_string(),
+            name: name.to_string(),
+            models: models
+                .iter()
+                .map(|(model_id, api_id, model_name)| {
+                    crate::plugins::gateway_bridge::PluginModelInfo {
+                        id: (*model_id).to_string(),
+                        api_id: (*api_id).to_string(),
+                        name: (*model_name).to_string(),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn put_custom_channel_with_models(
+        db: &SqliteDbState,
+        channel_id: &str,
+        name: &str,
+        models: &[(&str, &str, &str)],
+    ) {
+        let now = Utc::now().to_rfc3339();
+        let models = models
+            .iter()
+            .map(|(id, api_id, model_name)| {
+                json!({
+                    "id": id,
+                    "apiId": api_id,
+                    "name": model_name,
+                })
+            })
+            .collect::<Vec<_>>();
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::PluginEntity(crate::db::schema::PluginEntityKind::CustomChannel),
+                channel_id,
+                &json!({
+                    "id": channel_id,
+                    "name": name,
+                    "protocol": "openai-chat",
+                    "baseUrl": "https://relay.example.test/v1",
+                    "apiKey": "sk-test-placeholder",
+                    "enabled": true,
+                    "models": models,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }),
+            )
+            .map(|_| ())
+        })
+        .expect("insert custom channel");
+    }
+
+    fn delete_plugin_entity(
+        db: &SqliteDbState,
+        kind: crate::db::schema::PluginEntityKind,
+        id: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM plugin_entity WHERE kind = ?1 AND id = ?2",
+                params![kind.as_str(), id],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("delete plugin entity");
+    }
+
+    fn put_model_route(db: &SqliteDbState, id: &str, model_id: &str, display_name: &str) {
+        let now = Utc::now().to_rfc3339();
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                DbTable::PluginEntity(crate::db::schema::PluginEntityKind::ModelRoute),
+                id,
+                &json!({
+                    "id": id,
+                    "modelId": model_id,
+                    "displayName": display_name,
+                    "enabled": true,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }),
+            )
+            .map(|_| ())
+        })
+        .expect("insert model route");
+    }
+
+    #[test]
+    fn display_names_resolve_live_catalog_then_snapshot_then_none() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        put_custom_channel_with_models(
+            &db,
+            "channel-live",
+            "Live Channel",
+            &[("public-model", "vendor-model", "Live Model Alias")],
+        );
+
+        let mut detail = make_detail("trace-live", "channel-live", 200, 10, 20);
+        detail.summary.provider_name = Some("Snapshot Provider Name".to_string());
+        detail.summary.requested_model = Some("public-model".to_string());
+        detail.summary.upstream_model_id = Some("vendor-model".to_string());
+        detail.summary.upstream_model_name = Some("Snapshot Model Alias".to_string());
+        record_request_summary(&db, &settings, &detail).expect("record live alias row");
+
+        let stored = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT upstream_model_name, provider_name
+                     FROM proxy_request_logs
+                     WHERE request_id = 'trace-live'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .map_err(|error| error.to_string())
+            })
+            .expect("stored display columns");
+        assert_eq!(stored.0.as_deref(), Some("Snapshot Model Alias"));
+        assert_eq!(stored.1.as_deref(), Some("Snapshot Provider Name"));
+
+        let logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .expect("live catalog wins over snapshot");
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.trace_id == "trace-live")
+            .expect("live row");
+        assert_eq!(item.provider_name.as_deref(), Some("Live Channel"));
+        assert_eq!(item.upstream_model_name.as_deref(), Some("Live Model Alias"));
+        assert_eq!(item.upstream_model_id, "vendor-model");
+
+        // Directory drops the model: the stored upstream alias is the fallback.
+        put_custom_channel_with_models(&db, "channel-live", "Live Channel", &[]);
+        let logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .expect("snapshot fallback without model alias");
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.trace_id == "trace-live")
+            .expect("live row");
+        assert_eq!(item.provider_name.as_deref(), Some("Live Channel"));
+        assert_eq!(
+            item.upstream_model_name.as_deref(),
+            Some("Snapshot Model Alias")
+        );
+
+        // Directory drops the channel: both names fall back to the snapshot.
+        delete_plugin_entity(
+            &db,
+            crate::db::schema::PluginEntityKind::CustomChannel,
+            "channel-live",
+        );
+        let logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .expect("snapshot fallback without channel");
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.trace_id == "trace-live")
+            .expect("live row");
+        assert_eq!(item.provider_name.as_deref(), Some("Snapshot Provider Name"));
+        assert_eq!(
+            item.upstream_model_name.as_deref(),
+            Some("Snapshot Model Alias")
+        );
+
+        // Legacy rows without a snapshot still recover names from the directory.
+        let mut legacy = make_detail("trace-legacy", "channel-live", 200, 10, 20);
+        legacy.summary.provider_name = None;
+        legacy.summary.requested_model = Some("public-model".to_string());
+        legacy.summary.upstream_model_id = Some("vendor-model".to_string());
+        legacy.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &legacy).expect("record legacy row");
+        put_custom_channel_with_models(
+            &db,
+            "channel-live",
+            "Live Channel",
+            &[("public-model", "vendor-model", "Live Model Alias")],
+        );
+        let logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .expect("legacy row resolves from directory");
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.trace_id == "trace-legacy")
+            .expect("legacy row");
+        assert_eq!(item.provider_name.as_deref(), Some("Live Channel"));
+        assert_eq!(item.upstream_model_name.as_deref(), Some("Live Model Alias"));
+
+        // Names identical to their raw ids are treated as missing.
+        let mut raw = make_detail("trace-raw", "native-provider", 200, 10, 20);
+        raw.summary.provider_name = Some("native-provider".to_string());
+        raw.summary.requested_model = Some("raw-model".to_string());
+        raw.summary.upstream_model_id = Some("raw-model".to_string());
+        raw.summary.upstream_model_name = Some("raw-model".to_string());
+        record_request_summary(&db, &settings, &raw).expect("record raw row");
+        let logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .expect("raw row");
+        let item = logs
+            .data
+            .iter()
+            .find(|item| item.trace_id == "trace-raw")
+            .expect("raw row");
+        assert_eq!(item.provider_name, None);
+        assert_eq!(item.upstream_model_name, None);
+    }
+
+    #[test]
+    fn request_logs_search_matches_aliases_route_names_and_provider_rows() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        put_custom_channel_with_models(
+            &db,
+            "channel-alias",
+            "Alias Channel",
+            &[("public-alias-model", "vendor-alias-model", "Friendly Alias Name")],
+        );
+        put_model_route(&db, "route-friendly", "routed-model-id", "Routed Friendly Name");
+
+        let mut channel_detail = make_detail("trace-channel-alias", "channel-alias", 200, 1, 2);
+        channel_detail.summary.provider_name = None;
+        channel_detail.summary.requested_model = Some("public-alias-model".to_string());
+        channel_detail.summary.upstream_model_id = Some("vendor-alias-model".to_string());
+        channel_detail.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &channel_detail).expect("record channel alias");
+
+        let mut routed_detail = make_detail("trace-routed", "provider-beta", 200, 1, 2);
+        routed_detail.summary.requested_model = Some("routed-model-id".to_string());
+        routed_detail.summary.upstream_model_id = Some("some-upstream".to_string());
+        routed_detail.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &routed_detail).expect("record routed");
+
+        let mut snapshot_detail = make_detail("trace-snapshot-alias", "provider-gamma", 200, 1, 2);
+        snapshot_detail.summary.requested_model = Some("other-requested".to_string());
+        snapshot_detail.summary.upstream_model_id = Some("other-upstream".to_string());
+        snapshot_detail.summary.upstream_model_name = Some("Stored Alias Only".to_string());
+        record_request_summary(&db, &settings, &snapshot_detail).expect("record snapshot alias");
+
+        let mut provider_detail = make_detail("trace-provider-snapshot", "native-gamma", 200, 1, 2);
+        provider_detail.summary.provider_name = Some("Stored Provider Filter Name".to_string());
+        record_request_summary(&db, &settings, &provider_detail)
+            .expect("record provider snapshot");
+
+        let mut plugin_detail = make_detail("trace-plugin-row", "plugin-row-id", 200, 1, 2);
+        plugin_detail.summary.provider_name = None;
+        record_request_summary(&db, &settings, &plugin_detail).expect("record plugin row detail");
+        let plugin_rows =
+            vec![plugin_provider_row_with_models("plugin-row-id", "Plugin Row Channel", &[])];
+
+        let by_alias = request_logs_with_plugin_rows(
+            &db,
+            &GatewayRequestLogFilters {
+                model: Some("Friendly Alias".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+            true,
+            &plugin_rows,
+        )
+        .expect("filter by channel model alias");
+        assert_eq!(by_alias.data.len(), 1);
+        assert_eq!(by_alias.data[0].trace_id, "trace-channel-alias");
+
+        let by_route = request_logs_with_plugin_rows(
+            &db,
+            &GatewayRequestLogFilters {
+                model: Some("routed friendly".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+            true,
+            &plugin_rows,
+        )
+        .expect("filter by model route display name");
+        assert_eq!(by_route.data.len(), 1);
+        assert_eq!(by_route.data[0].trace_id, "trace-routed");
+
+        let by_snapshot = request_logs_with_plugin_rows(
+            &db,
+            &GatewayRequestLogFilters {
+                model: Some("Stored Alias Only".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+            true,
+            &plugin_rows,
+        )
+        .expect("filter by stored upstream alias");
+        assert_eq!(by_snapshot.data.len(), 1);
+        assert_eq!(by_snapshot.data[0].trace_id, "trace-snapshot-alias");
+
+        let by_provider_snapshot = request_logs_with_plugin_rows(
+            &db,
+            &GatewayRequestLogFilters {
+                provider_name: Some("stored provider filter".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+            true,
+            &plugin_rows,
+        )
+        .expect("filter by stored provider name");
+        assert_eq!(by_provider_snapshot.data.len(), 1);
+        assert_eq!(
+            by_provider_snapshot.data[0].trace_id,
+            "trace-provider-snapshot"
+        );
+
+        let by_plugin_row = request_logs_with_plugin_rows(
+            &db,
+            &GatewayRequestLogFilters {
+                provider_name: Some("plugin row".to_string()),
+                ..Default::default()
+            },
+            0,
+            10,
+            true,
+            &plugin_rows,
+        )
+        .expect("filter by plugin provider row name");
+        assert_eq!(by_plugin_row.data.len(), 1);
+        assert_eq!(by_plugin_row.data[0].trace_id, "trace-plugin-row");
+        assert_eq!(
+            by_plugin_row.data[0].provider_name.as_deref(),
+            Some("Plugin Row Channel")
+        );
+    }
+
+    #[test]
+    fn model_stats_requested_merges_channels_and_rollups_into_breakdown() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        put_custom_channel_with_models(
+            &db,
+            "channel-one",
+            "Channel One",
+            &[("public-requested-model", "vendor-one", "Vendor One Name")],
+        );
+        put_custom_channel_with_models(
+            &db,
+            "channel-two",
+            "Channel Two",
+            &[("public-requested-model", "vendor-two", "Vendor Two Name")],
+        );
+
+        let mut detail_one = make_detail("trace-req-detail-one", "channel-one", 200, 10, 20);
+        detail_one.summary.provider_name = None;
+        detail_one.summary.requested_model = Some("public-requested-model".to_string());
+        detail_one.summary.upstream_model_id = Some("vendor-one".to_string());
+        detail_one.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &detail_one).expect("record detail one");
+
+        let mut detail_two = make_detail("trace-req-detail-two", "channel-two", 200, 5, 10);
+        detail_two.summary.provider_name = None;
+        detail_two.summary.requested_model = Some("public-requested-model".to_string());
+        detail_two.summary.upstream_model_id = Some("vendor-two".to_string());
+        detail_two.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &detail_two).expect("record detail two");
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_model, request_count, success_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, avg_latency_ms, latency_sample_count
+                ) VALUES (
+                    '2026-05-18', 'claude', 'channel-two', 'vendor-two', 'public-requested-model',
+                    2, 2, 100, 50, 0, 0, '0.100000', 200, 2
+                )",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert requested rollup");
+
+        put_model_route(&db, "route-friendly", "routed-req-model", "Friendly Routed Model");
+        let mut routed_detail = make_detail("trace-routed-req", "channel-one", 200, 1, 2);
+        routed_detail.summary.provider_name = None;
+        routed_detail.summary.requested_model = Some("routed-req-model".to_string());
+        routed_detail.summary.upstream_model_id = Some("vendor-one".to_string());
+        routed_detail.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &routed_detail).expect("record routed detail");
+
+        let mut single_upstream =
+            make_detail("trace-single-upstream", "channel-one", 200, 1, 2);
+        single_upstream.summary.provider_name = None;
+        single_upstream.summary.requested_model = Some("single-alias-req".to_string());
+        single_upstream.summary.upstream_model_id = Some("vendor-one".to_string());
+        single_upstream.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &single_upstream)
+            .expect("record single upstream detail");
+
+        let rows = model_stats_with_options(
+            &db,
+            None,
+            None,
+            None,
+            true,
+            GatewayModelStatsGroupBy::Requested,
+            &[],
+        )
+        .expect("requested model stats");
+        let by_requested = rows
+            .iter()
+            .map(|row| (row.model.as_str(), row))
+            .collect::<BTreeMap<_, _>>();
+
+        let group = by_requested
+            .get("public-requested-model")
+            .unwrap_or_else(|| panic!("requested group missing; got {:?}", by_requested.keys()));
+        assert_eq!(group.request_count, 4);
+        assert_eq!(group.total_tokens, 30 + 15 + 150);
+        assert_eq!(group.model_display_name, None);
+        assert_eq!(group.upstream_breakdown.len(), 2);
+        assert_eq!(group.upstream_breakdown[0].provider_id, "channel-two");
+        assert_eq!(group.upstream_breakdown[0].provider_name.as_deref(), Some("Channel Two"));
+        assert_eq!(group.upstream_breakdown[0].upstream_model_id, "vendor-two");
+        assert_eq!(
+            group.upstream_breakdown[0].upstream_model_name.as_deref(),
+            Some("Vendor Two Name")
+        );
+        assert_eq!(group.upstream_breakdown[0].request_count, 3);
+        assert_eq!(group.upstream_breakdown[0].total_tokens, 15 + 150);
+        assert_eq!(group.upstream_breakdown[0].total_cost_usd, "0.100000");
+        assert_eq!(group.upstream_breakdown[1].provider_id, "channel-one");
+        assert_eq!(group.upstream_breakdown[1].provider_name.as_deref(), Some("Channel One"));
+        assert_eq!(group.upstream_breakdown[1].upstream_model_id, "vendor-one");
+        assert_eq!(
+            group.upstream_breakdown[1].upstream_model_name.as_deref(),
+            Some("Vendor One Name")
+        );
+        assert_eq!(group.upstream_breakdown[1].request_count, 1);
+        assert_eq!(group.upstream_breakdown[1].total_tokens, 30);
+
+        let routed = by_requested
+            .get("routed-req-model")
+            .unwrap_or_else(|| panic!("routed group missing; got {:?}", by_requested.keys()));
+        assert_eq!(
+            routed.model_display_name.as_deref(),
+            Some("Friendly Routed Model")
+        );
+        assert_eq!(routed.upstream_breakdown.len(), 1);
+        assert_eq!(
+            routed.upstream_breakdown[0].upstream_model_name.as_deref(),
+            Some("Vendor One Name")
+        );
+
+        let single = by_requested
+            .get("single-alias-req")
+            .unwrap_or_else(|| panic!("single group missing; got {:?}", by_requested.keys()));
+        assert_eq!(single.model_display_name.as_deref(), Some("Vendor One Name"));
+    }
+
+    #[test]
+    fn model_stats_upstream_reports_display_name_and_pricing_fallback() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        insert_model_pricing(&db, "public-model-x", "2", "8");
+
+        let mut detail = make_detail("trace-upstream-x", "plugin-channel-x", 200, 100, 50);
+        detail.summary.provider_name = None;
+        detail.summary.requested_model = Some("public-model-x".to_string());
+        detail.summary.upstream_model_id = Some("vendor-x".to_string());
+        detail.summary.upstream_model_name = Some("Snapshot Vendor Name".to_string());
+        record_request_summary(&db, &settings, &detail).expect("record upstream alias detail");
+
+        let plugin_rows = vec![plugin_provider_row_with_models(
+            "plugin-channel-x",
+            "Plugin Channel Display",
+            &[("public-model-x", "vendor-x", "Vendor X Friendly Name")],
+        )];
+
+        let rows = model_stats_with_options(
+            &db,
+            None,
+            None,
+            None,
+            true,
+            GatewayModelStatsGroupBy::Upstream,
+            &plugin_rows,
+        )
+        .expect("upstream model stats");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.model, "vendor-x");
+        assert_eq!(row.model_display_name.as_deref(), Some("Vendor X Friendly Name"));
+        assert!(row.has_pricing);
+        let pricing = row.pricing.as_ref().expect("pricing fallback DTO");
+        assert_eq!(pricing.input_cost_per_million, "2");
+        assert_eq!(pricing.output_cost_per_million, "8");
+
+        let snapshot_rows = model_stats_with_options(
+            &db,
+            None,
+            None,
+            None,
+            true,
+            GatewayModelStatsGroupBy::Upstream,
+            &[],
+        )
+        .expect("upstream stats snapshot fallback");
+        assert_eq!(snapshot_rows.len(), 1);
+        assert_eq!(
+            snapshot_rows[0].model_display_name.as_deref(),
+            Some("Snapshot Vendor Name")
+        );
+        assert!(snapshot_rows[0].has_pricing);
+    }
+
+    #[test]
+    fn provider_stats_resolves_plugin_channel_and_snapshot_fallback() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        let mut detail = make_detail("trace-plugin-provider", "plugin-alpha", 200, 10, 20);
+        detail.summary.provider_name = Some("Plugin Snapshot Name".to_string());
+        record_request_summary(&db, &settings, &detail).expect("record plugin provider detail");
+
+        let plugin_rows = vec![plugin_provider_row_with_models(
+            "plugin-alpha",
+            "Plugin Live Name",
+            &[],
+        )];
+        let live = provider_stats_with_plugin_rows(&db, None, None, None, true, &plugin_rows)
+            .expect("provider stats with plugin rows");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].provider_name.as_deref(), Some("Plugin Live Name"));
+
+        let fallback = provider_stats(&db, None, None, None, true)
+            .expect("provider stats without plugin rows");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(
+            fallback[0].provider_name.as_deref(),
+            Some("Plugin Snapshot Name")
+        );
+    }
+
+    #[test]
+    fn detail_summary_and_overlay_resolve_live_aliases_and_snapshots() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        put_custom_channel_with_models(
+            &db,
+            "channel-hist",
+            "History Channel",
+            &[("hist-public", "hist-vendor", "History Model Alias")],
+        );
+
+        let mut detail = make_detail("trace-hist", "channel-hist", 200, 10, 20);
+        detail.summary.provider_name = None;
+        detail.summary.requested_model = Some("hist-public".to_string());
+        detail.summary.upstream_model_id = Some("hist-vendor".to_string());
+        detail.summary.upstream_model_name = None;
+        record_request_summary(&db, &settings, &detail).expect("record historical detail");
+
+        let fallback = request_log_detail_from_summary(&db, "trace-hist")
+            .expect("summary detail")
+            .expect("detail exists");
+        assert_eq!(
+            fallback.summary.provider_name.as_deref(),
+            Some("History Channel")
+        );
+        assert_eq!(
+            fallback.summary.upstream_model_name.as_deref(),
+            Some("History Model Alias")
+        );
+
+        let mut native = make_detail("trace-snap", "native-snap", 200, 10, 20);
+        native.summary.provider_name = Some("Native Snapshot Provider".to_string());
+        native.summary.requested_model = Some("snap-requested".to_string());
+        native.summary.upstream_model_id = Some("snap-upstream".to_string());
+        native.summary.upstream_model_name = Some("Snap Upstream Alias".to_string());
+        record_request_summary(&db, &settings, &native).expect("record snapshot detail");
+        let snapshot_detail = request_log_detail_from_summary(&db, "trace-snap")
+            .expect("snapshot detail")
+            .expect("snapshot exists");
+        assert_eq!(
+            snapshot_detail.summary.provider_name.as_deref(),
+            Some("Native Snapshot Provider")
+        );
+        assert_eq!(
+            snapshot_detail.summary.upstream_model_name.as_deref(),
+            Some("Snap Upstream Alias")
+        );
+
+        let now = Utc::now();
+        let mut historical = make_detail("unused", "channel-hist", 200, 10, 20);
+        historical.summary.trace_id = "trace-hist".to_string();
+        historical.summary.provider_name = Some("Old JSONL Name".to_string());
+        historical.summary.requested_model = Some("hist-public".to_string());
+        historical.summary.upstream_model_id = Some("hist-vendor".to_string());
+        historical.summary.upstream_model_name = None;
+        historical.provider_attempts.push(GatewayProviderAttempt {
+            provider_id: Some("channel-hist".to_string()),
+            provider_name: None,
+            upstream_model_id: Some("hist-vendor".to_string()),
+            upstream_model_name: None,
+            status_code: Some(200),
+            success: true,
+            error_category: None,
+            error_message: None,
+            attempt_count: 1,
+            total_attempt_count: 1,
+            started_at: Some(now),
+            duration_ms: Some(12),
+            retry_wait_ms: None,
+            sticky_hit: None,
+        });
+        overlay_request_log_display_names(&db, "trace-hist", &mut historical, &[])
+            .expect("overlay historical detail");
+        assert_eq!(
+            historical.summary.provider_name.as_deref(),
+            Some("History Channel")
+        );
+        assert_eq!(
+            historical.summary.upstream_model_name.as_deref(),
+            Some("History Model Alias")
+        );
+        assert_eq!(
+            historical.provider_attempts[0].provider_name.as_deref(),
+            Some("History Channel")
+        );
+        assert_eq!(
+            historical.provider_attempts[0].upstream_model_name.as_deref(),
+            Some("History Model Alias")
+        );
+
+        let mut native_history = make_detail("unused-snap", "native-snap", 200, 10, 20);
+        native_history.summary.trace_id = "trace-snap".to_string();
+        native_history.summary.provider_name = None;
+        native_history.summary.requested_model = Some("snap-requested".to_string());
+        native_history.summary.upstream_model_id = Some("snap-upstream".to_string());
+        native_history.summary.upstream_model_name = None;
+        native_history.provider_attempts.push(GatewayProviderAttempt {
+            provider_id: Some("native-snap".to_string()),
+            provider_name: None,
+            upstream_model_id: Some("snap-upstream".to_string()),
+            upstream_model_name: None,
+            status_code: Some(200),
+            success: true,
+            error_category: None,
+            error_message: None,
+            attempt_count: 1,
+            total_attempt_count: 1,
+            started_at: Some(now),
+            duration_ms: Some(12),
+            retry_wait_ms: None,
+            sticky_hit: None,
+        });
+        overlay_request_log_display_names(&db, "trace-snap", &mut native_history, &[])
+            .expect("overlay native snapshot detail");
+        assert_eq!(
+            native_history.summary.provider_name.as_deref(),
+            Some("Native Snapshot Provider")
+        );
+        assert_eq!(
+            native_history.summary.upstream_model_name.as_deref(),
+            Some("Snap Upstream Alias")
+        );
+        assert_eq!(
+            native_history.provider_attempts[0].provider_name.as_deref(),
+            Some("Native Snapshot Provider")
+        );
+        assert_eq!(
+            native_history.provider_attempts[0].upstream_model_name.as_deref(),
+            Some("Snap Upstream Alias")
+        );
+    }
+
 }

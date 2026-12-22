@@ -138,6 +138,15 @@
         "cacheRead": "Cache read",
         "approximateTokens": "≈ {{value}}",
         "modelUnavailable": "Model not recorded",
+        "modelGroupBy": {
+          "label": "Model grouping",
+          "requested": "Requested model",
+          "upstream": "Upstream model",
+          "requestedHint": "Grouped by the logical model the client requested, merged across channels; expand a row to see the upstream breakdown.",
+          "upstreamHint": "Grouped by the upstream model actually forwarded; different upstreams of one requested model appear as separate rows."
+        },
+        "modelUpstreamCount": "{{count}} upstream models",
+        "upstreamBreakdownTitle": "Upstream breakdown",
         "unpricedModelsHint": "{{count}} model(s) in this range have no matching model price, so the amount only counts reported or priced usage. Missing pricing does not mean free.",
         "unpricedModelsAction": "Add model prices",
         "unpricedModelTag": "No price",
@@ -455,7 +464,9 @@
           "purpose": "Purpose",
           "auxRoute": "Auxiliary route",
           "auxRouteError": "Auxiliary route error",
-          "pricingTier": "Context billing tier"
+          "pricingTier": "Context billing tier",
+          "requestedModel": "Requested model",
+          "upstreamModel": "Upstream model"
         },
         "detailTabs": {
           "record": "Record",
@@ -655,6 +666,7 @@
         "attemptTiming": "Start {{start}} · took {{duration}}",
         "attemptTimingWithWait": "Start {{start}} · took {{duration}} · waited {{wait}}",
         "attemptStickyHit": "Session sticky",
+        "attemptModel": "Upstream model {{model}}",
         "livePhase": {
           "connecting": "Connecting",
           "waiting": "Waiting",

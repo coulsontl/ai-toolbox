@@ -138,6 +138,15 @@
         "cacheRead": "缓存命中",
         "approximateTokens": "≈ {{value}}",
         "modelUnavailable": "未记录模型",
+        "modelGroupBy": {
+          "label": "模型聚合方式",
+          "requested": "请求模型",
+          "upstream": "上游模型",
+          "requestedHint": "按客户端请求的逻辑模型汇总，跨渠道自动合并；展开行可查看上游分布。",
+          "upstreamHint": "按实际转发的上游模型分别统计，同一请求模型的不同上游会分行展示。"
+        },
+        "modelUpstreamCount": "{{count}} 个上游模型",
+        "upstreamBreakdownTitle": "上游分布",
         "unpricedModelsHint": "本区间有 {{count}} 个模型未匹配到模型价格，金额只累计已报告或已定价的用量；缺少定价不代表免费。",
         "unpricedModelsAction": "补充模型价格",
         "unpricedModelTag": "未定价",
@@ -455,7 +464,9 @@
           "purpose": "用途",
           "auxRoute": "辅助路由",
           "auxRouteError": "辅助路由错误",
-          "pricingTier": "上下文计费档位"
+          "pricingTier": "上下文计费档位",
+          "requestedModel": "请求模型",
+          "upstreamModel": "上游模型"
         },
         "detailTabs": {
           "record": "请求记录",
@@ -655,6 +666,7 @@
         "attemptTiming": "开始 {{start}} · 耗时 {{duration}}",
         "attemptTimingWithWait": "开始 {{start}} · 耗时 {{duration}} · 等待 {{wait}}",
         "attemptStickyHit": "会话粘性",
+        "attemptModel": "上游模型 {{model}}",
         "livePhase": {
           "connecting": "连接中",
           "waiting": "等待响应",

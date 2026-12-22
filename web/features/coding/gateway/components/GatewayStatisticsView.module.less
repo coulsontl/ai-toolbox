@@ -544,6 +544,188 @@
   }
 }
 
+/* Client (CLI) secondary line, shared by provider and model tables. The
+   Terminal icon keeps the client distinct from the channel shown on the main
+   line. */
+.modelSubline {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+
+  /* The CLI label must stay readable when a long raw model id or upstream
+     route shares the line; the model text ellipsizes instead. The standalone
+     provider-column `.clientMeta` keeps its full width and own overflow. */
+  > .clientMeta {
+    flex: 0 0 auto;
+    max-width: 55%;
+  }
+}
+
+.clientMeta {
+  display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 4px;
+
+  svg {
+    flex: 0 0 auto;
+    color: var(--color-text-tertiary);
+  }
+
+  span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.modelRawId {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelUpstreamMeta {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Compact grouping switch directly above the model table; deliberately not a
+   nested card, just a divider-separated row matching the table padding. */
+.modelGroupToolbar {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.modelGroupHint {
+  min-width: 0;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Expanded requested-model row: per-channel / per-upstream split above the
+   billing details. Wraps naturally on narrow widths. */
+.upstreamBreakdown {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 4px;
+  padding: 2px 4px 8px;
+  border-bottom: 1px dashed var(--color-border);
+}
+
+.upstreamBreakdownTitle {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.upstreamBreakdownRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.upstreamBreakdownModel {
+  display: inline-flex;
+  min-width: 0;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.upstreamBreakdownProvider {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upstreamBreakdownSeparator {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+}
+
+.upstreamBreakdownAlias {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upstreamBreakdownRawId {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upstreamBreakdownMetrics {
+  display: inline-flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.upstreamBreakdownMetric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  color: var(--color-text-secondary);
+}
+
+.upstreamBreakdownMetricLabel {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
 .spin {
   animation: gatewayStatisticsSpin 0.78s linear infinite;
 }

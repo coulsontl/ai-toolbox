@@ -53,3 +53,28 @@ test('statistics view silently refreshes plugin contributions on plugin events',
     /for \(const dispose of unlisteners\) \{\s*dispose\(\);\s*\}/,
   );
 });
+
+test('statistics view defaults model grouping to requested and refreshes only model stats on toggle', () => {
+  assert.match(statisticsSource, /useState<GatewayModelStatsGroupBy>\('requested'\)/);
+  assert.match(
+    statisticsSource,
+    /getProxyGatewayModelStats\(\s*resolvedRange\.startDate,\s*resolvedRange\.endDate,\s*effectiveCliKey,\s*groupBy,\s*\)/,
+  );
+  assert.match(
+    statisticsSource,
+    /getProxyGatewayModelStats\(\s*resolvedRange\.startDate,\s*resolvedRange\.endDate,\s*effectiveCliKey,\s*modelGroupByRef\.current,\s*\)/,
+  );
+  assert.match(statisticsSource, /value=\{modelGroupBy\}/);
+  assert.match(
+    statisticsSource,
+    /modelGroupByRef\.current = nextGroupBy;\s*setModelGroupBy\(nextGroupBy\);\s*if \(rangeRestored && layoutLoaded\) \{\s*void loadModelStats\(nextGroupBy\);/,
+  );
+  const expandedRow = sliceBetween(
+    statisticsSource,
+    'expandedRowRender: (record) => {',
+    '        </>\n      ) : (',
+  );
+  assert.match(expandedRow, /modelGroupBy === 'requested'/);
+  assert.match(expandedRow, /record\.upstream_breakdown/);
+  assert.match(expandedRow, /upstreamBreakdownTitle/);
+});

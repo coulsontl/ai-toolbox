@@ -14,7 +14,8 @@ use super::types::{
     DataSourceBreakdownInput, DataSourceBreakdownItem, GatewayAggregateBareModel,
     GatewayAggregateConfig, GatewayCliKey, GatewayCliTakeoverStatus,
     GatewayConnectivityTestRequest, GatewayConnectivityTestResponse, GatewayDynamicUsageTool,
-    GatewayModelHealthItem, GatewayModelStats, GatewayPaginatedRequestLogs, GatewayProjectStats,
+    GatewayModelHealthItem, GatewayModelStats, GatewayModelStatsGroupBy,
+    GatewayPaginatedRequestLogs, GatewayProjectStats,
     GatewayProviderStats, GatewayProxyMode, GatewayRequestLogDetail, GatewayRequestLogFilters,
     GatewaySessionDedupeDiagnosticInput, GatewaySessionDedupeReportDto,
     GatewaySessionUsageImportInput, GatewaySessionUsageImportResult, GatewaySubagentCatalog,
@@ -937,8 +938,17 @@ pub async fn proxy_gateway_stop_preflight(
     Ok(cli_proxy::stop_preflight(db_state.db(), &paths, &status).await)
 }
 
+fn gateway_cached_provider_rows(
+    app: &crate::host::AppHandle,
+) -> Vec<crate::plugins::gateway_bridge::PluginProviderRow> {
+    app.try_state::<crate::plugins::PluginManagerState>()
+        .map(|manager| manager.inner().gateway().cached_provider_rows())
+        .unwrap_or_default()
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_request_logs(
+    app: crate::host::AppHandle,
     db_state: crate::host::State<'_, SqliteDbState>,
     filters: Option<GatewayRequestLogFilters>,
     page: Option<u32>,
@@ -948,12 +958,14 @@ pub fn proxy_gateway_request_logs(
     let page_size = page_size
         .or_else(|| input.and_then(|input| input.limit.map(|limit| limit as u32)))
         .unwrap_or(20);
-    usage_stats::request_logs(
+    let plugin_rows = gateway_cached_provider_rows(&app);
+    usage_stats::request_logs_with_plugin_rows(
         &db_state,
         &filters.unwrap_or_default(),
         page.unwrap_or(0),
         page_size,
         session_usage_enabled(&db_state)?,
+        &plugin_rows,
     )
 }
 
@@ -964,12 +976,13 @@ pub async fn proxy_gateway_request_log_detail(
     trace_id: String,
 ) -> Result<Option<GatewayRequestLogDetail>, String> {
     let db = db_state.inner().clone();
+    let plugin_rows = gateway_cached_provider_rows(&app);
     // `app.path()` must run on the command thread; the file IO below is
     // offloaded to a blocking task so a huge residual JSONL scan can no longer
     // freeze the webview (issue #324).
     let paths = proxy_gateway_paths(&app)?;
     crate::host::async_runtime::spawn_blocking(move || {
-        load_request_log_detail(&paths, &db, &trace_id).map(|opt| {
+        load_request_log_detail(&paths, &db, &trace_id, &plugin_rows).map(|opt| {
             opt.map(truncate_bodies_for_display)
                 .map(sanitize_request_log_detail_for_display)
         })
@@ -986,9 +999,10 @@ pub async fn proxy_gateway_export_request_log_detail(
     export_path: String,
 ) -> Result<(), String> {
     let db = db_state.inner().clone();
+    let plugin_rows = gateway_cached_provider_rows(&app);
     let paths = proxy_gateway_paths(&app)?;
     crate::host::async_runtime::spawn_blocking(move || {
-        let detail = load_request_log_detail(&paths, &db, &trace_id)?
+        let detail = load_request_log_detail(&paths, &db, &trace_id, &plugin_rows)?
             .ok_or_else(|| "Gateway request detail not found".to_string())?;
         let export_json = build_request_log_detail_export(&detail);
         write_export_json(Path::new(&export_path), &export_json)
@@ -1001,6 +1015,7 @@ fn load_request_log_detail(
     paths: &ProxyGatewayPaths,
     db_state: &SqliteDbState,
     trace_id: &str,
+    plugin_rows: &[crate::plugins::gateway_bridge::PluginProviderRow],
 ) -> Result<Option<GatewayRequestLogDetail>, String> {
     if let Some((detail_file, detail_offset)) =
         usage_stats::request_log_location(db_state, trace_id)?
@@ -1009,15 +1024,30 @@ fn load_request_log_detail(
             request_log::get_request_log_detail_at(paths, &detail_file, detail_offset, trace_id)?
         {
             overlay_request_log_pricing_metadata(db_state, trace_id, &mut detail);
+            overlay_request_log_display_names(db_state, trace_id, &mut detail, plugin_rows);
             return Ok(Some(sanitize_request_log_detail_for_display(detail)));
         }
     }
     if let Some(mut detail) = request_log::get_request_log_detail(paths, trace_id)? {
         overlay_request_log_pricing_metadata(db_state, trace_id, &mut detail);
+        overlay_request_log_display_names(db_state, trace_id, &mut detail, plugin_rows);
         return Ok(Some(sanitize_request_log_detail_for_display(detail)));
     }
-    usage_stats::request_log_detail_from_summary(db_state, trace_id)
+    usage_stats::request_log_detail_from_summary_with_plugin_rows(db_state, trace_id, plugin_rows)
         .map(|detail| detail.map(sanitize_request_log_detail_for_display))
+}
+
+fn overlay_request_log_display_names(
+    db_state: &SqliteDbState,
+    trace_id: &str,
+    detail: &mut GatewayRequestLogDetail,
+    plugin_rows: &[crate::plugins::gateway_bridge::PluginProviderRow],
+) {
+    if let Err(error) =
+        usage_stats::overlay_request_log_display_names(db_state, trace_id, detail, plugin_rows)
+    {
+        log::warn!("Failed to resolve gateway request display names for {trace_id}: {error}");
+    }
 }
 
 /// Older JSONL details were written before pricing metadata was attached;
@@ -1131,6 +1161,7 @@ fn build_request_log_detail_export(detail: &GatewayRequestLogDetail) -> Value {
         "routing": {
             "requested_model": requested_model,
             "upstream_model_id": upstream_model,
+            "upstream_model_name": summary.upstream_model_name.as_deref(),
             "upstream_url": summary
                 .upstream_url
                 .as_deref()
@@ -1507,6 +1538,7 @@ mod tests {
                 pricing_tier: None,
                 requested_model: Some("unknown".to_string()),
                 upstream_model_id: Some("unknown".to_string()),
+                upstream_model_name: None,
                 reasoning_effort: None,
                 service_tier: None,
                 service_tier_multiplier: None,
@@ -1697,35 +1729,43 @@ pub fn proxy_gateway_usage_trends(
 
 #[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_provider_stats(
+    app: crate::host::AppHandle,
     db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
 ) -> Result<Vec<GatewayProviderStats>, String> {
     let include_session = session_usage_enabled(&db_state)?;
-    usage_stats::provider_stats(
+    let plugin_rows = gateway_cached_provider_rows(&app);
+    usage_stats::provider_stats_with_plugin_rows(
         &db_state,
         start_date,
         end_date,
         cli_key.as_ref(),
         include_session,
+        &plugin_rows,
     )
 }
 
 #[ai_toolbox_rpc_macros::command]
 pub fn proxy_gateway_model_stats(
+    app: crate::host::AppHandle,
     db_state: crate::host::State<'_, SqliteDbState>,
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<GatewayUsageToolFilter>,
+    group_by: Option<GatewayModelStatsGroupBy>,
 ) -> Result<Vec<GatewayModelStats>, String> {
     let include_session = session_usage_enabled(&db_state)?;
-    usage_stats::model_stats(
+    let plugin_rows = gateway_cached_provider_rows(&app);
+    usage_stats::model_stats_with_options(
         &db_state,
         start_date,
         end_date,
         cli_key.as_ref(),
         include_session,
+        group_by.unwrap_or_default(),
+        &plugin_rows,
     )
 }
 

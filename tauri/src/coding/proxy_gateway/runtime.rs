@@ -4418,6 +4418,7 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             ultrafast_cost_multiplier: None,
             requested_model: None,
             upstream_model_id: Some("model-a".to_string()),
+            upstream_model_name: None,
             aux_task: None,
             aux_route_source: None,
             auxiliary: None,

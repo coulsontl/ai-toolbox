@@ -147,6 +147,7 @@ pub async fn dispatch(
                 .get("onlyFailed")
                 .and_then(|value| value.parse::<bool>().ok());
             let logs = gateway_commands::proxy_gateway_request_logs(
+                context.app.clone(),
                 sqlite_state(context),
                 Some(filters),
                 Some(page),

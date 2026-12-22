@@ -336,6 +336,7 @@ fn record_gateway_observability_inner(
                 pricing_tier: None,
                 requested_model: response.requested_model.clone(),
                 upstream_model_id: response.upstream_model_id.clone(),
+                upstream_model_name: response.upstream_model_name.clone(),
                 reasoning_effort: final_upstream_reasoning_effort(response),
                 service_tier: billed_service_tier,
                 service_tier_multiplier,

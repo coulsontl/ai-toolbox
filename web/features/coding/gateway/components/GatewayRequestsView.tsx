@@ -59,6 +59,8 @@ import {
   gatewayWebSocketStatusKey,
   formatInteger,
   formatModelQualifiers,
+  formatModelRoute,
+  formatGatewayModelRouteTooltip,
   formatTps,
   compactionModeKey,
   nativeToolBadges,
@@ -66,6 +68,7 @@ import {
   formatUsd,
   GATEWAY_USAGE_RANGE_PRESETS,
   isGatewayRequestUsageApplicable,
+  isPlaceholderModel,
   joinClassNames,
   normalizeAttemptCounts,
   requestExportPrefix,
@@ -246,13 +249,14 @@ const providerDisplayMeta = (
   cliKey: GatewayUsageTool,
   appType: string | null | undefined,
   dynamicToolsByKey: ReadonlyMap<string, GatewayDynamicUsageTool> | null,
-  providerId?: string | null,
-) => {
-  const cliLabel = formatGatewayUsageToolLabel(t, language, cliKey, appType, dynamicToolsByKey);
-  if (!providerId || providerId === 'unknown' || providerId === 'session') {
-    return cliLabel;
+) => formatGatewayUsageToolLabel(t, language, cliKey, appType, dynamicToolsByKey);
+
+const providerDisplayTitle = (displayName: string, providerId?: string | null) => {
+  const id = providerId?.trim();
+  if (!id || id === 'session' || id === 'unknown' || id === displayName) {
+    return displayName;
   }
-  return `${cliLabel} · ${providerId}`;
+  return `${displayName} (${id})`;
 };
 
 const buildRequestDetailExportFileName = (detail: GatewayRequestLogDetail) => {
@@ -883,10 +887,29 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         const duration = attempt.duration_ms != null ? ` (${formatDuration(attempt.duration_ms)})` : '';
         return `${attempt.provider_name ?? attempt.provider_id ?? '-'}: ${attempt.status_code ?? '-'}${duration}`;
       }).join(' → ');
+      const detailProviderName = providerDisplayName(t, detail.provider_id, detail.provider_name);
       const requestDisplay = deriveGatewayRequestDisplay(detail);
       const requestDisplayTitle = detail.data_source === 'session' && !requestDisplay.modelApplicable
         ? t('gateway.page.requests.localSession')
         : requestDisplay.titleKey ? t(requestDisplay.titleKey) : requestDisplay.modelText;
+      const detailRequestedModel = detail.requested_model?.trim() ?? '';
+      const detailUpstreamModelId = detail.upstream_model_id?.trim() ?? '';
+      const detailUpstreamModelName = detail.upstream_model_name?.trim() ?? '';
+      const detailHasRequestedModel = !isPlaceholderModel(detailRequestedModel);
+      const detailHasUpstreamModel = !isPlaceholderModel(detailUpstreamModelId);
+      const detailHasDistinctUpstream = detailHasRequestedModel
+        && detailHasUpstreamModel
+        && detailRequestedModel !== detailUpstreamModelId;
+      const showModelRouteRows = requestDisplay.modelApplicable
+        && (detailHasDistinctUpstream || Boolean(detailUpstreamModelName));
+      const detailModelQualifierText = [
+        detail.reasoning_effort,
+        serviceTierLabel(detail.service_tier),
+        compactionModeLabel ? t(compactionModeLabel) : null,
+      ]
+        .map((value) => value?.trim())
+        .filter((value): value is string => Boolean(value))
+        .join(' · ');
       return (
         <div className={styles.detailGrid}>
           <span>{t('gateway.page.requests.fields.traceId')}</span>
@@ -898,7 +921,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           <span>{t('gateway.page.requests.fields.requestPath')}</span>
           <code>{requestLineText(detail, t('gateway.page.requests.requestPathUnavailable'))}</code>
           <span>{t('gateway.page.requests.fields.provider')}</span>
-          <strong>{providerDisplayName(t, detail.provider_id, detail.provider_name)}</strong>
+          <strong title={providerDisplayTitle(detailProviderName, detail.provider_id)}>{detailProviderName}</strong>
           {detail.data_source === 'session' && (
             <>
               <span>{t('gateway.page.requests.nativeUsage.provider')}</span>
@@ -936,16 +959,46 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
               )}
             </>
           )}
-          <span>{t('gateway.page.requests.fields.model')}</span>
-          <strong>{requestDisplay.modelApplicable
-            ? formatModelQualifiers(requestDisplay.modelText, [
-                detail.reasoning_effort,
-                serviceTierLabel(detail.service_tier),
-                compactionModeLabel ? t(compactionModeLabel) : null,
-              ])
-            : detail.data_source === 'session'
-              ? t('gateway.page.statistics.modelUnavailable')
-              : t('gateway.page.requests.notApplicable')}</strong>
+          {requestDisplay.modelApplicable && showModelRouteRows ? (
+            <>
+              <span>{t('gateway.page.requests.fields.requestedModel')}</span>
+              <strong>{detailHasRequestedModel ? detail.requested_model : '-'}</strong>
+              <span>{t('gateway.page.requests.fields.upstreamModel')}</span>
+              <strong className={styles.modelRouteDetail}>
+                <span className={styles.modelRouteDetailName}>
+                  {detailUpstreamModelName
+                    || (detailHasUpstreamModel ? detailUpstreamModelId : '-')}
+                </span>
+                {detailUpstreamModelName && detailHasUpstreamModel
+                  && detailUpstreamModelName !== detailUpstreamModelId ? (
+                    <code
+                      className={styles.modelRouteDetailRawId}
+                      title={detailUpstreamModelId}
+                    >
+                      {detailUpstreamModelId}
+                    </code>
+                  ) : null}
+                {detailModelQualifierText ? (
+                  <span className={styles.modelRouteDetailQualifiers}>
+                    ({detailModelQualifierText})
+                  </span>
+                ) : null}
+              </strong>
+            </>
+          ) : (
+            <>
+              <span>{t('gateway.page.requests.fields.model')}</span>
+              <strong>{requestDisplay.modelApplicable
+                ? formatModelQualifiers(requestDisplay.modelText, [
+                    detail.reasoning_effort,
+                    serviceTierLabel(detail.service_tier),
+                    compactionModeLabel ? t(compactionModeLabel) : null,
+                  ])
+                : detail.data_source === 'session'
+                  ? t('gateway.page.statistics.modelUnavailable')
+                  : t('gateway.page.requests.notApplicable')}</strong>
+            </>
+          )}
           {detail.pricing_tier ? (
             <>
               <span>{t('gateway.page.requests.fields.pricingTier')}</span>
@@ -1118,13 +1171,17 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                           })
                       : null;
                   const attemptErrorMessage = !attempt.success ? attempt.error_message : null;
+                  const attemptUpstreamModelId = attempt.upstream_model_id?.trim() ?? '';
+                  const attemptUpstreamModelName = attempt.upstream_model_name?.trim() ?? '';
+                  const attemptUpstreamModelLabel = attemptUpstreamModelName || attemptUpstreamModelId;
+                  const attemptProviderName = providerDisplayName(t, attempt.provider_id, attempt.provider_name);
                   return (
                     <div
                       key={`${attempt.provider_id ?? 'unknown'}-${index}`}
                       className={styles.attemptTimelineItem}
                     >
                       <div className={styles.attemptTimelineHeader}>
-                        <strong>{providerDisplayName(t, attempt.provider_id, attempt.provider_name)}</strong>
+                        <strong title={providerDisplayTitle(attemptProviderName, attempt.provider_id)}>{attemptProviderName}</strong>
                         {attempt.sticky_hit === true && (
                           <span className={styles.attemptStickyBadge}>
                             {t('gateway.page.requests.attemptStickyHit')}
@@ -1140,6 +1197,14 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                           error: attempt.error_category ?? '-',
                         })}
                       </small>
+                      {attemptUpstreamModelLabel ? (
+                        <small
+                          className={styles.attemptModel}
+                          title={attemptUpstreamModelId || undefined}
+                        >
+                          {t('gateway.page.requests.attemptModel', { model: attemptUpstreamModelLabel })}
+                        </small>
+                      ) : null}
                       {attemptTimingText && <small>{attemptTimingText}</small>}
                       {attemptErrorMessage?.trim() && (
                         <small className={styles.attemptErrorMessage} title={attemptErrorMessage}>
@@ -1376,14 +1441,18 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
       render: (_, row) => {
         if (row.kind === 'live') {
           const live = row.live;
+          const liveProvider = liveProviderLabel(live);
           return (
             <div className={styles.tableMainCell}>
-              <strong title={liveProviderLabel(live)}>{liveProviderLabel(live)}</strong>
-              <small>
-                {live.request_kind === 'websocket_warmup'
-                  ? `${t('gateway.page.requests.websocket.warmup')} · `
-                  : ''}
-                {liveCliLabel(live)}
+              <strong title={providerDisplayTitle(liveProvider, live.provider_id)}>{liveProvider}</strong>
+              <small className={styles.clientMeta}>
+                <Terminal size={11} aria-hidden="true" />
+                <span>
+                  {live.request_kind === 'websocket_warmup'
+                    ? `${t('gateway.page.requests.websocket.warmup')} · `
+                    : ''}
+                  {liveCliLabel(live)}
+                </span>
               </small>
             </div>
           );
@@ -1392,10 +1461,22 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         // `WS` and `回退 HTTP` are badges in the request column now. Keeping the
         // old `WS ·` prefix here made fallback rows read "WS · … 回退 HTTP",
         // claiming a transport those requests never obtained.
+        const providerName = providerDisplayName(
+          t,
+          record.provider_id,
+          record.provider_name,
+          record.usage_metadata?.native_provider,
+        );
         return (
           <div className={styles.tableMainCell}>
-            <strong title={providerDisplayName(t, record.provider_id, record.provider_name, record.usage_metadata?.native_provider)}>{providerDisplayName(t, record.provider_id, record.provider_name, record.usage_metadata?.native_provider)}</strong>
-            <small>{record.request_kind === 'websocket_warmup' ? `${t('gateway.page.requests.websocket.warmup')} · ` : ''}{providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey, record.provider_id)}</small>
+            <strong title={providerDisplayTitle(providerName, record.provider_id)}>{providerName}</strong>
+            <small className={styles.clientMeta}>
+              <Terminal size={11} aria-hidden="true" />
+              <span>
+                {record.request_kind === 'websocket_warmup' ? `${t('gateway.page.requests.websocket.warmup')} · ` : ''}
+                {providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey)}
+              </span>
+            </small>
           </div>
         );
       },
@@ -1408,13 +1489,30 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           const live = row.live;
           const liveModel = live.requested_model || live.upstream_model || null;
           const livePath = requestLineText(live, '');
-          const displayTitle = liveModel || livePath || t('gateway.page.requests.liveRouting');
+          const liveModelText = liveModel
+            ? formatModelRoute(
+                live.requested_model,
+                live.upstream_model,
+                liveModel,
+                live.upstream_model_name,
+              )
+            : null;
+          const displayTitle = liveModelText || livePath || t('gateway.page.requests.liveRouting');
           const tierLabel = serviceTierLabel(live.service_tier);
+          const liveRouteTitle = liveModel
+            ? formatGatewayModelRouteTooltip({
+                requestedModel: live.requested_model,
+                upstreamModelId: live.upstream_model,
+                upstreamModelName: live.upstream_model_name,
+                providerName: live.provider_name || live.provider_id || null,
+                qualifiers: [live.reasoning_effort, tierLabel],
+              })
+            : '';
           return (
             <div className={styles.tableMainCell}>
               <div
                 className={styles.modelTitle}
-                title={formatModelQualifiers(displayTitle, [live.reasoning_effort, tierLabel])}
+                title={liveRouteTitle || formatModelQualifiers(displayTitle, [live.reasoning_effort, tierLabel])}
               >
                 <strong>{displayTitle}</strong>
                 {liveModel && live.reasoning_effort ? (
@@ -1450,6 +1548,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                 ? formatContextTierThreshold(record.pricing_tier)
                 : null;
               const compactionLabelKey = compactionModeKey(record.compaction_mode);
+              const compactionLabel = compactionLabelKey ? t(compactionLabelKey) : null;
               const transportBadgeKey = gatewayTransportBadgeKey(record);
               const toolBadges = nativeToolBadges(record.native_tools_used);
               // The badges share one tooltip: the full list in the user's own
@@ -1459,9 +1558,31 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                     tools: toolBadges.labels.map((labelKey) => t(labelKey)).join(', '),
                   })
                 : undefined;
+              const requestTitle = requestDisplay.kind === 'model'
+                ? (formatGatewayModelRouteTooltip({
+                    requestedModel: record.requested_model,
+                    upstreamModelId: record.upstream_model_id,
+                    upstreamModelName: record.upstream_model_name,
+                    providerName: providerDisplayName(
+                      t,
+                      record.provider_id,
+                      record.provider_name,
+                      record.usage_metadata?.native_provider,
+                    ),
+                    qualifiers: [record.reasoning_effort, tierLabel, compactionLabel],
+                  }) || formatModelQualifiers(requestDisplayTitle, [
+                    record.reasoning_effort,
+                    tierLabel,
+                    compactionLabel,
+                  ]))
+                : formatModelQualifiers(requestDisplayTitle, [
+                    record.reasoning_effort,
+                    tierLabel,
+                    compactionLabel,
+                  ]);
               return (
                 <>
-                  <div className={styles.modelTitle} title={formatModelQualifiers(requestDisplayTitle, [record.reasoning_effort, tierLabel])}>
+                  <div className={styles.modelTitle} title={requestTitle}>
                     <strong>{requestDisplayTitle}</strong>
                     {requestDisplay.modelApplicable && record.reasoning_effort ? (
                       <span className={styles.modelEffort} title={t('gateway.page.requests.effortHint')}>

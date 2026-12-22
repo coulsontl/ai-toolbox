@@ -50,6 +50,7 @@ import {
   type GatewayUsageToolFilter,
   GATEWAY_USAGE_TOOLS,
   type GatewayModelStats,
+  type GatewayModelStatsGroupBy,
   type GatewayProjectStats,
   type GatewayProviderStats,
   type GatewayUsageSummary,
@@ -242,13 +243,14 @@ const providerDisplayMeta = (
   cliKey: GatewayUsageTool,
   appType: string | null | undefined,
   dynamicToolsByKey: ReadonlyMap<string, GatewayDynamicUsageTool> | null,
-  providerId: string,
-) => {
-  const cliLabel = formatGatewayUsageToolLabel(t, language, cliKey, appType, dynamicToolsByKey);
-  if (providerId === 'unknown' || providerId === 'session') {
-    return cliLabel;
+) => formatGatewayUsageToolLabel(t, language, cliKey, appType, dynamicToolsByKey);
+
+const providerDisplayTitle = (displayName: string, providerId?: string | null) => {
+  const id = providerId?.trim();
+  if (!id || id === 'session' || id === 'unknown' || id === displayName) {
+    return displayName;
   }
-  return `${cliLabel} · ${providerId}`;
+  return `${displayName} (${id})`;
 };
 
 const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKey = 0, gatewayStatus }) => {
@@ -268,12 +270,15 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
   const [rangeRestored, setRangeRestored] = React.useState(false);
   const lastSavedRangeKeyRef = React.useRef<string | null>(null);
   const [activeStatsTab, setActiveStatsTab] = React.useState<StatsTabKey>('providers');
+  const [modelGroupBy, setModelGroupBy] = React.useState<GatewayModelStatsGroupBy>('requested');
+  const modelGroupByRef = React.useRef<GatewayModelStatsGroupBy>('requested');
   const [refreshIntervalMs, setRefreshIntervalMs] = React.useState(30_000);
   const [showPricingModal, setShowPricingModal] = React.useState(false);
   const [state, setState] = React.useState<StatisticsState>(emptyState);
   const [dynamicTools, setDynamicTools] = React.useState<GatewayDynamicUsageTool[]>([]);
   const [heatmapTrends, setHeatmapTrends] = React.useState<GatewayUsageTrendPoint[]>([]);
   const [loading, setLoading] = React.useState(false);
+  const [modelStatsLoading, setModelStatsLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [statusBarUsageEnabled, setStatusBarUsageEnabled] = React.useState(false);
   const [statusBarUsageLoaded, setStatusBarUsageLoaded] = React.useState(false);
@@ -298,6 +303,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     Record<string, WidgetMetricSelection>
   >({});
   const statisticsRequestIdRef = React.useRef(0);
+  const modelStatsRequestIdRef = React.useRef(0);
   const heatmapRequestIdRef = React.useRef(0);
   const cliSummaryRequestIdRef = React.useRef(0);
   const pluginContributionsRequestIdRef = React.useRef(0);
@@ -485,10 +491,54 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     };
   }, [loadPluginContributions]);
 
+  // Switching the model grouping mode only refreshes the model table, so the
+  // unrelated overview/trend/provider/project panels keep their rows and do
+  // not flash through a full-page loading state.
+  const loadModelStats = React.useCallback(async (groupBy: GatewayModelStatsGroupBy) => {
+    const requestId = ++modelStatsRequestIdRef.current;
+    setModelStatsLoading(true);
+    try {
+      const resolvedRange = resolveGatewayUsageRange(range);
+      const stats = await getProxyGatewayModelStats(
+        resolvedRange.startDate,
+        resolvedRange.endDate,
+        effectiveCliKey,
+        groupBy,
+      );
+      if (requestId === modelStatsRequestIdRef.current) {
+        setState((current) => ({ ...current, modelStats: stats }));
+      }
+    } catch (loadError) {
+      if (requestId === modelStatsRequestIdRef.current) {
+        setError(t('gateway.page.statistics.loadFailed', { error: formatGatewayError(loadError) }));
+      }
+    } finally {
+      if (requestId === modelStatsRequestIdRef.current) {
+        setModelStatsLoading(false);
+      }
+    }
+  }, [effectiveCliKey, range, t]);
+
+  const handleModelGroupByChange = React.useCallback(
+    (nextGroupBy: GatewayModelStatsGroupBy) => {
+      if (nextGroupBy === modelGroupByRef.current) {
+        return;
+      }
+      modelGroupByRef.current = nextGroupBy;
+      setModelGroupBy(nextGroupBy);
+      if (rangeRestored && layoutLoaded) {
+        void loadModelStats(nextGroupBy);
+      }
+    },
+    [layoutLoaded, loadModelStats, rangeRestored],
+  );
+
   const loadStatistics = React.useCallback(async () => {
     const requestId = ++statisticsRequestIdRef.current;
+    const modelRequestId = ++modelStatsRequestIdRef.current;
     setRefreshSeq((seq) => seq + 1);
     setLoading(true);
+    setModelStatsLoading(false);
     setError(null);
     try {
       const resolvedRange = resolveGatewayUsageRange(range);
@@ -513,6 +563,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           resolvedRange.startDate,
           resolvedRange.endDate,
           effectiveCliKey,
+          modelGroupByRef.current,
         ),
         getProxyGatewayProjectStats(
           resolvedRange.startDate,
@@ -521,15 +572,16 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
         ),
       ]);
       if (requestId === statisticsRequestIdRef.current) {
-        setState({
+        const modelStatsIsLatest = modelRequestId === modelStatsRequestIdRef.current;
+        setState((current) => ({
           summary,
           trends,
           trendRange: resolvedRange,
           trendRangeKey: resolvedRangeKey,
           providerStats,
-          modelStats,
+          modelStats: modelStatsIsLatest ? modelStats : current.modelStats,
           projectStats,
-        });
+        }));
       }
     } catch (loadError) {
       if (requestId === statisticsRequestIdRef.current) {
@@ -747,6 +799,7 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     void loadStatistics();
     return () => {
       statisticsRequestIdRef.current += 1;
+      modelStatsRequestIdRef.current += 1;
     };
   }, [loadStatistics, refreshKey, rangeRestored, layoutLoaded]);
 
@@ -797,12 +850,18 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.provider'),
       dataIndex: 'provider_name',
-      render: (_, record) => (
-        <div className={styles.tableMainCell}>
-          <strong title={providerDisplayName(t, record.provider_id, record.provider_name)}>{providerDisplayName(t, record.provider_id, record.provider_name)}</strong>
-          <small>{providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey, record.provider_id)}</small>
-        </div>
-      ),
+      render: (_, record) => {
+        const displayName = providerDisplayName(t, record.provider_id, record.provider_name);
+        return (
+          <div className={styles.tableMainCell}>
+            <strong title={providerDisplayTitle(displayName, record.provider_id)}>{displayName}</strong>
+            <small className={styles.clientMeta}>
+              <Terminal size={11} aria-hidden="true" />
+              <span>{providerDisplayMeta(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey)}</span>
+            </small>
+          </div>
+        );
+      },
     },
     {
       title: t('gateway.page.statistics.columns.requests'),
@@ -854,19 +913,98 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
     {
       title: t('gateway.page.statistics.columns.model'),
       dataIndex: 'model',
-      render: (value: string, record) => (
-        <div className={styles.tableMainCell}>
-          <strong title={value === 'unknown' ? undefined : value}>
-            {value === 'unknown' ? t('gateway.page.statistics.modelUnavailable') : value}
-          </strong>
-          <small>{formatGatewayUsageToolLabel(t, i18n.language, record.cli_key, record.app_type, dynamicToolsByKey)}</small>
-          {record.has_pricing === false && value !== 'unknown' ? (
-            <small className={styles.unpricedTag}>
-              {t('gateway.page.statistics.unpricedModelTag')}
-            </small>
-          ) : null}
-        </div>
-      ),
+      render: (value: string, record) => {
+        const modelUnavailable = value === 'unknown';
+        const displayAlias = record.model_display_name?.trim() || '';
+        const displayName = displayAlias || value;
+        const logicalDisplay = modelUnavailable
+          ? t('gateway.page.statistics.modelUnavailable')
+          : displayName;
+        const modelTitle = modelUnavailable
+          ? undefined
+          : displayAlias && displayAlias !== value
+            ? `${displayAlias} (${value})`
+            : value;
+        const clientLabel = formatGatewayUsageToolLabel(
+          t,
+          i18n.language,
+          record.cli_key,
+          record.app_type,
+          dynamicToolsByKey,
+        );
+        const breakdown = record.upstream_breakdown ?? [];
+        const upstreamModeRawId = modelGroupBy === 'upstream'
+          && !modelUnavailable
+          && displayAlias
+          && displayAlias !== value
+          ? value
+          : null;
+        let requestedMetaText: string | null = null;
+        let requestedMetaTitle: string | undefined;
+        if (!modelUnavailable && modelGroupBy === 'requested' && breakdown.length > 0) {
+          const formatBreakdownRoute = (item: (typeof breakdown)[number]) => {
+            const providerLabel = providerDisplayName(t, item.provider_id, item.provider_name ?? null);
+            const upstreamRawId = item.upstream_model_id?.trim() ?? '';
+            const upstreamAlias = item.upstream_model_name?.trim() ?? '';
+            const upstreamLabel = upstreamAlias || upstreamRawId || '-';
+            return {
+              providerLabel,
+              upstreamRawId,
+              upstreamAlias,
+              upstreamLabel,
+              routeText: `${providerLabel} / ${
+                upstreamAlias && upstreamRawId && upstreamAlias !== upstreamRawId
+                  ? `${upstreamAlias} (${upstreamRawId})`
+                  : upstreamLabel
+              }`,
+            };
+          };
+          if (breakdown.length > 1) {
+            requestedMetaText = t('gateway.page.statistics.modelUpstreamCount', {
+              count: breakdown.length,
+            });
+            requestedMetaTitle = breakdown
+              .map((item) => formatBreakdownRoute(item).routeText)
+              .join('\n');
+          } else {
+            const route = formatBreakdownRoute(breakdown[0]);
+            const routeDiffers = route.upstreamRawId !== value
+              || route.upstreamLabel !== logicalDisplay;
+            if (route.upstreamLabel && routeDiffers) {
+              requestedMetaText = `→ ${route.providerLabel} / ${route.upstreamLabel}`;
+              requestedMetaTitle = route.routeText;
+            }
+          }
+        }
+        return (
+          <div className={styles.tableMainCell}>
+            <strong title={modelTitle}>
+              {modelUnavailable ? t('gateway.page.statistics.modelUnavailable') : displayName}
+            </strong>
+            <div className={styles.modelSubline}>
+              <small className={styles.clientMeta}>
+                <Terminal size={11} aria-hidden="true" />
+                <span>{clientLabel}</span>
+              </small>
+              {upstreamModeRawId ? (
+                <code className={styles.modelRawId} title={upstreamModeRawId}>
+                  {upstreamModeRawId}
+                </code>
+              ) : null}
+              {!upstreamModeRawId && requestedMetaText ? (
+                <small className={styles.modelUpstreamMeta} title={requestedMetaTitle}>
+                  {requestedMetaText}
+                </small>
+              ) : null}
+            </div>
+            {record.has_pricing === false && value !== 'unknown' ? (
+              <small className={styles.unpricedTag}>
+                {t('gateway.page.statistics.unpricedModelTag')}
+              </small>
+            ) : null}
+          </div>
+        );
+      },
     },
     {
       title: t('gateway.page.statistics.columns.requests'),
@@ -1083,16 +1221,33 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
           scroll={{ x: 880 }}
         />
       ) : activeStatsTab === 'models' ? (
-        <Table
-          rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.model}`}
-          size="small"
-          tableLayout="fixed"
-          columns={modelColumns}
-          dataSource={state.modelStats}
-          loading={loading}
-          pagination={false}
-          scroll={{ x: 880 }}
-          expandable={{
+        <>
+          <div className={styles.modelGroupToolbar}>
+            <ManagementSegmented<GatewayModelStatsGroupBy>
+              value={modelGroupBy}
+              options={[
+                { value: 'requested', label: t('gateway.page.statistics.modelGroupBy.requested') },
+                { value: 'upstream', label: t('gateway.page.statistics.modelGroupBy.upstream') },
+              ]}
+              onChange={handleModelGroupByChange}
+              ariaLabel={t('gateway.page.statistics.modelGroupBy.label')}
+            />
+            <span className={styles.modelGroupHint}>
+              {modelGroupBy === 'requested'
+                ? t('gateway.page.statistics.modelGroupBy.requestedHint')
+                : t('gateway.page.statistics.modelGroupBy.upstreamHint')}
+            </span>
+          </div>
+          <Table
+            rowKey={(record) => `${record.app_type ?? record.cli_key}:${record.model}`}
+            size="small"
+            tableLayout="fixed"
+            columns={modelColumns}
+            dataSource={state.modelStats}
+            loading={loading || modelStatsLoading}
+            pagination={false}
+            scroll={{ x: 880 }}
+            expandable={{
             // The prices are the ones the backend actually billed, so the
             // expanded row never disagrees with the amount beside it.
             expandedRowRender: (record) => {
@@ -1102,8 +1257,88 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
                     (leftTier, rightTier) => leftTier.over_tokens - rightTier.over_tokens,
                   )
                 : [];
+              const upstreamBreakdown = modelGroupBy === 'requested'
+                ? (record.upstream_breakdown ?? [])
+                : [];
               return (
                 <div className={styles.pricingDetailStack}>
+                  {upstreamBreakdown.length > 0 ? (
+                    <div className={styles.upstreamBreakdown}>
+                      <span className={styles.upstreamBreakdownTitle}>
+                        {t('gateway.page.statistics.upstreamBreakdownTitle')}
+                      </span>
+                      {upstreamBreakdown.map((item, index) => {
+                        const providerLabel = providerDisplayName(
+                          t,
+                          item.provider_id,
+                          item.provider_name ?? null,
+                        );
+                        const providerTitle = providerDisplayTitle(providerLabel, item.provider_id);
+                        const rawUpstreamModelId = item.upstream_model_id?.trim() ?? '';
+                        const upstreamModelAlias = item.upstream_model_name?.trim() ?? '';
+                        const upstreamModelLabel = upstreamModelAlias || rawUpstreamModelId || '-';
+                        const hasDistinctAlias = Boolean(
+                          upstreamModelAlias
+                          && rawUpstreamModelId
+                          && upstreamModelAlias !== rawUpstreamModelId,
+                        );
+                        const routeTitle = `${providerTitle} / ${
+                          hasDistinctAlias
+                            ? `${upstreamModelAlias} (${rawUpstreamModelId})`
+                            : upstreamModelLabel
+                        }`;
+                        return (
+                          <div
+                            key={`${item.provider_id}-${item.upstream_model_id}-${index}`}
+                            className={styles.upstreamBreakdownRow}
+                          >
+                            <span
+                              className={styles.upstreamBreakdownModel}
+                              title={routeTitle}
+                            >
+                              <span className={styles.upstreamBreakdownProvider}>
+                                {providerLabel}
+                              </span>
+                              <span className={styles.upstreamBreakdownSeparator} aria-hidden="true">
+                                /
+                              </span>
+                              <span className={styles.upstreamBreakdownAlias}>
+                                {upstreamModelLabel}
+                              </span>
+                              {hasDistinctAlias ? (
+                                <code
+                                  className={styles.upstreamBreakdownRawId}
+                                  title={rawUpstreamModelId}
+                                >
+                                  {rawUpstreamModelId}
+                                </code>
+                              ) : null}
+                            </span>
+                            <span className={styles.upstreamBreakdownMetrics}>
+                              <span className={styles.upstreamBreakdownMetric}>
+                                <span className={styles.upstreamBreakdownMetricLabel}>
+                                  {t('gateway.page.statistics.columns.requests')}
+                                </span>
+                                {formatInteger(item.request_count)}
+                              </span>
+                              <span className={styles.upstreamBreakdownMetric}>
+                                <span className={styles.upstreamBreakdownMetricLabel}>
+                                  {t('gateway.page.statistics.columns.tokens')}
+                                </span>
+                                {formatCompactInteger(item.total_tokens)}
+                              </span>
+                              <span className={styles.upstreamBreakdownMetric}>
+                                <span className={styles.upstreamBreakdownMetricLabel}>
+                                  {t('gateway.page.statistics.columns.cost')}
+                                </span>
+                                {formatUsd(item.total_cost_usd, 6)}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                   <div className={styles.pricingDetail}>
                     {pricing ? (
                       <>
@@ -1171,7 +1406,8 @@ const GatewayStatisticsView: React.FC<GatewayStatisticsViewProps> = ({ refreshKe
               );
             },
           }}
-        />
+          />
+        </>
       ) : (
         <Table
           rowKey={(record) => record.project_path}

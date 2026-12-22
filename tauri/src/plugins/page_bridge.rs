@@ -1373,6 +1373,7 @@ struct GatewayStatsParams {
     start_date: Option<i64>,
     end_date: Option<i64>,
     cli_key: Option<crate::coding::proxy_gateway::types::GatewayUsageToolFilter>,
+    group_by: Option<crate::coding::proxy_gateway::types::GatewayModelStatsGroupBy>,
 }
 
 fn param_i64(value: Option<&Value>) -> Option<i64> {
@@ -1406,10 +1407,24 @@ fn parse_gateway_stats_params(params: Option<&Value>) -> Result<GatewayStatsPara
         ),
         None => None,
     };
+    let group_by = match get("groupBy", "group_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(
+            serde_json::from_value::<
+                crate::coding::proxy_gateway::types::GatewayModelStatsGroupBy,
+            >(Value::String(raw.to_string()))
+            .map_err(|error| format!("Invalid groupBy: {error}"))?,
+        ),
+        None => None,
+    };
     Ok(GatewayStatsParams {
         start_date,
         end_date,
         cli_key,
+        group_by,
     })
 }
 
@@ -1459,23 +1474,32 @@ pub fn gateway_stats_query(
         }
         "providerStats" => {
             let params = parse_gateway_stats_params(params)?;
-            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::provider_stats(
-                db,
-                params.start_date,
-                params.end_date,
-                params.cli_key.as_ref(),
-                include_session,
-            )?)
+            let plugin_rows = manager.gateway().cached_provider_rows();
+            gateway_stats_value(
+                crate::coding::proxy_gateway::usage_stats::provider_stats_with_plugin_rows(
+                    db,
+                    params.start_date,
+                    params.end_date,
+                    params.cli_key.as_ref(),
+                    include_session,
+                    &plugin_rows,
+                )?,
+            )
         }
         "modelStats" => {
             let params = parse_gateway_stats_params(params)?;
-            gateway_stats_value(crate::coding::proxy_gateway::usage_stats::model_stats(
-                db,
-                params.start_date,
-                params.end_date,
-                params.cli_key.as_ref(),
-                include_session,
-            )?)
+            let plugin_rows = manager.gateway().cached_provider_rows();
+            gateway_stats_value(
+                crate::coding::proxy_gateway::usage_stats::model_stats_with_options(
+                    db,
+                    params.start_date,
+                    params.end_date,
+                    params.cli_key.as_ref(),
+                    include_session,
+                    params.group_by.unwrap_or_default(),
+                    &plugin_rows,
+                )?,
+            )
         }
         "projectStats" => {
             let params = parse_gateway_stats_params(params)?;

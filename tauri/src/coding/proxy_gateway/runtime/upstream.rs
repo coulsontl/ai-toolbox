@@ -4217,10 +4217,103 @@ fn apply_custom_channel_body_overlays(
     Ok(())
 }
 
+/// Resolve a human-readable upstream model alias from a channel's declared
+/// model list. A model matches by its public id or non-empty vendor `api_id`;
+/// only a non-empty name that differs from the upstream model id is returned.
+fn channel_model_display_name<'a>(
+    models: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    target: &str,
+    upstream_model_id: &str,
+) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    for (id, api_id, name) in models {
+        let api_id = api_id.trim();
+        if id == target || (!api_id.is_empty() && api_id == target) {
+            let name = name.trim();
+            if !name.is_empty() && name != upstream_model_id {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn plugin_endpoint_model_display_name(
+    endpoint: &gateway_bridge::PluginProviderEndpoint,
+    target: &str,
+    upstream_model_id: &str,
+) -> Option<String> {
+    channel_model_display_name(
+        endpoint
+            .models
+            .iter()
+            .map(|model| (model.id.as_str(), model.api_id.as_str(), model.name.as_str())),
+        target,
+        upstream_model_id,
+    )
+}
+
+fn custom_endpoint_model_display_name(
+    endpoint: &custom_channels::CustomChannelEndpoint,
+    target: &str,
+    upstream_model_id: &str,
+) -> Option<String> {
+    channel_model_display_name(
+        endpoint
+            .models
+            .iter()
+            .map(|model| (model.id.as_str(), model.api_id.as_str(), model.name.as_str())),
+        target,
+        upstream_model_id,
+    )
+}
+
+/// Best-effort upstream model alias for a CLI takeover candidate. Reads only
+/// the cached plugin provider rows (never starts the Bun host) or the custom
+/// channel record from SQLite.
+fn takeover_provider_model_display_name(
+    context: &GatewayRuntimeContext,
+    db: &SqliteDbState,
+    provider: &UpstreamProvider,
+    upstream_model_id: &str,
+) -> Option<String> {
+    let reference = provider.plugin_provider.as_ref()?;
+    if custom_channels::is_custom_provider(&reference.provider_id, Some(&reference.plugin_spec)) {
+        let record =
+            custom_channels::get_custom_channel_record(db, &reference.provider_id).ok()??;
+        let model = record.models.iter().find(|model| {
+            model.id == upstream_model_id
+                || (!model.api_id.trim().is_empty() && model.api_id.trim() == upstream_model_id)
+        })?;
+        let api_id = model.api_id.trim();
+        let wire_model = if api_id.is_empty() || api_id == model.id {
+            model.id.as_str()
+        } else {
+            api_id
+        };
+        let name = model.name.trim();
+        return (!name.is_empty() && name != wire_model).then(|| name.to_string());
+    }
+    let manager = context.plugin_manager.as_ref()?;
+    let rows = manager.gateway().cached_provider_rows();
+    let row = rows.iter().find(|row| row.id == reference.provider_id)?;
+    channel_model_display_name(
+        row.models
+            .iter()
+            .map(|model| (model.id.as_str(), model.api_id.as_str(), model.name.as_str())),
+        upstream_model_id,
+        upstream_model_id,
+    )
+}
+
 /// A resolved custom-channel takeover: the vendor model id (when the record
-/// maps one) plus the keys this request may rotate through.
+/// maps one), its display alias and the keys this request may rotate through.
 struct CustomChannelOverride {
     upstream_model_id: Option<String>,
+    upstream_model_name: Option<String>,
     key_plan: CustomChannelKeyPlan,
 }
 
@@ -4272,8 +4365,12 @@ fn apply_custom_channel_override(
         .is_empty())
     .then_some(true);
     provider.meta.proxy = endpoint.proxy.clone();
+    let wire_model = endpoint.upstream_model_id.as_deref().unwrap_or(lookup_model);
+    let upstream_model_name =
+        custom_endpoint_model_display_name(&endpoint, wire_model, wire_model);
     Ok(Some(CustomChannelOverride {
         upstream_model_id: endpoint.upstream_model_id.clone(),
+        upstream_model_name,
         key_plan: CustomChannelKeyPlan::from_endpoint(&endpoint),
     }))
 }
@@ -4295,6 +4392,7 @@ async fn send_resolved_endpoint_request(
     provider: &mut UpstreamProvider,
     requested_model: &str,
     upstream_model_id: &str,
+    upstream_model_name: Option<&str>,
     privacy: Option<&PrivacyRequest>,
     middleware_state: &MiddlewareState,
     custom_channel_keys: Option<&CustomChannelKeyPlan>,
@@ -4345,7 +4443,13 @@ async fn send_resolved_endpoint_request(
         let attempt_started_at = Utc::now();
         let attempt_started = Instant::now();
         if let Some(live) = live {
-            live.note_attempt_start(&provider.id, &provider.name, upstream_model_id, attempt_count);
+            live.note_attempt_start(
+                &provider.id,
+                &provider.name,
+                upstream_model_id,
+                upstream_model_name,
+                attempt_count,
+            );
         }
         let result = send_upstream_request(
             context,
@@ -4384,6 +4488,7 @@ async fn send_resolved_endpoint_request(
                 response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
                 response.requested_model = Some(requested_model.to_string());
                 response.upstream_model_id = Some(upstream_model_id.to_string());
+                response.upstream_model_name = upstream_model_name.map(str::to_string);
                 response.attempt_count = attempt_count;
                 response.provider_attempt_count = provider_retry_count.saturating_add(1);
                 response.failover = false;
@@ -4651,6 +4756,7 @@ async fn send_resolved_endpoint_request(
                         provider_retry_count.saturating_add(1),
                         false,
                     );
+                    response.upstream_model_name = upstream_model_name.map(str::to_string);
                     response.provider_attempts = provider_attempts;
                     return response;
                 }
@@ -4671,6 +4777,7 @@ async fn send_resolved_endpoint_request(
                 response.provider_name = Some(provider.name.clone());
                 response.requested_model = Some(requested_model.to_string());
                 response.upstream_model_id = Some(upstream_model_id.to_string());
+                response.upstream_model_name = upstream_model_name.map(str::to_string);
                 response.upstream_request_body = error.upstream_request_body;
                 response.target_protocol = Some(provider.target_protocol);
                 response.upstream_response_body = error.upstream_response_body;
@@ -4727,6 +4834,7 @@ async fn send_resolved_endpoint_request(
     response.provider_name = Some(provider.name.clone());
     response.requested_model = Some(requested_model.to_string());
     response.upstream_model_id = Some(upstream_model_id.to_string());
+    response.upstream_model_name = upstream_model_name.map(str::to_string);
     response.attempt_count = attempt_count;
     response.provider_attempt_count = provider_retry_count.saturating_add(1);
     response.provider_attempts = provider_attempts;
@@ -4905,6 +5013,8 @@ pub(super) async fn forward_plugin_inference(
             .upstream_model_id
             .clone()
             .unwrap_or_else(|| requested_model.clone());
+        let upstream_model_name =
+            custom_endpoint_model_display_name(&endpoint, &upstream_model_id, &upstream_model_id);
         let response = send_resolved_endpoint_request(
             context,
             request,
@@ -4913,6 +5023,7 @@ pub(super) async fn forward_plugin_inference(
             &mut provider,
             &requested_model,
             &upstream_model_id,
+            upstream_model_name.as_deref(),
             privacy.as_ref(),
             &middleware_state,
             Some(&custom_channel_keys),
@@ -5034,6 +5145,8 @@ pub(super) async fn forward_plugin_inference(
         .upstream_model_id
         .clone()
         .unwrap_or_else(|| requested_model.clone());
+    let upstream_model_name =
+        plugin_endpoint_model_display_name(&endpoint, &upstream_model_id, &upstream_model_id);
     let response = send_resolved_endpoint_request(
         context,
         request,
@@ -5042,6 +5155,7 @@ pub(super) async fn forward_plugin_inference(
         &mut provider,
         &requested_model,
         &upstream_model_id,
+        upstream_model_name.as_deref(),
         privacy.as_ref(),
         &middleware_state,
         None,
@@ -5316,6 +5430,7 @@ fn model_router_attempt_log(
         provider_id: response.provider_id.clone(),
         provider_name: response.provider_name.clone(),
         upstream_model_id: response.upstream_model_id.clone(),
+        upstream_model_name: response.upstream_model_name.clone(),
         status_code: Some(response.status_code),
         success: (200..400).contains(&response.status_code) && response.error_category.is_none(),
         error_category: response.error_category.clone(),
@@ -5620,6 +5735,7 @@ async fn forward_model_router_targets(
                     provider_id: Some(target.provider_id.clone()),
                     provider_name: None,
                     upstream_model_id: Some(target.target_model.clone()),
+                    upstream_model_name: None,
                     status_code: None,
                     success: false,
                     error_category: Some("channel_resolve_failed".to_string()),
@@ -5655,6 +5771,22 @@ async fn forward_model_router_targets(
         if !target_model_available {
             continue;
         }
+        let upstream_model_name = match &endpoint {
+            ChannelEndpoint::PluginHost(endpoint) => {
+                let wire_model = endpoint
+                    .upstream_model_id
+                    .clone()
+                    .unwrap_or_else(|| target.target_model.clone());
+                plugin_endpoint_model_display_name(endpoint, &wire_model, &wire_model)
+            }
+            ChannelEndpoint::DirectHttp(endpoint) => {
+                let wire_model = endpoint
+                    .upstream_model_id
+                    .clone()
+                    .unwrap_or_else(|| target.target_model.clone());
+                custom_endpoint_model_display_name(endpoint, &wire_model, &wire_model)
+            }
+        };
         // A custom channel bypasses the Bun host entirely: it becomes a plain
         // native provider with the channel's own key and protocol. A plugin
         // channel keeps the existing host-backed provider shape.
@@ -5739,6 +5871,7 @@ async fn forward_model_router_targets(
                     &provider.id,
                     &provider.name,
                     &upstream_model_id,
+                    upstream_model_name.as_deref(),
                     retry_state.attempt_count,
                 );
             }
@@ -5770,6 +5903,7 @@ async fn forward_model_router_targets(
                     // Anthropic response rewrite echoes what Claude Code asked for.
                     response.requested_model = Some(requested_model.clone());
                     response.upstream_model_id = Some(upstream_model_id.clone());
+                    response.upstream_model_name = upstream_model_name.clone();
                     response.attempt_count = retry_state.attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
                     response.failover = retry_state.attempted_provider_count > 1;
@@ -6163,6 +6297,7 @@ async fn forward_model_router_targets(
                         provider_retry_count.saturating_add(1),
                         retry_state.attempted_provider_count > 1,
                     );
+                    response.upstream_model_name = upstream_model_name.clone();
                     retry_state.provider_attempts.push(model_router_attempt_log(
                         &response,
                         AttemptTiming::finish(
@@ -6192,6 +6327,7 @@ async fn forward_model_router_targets(
                         error,
                         category,
                     );
+                    response.upstream_model_name = upstream_model_name.clone();
                     apply_billing_meta(&mut response);
                     response.attempt_count = retry_state.attempt_count;
                     response.provider_attempt_count = provider_retry_count.saturating_add(1);
@@ -8666,6 +8802,12 @@ pub(super) async fn forward_to_upstream(
                     .into_owned();
             let mut provider =
                 effective_upstream_provider_for_request(&provider, &upstream_model_id);
+            let upstream_model_name = takeover_provider_model_display_name(
+                context,
+                db,
+                &provider,
+                &upstream_model_id,
+            );
             // `skip_privacy` is per attempt: the provider that actually serves
             // this attempt decides whether masking/restoration applies. Block
             // rules already ran in `privacy.begin` before provider selection.
@@ -8684,6 +8826,7 @@ pub(super) async fn forward_to_upstream(
                     &provider.id,
                     &provider.name,
                     &upstream_model_id,
+                    upstream_model_name.as_deref(),
                     retry_state.attempt_count,
                 );
             }
@@ -8725,6 +8868,9 @@ pub(super) async fn forward_to_upstream(
                         Some(provider.meta.pricing_model_source.clone());
                     response.requested_model = Some(requested_model.clone());
                     response.upstream_model_id = Some(upstream_model_id.clone());
+                    if response.upstream_model_name.is_none() {
+                        response.upstream_model_name = upstream_model_name.clone();
+                    }
                     response.aux_task = aux_task.as_ref().map(|task| task.kind());
                     response.aux_route_source = aux_route_source.clone();
                     response.attempt_count = retry_state.attempt_count;
@@ -9071,6 +9217,7 @@ pub(super) async fn forward_to_upstream(
                             provider_retry_count.saturating_add(1),
                             retry_state.attempted_provider_count > 1,
                         );
+                        response.upstream_model_name = upstream_model_name.clone();
                         response.privacy_skip = privacy_skip.clone();
                         response.provider_attempts = retry_state.provider_attempts;
                         return response;
@@ -9099,6 +9246,7 @@ pub(super) async fn forward_to_upstream(
                         Some(provider.meta.pricing_model_source.clone());
                     response.requested_model = Some(requested_model.clone());
                     response.upstream_model_id = Some(upstream_model_id.clone());
+                    response.upstream_model_name = upstream_model_name.clone();
                     response.aux_task = aux_task.as_ref().map(|task| task.kind());
                     response.aux_route_source = aux_route_source.clone();
                     response.auxiliary = aux_task
@@ -9439,6 +9587,14 @@ fn with_plugin_account(
     response
 }
 
+fn attach_upstream_model_name(
+    mut response: DebugHttpResponse,
+    upstream_model_name: Option<&str>,
+) -> DebugHttpResponse {
+    response.upstream_model_name = upstream_model_name.map(str::to_string);
+    response
+}
+
 /// The per-attempt switches, timeouts and privacy handle that shape one
 /// upstream send.
 ///
@@ -9526,6 +9682,7 @@ async fn send_upstream_request(
     let mut plugin_endpoint: Option<gateway_bridge::PluginProviderEndpoint> = None;
     let mut plugin_account: Option<String> = None;
     let mut custom_upstream_model_id: Option<String> = None;
+    let mut custom_upstream_model_name: Option<String> = None;
     if let Some(reference) = provider.plugin_provider.clone() {
         if custom_channels::is_custom_provider(&reference.provider_id, Some(&reference.plugin_spec))
         {
@@ -9544,6 +9701,7 @@ async fn send_upstream_request(
             .map_err(|message| GatewayForwardError::new(message, GatewayFailureKind::Connection))?
             {
                 custom_upstream_model_id = resolved.upstream_model_id;
+                custom_upstream_model_name = resolved.upstream_model_name;
                 custom_channel_keys = Some(resolved.key_plan);
             }
             provider.plugin_provider = None;
@@ -9608,6 +9766,12 @@ async fn send_upstream_request(
         .as_deref()
         .or(plugin_upstream_model.as_deref())
         .unwrap_or(upstream_model_id);
+    let resolved_upstream_model_name = plugin_endpoint
+        .as_ref()
+        .and_then(|endpoint| {
+            plugin_endpoint_model_display_name(endpoint, upstream_model_id, upstream_model_id)
+        })
+        .or(custom_upstream_model_name);
     // Pick the starting API key for a custom channel; every key travels with
     // the request so retries never re-read the record.
     if let Some(keys) = custom_channel_keys.as_ref() {
@@ -10050,6 +10214,7 @@ async fn send_upstream_request(
         client: &client,
         method: &method,
         upstream_model_id,
+        upstream_model_name: resolved_upstream_model_name.as_deref(),
         upstream_url: &upstream_url,
         header_preserving_proxy: &header_preserving_proxy,
         conversion_route,
@@ -10191,9 +10356,12 @@ async fn send_upstream_request(
                 privacy,
             )
             .await?;
-            return Ok(with_plugin_account(
-                response,
-                plugin_account_guard.selected(plugin_account.as_ref()),
+            return Ok(attach_upstream_model_name(
+                with_plugin_account(
+                    response,
+                    plugin_account_guard.selected(plugin_account.as_ref()),
+                ),
+                resolved_upstream_model_name.as_deref(),
             ));
         }
 
@@ -10523,17 +10691,20 @@ async fn send_upstream_request(
                     // The only opaque state left is the task itself. Codex
                     // must see why the sub-agent cannot run; a 400 with an
                     // explicit code is not retried, matching cc-switch.
-                    return Ok(with_plugin_account(
-                        unreadable_agent_task_response(
-                            provider,
-                            route,
-                            &upstream_body_snapshot,
-                            Some(body.clone()),
-                            upstream_url.to_string(),
-                            observations.clone(),
-                            captured_request.clone(),
+                    return Ok(attach_upstream_model_name(
+                        with_plugin_account(
+                            unreadable_agent_task_response(
+                                provider,
+                                route,
+                                &upstream_body_snapshot,
+                                Some(body.clone()),
+                                upstream_url.to_string(),
+                                observations.clone(),
+                                captured_request.clone(),
+                            ),
+                            plugin_account_guard.selected(plugin_account.as_ref()),
                         ),
-                        plugin_account_guard.selected(plugin_account.as_ref()),
+                        resolved_upstream_model_name.as_deref(),
                     ));
                 }
             }
@@ -10719,25 +10890,28 @@ async fn send_upstream_request(
         } else {
             (upstream_response_body != body).then_some(upstream_response_body)
         };
-        return Ok(with_plugin_account(
-            buffered_gateway_response(
-                status_code,
-                status_text,
-                response_headers,
-                body,
-                provider,
-                route,
-                upstream_body_snapshot,
-                stored_upstream_response_body,
-                upstream_url.to_string(),
-                // This branch is the buffered *error* body: no `compaction` item was
-                // written by either side, so the label stays absent. The turn is
-                // still identifiable as a compaction turn by its path and category.
-                None,
-                observations,
-                captured_request.clone(),
+        return Ok(attach_upstream_model_name(
+            with_plugin_account(
+                buffered_gateway_response(
+                    status_code,
+                    status_text,
+                    response_headers,
+                    body,
+                    provider,
+                    route,
+                    upstream_body_snapshot,
+                    stored_upstream_response_body,
+                    upstream_url.to_string(),
+                    // This branch is the buffered *error* body: no `compaction` item was
+                    // written by either side, so the label stays absent. The turn is
+                    // still identifiable as a compaction turn by its path and category.
+                    None,
+                    observations,
+                    captured_request.clone(),
+                ),
+                plugin_account_guard.selected(plugin_account.as_ref()),
             ),
-            plugin_account_guard.selected(plugin_account.as_ref()),
+            resolved_upstream_model_name.as_deref(),
         ));
     }
 
@@ -10838,17 +11012,20 @@ async fn send_upstream_request(
             } else if current_input_is_encrypted_agent_task(&upstream_body_snapshot) {
                 // Same terminal answer as the 4xx path: a 2xx failure envelope
                 // whose only unreadable state is the sub-agent task itself.
-                return Ok(with_plugin_account(
-                    unreadable_agent_task_response(
-                        provider,
-                        route,
-                        &upstream_body_snapshot,
-                        Some(buffered_body.clone()),
-                        upstream_url.to_string(),
-                        observations.clone(),
-                        captured_request.clone(),
+                return Ok(attach_upstream_model_name(
+                    with_plugin_account(
+                        unreadable_agent_task_response(
+                            provider,
+                            route,
+                            &upstream_body_snapshot,
+                            Some(buffered_body.clone()),
+                            upstream_url.to_string(),
+                            observations.clone(),
+                            captured_request.clone(),
+                        ),
+                        plugin_account_guard.selected(plugin_account.as_ref()),
                     ),
-                    plugin_account_guard.selected(plugin_account.as_ref()),
+                    resolved_upstream_model_name.as_deref(),
                 ));
             }
         }
@@ -10884,9 +11061,12 @@ async fn send_upstream_request(
         privacy,
     )
     .await?;
-    Ok(with_plugin_account(
-        response,
-        plugin_account_guard.selected(plugin_account.as_ref()),
+    Ok(attach_upstream_model_name(
+        with_plugin_account(
+            response,
+            plugin_account_guard.selected(plugin_account.as_ref()),
+        ),
+        resolved_upstream_model_name.as_deref(),
     ))
 }
 
@@ -11214,6 +11394,7 @@ struct RectifiedRetryTransport<'a> {
     client: &'a reqwest::Client,
     method: &'a reqwest::Method,
     upstream_model_id: &'a str,
+    upstream_model_name: Option<&'a str>,
     upstream_url: &'a reqwest::Url,
     header_preserving_proxy: &'a Option<Option<String>>,
     conversion_route: Option<ConversionRoute>,
@@ -11327,15 +11508,21 @@ async fn finish_rectified_retry(
             transport.upstream_url.as_str(),
             &retry_captured_for_terminal,
         ) {
-            return Ok(with_plugin_account(
-                terminal,
-                transport.account_guard.selected(transport.plugin_account),
+            return Ok(attach_upstream_model_name(
+                with_plugin_account(
+                    terminal,
+                    transport.account_guard.selected(transport.plugin_account),
+                ),
+                transport.upstream_model_name,
             ));
         }
     }
-    Ok(with_plugin_account(
-        response,
-        transport.account_guard.selected(transport.plugin_account),
+    Ok(attach_upstream_model_name(
+        with_plugin_account(
+            response,
+            transport.account_guard.selected(transport.plugin_account),
+        ),
+        transport.upstream_model_name,
     ))
 }
 
@@ -11906,6 +12093,7 @@ async fn build_gateway_response(
             provider_name: Some(provider.name.clone()),
             requested_model: None,
             upstream_model_id: None,
+            upstream_model_name: None,
             aux_task: aux_task.as_ref().map(|task| task.kind()),
             aux_route_source: None,
             auxiliary: aux_task
@@ -12116,6 +12304,7 @@ async fn build_gateway_response(
             provider_name: Some(provider.name.clone()),
             requested_model: None,
             upstream_model_id: None,
+            upstream_model_name: None,
             aux_task: aux_task.as_ref().map(|task| task.kind()),
             aux_route_source: None,
             auxiliary: aux_task
@@ -12404,6 +12593,7 @@ async fn build_gateway_response(
         provider_name: Some(provider.name.clone()),
         requested_model: None,
         upstream_model_id: None,
+        upstream_model_name: None,
         aux_task: aux_task.as_ref().map(|task| task.kind()),
         aux_route_source: None,
         auxiliary: aux_task
@@ -15166,6 +15356,7 @@ pub(super) fn buffered_gateway_response(
         pricing_model_source: Some(provider.meta.pricing_model_source.clone()),
         requested_model: None,
         upstream_model_id: None,
+        upstream_model_name: None,
         aux_task: None,
         aux_route_source: None,
         auxiliary: None,
@@ -15256,6 +15447,7 @@ fn streaming_first_chunk_failure_response(
     failure_response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
     failure_response.requested_model = Some(requested_model.to_string());
     failure_response.upstream_model_id = Some(upstream_model_id.to_string());
+    failure_response.upstream_model_name = response.upstream_model_name.clone();
     failure_response.target_protocol = response.target_protocol;
     failure_response.upstream_request_body = response
         .upstream_request_body
@@ -15323,6 +15515,7 @@ fn empty_success_failure_response(
     failure_response.pricing_model_source = Some(provider.meta.pricing_model_source.clone());
     failure_response.requested_model = Some(requested_model.to_string());
     failure_response.upstream_model_id = Some(upstream_model_id.to_string());
+    failure_response.upstream_model_name = response.upstream_model_name.clone();
     failure_response.target_protocol = response.target_protocol;
     failure_response.upstream_request_body = response.upstream_request_body.take();
     // The gateway rewrites the upstream's real status into a synthetic 502; record
@@ -15394,6 +15587,7 @@ fn protocol_error_failure_response(
     failure_response.ultrafast_cost_multiplier = ultrafast_cost_multiplier;
     failure_response.requested_model = Some(requested_model.to_string());
     failure_response.upstream_model_id = Some(upstream_model_id.to_string());
+    failure_response.upstream_model_name = response.upstream_model_name.clone();
     failure_response.target_protocol = response.target_protocol;
     failure_response.upstream_request_body = response.upstream_request_body.take();
     // The gateway rewrites the upstream's 2xx into a synthetic 502; record
@@ -15595,6 +15789,7 @@ fn provider_attempt_log(
         provider_id: response.provider_id.clone(),
         provider_name: response.provider_name.clone(),
         upstream_model_id: response.upstream_model_id.clone(),
+        upstream_model_name: response.upstream_model_name.clone(),
         status_code: Some(response.status_code),
         success: (200..400).contains(&response.status_code) && response.error_category.is_none(),
         error_category: response.error_category.clone(),
@@ -28201,6 +28396,7 @@ data: {data}\r\n\r\n"
             pricing_model_source: None,
             requested_model: None,
             upstream_model_id: None,
+            upstream_model_name: None,
             aux_task: None,
             aux_route_source: None,
             auxiliary: None,
@@ -31435,6 +31631,7 @@ data: {data}\r\n\r\n"
             pricing_model_source: None,
             requested_model: None,
             upstream_model_id: None,
+            upstream_model_name: None,
             aux_task: None,
             aux_route_source: None,
             auxiliary: None,
@@ -31816,6 +32013,7 @@ data: {data}\r\n\r\n"
             pricing_model_source: None,
             requested_model: None,
             upstream_model_id: None,
+            upstream_model_name: None,
             aux_task: None,
             aux_route_source: None,
             auxiliary: None,

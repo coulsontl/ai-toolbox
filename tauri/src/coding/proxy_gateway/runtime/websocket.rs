@@ -562,6 +562,7 @@ pub(super) async fn handle_upgrade_with_limit(
                 provider_id: Some(provider.id.clone()),
                 provider_name: Some(provider.name.clone()),
                 upstream_model_id: None,
+                upstream_model_name: None,
                 status_code: Some(
                     connected
                         .as_ref()
@@ -1464,6 +1465,7 @@ impl PendingTurn {
             provider_id: self.response.provider_id.clone(),
             provider_name: self.response.provider_name.clone(),
             upstream_model_id: self.response.upstream_model_id.clone(),
+            upstream_model_name: self.response.upstream_model_name.clone(),
             status_code: None,
             success: outcome.is_success(),
             error_category: self.response.error_category.clone(),
@@ -2663,7 +2665,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                 .clone();
                             turn.response.upstream_model_id = Some(aux_model.clone());
                             if let Some(live) = turn.response.live_request.as_ref() {
-                                live.note_attempt_start(&provider.id, &provider.name, &aux_model, 1);
+                                live.note_attempt_start(&provider.id, &provider.name, &aux_model, None, 1);
                             }
                             let http_request = match build_websocket_aux_http_request(
                                 &turn.request,
@@ -2835,7 +2837,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Un
                                     }
                                 }
                                 if let Some(live) = turn.response.live_request.as_ref() {
-                                    live.note_attempt_start(&provider.id, &provider.name, &model, 1);
+                                    live.note_attempt_start(&provider.id, &provider.name, &model, None, 1);
                                 }
                                 turn.response.upstream_model_id = Some(model);
                                 turn.response.upstream_request_body = Some(body.clone());

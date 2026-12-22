@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 41;
+pub const TARGET_SCHEMA_VERSION: i32 = 42;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -277,6 +277,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 41 {
         run_migration_step(conn, 41, migrate_v41)?;
+    }
+    if current_version < 42 {
+        run_migration_step(conn, 42, migrate_v42)?;
     }
 
     Ok(())
@@ -2254,6 +2257,20 @@ fn migrate_v41(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// v42: display-name snapshots for gateway request logs.
+///
+/// Both columns are additive and nullable, so no table is rebuilt: the
+/// `usage_daily_rollups` primary key already carries every aggregation
+/// dimension and does not need either column. `upstream_model_name` is the
+/// channel catalog's display alias for the upstream model; `provider_name` is
+/// the provider's display name at request time. Reads prefer the live catalog
+/// and fall back to these snapshots when the model or provider is gone.
+fn migrate_v42(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "proxy_request_logs", "upstream_model_name", "TEXT")?;
+    add_column_if_missing(conn, "proxy_request_logs", "provider_name", "TEXT")?;
+    Ok(())
+}
+
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {
     for (model_id, display_name, input, output, cache_read, cache_creation) in MODEL_PRICING_SEED {
         conn.execute(
@@ -2313,6 +2330,48 @@ mod tests {
 
         assert!(table_has_column(&conn, "proxy_request_logs", "aux_task").unwrap());
         assert!(table_has_column(&conn, "proxy_request_logs", "aux_route_source").unwrap());
+    }
+
+    #[test]
+    fn migrate_v42_adds_display_name_columns_idempotently_without_rebuilding_rollups() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (id INTEGER PRIMARY KEY);
+             CREATE TABLE usage_daily_rollups (
+                 date TEXT NOT NULL,
+                 app_type TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 request_model TEXT NOT NULL DEFAULT '',
+                 pricing_model TEXT NOT NULL DEFAULT '',
+                 pricing_tier TEXT NOT NULL DEFAULT '',
+                 project_path TEXT NOT NULL DEFAULT '',
+                 api_key_id TEXT NOT NULL DEFAULT '',
+                 request_count INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (date, app_type, provider_id, model, project_path, request_model, pricing_model, pricing_tier, api_key_id)
+             );
+             INSERT INTO usage_daily_rollups (date, app_type, provider_id, model, request_count)
+             VALUES ('2026-05-18', 'claude', 'provider-alpha', 'model-a', 3);",
+        )
+        .expect("create usage tables");
+
+        migrate_v42(&conn).expect("first migration");
+        migrate_v42(&conn).expect("second migration");
+
+        assert!(table_has_column(&conn, "proxy_request_logs", "upstream_model_name").unwrap());
+        assert!(table_has_column(&conn, "proxy_request_logs", "provider_name").unwrap());
+        let rollup_count: i64 = conn
+            .query_row(
+                "SELECT SUM(request_count) FROM usage_daily_rollups WHERE model = 'model-a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("rollup row stays untouched");
+        assert_eq!(rollup_count, 3);
+        assert!(
+            !table_has_column(&conn, "usage_daily_rollups", "upstream_model_name").unwrap(),
+            "v42 must not touch usage_daily_rollups"
+        );
     }
 
     #[test]

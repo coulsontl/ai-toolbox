@@ -320,6 +320,7 @@ pub(super) struct DebugHttpResponse {
     pub(super) ultrafast_cost_multiplier: Option<String>,
     pub(super) requested_model: Option<String>,
     pub(super) upstream_model_id: Option<String>,
+    pub(super) upstream_model_name: Option<String>,
     /// Codex auxiliary-task classification, when the request was one.
     pub(super) aux_task: Option<CodexAuxTaskKind>,
     /// `explicit` / `main` / `auto_kept` / `auto_fallback` / `none`.
@@ -715,6 +716,7 @@ pub(super) fn json_response(
         pricing_model_source: None,
         requested_model: None,
         upstream_model_id: None,
+        upstream_model_name: None,
         aux_task: None,
         aux_route_source: None,
         auxiliary: None,
@@ -778,6 +780,7 @@ pub(super) fn empty_response(
         pricing_model_source: None,
         requested_model: None,
         upstream_model_id: None,
+        upstream_model_name: None,
         aux_task: None,
         aux_route_source: None,
         auxiliary: None,
@@ -1790,6 +1793,7 @@ mod tests {
             pricing_model_source: None,
             requested_model: None,
             upstream_model_id: None,
+        upstream_model_name: None,
             aux_task: None,
             aux_route_source: None,
             auxiliary: None,

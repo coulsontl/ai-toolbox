@@ -451,6 +451,7 @@ export interface GatewayRequestDisplayInput {
   path?: string | null;
   requested_model?: string | null;
   upstream_model_id?: string | null;
+  upstream_model_name?: string | null;
 }
 
 export interface GatewayRequestDisplay {
@@ -464,7 +465,7 @@ export interface GatewayRequestDisplay {
 const REQUEST_EXPORT_FILE_NAME_FALLBACK = 'gateway-request';
 const placeholderModelValues = new Set(['', 'unknown', 'null', 'none']);
 
-const isPlaceholderModel = (value: string | null | undefined) =>
+export const isPlaceholderModel = (value: string | null | undefined) =>
   placeholderModelValues.has(value?.trim().toLowerCase() ?? '');
 
 /**
@@ -485,20 +486,93 @@ export const unpricedModelIds = (
     ),
   ).sort();
 
+/**
+ * Display text for the route a request actually took:
+ * `requested` → upstream label (upstream alias, or raw id when no alias).
+ *
+ * - A distinct upstream rewrite renders as `requested → upstreamLabel`.
+ * - When the alias happens to equal the requested model the arrow is dropped,
+ *   so a rewritten route never reads `assistant-1 → assistant-1`; the raw ids
+ *   stay available in the hover tooltip.
+ * - Without a recorded upstream id, a requested model plus an upstream alias
+ *   still shows both (`requested → alias`) so the requested model is not
+ *   dropped; an alias equal to the requested model collapses to `requested`.
+ * - With no requested model, the upstream alias wins over the raw id.
+ */
 export const formatModelRoute = (
   requestedModel: string | null,
   upstreamModelId: string | null,
   fallback: string,
+  upstreamModelName?: string | null,
 ) => {
   const requested = requestedModel?.trim() ?? '';
   const upstream = upstreamModelId?.trim() ?? '';
+  const upstreamAlias = upstreamModelName?.trim() ?? '';
   const hasRequested = !isPlaceholderModel(requested);
   const hasUpstream = !isPlaceholderModel(upstream);
-  const displayModel = hasRequested ? requested : hasUpstream ? upstream : fallback;
+  const effectiveUpstreamDisplay = upstreamAlias || upstream;
   if (hasRequested && hasUpstream && upstream !== requested) {
-    return `${requested} -> ${upstream}`;
+    if (effectiveUpstreamDisplay === requested) {
+      return requested;
+    }
+    return `${requested} → ${effectiveUpstreamDisplay}`;
   }
-  return displayModel;
+  if (hasRequested && !hasUpstream && upstreamAlias) {
+    if (upstreamAlias === requested) {
+      return requested;
+    }
+    return `${requested} → ${upstreamAlias}`;
+  }
+  if (hasRequested || hasUpstream) {
+    if (upstreamAlias) {
+      return upstreamAlias;
+    }
+    return hasRequested ? requested : upstream;
+  }
+  return fallback;
+};
+
+export interface GatewayModelRouteTooltipInput {
+  requestedModel?: string | null;
+  upstreamModelId?: string | null;
+  upstreamModelName?: string | null;
+  providerName?: string | null;
+  qualifiers?: Array<string | null | undefined>;
+}
+
+/**
+ * Full route description for hover titles: requested model, channel name and
+ * upstream alias, with the raw upstream id kept in parentheses whenever the
+ * alias hides it, followed by optional qualifiers (effort / service tier).
+ *
+ * Example: `assistant-1 → 渠道名 / Assistant-1-1214 (mode-a1b2c3d4e5f6) · high · Fast`.
+ */
+export const formatGatewayModelRouteTooltip = (
+  input: GatewayModelRouteTooltipInput,
+) => {
+  const requested = input.requestedModel?.trim() ?? '';
+  const upstream = input.upstreamModelId?.trim() ?? '';
+  const alias = input.upstreamModelName?.trim() ?? '';
+  const provider = input.providerName?.trim() ?? '';
+  const hasRequested = !isPlaceholderModel(requested);
+  const hasUpstream = !isPlaceholderModel(upstream);
+  const rawUpstream = hasUpstream ? upstream : '';
+  const upstreamLabel = alias && rawUpstream && alias !== rawUpstream
+    ? `${alias} (${rawUpstream})`
+    : alias || rawUpstream;
+  const channelPrefix = provider ? `${provider} / ` : '';
+  let route = '';
+  if (hasRequested && hasUpstream && upstream !== requested) {
+    route = `${requested} → ${channelPrefix}${upstreamLabel}`;
+  } else if (hasRequested && !hasUpstream && alias && alias !== requested) {
+    route = `${requested} → ${channelPrefix}${alias}`;
+  } else if (hasRequested || hasUpstream || alias) {
+    route = `${channelPrefix}${upstreamLabel || requested}`;
+  }
+  const qualifiers = (input.qualifiers ?? [])
+    .map((value) => value?.trim())
+    .filter((value): value is string => Boolean(value));
+  return [route, ...qualifiers].filter(Boolean).join(' · ');
 };
 
 const splitRequestPath = (path: string | null | undefined) => {
@@ -681,7 +755,12 @@ export const deriveGatewayRequestDisplay = (
   value: GatewayRequestDisplayInput,
 ): GatewayRequestDisplay => {
   const kind = gatewayRequestDisplayKind(value);
-  const modelText = formatModelRoute(value.requested_model ?? null, value.upstream_model_id ?? null, '-');
+  const modelText = formatModelRoute(
+    value.requested_model ?? null,
+    value.upstream_model_id ?? null,
+    '-',
+    value.upstream_model_name ?? null,
+  );
   if (kind === 'model') {
     return {
       kind,
@@ -707,7 +786,7 @@ export const sanitizeGatewayFileNamePart = (
 ) => {
   const normalized = value
     ?.trim()
-    .replace(/[\\/:*?"<>|\s]+/g, '-')
+    .replace(/[\\/:*?"<>|\s→]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
   return normalized || fallback;

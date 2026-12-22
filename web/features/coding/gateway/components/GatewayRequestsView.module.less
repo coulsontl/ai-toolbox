@@ -363,6 +363,27 @@
   gap: 4px;
 }
 
+/* Client (CLI) secondary line: Terminal icon marks the calling client so the
+   provider column never reads as if the provider id were a channel name. */
+.clientMeta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+
+  svg {
+    flex: 0 0 auto;
+    color: var(--color-text-tertiary);
+  }
+
+  span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
 .modelEffort {
   flex: 0 0 auto;
   color: var(--color-text-tertiary);
@@ -506,6 +527,40 @@
     white-space: normal;
     overflow-wrap: anywhere;
   }
+
+  .modelRouteDetail {
+    display: inline-flex;
+    min-width: 0;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 6px;
+    white-space: normal;
+  }
+
+  .modelRouteDetailName {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .modelRouteDetailRawId {
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--color-bg-elevated);
+    color: var(--color-text-tertiary);
+    font-size: 11px;
+    font-weight: 400;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .modelRouteDetailQualifiers {
+    color: var(--color-text-tertiary);
+    font-size: 11px;
+    font-weight: 400;
+    white-space: normal;
+  }
 }
 
 .attemptTimeline {
@@ -534,6 +589,12 @@
 
   .attemptErrorMessage {
     color: var(--color-status-error);
+  }
+
+  .attemptModel {
+    color: var(--color-text-secondary);
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    font-size: 10px;
   }
 }
 

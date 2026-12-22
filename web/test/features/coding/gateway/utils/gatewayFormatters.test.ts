@@ -11,6 +11,7 @@ import {
   formatDuration,
   formatDurationPair,
   formatGatewayUsageToolLabel,
+  formatGatewayModelRouteTooltip,
   formatModelRoute,
   formatModelWithEffort,
   formatModelQualifiers,
@@ -610,8 +611,115 @@ test('shouldShowBodyComparison only shows distinct stored bodies', () => {
 
 test('formatModelRoute ignores placeholder model values', () => {
   assert.equal(formatModelRoute('unknown', 'anthropic/claude-sonnet-4-5', '-'), 'anthropic/claude-sonnet-4-5');
-  assert.equal(formatModelRoute('claude-sonnet-4-5', 'anthropic/claude-sonnet-4-5', '-'), 'claude-sonnet-4-5 -> anthropic/claude-sonnet-4-5');
+  assert.equal(formatModelRoute('claude-sonnet-4-5', 'anthropic/claude-sonnet-4-5', '-'), 'claude-sonnet-4-5 → anthropic/claude-sonnet-4-5');
   assert.equal(formatModelRoute('unknown', 'unknown', '-'), '-');
+});
+
+test('formatModelRoute prefers upstream aliases and avoids duplicate arrows', () => {
+  assert.equal(
+    formatModelRoute('assistant-1', 'mode-a1b2c3d4e5f6', '-', 'Assistant-1-1214'),
+    'assistant-1 → Assistant-1-1214',
+  );
+  // No alias: the raw upstream id is the arrow target.
+  assert.equal(
+    formatModelRoute('assistant-1', 'mode-a1b2c3d4e5f6', '-'),
+    'assistant-1 → mode-a1b2c3d4e5f6',
+  );
+  // An alias that equals the request name must not render `x → x`; the raw id
+  // stays available through the hover tooltip.
+  assert.equal(
+    formatModelRoute('assistant-1', 'mode-a1b2c3d4e5f6', '-', ' assistant-1 '),
+    'assistant-1',
+  );
+  // Same upstream id (no rewrite): the alias wins over the raw id.
+  assert.equal(formatModelRoute('gpt-5', 'gpt-5', '-', ' GPT-5 '), 'GPT-5');
+  assert.equal(formatModelRoute('gpt-5', 'gpt-5', '-'), 'gpt-5');
+  // Missing/placeholder requested model falls back to the upstream alias/id.
+  assert.equal(
+    formatModelRoute(null, 'mode-a1b2c3d4e5f6', '-', 'Assistant-1-1214'),
+    'Assistant-1-1214',
+  );
+  assert.equal(formatModelRoute('unknown', 'mode-a1b2c3d4e5f6', '-'), 'mode-a1b2c3d4e5f6');
+  assert.equal(formatModelRoute('gpt-5', 'unknown', '-'), 'gpt-5');
+});
+
+test('formatModelRoute keeps the requested model when only an upstream alias exists', () => {
+  // Missing or placeholder upstream id with an alias: show both sides so the
+  // requested model is not dropped.
+  assert.equal(
+    formatModelRoute('assistant-1', null, '-', 'Assistant-1-1214'),
+    'assistant-1 → Assistant-1-1214',
+  );
+  assert.equal(
+    formatModelRoute('assistant-1', 'unknown', '-', 'Assistant-1-1214'),
+    'assistant-1 → Assistant-1-1214',
+  );
+  // An alias equal to the requested model collapses to one name, no arrow.
+  assert.equal(
+    formatModelRoute('assistant-1', null, '-', ' assistant-1 '),
+    'assistant-1',
+  );
+  // No alias: the requested model alone, unchanged.
+  assert.equal(formatModelRoute('assistant-1', null, '-'), 'assistant-1');
+  // No requested model but a recorded upstream id: the alias wins over the raw id.
+  assert.equal(
+    formatModelRoute('unknown', 'mode-a1b2c3d4e5f6', '-', 'Assistant-1-1214'),
+    'Assistant-1-1214',
+  );
+});
+
+test('model route tooltips keep channel, alias, raw upstream id and qualifiers', () => {
+  assert.equal(
+    formatGatewayModelRouteTooltip({
+      requestedModel: 'assistant-1',
+      upstreamModelId: 'mode-a1b2c3d4e5f6',
+      upstreamModelName: 'Assistant-1-1214',
+      providerName: '渠道名',
+      qualifiers: ['high', 'Fast', ' ', null],
+    }),
+    'assistant-1 → 渠道名 / Assistant-1-1214 (mode-a1b2c3d4e5f6) · high · Fast',
+  );
+  // Without an alias the raw upstream id is shown directly.
+  assert.equal(
+    formatGatewayModelRouteTooltip({
+      requestedModel: 'assistant-1',
+      upstreamModelId: 'mode-a1b2c3d4e5f6',
+      providerName: '渠道名',
+    }),
+    'assistant-1 → 渠道名 / mode-a1b2c3d4e5f6',
+  );
+  // Same upstream id with an alias: show alias + raw id without an arrow.
+  assert.equal(
+    formatGatewayModelRouteTooltip({
+      requestedModel: 'mode-a1b2c3d4e5f6',
+      upstreamModelId: 'mode-a1b2c3d4e5f6',
+      upstreamModelName: 'Assistant-1-1214',
+      providerName: '渠道名',
+    }),
+    '渠道名 / Assistant-1-1214 (mode-a1b2c3d4e5f6)',
+  );
+  // Placeholders and blank qualifiers never leak into the tooltip.
+  assert.equal(
+    formatGatewayModelRouteTooltip({
+      requestedModel: 'unknown',
+      upstreamModelId: 'gpt-5',
+      qualifiers: ['  ', null],
+    }),
+    'gpt-5',
+  );
+});
+
+test('deriveGatewayRequestDisplay uses the upstream alias in the model route text', () => {
+  const display = deriveGatewayRequestDisplay({
+    method: 'POST',
+    path: '/openai/v1/responses',
+    requested_model: 'assistant-1',
+    upstream_model_id: 'mode-a1b2c3d4e5f6',
+    upstream_model_name: 'Assistant-1-1214',
+  });
+  assert.equal(display.kind, 'model');
+  assert.equal(display.modelApplicable, true);
+  assert.equal(display.modelText, 'assistant-1 → Assistant-1-1214');
 });
 
 test('gateway request display detects model list endpoints across CLIs', () => {

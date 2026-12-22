@@ -639,6 +639,7 @@ mod tests {
             pricing_tier: None,
             requested_model: Some("claude".to_string()),
             upstream_model_id: Some("claude".to_string()),
+            upstream_model_name: None,
             reasoning_effort: Some("high".to_string()),
             service_tier: None,
             service_tier_multiplier: None,

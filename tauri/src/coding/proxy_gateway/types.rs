@@ -1225,6 +1225,8 @@ pub struct GatewayLiveRequestItem {
     pub path: String,
     pub requested_model: Option<String>,
     pub upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model_name: Option<String>,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
     pub request_kind: GatewayRequestKind,
@@ -1553,6 +1555,8 @@ pub struct GatewayRequestLogItem {
     pub provider_name: Option<String>,
     pub requested_model: Option<String>,
     pub upstream_model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model_name: Option<String>,
     pub reasoning_effort: Option<String>,
     /// Canonical billed service tier (`fast` / `ultrafast`) when the request ran
     /// on a premium OpenAI service tier, else `None`.
@@ -1658,6 +1662,29 @@ pub struct GatewayProviderStats {
     pub cache_hit_rate: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayModelStatsGroupBy {
+    Requested,
+    #[default]
+    Upstream,
+}
+
+/// One upstream model bucket under a requested-model statistics row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GatewayModelUpstreamBreakdown {
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    pub upstream_model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model_name: Option<String>,
+    pub request_count: u64,
+    pub total_tokens: u64,
+    pub total_cost_usd: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct GatewayModelStats {
@@ -1666,6 +1693,10 @@ pub struct GatewayModelStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_type: Option<String>,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_breakdown: Vec<GatewayModelUpstreamBreakdown>,
     pub request_count: u64,
     pub total_tokens: u64,
     pub total_cost_usd: String,
@@ -1772,6 +1803,8 @@ pub struct GatewayRequestLogSummary {
     pub pricing_tier: Option<String>,
     pub requested_model: Option<String>,
     pub upstream_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model_name: Option<String>,
     /// Explicit effort from the final upstream attempt, independent of body storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -1903,6 +1936,8 @@ pub struct GatewayProviderAttempt {
     pub provider_id: Option<String>,
     pub provider_name: Option<String>,
     pub upstream_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model_name: Option<String>,
     pub status_code: Option<u16>,
     pub success: bool,
     pub error_category: Option<String>,

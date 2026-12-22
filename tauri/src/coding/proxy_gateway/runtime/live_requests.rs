@@ -84,6 +84,7 @@ impl LiveRequestRegistry {
             path: init.path,
             requested_model: init.requested_model,
             upstream_model: None,
+            upstream_model_name: None,
             reasoning_effort: init.reasoning_effort,
             service_tier: init.service_tier,
             request_kind: init.request_kind,
@@ -230,6 +231,7 @@ impl LiveRequestGuard {
         provider_id: &str,
         provider_name: &str,
         upstream_model: &str,
+        upstream_model_name: Option<&str>,
         attempt_count: u32,
     ) {
         self.update(|item| {
@@ -244,6 +246,13 @@ impl LiveRequestGuard {
             }
             if item.upstream_model.as_deref() != Some(upstream_model) {
                 item.upstream_model = Some(upstream_model.to_string());
+                changed = true;
+            }
+            let normalized_model_name = upstream_model_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            if item.upstream_model_name.as_deref() != normalized_model_name {
+                item.upstream_model_name = normalized_model_name.map(str::to_string);
                 changed = true;
             }
             if item.attempt_count != attempt_count {
@@ -457,7 +466,13 @@ mod tests {
         );
         assert_eq!(snapshot[0].attempt_count, 0);
 
-        guard.note_attempt_start("provider-a", "Provider A", "upstream-model", 1);
+        guard.note_attempt_start(
+            "provider-a",
+            "Provider A",
+            "upstream-model",
+            Some("Upstream Model Alias"),
+            1,
+        );
         let snapshot = registry.snapshot();
         assert_eq!(snapshot[0].phase, GatewayLiveRequestPhase::Waiting);
         assert_eq!(snapshot[0].provider_id.as_deref(), Some("provider-a"));
@@ -465,6 +480,10 @@ mod tests {
         assert_eq!(
             snapshot[0].upstream_model.as_deref(),
             Some("upstream-model")
+        );
+        assert_eq!(
+            snapshot[0].upstream_model_name.as_deref(),
+            Some("Upstream Model Alias")
         );
         assert_eq!(snapshot[0].attempt_count, 1);
 
