@@ -335,7 +335,7 @@ pub(crate) fn build_windows_batch_script(
     launch_lines: &str,
     cleanup_lines: &str,
 ) -> String {
-    let cleanup_and_exit = format!("{cleanup_lines}del \"%~f0\" >nul 2>&1\r\n");
+    let cleanup_and_exit = format!("{cleanup_lines}(goto) 2>nul & del \"%~f0\"\r\n");
     let Some(path) = cwd else {
         return format!(
             "{preamble}{setup_lines}{launch_lines}{cleanup_and_exit}",
@@ -815,7 +815,7 @@ fn launch_wsl_windows(distro: &str, spec: &CliLaunchSpec) -> Result<(), String> 
     let content = format!(
         "{preamble}\
 wsl -d {distro} --exec bash {script}\r\n\
-del \"%~f0\" >nul 2>&1\r\n",
+(goto) 2>nul & del \"%~f0\"\r\n",
         preamble = windows_batch_preamble(),
         distro = distro,
         script = linux_script,
@@ -1023,7 +1023,7 @@ mod tests {
         assert!(!script.contains("goto :"));
         assert!(script.contains("codex --profile p\r\n"));
         assert_eq!(script.matches("del \"C:\\Temp\\a.json\"").count(), 1);
-        assert!(script.ends_with("del \"%~f0\" >nul 2>&1\r\n"));
+        assert!(script.ends_with("(goto) 2>nul & del \"%~f0\"\r\n"));
     }
 
     #[test]
@@ -1080,7 +1080,7 @@ mod tests {
         let cleanup_label = script.find("\r\n:ai_toolbox_cleanup\r\n").unwrap();
         assert!(failed_label < cleanup_label);
         assert!(cleanup_label < script.find("del \"C:\\Temp\\a.json\"").unwrap());
-        assert!(script.ends_with("del \"%~f0\" >nul 2>&1\r\n"));
+        assert!(script.ends_with("(goto) 2>nul & del \"%~f0\"\r\n"));
     }
 
     #[test]
@@ -1159,7 +1159,7 @@ mod tests {
         assert!(setlocal < command);
         assert!(command < endlocal);
         assert!(endlocal < del_catalog);
-        assert!(content.ends_with("del \"%~f0\" >nul 2>&1\r\n"));
+        assert!(content.ends_with("(goto) 2>nul & del \"%~f0\"\r\n"));
     }
 
     #[test]

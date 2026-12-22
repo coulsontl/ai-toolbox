@@ -106,6 +106,103 @@ const PROXY_KEPT_CLIENT_KEYS: &[&str] = &[
     "websocket_connect_timeout_ms",
 ];
 
+/// Top-level `[model_providers.<id>]` fields accepted by Codex 0.179's frozen
+/// `-c/--config` whitelist (`codex-rs/utils/cli/src/legacy_fields.rs`). Other
+/// keys are rejected by `-c` with `unknown configuration field`.
+const MODEL_PROVIDER_CLI_KEYS: &[&str] = &[
+    "auth",
+    "aws",
+    "base_url",
+    "capabilities",
+    "credential_file",
+    "env_http_headers",
+    "env_key",
+    "env_key_instructions",
+    "experimental_bearer_token",
+    "gateway_oauth",
+    "http_headers",
+    "location",
+    "model_catalog_url",
+    "name",
+    "project_id",
+    "query_params",
+    "request_max_retries",
+    "requires_openai_auth",
+    "stream_idle_timeout_ms",
+    "stream_max_retries",
+    "supports_standalone_web_search",
+    "supports_websockets",
+    "websocket_connect_timeout_ms",
+    "wire_api",
+];
+
+/// Free-form string-map subtables: every key is forwarded verbatim.
+const MODEL_PROVIDER_FREE_MAP_CLI_KEYS: &[&str] =
+    &["http_headers", "env_http_headers", "query_params"];
+
+/// Restricted nested `[model_providers.<id>.*]` subtables in the `-c`
+/// whitelist.
+const MODEL_PROVIDER_AUTH_CLI_KEYS: &[&str] = &[
+    "args",
+    "command",
+    "cwd",
+    "refresh_interval_ms",
+    "timeout_ms",
+];
+const MODEL_PROVIDER_AWS_CLI_KEYS: &[&str] =
+    &["auth_refresh", "credential_export", "profile", "region"];
+const MODEL_PROVIDER_COMMAND_CLI_KEYS: &[&str] = &["args", "command", "timeout_ms"];
+const MODEL_PROVIDER_CAPABILITIES_CLI_KEYS: &[&str] = &[
+    "cyber_access_programs",
+    "external_web_access",
+    "remote_compaction",
+];
+const MODEL_PROVIDER_GATEWAY_OAUTH_CLI_KEYS: &[&str] = &[
+    "authorization_url",
+    "client_id",
+    "credential_export",
+    "credentials_store",
+    "delivery",
+    "device_authorization_url",
+    "redirect_port",
+    "resource",
+    "scopes",
+    "token_url",
+];
+const MODEL_PROVIDER_GATEWAY_OAUTH_DELIVERY_CLI_KEYS: &[&str] = &["kind", "name", "scheme"];
+
+/// Real `ModelProviderInfo` fields that exist in `config.toml` but are not in
+/// the `-c` frozen whitelist. A live leftover bearing one of these still
+/// belongs to the applied provider and must be refused.
+const MODEL_PROVIDER_KNOWN_NON_CLI_KEYS: &[&str] = &["usage_url", "include_internal_metadata"];
+
+/// Provider-card top-level keys forwarded as `-c` overrides. Every key here
+/// is also accepted by Codex 0.179's `-c` whitelist.
+const PROVIDER_MANAGED_TOP_KEYS: &[&str] = &[
+    "model",
+    "review_model",
+    "model_reasoning_effort",
+    "plan_mode_reasoning_effort",
+    "web_search",
+    "model_context_window",
+    "model_auto_compact_token_limit",
+    "model_verbosity",
+    "approval_policy",
+    "sandbox_mode",
+];
+
+/// Provider-card top-level keys intentionally skipped without a warning.
+const PROVIDER_SKIPPED_TOP_KEYS: &[&str] = &[
+    "model_provider",
+    "model_providers",
+    "model_catalog_json",
+    "model_supports_reasoning_summaries",
+];
+
+/// `[features]` keys owned by the launch path.
+const PROVIDER_MANAGED_FEATURE_KEYS: &[&str] =
+    &["untrusted_as_tool_output", "api_key_model_discovery"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CodexLaunchPlan {
     /// `-c key=value` override values.
@@ -215,13 +312,7 @@ fn apply_provider_feature_overrides(
 fn collect_provider_overrides(provider_doc: &DocumentMut) -> ProviderOverrides {
     let mut collected = ProviderOverrides::default();
     for (key, item) in provider_doc.as_table().iter() {
-        if matches!(
-            key,
-            "model_provider"
-                | "model_providers"
-                | "model_catalog_json"
-                | "model_supports_reasoning_summaries"
-        ) {
+        if PROVIDER_SKIPPED_TOP_KEYS.contains(&key) {
             continue;
         }
         match key {
@@ -231,6 +322,12 @@ fn collect_provider_overrides(provider_doc: &DocumentMut) -> ProviderOverrides {
                     continue;
                 };
                 for (feature_key, feature_item) in features.iter() {
+                    if !PROVIDER_MANAGED_FEATURE_KEYS.contains(&feature_key) {
+                        log::warn!(
+                            "[Codex] launch skips unmanaged provider feature key: features.{feature_key}"
+                        );
+                        continue;
+                    }
                     if let Some(rendered) = render_item(feature_item) {
                         collected.top.push(format!(
                             "features.{}={rendered}",
@@ -244,6 +341,15 @@ fn collect_provider_overrides(provider_doc: &DocumentMut) -> ProviderOverrides {
                     continue;
                 };
                 for (nested_key, nested_item) in table.iter() {
+                    let managed = CODEX_FLOOR_NESTED.iter().any(|segments| {
+                        segments.len() == 2 && segments[0] == key && segments[1] == nested_key
+                    });
+                    if !managed {
+                        log::warn!(
+                            "[Codex] launch skips unmanaged provider config key: {key}.{nested_key}"
+                        );
+                        continue;
+                    }
                     if let Some(rendered) = render_item(nested_item) {
                         collected.nested.push(format!(
                             "{}.{}={rendered}",
@@ -256,13 +362,16 @@ fn collect_provider_overrides(provider_doc: &DocumentMut) -> ProviderOverrides {
                     }
                 }
             }
-            _ => {
+            _ if PROVIDER_MANAGED_TOP_KEYS.contains(&key) => {
                 if let Some(rendered) = render_item(item) {
                     collected
                         .top
                         .push(format!("{}={rendered}", toml_key(key)));
                     collected.top_keys.push(key.to_string());
                 }
+            }
+            _ => {
+                log::warn!("[Codex] launch skips unmanaged provider config key: {key}");
             }
         }
     }
@@ -351,6 +460,82 @@ fn value_at<'a>(root: &'a Table, segments: &[&str]) -> Option<&'a TomlValue> {
     current.get(last)?.as_value()
 }
 
+#[derive(Clone, Copy)]
+enum ProviderCliTableKind {
+    Root,
+    Auth,
+    Aws,
+    AwsCommand,
+    Capabilities,
+    GatewayOAuth,
+    GatewayOAuthCommand,
+    GatewayOAuthDelivery,
+}
+
+/// Drop `[model_providers.<id>]` keys that Codex 0.179's `-c` frozen
+/// whitelist rejects. Only the launch payload is filtered; the database and
+/// live `config.toml` stay untouched. Unknown keys are warned by path only,
+/// never by value.
+fn filter_provider_table_for_cli(provider_id: &str, provider_table: &mut Table) {
+    let prefix = format!("model_providers.{provider_id}");
+    filter_provider_cli_table(provider_table, &prefix, ProviderCliTableKind::Root);
+}
+
+fn filter_provider_cli_table(table: &mut dyn TableLike, prefix: &str, kind: ProviderCliTableKind) {
+    let allowed_keys: &[&str] = match kind {
+        ProviderCliTableKind::Root => MODEL_PROVIDER_CLI_KEYS,
+        ProviderCliTableKind::Auth => MODEL_PROVIDER_AUTH_CLI_KEYS,
+        ProviderCliTableKind::Aws => MODEL_PROVIDER_AWS_CLI_KEYS,
+        ProviderCliTableKind::AwsCommand => MODEL_PROVIDER_COMMAND_CLI_KEYS,
+        ProviderCliTableKind::Capabilities => MODEL_PROVIDER_CAPABILITIES_CLI_KEYS,
+        ProviderCliTableKind::GatewayOAuth => MODEL_PROVIDER_GATEWAY_OAUTH_CLI_KEYS,
+        ProviderCliTableKind::GatewayOAuthCommand => MODEL_PROVIDER_COMMAND_CLI_KEYS,
+        ProviderCliTableKind::GatewayOAuthDelivery => {
+            MODEL_PROVIDER_GATEWAY_OAUTH_DELIVERY_CLI_KEYS
+        }
+    };
+    let keys: Vec<String> = table.iter().map(|(key, _)| key.to_string()).collect();
+    for key in keys {
+        if !allowed_keys.contains(&key.as_str()) {
+            log::warn!("[Codex] launch skips unsupported -c provider field: {prefix}.{key}");
+            table.remove(&key);
+            continue;
+        }
+        if matches!(kind, ProviderCliTableKind::Root)
+            && MODEL_PROVIDER_FREE_MAP_CLI_KEYS.contains(&key.as_str())
+        {
+            continue;
+        }
+        let child_kind = match (kind, key.as_str()) {
+            (ProviderCliTableKind::Root, "auth") => Some(ProviderCliTableKind::Auth),
+            (ProviderCliTableKind::Root, "aws") => Some(ProviderCliTableKind::Aws),
+            (ProviderCliTableKind::Root, "capabilities") => {
+                Some(ProviderCliTableKind::Capabilities)
+            }
+            (ProviderCliTableKind::Root, "gateway_oauth") => {
+                Some(ProviderCliTableKind::GatewayOAuth)
+            }
+            (ProviderCliTableKind::Aws, "auth_refresh")
+            | (ProviderCliTableKind::Aws, "credential_export") => {
+                Some(ProviderCliTableKind::AwsCommand)
+            }
+            (ProviderCliTableKind::GatewayOAuth, "credential_export") => {
+                Some(ProviderCliTableKind::GatewayOAuthCommand)
+            }
+            (ProviderCliTableKind::GatewayOAuth, "delivery") => {
+                Some(ProviderCliTableKind::GatewayOAuthDelivery)
+            }
+            _ => None,
+        };
+        if let Some(child_kind) = child_kind {
+            if let Some(child_table) = table.get_mut(&key).and_then(Item::as_table_like_mut) {
+                let child_prefix = format!("{prefix}.{key}");
+                filter_provider_cli_table(child_table, &child_prefix, child_kind);
+            }
+        }
+    }
+}
+
 /// Keys in the live provider table that our `-c` provider table override
 /// cannot cover. `root` is true for the provider table itself.
 fn uncovered_keys(
@@ -371,10 +556,16 @@ fn uncovered_keys(
                 }
             }
             None => {
+                // Unknown keys outside the `-c` whitelist and unknown to
+                // `ModelProviderInfo` are also ignored by Codex when loading
+                // `config.toml`, so they cannot leak into this launch.
+                let harmless_unknown = root
+                    && !MODEL_PROVIDER_CLI_KEYS.contains(&key)
+                    && !MODEL_PROVIDER_KNOWN_NON_CLI_KEYS.contains(&key);
                 let neutralized = root
                     && ((key == "experimental_bearer_token" && ours.contains_key("env_key"))
                         || PROXY_KEPT_CLIENT_KEYS.contains(&key));
-                if !neutralized {
+                if !harmless_unknown && !neutralized {
                     out.push(path);
                 }
             }
@@ -449,8 +640,27 @@ impl Neutral<'_> {
                 .map_or(Leftover::Uncovered, |window| {
                     Leftover::Set(window.to_string())
                 }),
+            "model_auto_compact_token_limit" => self.auto_compact_token_limit(),
             _ => Leftover::Uncovered,
         }
+    }
+
+    fn auto_compact_token_limit(&self) -> Leftover {
+        let limit = self
+            .entry
+            .and_then(|entry| entry.get("auto_compact_token_limit"))
+            .and_then(Value::as_u64)
+            .filter(|limit| *limit > 0)
+            .or_else(|| {
+                self.entry
+                    .and_then(|entry| entry.get("context_window"))
+                    .and_then(Value::as_u64)
+                    .filter(|window| *window > 0)
+                    .map(|window| (u128::from(window) * 9 / 10) as u64)
+            });
+        limit.map_or(Leftover::Uncovered, |limit| {
+            Leftover::Set(limit.to_string())
+        })
     }
 
     fn nested(&self, segments: &[&str]) -> Leftover {
@@ -621,6 +831,8 @@ fn build_launch_plan(
                 }
             }
         }
+
+        filter_provider_table_for_cli(&provider_id, &mut provider_table);
 
         if let Some(base) = live_provider_table(&live, &provider_id) {
             uncovered_keys(
@@ -1013,7 +1225,7 @@ pub(crate) async fn launch_codex_provider_cli_session(
 mod tests {
     use super::{
         build_launch_invocation, build_launch_plan, sanitize_provider_id_for_filename,
-        CodexCatalogToolProfile, CodexLaunchPlan, AI_TOOLBOX_CODEX_API_KEY,
+        CodexCatalogToolProfile, CodexLaunchPlan, Leftover, Neutral, AI_TOOLBOX_CODEX_API_KEY,
         CODEX_OVERRIDE_BATCH_VAR_LIMIT,
     };
 
@@ -1778,6 +1990,184 @@ http_headers = { "X-Api-Key" = "other-secret" }
     }
 
     #[test]
+    fn provider_table_is_filtered_to_codex_cli_whitelist() {
+        let config = r#"
+model = "kimi-k2"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Kimi"
+base_url = "https://api.moonshot.cn/v1"
+wire_api = "responses"
+model_catalog_url = "https://relay.example/catalog"
+request_max_retries = 3
+supports_standalone_web_search = true
+http_headers = { "X-Test" = "one", "X-Other" = "two" }
+env_http_headers = { "X-Env" = "ENV_VAR" }
+query_params = { "api-version" = "2025-01-01", "extra" = "yes" }
+retryOn429 = true
+
+[model_providers.custom.capabilities]
+remote_compaction = true
+external_web_access = false
+unknown_capability = "drop-me"
+
+[model_providers.custom.auth]
+command = "auth-helper"
+args = ["--login"]
+cwd = "/tmp"
+refresh_interval_ms = 60000
+timeout_ms = 5000
+unknown_auth = "drop-me"
+
+[model_providers.custom.aws]
+profile = "prod"
+region = "us-east-1"
+unknown_aws = "drop-me"
+
+[model_providers.custom.aws.auth_refresh]
+command = "refresh-helper"
+args = ["--refresh"]
+timeout_ms = 1000
+unknown_aws_refresh = "drop-me"
+
+[model_providers.custom.aws.credential_export]
+command = "aws-export-helper"
+args = ["--export"]
+timeout_ms = 2000
+unknown_aws_export = "drop-me"
+
+[model_providers.custom.gateway_oauth]
+authorization_url = "https://auth.example/authorize"
+client_id = "client"
+credential_export = { command = "oauth-export", args = ["--x"], timeout_ms = 3000, unknown_oauth_export = "drop-me" }
+credentials_store = "file"
+delivery = { kind = "header", name = "X-Token", scheme = "Bearer", unknown_delivery = "drop-me" }
+device_authorization_url = "https://auth.example/device"
+redirect_port = 1455
+resource = "https://api.example"
+scopes = ["read", "write"]
+token_url = "https://auth.example/token"
+unknown_gateway_oauth = "drop-me"
+"#;
+        let plan = build_plan(
+            "Kimi",
+            "custom",
+            &settings(config, None),
+            CodexCatalogToolProfile::Full,
+            "",
+        )
+        .unwrap();
+        let table = provider_table_override(&plan, "custom");
+        for expected in [
+            "model_catalog_url='https://relay.example/catalog'",
+            "request_max_retries=3",
+            "supports_standalone_web_search=true",
+            "X-Test='one'",
+            "X-Other='two'",
+            "X-Env='ENV_VAR'",
+            "api-version='2025-01-01'",
+            "extra='yes'",
+            "remote_compaction=true",
+            "external_web_access=false",
+            "command='auth-helper'",
+            "args=['--login']",
+            "cwd='/tmp'",
+            "refresh_interval_ms=60000",
+            "timeout_ms=5000",
+            "profile='prod'",
+            "region='us-east-1'",
+            "command='refresh-helper'",
+            "args=['--refresh']",
+            "command='aws-export-helper'",
+            "authorization_url='https://auth.example/authorize'",
+            "client_id='client'",
+            "command='oauth-export'",
+            "credentials_store='file'",
+            "kind='header'",
+            "name='X-Token'",
+            "scheme='Bearer'",
+            "device_authorization_url='https://auth.example/device'",
+            "redirect_port=1455",
+            "resource='https://api.example'",
+            "scopes=['read','write']",
+            "token_url='https://auth.example/token'",
+        ] {
+            assert!(table.contains(expected), "missing {expected}: {table}");
+        }
+        for dropped in [
+            "retryOn429",
+            "drop-me",
+            "unknown_capability",
+            "unknown_auth",
+            "unknown_aws",
+            "unknown_aws_refresh",
+            "unknown_aws_export",
+            "unknown_oauth_export",
+            "unknown_delivery",
+            "unknown_gateway_oauth",
+        ] {
+            assert!(!table.contains(dropped), "leaked {dropped}: {table}");
+            assert!(
+                plan.overrides.iter().all(|item| !item.contains(dropped)),
+                "leaked {dropped} into overrides: {:?}",
+                plan.overrides
+            );
+        }
+    }
+
+    #[test]
+    fn live_provider_table_unknown_cli_keys_are_harmless_but_real_fields_refuse() {
+        let live_with_unknown = r#"[model_providers.custom]
+name = "Other"
+base_url = "https://other.example/v1"
+wire_api = "responses"
+retryOn429 = true
+unknown_live_field = "ignored"
+"#;
+        let plan = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            live_with_unknown,
+        )
+        .unwrap();
+        assert_eq!(
+            provider_table_override(&plan, "custom")
+                .matches("retryOn429")
+                .count(),
+            0
+        );
+
+        let live_with_real_fields = r#"[model_providers.custom]
+name = "Other"
+base_url = "https://other.example/v1"
+wire_api = "responses"
+retryOn429 = true
+usage_url = "https://other.example/usage"
+include_internal_metadata = true
+http_headers = { "X-Api-Key" = "other-secret" }
+"#;
+        let error = build_plan(
+            "Kimi",
+            "custom",
+            &settings(KIMI_CONFIG, Some("sk-kimi")),
+            CodexCatalogToolProfile::Full,
+            live_with_real_fields,
+        )
+        .unwrap_err();
+        for key in [
+            "model_providers.custom.usage_url",
+            "model_providers.custom.include_internal_metadata",
+            "model_providers.custom.http_headers",
+        ] {
+            assert!(error.contains(key), "missing {key}: {error}");
+        }
+        assert!(!error.contains("retryOn429"), "error={error}");
+    }
+
+    #[test]
     fn keyless_card_cannot_mask_a_leftover_bearer_but_managed_key_can() {
         let live = r#"[model_providers.custom]
 name = "Paid"
@@ -1922,26 +2312,91 @@ name = "Kimi"
 base_url = "https://api.moonshot.cn/v1"
 wire_api = "responses"
 "#;
-        let error = build_plan(
-            "Kimi",
-            "custom",
-            &settings(config, None),
-            CodexCatalogToolProfile::Full,
-            "model_context_window = 1000000\n",
-        )
-        .unwrap_err();
-        assert!(error.contains("model_context_window"), "error={error}");
+        for (live, leftover_key) in [
+            ("model_context_window = 1000000\n", "model_context_window"),
+            (
+                "model_auto_compact_token_limit = 500000\n",
+                "model_auto_compact_token_limit",
+            ),
+        ] {
+            let error = build_plan(
+                "Kimi",
+                "custom",
+                &settings(config, None),
+                CodexCatalogToolProfile::Full,
+                live,
+            )
+            .unwrap_err();
+            assert!(error.contains(leftover_key), "error={error}");
+        }
 
         let live = "model_auto_compact_token_limit = 500000\n";
-        let error = build_plan(
+        let plan = build_plan(
             "Kimi",
             "custom",
             &settings(KIMI_CONFIG, Some("sk-kimi")),
             CodexCatalogToolProfile::Full,
             live,
         )
-        .unwrap_err();
-        assert!(error.contains("model_auto_compact_token_limit"), "error={error}");
+        .unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_str(plan.catalog_json.as_deref().unwrap()).unwrap();
+        let context_window = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == "kimi-k2")
+            .and_then(|entry| entry["context_window"].as_u64())
+            .unwrap();
+        let expected_limit = (u128::from(context_window) * 9 / 10) as u64;
+        assert!(plan
+            .overrides
+            .contains(&format!("model_auto_compact_token_limit={expected_limit}")));
+        assert!(!plan
+            .overrides
+            .iter()
+            .any(|item| item == "model_auto_compact_token_limit=500000"));
+    }
+
+    #[test]
+    fn auto_compact_limit_prefers_catalog_limit_then_context_window_fallback() {
+        let entry_with_limit = serde_json::json!({
+            "auto_compact_token_limit": 123456,
+            "context_window": 1000000,
+        });
+        let neutral = Neutral {
+            model: Some("m"),
+            entry: Some(&entry_with_limit),
+            catalog: true,
+        };
+        assert!(matches!(
+            neutral.top("model_auto_compact_token_limit"),
+            Leftover::Set(value) if value == "123456"
+        ));
+
+        let entry_without_limit = serde_json::json!({
+            "auto_compact_token_limit": 0,
+            "context_window": 1000000,
+        });
+        let neutral = Neutral {
+            model: Some("m"),
+            entry: Some(&entry_without_limit),
+            catalog: true,
+        };
+        assert!(matches!(
+            neutral.top("model_auto_compact_token_limit"),
+            Leftover::Set(value) if value == "900000"
+        ));
+
+        let neutral_without_entry = Neutral {
+            model: Some("m"),
+            entry: None,
+            catalog: false,
+        };
+        assert!(matches!(
+            neutral_without_entry.top("model_auto_compact_token_limit"),
+            Leftover::Uncovered
+        ));
     }
 
     #[test]
@@ -2067,23 +2522,38 @@ wire_api = "responses"
     }
 
     #[test]
-    fn provider_top_level_arrays_tables_and_nested_keys_are_forwarded() {
+    fn provider_managed_top_and_nested_keys_are_forwarded_and_unmanaged_skipped() {
         let config = r#"
 model = "kimi-k2"
 model_provider = "custom"
+review_model = "kimi-k2-review"
+model_reasoning_effort = "high"
+plan_mode_reasoning_effort = "medium"
+web_search = true
+model_context_window = 256000
+model_auto_compact_token_limit = 200000
+model_verbosity = "low"
 approval_policy = "on-request"
+sandbox_mode = "workspace-write"
 notify = ["/bin/notify", "done"]
 sandbox_workspace_write = { network_access = true }
+custom_unknown_key = "ignored"
 
 [features]
+untrusted_as_tool_output = false
+api_key_model_discovery = true
 shell_snapshot = true
+unknown_flag = true
 
 [agents]
 default_subagent_model = "kimi-k2"
+default_subagent_reasoning_effort = "high"
 max_depth = 3
 
 [memories]
 extract_model = "kimi-k2"
+consolidation_model = "kimi-k2-mem"
+unmanaged_key = true
 
 [model_providers.custom]
 name = "Kimi"
@@ -2091,6 +2561,7 @@ base_url = "https://api.moonshot.cn/v1"
 wire_api = "responses"
 "#;
         let live = r#"model_reasoning_effort = "xhigh"
+model_auto_compact_token_limit = 500000
 
 [agents]
 default_subagent_model = "other-mini"
@@ -2103,35 +2574,64 @@ default_subagent_model = "other-mini"
             live,
         )
         .unwrap();
-        assert!(plan
-            .overrides
-            .contains(&"approval_policy='on-request'".to_string()));
-        assert!(plan
-            .overrides
-            .contains(&"notify=['/bin/notify','done']".to_string()));
-        assert!(plan
-            .overrides
-            .contains(&"sandbox_workspace_write={network_access=true}".to_string()));
-        assert!(plan
-            .overrides
-            .contains(&"features.shell_snapshot=true".to_string()));
-        assert!(plan
-            .overrides
-            .contains(&"agents.default_subagent_model='kimi-k2'".to_string()));
-        assert!(plan.overrides.contains(&"agents.max_depth=3".to_string()));
-        assert!(plan
-            .overrides
-            .contains(&"memories.extract_model='kimi-k2'".to_string()));
-        // Provider-declared nested keys are not duplicated by neutralization.
-        assert_eq!(
-            plan.overrides
-                .iter()
-                .filter(|item| item.starts_with("agents.default_subagent_model="))
-                .count(),
-            1
-        );
-        // Live effort still neutralized.
-        assert!(plan
+        for expected in [
+            "review_model='kimi-k2-review'",
+            "model_reasoning_effort='high'",
+            "plan_mode_reasoning_effort='medium'",
+            "web_search=true",
+            "model_context_window=256000",
+            "model_auto_compact_token_limit=200000",
+            "model_verbosity='low'",
+            "approval_policy='on-request'",
+            "sandbox_mode='workspace-write'",
+            "features.untrusted_as_tool_output=false",
+            "features.api_key_model_discovery=true",
+            "agents.default_subagent_model='kimi-k2'",
+            "agents.default_subagent_reasoning_effort='high'",
+            "memories.extract_model='kimi-k2'",
+            "memories.consolidation_model='kimi-k2-mem'",
+        ] {
+            assert!(
+                plan.overrides.contains(&expected.to_string()),
+                "missing {expected}: {:?}",
+                plan.overrides
+            );
+        }
+        for skipped_prefix in [
+            "notify=",
+            "sandbox_workspace_write=",
+            "custom_unknown_key=",
+            "features.shell_snapshot=",
+            "features.unknown_flag=",
+            "agents.max_depth=",
+            "memories.unmanaged_key=",
+        ] {
+            assert!(
+                plan.overrides
+                    .iter()
+                    .all(|item| !item.starts_with(skipped_prefix)),
+                "unmanaged key leaked {skipped_prefix}: {:?}",
+                plan.overrides
+            );
+        }
+        // Provider-declared managed keys are not duplicated by neutralization.
+        for prefix in [
+            "model_reasoning_effort=",
+            "model_auto_compact_token_limit=",
+            "agents.default_subagent_model=",
+        ] {
+            assert_eq!(
+                plan.overrides
+                    .iter()
+                    .filter(|item| item.starts_with(prefix))
+                    .count(),
+                1,
+                "duplicate neutralization for {prefix}: {:?}",
+                plan.overrides
+            );
+        }
+        // Live leftover effort is not neutralized because the card sets its own.
+        assert!(!plan
             .overrides
             .contains(&"model_reasoning_effort='medium'".to_string()));
     }
