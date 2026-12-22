@@ -175,23 +175,28 @@ test('plugin shortcut top tabs are opt-in and default off on every side', () => 
   assert.doesNotMatch(frontendDefault, /pluginAccounts/);
   assert.doesNotMatch(frontendDefault, /pluginRoutes/);
   assert.doesNotMatch(frontendDefault, /pluginPersonas/);
+  assert.doesNotMatch(frontendDefault, /pluginTasks/);
   assert.doesNotMatch(runtimeVisibleTabsSource, /pluginAccounts/);
   assert.doesNotMatch(runtimeVisibleTabsSource, /pluginRoutes/);
   assert.doesNotMatch(runtimeVisibleTabsSource, /pluginPersonas/);
+  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginTasks/);
   // Neither the backend defaults nor any historical baseline may ship the keys.
-  assert.doesNotMatch(backendSettingsSource, /pluginAccounts|pluginRoutes|pluginPersonas/);
-  assert.doesNotMatch(backendAdapterSource, /pluginAccounts|pluginRoutes|pluginPersonas/);
+  assert.doesNotMatch(backendSettingsSource, /pluginAccounts|pluginRoutes|pluginPersonas|pluginTasks/);
+  assert.doesNotMatch(backendAdapterSource, /pluginAccounts|pluginRoutes|pluginPersonas|pluginTasks/);
   // These are top-tab shortcuts, not sidebar pages or syncable modules.
   assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginAccounts/);
   assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginRoutes/);
   assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginPersonas/);
+  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginTasks/);
 
   assert.equal(zhLocale.subModules.pluginAccounts, '渠道与账号');
   assert.equal(zhLocale.subModules.pluginRoutes, '模型路由');
   assert.equal(zhLocale.subModules.pluginPersonas, '人设管理');
+  assert.equal(zhLocale.subModules.pluginTasks, '定时任务');
   assert.equal(enLocale.subModules.pluginAccounts, 'Channels & Accounts');
   assert.equal(enLocale.subModules.pluginRoutes, 'Model Routes');
   assert.equal(enLocale.subModules.pluginPersonas, 'Personas');
+  assert.equal(enLocale.subModules.pluginTasks, 'Scheduled Tasks');
 });
 
 test('gateway shortcut top tabs are opt-in and render standalone Gateway views', () => {
@@ -229,6 +234,7 @@ test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsBut
   assert.match(modulesSource, /key: 'pluginAccounts'[^\n]*path: '\/plugins\/tab\/accounts'/);
   assert.match(modulesSource, /key: 'pluginRoutes'[^\n]*path: '\/plugins\/tab\/routes'/);
   assert.match(modulesSource, /key: 'pluginPersonas'[^\n]*path: '\/plugins\/tab\/personas'/);
+  assert.match(modulesSource, /key: 'pluginTasks'[^\n]*path: '\/plugins\/tab\/tasks'/);
   assert.match(modulesSource, /key: 'gatewayStatistics'[^\n]*path: '\/gateway\/tab\/statistics'/);
   assert.match(modulesSource, /key: 'gatewayRequests'[^\n]*path: '\/gateway\/tab\/requests'/);
   assert.match(
@@ -270,6 +276,11 @@ test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsBut
   assert.match(
     mainLayoutSource,
     /<UserCog size=\{16\} className=\{styles\.tabIconColor\} \/>/,
+  );
+  assert.match(mainLayoutSource, /tab\.key === 'pluginTasks'/);
+  assert.match(
+    mainLayoutSource,
+    /<Clock size=\{16\} className=\{styles\.tabIconColor\} \/>/,
   );
   assert.match(mainLayoutSource, /tab\.key === 'gatewayStatistics'/);
   assert.match(
@@ -360,7 +371,7 @@ test('standalone top-bar plugin tabs render without plugin-center chrome', () =>
 test('Module Visibility exposes plugin shortcuts and pinned plugin pages on the left row', () => {
   assert.match(
     generalSettingsSource,
-    /const PLUGIN_SHORTCUT_TABS = \['pluginAccounts', 'pluginRoutes', 'pluginPersonas'\] as const;/,
+    /const PLUGIN_SHORTCUT_TABS = \['pluginAccounts', 'pluginRoutes', 'pluginPersonas', 'pluginTasks'\] as const;/,
   );
   assert.match(
     generalSettingsSource,

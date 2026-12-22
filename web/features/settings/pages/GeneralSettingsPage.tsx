@@ -167,7 +167,7 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
 const CODING_TABS = ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy'] as const;
 
 /** Built-in plugin shortcuts toggleable from the left row (opt-in, off by default). */
-const PLUGIN_SHORTCUT_TABS = ['pluginAccounts', 'pluginRoutes', 'pluginPersonas'] as const;
+const PLUGIN_SHORTCUT_TABS = ['pluginAccounts', 'pluginRoutes', 'pluginPersonas', 'pluginTasks'] as const;
 
 /** Built-in gateway shortcuts toggleable from the left row (opt-in, off by default). */
 const GATEWAY_SHORTCUT_TABS = ['gatewayStatistics', 'gatewayRequests'] as const;

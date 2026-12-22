@@ -37,6 +37,7 @@
     "pluginAccounts": "Channels & Accounts",
     "pluginRoutes": "Model Routes",
     "pluginPersonas": "Personas",
+    "pluginTasks": "Scheduled Tasks",
     "gatewayStatistics": "Usage Stats",
     "gatewayRequests": "Request Logs"
   },

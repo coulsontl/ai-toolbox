@@ -54,8 +54,9 @@ test('statistics view silently refreshes plugin contributions on plugin events',
   );
 });
 
-test('statistics view defaults model grouping to requested and refreshes only model stats on toggle', () => {
-  assert.match(statisticsSource, /useState<GatewayModelStatsGroupBy>\('requested'\)/);
+test('statistics view defaults model grouping to upstream and refreshes only model stats on toggle', () => {
+  assert.match(statisticsSource, /useState<GatewayModelStatsGroupBy>\('upstream'\)/);
+  assert.match(statisticsSource, /useRef<GatewayModelStatsGroupBy>\('upstream'\)/);
   assert.match(
     statisticsSource,
     /getProxyGatewayModelStats\(\s*resolvedRange\.startDate,\s*resolvedRange\.endDate,\s*effectiveCliKey,\s*groupBy,\s*\)/,

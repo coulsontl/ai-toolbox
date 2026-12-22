@@ -18,7 +18,6 @@ import {
   listPluginAccounts,
   listPluginActions,
   listPluginApiKeys,
-  listPluginMarkets,
   listPluginModelRoutes,
   listPluginSearches,
   listPluginTasks,
@@ -31,7 +30,6 @@ import {
   setPluginPageSort,
   type BunRuntimeStatus,
   type InstalledPluginRecord,
-  type MarketSourceRecord,
   type MiddlewareStateView,
   type PluginAccountSummary,
   type PluginListSortMode,
@@ -158,7 +156,6 @@ const PluginsPage: React.FC = () => {
   const [tasksRefreshKey, setTasksRefreshKey] = React.useState(0);
   const [searchSourceCount, setSearchSourceCount] = React.useState(0);
   const [mcpToolCount, setMcpToolCount] = React.useState(0);
-  const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
   const [middlewareStates, setMiddlewareStates] = React.useState<MiddlewareStateView[]>([]);
   const [bunStatus, setBunStatus] = React.useState<BunRuntimeStatus | null>(null);
   const [pluginSettings, setPluginSettings] = React.useState<PluginSettings | null>(null);
@@ -327,7 +324,6 @@ const PluginsPage: React.FC = () => {
       Promise.allSettled([
         listInstalledPlugins(),
         listPluginAccounts(),
-        listPluginMarkets(),
         getPluginMiddlewareStates(),
         getPluginBunStatus(),
         getPluginSettings(),
@@ -346,7 +342,6 @@ const PluginsPage: React.FC = () => {
     const [
       installedResult,
       accountsResult,
-      marketsResult,
       middlewareResult,
       bunResult,
       settingsResult,
@@ -361,9 +356,6 @@ const PluginsPage: React.FC = () => {
     }
     if (accountsResult.status === 'fulfilled') {
       setAccounts(accountsResult.value);
-    }
-    if (marketsResult.status === 'fulfilled') {
-      setMarkets(marketsResult.value);
     }
     if (middlewareResult.status === 'fulfilled') {
       setMiddlewareStates(middlewareResult.value);
@@ -1196,7 +1188,9 @@ const PluginsPage: React.FC = () => {
     'api-keys': apiKeysCount,
     personas: personasCount,
     tasks: tasksCount,
-    market: marketCount ?? markets.reduce((sum, market) => sum + market.pluginCount, 0),
+    // The market count comes from the merged listing the market view actually
+    // loads; before that tab is opened there is no number to show.
+    market: marketCount ?? undefined,
     runtime: middlewareStates.length,
   };
 

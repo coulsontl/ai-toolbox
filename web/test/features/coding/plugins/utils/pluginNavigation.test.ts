@@ -16,6 +16,7 @@ import {
   getPluginsStandalonePagePath,
   getPluginsStandalonePersonasPath,
   getPluginsStandaloneRoutesPath,
+  getPluginsStandaloneTasksPath,
   getPluginsToolTabPath,
   getPluginsToolsPath,
   isPluginsPathPinnedToTopTab,
@@ -25,6 +26,7 @@ import {
   PLUGIN_PERSONAS_TAB_KEY,
   PLUGIN_ROUTES_TAB_KEY,
   PLUGIN_TABS,
+  PLUGIN_TASKS_TAB_KEY,
   rememberLastPluginsPath,
   resetPluginsNavigationHistoryForTest,
   resolveMatchedPluginPage,
@@ -65,6 +67,7 @@ test('isStandalonePluginsTabPath detects only /plugins/tab/* pathnames', () => {
     '/plugins/tab/accounts',
     '/plugins/tab/routes',
     '/plugins/tab/personas',
+    '/plugins/tab/tasks',
     '/plugins/tab/page/demo/notes',
   ]) {
     assert.equal(isStandalonePluginsTabPath(pathname), true, pathname);
@@ -86,6 +89,7 @@ test('standalone path builders produce /plugins/tab routes', () => {
   assert.equal(getPluginsStandaloneAccountsPath(), '/plugins/tab/accounts');
   assert.equal(getPluginsStandaloneRoutesPath(), '/plugins/tab/routes');
   assert.equal(getPluginsStandalonePersonasPath(), '/plugins/tab/personas');
+  assert.equal(getPluginsStandaloneTasksPath(), '/plugins/tab/tasks');
   assert.equal(getPluginsStandalonePagePath('demo', 'notes'), '/plugins/tab/page/demo/notes');
   assert.equal(getPluginsStandalonePagePath('demo'), '/plugins/tab/page/demo');
   assert.equal(getPluginsStandalonePagePath('demo', null), '/plugins/tab/page/demo');
@@ -113,6 +117,7 @@ test('resolvePluginsRoute parses standalone and plugin-center paths alike', () =
     kind: 'tab',
     tab: 'personas',
   });
+  assert.deepEqual(resolvePluginsRoute('/plugins/tab/tasks'), { kind: 'tab', tab: 'tasks' });
   assert.deepEqual(resolvePluginsRoute('/plugins/tab/page/demo/notes'), {
     kind: 'page',
     pluginId: 'demo',
@@ -150,7 +155,7 @@ test('resolveMatchedPluginPage decodes percent-encoded local-path plugin ids', (
   assert.equal(resolveMatchedPluginPage(pathname, pages), pages[0]);
 });
 
-test('resolvePluginTopTabKeyForPath maps only standalone accounts, routes, and personas shortcuts', () => {
+test('resolvePluginTopTabKeyForPath maps only standalone accounts, routes, personas, and tasks shortcuts', () => {
   assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/accounts'), PLUGIN_ACCOUNTS_TAB_KEY);
   assert.equal(
     resolvePluginTopTabKeyForPath('/plugins/tab/accounts/detail'),
@@ -163,6 +168,8 @@ test('resolvePluginTopTabKeyForPath maps only standalone accounts, routes, and p
     resolvePluginTopTabKeyForPath('/plugins/tab/personas/extra'),
     PLUGIN_PERSONAS_TAB_KEY,
   );
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/tasks'), PLUGIN_TASKS_TAB_KEY);
+  assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/tasks/extra'), PLUGIN_TASKS_TAB_KEY);
   assert.equal(resolvePluginTopTabKeyForPath('/plugins/tab/installed'), null);
 });
 
@@ -230,6 +237,8 @@ test('isPluginsPathPinnedToTopTab only treats standalone paths as top tabs', () 
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/routes', ['pluginRoutes']), true);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/personas', ['pluginPersonas']), true);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/personas', []), false);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/tasks', ['pluginTasks']), true);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tab/tasks', []), false);
   assert.equal(
     isPluginsPathPinnedToTopTab('/plugins/tab/page/demo/notes', [pageKey], PAGES),
     true,
@@ -244,6 +253,7 @@ test('isPluginsPathPinnedToTopTab only treats standalone paths as top tabs', () 
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/accounts', ['pluginAccounts']), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/routes', ['pluginRoutes']), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/personas', ['pluginPersonas']), false);
+  assert.equal(isPluginsPathPinnedToTopTab('/plugins/tasks', ['pluginTasks']), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/page/demo/notes', [pageKey], PAGES), false);
   assert.equal(isPluginsPathPinnedToTopTab('/plugins/installed', ['plugins']), false);
 });
@@ -262,6 +272,7 @@ test('rememberLastPluginsPath ignores /plugins, non-plugin routes, and standalon
   rememberLastPluginsPath('/plugins/tab/accounts');
   rememberLastPluginsPath('/plugins/tab/routes');
   rememberLastPluginsPath('/plugins/tab/personas');
+  rememberLastPluginsPath('/plugins/tab/tasks');
   rememberLastPluginsPath('/plugins/tab/page/demo/notes');
 
   assert.equal(getLastPluginsPath(), DEFAULT_PLUGINS_PATH);

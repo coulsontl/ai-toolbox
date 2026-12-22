@@ -4,7 +4,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { RobotOutlined, SettingOutlined } from '@ant-design/icons';
-import { BarChart3, ChevronsLeft, FileText, Route, UserCog, Users } from 'lucide-react';
+import { BarChart3, ChevronsLeft, Clock, FileText, Route, UserCog, Users } from 'lucide-react';
 import { platform } from '@tauri-apps/plugin-os';
 import { takePendingTrayNavigation } from '@/services';
 import {
@@ -259,7 +259,7 @@ const MainLayout: React.FC = () => {
     [pluginPageSubTabs, visibleTabs],
   );
   // Get coding module's subTabs, gated by visibility settings. Built-in plugin
-  // shortcuts (`pluginAccounts` / `pluginRoutes` / `pluginPersonas`) and gateway
+  // shortcuts (`pluginAccounts` / `pluginRoutes` / `pluginPersonas` / `pluginTasks`) and gateway
   // shortcuts (`gatewayStatistics` / `gatewayRequests`) join the static
   // left-side tabs, while plugin CLI agent tabs (`agent:*`), custom workbench
   // tabs (`tab:*`) and pinned plugin pages (`page:*`) are positioned by
@@ -688,6 +688,8 @@ const MainLayout: React.FC = () => {
                             <Route size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'pluginPersonas' ? (
                             <UserCog size={16} className={styles.tabIconColor} />
+                          ) : tab.key === 'pluginTasks' ? (
+                            <Clock size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'gatewayStatistics' ? (
                             <BarChart3 size={16} className={styles.tabIconColor} />
                           ) : tab.key === 'gatewayRequests' ? (

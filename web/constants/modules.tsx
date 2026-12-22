@@ -64,6 +64,7 @@ export const PLUGIN_SHORTCUT_SUB_TABS: SubTab[] = [
   { key: 'pluginAccounts', labelKey: 'subModules.pluginAccounts', path: '/plugins/tab/accounts' },
   { key: 'pluginRoutes', labelKey: 'subModules.pluginRoutes', path: '/plugins/tab/routes' },
   { key: 'pluginPersonas', labelKey: 'subModules.pluginPersonas', path: '/plugins/tab/personas' },
+  { key: 'pluginTasks', labelKey: 'subModules.pluginTasks', path: '/plugins/tab/tasks' },
 ];
 
 /**
