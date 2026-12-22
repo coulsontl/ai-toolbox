@@ -420,11 +420,20 @@ pub struct PluginResolutionContext {
     /// Provider id -> owning plugin id, from static `providers` declarations
     /// augmented by the cached runtime provider listing.
     pub provider_plugins: HashMap<String, String>,
-    /// Whether at least one enabled provider plugin has a provider entry but
-    /// no static `providers` list (a dynamic plugin such as an OpenCode auth
-    /// plugin). Its provider ids only exist at runtime, so accounts whose
-    /// provider has no known owner are allowed while one is enabled.
+    /// Whether at least one enabled dynamic provider plugin has a provider
+    /// entry but no static `providers` list (see
+    /// [`is_dynamic_provider_plugin`]). Its provider ids only exist at
+    /// runtime, so accounts whose provider has no known owner are allowed
+    /// while one is enabled and no provider listing has been cached yet.
     pub has_enabled_dynamic_provider_plugin: bool,
+    /// Whether at least one disabled dynamic provider plugin exists. Its
+    /// runtime provider ids cannot be enumerated while it is off, so no
+    /// provider can be declared uninstalled in that state.
+    pub has_disabled_dynamic_provider_plugin: bool,
+    /// Whether a non-empty cached provider listing was supplied. A cached
+    /// listing covers every enabled plugin's providers, so a provider absent
+    /// from it has no enabled owner.
+    pub has_cached_provider_listing: bool,
 }
 
 impl PluginResolutionContext {
@@ -444,9 +453,13 @@ impl PluginResolutionContext {
             .filter(|record| record.enabled)
             .map(|record| record.id.clone())
             .collect();
-        let has_enabled_dynamic_provider_plugin = records.iter().any(|record| {
-            record.enabled && record.has_provider_entry && record.providers.is_empty()
-        });
+        let has_enabled_dynamic_provider_plugin = records
+            .iter()
+            .any(|record| record.enabled && is_dynamic_provider_plugin(record));
+        let has_disabled_dynamic_provider_plugin = records
+            .iter()
+            .any(|record| !record.enabled && is_dynamic_provider_plugin(record));
+        let has_cached_provider_listing = !provider_rows.is_empty();
         let mut provider_plugins = provider_plugin_ids(records);
         for row in provider_rows {
             let provider_id = row.id.trim();
@@ -465,14 +478,63 @@ impl PluginResolutionContext {
             enabled_plugins,
             provider_plugins,
             has_enabled_dynamic_provider_plugin,
+            has_disabled_dynamic_provider_plugin,
+            has_cached_provider_listing,
         }
     }
+
+    /// Whether `provider_id` is provably not provided by any installed plugin.
+    ///
+    /// Known owners (static declarations, cached rows or account metadata
+    /// naming an installed plugin) always rule uninstall out. A disabled
+    /// dynamic plugin keeps its runtime providers unknown; an enabled dynamic
+    /// plugin only covers them once a cached provider listing proves this id
+    /// is absent.
+    pub(crate) fn is_provably_uninstalled_provider(
+        &self,
+        provider_id: &str,
+        metas: &HashMap<String, PluginAccountMetaRecord>,
+    ) -> bool {
+        let provider_id = provider_id.trim();
+        if provider_id.is_empty() {
+            return false;
+        }
+        if self.provider_plugins.contains_key(provider_id) {
+            return false;
+        }
+        let owned_by_installed_meta = metas.values().any(|meta| {
+            store::provider_id_for_meta(meta) == provider_id
+                && self.installed_plugin_ids.contains(meta.plugin_id.trim())
+        });
+        if owned_by_installed_meta {
+            return false;
+        }
+        if self.has_disabled_dynamic_provider_plugin {
+            return false;
+        }
+        if self.has_enabled_dynamic_provider_plugin && !self.has_cached_provider_listing {
+            return false;
+        }
+        true
+    }
+}
+
+/// Whether an installed record is a dynamic provider plugin: it declares a
+/// provider entry without a static `providers` list, so its provider ids only
+/// exist at runtime (for example an OpenCode auth plugin).
+///
+/// Built-in plugins (`source_type == "builtin"`, currently only the pure
+/// search plugin `builtin:search-x`) never provide dynamic providers.
+pub(crate) fn is_dynamic_provider_plugin(record: &InstalledPluginRecord) -> bool {
+    record.has_provider_entry
+        && record.providers.is_empty()
+        && record.source_type != "builtin"
 }
 
 /// Whether a cached provider row originated from an installed plugin record,
 /// matched by its runtime `spec` against the record's spec, package name or
 /// id.
-fn provider_row_belongs_to_record(
+pub(crate) fn provider_row_belongs_to_record(
     row: &PluginProviderRow,
     record: &InstalledPluginRecord,
 ) -> bool {
@@ -492,7 +554,8 @@ fn provider_row_belongs_to_record(
 /// `plugin_id` (for example `"anyrouter"`) are ignored because that value is
 /// not an installed plugin id, falling back to provider ownership. Accounts
 /// whose provider cannot be tied to a specific plugin are allowed only while
-/// some enabled dynamic provider plugin exists.
+/// some enabled dynamic provider plugin exists and no provider listing is
+/// cached; a cached listing is authoritative and rules them out.
 pub(super) fn account_plugin_enabled(
     meta: Option<&PluginAccountMetaRecord>,
     provider: &str,
@@ -509,7 +572,13 @@ pub(super) fn account_plugin_enabled(
         .or_else(|| plugin_resolution.provider_plugins.get(provider).cloned());
     match plugin_id {
         Some(plugin_id) => plugin_resolution.enabled_plugins.contains(&plugin_id),
-        None => plugin_resolution.has_enabled_dynamic_provider_plugin,
+        None => {
+            if plugin_resolution.has_cached_provider_listing {
+                false
+            } else {
+                plugin_resolution.has_enabled_dynamic_provider_plugin
+            }
+        }
     }
 }
 

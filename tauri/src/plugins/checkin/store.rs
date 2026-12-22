@@ -47,7 +47,7 @@ fn now_rfc3339() -> String {
     planner::beijing_now().to_rfc3339()
 }
 
-fn read_config(db: &SqliteDbState) -> Result<Option<CheckinScheduleConfig>, String> {
+pub(crate) fn read_config(db: &SqliteDbState) -> Result<Option<CheckinScheduleConfig>, String> {
     let value = db.with_conn(|conn| db_get(conn, table(), CONFIG_RECORD_ID))?;
     value
         .map(|value| {
@@ -432,6 +432,70 @@ pub fn apply_provider_switch_to_plans(
     Ok(())
 }
 
+/// Remove providers from every plan and force their channel auto check-in
+/// switches off.
+///
+/// Used when a plugin is uninstalled or when the snapshot finds providers no
+/// installed plugin serves any more. The schedule record is read but never
+/// bootstrapped, so uninstalling a plugin cannot create a schedule. Switches
+/// are written as explicit `false` entries (never deleted) so a legacy
+/// `AccountMeta.auto_checkin == true` cannot resurrect them on a future
+/// bootstrap.
+pub fn remove_providers_from_plans(
+    db: &SqliteDbState,
+    provider_ids: &HashSet<String>,
+) -> Result<bool, String> {
+    let target_ids: HashSet<String> = provider_ids
+        .iter()
+        .map(|provider_id| provider_id.trim())
+        .filter(|provider_id| !provider_id.is_empty())
+        .map(str::to_string)
+        .collect();
+    if target_ids.is_empty() {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    let mut removed_providers: HashSet<String> = HashSet::new();
+    if let Some(mut config) = read_config(db)? {
+        let mut plan_changed = false;
+        for plan in &mut config.plans {
+            let before = plan.providers.len();
+            plan.providers.retain(|provider| {
+                let provider_id = provider.provider_id.trim();
+                if target_ids.contains(provider_id) {
+                    removed_providers.insert(provider_id.to_string());
+                    false
+                } else {
+                    true
+                }
+            });
+            if plan.providers.len() != before {
+                plan_changed = true;
+            }
+        }
+        if plan_changed {
+            config.updated_at = now_rfc3339();
+            save_config(db, &config)?;
+            changed = true;
+        }
+    }
+
+    let resolved = plugin_store::resolve_provider_auto_checkin(db)?;
+    let mut updates = HashMap::new();
+    for provider_id in &target_ids {
+        let effective = resolved.get(provider_id).copied().unwrap_or(false);
+        if effective || removed_providers.contains(provider_id) {
+            updates.insert(provider_id.clone(), false);
+        }
+    }
+    if !updates.is_empty() {
+        plugin_store::update_provider_auto_checkin_switches(db, &updates)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
 // ---- runtime inputs and snapshot -------------------------------------------
 
 #[derive(Clone, Debug, Default)]
@@ -671,8 +735,26 @@ pub fn build_snapshot(
     cached_provider_rows: &[PluginProviderRow],
     now: DateTime<FixedOffset>,
 ) -> Result<CheckinScheduleSnapshot, String> {
-    let config = load_config(db)?;
+    let mut config = load_config(db)?;
     let runtime = load_runtime_accounts(db, paths, cached_provider_rows)?;
+    // Self-heal historical residue: a plan provider no installed plugin
+    // serves any more is stripped from every plan and forced off once. In
+    // normal operation this set is empty and nothing is written.
+    let orphaned_providers: HashSet<String> = config
+        .plans
+        .iter()
+        .flat_map(|plan| plan.providers.iter())
+        .map(|provider| provider.provider_id.trim().to_string())
+        .filter(|provider_id| {
+            runtime
+                .plugin_resolution
+                .is_provably_uninstalled_provider(provider_id, &runtime.metas)
+        })
+        .collect();
+    if !orphaned_providers.is_empty() {
+        remove_providers_from_plans(db, &orphaned_providers)?;
+        config = load_config(db)?;
+    }
     let today = planner::beijing_day(now);
     let inputs = build_account_inputs(&config, &today, &runtime, provider_names);
     let next_run_at = planner::compute_next_run_at(&config, &inputs, now);
@@ -682,9 +764,13 @@ pub fn build_snapshot(
     let mut today_completed_accounts = 0;
     let mut today_failed_accounts = 0;
     for plan in &config.plans {
+        // Disabled or uninstalled plugins stay out of the visible schedule:
+        // `build_account_inputs` still returns them with `plugin_enabled ==
+        // false` so `run_plan_now` can log their skips, but they must not
+        // appear as pending slots / windows / totals.
         let slots: Vec<CheckinAccountSlotView> = inputs
             .iter()
-            .filter(|input| input.plan_id == plan.id)
+            .filter(|input| input.plan_id == plan.id && input.plugin_enabled)
             .map(|input| build_slot_view(&config, input, &today, now))
             .collect();
         let total_accounts = slots.len();
@@ -1743,6 +1829,356 @@ mod tests {
         );
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].provider_id, "anyrouter");
+    }
+
+    #[test]
+    fn remove_providers_from_plans_removes_plan_entries_and_switches_without_bootstrapping() {
+        // An uninitialized schedule is never bootstrapped by the cleanup.
+        let fresh_db = test_db();
+        let removed = remove_providers_from_plans(
+            &fresh_db,
+            &HashSet::from(["ghost".to_string(), "  ".to_string(), String::new()]),
+        )
+        .unwrap();
+        assert!(!removed);
+        assert!(read_config(&fresh_db).unwrap().is_none());
+        assert!(plugin_store::get_plugin_settings(&fresh_db)
+            .unwrap()
+            .provider_auto_checkin
+            .is_empty());
+
+        let db = test_db();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![
+            plan_for_providers("morning", &["anyrouter", "demo"]),
+            plan_for_providers("evening", &["anyrouter", "legacy"]),
+        ];
+        save_config(&db, &config).unwrap();
+        let mut switches = HashMap::new();
+        switches.insert("anyrouter".to_string(), true);
+        switches.insert("demo".to_string(), true);
+        plugin_store::update_provider_auto_checkin_switches(&db, &switches).unwrap();
+        // A legacy account-level flag must be suppressed by the explicit false.
+        plugin_store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "legacy#1".to_string(),
+                plugin_id: "demo-plugin".to_string(),
+                provider_id: "legacy".to_string(),
+                auto_checkin: true,
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_store::resolve_provider_auto_checkin(&db)
+                .unwrap()
+                .get("legacy"),
+            Some(&true)
+        );
+
+        let changed = remove_providers_from_plans(
+            &db,
+            &HashSet::from([
+                " anyrouter ".to_string(),
+                "legacy".to_string(),
+                "not-in-any-plan".to_string(),
+                String::new(),
+            ]),
+        )
+        .unwrap();
+        assert!(changed);
+
+        let config = load_config(&db).unwrap();
+        let providers_of = |plan_id: &str| {
+            config
+                .plans
+                .iter()
+                .find(|plan| plan.id == plan_id)
+                .unwrap()
+                .providers
+                .iter()
+                .map(|provider| provider.provider_id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(providers_of("morning"), vec!["demo"]);
+        assert_eq!(providers_of("evening"), Vec::<&str>::new());
+
+        let settings = plugin_store::get_plugin_settings(&db).unwrap();
+        assert_eq!(
+            settings.provider_auto_checkin.get("anyrouter"),
+            Some(&false)
+        );
+        assert_eq!(settings.provider_auto_checkin.get("legacy"), Some(&false));
+        assert_eq!(settings.provider_auto_checkin.get("demo"), Some(&true));
+        assert!(!settings
+            .provider_auto_checkin
+            .contains_key("not-in-any-plan"));
+        assert_eq!(
+            plugin_store::resolve_provider_auto_checkin(&db)
+                .unwrap()
+                .get("legacy"),
+            Some(&false)
+        );
+
+        // Re-running finds nothing left to clean.
+        assert!(!remove_providers_from_plans(
+            &db,
+            &HashSet::from(["anyrouter".to_string(), "legacy".to_string()]),
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn snapshot_hides_accounts_of_disabled_static_and_dynamic_plugins() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+
+        plugin_store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "qoder-plugin".to_string(),
+                spec: "qoder-plugin".to_string(),
+                package_name: "qoder-plugin".to_string(),
+                kind: PluginKind::Provider,
+                enabled: false,
+                source_type: "npm".to_string(),
+                has_provider_entry: true,
+                providers: vec!["qoder".to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        plugin_store::upsert_installed_plugin(&db, &dynamic_open_code_plugin(false)).unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({
+                "qoder": {"type": "oauth", "access": "qoder-token"},
+                "anyrouter": {"type": "api", "key": "anyrouter-token"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "qoder".to_string(),
+                plugin_id: "qoder-plugin".to_string(),
+                provider_id: "qoder".to_string(),
+                enabled: true,
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(&db, &legacy_anyrouter_meta()).unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![plan_for_providers("disabled", &["qoder", "anyrouter"])];
+        config.random_seed = "seed-for-disabled-plugins".to_string();
+        save_config(&db, &config).unwrap();
+
+        // The scheduler still sees the inputs (with plugin_enabled = false) so
+        // `run_plan_now` can log skipped accounts.
+        let runtime = load_runtime_accounts(&db, &paths, &[]).unwrap();
+        let inputs = build_account_inputs(&config, "2026-12-19", &runtime, &HashMap::new());
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs.iter().all(|input| !input.plugin_enabled));
+
+        let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
+        let snapshot = build_snapshot(&db, &paths, &HashMap::new(), &[], now).unwrap();
+        // Disabled plugins are not orphans: their plan providers stay in place.
+        let providers: Vec<&str> = snapshot.plans[0]
+            .plan
+            .providers
+            .iter()
+            .map(|provider| provider.provider_id.as_str())
+            .collect();
+        assert_eq!(providers, vec!["qoder", "anyrouter"]);
+        assert_eq!(snapshot.today_total_accounts, 0);
+        assert_eq!(snapshot.today_completed_accounts, 0);
+        assert_eq!(snapshot.today_failed_accounts, 0);
+        assert_eq!(snapshot.next_run_at, None);
+        let overview = &snapshot.plans[0];
+        assert_eq!(overview.total_accounts, 0);
+        assert_eq!(overview.completed_accounts, 0);
+        assert_eq!(overview.failed_accounts, 0);
+        assert!(overview.windows.is_empty());
+        assert!(overview.slots.is_empty());
+    }
+
+    #[test]
+    fn snapshot_heals_uninstalled_orphan_providers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+
+        // Only a static plugin and a disabled built-in remain installed.
+        plugin_store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "qoder-plugin".to_string(),
+                spec: "qoder-plugin".to_string(),
+                package_name: "qoder-plugin".to_string(),
+                kind: PluginKind::Provider,
+                enabled: true,
+                source_type: "npm".to_string(),
+                has_provider_entry: true,
+                providers: vec!["qoder".to_string()],
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        plugin_store::upsert_installed_plugin(
+            &db,
+            &InstalledPluginRecord {
+                id: "builtin:search-x".to_string(),
+                spec: "builtin:search-x".to_string(),
+                package_name: "@ai-toolbox/search-x".to_string(),
+                kind: PluginKind::Provider,
+                enabled: false,
+                source_type: "builtin".to_string(),
+                has_provider_entry: true,
+                providers: Vec::new(),
+                ..InstalledPluginRecord::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({"anyrouter": {"type": "api", "key": "anyrouter-token"}}).to_string(),
+        )
+        .unwrap();
+        let mut legacy_meta = legacy_anyrouter_meta();
+        legacy_meta.auto_checkin = true;
+        plugin_store::upsert_account_meta(&db, &legacy_meta).unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![plan_for_providers("default", &["anyrouter"])];
+        config.random_seed = "seed-for-orphan-heal".to_string();
+        save_config(&db, &config).unwrap();
+        let mut switches = HashMap::new();
+        switches.insert("anyrouter".to_string(), true);
+        plugin_store::update_provider_auto_checkin_switches(&db, &switches).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
+        let snapshot = build_snapshot(&db, &paths, &HashMap::new(), &[], now).unwrap();
+        assert!(snapshot.config.plans[0].providers.is_empty());
+        assert_eq!(snapshot.today_total_accounts, 0);
+        assert_eq!(snapshot.plans[0].total_accounts, 0);
+        assert!(snapshot.plans[0].slots.is_empty());
+        assert!(snapshot.plans[0].windows.is_empty());
+        assert_eq!(snapshot.next_run_at, None);
+
+        // The cleanup is persisted: the plan and switch stay clean on reload.
+        let stored = load_config(&db).unwrap();
+        assert!(stored.plans[0].providers.is_empty());
+        let settings = plugin_store::get_plugin_settings(&db).unwrap();
+        assert_eq!(
+            settings.provider_auto_checkin.get("anyrouter"),
+            Some(&false)
+        );
+        assert_eq!(
+            plugin_store::resolve_provider_auto_checkin(&db)
+                .unwrap()
+                .get("anyrouter"),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn cached_provider_listing_rules_out_providers_absent_from_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        paths.ensure_dirs().unwrap();
+        let db = test_db();
+
+        // Another dynamic provider plugin stays enabled; its provider is in
+        // the cached listing, while the uninstalled `anyrouter` is not.
+        let live_dynamic = InstalledPluginRecord {
+            id: "live-dynamic-auth".to_string(),
+            spec: "github:example/live-dynamic-auth".to_string(),
+            package_name: "live-dynamic-auth".to_string(),
+            display_name: "Live Dynamic Auth".to_string(),
+            kind: PluginKind::Provider,
+            enabled: true,
+            source_type: "github".to_string(),
+            has_provider_entry: true,
+            providers: Vec::new(),
+            ..InstalledPluginRecord::default()
+        };
+        plugin_store::upsert_installed_plugin(&db, &live_dynamic).unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            json!({
+                "anyrouter": {"type": "api", "key": "anyrouter-token"},
+                "live-provider": {"type": "api", "key": "live-token"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        plugin_store::upsert_account_meta(&db, &legacy_anyrouter_meta()).unwrap();
+        let mut config = load_config(&db).unwrap();
+        config.plans = vec![plan_for_providers(
+            "mixed",
+            &["anyrouter", "live-provider"],
+        )];
+        config.random_seed = "seed-for-cached-listing".to_string();
+        save_config(&db, &config).unwrap();
+
+        let cached_rows = vec![PluginProviderRow {
+            id: "live-provider".to_string(),
+            spec: "github:example/live-dynamic-auth".to_string(),
+            ..PluginProviderRow::default()
+        }];
+        let runtime = load_runtime_accounts(&db, &paths, &cached_rows).unwrap();
+        assert!(runtime.plugin_resolution.has_cached_provider_listing);
+        assert!(runtime.plugin_resolution.has_enabled_dynamic_provider_plugin);
+        let legacy_meta = legacy_anyrouter_meta();
+        assert!(
+            !account_plugin_enabled(Some(&legacy_meta), "anyrouter", &runtime.plugin_resolution),
+            "a cached listing without anyrouter must rule it out even with an enabled dynamic plugin"
+        );
+        assert!(runtime
+            .plugin_resolution
+            .is_provably_uninstalled_provider("anyrouter", &runtime.metas));
+        assert!(!runtime
+            .plugin_resolution
+            .is_provably_uninstalled_provider("live-provider", &runtime.metas));
+
+        let inputs = build_account_inputs(&config, "2026-12-19", &runtime, &HashMap::new());
+        let anyrouter_input = inputs
+            .iter()
+            .find(|input| input.provider_id == "anyrouter")
+            .expect("anyrouter input");
+        assert!(!anyrouter_input.plugin_enabled);
+        let live_input = inputs
+            .iter()
+            .find(|input| input.provider_id == "live-provider")
+            .expect("live provider input");
+        assert!(live_input.plugin_enabled);
+
+        let now = DateTime::parse_from_rfc3339("2026-12-19T08:00:00+08:00").unwrap();
+        let snapshot = build_snapshot(&db, &paths, &HashMap::new(), &cached_rows, now).unwrap();
+        let providers: Vec<&str> = snapshot.plans[0]
+            .plan
+            .providers
+            .iter()
+            .map(|provider| provider.provider_id.as_str())
+            .collect();
+        assert_eq!(providers, vec!["live-provider"]);
+        assert_eq!(snapshot.today_total_accounts, 1);
+        assert_eq!(snapshot.plans[0].total_accounts, 1);
+        assert_eq!(snapshot.plans[0].slots.len(), 1);
+        assert_eq!(snapshot.plans[0].slots[0].provider_id, "live-provider");
+        assert_eq!(snapshot.plans[0].windows.len(), 1);
+        assert_eq!(
+            plugin_store::get_plugin_settings(&db)
+                .unwrap()
+                .provider_auto_checkin
+                .get("anyrouter"),
+            Some(&false)
+        );
     }
 
     #[test]

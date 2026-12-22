@@ -566,6 +566,21 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         setPluginLoadError(null);
         if (hasProviderPlugins) {
           setProvidersLoaded(true);
+          // The check-in snapshot may have loaded before this fresh provider
+          // listing was cached on the backend. Re-read it once if it still
+          // references a plan provider missing from the listing so historical
+          // orphans and dynamic plugins converge immediately.
+          const snapshot = checkinSnapshotRef.current;
+          const fetchedProviderIds = new Set(rows.map((row) => row.id.trim()));
+          const hasMissingPlanProvider = snapshot?.plans.some((overview) =>
+            overview.plan.providers.some((planProvider) => {
+              const providerId = planProvider.providerId.trim();
+              return providerId !== '' && !fetchedProviderIds.has(providerId);
+            }),
+          ) ?? false;
+          if (hasMissingPlanProvider) {
+            void reloadCheckinSnapshot();
+          }
         }
         if (!manual) {
           setLoading(false);

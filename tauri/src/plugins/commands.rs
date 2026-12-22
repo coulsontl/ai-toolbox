@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::db::SqliteDbState;
 use crate::settings::proxy_pool::ProxySelection;
 
+use super::background_tasks;
 use super::bun_host::auth::{self, PluginAccountSummary};
 use super::bun_host::{BunHostStatus, RuntimeLogEntry};
 use super::bun_runtime::{BunPathProbe, BunRuntimeStatus};
@@ -492,6 +493,108 @@ fn release_plugin_agents(
     Ok(agent_ids)
 }
 
+/// Provider ids a departing plugin owns that no remaining installed record
+/// keeps, used to strip them from check-in plans on uninstall.
+///
+/// Ownership comes from the record's static `providers`, cached provider rows
+/// whose spec matches the record, and account metadata naming the plugin.
+/// Providers still declared by a remaining record (or claimed by a cached row
+/// of a remaining record) are excluded so shared providers survive.
+fn collect_uninstalling_provider_ids(
+    db: &SqliteDbState,
+    record: &InstalledPluginRecord,
+    cached_provider_rows: &[gateway_bridge::PluginProviderRow],
+    remaining_records: &[InstalledPluginRecord],
+) -> HashSet<String> {
+    let mut provider_ids: HashSet<String> = HashSet::new();
+    for provider_id in &record.providers {
+        let provider_id = provider_id.trim();
+        if !provider_id.is_empty() {
+            provider_ids.insert(provider_id.to_string());
+        }
+    }
+    for row in cached_provider_rows {
+        if background_tasks::provider_row_belongs_to_record(row, record) {
+            let provider_id = row.id.trim();
+            if !provider_id.is_empty() {
+                provider_ids.insert(provider_id.to_string());
+            }
+        }
+    }
+    let metas = store::list_account_metas(db).unwrap_or_else(|error| {
+        log::warn!(
+            "Failed to list account metadata while uninstalling plugin '{}': {error}",
+            record.id
+        );
+        Vec::new()
+    });
+    let plugin_id = record.id.trim();
+    for meta in &metas {
+        if meta.plugin_id.trim() == plugin_id {
+            let provider_id = store::provider_id_for_meta(meta).trim();
+            if !provider_id.is_empty() {
+                provider_ids.insert(provider_id.to_string());
+            }
+        }
+    }
+
+    let remaining_cached_rows: Vec<gateway_bridge::PluginProviderRow> = cached_provider_rows
+        .iter()
+        .filter(|row| !background_tasks::provider_row_belongs_to_record(row, record))
+        .cloned()
+        .collect();
+    let mut still_owned: HashSet<String> = HashSet::new();
+    for remaining in remaining_records {
+        for provider_id in &remaining.providers {
+            let provider_id = provider_id.trim();
+            if !provider_id.is_empty() {
+                still_owned.insert(provider_id.to_string());
+            }
+        }
+    }
+    for row in cached_provider_rows {
+        let belongs_to_remaining = remaining_records
+            .iter()
+            .any(|remaining| background_tasks::provider_row_belongs_to_record(row, remaining));
+        if belongs_to_remaining {
+            let provider_id = row.id.trim();
+            if !provider_id.is_empty() {
+                still_owned.insert(provider_id.to_string());
+            }
+        }
+    }
+    provider_ids.retain(|provider_id| !still_owned.contains(provider_id));
+
+    // A dynamic provider plugin's ids are only known at runtime. Once its
+    // record and cached rows are removed, any plan provider that no remaining
+    // installed plugin can serve is provably orphaned and included as well.
+    if background_tasks::is_dynamic_provider_plugin(record) {
+        let remaining_resolution = background_tasks::PluginResolutionContext::from_records(
+            remaining_records,
+            &remaining_cached_rows,
+        );
+        let meta_map: HashMap<String, PluginAccountMetaRecord> = metas
+            .into_iter()
+            .map(|meta| (meta.id.clone(), meta))
+            .collect();
+        if let Ok(Some(config)) = super::checkin::store::read_config(db) {
+            for plan in &config.plans {
+                for provider in &plan.providers {
+                    let provider_id = provider.provider_id.trim();
+                    if !provider_id.is_empty()
+                        && remaining_resolution
+                            .is_provably_uninstalled_provider(provider_id, &meta_map)
+                    {
+                        provider_ids.insert(provider_id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    provider_ids
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_uninstall(
     app: AppHandle,
@@ -510,9 +613,43 @@ pub async fn plugins_uninstall(
     tasks::scheduler::stop_tasks_for_plugin(&manager, &id);
     extension_webview::destroy_for_plugin(&app, &id).await;
     extension_tray::clear_for_plugin(&id);
+    // Capture the departing plugin's providers before the record, the cached
+    // provider listing or the check-in schedule are touched.
+    let records = store::list_installed_plugins(manager.db())?;
+    let record = records
+        .iter()
+        .find(|record| record.id == id)
+        .cloned()
+        .ok_or_else(|| format!("Plugin '{id}' is not installed"))?;
+    let remaining_records: Vec<InstalledPluginRecord> = records
+        .into_iter()
+        .filter(|record| record.id != id)
+        .collect();
+    let cached_provider_rows = manager.gateway().cached_provider_rows();
+    let was_provider_plugin = record.has_provider_entry || !record.providers.is_empty();
+    let uninstalling_providers = collect_uninstalling_provider_ids(
+        manager.db(),
+        &record,
+        &cached_provider_rows,
+        &remaining_records,
+    );
     // Delete the record first so a Bun host that starts or reloads while the
     // old process is shutting down never loads the departing plugin again.
     let uninstall = installer::prepare_plugin_uninstall(manager.db(), &id)?;
+    // Check-in plans must never outlive their plugin; a failed cleanup must
+    // not block the uninstall itself.
+    let checkin_changed = match super::checkin::store::remove_providers_from_plans(
+        manager.db(),
+        &uninstalling_providers,
+    ) {
+        Ok(changed) => changed,
+        Err(error) => {
+            log::warn!(
+                "Failed to remove uninstalled plugin {id} providers from check-in plans: {error}"
+            );
+            false
+        }
+    };
     // Stop the Bun host that has the plugin loaded and wait for it (and its
     // descendants) to exit, releasing file handles on `node_modules/<pkg>`
     // before the package files are removed. The next request lazily starts a
@@ -546,6 +683,12 @@ pub async fn plugins_uninstall(
     reload_runtimes_for_plugin(&manager, Some(&id)).await;
     refresh_tray_after_plugin_change(&app);
     let _ = app.emit("plugins-changed", json!({ "id": id }));
+    if checkin_changed || was_provider_plugin {
+        super::checkin::scheduler::emit_checkin_changed(
+            &app,
+            json!({ "change": "plugin-uninstalled", "pluginId": id.clone() }),
+        );
+    }
     if contributes_agents || !released_agents.is_empty() {
         // The tray renders agent providers/prompts from live discovery; the
         // plugin manager event path only emits `plugins-changed`.
@@ -590,6 +733,16 @@ pub async fn plugins_set_enabled(
     // the model-route picker open must refresh without a manual reload.
     refresh_tray_after_plugin_change(&app);
     let _ = app.emit("plugins-changed", json!({ "id": record.id }));
+    if record.has_provider_entry || !record.providers.is_empty() {
+        super::checkin::scheduler::emit_checkin_changed(
+            &app,
+            json!({
+                "change": "plugin-toggled",
+                "pluginId": record.id,
+                "enabled": enabled,
+            }),
+        );
+    }
     if contributes_agents || !released_agents.is_empty() {
         let _ = app.emit("config-changed", "plugins");
     }
@@ -3194,6 +3347,7 @@ pub async fn plugins_run_web_fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::gateway_bridge::PluginProviderRow;
 
     #[test]
     fn installed_plugins_include_builtin_agents_as_virtual_records() {
@@ -4527,5 +4681,165 @@ mod tests {
             normalize_reader_tool_key("agent", "toolKey").unwrap(),
             "agent"
         );
+    }
+
+    #[test]
+    fn collect_uninstalling_provider_ids_for_a_static_plugin_skips_shared_providers() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let record = InstalledPluginRecord {
+            id: "static-plugin".to_string(),
+            spec: "static-plugin".to_string(),
+            package_name: "static-plugin".to_string(),
+            enabled: true,
+            source_type: "npm".to_string(),
+            has_provider_entry: true,
+            providers: vec!["alpha".to_string(), "shared".to_string()],
+            ..InstalledPluginRecord::default()
+        };
+        let remaining = vec![InstalledPluginRecord {
+            id: "other-plugin".to_string(),
+            spec: "other-plugin".to_string(),
+            package_name: "other-plugin".to_string(),
+            enabled: true,
+            source_type: "npm".to_string(),
+            has_provider_entry: true,
+            providers: vec!["shared".to_string(), "beta".to_string()],
+            ..InstalledPluginRecord::default()
+        }];
+        let cached_rows = vec![
+            PluginProviderRow {
+                id: "row-extra".to_string(),
+                spec: "static-plugin".to_string(),
+                ..PluginProviderRow::default()
+            },
+            PluginProviderRow {
+                id: "shared".to_string(),
+                spec: "static-plugin".to_string(),
+                ..PluginProviderRow::default()
+            },
+            PluginProviderRow {
+                id: "beta-row".to_string(),
+                spec: "other-plugin".to_string(),
+                ..PluginProviderRow::default()
+            },
+        ];
+        store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "gamma#1".to_string(),
+                plugin_id: "static-plugin".to_string(),
+                provider_id: "gamma".to_string(),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "delta#1".to_string(),
+                plugin_id: "other-plugin".to_string(),
+                provider_id: "delta".to_string(),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        // Older meta rows may only carry the account key prefix.
+        store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "legacy-provider#1".to_string(),
+                plugin_id: "static-plugin".to_string(),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+
+        let ids = collect_uninstalling_provider_ids(&db, &record, &cached_rows, &remaining);
+        let expected: HashSet<String> = ["alpha", "row-extra", "gamma", "legacy-provider"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn collect_uninstalling_provider_ids_for_a_dynamic_plugin_covers_rows_metas_and_plans() {
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let record = InstalledPluginRecord {
+            id: "opencode-anyrouter-auth".to_string(),
+            spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+            package_name: "opencode-anyrouter-auth".to_string(),
+            enabled: true,
+            source_type: "github".to_string(),
+            has_provider_entry: true,
+            providers: Vec::new(),
+            ..InstalledPluginRecord::default()
+        };
+        let remaining = vec![InstalledPluginRecord {
+            id: "qoder-plugin".to_string(),
+            spec: "qoder-plugin".to_string(),
+            package_name: "qoder-plugin".to_string(),
+            enabled: true,
+            source_type: "npm".to_string(),
+            has_provider_entry: true,
+            providers: vec!["qoder".to_string()],
+            ..InstalledPluginRecord::default()
+        }];
+        let cached_rows = vec![
+            PluginProviderRow {
+                id: "anyrouter".to_string(),
+                spec: "github:Guardinary/opencode-anyrouter-auth".to_string(),
+                ..PluginProviderRow::default()
+            },
+            PluginProviderRow {
+                id: "stray".to_string(),
+                spec: "opencode-anyrouter-auth".to_string(),
+                ..PluginProviderRow::default()
+            },
+            PluginProviderRow {
+                id: "qoder".to_string(),
+                spec: "qoder-plugin".to_string(),
+                ..PluginProviderRow::default()
+            },
+        ];
+        store::upsert_account_meta(
+            &db,
+            &PluginAccountMetaRecord {
+                id: "meta-provider#1".to_string(),
+                plugin_id: "opencode-anyrouter-auth".to_string(),
+                provider_id: "meta-provider".to_string(),
+                ..PluginAccountMetaRecord::default()
+            },
+        )
+        .unwrap();
+        crate::plugins::checkin::store::upsert_plan(
+            &db,
+            crate::plugins::checkin::types::CheckinPlanInput {
+                id: Some("dynamic".to_string()),
+                name: "Dynamic".to_string(),
+                enabled: Some(true),
+                start_time: "07:00".to_string(),
+                end_time: "07:30".to_string(),
+                providers: vec![
+                    crate::plugins::checkin::types::CheckinPlanProvider {
+                        provider_id: "plan-only".to_string(),
+                        custom_start_time: None,
+                    },
+                    crate::plugins::checkin::types::CheckinPlanProvider {
+                        provider_id: "qoder".to_string(),
+                        custom_start_time: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let ids = collect_uninstalling_provider_ids(&db, &record, &cached_rows, &remaining);
+        let expected: HashSet<String> = ["anyrouter", "stray", "meta-provider", "plan-only"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        assert_eq!(ids, expected);
     }
 }
