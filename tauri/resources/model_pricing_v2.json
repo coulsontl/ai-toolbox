@@ -846,6 +846,14 @@
     "cache_creation_cost_per_million": "6.25"
   },
   {
+    "model_id": "claude-opus-5-6",
+    "display_name": "Claude Opus 5.6",
+    "input_cost_per_million": "4",
+    "output_cost_per_million": "20",
+    "cache_read_cost_per_million": "0.20",
+    "cache_creation_cost_per_million": "5"
+  },
+  {
     "model_id": "claude-opus-5-5",
     "display_name": "Claude Opus 5.5",
     "input_cost_per_million": "4",
@@ -860,6 +868,14 @@
     "output_cost_per_million": "25",
     "cache_read_cost_per_million": "0.50",
     "cache_creation_cost_per_million": "6.25"
+  },
+  {
+    "model_id": "claude-sonnet-5-6",
+    "display_name": "Claude Sonnet 5.6",
+    "input_cost_per_million": "2",
+    "output_cost_per_million": "10",
+    "cache_read_cost_per_million": "0.10",
+    "cache_creation_cost_per_million": "2.50"
   },
   {
     "model_id": "claude-sonnet-5-5",
@@ -1277,6 +1293,14 @@
     "output_cost_per_million": "4.00",
     "cache_read_cost_per_million": "0.19",
     "cache_creation_cost_per_million": "0"
+  },
+  {
+    "model_id": "kimi-k3.2-flash",
+    "display_name": "Kimi K3.2 Flash",
+    "input_cost_per_million": "0.30",
+    "output_cost_per_million": "1.20",
+    "cache_read_cost_per_million": "0.006",
+    "cache_creation_cost_per_million": "0.30"
   },
   {
     "model_id": "kimi-k3.1-pro",
@@ -2070,6 +2094,23 @@
     "cache_creation_cost_per_million": "15.625"
   },
   {
+    "model_id": "gpt-6.2-cyber",
+    "display_name": "GPT-6.2 Cyber",
+    "input_cost_per_million": "40",
+    "output_cost_per_million": "200",
+    "cache_read_cost_per_million": "2",
+    "cache_creation_cost_per_million": "50",
+    "context_tiers": [
+      {
+        "over_tokens": 272000,
+        "input_cost_per_million": "80",
+        "output_cost_per_million": "300",
+        "cache_read_cost_per_million": "4",
+        "cache_creation_cost_per_million": "100"
+      }
+    ]
+  },
+  {
     "model_id": "gpt-5.6-high",
     "display_name": "GPT-5.6 Sol",
     "input_cost_per_million": "5",
@@ -2233,6 +2274,14 @@
     "output_cost_per_million": "20.00",
     "cache_read_cost_per_million": "0.20",
     "cache_creation_cost_per_million": "4.00"
+  },
+  {
+    "model_id": "k3.2-flash",
+    "display_name": "Kimi K3.2 Flash",
+    "input_cost_per_million": "0.30",
+    "output_cost_per_million": "1.20",
+    "cache_read_cost_per_million": "0.006",
+    "cache_creation_cost_per_million": "0.30"
   },
   {
     "model_id": "kimi-k2.7-code-highspeed",

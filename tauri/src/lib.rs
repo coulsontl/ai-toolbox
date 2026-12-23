@@ -1242,6 +1242,7 @@ pub fn run() {
 
             // Initialize model pricing cache directory
             db::model_pricing_seed::set_cache_dir(app_data_dir.clone());
+            db::model_pricing_seed::cleanup_legacy_cache_file(&app_data_dir);
             info!("模型定价缓存目录已初始化");
 
             let sqlite_db_path = app_data_dir.join(db::SQLITE_DATABASE_FILE);

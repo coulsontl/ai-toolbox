@@ -14,6 +14,8 @@ use crate::db::SqliteDbState;
 use crate::http_client;
 
 const CACHE_FILE_NAME: &str = "model_pricing_v2.json";
+/// Legacy v1 cache file name from before the `model_pricing_v2.json` switch.
+const LEGACY_CACHE_FILE_NAME: &str = "model_pricing.json";
 const BUNDLED_MODEL_PRICING_JSON: &str = include_str!("../../resources/model_pricing_v2.json");
 /// Standalone `settings` row recording which official models already had their
 /// bundled `context_tiers` backfilled once. Clearing an official row's tiers
@@ -314,6 +316,27 @@ fn get_cache_file_path() -> Option<PathBuf> {
 
 pub fn get_model_pricing_cache_path() -> Option<PathBuf> {
     get_cache_file_path()
+}
+
+/// Removes the obsolete v1 `model_pricing.json` left in app data by older
+/// releases. It is only a stale cache of official defaults, so it is deleted
+/// rather than migrated; failures are logged and never block startup.
+pub fn cleanup_legacy_cache_file(dir: &std::path::Path) {
+    let legacy_path = dir.join(LEGACY_CACHE_FILE_NAME);
+    if !legacy_path.exists() {
+        return;
+    }
+    match fs::remove_file(&legacy_path) {
+        Ok(()) => log::info!(
+            "[ModelPricing] Removed legacy v1 pricing cache: {}",
+            legacy_path.display()
+        ),
+        Err(error) => log::warn!(
+            "[ModelPricing] Failed to remove legacy v1 pricing cache {}: {}",
+            legacy_path.display(),
+            error
+        ),
+    }
 }
 
 pub fn ensure_seeded_from_cache(conn: &Connection) -> Result<usize, String> {
@@ -880,6 +903,15 @@ mod tests {
             ("gemini-4-neon", "3", "15", "0.15", "0"),
             ("gemini-4-hydrogen", "1.50", "7.50", "0.075", "0"),
             ("gemini-4-argon", "4", "20", "0.20", "0"),
+            // Claude 5.6 keeps 5.5's pricing and inherits its halved cache read
+            // (Opus 5.6 $0.20, Sonnet 5.6 $0.10) with no long-context surcharge.
+            ("claude-opus-5-6", "4", "20", "0.20", "5"),
+            ("claude-sonnet-5-6", "2", "10", "0.10", "2.50"),
+            ("kimi-k3.2-flash", "0.30", "1.20", "0.006", "0.30"),
+            ("k3.2-flash", "0.30", "1.20", "0.006", "0.30"),
+            // GPT-6.2 Cyber is limited-access (Daybreak Red), so it is priced
+            // without a preset entry, like Mythos and gpt-5.6-cyber.
+            ("gpt-6.2-cyber", "40", "200", "2", "50"),
         ] {
             let pricing = pricing_items
                 .iter()
@@ -1030,6 +1062,25 @@ mod tests {
         assert_eq!(
             minimax.context_tiers[0].input_cost_per_million.as_deref(),
             Some("0.60")
+        );
+
+        let cyber = tier_for("gpt-6.2-cyber");
+        assert_eq!(cyber.context_tiers[0].over_tokens, 272_000);
+        assert_eq!(
+            cyber.context_tiers[0].input_cost_per_million.as_deref(),
+            Some("80")
+        );
+        assert_eq!(
+            cyber.context_tiers[0].output_cost_per_million.as_deref(),
+            Some("300")
+        );
+        assert_eq!(
+            cyber.context_tiers[0].cache_read_cost_per_million.as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            cyber.context_tiers[0].cache_creation_cost_per_million.as_deref(),
+            Some("100")
         );
     }
 
@@ -1405,6 +1456,31 @@ mod tests {
             .expect("query cached tiers");
         assert!(tiers.contains("\"over_tokens\":272000"));
         assert!(tiers.contains("\"input_cost_per_million\":\"16\""));
+    }
+
+    #[test]
+    fn cleanup_legacy_cache_file_removes_only_v1_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = dir.path().join(LEGACY_CACHE_FILE_NAME);
+        let current_path = dir.path().join(CACHE_FILE_NAME);
+        assert_eq!(LEGACY_CACHE_FILE_NAME, "model_pricing.json");
+        let legacy_content = r#"[{"model_id":"legacy-model"}]"#;
+        let current_content = r#"[{"model_id":"current-model","context_tiers":[]}]"#;
+        fs::write(&legacy_path, legacy_content).expect("write legacy v1 cache");
+        fs::write(&current_path, current_content).expect("write v2 cache");
+
+        cleanup_legacy_cache_file(dir.path());
+
+        assert!(!legacy_path.exists(), "legacy v1 cache must be removed");
+        assert_eq!(
+            fs::read_to_string(&current_path).expect("read v2 cache"),
+            current_content,
+            "v2 cache must remain untouched"
+        );
+
+        // Idempotent: running again on an already-cleaned directory is a no-op.
+        cleanup_legacy_cache_file(dir.path());
+        assert!(!legacy_path.exists());
     }
 
     #[test]

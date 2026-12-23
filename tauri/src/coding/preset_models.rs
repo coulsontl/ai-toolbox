@@ -1819,15 +1819,178 @@ mod tests {
 
         for model_id in [
             "claude-fable-5",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
             "claude-haiku-5-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
             "claude-opus-4-7",
         ] {
             assert_adaptive_variants(&models, model_id, &EXTENDED_ADAPTIVE_EFFORT_LEVELS, true);
+        }
+    }
+
+    #[test]
+    fn claude_5_6_presets_are_ordered_above_5_5_with_adaptive_variants() {
+        let models = bundled_anthropic_models();
+        let model_ids: Vec<&str> = models
+            .as_array()
+            .expect("Anthropic preset group should be an array")
+            .iter()
+            .filter_map(|preset| preset.get("id").and_then(Value::as_str))
+            .collect();
+        let find_index = |model_id: &str| {
+            model_ids
+                .iter()
+                .position(|candidate| *candidate == model_id)
+                .unwrap_or_else(|| panic!("{model_id} preset should exist"))
+        };
+        assert_eq!(
+            find_index("claude-opus-5-6") + 1,
+            find_index("claude-opus-5-5"),
+            "claude-opus-5-6 must sit directly before claude-opus-5-5"
+        );
+        assert_eq!(
+            find_index("claude-sonnet-5-6") + 1,
+            find_index("claude-sonnet-5-5"),
+            "claude-sonnet-5-6 must sit directly before claude-sonnet-5-5"
+        );
+
+        for (model_id, name) in [
+            ("claude-opus-5-6", "Claude Opus 5.6"),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ] {
+            let preset = model(&models, model_id);
+            assert_eq!(preset.get("name").and_then(Value::as_str), Some(name));
+            assert_eq!(
+                preset.get("contextLimit").and_then(Value::as_u64),
+                Some(1_000_000)
+            );
+            assert_eq!(
+                preset.get("outputLimit").and_then(Value::as_u64),
+                Some(128_000)
+            );
+            assert_eq!(
+                preset.pointer("/modalities/input"),
+                Some(&json!(["text", "image", "pdf"]))
+            );
+            assert_eq!(
+                preset.pointer("/modalities/output"),
+                Some(&json!(["text"]))
+            );
+            assert_eq!(preset.get("reasoning").and_then(Value::as_bool), Some(true));
+            assert_eq!(preset.get("tool_call").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                preset.get("temperature").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                preset.get("attachment").and_then(Value::as_bool),
+                Some(true)
+            );
+
+            let variants = preset
+                .get("variants")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{model_id} should define variants"));
+            assert_eq!(variants.len(), EXTENDED_ADAPTIVE_EFFORT_LEVELS.len());
+            for unsupported in ["none", "minimal"] {
+                assert!(
+                    !variants.contains_key(unsupported),
+                    "{model_id} must not expose `{unsupported}`"
+                );
+            }
+            for effort_level in EXTENDED_ADAPTIVE_EFFORT_LEVELS {
+                let variant = variants
+                    .get(effort_level)
+                    .unwrap_or_else(|| panic!("{model_id} should define {effort_level}"));
+                assert_eq!(
+                    variant.pointer("/thinking/type").and_then(Value::as_str),
+                    Some("adaptive")
+                );
+                assert_eq!(
+                    variant.pointer("/thinking/display").and_then(Value::as_str),
+                    Some("summarized")
+                );
+                assert_eq!(
+                    variant.get("effort").and_then(Value::as_str),
+                    Some(effort_level)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_k3_2_flash_preset_is_ordered_above_k3_1_pro_with_five_effort_levels() {
+        let presets: Value = serde_json::from_str(DEFAULT_PRESET_MODELS_JSON)
+            .expect("bundled preset models JSON should parse");
+        let models = presets
+            .get("@ai-sdk/openai-compatible")
+            .and_then(Value::as_array)
+            .expect("openai-compatible preset group should be an array");
+        let model_ids: Vec<&str> = models
+            .iter()
+            .filter_map(|preset| preset.get("id").and_then(Value::as_str))
+            .collect();
+        let find_index = |model_id: &str| {
+            model_ids
+                .iter()
+                .position(|candidate| *candidate == model_id)
+                .unwrap_or_else(|| panic!("{model_id} preset should exist"))
+        };
+        let flash_index = find_index("kimi-k3.2-flash");
+        assert_eq!(
+            flash_index + 1,
+            find_index("kimi-k3.1-pro"),
+            "kimi-k3.2-flash must sit directly before kimi-k3.1-pro"
+        );
+
+        let preset = &models[flash_index];
+        assert_eq!(
+            preset.get("name").and_then(Value::as_str),
+            Some("Kimi K3.2 Flash")
+        );
+        assert_eq!(
+            preset.get("contextLimit").and_then(Value::as_u64),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            preset.get("outputLimit").and_then(Value::as_u64),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            preset.pointer("/modalities/input"),
+            Some(&json!(["text", "image", "video"]))
+        );
+        assert_eq!(preset.pointer("/modalities/output"), Some(&json!(["text"])));
+        assert_eq!(preset.get("reasoning").and_then(Value::as_bool), Some(true));
+        assert_eq!(preset.get("tool_call").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            preset.get("attachment").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            preset.get("temperature").is_none(),
+            "kimi-k3.2-flash fixes temperature at 1.0 and must not declare a temperature field"
+        );
+
+        let variants = preset
+            .get("variants")
+            .and_then(Value::as_object)
+            .expect("kimi-k3.2-flash should define variants");
+        assert_eq!(variants.len(), 5);
+        assert!(!variants.contains_key("none"));
+        for effort_level in ["low", "medium", "high", "xhigh", "max"] {
+            let variant = variants
+                .get(effort_level)
+                .unwrap_or_else(|| panic!("kimi-k3.2-flash should define {effort_level}"));
+            assert_eq!(
+                variant.get("reasoningEffort").and_then(Value::as_str),
+                Some(effort_level)
+            );
         }
     }
 
