@@ -3,7 +3,10 @@ use crate::coding::proxy_gateway::transformer::llm::{
     TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
 use crate::coding::proxy_gateway::transformer::openai::chat::CHAT_RESPONSE_SOURCE_METADATA_KEY;
-use crate::coding::proxy_gateway::transformer::shared::signature::signature_from_responses_encrypted_content;
+use crate::coding::proxy_gateway::transformer::shared::signature::{
+    encode_responses_reasoning_item, signature_from_responses_encrypted_content,
+    OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY,
+};
 use serde_json::{json, Value};
 
 use super::shared::*;
@@ -82,13 +85,30 @@ pub fn responses_response_to_llm(body: Value) -> Response {
                         append_reasoning_text(&mut message.reasoning_content, &reasoning);
                         message.reasoning = message.reasoning_content.clone();
                     }
-                    if let Some(signature) = item
+                    let has_encrypted_content = item
                         .get("encrypted_content")
                         .and_then(Value::as_str)
-                        .filter(|signature| !signature.is_empty())
-                        .map(signature_from_responses_encrypted_content)
-                    {
-                        message.reasoning_signature = Some(signature);
+                        .is_some_and(|signature| !signature.is_empty());
+                    if has_encrypted_content {
+                        if let Some(signature) = item
+                            .get("encrypted_content")
+                            .and_then(Value::as_str)
+                            .map(signature_from_responses_encrypted_content)
+                        {
+                            message.reasoning_signature = Some(signature);
+                        }
+                    }
+                    let has_content = item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| !content.is_empty());
+                    if has_encrypted_content || has_content {
+                        if let Some(envelope) = encode_responses_reasoning_item(item) {
+                            message.transformer_metadata.insert(
+                                OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY.to_string(),
+                                json!(envelope),
+                            );
+                        }
                     }
                 }
                 _ => {}

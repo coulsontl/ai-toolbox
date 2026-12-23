@@ -18988,7 +18988,12 @@ fn clamp_outbound_reasoning_effort_for_bare_model(
     } else {
         lower.as_str()
     };
-    if clamped == "max" && !supports_max_reasoning_effort_for_bare_model(bare_model) {
+    // Only GPT models share the top tier ladder; non-GPT providers (DeepSeek,
+    // StepFun step-5, ...) pass `max` through verbatim.
+    if clamped == "max"
+        && bare_model.starts_with("gpt-")
+        && !supports_max_reasoning_effort_for_bare_model(bare_model)
+    {
         clamped = "xhigh";
     }
     let is_gpt_pro = bare_model.starts_with("gpt-")
@@ -19251,6 +19256,18 @@ fn apply_outbound_adapter_compat_value_with_reasoning_effort(
     preserve_explicit_reasoning_effort: bool,
 ) -> Result<(), GatewayForwardError> {
     filter_private_outbound_fields(value, false);
+    let provider_kind = ProviderBodyCompat::from_provider_meta(provider_meta, target_protocol);
+    if target_protocol == AiProtocol::OpenAiResponses {
+        // Runs before the persistent rewrite so recognized vendors can map a
+        // literal `persistent` tier while Codex's `disabled` wire spelling
+        // passes through untouched.
+        apply_responses_provider_reasoning_effort_compat(
+            value,
+            conversion_route,
+            provider_meta,
+            provider_kind,
+        );
+    }
     match target_protocol {
         // Responses spells Codex's persistent tier as `disabled`; normalize
         // before the model clamp so it sees the final wire value.
@@ -19259,7 +19276,6 @@ fn apply_outbound_adapter_compat_value_with_reasoning_effort(
         AiProtocol::GeminiNative => normalize_gemini_persistent_thinking_level(value),
         AiProtocol::OpenAiChat => {}
     }
-    let provider_kind = ProviderBodyCompat::from_provider_meta(provider_meta, target_protocol);
     let reasoning_policy = ReasoningFieldPolicy::from_provider_meta(provider_meta);
     let inferred_codex_chat_reasoning;
     let codex_chat_reasoning =
@@ -19299,8 +19315,11 @@ fn apply_outbound_adapter_compat_value_with_reasoning_effort(
         let preserve_reasoning_effort = provider_meta
             .and_then(|meta| meta.preserve_reasoning_effort)
             .unwrap_or_else(|| {
-                should_preserve_chat_reasoning_effort(provider_kind, codex_chat_reasoning)
-                    || chat_request_uses_literal_persistent_effort(value)
+                should_preserve_chat_reasoning_effort(
+                    provider_kind,
+                    codex_chat_reasoning,
+                    value.get("model").and_then(Value::as_str),
+                ) || chat_request_uses_literal_persistent_effort(value)
                     || preserve_explicit_reasoning_effort
             });
         normalize_openai_chat_for_provider_compat(
@@ -19629,7 +19648,6 @@ fn apply_openai_chat_provider_body_compat_before_generic(
         Some(ProviderBodyCompat::Moonshot) => {
             convert_response_format_json_schema_to_json_object(object);
             strip_moonshot_fixed_sampling_params(object);
-            backfill_tool_call_reasoning_content(object);
             let mut wrapped = Value::Object(std::mem::take(object));
             gemini_chat_schema::wrap_moonshot_ref_siblings_in_chat_tools(&mut wrapped);
             if let Value::Object(restored) = wrapped {
@@ -19729,6 +19747,9 @@ fn apply_openai_responses_provider_body_compat(
     // reasoning without a ciphertext (e.g. DeepSeek text reasoning) and native
     // `gAAAA...` ciphertext must stay untouched.
     strip_ai_toolbox_signed_reasoning_items(object);
+    if provider_kind == Some(ProviderBodyCompat::DeepSeek) {
+        apply_deepseek_responses_reasoning_summary_fallback(object);
+    }
     if provider_kind == Some(ProviderBodyCompat::CodexOfficial) {
         apply_codex_official_responses_body_compat(object);
     }
@@ -19743,6 +19764,69 @@ fn apply_openai_responses_provider_body_compat(
     ) {
         object.remove("metadata");
     }
+}
+
+/// DeepSeek Responses upstreams expect replayed reasoning text under
+/// `content: [{"type":"reasoning_text","text":...}]`. A reasoning item that
+/// carries only `summary` (no restored envelope, no ciphertext) must move that
+/// plaintext into `content` and clear `summary`. Items with a non-empty
+/// `content` array (restored envelope or native passthrough) or a non-empty
+/// `encrypted_content` stay untouched. Only `ProviderBodyCompat::DeepSeek`
+/// gates this rewrite; other providers keep their reasoning items verbatim.
+fn apply_deepseek_responses_reasoning_summary_fallback(
+    object: &mut serde_json::Map<String, Value>,
+) {
+    let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in input.iter_mut() {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            continue;
+        }
+        let has_encrypted_content = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.trim().is_empty());
+        if has_encrypted_content {
+            continue;
+        }
+        let has_content = item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|content| !content.is_empty());
+        if has_content {
+            continue;
+        }
+        let Some(text) = extract_responses_summary_reasoning_text(item.get("summary")) else {
+            continue;
+        };
+        let Some(item_object) = item.as_object_mut() else {
+            continue;
+        };
+        item_object.insert(
+            "content".to_string(),
+            json!([{ "type": "reasoning_text", "text": text }]),
+        );
+        item_object.insert("summary".to_string(), Value::Array(Vec::new()));
+    }
+}
+
+/// Concatenates non-blank plaintext from a Responses `summary[]` array
+/// (`summary_text` / `reasoning_text` / `text` parts), mirroring the
+/// transformer's reasoning-text view.
+fn extract_responses_summary_reasoning_text(summary: Option<&Value>) -> Option<String> {
+    let text = summary?
+        .as_array()?
+        .iter()
+        .filter(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("summary_text" | "reasoning_text" | "text")
+            )
+        })
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<String>();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Removes `input[]` reasoning items carrying this Gateway's internal
@@ -20430,9 +20514,7 @@ fn apply_anthropic_provider_body_compat(
     }
     if matches!(
         provider_kind,
-        Some(
-            ProviderBodyCompat::DeepSeek | ProviderBodyCompat::Moonshot | ProviderBodyCompat::Mimo
-        )
+        Some(ProviderBodyCompat::DeepSeek | ProviderBodyCompat::Mimo)
     ) {
         normalize_anthropic_tool_thinking_history(object);
     }
@@ -20929,7 +21011,7 @@ fn strip_xai_unsupported_openai_chat_fields(object: &mut serde_json::Map<String,
     else {
         return;
     };
-    if matches!(model.as_str(), "grok-4.5" | "grok-4") {
+    if model == "grok-4" {
         for field in [
             "reasoning_effort",
             "presence_penalty",
@@ -20939,14 +21021,30 @@ fn strip_xai_unsupported_openai_chat_fields(object: &mut serde_json::Map<String,
             object.remove(field);
         }
     } else if matches!(model.as_str(), "grok-3" | "grok-3-mini")
+        || model.starts_with("grok-build-")
         || (model.starts_with("grok-4") && !model.contains("non-reasoning"))
     {
-        // All grok-4.x reasoning variants (except explicit *-non-reasoning) reject
-        // presence_penalty, frequency_penalty and stop (AxonHub eb020516).
+        // All grok-4.x reasoning variants (except explicit *-non-reasoning) and
+        // grok-build-* reject presence_penalty, frequency_penalty and stop
+        // (AxonHub eb020516). grok-4.5+ keeps reasoning_effort (cc-switch).
         for field in ["presence_penalty", "frequency_penalty", "stop"] {
             object.remove(field);
         }
     }
+}
+
+/// Grok 4.5+ (`grok-4.<minor >= 5>`) and saved `grok-build-*` ids accept
+/// `reasoning_effort` on the Chat endpoint (cc-switch transform.rs).
+fn xai_chat_model_supports_reasoning_effort(model: &str) -> bool {
+    let model = normalize_xai_chat_model_id(model);
+    if model.starts_with("grok-build-") {
+        return true;
+    }
+    model
+        .strip_prefix("grok-4.")
+        .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_digit()).next())
+        .and_then(|minor| minor.parse::<u32>().ok())
+        .is_some_and(|minor| minor >= 5)
 }
 
 /// Strip provider prefix (`xai/grok-4.5` → `grok-4.5`) and lowercase for Chat xAI scrub matching.
@@ -21551,6 +21649,17 @@ fn infer_codex_chat_reasoning_config(
     if target_protocol != AiProtocol::OpenAiChat {
         return None;
     }
+    infer_vendor_reasoning_config(provider_meta, value)
+}
+
+/// Platform-based vendor reasoning dialect shared by Chat and Responses targets.
+/// Only explicit `provider_type` / `api_format` matches return a config; custom
+/// and unrecognized providers (and Codex official) return `None` so callers keep
+/// the request untouched instead of guessing from the model name.
+fn infer_vendor_reasoning_config(
+    provider_meta: Option<&ProviderGatewayMeta>,
+    value: &Value,
+) -> Option<CodexChatReasoningMeta> {
     let provider_meta = provider_meta?;
     let object = value.as_object()?;
     let model = object
@@ -21636,18 +21745,22 @@ fn infer_codex_chat_reasoning_config(
 
     // StepFun tiers (vendor reasoning guide plus both model pages):
     // step-3.5-flash-2603 supports low/high, step-3.7-flash supports
-    // low/medium/high (vendor default medium), and the suffix-less
-    // step-3.5-flash exposes no effort. 2603 keeps the low_high collapsing
-    // map; 3.7-flash passes the effort through verbatim because reusing
-    // low_high would collapse medium into high and create a tier with no wire
-    // difference. No StepFun model exposes a thinking switch, so thinking_param
-    // stays none. The rule stays in this inference table: a provider-wide
-    // codexChatReasoning declaration would lose the per-model gating
-    // (cc-switch 3f75bbdf).
+    // low/medium/high (vendor default medium), step-5 supports low..max, and
+    // the suffix-less step-3.5-flash exposes no effort. 2603 keeps the
+    // low_high collapsing map; 3.7-flash and step-5 pass the effort through
+    // verbatim because reusing low_high would collapse medium into high and
+    // create a tier with no wire difference. No StepFun model exposes a
+    // thinking switch, so thinking_param stays none. The rule stays in this
+    // inference table: a provider-wide codexChatReasoning declaration would
+    // lose the per-model gating (cc-switch 3f75bbdf, step-5 from 57faa2102).
     if platform.contains("stepfun") {
         return Some(CodexChatReasoningMeta {
             supports_thinking: Some(true),
-            supports_effort: Some(model.contains("2603") || model.contains("step-3.7-flash")),
+            supports_effort: Some(
+                model.contains("2603")
+                    || model.contains("step-3.7-flash")
+                    || model.contains("step-5"),
+            ),
             thinking_param: Some("none".to_string()),
             effort_param: Some("reasoning_effort".to_string()),
             effort_value_mode: Some(
@@ -21718,11 +21831,93 @@ fn thinking_only_codex_chat_reasoning_config(
     }
 }
 
+/// Narrow Responses-target effort compatibility for converted Anthropic
+/// requests and explicitly recognized vendors. Custom / unrecognized providers
+/// and Codex official stay untouched.
+fn apply_responses_provider_reasoning_effort_compat(
+    value: &mut Value,
+    conversion_route: Option<ConversionRoute>,
+    provider_meta: Option<&ProviderGatewayMeta>,
+    provider_kind: Option<ProviderBodyCompat>,
+) {
+    let vendor_config = infer_vendor_reasoning_config(provider_meta, value);
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+
+    // Anthropic `thinking: disabled` maps to IR `none`, which Responses writes
+    // as `reasoning.effort = "none"`; third-party Responses endpoints reject
+    // that spelling. Codex official keeps its own wire values.
+    if conversion_route.is_some_and(|route| route.source == AiProtocol::AnthropicMessages)
+        && provider_kind != Some(ProviderBodyCompat::CodexOfficial)
+    {
+        let mut remove_reasoning = false;
+        if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+            let should_remove = reasoning
+                .get("effort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| {
+                    matches!(
+                        effort.trim().to_ascii_lowercase().as_str(),
+                        "none" | "off"
+                    )
+                });
+            if should_remove {
+                reasoning.remove("effort");
+                remove_reasoning = reasoning.is_empty();
+            }
+        }
+        if remove_reasoning {
+            object.remove("reasoning");
+        }
+    }
+
+    let Some(config) = vendor_config else {
+        return;
+    };
+    let supports_effort = config.supports_effort;
+    let effort_value_mode = normalized_meta_string(config.effort_value_mode.as_deref());
+    let mut remove_reasoning = false;
+    if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+        let Some(effort) = reasoning.get("effort").and_then(Value::as_str) else {
+            return;
+        };
+        // Codex sends its `persistent` tier as `disabled`; never treat that
+        // literal wire value as a disabled effort to drop or remap.
+        if effort.trim().eq_ignore_ascii_case("disabled") {
+            return;
+        }
+        if supports_effort == Some(false) {
+            reasoning.remove("effort");
+            remove_reasoning = reasoning.is_empty();
+        } else if supports_effort == Some(true) {
+            let mapped = match effort_value_mode.as_deref() {
+                Some("deepseek") => map_deepseek_reasoning_effort(effort),
+                Some("openrouter") => map_openrouter_reasoning_effort(effort),
+                Some("low_high") => map_codex_chat_reasoning_effort(effort, Some("low_high")),
+                _ => None,
+            };
+            if let Some(mapped) = mapped {
+                reasoning.insert("effort".to_string(), Value::String(mapped.to_string()));
+            }
+        }
+    }
+    if remove_reasoning {
+        object.remove("reasoning");
+    }
+}
+
 fn should_preserve_chat_reasoning_effort(
     provider_kind: Option<ProviderBodyCompat>,
     config: Option<&CodexChatReasoningMeta>,
+    model: Option<&str>,
 ) -> bool {
     if provider_kind == Some(ProviderBodyCompat::DeepSeek) {
+        return true;
+    }
+    if provider_kind == Some(ProviderBodyCompat::Xai)
+        && model.is_some_and(xai_chat_model_supports_reasoning_effort)
+    {
         return true;
     }
     let Some(config) = config else {
@@ -22184,22 +22379,10 @@ fn should_downgrade_copilot_warmup_request(
     let [message] = messages.as_slice() else {
         return false;
     };
-    // Claude Code sends "." for its startup check and a temporary-cache "Hi"
-    // for model validation; anything else is a real single-token request.
-    match message.get("content") {
-        Some(Value::String(text)) => text == ".",
-        Some(Value::Array(blocks)) => matches!(
-            blocks.as_slice(),
-            [block]
-                if block.get("type").and_then(Value::as_str) == Some("text")
-                    && block.get("text").and_then(Value::as_str) == Some("Hi")
-                    && block
-                        .pointer("/cache_control/type")
-                        .and_then(Value::as_str)
-                        == Some("ephemeral")
-        ),
-        _ => false,
-    }
+    // Claude Code sends "." for its startup check; anything else is a real
+    // single-token request. The temporary-cache "Hi" `/model` validation probe
+    // is no longer downgraded (cc-switch d4e8b7cf6 / #10726).
+    matches!(message.get("content"), Some(Value::String(text)) if text == ".")
 }
 
 fn copilot_model_uses_responses_api(model: &str) -> bool {
@@ -29856,7 +30039,7 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
-    fn provider_compat_moonshot_rewrites_schema_and_backfills_tool_reasoning() {
+    fn provider_compat_moonshot_rewrites_schema_without_tool_reasoning_backfill() {
         let body = br#"{
             "model":"moonshot-v1-128k",
             "response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object"}}},
@@ -29877,7 +30060,7 @@ data: {data}\r\n\r\n"
 
         assert_eq!(value["response_format"]["type"], "json_object");
         assert!(value["response_format"].get("json_schema").is_none());
-        assert_eq!(value["messages"][1]["reasoning_content"], "tool call");
+        assert!(value["messages"][1].get("reasoning_content").is_none());
     }
 
     #[test]
@@ -29914,6 +30097,11 @@ data: {data}\r\n\r\n"
             ("step-3.5-2603", "low", Some("low")),
             ("step-3.7-flash", "medium", Some("medium")),
             ("step-3.7-flash", "low", Some("low")),
+            ("step-5", "low", Some("low")),
+            ("step-5", "medium", Some("medium")),
+            ("step-5", "high", Some("high")),
+            ("step-5", "xhigh", Some("xhigh")),
+            ("step-5", "max", Some("max")),
             ("step-3.5", "medium", None),
         ] {
             let body = format!(
@@ -33449,8 +33637,16 @@ data: {data}\r\n\r\n"
     }
 
     #[test]
-    fn provider_body_compat_xai_chat_strips_grok_45_and_prefixed_model_ids() {
-        for model in ["grok-4.5", "xai/grok-4.5", "XAI/Grok-4.5"] {
+    fn provider_body_compat_xai_chat_preserves_grok_45_and_grok_build_reasoning_effort() {
+        for model in [
+            "grok-4.5",
+            "xai/grok-4.5",
+            "XAI/Grok-4.5",
+            "grok-4.6",
+            "grok-4.10",
+            "grok-build-1",
+            "xai/grok-build-1",
+        ] {
             let body = format!(
                 r#"{{
                     "model":"{model}",
@@ -33470,9 +33666,9 @@ data: {data}\r\n\r\n"
             )
             .unwrap();
             let value = serde_json::from_slice::<Value>(&body).unwrap();
-            assert!(
-                value.get("reasoning_effort").is_none(),
-                "model={model} should strip reasoning_effort"
+            assert_eq!(
+                value["reasoning_effort"], "high",
+                "model={model} should keep reasoning_effort"
             );
             assert!(
                 value.get("presence_penalty").is_none(),
@@ -33488,6 +33684,34 @@ data: {data}\r\n\r\n"
             );
             assert_eq!(value["temperature"], 0.5);
         }
+
+        // A non-GPT top tier is forwarded verbatim (never folded into high/xhigh).
+        let max_out = apply_outbound_adapter_compat_for_provider_type(
+            br#"{"model":"grok-4.5","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            "xai",
+        )
+        .unwrap();
+        let max_value: Value = serde_json::from_slice(&max_out).unwrap();
+        assert_eq!(max_value["reasoning_effort"], "max");
+
+        // Explicit opt-out still wins over the grok-4.5+ default.
+        let opt_out_meta = ProviderGatewayMeta {
+            provider_type: Some("xai".to_string()),
+            preserve_reasoning_effort: Some(false),
+            ..ProviderGatewayMeta::default()
+        };
+        let opt_out = apply_outbound_adapter_compat_for_provider(
+            br#"{"model":"grok-4.5","reasoning_effort":"high","stop":["END"],"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+            None,
+            AiProtocol::OpenAiChat,
+            Some(&opt_out_meta),
+        )
+        .unwrap();
+        let opt_out_value: Value = serde_json::from_slice(&opt_out).unwrap();
+        assert!(opt_out_value.get("reasoning_effort").is_none());
+        assert!(opt_out_value.get("stop").is_none());
     }
 
     #[test]
@@ -33779,29 +34003,75 @@ data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qwen3","choic
             ]
         }"#;
 
-        let body = apply_outbound_adapter_compat_for_provider_type(
-            body.to_vec(),
-            None,
-            AiProtocol::AnthropicMessages,
-            "moonshot",
-        )
-        .unwrap();
-        let value = serde_json::from_slice::<Value>(&body).unwrap();
+        for provider_type in ["deepseek", "mimo"] {
+            let body = apply_outbound_adapter_compat_for_provider_type(
+                body.to_vec(),
+                None,
+                AiProtocol::AnthropicMessages,
+                provider_type,
+            )
+            .unwrap();
+            let value = serde_json::from_slice::<Value>(&body).unwrap();
 
-        assert_eq!(value["messages"][0]["content"][0]["type"], "thinking");
-        assert_eq!(value["messages"][0]["content"][0]["thinking"], "tool call");
-        assert_eq!(value["messages"][1]["content"][0]["type"], "thinking");
-        assert_eq!(
-            value["messages"][1]["content"][0]["thinking"],
-            "[redacted thinking]"
-        );
-        assert_eq!(
-            value["messages"][2]["content"][0]["thinking"],
-            "Need to inspect."
-        );
-        assert!(value["messages"][2]["content"][0]
-            .get("signature")
-            .is_none());
+            assert_eq!(value["messages"][0]["content"][0]["type"], "thinking");
+            assert_eq!(value["messages"][0]["content"][0]["thinking"], "tool call");
+            assert_eq!(value["messages"][1]["content"][0]["type"], "thinking");
+            assert_eq!(
+                value["messages"][1]["content"][0]["thinking"],
+                "[redacted thinking]"
+            );
+            assert_eq!(
+                value["messages"][2]["content"][0]["thinking"],
+                "Need to inspect."
+            );
+            assert!(value["messages"][2]["content"][0]
+                .get("signature")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn provider_body_compat_moonshot_anthropic_preserves_tool_thinking_history() {
+        let body = json!({
+            "model": "kimi-for-coding",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "call_a", "name": "read", "input": {}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "redacted_thinking", "data": "opaque"},
+                        {"type": "tool_use", "id": "call_b", "name": "write", "input": {}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Need to inspect.", "signature": "sig"},
+                        {"type": "tool_use", "id": "call_c", "name": "grep", "input": {}}
+                    ]
+                }
+            ]
+        });
+
+        for provider_type in ["moonshot", "kimi"] {
+            let converted = apply_outbound_adapter_compat_for_provider_type(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::AnthropicMessages,
+                provider_type,
+            )
+            .unwrap();
+            let value = serde_json::from_slice::<Value>(&converted).unwrap();
+            assert_eq!(
+                value, body,
+                "provider_type={provider_type} must keep Anthropic tool thinking history verbatim"
+            );
+        }
     }
 
     #[test]
@@ -42473,10 +42743,22 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             let input = value["input"].as_array().unwrap();
             assert_eq!(input.len(), 3, "{provider_type:?}: {value}");
             assert!(!value.to_string().contains("ai-toolbox.sig."), "{value}");
-            assert!(input.iter().any(|item| {
-                item["type"] == "reasoning"
-                    && item["summary"][0]["text"] == "plain text reasoning"
-            }));
+            if provider_type == Some("deepseek") {
+                assert_eq!(
+                    input[0],
+                    json!({
+                        "type": "reasoning",
+                        "content": [{"type": "reasoning_text", "text": "plain text reasoning"}],
+                        "summary": []
+                    }),
+                    "{value}"
+                );
+            } else {
+                assert!(input.iter().any(|item| {
+                    item["type"] == "reasoning"
+                        && item["summary"][0]["text"] == "plain text reasoning"
+                }));
+            }
             assert!(input
                 .iter()
                 .any(|item| item["encrypted_content"] == "gAAAA-native-cipher"));
@@ -42501,6 +42783,107 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             .any(|item| item["encrypted_content"] == "gAAAA-native-cipher"));
         assert!(!codex_value.to_string().contains("ai-toolbox.sig."));
         assert!(!codex_value.to_string().contains("plain text reasoning"));
+    }
+
+    #[test]
+    fn deepseek_responses_moves_summary_reasoning_to_content_without_touching_native_content() {
+        let run = |body: &Value, provider_type: Option<&str>| -> Value {
+            let encoded = serde_json::to_vec(body).unwrap();
+            let after = match provider_type {
+                Some(provider_type) => apply_outbound_adapter_compat_for_provider_type(
+                    encoded,
+                    None,
+                    AiProtocol::OpenAiResponses,
+                    provider_type,
+                )
+                .unwrap(),
+                None => apply_outbound_adapter_compat(
+                    encoded,
+                    None,
+                    AiProtocol::OpenAiResponses,
+                )
+                .unwrap(),
+            };
+            serde_json::from_slice(&after).unwrap()
+        };
+
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_summary",
+                    "summary": [
+                        {"type": "summary_text", "text": "first thought "},
+                        {"type": "summary_text", "text": "second thought"}
+                    ]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_alt_types",
+                    "summary": [
+                        {"type": "reasoning_text", "text": "part-a "},
+                        {"type": "text", "text": "part-b"}
+                    ]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_native_content",
+                    "summary": [{"type": "summary_text", "text": "do not move"}],
+                    "content": [{"type": "reasoning_text", "text": "native plan"}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_cipher",
+                    "encrypted_content": "gAAAA-cipher",
+                    "summary": [{"type": "summary_text", "text": "sealed plan"}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_blank",
+                    "summary": [{"type": "summary_text", "text": "   "}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_unknown_part",
+                    "summary": [{"type": "unknown_part", "text": "ignored"}]
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ]
+        });
+
+        let deepseek = run(&body, Some("deepseek"));
+        let input = deepseek["input"].as_array().unwrap();
+        assert_eq!(input.len(), 7, "{deepseek}");
+        assert_eq!(
+            input[0],
+            json!({
+                "type": "reasoning",
+                "id": "rs_summary",
+                "content": [{"type": "reasoning_text", "text": "first thought second thought"}],
+                "summary": []
+            }),
+            "{deepseek}"
+        );
+        assert_eq!(
+            input[1]["content"],
+            json!([{"type": "reasoning_text", "text": "part-a part-b"}])
+        );
+        assert_eq!(input[1]["summary"], json!([]));
+        // Existing content (restored envelope or native passthrough) stays byte-identical.
+        assert_eq!(input[2], body["input"][2]);
+        // Ciphertext reasoning stays untouched.
+        assert_eq!(input[3], body["input"][3]);
+        // Blank or unknown summary parts do not synthesize content.
+        assert_eq!(input[4], body["input"][4]);
+        assert_eq!(input[5], body["input"][5]);
+        assert_eq!(input[6], body["input"][6]);
+
+        for provider_type in [None, Some("custom"), Some("moonshot")] {
+            let other = run(&body, provider_type);
+            assert_eq!(other["input"], body["input"], "{provider_type:?}");
+            assert!(other["input"][0].get("content").is_none(), "{provider_type:?}");
+        }
     }
 
     #[test]
@@ -43109,12 +43492,9 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
             &provider,
             &probe(r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#)
         ));
-        assert!(should_downgrade_copilot_warmup_request(
-            &provider,
-            &probe(r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}"#)
-        ));
 
         for body in [
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}"#,
             r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":". "}]}"#,
             r#"{"model":"claude-sonnet-4-6","max_tokens":2,"messages":[{"role":"user","content":"."}]}"#,
             r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"."}]}"#,
@@ -43816,6 +44196,493 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                     "model={model} value={value}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn non_gpt_models_keep_max_reasoning_effort_tier() {
+        let run_responses = |body: Value| -> Value {
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiResponses,
+                None,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let run_chat = |body: Value, meta: Option<&ProviderGatewayMeta>| -> Value {
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiChat,
+                meta,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let custom_chat_meta = ProviderGatewayMeta {
+            provider_type: Some("custom".to_string()),
+            preserve_reasoning_effort: Some(true),
+            ..ProviderGatewayMeta::default()
+        };
+
+        for model in [
+            "deepseek-v4.1-flash",
+            "deepseek-flash",
+            "kimi-k3.2-flash",
+            "qwen3.5-plus",
+            "step-5",
+        ] {
+            for effort in ["max", "ultra", "persistent"] {
+                let value = run_responses(json!({
+                    "model": model, "reasoning_effort": effort, "input": "hi"
+                }));
+                assert_eq!(
+                    value["reasoning_effort"], "max",
+                    "responses reasoning_effort model={model} effort={effort} value={value}"
+                );
+                let value = run_chat(
+                    json!({
+                        "model": model,
+                        "reasoning_effort": effort,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }),
+                    Some(&custom_chat_meta),
+                );
+                assert_eq!(
+                    value["reasoning_effort"], "max",
+                    "chat reasoning_effort model={model} effort={effort} value={value}"
+                );
+            }
+            // `reasoning.effort` also goes through the model clamp. Literal
+            // `persistent` on a Responses target is normalized to `disabled`
+            // before the clamp, so only `max`/`ultra` are exercised here.
+            for effort in ["max", "ultra"] {
+                let value = run_responses(json!({
+                    "model": model,
+                    "reasoning": {"effort": effort, "summary": "auto"},
+                    "input": "hi"
+                }));
+                assert_eq!(
+                    value["reasoning"]["effort"], "max",
+                    "responses reasoning.effort model={model} effort={effort} value={value}"
+                );
+                assert_eq!(value["reasoning"]["summary"], "auto");
+            }
+        }
+
+        // GPT clamp ladder is unchanged.
+        for (model, effort, expected) in [
+            ("gpt-5.5", "max", "xhigh"),
+            ("gpt-5.5", "ultra", "xhigh"),
+            ("gpt-5.5", "persistent", "xhigh"),
+            ("gpt-5.4-pro", "max", "xhigh"),
+            ("gpt-5.4-pro", "ultra", "xhigh"),
+            ("gpt-5.4-pro", "persistent", "xhigh"),
+            ("gpt-5.6-codex", "max", "xhigh"),
+            ("gpt-5.6-codex", "ultra", "xhigh"),
+            ("gpt-5.6-codex", "persistent", "xhigh"),
+            ("gpt-5.6-sol", "max", "max"),
+            ("gpt-5.6-sol", "ultra", "max"),
+            ("gpt-5.6-sol", "persistent", "max"),
+            ("gpt-6.2-astra", "max", "max"),
+            ("gpt-6.2-astra", "ultra", "max"),
+            ("gpt-6.2-astra", "persistent", "max"),
+        ] {
+            let value = run_responses(json!({
+                "model": model, "reasoning_effort": effort, "input": "hi"
+            }));
+            assert_eq!(
+                value["reasoning_effort"], expected,
+                "responses gpt model={model} effort={effort} value={value}"
+            );
+        }
+
+        // OpenRouter still maps the top tiers into `reasoning.effort=xhigh`.
+        let openrouter_meta = ProviderGatewayMeta {
+            provider_type: Some("openrouter".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for effort in ["max", "ultra", "persistent"] {
+            let value = run_chat(
+                json!({
+                    "model": "openrouter/deepseek-v4.1-flash",
+                    "reasoning_effort": effort,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                Some(&openrouter_meta),
+            );
+            assert!(value.get("reasoning_effort").is_none(), "{value}");
+            assert_eq!(
+                value["reasoning"]["effort"], "xhigh",
+                "openrouter effort={effort} value={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_anthropic_disabled_thinking_removes_none_and_off_effort() {
+        use crate::coding::proxy_gateway::transformer::convert_request_value;
+
+        let route = ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses);
+        let converted = convert_request_value(
+            route,
+            json!({
+                "model": "claude-sonnet-5",
+                "max_tokens": 512,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            converted["reasoning"]["effort"], "none",
+            "conversion must start from reasoning.effort=none: {converted}"
+        );
+
+        let custom_meta = ProviderGatewayMeta {
+            provider_type: Some("custom".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&converted).unwrap(),
+            Some(route),
+            AiProtocol::OpenAiResponses,
+            Some(&custom_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("reasoning").is_none(), "{value}");
+
+        // Sibling reasoning fields survive; `off` is trimmed / case-insensitive.
+        for effort in ["none", "off", "  OFF  "] {
+            let body = json!({
+                "model": "custom-model",
+                "input": "hi",
+                "reasoning": {"effort": effort, "summary": "auto"}
+            });
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                Some(route),
+                AiProtocol::OpenAiResponses,
+                Some(&custom_meta),
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            assert!(
+                value["reasoning"].get("effort").is_none(),
+                "effort={effort} value={value}"
+            );
+            assert_eq!(value["reasoning"]["summary"], "auto", "effort={effort}");
+        }
+
+        // Codex's `persistent` wire spelling must never be deleted.
+        let body = json!({
+            "model": "custom-model",
+            "input": "hi",
+            "reasoning": {"effort": "disabled"}
+        });
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&body).unwrap(),
+            Some(route),
+            AiProtocol::OpenAiResponses,
+            Some(&custom_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning"]["effort"], "disabled", "{value}");
+
+        // Only Anthropic sources drop `none`/`off`; other sources keep them.
+        let chat_route = ConversionRoute::new(AiProtocol::OpenAiChat, AiProtocol::OpenAiResponses);
+        let body = json!({
+            "model": "custom-model",
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        });
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&body).unwrap(),
+            Some(chat_route),
+            AiProtocol::OpenAiResponses,
+            Some(&custom_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning"]["effort"], "none", "{value}");
+
+        // Codex official is excluded from the Anthropic cleanup.
+        let codex_meta = ProviderGatewayMeta {
+            provider_type: Some("openai-codex".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        let body = json!({
+            "model": "gpt-5.6-sol",
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        });
+        let out = apply_outbound_adapter_compat_for_provider(
+            serde_json::to_vec(&body).unwrap(),
+            Some(route),
+            AiProtocol::OpenAiResponses,
+            Some(&codex_meta),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning"]["effort"], "none", "{value}");
+    }
+
+    #[test]
+    fn responses_recognized_vendor_effort_rules_apply_only_to_known_providers() {
+        let run_responses = |body: Value, meta: Option<&ProviderGatewayMeta>| -> Value {
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiResponses,
+                meta,
+            )
+            .unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+
+        // DeepSeek maps the lower/upper tiers and keeps sibling fields.
+        let deepseek_meta = ProviderGatewayMeta {
+            provider_type: Some("deepseek".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for (effort, expected) in [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "high"),
+            ("max", "max"),
+            ("ultra", "max"),
+            ("persistent", "max"),
+        ] {
+            let value = run_responses(
+                json!({
+                    "model": "deepseek-v4.1-flash",
+                    "input": "hi",
+                    "reasoning": {"effort": effort, "summary": "auto"}
+                }),
+                Some(&deepseek_meta),
+            );
+            assert_eq!(
+                value["reasoning"]["effort"], expected,
+                "deepseek effort={effort} value={value}"
+            );
+            assert_eq!(value["reasoning"]["summary"], "auto");
+        }
+        let value = run_responses(
+            json!({
+                "model": "deepseek-v4.1-flash",
+                "input": "hi",
+                "reasoning": {"effort": "disabled"}
+            }),
+            Some(&deepseek_meta),
+        );
+        assert_eq!(value["reasoning"]["effort"], "disabled", "{value}");
+
+        // Thinking-only known vendors drop reasoning.effort.
+        for provider_type in [
+            "moonshot",
+            "kimi",
+            "glm",
+            "dashscope",
+            "minimax",
+            "mimo",
+            "siliconflow",
+            "modelscope",
+            "mistral",
+        ] {
+            let meta = ProviderGatewayMeta {
+                provider_type: Some(provider_type.to_string()),
+                ..ProviderGatewayMeta::default()
+            };
+            let value = run_responses(
+                json!({
+                    "model": "vendor-model",
+                    "input": "hi",
+                    "reasoning": {"effort": "high", "summary": "auto"}
+                }),
+                Some(&meta),
+            );
+            assert!(
+                value["reasoning"].get("effort").is_none(),
+                "provider={provider_type} must drop reasoning.effort: {value}"
+            );
+            assert_eq!(value["reasoning"]["summary"], "auto");
+
+            let value = run_responses(
+                json!({
+                    "model": "vendor-model",
+                    "input": "hi",
+                    "reasoning": {"effort": "high"}
+                }),
+                Some(&meta),
+            );
+            assert!(
+                value.get("reasoning").is_none(),
+                "provider={provider_type} must drop empty reasoning: {value}"
+            );
+
+            let value = run_responses(
+                json!({
+                    "model": "vendor-model",
+                    "input": "hi",
+                    "reasoning": {"effort": "disabled"}
+                }),
+                Some(&meta),
+            );
+            assert_eq!(
+                value["reasoning"]["effort"], "disabled",
+                "provider={provider_type} must keep Codex disabled: {value}"
+            );
+        }
+
+        // OpenRouter maps the top tiers into xhigh.
+        let openrouter_meta = ProviderGatewayMeta {
+            provider_type: Some("openrouter".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for (effort, expected) in [
+            ("max", "xhigh"),
+            ("xhigh", "xhigh"),
+            ("ultra", "xhigh"),
+            ("persistent", "xhigh"),
+            ("high", "high"),
+            ("medium", "medium"),
+            ("low", "low"),
+            ("minimal", "minimal"),
+        ] {
+            let value = run_responses(
+                json!({
+                    "model": "openrouter/model",
+                    "input": "hi",
+                    "reasoning": {"effort": effort}
+                }),
+                Some(&openrouter_meta),
+            );
+            assert_eq!(
+                value["reasoning"]["effort"], expected,
+                "openrouter effort={effort} value={value}"
+            );
+        }
+
+        // StepFun: step-3.5-flash-2603 uses low_high, step-5 passes through.
+        let stepfun_meta = ProviderGatewayMeta {
+            provider_type: Some("stepfun".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for (model, effort, expected) in [
+            ("step-3.5-flash-2603", "low", "low"),
+            ("step-3.5-flash-2603", "medium", "high"),
+            ("step-3.5-flash-2603", "max", "high"),
+            ("step-5", "max", "max"),
+            ("step-5", "xhigh", "xhigh"),
+            ("step-5", "medium", "medium"),
+        ] {
+            let value = run_responses(
+                json!({
+                    "model": model,
+                    "input": "hi",
+                    "reasoning": {"effort": effort}
+                }),
+                Some(&stepfun_meta),
+            );
+            assert_eq!(
+                value["reasoning"]["effort"], expected,
+                "stepfun model={model} effort={effort} value={value}"
+            );
+        }
+        let value = run_responses(
+            json!({
+                "model": "step-3.5",
+                "input": "hi",
+                "reasoning": {"effort": "high"}
+            }),
+            Some(&stepfun_meta),
+        );
+        assert!(value.get("reasoning").is_none(), "{value}");
+
+        // OpenCode Zen mode passes the effort through verbatim.
+        let opencode_meta = ProviderGatewayMeta {
+            provider_type: Some("opencode-go".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let value = run_responses(
+                json!({
+                    "model": "glm-5",
+                    "input": "hi",
+                    "reasoning": {"effort": effort}
+                }),
+                Some(&opencode_meta),
+            );
+            assert_eq!(
+                value["reasoning"]["effort"], effort,
+                "opencode effort={effort} value={value}"
+            );
+        }
+
+        // Custom / unrecognized providers and Codex official stay untouched.
+        let custom_meta = ProviderGatewayMeta {
+            provider_type: Some("custom".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for (meta, model) in [
+            (Some(&custom_meta), "deepseek-v4.1-flash"),
+            (None, "deepseek-v4.1-flash"),
+            (
+                Some(&ProviderGatewayMeta {
+                    provider_type: Some("openai-codex".to_string()),
+                    ..ProviderGatewayMeta::default()
+                }),
+                "gpt-5.6-sol",
+            ),
+        ] {
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                let value = run_responses(
+                    json!({
+                        "model": model,
+                        "input": "hi",
+                        "reasoning": {"effort": effort}
+                    }),
+                    meta,
+                );
+                assert_eq!(
+                    value["reasoning"]["effort"], effort,
+                    "model={model} effort={effort} value={value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_chat_provider_keeps_max_effort_for_real_model_name() {
+        let deepseek_meta = ProviderGatewayMeta {
+            provider_type: Some("deepseek".to_string()),
+            ..ProviderGatewayMeta::default()
+        };
+        for effort in ["max", "ultra", "persistent"] {
+            let body = json!({
+                "model": "deepseek-v4.1-flash",
+                "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let out = apply_outbound_adapter_compat_for_provider(
+                serde_json::to_vec(&body).unwrap(),
+                None,
+                AiProtocol::OpenAiChat,
+                Some(&deepseek_meta),
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value["thinking"], json!({"type": "enabled"}), "{value}");
+            assert_eq!(
+                value["reasoning_effort"], "max",
+                "effort={effort} value={value}"
+            );
         }
     }
 

@@ -5,7 +5,8 @@ use crate::coding::proxy_gateway::transformer::llm::{
     TOOL_TYPE_RESPONSES_CUSTOM_TOOL,
 };
 use crate::coding::proxy_gateway::transformer::shared::signature::{
-    responses_encrypted_content_from_signature, signature_from_responses_encrypted_content,
+    decode_responses_reasoning_item, responses_encrypted_content_from_signature,
+    signature_from_responses_encrypted_content, OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY,
 };
 use crate::coding::proxy_gateway::transformer::shared::tool_media::{
     is_tool_result_error_marker, plan_tool_result_blocks, sanitize_tool_result_document_parts,
@@ -1334,10 +1335,11 @@ pub(super) fn append_llm_message_as_responses_input(
     input: &mut Vec<Value>,
     custom_tool_call_ids: &mut HashMap<String, bool>,
 ) {
-    if let Some(reasoning_item) = responses_reasoning_item_from_message(&message) {
-        input.push(reasoning_item);
-    }
+    let reasoning_item = responses_reasoning_item_from_message(&message);
     if message.role == "tool" {
+        if let Some(reasoning_item) = reasoning_item {
+            input.push(reasoning_item);
+        }
         let call_id = message.tool_call_id.unwrap_or_default();
         let output_type = if custom_tool_call_ids.contains_key(&call_id) {
             "custom_tool_call_output"
@@ -1371,6 +1373,21 @@ pub(super) fn append_llm_message_as_responses_input(
     let has_tool_calls = !message.tool_calls.is_empty();
     let has_message_content =
         has_responses_message_content(&message.content, &message.refusal, assistant);
+    // A replayed reasoning item is only valid when the same assistant
+    // generation also carries a following message or tool call item.
+    // Reasoning-only turns otherwise brick the next Responses request with
+    // "reasoning item without its required following item" (cc-switch).
+    // Only envelope-restored items are gated here; plain IR reasoning-only
+    // history keeps its long-standing roundtrip behavior.
+    let is_envelope_restored = message
+        .transformer_metadata
+        .contains_key(OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY);
+    let emits_assistant_follower = has_tool_calls || has_message_content;
+    if !assistant || !is_envelope_restored || emits_assistant_follower {
+        if let Some(reasoning_item) = reasoning_item {
+            input.push(reasoning_item);
+        }
+    }
     if !has_tool_calls || has_message_content {
         append_responses_message_content_items(
             role,
@@ -1511,6 +1528,14 @@ pub(super) fn flush_responses_message_content(
 }
 
 pub(super) fn responses_reasoning_item_from_message(message: &Message) -> Option<Value> {
+    if let Some(item) = message
+        .transformer_metadata
+        .get(OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY)
+        .and_then(Value::as_str)
+        .and_then(decode_responses_reasoning_item)
+    {
+        return Some(item);
+    }
     let reasoning = message
         .reasoning_content
         .as_deref()

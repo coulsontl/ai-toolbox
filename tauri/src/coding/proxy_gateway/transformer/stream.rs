@@ -15,8 +15,8 @@ use super::openai::codex_tools::{
 use super::openai::responses::shared::sanitize_responses_function_arguments;
 use super::shared::messages::{tool_call_extra_content, InlineThinkSplitter};
 use super::shared::signature::{
-    decode_signature_for, encode_signature, responses_encrypted_content_from_signature,
-    SignatureProvider, DEFAULT_GEMINI_THOUGHT_SIGNATURE,
+    decode_signature_for, encode_responses_reasoning_item, encode_signature,
+    responses_encrypted_content_from_signature, SignatureProvider, DEFAULT_GEMINI_THOUGHT_SIGNATURE,
 };
 use super::shared::extract_reasoning_field_text;
 use super::sse::{parse_sse_block, sse_done, sse_event, SseBuffer, MAX_SSE_EVENT_BYTES};
@@ -34,6 +34,13 @@ pub enum UnifiedStreamEvent {
     ReasoningDelta(String),
     ReasoningSignature {
         signature: String,
+    },
+    /// Versioned OpenAI Responses `reasoning` item envelope for lossless
+    /// transport through an Anthropic target's thinking signature. Other
+    /// targets ignore it.
+    ReasoningEnvelope {
+        envelope: String,
+        encrypted: bool,
     },
     ToolCallSignature {
         index: usize,
@@ -1547,6 +1554,10 @@ impl SourceStreamState {
                 if item_type == "reasoning" {
                     let mut out =
                         self.recover_responses_reasoning_parts(item, item_id, output_index);
+                    let has_encrypted_content = item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|signature| !signature.is_empty());
                     if let Some(signature) = item
                         .get("encrypted_content")
                         .and_then(Value::as_str)
@@ -1559,6 +1570,19 @@ impl SourceStreamState {
                                 signature,
                             ),
                         });
+                    }
+                    let has_non_empty_content = item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| !content.is_empty());
+                    if has_encrypted_content || has_non_empty_content {
+                        if let Some(envelope) = encode_responses_reasoning_item(item) {
+                            self.responses_seen_output = true;
+                            out.push(UnifiedStreamEvent::ReasoningEnvelope {
+                                envelope,
+                                encrypted: has_encrypted_content,
+                            });
+                        }
                     }
                     return out;
                 }
@@ -4425,6 +4449,13 @@ impl TargetStreamState {
                     self.pending_anthropic_reasoning_signature = Some(signature);
                 }
             }
+            UnifiedStreamEvent::ReasoningEnvelope { envelope, encrypted } => {
+                if self.pending_anthropic_reasoning_signature.is_none() {
+                    if self.open_anthropic_reasoning.is_some() || encrypted {
+                        self.pending_anthropic_reasoning_signature = Some(envelope);
+                    }
+                }
+            }
             UnifiedStreamEvent::ToolCallSignature { .. }
             | UnifiedStreamEvent::StreamError { .. } => {}
             UnifiedStreamEvent::RawAnthropicContentBlock { block } => {
@@ -4542,6 +4573,7 @@ impl TargetStreamState {
                 out
             }
             UnifiedStreamEvent::ReasoningSignature { .. }
+            | UnifiedStreamEvent::ReasoningEnvelope { .. }
             | UnifiedStreamEvent::RawAnthropicContentBlock { .. }
             | UnifiedStreamEvent::StreamError { .. } => Vec::new(),
             UnifiedStreamEvent::ToolCallSignature { index, signature } => {
@@ -4818,6 +4850,7 @@ impl TargetStreamState {
                 out
             }
             UnifiedStreamEvent::ToolCallSignature { .. }
+            | UnifiedStreamEvent::ReasoningEnvelope { .. }
             | UnifiedStreamEvent::RawAnthropicContentBlock { .. }
             | UnifiedStreamEvent::StreamError { .. } => Vec::new(),
             UnifiedStreamEvent::ToolCall {
@@ -4992,7 +5025,8 @@ impl TargetStreamState {
                 }
                 Vec::new()
             }
-            UnifiedStreamEvent::RawAnthropicContentBlock { .. }
+            UnifiedStreamEvent::ReasoningEnvelope { .. }
+            | UnifiedStreamEvent::RawAnthropicContentBlock { .. }
             | UnifiedStreamEvent::StreamError { .. } => Vec::new(),
             UnifiedStreamEvent::ToolCall {
                 index,

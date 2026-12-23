@@ -15,7 +15,11 @@ use crate::coding::proxy_gateway::transformer::openai::responses::{
     llm_response_to_responses, responses_compact_request_to_llm, responses_request_to_llm,
     responses_response_to_llm,
 };
-use crate::coding::proxy_gateway::transformer::shared::signature::DEFAULT_GEMINI_THOUGHT_SIGNATURE;
+use crate::coding::proxy_gateway::transformer::shared::signature::{
+    decode_responses_reasoning_item, encode_responses_reasoning_item,
+    OPENAI_RESPONSES_REASONING_ITEM_MARKER, OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY,
+    DEFAULT_GEMINI_THOUGHT_SIGNATURE,
+};
 use futures_util::{stream, StreamExt};
 use serde_json::json;
 use std::fs;
@@ -4998,7 +5002,19 @@ fn responses_response_encrypted_content_roundtrips_and_does_not_leak() {
         source.clone(),
     )
     .unwrap();
-    assert!(anthropic.pointer("/content/0/signature").is_none());
+    let anthropic_signature = anthropic["content"][0]["signature"]
+        .as_str()
+        .expect("OpenAI encrypted reasoning is carried by a versioned envelope");
+    assert!(anthropic_signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_ne!(anthropic_signature, OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT);
+    assert_eq!(
+        decode_responses_reasoning_item(anthropic_signature),
+        Some(json!({
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "Plan."}],
+            "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+        }))
+    );
 
     let gemini = convert_response_value(
         ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
@@ -9799,8 +9815,52 @@ data: {"type":"response.completed","response":{"id":"resp_enc","model":"model-a"
         ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
         input.clone(),
     );
-    assert!(!anthropic.contains("signature_delta"));
     assert!(!anthropic.contains(encrypted_content));
+    let anthropic_values = sse_data_values(&anthropic);
+    let signature = anthropic_values
+        .iter()
+        .find_map(|value| {
+            (value["type"] == "content_block_delta"
+                && value.pointer("/delta/type").and_then(Value::as_str) == Some("signature_delta"))
+            .then(|| value.pointer("/delta/signature").and_then(Value::as_str))
+            .flatten()
+        })
+        .unwrap_or_else(|| panic!("expected versioned signature_delta: {anthropic}"));
+    assert!(signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    let restored_item = json!({
+        "id": "rs_1",
+        "type": "reasoning",
+        "summary": [],
+        "encrypted_content": encrypted_content
+    });
+    assert_eq!(
+        decode_responses_reasoning_item(signature),
+        Some(restored_item.clone())
+    );
+    let replay = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "gpt-5.2",
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "", "signature": signature},
+                        {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}
+                    ]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(replay["input"][0], restored_item);
 
     let gemini = collect_stream(
         ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::GeminiNative),
@@ -16463,7 +16523,14 @@ fn deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_repl
     let thinking = anthropic["content"][0].clone();
     assert_eq!(thinking["type"], "thinking");
     assert_eq!(thinking["thinking"], "Need to call lookup.");
-    assert!(thinking.get("signature").is_none());
+    let thinking_signature = thinking["signature"]
+        .as_str()
+        .expect("deepseek reasoning carries a versioned envelope signature");
+    assert!(thinking_signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_eq!(
+        decode_responses_reasoning_item(thinking_signature),
+        Some(reasoning_item.clone())
+    );
     assert_eq!(anthropic["content"][1]["type"], "tool_use");
 
     let chat = convert_response_value(
@@ -16496,6 +16563,25 @@ fn deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_repl
         })
         .unwrap_or_else(|| panic!("thinking_delta missing: {stream_output}"));
     assert_eq!(thinking_delta["delta"]["thinking"], "Need to call lookup.");
+    let stream_signature = stream_values
+        .iter()
+        .find_map(|value| {
+            (value["type"] == "content_block_delta"
+                && value.pointer("/delta/type").and_then(Value::as_str) == Some("signature_delta"))
+            .then(|| value.pointer("/delta/signature").and_then(Value::as_str))
+            .flatten()
+        })
+        .unwrap_or_else(|| panic!("signature_delta missing: {stream_output}"));
+    assert!(stream_signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_eq!(
+        decode_responses_reasoning_item(stream_signature),
+        Some(json!({
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Need to call lookup."}]
+        }))
+    );
 
     let replay = convert_request_value(
         ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
@@ -16520,16 +16606,343 @@ fn deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_repl
         }),
     )
     .unwrap();
-    assert_eq!(replay["input"][0]["type"], "reasoning");
-    assert_eq!(
-        replay["input"][0]["summary"],
-        json!([{"type": "summary_text", "text": "Need to call lookup."}])
-    );
-    assert!(replay["input"][0].get("encrypted_content").is_none());
+    assert_eq!(replay["input"][0], reasoning_item);
     assert_eq!(replay["input"][1]["type"], "function_call");
     assert_eq!(replay["input"][1]["call_id"], "call_lookup");
     assert_eq!(replay["input"][2]["type"], "function_call_output");
     assert_eq!(replay["input"][2]["output"], "lookup result");
+}
+
+fn anthropic_responses_replay_request(thinking: Value) -> Value {
+    json!({
+        "model": "gpt-5.2",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    thinking,
+                    {"type": "tool_use", "id": "call_lookup", "name": "lookup", "input": {}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_lookup", "content": "lookup result"}
+                ]
+            }
+        ]
+    })
+}
+
+fn anthropic_stream_signature(output: &str) -> Option<String> {
+    sse_data_values(output).into_iter().find_map(|value| {
+        (value["type"] == "content_block_delta"
+            && value.pointer("/delta/type").and_then(Value::as_str) == Some("signature_delta"))
+        .then(|| {
+            value
+                .pointer("/delta/signature")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .flatten()
+    })
+}
+
+#[test]
+fn responses_encrypted_reasoning_roundtrips_through_anthropic_json_and_sse() {
+    let original_item = json!({
+        "id": "rs_openai",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Plan."}],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT,
+        "status": "completed",
+        "content": [{"type": "reasoning_text", "text": "output-only plaintext"}]
+    });
+    let expected_item = json!({
+        "id": "rs_openai",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Plan."}],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+    });
+    let response = json!({
+        "id": "resp_openai_encrypted",
+        "status": "completed",
+        "model": "gpt-5.2",
+        "output": [original_item.clone()],
+        "usage": {"input_tokens": 10, "output_tokens": 2}
+    });
+
+    let anthropic = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        response,
+    )
+    .unwrap();
+    let thinking = anthropic["content"][0].clone();
+    assert_eq!(thinking["type"], "thinking");
+    assert_eq!(thinking["thinking"], "Plan.");
+    let signature = thinking["signature"]
+        .as_str()
+        .expect("OpenAI encrypted reasoning carries a versioned envelope");
+    assert!(signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_eq!(
+        decode_responses_reasoning_item(signature),
+        Some(expected_item.clone())
+    );
+
+    let stream_output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        [
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_openai_encrypted_stream\",\"model\":\"gpt-5.2\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\n".to_string(),
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_openai\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}\n\n".to_string(),
+            "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_openai\",\"output_index\":0,\"summary_index\":0,\"delta\":\"Plan.\"}\n\n".to_string(),
+            format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": original_item,
+                })
+            ),
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_openai_encrypted_stream\",\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n".to_string(),
+        ]
+        .concat(),
+    );
+    let stream_signature = anthropic_stream_signature(&stream_output)
+        .unwrap_or_else(|| panic!("signature_delta missing: {stream_output}"));
+    assert!(stream_signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_eq!(
+        decode_responses_reasoning_item(&stream_signature),
+        Some(expected_item.clone())
+    );
+
+    for signature in [signature, stream_signature.as_str()] {
+        let replay = convert_request_value(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+            anthropic_responses_replay_request(json!({
+                "type": "thinking",
+                "thinking": "Plan.",
+                "signature": signature
+            })),
+        )
+        .unwrap();
+        assert_eq!(replay["input"][0], expected_item);
+        assert!(replay["input"][0].get("status").is_none());
+        assert!(replay["input"][0].get("content").is_none());
+        assert_eq!(replay["input"][1]["type"], "function_call");
+    }
+}
+
+#[test]
+fn responses_encrypted_only_reasoning_roundtrips_through_anthropic_json_and_sse() {
+    let original_item = json!({
+        "id": "rs_encrypted_only",
+        "type": "reasoning",
+        "summary": [],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT,
+        "status": "completed"
+    });
+    let expected_item = json!({
+        "id": "rs_encrypted_only",
+        "type": "reasoning",
+        "summary": [],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+    });
+    let response = json!({
+        "id": "resp_encrypted_only",
+        "status": "completed",
+        "model": "gpt-5.2",
+        "output": [original_item.clone()],
+        "usage": {"input_tokens": 10, "output_tokens": 2}
+    });
+
+    let anthropic = convert_response_value(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        response,
+    )
+    .unwrap();
+    let thinking = anthropic["content"][0].clone();
+    assert_eq!(thinking["type"], "thinking");
+    assert_eq!(thinking["thinking"], "");
+    let signature = thinking["signature"]
+        .as_str()
+        .expect("encrypted-only reasoning carries a versioned envelope");
+    assert!(signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_eq!(
+        decode_responses_reasoning_item(signature),
+        Some(expected_item.clone())
+    );
+
+    let stream_output = collect_stream(
+        ConversionRoute::new(AiProtocol::OpenAiResponses, AiProtocol::AnthropicMessages),
+        [
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_encrypted_only_stream\",\"model\":\"gpt-5.2\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\n".to_string(),
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_encrypted_only\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}\n\n".to_string(),
+            format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": original_item,
+                })
+            ),
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_encrypted_only_stream\",\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n".to_string(),
+        ]
+        .concat(),
+    );
+    let stream_values = sse_data_values(&stream_output);
+    let empty_thinking_start = stream_values
+        .iter()
+        .find(|value| {
+            value["type"] == "content_block_start"
+                && value["content_block"]["type"] == "thinking"
+        })
+        .unwrap_or_else(|| panic!("empty thinking block missing: {stream_output}"));
+    assert_eq!(empty_thinking_start["content_block"]["thinking"], "");
+    let stream_signature = anthropic_stream_signature(&stream_output)
+        .unwrap_or_else(|| panic!("signature_delta missing: {stream_output}"));
+    assert!(stream_signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+    assert_eq!(
+        decode_responses_reasoning_item(&stream_signature),
+        Some(expected_item.clone())
+    );
+
+    for signature in [signature, stream_signature.as_str()] {
+        let replay = convert_request_value(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+            anthropic_responses_replay_request(json!({
+                "type": "thinking",
+                "thinking": "",
+                "signature": signature
+            })),
+        )
+        .unwrap();
+        assert_eq!(replay["input"][0], expected_item);
+    }
+}
+
+#[test]
+fn openai_reasoning_envelope_history_is_hidden_from_anthropic_and_gemini_upstreams() {
+    let envelope = encode_responses_reasoning_item(&json!({
+        "id": "rs_history",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Need to call lookup."}],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+    }))
+    .expect("envelope");
+    let expected_item = json!({
+        "id": "rs_history",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Need to call lookup."}],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+    });
+
+    for assistant_content in [
+        json!([
+            {"type": "thinking", "thinking": "Need to call lookup.", "signature": envelope.clone()},
+            {"type": "text", "text": "Done."}
+        ]),
+        json!([
+            {"type": "redacted_thinking", "data": envelope.clone()},
+            {"type": "text", "text": "Done."}
+        ]),
+    ] {
+        let request = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": assistant_content}
+            ]
+        });
+
+        let llm = anthropic_request_to_llm(request.clone());
+        let assistant = llm
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        assert!(assistant.reasoning_signature.is_none());
+        assert!(assistant.redacted_reasoning_content.is_none());
+        assert!(assistant
+            .transformer_metadata
+            .contains_key(OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY));
+
+        let anthropic_retry = AnthropicOutbound.request_from_llm(llm).unwrap();
+        assert!(!anthropic_retry.to_string().contains("signature"));
+        assert!(!anthropic_retry
+            .to_string()
+            .contains(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+        assert!(anthropic_retry["messages"][1]["content"][0]["text"] == "Done.");
+
+        let gemini = convert_request_value(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::GeminiNative),
+            request.clone(),
+        )
+        .unwrap();
+        assert!(!gemini
+            .to_string()
+            .contains(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+        assert!(!gemini.to_string().contains(envelope.as_str()));
+        assert!(!gemini
+            .to_string()
+            .contains(OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT));
+        for content in gemini["contents"].as_array().unwrap() {
+            for part in content["parts"].as_array().into_iter().flatten() {
+                if let Some(signature) = part.get("thoughtSignature").and_then(Value::as_str) {
+                    assert_ne!(signature, envelope.as_str());
+                    assert_ne!(
+                        signature,
+                        OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+                    );
+                }
+            }
+        }
+
+        let responses = convert_request_value(
+            ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+            request,
+        )
+        .unwrap();
+        assert_eq!(responses["input"][1], expected_item);
+        assert_eq!(responses["input"][2]["type"], "message");
+        assert_eq!(
+            responses["input"][2]["content"][0]["text"],
+            "Done."
+        );
+    }
+}
+
+#[test]
+fn responses_request_drops_orphan_reasoning_from_reasoning_only_assistant_history() {
+    let envelope = encode_responses_reasoning_item(&json!({
+        "id": "rs_orphan",
+        "type": "reasoning",
+        "summary": [],
+        "encrypted_content": OPENAI_RESPONSES_FIXTURE_ENCRYPTED_CONTENT
+    }))
+    .expect("envelope");
+    let converted = convert_request_value(
+        ConversionRoute::new(AiProtocol::AnthropicMessages, AiProtocol::OpenAiResponses),
+        json!({
+            "model": "gpt-5.2",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": envelope}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        }),
+    )
+    .unwrap();
+    let input = converted["input"].as_array().unwrap();
+    assert!(
+        input.iter().all(|item| item["type"] != "reasoning"),
+        "orphan reasoning item must not be replayed: {converted}"
+    );
+    assert_eq!(input.len(), 2);
 }
 
 #[test]

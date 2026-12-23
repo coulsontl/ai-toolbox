@@ -309,30 +309,38 @@ fn compaction_turn_mode(
     }
 }
 
-/// Whether a reply is the native v2 answer Codex accepts: exactly one
-/// `compaction` output item carrying ciphertext.
+/// Whether a reply is the native v2 answer Codex accepts: a completed
+/// response carrying at least one compaction item with ciphertext.
 ///
-/// A pass-through turn is only allowed to reach Codex when this holds. Anything
-/// else — an ordinary assistant message, an empty reply, two compaction items —
-/// is what an upstream that does not really implement v2 returns, and Codex
-/// would fail the turn on it. The caller falls back to sealing its own item.
+/// Companion `message` / `reasoning` output items are allowed (cc-switch
+/// 8b57c574d); the compaction item is what Codex installs. A failed,
+/// incomplete, or cancelled status is still rejected, as is any reply without
+/// a compaction item carrying non-empty ciphertext. A pass-through turn is only
+/// allowed to reach Codex when this holds; the caller otherwise falls back to
+/// sealing its own item.
 pub(in crate::coding::proxy_gateway::runtime) fn is_native_compaction_response(
     body: &[u8],
 ) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
+    if let Some(status) = value.get("status") {
+        if status.as_str() != Some("completed") {
+            return false;
+        }
+    }
     let Some(output) = value.get("output").and_then(Value::as_array) else {
         return false;
     };
-    if output.len() != 1 {
-        return false;
-    }
-    output[0].get("type").and_then(Value::as_str) == Some("compaction")
-        && output[0]
-            .get("encrypted_content")
+    output.iter().any(|item| {
+        item.get("type")
             .and_then(Value::as_str)
-            .is_some_and(|content| !content.trim().is_empty())
+            .is_some_and(is_compaction_item_type)
+            && item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| !content.trim().is_empty())
+    })
 }
 
 /// The instruction that turns a normal turn into a summarization turn.
@@ -447,6 +455,7 @@ pub(in crate::coding::proxy_gateway::runtime) fn build_compaction_summary_reques
     target_protocol: AiProtocol,
 ) -> Option<Value> {
     let mut summary_request = body.clone();
+    let has_tools = super::codex_responses::request_has_tools(&summary_request);
     let object = summary_request.as_object_mut()?;
 
     for key in ["response_format", "stop", "previous_response_id"] {
@@ -454,9 +463,10 @@ pub(in crate::coding::proxy_gateway::runtime) fn build_compaction_summary_reques
     }
 
     if target_protocol == AiProtocol::OpenAiResponses {
-        // Without tools there is nothing to gate, so the call-shape fields are
-        // dropped even on a Responses target.
-        if object.get("tools").is_some() {
+        // Without callable tools there is nothing to gate, so the call-shape
+        // fields are dropped even on a Responses target. Tools declared inside
+        // `input[]` (`additional_tools` / `tool_search_output`) count too.
+        if has_tools {
             object.insert("tool_choice".to_string(), Value::String("none".to_string()));
         } else {
             object.remove("tool_choice");
@@ -1363,6 +1373,74 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_request_with_empty_tools_drops_tool_choice() {
+        let mut request = compaction_request();
+        request["tools"] = serde_json::json!([]);
+        let summary =
+            build_compaction_summary_request(&request, AiProtocol::OpenAiResponses).unwrap();
+
+        assert_eq!(summary.get("tools"), Some(&serde_json::json!([])));
+        assert!(
+            summary.get("tool_choice").is_none(),
+            "an empty tools array has nothing to gate with tool_choice none"
+        );
+        assert!(summary.get("parallel_tool_calls").is_none());
+    }
+
+    #[test]
+    fn the_summary_request_with_input_tool_carriers_forces_tool_choice_none() {
+        for carrier in ["additional_tools", "tool_search_output"] {
+            let mut request = compaction_request();
+            request.as_object_mut().unwrap().remove("tools");
+            let tool_carrier = serde_json::json!({
+                "type": carrier,
+                "tools": [{ "type": "custom", "name": "exec" }],
+            });
+            let input = request
+                .get_mut("input")
+                .and_then(Value::as_array_mut)
+                .unwrap();
+            input.insert(1, tool_carrier.clone());
+            let summary =
+                build_compaction_summary_request(&request, AiProtocol::OpenAiResponses).unwrap();
+
+            assert_eq!(
+                summary.get("tool_choice").and_then(Value::as_str),
+                Some("none"),
+                "{carrier}"
+            );
+            assert_eq!(
+                summary.get("parallel_tool_calls").and_then(Value::as_bool),
+                Some(true),
+                "{carrier}"
+            );
+            let summary_input = summary.get("input").and_then(Value::as_array).unwrap();
+            assert!(
+                summary_input.contains(&tool_carrier),
+                "the {carrier} carrier must be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn the_summary_request_with_empty_input_tools_is_toolless() {
+        for carrier in ["additional_tools", "tool_search_output"] {
+            let mut request = compaction_request();
+            request["tools"] = serde_json::json!([]);
+            let input = request
+                .get_mut("input")
+                .and_then(Value::as_array_mut)
+                .unwrap();
+            input.insert(1, serde_json::json!({ "type": carrier, "tools": [] }));
+            let summary =
+                build_compaction_summary_request(&request, AiProtocol::OpenAiResponses).unwrap();
+
+            assert!(summary.get("tool_choice").is_none(), "{carrier}");
+            assert!(summary.get("parallel_tool_calls").is_none(), "{carrier}");
+        }
+    }
+
+    #[test]
     fn a_converted_summary_request_drops_the_tool_inventory() {
         // Chat/Anthropic conversion (and its own compaction turns) keeps the
         // older no-tools shape; only a native Responses target keeps the
@@ -2013,17 +2091,54 @@ mod tests {
     }
 
     /// Only an upstream that really implements v2 may reach Codex through the
-    /// pass-through branch. Everything an unimplementing upstream returns — an
-    /// ordinary assistant message, an empty or doubled reply — is rejected, and
-    /// the caller falls back to sealing its own item.
+    /// pass-through branch. A completed response carrying a ciphertext
+    /// compaction item is native, even when companion message/reasoning items
+    /// are present (cc-switch 8b57c574d); anything else is rejected and the
+    /// caller falls back to sealing its own item.
     #[test]
-    fn only_one_ciphertext_compaction_item_counts_as_native() {
-        let native = serde_json::to_vec(&serde_json::json!({
-            "id": "resp_1",
-            "output": [{ "type": "compaction", "encrypted_content": "gAAAAABq-cipher" }],
-        }))
-        .unwrap();
-        assert!(is_native_compaction_response(&native));
+    fn completed_ciphertext_compaction_item_counts_as_native() {
+        let accepted = [
+            serde_json::json!({
+                "id": "resp_1",
+                "output": [{ "type": "compaction", "encrypted_content": "gAAAAABq-cipher" }],
+            }),
+            serde_json::json!({
+                "id": "resp_1",
+                "status": "completed",
+                "output": [{ "type": "compaction", "encrypted_content": "gAAAAABq-cipher" }],
+            }),
+            // Companion output items around the compaction item.
+            serde_json::json!({
+                "id": "resp_1",
+                "status": "completed",
+                "output": [
+                    { "type": "reasoning", "id": "rs_1", "summary": [] },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": " " }],
+                    },
+                    {
+                        "type": "compaction",
+                        "id": "cmp_upstream",
+                        "encrypted_content": "gAAAA-upstream",
+                    },
+                    { "type": "reasoning", "id": "rs_2", "summary": [] },
+                ],
+            }),
+            // Compaction aliases are recognized the same way.
+            serde_json::json!({
+                "id": "resp_1",
+                "status": "completed",
+                "output": [
+                    { "type": "compaction_summary", "encrypted_content": "gAAAA-alias" },
+                ],
+            }),
+        ];
+        for case in accepted {
+            let body = serde_json::to_vec(&case).unwrap();
+            assert!(is_native_compaction_response(&body), "must accept {case}");
+        }
 
         let cases = [
             // A relay that ignored the trigger and answered normally.
@@ -2035,13 +2150,6 @@ mod tests {
                 }],
             }),
             serde_json::json!({ "id": "resp_1", "output": [] }),
-            serde_json::json!({
-                "id": "resp_1",
-                "output": [
-                    { "type": "compaction", "encrypted_content": "cipher-a" },
-                    { "type": "compaction", "encrypted_content": "cipher-b" },
-                ],
-            }),
             // A compaction item with nothing to replay.
             serde_json::json!({
                 "id": "resp_1",
@@ -2049,9 +2157,29 @@ mod tests {
             }),
             serde_json::json!({
                 "id": "resp_1",
+                "output": [{ "type": "compaction", "encrypted_content": "" }],
+            }),
+            serde_json::json!({
+                "id": "resp_1",
                 "output": [{ "type": "compaction" }],
             }),
             serde_json::json!({ "id": "resp_1" }),
+            // Non-completed statuses never count, even with ciphertext.
+            serde_json::json!({
+                "id": "resp_1",
+                "status": "failed",
+                "output": [{ "type": "compaction", "encrypted_content": "gAAAA-cipher" }],
+            }),
+            serde_json::json!({
+                "id": "resp_1",
+                "status": "incomplete",
+                "output": [{ "type": "compaction", "encrypted_content": "gAAAA-cipher" }],
+            }),
+            serde_json::json!({
+                "id": "resp_1",
+                "status": "cancelled",
+                "output": [{ "type": "compaction", "encrypted_content": "gAAAA-cipher" }],
+            }),
         ];
         for case in cases {
             let body = serde_json::to_vec(&case).unwrap();

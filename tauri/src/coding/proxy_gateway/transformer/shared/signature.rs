@@ -9,6 +9,22 @@ const ANTHROPIC_MARKER: &str = "ai-toolbox.sig.anthropic:";
 const GEMINI_MARKER: &str = "ai-toolbox.sig.gemini:";
 const OPENAI_RESPONSES_MARKER: &str = "ai-toolbox.sig.openai_responses:";
 
+/// Versioned carrier for an OpenAI Responses `reasoning` item carried through
+/// an Anthropic `thinking.signature` / `redacted_thinking.data` field.
+pub const OPENAI_RESPONSES_REASONING_ITEM_MARKER: &str =
+    "ai-toolbox.openai-reasoning.v1:";
+/// IR message metadata key holding the encoded Responses `reasoning` envelope.
+pub const OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY: &str =
+    "openai_responses_reasoning_item";
+
+/// Only these Responses input fields are safe to replay on a `reasoning` item.
+/// `encrypted_content` is the stateless-replay payload for OpenAI-shaped
+/// backends; `id`/`summary` are accepted context; `content` is the plaintext
+/// payload required by DeepSeek when `encrypted_content` is absent. Output-only
+/// fields such as `status` are stripped on both encode and decode.
+const RESPONSES_REASONING_ITEM_REPLAY_FIELDS: &[&str] =
+    &["type", "id", "summary", "content", "encrypted_content"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureProvider {
     Anthropic,
@@ -112,6 +128,56 @@ pub fn metadata_signature_raw(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(ToString::to_string)
 }
 
+/// Copies only replayable fields of a Responses `reasoning` item. Returns
+/// `None` when the value is not a `reasoning` item.
+///
+/// When `encrypted_content` is a non-empty string (OpenAI shape), plaintext
+/// `content` is output-only and is dropped so official upstreams do not reject
+/// the replayed input item. Without `encrypted_content` (DeepSeek Responses
+/// plaintext shape), `content` is preserved as the replay payload.
+pub fn sanitize_responses_reasoning_item(item: &Value) -> Option<Value> {
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    let has_encrypted_content = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    let mut sanitized = serde_json::Map::new();
+    for field in RESPONSES_REASONING_ITEM_REPLAY_FIELDS {
+        if *field == "content" && has_encrypted_content {
+            continue;
+        }
+        if let Some(value) = item.get(*field) {
+            sanitized.insert((*field).to_string(), value.clone());
+        }
+    }
+    Some(Value::Object(sanitized))
+}
+
+/// Encodes a sanitized Responses `reasoning` item into a versioned envelope
+/// suitable for an Anthropic thinking signature or redacted thinking payload.
+pub fn encode_responses_reasoning_item(item: &Value) -> Option<String> {
+    let sanitized = sanitize_responses_reasoning_item(item)?;
+    let bytes = serde_json::to_vec(&sanitized).ok()?;
+    Some(format!(
+        "{OPENAI_RESPONSES_REASONING_ITEM_MARKER}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+/// Decodes a versioned Responses `reasoning` item envelope and re-applies the
+/// replay whitelist so legacy envelopes carrying output-only fields still
+/// replay safely.
+pub fn decode_responses_reasoning_item(encoded: &str) -> Option<Value> {
+    let payload = encoded.strip_prefix(OPENAI_RESPONSES_REASONING_ITEM_MARKER)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let item: Value = serde_json::from_slice(&bytes).ok()?;
+    sanitize_responses_reasoning_item(&item)
+}
+
 fn parse_marked_signature(value: &str) -> Option<SignatureValue> {
     if let Some(raw) = value.strip_prefix(ANTHROPIC_MARKER) {
         return Some(SignatureValue {
@@ -136,6 +202,11 @@ fn parse_marked_signature(value: &str) -> Option<SignatureValue> {
 
 pub fn guess_signature_provider(raw: &str) -> SignatureProvider {
     let value = raw.trim().trim_matches('"').trim();
+    // A versioned Responses reasoning envelope is never a native provider
+    // signature, even if its encoded payload happened to look like one.
+    if value.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER) {
+        return SignatureProvider::Unknown;
+    }
     if value.starts_with("gAAAA") || value.starts_with("gAAA") {
         return SignatureProvider::OpenAiResponses;
     }
@@ -441,5 +512,88 @@ mod tests {
             gemini,
             "an already-marked value is preserved rather than re-wrapped"
         );
+    }
+
+    #[test]
+    fn responses_reasoning_item_envelope_round_trips_and_strips_output_only_fields() {
+        let item = json!({
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "Need a tool."}],
+            "encrypted_content": "opaque",
+            "status": "completed",
+            "content": [{"type": "reasoning_text", "text": "output-only plaintext"}]
+        });
+        let encoded = encode_responses_reasoning_item(&item).expect("reasoning item encodes");
+        assert!(encoded.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+        assert_eq!(
+            decode_responses_reasoning_item(&encoded),
+            Some(json!({
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Need a tool."}],
+                "encrypted_content": "opaque"
+            }))
+        );
+    }
+
+    #[test]
+    fn responses_reasoning_item_envelope_keeps_deepseek_plaintext_content() {
+        let item = json!({
+            "id": "fixture_reasoning",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Need to call lookup."}],
+            "status": "completed"
+        });
+        let encoded = encode_responses_reasoning_item(&item).expect("reasoning item encodes");
+        let restored = decode_responses_reasoning_item(&encoded).expect("envelope decodes");
+        assert_eq!(
+            restored,
+            json!({
+                "id": "fixture_reasoning",
+                "type": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "Need to call lookup."}]
+            })
+        );
+    }
+
+    #[test]
+    fn responses_reasoning_item_envelope_requires_reasoning_type() {
+        assert_eq!(
+            sanitize_responses_reasoning_item(&json!({"type": "message", "id": "msg_1"})),
+            None
+        );
+        assert_eq!(
+            encode_responses_reasoning_item(&json!({"type": "message", "id": "msg_1"})),
+            None
+        );
+        assert_eq!(decode_responses_reasoning_item("not-an-envelope"), None);
+    }
+
+    #[test]
+    fn responses_reasoning_item_envelope_stays_out_of_native_signatures() {
+        let envelope = encode_responses_reasoning_item(&json!({
+            "id": "rs_2",
+            "type": "reasoning",
+            "summary": [],
+            "encrypted_content": "opaque"
+        }))
+        .expect("envelope");
+        assert_eq!(
+            decode_signature_for(SignatureProvider::Anthropic, &envelope),
+            None
+        );
+        assert_eq!(
+            decode_signature_for(SignatureProvider::Gemini, &envelope),
+            None
+        );
+        assert_eq!(
+            decode_signature_for(SignatureProvider::OpenAiResponses, &envelope),
+            None
+        );
+        assert_eq!(responses_encrypted_content_from_signature(&envelope), None);
+        assert_eq!(guess_signature_provider(&envelope), SignatureProvider::Unknown);
     }
 }

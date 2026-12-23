@@ -99,8 +99,9 @@ v2 与 legacy `/responses/compact` 是两代不同协议，识别边界刻意互
 | 环节 | 行为 |
 |---|---|
 | 服务顺序 | **原生优先，失败才自封装**（issue #416）：Responses 目标先把 `compaction_trigger` 原样转发——上游自己回了 `compaction` 项就原样回给 Codex；回的不是（普通 assistant 消息，或 400/422 拒绝该 item）才改写这一轮、重发一次、自行封装。判据是「目标是 Responses 协议」且「该 provider 配置此前没拒绝过」，并受默认开启的 `codex_compaction_native_passthrough_enabled` 控制（旧配置缺字段仍开启）；关闭后 HTTP/WS 均直接模拟。只有普通回复/明确拒绝才记在易失的、按 provider 配置指纹分区的记忆里（重启或改配置即重新探测），避免每次压缩都先把整段会话发出去一次注定失败。HTTP 与 WS 的 failed/incomplete 仍可走一次摘要重试，但不得记为不支持原生；WS 在重试重置 summary 前保留该判定 |
+| 原生成功判据 | `is_native_compaction_response` 仅在响应可解析、`status` 缺省或等于 `completed`、且 `output` 数组至少含一个带非空 `encrypted_content` 的 compaction 项（`compaction` / `compaction_summary` / `context_compaction` 共用 `is_compaction_item_type` 识别）时为真；允许 `output` 同时伴随 `message` / `reasoning` 输出项，不再要求 `output.len() == 1`（对齐 cc-switch `8b57c574d`）。`failed` / `incomplete` / `cancelled` 即使带密文也判非原生，空/纯空白密文或无 compaction 项同样回退自封装 |
 | 触发信号 | `input[]` 含 `{"type":"compaction_trigger"}`。**不是** `x-codex-turn-metadata.request_kind == "compaction"`——本地 checkpoint 压缩也带该元数据，其响应必须保持普通 assistant 摘要 |
-| 摘要请求 | 剥离 trigger 与 `response_format`/`stop`/`previous_response_id`，替换 `instructions` 为专用摘要指令，末尾追加产出指令，HTTP 侧再置 `stream:false`。**原生 Responses 目标**保留 `tools` 并置 `tool_choice:"none"`（回放历史里的 call 条目引用这些定义，部分上游拒绝“有调用历史、无工具定义”，cc-switch #7976）；转换型 Chat/Anthropic 目标仍整组删除 `tools`/`tool_choice`/`parallel_tool_calls`，与 cc-switch 转换路径一致。原生第三方目标因 `tool_choice:"none"` 收到 400 时，去掉该字段对同 provider 再试一次（cc-switch `compaction_retry_without_tool_choice`，Kimi For Coding 实测；HTTP 原生回退与直接摘要两条挂载点都覆盖）；WS 路径没有这条重试 |
+| 摘要请求 | 剥离 trigger 与 `response_format`/`stop`/`previous_response_id`，替换 `instructions` 为专用摘要指令，末尾追加产出指令，HTTP 侧再置 `stream:false`。**原生 Responses 目标**保留 `tools`，仅当共享 `codex_responses::request_has_tools` 判定存在可调用工具（顶层非空 `tools`，或 `input[]` 中 `additional_tools` / `tool_search_output` carrier 携带非空 `tools`）时置 `tool_choice:"none"`（回放历史里的 call 条目引用这些定义，部分上游拒绝“有调用历史、无工具定义”，cc-switch #7976）；`tools: []`、缺失/`null` 或仅空 carrier 视为无工具，删除 `tool_choice` 与 `parallel_tool_calls`，不再发 `tool_choice:"none"`（对齐 cc-switch `8b57c574d`）。转换型 Chat/Anthropic 目标仍整组删除 `tools`/`tool_choice`/`parallel_tool_calls`，与 cc-switch 转换路径一致。原生第三方目标因 `tool_choice:"none"` 收到 400 时，`build_compaction_tool_choice_retry_body` 仅在 `request_has_tools` 为真且当前 `tool_choice == "none"` 时去掉该字段对同 provider 再试一次（cc-switch `compaction_retry_without_tool_choice`，Kimi For Coding 实测；HTTP 原生回退与直接摘要两条挂载点都覆盖）；无可用工具或其它 `tool_choice` 不改写、直接拒绝整流；WS 路径没有这条重试 |
 | 摘要抽取 | HTTP 按结构识别四种目标协议（Responses / Chat / Anthropic / Gemini），不依赖声明的 target protocol；WS 从上游 delta 事件重组 |
 | 失败处理 | 摘要为空、`finish_reason == length`、上游 error 或封装失败时一律失败该轮，**不伪造 item**：Codex 把返回的 item 当作整段对话历史安装，占位文本等于静默丢弃上下文。HTTP 侧按上游类错误收尾（502 `upstream_forward_failed` + `GatewayFailureKind::EmptyResponse`，**不是** 400 —— 上游给了 2xx 却没给可用摘要，责任在上游，400 会让 Codex 丢掉这一轮的重试）；WS 侧转发上游自己的终态，让 Codex 按 error code 分类重试。该规则同样覆盖「上游**成功**但摘要不可用」——`response.completed` 不带文本、`response.incomplete` 截断——此时转发上游终态会让 Codex 报自己的 `expected exactly one compaction output item`，这是刻意的：比塞一个伪造上下文好 |
 | HTTP 响应形态 | 合成好的 item 跟随客户端声明成形：流式客户端拿到 5 事件 SSE，非流式客户端拿到同一 response 的 JSON。Codex 恒为流式，非流分支实际不可达，但重渲染必须按 `request_declares_streaming` 门控，否则非流式调用方收到 `text/event-stream` 外壳却解析不出 body |
@@ -111,7 +112,7 @@ v2 与 legacy `/responses/compact` 是两代不同协议，识别边界刻意互
 
 Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启用 v2（`codex-rs/model-provider/src/capabilities.rs`），纯字符串比较，与 `base_url` 无关；`[features] remote_compaction_v2 = false` 是 no-op。接管时写 `capabilities.remote_compaction = "v2"` 可为第三方 provider 打开。
 
-测试：纯函数层 `the_legacy_compact_endpoint_is_not_claimed`、`local_checkpoint_metadata_is_not_remote_compaction`、`the_summary_comes_out_of_every_target_protocol`、`the_compaction_stream_has_exactly_one_done_item`、`the_websocket_frames_are_bare_json_with_one_compaction_item`、`usage_survives_from_every_upstream_shape`；WS relay 层 `websocket_compaction_turn_is_summarized_and_replaced`、`websocket_compaction_turn_keeps_an_incremental_delta`、`websocket_compaction_failure_is_forwarded_not_synthesized`、`websocket_empty_summary_forwards_the_upstream_terminal`、`websocket_truncated_summary_forwards_the_upstream_terminal`、`websocket_native_compaction_item_is_replayed_verbatim`；HTTP 挂载层（真网关 + stub 上游）`tauri/tests/coding/proxy_gateway/codex_remote_compaction_http.rs` 的 `a_responses_target_relays_the_upstreams_own_item`、`a_reply_without_a_compaction_item_is_retried_as_a_summary`、`an_upstream_that_rejects_the_trigger_is_retried_as_a_summary`、`a_rate_limited_attempt_is_not_retried`、`a_refused_native_attempt_is_not_offered_again`、`identity_responses_compaction_is_rewritten_and_sealed`、`a_non_streaming_client_still_gets_one_compaction_item`、`a_replayed_capsule_becomes_readable_context_upstream`、`an_empty_summary_fails_instead_of_faking_an_item`。挂载层必须有集成测试：纯函数全对但接线错（identity 路由没改写、非流客户端被塞 SSE、回放没展开 capsule）单测看不出来。**回退的四种边界各要一个用例**：2xx 无 item、400 拒绝（都触发一次重发）、429（不该重发）、已记住拒绝（第二次压缩只发一次请求）。
+测试：纯函数层 `the_legacy_compact_endpoint_is_not_claimed`、`local_checkpoint_metadata_is_not_remote_compaction`、`the_summary_comes_out_of_every_target_protocol`、`the_compaction_stream_has_exactly_one_done_item`、`the_websocket_frames_are_bare_json_with_one_compaction_item`、`usage_survives_from_every_upstream_shape`、`completed_ciphertext_compaction_item_counts_as_native`、`the_summary_request_with_empty_tools_drops_tool_choice`、`the_summary_request_with_input_tool_carriers_forces_tool_choice_none`、`the_summary_request_with_empty_input_tools_is_toolless`；整流器单测 `retry_drops_tool_choice_when_top_level_tools_are_declared`、`retry_drops_tool_choice_when_input_carries_tools`、`retry_is_refused_when_no_callable_tools_are_declared`；WS relay 层 `websocket_compaction_turn_is_summarized_and_replaced`、`websocket_compaction_turn_keeps_an_incremental_delta`、`websocket_compaction_failure_is_forwarded_not_synthesized`、`websocket_empty_summary_forwards_the_upstream_terminal`、`websocket_truncated_summary_forwards_the_upstream_terminal`、`websocket_native_compaction_item_is_replayed_verbatim`；HTTP 挂载层（真网关 + stub 上游）`tauri/tests/coding/proxy_gateway/codex_remote_compaction_http.rs` 的 `a_responses_target_relays_the_upstreams_own_item`、`a_reply_without_a_compaction_item_is_retried_as_a_summary`、`an_upstream_that_rejects_the_trigger_is_retried_as_a_summary`、`a_rate_limited_attempt_is_not_retried`、`a_refused_native_attempt_is_not_offered_again`、`identity_responses_compaction_is_rewritten_and_sealed`、`a_non_streaming_client_still_gets_one_compaction_item`、`a_replayed_capsule_becomes_readable_context_upstream`、`an_empty_summary_fails_instead_of_faking_an_item`。挂载层必须有集成测试：纯函数全对但接线错（identity 路由没改写、非流客户端被塞 SSE、回放没展开 capsule）单测看不出来。**回退的四种边界各要一个用例**：2xx 无 item、400 拒绝（都触发一次重发）、429（不该重发）、已记住拒绝（第二次压缩只发一次请求）。
 
 ### 1.7 跨协议终态 envelope 索引
 
@@ -151,10 +152,10 @@ Codex 侧门控：只有 `name == "OpenAI"`（或 Azure）的 provider 默认启
 
 1. `filter_private_outbound_fields()` 递归移除 `_` 开头内部字段，但在 JSON Schema `properties`、`patternProperties`、`definitions`、`$defs` 下保留属性名。
 2. 用 `ProviderBodyCompat::from_provider_meta()` 识别 provider 方言；用 `ReasoningFieldPolicy::from_provider_meta()` 计算 OpenAI Chat assistant reasoning 字段策略；读取 explicit `codexChatReasoning`，缺失时按明确 effective providerType/apiFormat 做 inference（仅 target Chat 可能得到配置）。
-3. target `OpenAiResponses` 时：先把 GPT-6.2/6.3 顶层 `instructions` 提升为输入数组首条 `developer` 消息（无 `previous_response_id` 且模型为 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6.3-astra` 时；见 §2.3）；再按显式 provider/已知模型门控剥离 Codex hosted `web_search` 工具（见 §2.2）。
-4. provider body compat before generic（Moonshot Chat 分支在此执行 `JSON Schema → json_object`、固定采样剥离、tool reasoning 回填和 `$ref` 兄弟节点包装，见 §5.4）。
+3. target `OpenAiResponses` 时：先执行 `apply_responses_provider_reasoning_effort_compat`（Anthropic 来源 `thinking: disabled` 产生的 `reasoning.effort=none/off` 清理，以及显式识别厂商的 `reasoning.effort` 映射/裁剪；见 §6），再执行 Responses 的 `persistent → disabled` 归一并把它交给后续模型 clamp；随后先把 GPT-6.2/6.3 顶层 `instructions` 提升为输入数组首条 `developer` 消息（无 `previous_response_id` 且模型为 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6.3-astra` 时；见 §2.3）；再按显式 provider/已知模型门控剥离 Codex hosted `web_search` 工具（见 §2.2）。
+4. provider body compat before generic：`OpenAiChat` 的 Moonshot/Kimi 分支执行 `JSON Schema → json_object`、固定采样剥离与 `$ref` 兄弟节点包装（不再回填 tool reasoning，见 §5.4），MiMo 分支保留 `reasoning_content` 回填；`OpenAiResponses` 的 DeepSeek 分支执行 `apply_deepseek_responses_reasoning_summary_fallback`（无信封、无 `content`/密文的 summary-only reasoning 项转写为 `content: [{"type":"reasoning_text",...}]` 并清空 `summary`，见 §5.3）；`AnthropicMessages` 的 DeepSeek/MiMo 分支规范化 tool thinking 历史，Moonshot/Kimi 保持原样（见 §5.3、§5.4、§5.12）。
 5. target `OpenAiChat` 时执行 Codex Chat reasoning 配置。
-6. target `OpenAiChat` 时执行通用第三方 Chat 兼容清理（`normalize_openai_chat_for_provider_compat`：删 `verbosity`/`prompt_cache_key`、按 DeepSeek / 显式 `preserveReasoningEffort` / reasoning 配置决定是否保留顶层 `reasoning_effort`、清洗 tools/messages、合并 system）。只有解析后的上游模型是 Gemini 时保留 `extra_content`/`extraContent` 中的 Google `thought_signature`（伪造的 `ai-toolbox.sig.*` 仍剥离），见 §2.2。
+6. target `OpenAiChat` 时执行通用第三方 Chat 兼容清理（`normalize_openai_chat_for_provider_compat`：删 `verbosity`/`prompt_cache_key`、按 DeepSeek / xAI `grok-4.5+`·`grok-build-*`（`should_preserve_chat_reasoning_effort` 识别）/ 显式 `preserveReasoningEffort` / reasoning 配置决定是否保留顶层 `reasoning_effort`（显式 `false` 仍优先）；清洗 tools/messages、合并 system）。只有解析后的上游模型是 Gemini 时保留 `extra_content`/`extraContent` 中的 Google `thought_signature`（伪造的 `ai-toolbox.sig.*` 仍剥离），见 §2.2。
 7. 有 conversion route 且 source 不是 `GeminiNative` 时清理无 tools 的 tool controls（Chat/Responses：`tool_choice`、`parallel_tool_calls`；Anthropic：`tool_choice`）；Anthropic target 且 `tool_choice` 强制 tool_use 时移除顶层 `thinking`。
 8. provider body compat after generic（仅 target `OpenAiChat` 生效：LongCat content array 归一）；target `OpenAiChat` 时接着执行 `gemini_chat_schema::apply_chat_tool_schema_compat()`（Gemini 模型 enum 适配与 `encrypted` 关键字清理），再执行 `fill_gemini_thought_signature_fallback()`（仅 Gemini 3+ 模型，见 §2.2）。
 9. target `OpenAiChat` 时执行 reasoning field policy（`reasoning` / `reasoning_content` / `none`），再执行 DeepSeek final reasoning gate。
@@ -579,6 +580,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - 保留客户端已有 `Originator`、`Session_id`、`Chatgpt-Account-Id`。
 - 缺 `Chatgpt-Account-Id` 时尽力从 bearer JWT payload 的 OpenAI/ChatGPT account claim 解析。
 - 非 `CodexOfficial` 的 Codex 第三方 provider：`build_upstream_headers` 对第三方 OpenAI Responses/Chat 剥离 ChatGPT 身份头（`chatgpt-account-id`、`openai-organization`、`openai-project`、`version`、`x-oai-*`、`x-openai-*`、`x-responsesapi-*`，保留 `session_id` 与 `x-codex-turn-state`）；当目标协议是 `AnthropicMessages`（Codex → Anthropic）时，通过 `is_codex_client_fingerprint_header` 进一步剥离 Codex 客户端指纹与会话头（`session_id`、`session-id`、`thread-id`、`conversation_id`、`x-client-request-id`、`originator`、`openai-beta` 及 `x-codex-*`、`x-stainless-*` 前缀，保留 `user-agent`/`content-type`，cc-switch `6e53984ca`）。同协议原生 Responses 走 `runtime/compat/codex_responses.rs` 清理 Codex 0.163+/0.167+ OpenAI 私有字段、将孤儿 `function_call_output` / `custom_tool_call_output`（缺 `call_id`，或自包含请求中找不到前序 call）降级为 user 消息并延迟出并行工具批次、延后批次内交错的 developer/system notice、对 Moonshot/DeepSeek/Doubao（以及 Kimi 模型）修复工具批次内的空 assistant 与中插 assistant、去重历史 `function_call.arguments` 的重复 JSON 键，并在 2xx SSE 上挂载迟到工具参数补全流适配器。
+- 非 `CodexOfficial` 的原生 Responses 直通（source/target 均为 `OpenAiResponses`、conversion route 为空）执行 `runtime/compat/codex_responses.rs::apply_third_party_native_responses_request_compat`：在既有私有字段清理、孤儿 tool output 降级/分组、严格工具历史修复与重复 arguments 去重之外，新增 `drop_auto_tool_choice_without_tools`——仅当 `tool_choice == "auto"` 且共享 `request_has_tools` 判定无可用工具（顶层 `tools` 缺失/null/空数组，且 `input[]` 中没有携带非空 `tools` 的 `additional_tools` / `tool_search_output` carrier）时删除 `tool_choice` 与 `parallel_tool_calls`；有可调用工具、`tool_choice` 为 `none`/其它值或缺失时请求字节不变（cc-switch `56ac21cf1` / #10850）。`request_has_tools` 同时供 compaction 摘要请求与 `compaction_tool_choice` 整流器复用；DeepSeek 原生明文 `reasoning.content` 不被该兼容层改写。回归：`drop_auto_tool_choice_without_tools_only_removes_default_choice_when_no_tools`、`third_party_native_responses_compat_drops_auto_tool_choice_without_tools`、`third_party_native_responses_compat_preserves_deepseek_plaintext_reasoning`。
 - 重试边界：HTTP `401`/`402`/`403`（`GatewayFailureKind::Auth`）跳过同 provider 重试（`can_retry_current_provider` 返回 `false`），直接 failover 到下一候选。
 
 响应侧：
@@ -619,8 +621,9 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 请求侧，OpenAI Chat：
 
-- 对 `grok-4.5` / `grok-4` 删除 `reasoning_effort`、`presence_penalty`、`frequency_penalty`、`stop`。
-- 对 `grok-3` / `grok-3-mini` 以及其余所有 `grok-4*` 推理模型（排除含 `non-reasoning` 的型号，AxonHub `eb020516`）删除 `presence_penalty`、`frequency_penalty`、`stop`。
+- 对 `grok-4` 删除 `reasoning_effort`、`presence_penalty`、`frequency_penalty`、`stop`。
+- 对 `grok-3` / `grok-3-mini`、`grok-build-*` 以及其余所有 `grok-4*` 推理模型（排除含 `non-reasoning` 的型号，AxonHub `eb020516`）在 xAI 字段清理阶段只删除 `presence_penalty`、`frequency_penalty`、`stop`（不移除 `reasoning_effort`）；最终顶层 `reasoning_effort` 的保留由随后的通用 Chat 清理与下一跳 `should_preserve_chat_reasoning_effort` 门控决定。
+- `grok-4.5+`（`grok-4.<minor>` 且数字 minor >= 5，含 `xai/grok-4.5`、`grok-4.6`、`grok-4.10` 等前缀/版本写法）与 `grok-build-*` 由 `xai_chat_model_supports_reasoning_effort` 识别，并由 `should_preserve_chat_reasoning_effort` 在通用 Chat 清理中放行顶层 `reasoning_effort`（随后模型级 clamp 对非 GPT 模型透传 `max`）；显式 `preserveReasoningEffort=false` 仍优先删除，覆盖上述默认放行（cc-switch）。
 - 支持 `xai/grok-*` 前缀归一后判断。
 
 请求侧，native Responses：
@@ -673,7 +676,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `xai_responses_passthrough_rewrites_unknown_model_with_provider_default`
 - `xai_stream_filter_drops_empty_delta_chunks`
 - `provider_body_compat_xai_chat_strips_model_specific_unsupported_fields`
-- `provider_body_compat_xai_chat_strips_grok_45_and_prefixed_model_ids`
+- `provider_body_compat_xai_chat_preserves_grok_45_and_grok_build_reasoning_effort`（含 `grok-4.5` / `grok-4.6` / `grok-4.10` / `grok-build-1` 前缀归一、`max` 透传与显式 `preserveReasoningEffort=false` 覆盖）
 - `runtime/compat/xai_responses.rs` 内 namespace flatten/restore/sanitize 单测（含 `rewrite_xai_unknown_request_model_cases`、`passthrough_with_model_fallback_rewrites_then_sanitizes`）
 - `copilot_grok_native_responses_uses_xai_sanitize_and_restore_map`、`opencode_muse_native_responses_flattens_namespaces_without_xai_sanitize`
 
@@ -683,7 +686,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - `providerType=deepseek`。
 - Chat、Anthropic target 和 legacy Completion path 各有不同 runtime 分支。
-- profile `deepseek` 的 Codex/Gemini/Grok 默认 endpoint 自 2026-08-01 切到 `openai_responses`（官方新增 Responses API 支持），保留 `openai_chat` 与 `anthropic_messages` 作可选 fallback。Responses target 走通用 OpenAI Responses 直通，无 DeepSeek 专用 body compat（compat 规则 `deepseek_json_schema`/`deepseek_thinking`/`deepseek_disabled_strip_effort` 仅作用于 `openaiChat`/`anthropicMessages`）。
+- profile `deepseek` 的 Codex/Gemini/Grok 默认 endpoint 自 2026-08-01 切到 `openai_responses`（官方新增 Responses API 支持），保留 `openai_chat` 与 `anthropic_messages` 作可选 fallback。Responses target 走 OpenAI Responses 直通；除通用 Responses 清理外只执行 DeepSeek 专属的 `apply_deepseek_responses_reasoning_summary_fallback`（见下），不新增独立协议转换；compat 规则 `deepseek_json_schema`/`deepseek_thinking`/`deepseek_disabled_strip_effort` 仍仅作用于 `openaiChat`/`anthropicMessages`。
 - `openai_responses` endpoint 的 `baseUrl` 用官方值 `https://api.deepseek.com`（不带 `/v1`，与 DeepSeek 官方 Codex 接入脚本一致）。DeepSeek 服务端对 `/responses` 与 `/v1/responses` 双路径兼容，Codex/Grok CLI 直连按 `base_url + /responses` 可直接命中；走网关时 `build_target_url`（`runtime/routes.rs`）对 OpenAiResponses 固定拼 `/v1/responses` 也能命中。内置官方渠道的 baseUrl 由 profile 提供且已验证可用，因此 Codex/Grok 表单的 `/v1` 软确认对内置 endpoint 跳过（仅对自定义手填地址保留）。
 - Codex provider 生成 `ai-toolbox-codex-model-catalog.json` 时，`wire_api="responses"`（native Responses）且 `base_url` 命中 `deepseek.com` 的渠道镜像内置的 DeepSeek 官方 models.json（`tauri/resources/codex_deepseek_catalog_template.json`：freeform `apply_patch`、GPT-5 harness base_instructions、low/high/max reasoning、1m context），不套 neutral 模板的 image/text_and_image 声明；用户显式 `displayName` / `contextWindow` 仍优先，未知模型克隆官方旗舰条目。非 `deepseek.com` host 或非 Responses target（chat/anthropic）仍用 neutral 模板。实现在 `codex/commands.rs`，不进入 runtime/transformer。
 - Codex catalog：`deepseek.com` native `/responses` 渠道的 vendor mirror 把 `supports_search_tool` 设为 `false`（DeepSeek Responses API 无 `tool_search`，Codex 会据此把 MCP 工具藏在 tool_search 后面导致调不到；参考 cc-switch `5a040348`）。neutral 模板保留 `true`，因为跨协议目标由网关展平 `tool_search`/namespace 后下发。
@@ -701,6 +704,17 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - 规范化 assistant tool_use 历史 thinking：删除 signature，空 thinking 补 `"tool call"`，`redacted_thinking` 转普通占位 thinking，无 thinking 时插入 `thinking:"tool call"`。
 - `thinking.type=disabled` 时删除 `output_config.effort`，必要时删除空 `output_config`，并删除 `reasoning_effort`。
+
+请求侧，OpenAI Responses target（reasoning 回传双层保障）：
+
+- **公共 transformer 层：版本化 reasoning item 信封（Anthropic ↔ Responses，JSON 与 SSE）**。DeepSeek Responses 的明文 reasoning 位于 `reasoning.content: [{"type":"reasoning_text","text":...}]`（cc-switch `24da83eca` / #8140），而 Anthropic `thinking` 块只能通过 `signature`（或 `redacted_thinking.data`）携带不透明回放状态，空签名在真实 Anthropic 上游不可用。`transformer/shared/signature.rs` 定义前缀 `ai-toolbox.openai-reasoning.v1:`（`OPENAI_RESPONSES_REASONING_ITEM_MARKER`）与 IR metadata key `openai_responses_reasoning_item`（`OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY`），提供 `encode_responses_reasoning_item` / `decode_responses_reasoning_item` / `sanitize_responses_reasoning_item`：
+  - 信封只保留白名单字段 `type` / `id` / `summary` / `content` / `encrypted_content`；输出专用字段（如 `status`）在编码和解码时都被剥离；`encrypted_content` 为非空字符串时属 OpenAI 密文形态，明文 `content` 被丢弃，不携带 `encrypted_content` 时保留 DeepSeek 明文 `content` 作为回放载荷。`decode_responses_reasoning_item` 对旧信封重新套用同一白名单。
+  - 非流 Responses 输出（`transformer/openai/responses/response.rs::responses_response_to_llm`）在 reasoning item 带非空 `encrypted_content` 或非空 `content` 时把信封写入 message metadata；流式聚合/增量（`transformer/stream.rs`）在 reasoning item 同一条件下发出 `UnifiedStreamEvent::ReasoningEnvelope { envelope, encrypted }`，Anthropic 目标据此生成 `signature_delta`（仅密文无摘要时生成空 `thinking` 块承载签名）。
+  - Anthropic 输出（`transformer/anthropic/inbound.rs::llm_response_to_anthropic`）把信封写入 `thinking.signature`；可见 reasoning 文本照常写入 `thinking`，仅有密文且无可见摘要时写出 `thinking: ""` + 信封签名。Anthropic 入站解析历史时，带该前缀的 `signature` / `data` 只有能通过 `decode_responses_reasoning_item` 校验才存入 metadata，`reasoning_signature` 与 `redacted_reasoning_content` 保持为空；损坏信封（前缀命中但 base64/JSON/类型非法）安全丢弃，不回落为 Anthropic 原生签名或 `redacted_thinking`，对 Claude 与非 Claude `/anthropic` 端点均不泄漏。
+  - 信封不是原生签名：`guess_signature_provider` 对该前缀固定返回 `Unknown`，`decode_signature_for`（Anthropic/Gemini/OpenAiResponses）与 `responses_encrypted_content_from_signature` 均拒绝它；历史中的信封也不会被发往真实 Anthropic 或 Gemini 上游（Gemini 转换不读取该 metadata，`thoughtSignature` 不会出现信封或密文），只有 Responses 出站经 `responses_reasoning_item_from_message` 优先恢复信封（再用 `sanitize_responses_reasoning_item` 清洗）。
+  - Responses 回放（`transformer/openai/responses/shared.rs`）对 `role == "tool"` 消息先输出其 reasoning 项再输出工具结果；assistant 历史中由信封恢复出的 reasoning 项只有在同一 assistant 还输出后续 message 内容或 tool call 时才写入，否则丢弃，避免无后续项的孤立 reasoning 触发上游 `reasoning item without its required following item` 400；非信封的普通 IR reasoning-only 历史保持既有往返行为。
+- **runtime 层：DeepSeek Responses 无信封 summary-only 兜底**。`runtime/upstream.rs::apply_openai_responses_provider_body_compat` 对 `ProviderBodyCompat::DeepSeek` 先于 Codex official 分支调用 `apply_deepseek_responses_reasoning_summary_fallback`：遍历 `input[]` 中 `type == "reasoning"` 的项，跳过带非空 `encrypted_content` 或已有非空 `content` 的项（含信封恢复项与原生直通内容）；仅当 `summary` 为可提取非空文本（拼接 `summary_text` / `reasoning_text` / `text` part）时写入 `content: [{"type":"reasoning_text","text":...}]` 并清空 `summary`；纯空白或未知 part 不改写。非 DeepSeek provider、custom/未识别渠道及原始 `summary` 形态保持字节不变；原生 Responses 直通已有 `reasoning.content` 不被改写。回归：`third_party_native_responses_compat_preserves_deepseek_plaintext_reasoning`、`deepseek_responses_moves_summary_reasoning_to_content_without_touching_native_content`、`every_responses_target_strips_ai_toolbox_signed_reasoning_items`（断言 DeepSeek 把 summary-only 明文转为 `content`，非 DeepSeek 保持原 summary）。
+- 回归（transformer 信封与往返）：`transformer/shared/signature.rs` 的 `responses_reasoning_item_envelope_round_trips_and_strips_output_only_fields`、`responses_reasoning_item_envelope_keeps_deepseek_plaintext_content`、`responses_reasoning_item_envelope_requires_reasoning_type`、`responses_reasoning_item_envelope_stays_out_of_native_signatures`；`transformer/anthropic/inbound.rs` 的 `corrupted_responses_reasoning_envelope_is_dropped_not_replayed_as_signature`、`corrupted_responses_reasoning_envelope_is_dropped_for_non_claude_endpoints`、`valid_responses_reasoning_envelope_stays_in_metadata_but_not_as_signature`；`transformer/kernel_tests.rs` 的 `responses_encrypted_reasoning_roundtrips_through_anthropic_json_and_sse`、`responses_encrypted_only_reasoning_roundtrips_through_anthropic_json_and_sse`、`openai_reasoning_envelope_history_is_hidden_from_anthropic_and_gemini_upstreams`、`responses_request_drops_orphan_reasoning_from_reasoning_only_assistant_history`、`deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_replays`、`responses_response_encrypted_content_roundtrips_and_does_not_leak`。
 
 请求侧，legacy Completion：
 
@@ -722,6 +736,12 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `provider_body_compat_deepseek_chat_rewrites_json_schema_thinking_and_custom_tools`
 - `provider_body_compat_deepseek_chat_preserves_reasoning_with_tool_calls_and_strips_without`
 - `provider_body_compat_deepseek_anthropic_disabled_thinking_strips_effort_fields`
+- `provider_body_compat_anthropic_reasoning_vendor_normalizes_tool_thinking_history`（DeepSeek 与 MiMo 正样本）
+- `deepseek_responses_plaintext_reasoning_content_converts_to_anthropic_and_replays`
+- `deepseek_responses_moves_summary_reasoning_to_content_without_touching_native_content`
+- `third_party_native_responses_compat_preserves_deepseek_plaintext_reasoning`
+- `every_responses_target_strips_ai_toolbox_signed_reasoning_items`
+- `deepseek_chat_provider_keeps_max_effort_for_real_model_name`
 - `deepseek_legacy_completion_route_uses_beta_path`
 - `deepseek_legacy_completion_body_skips_chat_adapter`
 - `deepseek_host_native_catalog_mirrors_official_entries`
@@ -735,10 +755,10 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 请求侧：
 
-- OpenAI Chat target：`response_format.type=json_schema` 降为 `json_object`；对 `kimi-k2.6`、`kimi-k2.7-code*`、`kimi-k3*` 移除固定采样参数 `temperature`/`top_p`/`presence_penalty`/`frequency_penalty`（AxonHub `10ae626f`）；assistant 有 tool_calls 且无非空 `reasoning_content` 时补 `"tool call"`。
+- OpenAI Chat target：`response_format.type=json_schema` 降为 `json_object`；对 `kimi-k2.6`、`kimi-k2.7-code*`、`kimi-k3*` 移除固定采样参数 `temperature`/`top_p`/`presence_penalty`/`frequency_penalty`（AxonHub `10ae626f`）；**不再**为缺失 `reasoning_content` 的 assistant tool_calls 历史回填 `"tool call"` 占位（cc-switch `c8262476`）。
 - OpenAI Chat target 的 Moonshot/Kimi JSON Schema `$ref` 兄弟节点包装（before generic 阶段调用 `runtime/compat/gemini_chat_schema.rs::wrap_moonshot_ref_siblings_in_chat_tools()`）：只处理 `tools[].function.parameters`；只沿 schema 关键字递归（不进入 `default` / `examples` / `enum` / `const` 数据值和未知关键字）；当节点含字符串 `$ref` 且对象键数 >1（存在兄弟关键字）时，把 `$ref` 移入 `allOf`（已有 `allOf` 数组则追加 `{"$ref": ...}`，否则新建数组），兄弟关键字保留在原节点；裸 `$ref` 节点和已含 `allOf` 的节点处理幂等，重复执行不再变化。回归：模块单测 `moonshot_wraps_ref_siblings_in_properties_and_defs`、`moonshot_leaves_bare_refs_and_ref_free_schemas_untouched`、`moonshot_appends_ref_to_existing_all_of_and_handles_root_ref`、`moonshot_does_not_enter_data_values_or_unknown_keywords`、`moonshot_only_rewrites_chat_tool_function_parameters`；上游回归 `moonshot_chat_wraps_ref_siblings_into_all_of`。
 - 原生 Responses target：走 `codex_responses::repair_strict_tool_history` 修复工具批次内的空助手消息与中插说明。
-- Anthropic target：规范化 assistant tool_use 历史 thinking。
+- Anthropic target：**不再**规范化 assistant tool_use 历史 thinking（不注入占位 thinking、不剥离 `thinking.signature`、不改写 `redacted_thinking`；请求历史保持原样，cc-switch `c8262476`）；`runtime/upstream.rs::normalize_anthropic_tool_thinking_history` 现仅对 `ProviderBodyCompat::DeepSeek | Mimo` 生效。
 - Codex -> Chat reasoning 矩阵可用 `thinking` + `reasoning_content`。
 - OpenAI Chat `prompt_cache_key` 对 `kimi` / `moonshot` allowlist provider 可 reinject。
 
@@ -749,8 +769,9 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 测试：
 
-- `provider_body_compat_anthropic_reasoning_vendor_normalizes_tool_thinking_history`
-- `provider_compat_moonshot_rewrites_schema_and_backfills_tool_reasoning`
+- `provider_compat_moonshot_rewrites_schema_without_tool_reasoning_backfill`
+- `provider_body_compat_moonshot_anthropic_preserves_tool_thinking_history`
+- `provider_body_compat_anthropic_reasoning_vendor_normalizes_tool_thinking_history`（正向规范化现仅覆盖 DeepSeek / MiMo，见 §5.3、§5.12）
 - `chat_prompt_cache_key_reinjects_explicit_for_allowlisted_provider`
 - `parses_kimi_moonshot_style_top_level_cached_tokens`
 - `non_kimi_openai_usage_ignores_top_level_cached_tokens`
@@ -908,8 +929,9 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - `thinkingParam=none`。
 - `effortParam=reasoning_effort`。
-- `effortValueMode` 按模型分档：`step-3.5-flash-2603` 用 `low_high`（`minimal/low -> low`，其它 -> `high`）；`step-3.7-flash` 用 `passthrough`（low/medium/high 原样下发，套 `low_high` 会把 medium 塌成 high）；无后缀 `step-3.5-flash` 与其它 step 模型不下发 effort。
-- `supportsEffort` 仅在模型含 `2603` 或 `step-3.7-flash` 时为真；模型名只在已识别 providerType 为 StepFun 后用于能力细分；自定义 provider 不会因为模型名包含 stepfun/2603 自动套规则（参考项目 `haystack.contains("step-3.5-flash-2603")` 的聚合渠道分支明确不吸收）。
+- `effortValueMode` 按模型分档：`step-3.5-flash-2603` 用 `low_high`（`minimal/low -> low`，其它 -> `high`）；`step-3.7-flash` 与 `step-5` 用 `passthrough`（low/medium/high 原样下发，套 `low_high` 会把 medium 塌成 high）；无后缀 `step-3.5-flash` 与其它 step 模型不下发 effort。
+- `supportsEffort` 仅在模型含 `2603`、`step-3.7-flash` 或 `step-5` 时为真；`step-5` 支持 low/medium/high/xhigh/max 并走 `passthrough` 原样下发（cc-switch `57faa2102`）。模型名只在已识别 providerType 为 StepFun 后用于能力细分；自定义 provider 不会因为模型名包含 stepfun/2603 自动套规则（参考项目 `haystack.contains("step-3.5-flash-2603")` 的聚合渠道分支明确不吸收）。
+- target `OpenAiResponses` 时，已识别 `providerType=stepfun` 同样受 `apply_responses_provider_reasoning_effort_compat` 约束：2603 走 `low_high` 映射（如 `max -> high`），`step-3.7-flash` / `step-5` 的 `reasoning.effort` 原样保留，无后缀 `step-3.5-flash` 删除 effort（`reasoning` 为空则一并删除）；`reasoning.effort="disabled"` 永不删除。
 
 响应侧：
 
@@ -919,6 +941,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - `codex_chat_reasoning_custom_provider_model_names_do_not_infer_provider_compat`
 - `provider_compat_stepfun_uses_per_model_effort_tiers`
+- `responses_recognized_vendor_effort_rules_apply_only_to_known_providers`（含 StepFun Responses 分支）
 - `codex_chat_reasoning_explicit_meta_overrides_inference`
 
 ### 5.11 MiniMax
@@ -965,7 +988,8 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 测试：
 
-- `provider_body_compat_anthropic_reasoning_vendor_normalizes_tool_thinking_history` 覆盖同类 Anthropic tool thinking 历史规范化，但当前样例使用 Moonshot provider。
+- `provider_body_compat_anthropic_reasoning_vendor_normalizes_tool_thinking_history`（正向规范化样例现使用 DeepSeek 与 MiMo，覆盖 `providerType` 为 `deepseek` / `mimo` 的 Anthropic tool thinking 历史）
+- `provider_body_compat_moonshot_anthropic_preserves_tool_thinking_history`（Moonshot/Kimi 负向回归：Anthropic tool thinking 历史原样保留）
 - `provider_compat_mimo_alias_backfills_missing_tool_reasoning_content`
 
 ### 5.13 LongCat
@@ -1046,7 +1070,8 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 
 - **非 Claude 模型名一律保持旧写法**：DeepSeek / GLM / Kimi / MiMo 等中转的 `/anthropic` 兼容端点模仿的是旧版 Messages API，不能被当成新版 Claude。判断条件是 `is_claude_model_id(model)`（模型 id 含 `claude`），不含就属于这一类；同时无签名 reasoning 剥离与无签名工具历史关闭 thinking 的降级门控也仅对 Claude 模型生效，非 Claude `/anthropic` 端点保留无签名 thinking 块且在工具续轮继续开启 thinking。
 - 目标模型匹配旧模型白名单（`LEGACY_THINKING_BUDGET_MODEL_MARKERS`，覆盖 4.5 及更早、以及 2.x/Instant）时，`reasoning_effort` 写 `thinking.type=enabled` + `budget_tokens`；`none` 写 `disabled`。
-- 其余所有 Claude 模型（4.6 起，含未来新 id）写 `thinking.type=adaptive` + `display=summarized` + `output_config.effort`；`none` 改为只写 `output_config.effort=low` 并省略 `thinking`（`EffortOnly`），因为 5.5 代拒绝 `disabled`；`adjust_thinking_plan_for_unsigned_history` 绝不把 `EffortOnly` 改写成 `Disabled`。
+- 其余所有 Claude 模型（4.6 起，含未来新 id）写 `thinking.type=adaptive` + `display=summarized` + `output_config.effort`；`none` 改为只写 `output_config.effort=low` 并省略 `thinking`（`EffortOnly`），因为 5.5 / 5.6 代拒绝 `disabled`；`adjust_thinking_plan_for_unsigned_history` 绝不把 `EffortOnly` 改写成 `Disabled`。
+- `opus-5-6` / `sonnet-5-6`（经 `canonical_model_id` 兼容点号、斜杠与 `[1m]` 形态）已加入不可关闭思考白名单 `anthropic_thinking_cannot_be_disabled`（与 `fable-5` / `mythos-5` / `opus-5-5` / `sonnet-5-5` 同列）与允许无签名工具历史白名单 `anthropic_accepts_unsigned_tool_history`（与 `opus-5-5` / `sonnet-5-5` / `fable-5-2` 同列；更早 Fable/Mythos 仍 fail closed），继续写 adaptive thinking 且不会因无签名工具历史被降级关闭（cc-switch `da8ed8d18`）。回归：`claude_5_6_models_keep_adaptive_thinking_and_accept_unsigned_tool_history`。
 - `none` / `off` / `disabled` 在 `normalize_reasoning_effort` 中仍是同一语义的线上别名（Chat / Anthropic 来源自身的 `disabled` 仍表示关闭思考）。Responses 来源的 `reasoning.effort="disabled"` 是 Codex `persistent` 档位的线上写法（openai/codex#40799），Responses 入站 transformer（`openai/responses/request.rs::responses_request_to_llm`）会把它归一为 IR `persistent`；`persistent` 在 Anthropic 目标上按最强档处理：adaptive 模型写 `output_config.effort="max"`（4.6 系仍受代际上限约束写 `high`），legacy 与非 Claude `/anthropic` 模型走最大 budget（与 `max` 同档），不再当作关闭思考。Anthropic 入站 `output_config.effort="persistent"` 也映射为同一 IR 档；恒等 Anthropic 直通时，runtime outbound adapter 把字面 `output_config.effort="persistent"` 改写为模型最高可接受 effort（`strongest_anthropic_effort`：4.6 系 `high`，其它 `max`），不改 `thinking` 结构。
 - **开启 thinking 时剥离采样参数**：Anthropic 出站只要最终 `thinking_plan` 启用思考（`Budget` 或 `Adaptive`），即剥离 `temperature` 与 `top_p`（Anthropic 端点会因两者并存报 400）；`Disabled`、`EffortOnly` 或未启用思考时照常透传。
 - **消息规范化**：Anthropic 出站会合并相邻同 role 消息（`user` 保持 `tool_result` 在文本/图片前、`assistant` 保持 `thinking`/`redacted_thinking` 在前）并裁剪末尾 assistant 文本块的尾随空白。
@@ -1067,6 +1092,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 - `anthropic_vertex_provider_uses_raw_predict_path_and_version_header`
 - `openai_reasoning_effort_maps_to_adaptive_thinking_on_claude_4_6_and_later`（transformer kernel；覆盖 issue #437 的 adaptive 写法与 4.6 的 `xhigh` 降级）
 - `openai_reasoning_effort_maps_to_anthropic_budget_tokens_on_legacy_models`（4.5 及更早仍走旧式 budget）
+- `claude_5_6_models_keep_adaptive_thinking_and_accept_unsigned_tool_history`
 - `disabling_thinking_on_claude_5_omits_the_field_instead_of_sending_disabled`
 - `disabled_reasoning_effort_plans_like_none_on_legacy_and_adaptive_models`（仅覆盖 Chat/Anthropic 来源的 `disabled` 语义；Responses 来源的 `disabled` 在入站归一为 `persistent`，见上）
 - `persistent_reasoning_effort_maps_like_max_on_both_generations`
@@ -1127,7 +1153,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 请求侧，target protocol：
 
 - 模型名先剥 `[1M]`/`[1m]`、trim、取最后一个 `/` 后的片段、trim 并转小写；以 `mai-` 或 `grok-` 开头 -> OpenAI Responses；否则以 `gpt-` 开头、取连续 ASCII 数字 major 且 `major >= 5`、不是 `gpt-5-mini` -> OpenAI Responses；其余（包括 `gpt-5-mini` 与非 GPT 模型）-> OpenAI Chat。回归 `copilot_responses_model_rules_include_mai_grok_and_provider_prefixes`、`copilot_model_uses_responses_api_matches_axonhub_rule`。
-- warmup 降级到 `DEFAULT_COPILOT_WARMUP_MODEL`（`gpt-5-mini`）必须严格匹配单 token 探针形状（`should_downgrade_copilot_warmup_request`）：provider 是 Copilot；请求头含 `anthropic-beta`；body 可解析；`max_tokens == 1`；不是 compact 请求；body 推导的 initiator 为 `user`；`tools` 缺失或为空；`messages` 恰好 1 条，且其 content 要么是字符串 `"."`，要么恰好一个 block `{type:"text", text:"Hi", cache_control:{type:"ephemeral"}}`。其它任何形态都不降级。回归 `copilot_warmup_requires_exact_single_token_probe_shape`。
+- warmup 降级到 `DEFAULT_COPILOT_WARMUP_MODEL`（`gpt-5-mini`）必须严格匹配单 token 探针形状（`should_downgrade_copilot_warmup_request`）：provider 是 Copilot；请求头含 `anthropic-beta`；body 可解析；`max_tokens == 1`；不是 compact 请求；body 推导的 initiator 为 `user`；`tools` 缺失或为空；`messages` 恰好 1 条且其 `content` 必须是字符串 `"."`。Claude Code 带临时缓存的 `/model` 校验探针 `[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]` 不再降级，按其真实模型转发（cc-switch `d4e8b7cf6` / #10726）。其它任何形态都不降级。回归 `copilot_warmup_requires_exact_single_token_probe_shape`。
 
 请求侧，token/header：
 
@@ -1277,7 +1303,7 @@ xAI native Responses passthrough 不是用户开关控制，而是严格自动�
 1. explicit `meta.codexChatReasoning/codex_chat_reasoning`。
 2. 缺 explicit 时，根据明确 effective `providerType/apiFormat` fallback。
 3. 自定义 provider 不能因为 body `model` 字符串像某供应商而触发 fallback。
-4. 模型名只允许在已识别 provider 内做能力细分，例如 StepFun 的 `2603`（low_high 收敛）与 `step-3.7-flash`（passthrough）。
+4. 模型名只允许在已识别 provider 内做能力细分，例如 StepFun 的 `2603`（low_high 收敛）与 `step-3.7-flash` / `step-5`（passthrough）。
 
 当前支持：
 
@@ -1297,7 +1323,7 @@ disabled 行为：
 - `supportsEffort=false` 时删除 `reasoning_effort`。
 - Codex 客户端的 `persistent` 档位在发出请求前已映射为线上值 `reasoning.effort="disabled"`（openai/codex#40799）。网关的语义与 wire 规则：
   - **原生 Responses 直通**：wire 上的 `reasoning.effort="disabled"` 原样保留（上游持续工作行为由 Codex 处理）；仅展示层（observability / live hints）把它记为 `persistent`。
-  - **Responses 来源转换到 Chat / Anthropic / Gemini**：入站 transformer 把 `disabled` 归一为 IR `persistent`，按各目标最强档输出（Chat→`persistent` 语义标记，由 runtime outbound adapter 解析为 `max`/模型 clamp 后的 `xhigh`；Anthropic adaptive `max`/4.6 `high`/legacy 最大 budget；Gemini 3.x `high`/2.5 最大 budget），不再当作关闭思考。
+  - **Responses 来源转换到 Chat / Anthropic / Gemini**：入站 transformer 把 `disabled` 归一为 IR `persistent`，按各目标最强档输出（Chat→`persistent` 语义标记，由 runtime outbound adapter 解析为 `max`，再经模型 clamp：GPT 家族按 `gpt-*` ladder 得 `max`/`xhigh`/`high`，非 GPT 模型透传 `max`；Anthropic adaptive `max`/4.6 `high`/legacy 最大 budget；Gemini 3.x `high`/2.5 最大 budget），不再当作关闭思考。
   - **任意客户端字面 `persistent`**：Responses 目标出站归一为 `reasoning.effort="disabled"`（包括既有 `input[]` `configuration_update` 项内的 `reasoning.effort`；网关不新建/合成 `configuration_update`）；Chat / Anthropic / Gemini 目标按目标最强档发送（Anthropic 恒等直通改写 `output_config.effort` 为模型最高可接受 effort，Gemini 恒等直通改写 `thinkingLevel` 为 `high`）。
   - **Chat / Anthropic / Gemini 来源自身的 `disabled`**：语义不变（Chat `disabled` 视为关闭思考/无 effort；Anthropic `thinking.type="disabled"` 仍关闭 thinking；Gemini `thinkingBudget=0` 仍 `none`）。网关不得把 `none`/`off` 等其它档位改写成 `disabled`；仅 `persistent`（或展示层的 Responses `disabled`）归一为 Responses 的 `disabled`。
   - 放置顺序：Responses 的 `persistent → disabled` 发生在 `normalize_outbound_reasoning_effort_for_model` 之前，模型 clamp 看到的是 `disabled`。
@@ -1309,14 +1335,15 @@ effort 映射：
 - `openrouter`：`max/xhigh/ultra/persistent -> xhigh`，`high/medium/low/minimal` 保留，其它 none（`map_openrouter_reasoning_effort` 同）。
 - `zen`：OpenCode/OpenCode Zen 当前无专属裁剪表，走默认透传映射（传入值原样下发；`persistent` 按 passthrough 映射为 `max`）；按模型 `reasoningLevels` 裁剪尚未实现（FIX-32）。
 - `passthrough`：支持 `minimal/low/medium/high/xhigh/max`，`ultra` 原样透传，`persistent -> max`（不把 `persistent` 原样透传给 Chat）。
-- 通用自定义 Chat provider（无 provider meta / 无 `codexChatReasoning`）：字面 `persistent`（顶层 `reasoning_effort` 或 `reasoning.effort`）不会被通用 Chat 清理删除，最终经模型 clamp 输出 `max`（GPT-5.6+ 保留 `max`，如 `gpt-6.3-astra`）或 `xhigh`/`high`（其余模型）；其它 effort 仍需显式 `preserveReasoningEffort=true` 才保留。
+- 通用自定义 Chat provider（无 provider meta / 无 `codexChatReasoning`）：字面 `persistent`（顶层 `reasoning_effort` 或 `reasoning.effort`）不会被通用 Chat 清理删除，最终经模型 clamp 输出：`gpt-*` 家族按 ladder 得 `max`（GPT-5.6+ 裸名及 `sol`/`terra`/`luna`/`astra`，如 `gpt-6.3-astra`）/`xhigh`/`high`，**非 GPT 模型（如 DeepSeek/Kimi/Qwen/Step-5）透传 `max`**；其它 effort 仍需显式 `preserveReasoningEffort=true` 才保留。
+- xAI Chat 的 `grok-4.5+`（`grok-4.<minor >= 5>`）与 `grok-build-*` 由 `should_preserve_chat_reasoning_effort` 单独放行顶层 `reasoning_effort`（不依赖 `codexChatReasoning`），显式 `preserveReasoningEffort=false` 仍优先；处理顺序为 `strip_xai_unsupported_openai_chat_fields` 保留该字段、通用清理保留、最终模型 clamp 对非 GPT 模型透传 `max`（见 §5.2）。
 
 inferred provider：
 
 - OpenRouter -> `reasoning.effort`，openrouter mode。
 - SiliconFlow -> `enable_thinking`，不支持 effort，output `reasoning_content`。
 - DeepSeek -> `thinking`，支持 effort，deepseek mode。
-- StepFun -> 只有 provider 已识别后按模型分档：模型含 `2603` 用 low_high 收敛，`step-3.7-flash` 用 passthrough，其余不发 effort。
+- StepFun -> 只有 provider 已识别后按模型分档：模型含 `2603` 用 low_high 收敛，`step-3.7-flash` 与 `step-5` 用 passthrough，其余不发 effort（`step-5` cc-switch `57faa2102`）。
 - Kimi/Moonshot -> `thinking`，不支持 effort，output `reasoning_content`。
 - GLM/Z.ai/Zhipu -> `thinking`，不支持 effort。
 - Qwen/DashScope/Bailian -> `enable_thinking`。
@@ -1332,10 +1359,20 @@ inferred provider：
 - 已知非推理模型（`is_known_non_reasoning_effort_model`）：`chatgpt-4*`、`llama*`，以及 `gpt-<数字>` 且 major < 5（例如 `gpt-4o`、`gpt-3.5-turbo`）；`gpt-oss-*` 有意不匹配。命中时删除顶层 `reasoning_effort`，删除 `reasoning.effort`，若 `reasoning` 对象因此为空则删除 `reasoning`，但保留 `reasoning` 中其它键（如 `summary`）。
 - 其它模型对 `reasoning_effort` 与 `reasoning.effort` 分别执行同一裁剪：trim+lowercase；`none`/`off`/`disabled` 原样保留；未知档位值原样保留；有效档位 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`：
   - `gpt-5-pro` 或以 `gpt-5-pro-` 开头：任意有效档位（含 `persistent`）一律收敛为 `high`；
-  - `ultra` 与 `persistent` 先按 `max` 同档处理（GPT-5.6+ 保留 `max`，其余降为 `xhigh`），不原样透传 `ultra` 或 `persistent`；
-  - `max` 仅当 `supports_max_reasoning_effort_for_bare_model()` 为真时保留：bare 以 `gpt-` 开头，按首个 `-` 分成 version 与 variant，variant 必须属于 `""` / `sol` / `terra` / `luna` / `astra`，version 按 `major.minor`（无点号 minor 按 0）解析后满足 `major > 5 || (major == 5 && minor >= 6)`；否则 `max` 降为 `xhigh`（例如 `gpt-5.5`、`gpt-5.6-codex` 降为 `xhigh`，`gpt-5.6-sol`、`gpt-6.2-astra`、`gpt-6.3-astra` 保留 `max`）；
+  - `ultra` 与 `persistent` 先按 `max` 同档处理，再进入下面的 `max` 规则（不原样透传 `ultra` 或 `persistent`）；
+  - `max` 的降档仅对 `bare_model` 以 `gpt-` 开头的模型生效：`supports_max_reasoning_effort_for_bare_model()` 为真时保留 `max`（variant 必须属于 `""` / `sol` / `terra` / `luna` / `astra`，version 按 `major.minor` 解析后满足 `major > 5 || (major == 5 && minor >= 6)`，例如 `gpt-5.6-sol`、`gpt-6.2-astra`、`gpt-6.3-astra`），为假时降为 `xhigh`（例如 `gpt-5.5`、`gpt-5.6-codex`）；**非 `gpt-*` 模型（DeepSeek / Kimi / Qwen / Step-5 等）不降档，`max` 原样透传**；
   - bare 以 `gpt-` 开头且以 `-pro` 结尾或包含 `-pro-`，且裁剪结果为 `low` 时提升为 `medium`（例如 `gpt-5.4-pro` 的 `low -> medium`、`max -> xhigh`）。
-- 该裁剪同时作用于 `reasoning_effort` 与 `reasoning.effort`，不修改 `reasoning.summary` 等其它字段。Codex Chat reasoning effort 映射同样识别 `ultra`：passthrough 保留 `ultra`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`（`map_deepseek_reasoning_effort` / `map_openrouter_reasoning_effort` 一致）；`persistent` 在 passthrough（含无 mode / `zen`）映射为 `max`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`，`low_high` 落入 `high`。回归：`outbound_reasoning_effort_clamps_by_target_model`、`codex_chat_reasoning_effort_maps_ultra_tier`、`chat_target_maps_literal_persistent_effort_to_strongest_tier`、`chat_provider_configs_map_persistent_effort_per_effort_value_mode`、`responses_target_normalizes_literal_persistent_effort_to_disabled`、`responses_disabled_effort_resolves_after_conversion_to_chat_and_anthropic`、`anthropic_and_gemini_identity_requests_resolve_literal_persistent_effort`、`chat_and_anthropic_disabled_effort_semantics_stay_unchanged`、`responses_disabled_and_literal_persistent_efforts_resolve_to_strongest_targets`、`chat_anthropic_and_gemini_persistent_effort_normalizes_to_responses_disabled`、`chat_and_anthropic_disabled_effort_keeps_disable_semantics`。
+- 该裁剪同时作用于 `reasoning_effort` 与 `reasoning.effort`，不修改 `reasoning.summary` 等其它字段。Codex Chat reasoning effort 映射同样识别 `ultra`：passthrough 保留 `ultra`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`（`map_deepseek_reasoning_effort` / `map_openrouter_reasoning_effort` 一致）；`persistent` 在 passthrough（含无 mode / `zen`）映射为 `max`，DeepSeek 映射为 `max`，OpenRouter 映射为 `xhigh`，`low_high` 落入 `high`。回归：`outbound_reasoning_effort_clamps_by_target_model`、`non_gpt_models_keep_max_reasoning_effort_tier`、`deepseek_chat_provider_keeps_max_effort_for_real_model_name`、`codex_chat_reasoning_effort_maps_ultra_tier`、`chat_target_maps_literal_persistent_effort_to_strongest_tier`、`chat_provider_configs_map_persistent_effort_per_effort_value_mode`、`responses_target_normalizes_literal_persistent_effort_to_disabled`、`responses_disabled_effort_resolves_after_conversion_to_chat_and_anthropic`、`anthropic_and_gemini_identity_requests_resolve_literal_persistent_effort`、`chat_and_anthropic_disabled_effort_semantics_stay_unchanged`、`responses_disabled_and_literal_persistent_efforts_resolve_to_strongest_targets`、`chat_anthropic_and_gemini_persistent_effort_normalizes_to_responses_disabled`、`chat_and_anthropic_disabled_effort_keeps_disable_semantics`。
+
+Responses 目标的厂商 effort 规划（`runtime/upstream.rs::apply_responses_provider_reasoning_effort_compat`，target `OpenAiResponses` 时在 outbound adapter 开头、字面 `persistent → disabled` 归一与模型 clamp 之前执行）：
+
+- 该规则只处理 `reasoning.effort`（`reasoning` 对象内）；顶层 `reasoning_effort` 由通用清理/模型级裁剪按各自规则处理，不在此处映射。
+- Anthropic 来源（`conversion_route.source == AnthropicMessages`）且 provider 不是 `CodexOfficial`：`reasoning.effort` 为 `none` 或 `off`（trim + 大小写不敏感）时删除该字段；同级 `reasoning.summary` 等保留，`reasoning` 变空才删除整个对象。其它来源（如 Chat → Responses）的 `none` 保留；`CodexOfficial` 保持自己的 wire 值。回归：`responses_anthropic_disabled_thinking_removes_none_and_off_effort`。
+- 已识别厂商复用 `infer_vendor_reasoning_config`（与 Chat 推理矩阵共享，只按显式 effective `providerType` / `apiFormat` 平台匹配；custom、未识别渠道与 `CodexOfficial` 返回 `None`，不执行厂商映射/删除；上面的 Anthropic 来源 `none`/`off` 清理仍适用于非 `CodexOfficial` 渠道）：
+  - `reasoning.effort` 为字面 `disabled`（trim、大小写不敏感）时立即返回，**永不删除或重映射** Codex `persistent` 的线上拼写（DeepSeek、thinking-only 厂商等所有已识别 provider 均如此）。
+  - `supportsEffort=false` 厂商（Moonshot/Kimi、GLM/Zhipu/Z.ai、DashScope/Qwen/Bailian、MiniMax、MiMo、SiliconFlow、ModelScope、Mistral）：删除 `reasoning.effort`，`reasoning` 为空则删除对象（保留 `summary` 等）。
+  - `supportsEffort=true` 厂商按 `effortValueMode` 规划：`deepseek` 用 `map_deepseek_reasoning_effort`（`minimal/low -> low`、`medium/high/xhigh -> high`、`max/ultra/persistent -> max`）；`openrouter` 用 `map_openrouter_reasoning_effort`（`max/xhigh/ultra/persistent -> xhigh`，其余按映射）；`low_high` 用 `map_codex_chat_reasoning_effort`（StepFun `2603` 等，`max -> high`）；`passthrough`（StepFun `step-3.7-flash` / `step-5`）与 `zen`（OpenCode）不映射、保持原值。
+  - StepFun 无后缀 `step-3.5-flash` 因 `supportsEffort=false` 删除 effort；Moonshot/Kimi 等 thinking-only 厂商同样删除 `reasoning.effort`。回归：`responses_recognized_vendor_effort_rules_apply_only_to_known_providers`。
 
 默认 reasoning field 额外漏记行为：
 
@@ -1359,6 +1396,11 @@ inferred provider：
 - `provider_compat_minimax_uses_reasoning_split_and_reasoning_details_output`
 - `provider_reasoning_config_matrix_covers_modelscope_opencode_mistral`
 - `outbound_reasoning_effort_clamps_by_target_model`
+- `non_gpt_models_keep_max_reasoning_effort_tier`
+- `responses_anthropic_disabled_thinking_removes_none_and_off_effort`
+- `responses_recognized_vendor_effort_rules_apply_only_to_known_providers`
+- `deepseek_chat_provider_keeps_max_effort_for_real_model_name`
+- `provider_body_compat_xai_chat_preserves_grok_45_and_grok_build_reasoning_effort`
 - `codex_chat_reasoning_config_maps_disabled_effort_to_disabled_thinking`
 - `codex_official_responses_compat_preserves_disabled_reasoning_effort`
 - `third_party_native_responses_passthrough_keeps_disabled_reasoning_effort`

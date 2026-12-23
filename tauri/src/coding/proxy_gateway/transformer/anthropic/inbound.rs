@@ -4,7 +4,10 @@ use super::super::llm::{
     MessageContentPart, Request, RequestType, Response, Tool, ToolCall, Usage,
     TOOL_TYPE_ANTHROPIC_NATIVE, TOOL_TYPE_ANTHROPIC_WEB_SEARCH, TOOL_TYPE_FUNCTION,
 };
-use super::super::shared::signature::{decode_signature_for, encode_signature, SignatureProvider};
+use super::super::shared::signature::{
+    decode_responses_reasoning_item, decode_signature_for, encode_signature, SignatureProvider,
+    OPENAI_RESPONSES_REASONING_ITEM_MARKER, OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY,
+};
 use super::super::shared::{
     budget_tokens_to_reasoning_effort, content_text, extract_error_message, extract_error_type,
     json_string, message_parts, stop_from_value, tool_choice_from_anthropic,
@@ -366,6 +369,7 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
     let mut reasoning: Option<String> = None;
     let mut reasoning_signature: Option<String> = None;
     let mut redacted_reasoning_content: Option<String> = None;
+    let mut openai_reasoning_item_envelope: Option<String> = None;
 
     for (index, part) in parts.iter().enumerate() {
         match part.get("type").and_then(Value::as_str) {
@@ -398,16 +402,38 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
                     .and_then(Value::as_str)
                     .filter(|signature| !signature.is_empty())
                 {
-                    reasoning_signature =
-                        Some(encode_signature(SignatureProvider::Anthropic, signature));
+                    if signature.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER) {
+                        // A versioned Responses reasoning envelope is not an
+                        // Anthropic signature; keep a valid one out of
+                        // reasoning_signature so it is never replayed to an
+                        // Anthropic upstream, and drop a corrupted one instead
+                        // of forwarding it as a native signature.
+                        if decode_responses_reasoning_item(signature).is_some() {
+                            openai_reasoning_item_envelope = Some(signature.to_string());
+                        }
+                    } else {
+                        reasoning_signature =
+                            Some(encode_signature(SignatureProvider::Anthropic, signature));
+                    }
                 }
             }
             Some("redacted_thinking") => {
-                redacted_reasoning_content = part
+                if let Some(data) = part
                     .get("data")
                     .and_then(Value::as_str)
                     .filter(|data| !data.is_empty())
-                    .map(ToString::to_string);
+                {
+                    if data.starts_with(OPENAI_RESPONSES_REASONING_ITEM_MARKER) {
+                        // Same fail-safe as the thinking signature: a
+                        // malformed Responses envelope must not leak into
+                        // redacted_reasoning_content as Anthropic ciphertext.
+                        if decode_responses_reasoning_item(data).is_some() {
+                            openai_reasoning_item_envelope = Some(data.to_string());
+                        }
+                    } else {
+                        redacted_reasoning_content = Some(data.to_string());
+                    }
+                }
             }
             Some("image") => {
                 if let Some(source) = part.get("source") {
@@ -485,6 +511,14 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
         }
     }
 
+    let has_openai_reasoning_item_envelope = openai_reasoning_item_envelope.is_some();
+    let mut transformer_metadata = anthropic_message_metadata(message_index);
+    if let Some(envelope) = openai_reasoning_item_envelope {
+        transformer_metadata.insert(
+            OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY.to_string(),
+            json!(envelope),
+        );
+    }
     let mut result = Message {
         role,
         content: MessageContent::Parts(llm_parts),
@@ -493,7 +527,7 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
         reasoning,
         reasoning_signature,
         redacted_reasoning_content,
-        transformer_metadata: anthropic_message_metadata(message_index),
+        transformer_metadata,
         ..Default::default()
     };
     if result.content.is_empty() && !result.tool_calls.is_empty() {
@@ -504,6 +538,7 @@ fn append_anthropic_message_to_llm(message: &Value, message_index: usize, out: &
         || result.reasoning_content.is_some()
         || result.reasoning_signature.is_some()
         || result.redacted_reasoning_content.is_some()
+        || has_openai_reasoning_item_envelope
     {
         out.push(result);
     }
@@ -651,24 +686,43 @@ pub fn llm_response_to_anthropic(response: Response) -> Value {
     let message = choice.map(|choice| &choice.message);
     let mut content = Vec::new();
     if let Some(message) = message {
-        if let Some(reasoning) = message
+        let openai_reasoning_envelope = message
+            .transformer_metadata
+            .get(OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY)
+            .and_then(Value::as_str);
+        let visible_reasoning = message
             .reasoning_content
             .as_deref()
             .or(message.reasoning.as_deref())
-        {
-            if !reasoning.is_empty() {
-                let mut thinking = json!({ "type": "thinking", "thinking": reasoning });
-                if let Some(signature) =
-                    message
-                        .reasoning_signature
-                        .as_deref()
-                        .and_then(|signature| {
-                            decode_signature_for(SignatureProvider::Anthropic, signature)
-                        })
-                {
-                    thinking["signature"] = json!(signature);
-                }
-                content.push(thinking);
+            .filter(|reasoning| !reasoning.is_empty());
+        if let Some(reasoning) = visible_reasoning {
+            let mut thinking = json!({ "type": "thinking", "thinking": reasoning });
+            if let Some(signature) = message
+                .reasoning_signature
+                .as_deref()
+                .and_then(|signature| decode_signature_for(SignatureProvider::Anthropic, signature))
+            {
+                thinking["signature"] = json!(signature);
+            } else if let Some(envelope) = openai_reasoning_envelope {
+                thinking["signature"] = json!(envelope);
+            }
+            content.push(thinking);
+        } else if let Some(envelope) = openai_reasoning_envelope {
+            // An encrypted-only reasoning item has no visible summary; carry
+            // it in an empty thinking block so clients persist and replay it.
+            let has_encrypted_content = decode_responses_reasoning_item(envelope)
+                .and_then(|item| {
+                    item.get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .map(|content| !content.is_empty())
+                })
+                .unwrap_or(false);
+            if has_encrypted_content {
+                content.push(json!({
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": envelope
+                }));
             }
         }
         if let Some(redacted) = message.redacted_reasoning_content.as_deref() {
@@ -972,5 +1026,128 @@ fn anthropic_stop_to_openai_finish(reason: &str) -> &'static str {
         "pause_turn" => "pause_turn",
         "stop_sequence" => "stop_sequence",
         _ => "stop",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::outbound::llm_request_to_anthropic;
+    use super::*;
+    use crate::coding::proxy_gateway::transformer::shared::signature::encode_responses_reasoning_item;
+
+    fn corrupted_envelope() -> String {
+        format!("{OPENAI_RESPONSES_REASONING_ITEM_MARKER}not-valid-base64")
+    }
+
+    #[test]
+    fn corrupted_responses_reasoning_envelope_is_dropped_not_replayed_as_signature() {
+        let corrupted = corrupted_envelope();
+        let request = anthropic_request_to_llm(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "plan", "signature": corrupted },
+                    { "type": "redacted_thinking", "data": corrupted },
+                    { "type": "text", "text": "done" }
+                ]
+            }]
+        }));
+
+        assert_eq!(request.messages.len(), 1);
+        let assistant = &request.messages[0];
+        assert_eq!(assistant.reasoning_content.as_deref(), Some("plan"));
+        assert!(
+            assistant.reasoning_signature.is_none(),
+            "a corrupted envelope must never become reasoning_signature"
+        );
+        assert!(
+            assistant.redacted_reasoning_content.is_none(),
+            "a corrupted envelope must never become redacted_reasoning_content"
+        );
+        assert!(!assistant
+            .transformer_metadata
+            .contains_key(OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY));
+
+        let upstream =
+            llm_request_to_anthropic(request).expect("Anthropic conversion must succeed");
+        let serialized = serde_json::to_string(&upstream).unwrap();
+        assert!(!serialized.contains(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+        assert!(!serialized.contains("not-valid-base64"));
+        assert!(!serialized.contains("redacted_thinking"));
+        // normalize_anthropic_history prepends a synthetic user turn.
+        let assistant_content = upstream
+            .pointer("/messages/1/content")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(assistant_content
+            .iter()
+            .all(|block| block.get("signature").is_none()));
+    }
+
+    #[test]
+    fn corrupted_responses_reasoning_envelope_is_dropped_for_non_claude_endpoints() {
+        // `/anthropic` compatibility relays replay unsigned thinking text, but
+        // must still never receive the corrupted envelope.
+        let corrupted = corrupted_envelope();
+        let request = anthropic_request_to_llm(json!({
+            "model": "deepseek-v4-pro",
+            "max_tokens": 1024,
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "plan", "signature": corrupted },
+                    { "type": "redacted_thinking", "data": corrupted },
+                    { "type": "text", "text": "done" }
+                ]
+            }]
+        }));
+
+        let upstream =
+            llm_request_to_anthropic(request).expect("Anthropic conversion must succeed");
+        let serialized = serde_json::to_string(&upstream).unwrap();
+        assert!(!serialized.contains(OPENAI_RESPONSES_REASONING_ITEM_MARKER));
+        assert!(!serialized.contains("not-valid-base64"));
+        assert!(!serialized.contains("redacted_thinking"));
+        let assistant_content = upstream
+            .pointer("/messages/1/content")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(assistant_content
+            .iter()
+            .all(|block| block.get("signature").is_none()));
+    }
+
+    #[test]
+    fn valid_responses_reasoning_envelope_stays_in_metadata_but_not_as_signature() {
+        let envelope = encode_responses_reasoning_item(&json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "gAAAA-valid"
+        }))
+        .expect("fixture envelope must encode");
+        let request = anthropic_request_to_llm(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "plan", "signature": envelope },
+                    { "type": "text", "text": "done" }
+                ]
+            }]
+        }));
+
+        let assistant = &request.messages[0];
+        assert!(assistant.reasoning_signature.is_none());
+        assert!(assistant.redacted_reasoning_content.is_none());
+        assert_eq!(
+            assistant
+                .transformer_metadata
+                .get(OPENAI_RESPONSES_REASONING_ITEM_METADATA_KEY)
+                .and_then(Value::as_str),
+            Some(envelope.as_str())
+        );
     }
 }

@@ -104,7 +104,7 @@ const SUPPORTED_COMPAT_RULES: [CompatRuleRegistration; 25] = [
     CompatRuleRegistration {
         name: "moonshot_json_schema",
         runtime_owner: "runtime::upstream::apply_openai_chat_provider_body_compat_before_generic",
-        test_name: "provider_compat_moonshot_rewrites_schema_and_backfills_tool_reasoning",
+        test_name: "provider_compat_moonshot_rewrites_schema_without_tool_reasoning_backfill",
     },
     CompatRuleRegistration {
         name: "ollama_api_chat_wire_adapter",

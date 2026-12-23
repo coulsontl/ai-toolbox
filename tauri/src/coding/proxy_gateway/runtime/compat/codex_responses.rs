@@ -61,6 +61,7 @@ pub(crate) fn apply_third_party_native_responses_request_compat(
 ) -> bool {
     let mut changed = false;
     changed |= strip_codex_openai_only_request_fields(body);
+    changed |= drop_auto_tool_choice_without_tools(body);
     changed |= rewrite_orphan_tool_outputs(body);
     changed |= normalize_tool_output_grouping(body);
     if should_repair_strict_tool_history(body, provider_kind) {
@@ -153,6 +154,50 @@ pub(crate) fn strip_codex_openai_only_request_fields(body: &mut Value) -> bool {
     }
 
     changed
+}
+
+/// Codex local compaction sends `tools: []` with `tool_choice: "auto"` and
+/// `parallel_tool_calls: false`; strict Responses upstreams reject a
+/// `tool_choice` without callable tools (cc-switch 56ac21cf1, #10850). Drop
+/// both fields only when no callable tools are declared and `tool_choice` is
+/// the default `"auto"`; requests with tools or another `tool_choice` stay
+/// byte-identical.
+fn drop_auto_tool_choice_without_tools(body: &mut Value) -> bool {
+    if body.get("tool_choice").and_then(Value::as_str) != Some("auto") || request_has_tools(body) {
+        return false;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return false;
+    };
+    obj.remove("tool_choice");
+    obj.remove("parallel_tool_calls");
+    true
+}
+
+/// Whether the request declares callable tools: a non-empty top-level `tools`
+/// array, or a non-empty `additional_tools` / `tool_search_output` carrier
+/// inside `input[]` (Responses Lite may omit top-level `tools`).
+pub(in crate::coding::proxy_gateway::runtime) fn request_has_tools(body: &Value) -> bool {
+    if body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return true;
+    }
+    body.get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("additional_tools" | "tool_search_output")
+                ) && item
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty())
+            })
+        })
 }
 
 fn strip_codex_private_include_markers(obj: &mut Map<String, Value>) -> bool {
@@ -1581,6 +1626,130 @@ mod tests {
         );
         assert_eq!(body["reasoning"]["effort"], "disabled");
         assert_eq!(body["reasoning"]["summary"], "auto");
+    }
+
+    #[test]
+    fn drop_auto_tool_choice_without_tools_only_removes_default_choice_when_no_tools() {
+        // Codex local compaction shape (#10850, cc-switch 56ac21cf1).
+        let local_compaction = json!({
+            "model": "deepseek-v4.1-flash",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "compact"}]}
+            ],
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        });
+        let mut body = local_compaction.clone();
+        assert!(drop_auto_tool_choice_without_tools(&mut body));
+        let mut expected = local_compaction.clone();
+        let object = expected.as_object_mut().unwrap();
+        object.remove("tool_choice");
+        object.remove("parallel_tool_calls");
+        assert_eq!(body, expected);
+        assert!(!drop_auto_tool_choice_without_tools(&mut body));
+
+        // Missing or null `tools` also counts as no callable tools.
+        for tools in [None, Some(Value::Null)] {
+            let mut body = local_compaction.clone();
+            match tools {
+                None => {
+                    body.as_object_mut().unwrap().remove("tools");
+                }
+                Some(tools) => body["tools"] = tools,
+            }
+            assert!(drop_auto_tool_choice_without_tools(&mut body));
+            assert!(body.get("tool_choice").is_none());
+            assert!(body.get("parallel_tool_calls").is_none());
+        }
+
+        // Callable tools (top-level or `input[]` carrier) or another
+        // `tool_choice` keep the request byte-identical.
+        let tools = json!([{"type": "function", "name": "shell"}]);
+        let mut with_tools = local_compaction.clone();
+        with_tools["tools"] = tools.clone();
+        let mut with_input_tools = local_compaction.clone();
+        with_input_tools["input"] = json!([{"type": "additional_tools", "tools": tools}]);
+        let mut none_choice = local_compaction.clone();
+        none_choice["tool_choice"] = json!("none");
+        let mut missing_choice = local_compaction.clone();
+        missing_choice.as_object_mut().unwrap().remove("tool_choice");
+        for request in [with_tools, with_input_tools, none_choice, missing_choice] {
+            let mut body = request.clone();
+            assert!(!drop_auto_tool_choice_without_tools(&mut body));
+            assert_eq!(body, request);
+        }
+
+        // An empty `additional_tools` carrier still leaves no callable tools.
+        let mut empty_input_tools = local_compaction;
+        empty_input_tools["input"] = json!([{"type": "additional_tools", "tools": []}]);
+        assert!(drop_auto_tool_choice_without_tools(&mut empty_input_tools));
+        assert!(empty_input_tools.get("tool_choice").is_none());
+        assert!(empty_input_tools.get("parallel_tool_calls").is_none());
+    }
+
+    #[test]
+    fn third_party_native_responses_compat_drops_auto_tool_choice_without_tools() {
+        let mut body = json!({
+            "model": "glm-5.4",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "compact"}]}
+            ],
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        });
+        assert!(apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::DeepSeek),
+        ));
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("parallel_tool_calls").is_none());
+
+        let mut with_tools = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ],
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        });
+        let before = with_tools.clone();
+        assert!(!apply_third_party_native_responses_request_compat(
+            &mut with_tools,
+            Some(ProviderBodyCompat::DeepSeek),
+        ));
+        assert_eq!(with_tools, before);
+    }
+
+    #[test]
+    fn third_party_native_responses_compat_preserves_deepseek_plaintext_reasoning() {
+        let mut body = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "inspect"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_plain",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "native DeepSeek plan"}]
+                },
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+            ]
+        });
+        let expected = body.clone();
+
+        assert!(!apply_third_party_native_responses_request_compat(
+            &mut body,
+            Some(ProviderBodyCompat::DeepSeek),
+        ));
+        assert_eq!(body, expected);
+        assert_eq!(
+            body["input"][1]["content"],
+            json!([{"type": "reasoning_text", "text": "native DeepSeek plan"}])
+        );
     }
 
     #[test]
