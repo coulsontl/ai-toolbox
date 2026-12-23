@@ -3144,7 +3144,7 @@ fn v40_migration_adds_api_key_attribution_to_a_real_v39_database() {
             migrations::get_user_version(conn).unwrap(),
             TARGET_SCHEMA_VERSION
         );
-        assert_eq!(TARGET_SCHEMA_VERSION, 42);
+        assert_eq!(TARGET_SCHEMA_VERSION, 43);
 
         // Detail rows keep their history and stay unattributed (`NULL`), which
         // the usage queries read as "not recorded by an API key".
@@ -3307,6 +3307,132 @@ fn v40_migration_adds_api_key_attribution_to_a_real_v39_database() {
         )
         .unwrap();
     assert_eq!(keyed, 1);
+    assert_eq!(
+        migrations::get_user_version(&conn).unwrap(),
+        TARGET_SCHEMA_VERSION
+    );
+}
+
+/// v43 re-attributes pre-existing `/plugin/*` and Magpie root proxy rows from
+/// the borrowed CLI key to the built-in `plugin` bucket. Starts from a real
+/// file database at `user_version = 42` (the schema shape is unchanged; v43 is
+/// data-only) so the file upgrade path and pre-migration snapshot are exercised.
+#[test]
+fn v43_migration_reattributes_plugin_and_magpie_rows_in_a_real_v42_database() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("already-v42.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        initialize_connection(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, usage_request_count,
+                  input_tokens, output_tokens, created_at, data_source, route_name)
+             VALUES
+                 ('plugin-row', 'provider-a', 'grok', 'model-a', 1, 10, 5, 1780000000, 'proxy', 'plugin'),
+                 ('magpie-row', 'provider-b', 'claude', 'model-b', 1, 20, 7, 1780000000, 'proxy', 'magpie'),
+                 ('native-claude', 'provider-c', 'claude', 'model-c', 1, 30, 9, 1780000000, 'proxy', 'anthropic'),
+                 ('native-codex', 'provider-d', 'codex', 'model-d', 1, 40, 11, 1780000000, 'proxy', 'openai-compatible'),
+                 ('session-plugin', 'session', 'kimi', 'model-e', 1, 50, 13, 1780000000, 'session', 'plugin'),
+                 ('session-magpie', 'session', 'grok', 'model-f', 1, 60, 15, 1780000000, 'session', 'magpie');
+             INSERT INTO usage_daily_rollups
+                 (date, app_type, provider_id, model, request_count)
+             VALUES
+                 ('2026-05-18', 'grok', 'provider-a', 'model-a', 1),
+                 ('2026-05-18', 'claude', 'provider-b', 'model-b', 1);
+             PRAGMA user_version = 42;",
+        )
+        .unwrap();
+    }
+
+    let db = SqliteDbState::open(path.clone()).unwrap();
+    db.with_conn(|conn| {
+        assert_eq!(
+            migrations::get_user_version(conn).unwrap(),
+            TARGET_SCHEMA_VERSION
+        );
+        assert_eq!(TARGET_SCHEMA_VERSION, 43);
+
+        let row = |request_id: &str| -> (String, String) {
+            conn.query_row(
+                "SELECT app_type, COALESCE(data_source, 'proxy')
+                 FROM proxy_request_logs WHERE request_id = ?1",
+                [request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("plugin-row"),
+            ("plugin".to_string(), "proxy".to_string())
+        );
+        assert_eq!(
+            row("magpie-row"),
+            ("plugin".to_string(), "proxy".to_string())
+        );
+        assert_eq!(
+            row("native-claude"),
+            ("claude".to_string(), "proxy".to_string())
+        );
+        assert_eq!(
+            row("native-codex"),
+            ("codex".to_string(), "proxy".to_string())
+        );
+        assert_eq!(
+            row("session-plugin"),
+            ("kimi".to_string(), "session".to_string())
+        );
+        assert_eq!(
+            row("session-magpie"),
+            ("grok".to_string(), "session".to_string())
+        );
+
+        let rollups: Vec<(String, String, String, i64)> = conn
+            .prepare(
+                "SELECT date, app_type, provider_id, request_count
+                 FROM usage_daily_rollups ORDER BY provider_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rollups,
+            vec![
+                (
+                    "2026-05-18".to_string(),
+                    "grok".to_string(),
+                    "provider-a".to_string(),
+                    1
+                ),
+                (
+                    "2026-05-18".to_string(),
+                    "claude".to_string(),
+                    "provider-b".to_string(),
+                    1
+                ),
+            ],
+            "v43 must not rewrite usage_daily_rollups"
+        );
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+
+    // Re-running the schema upgrade is a no-op.
+    let mut conn = Connection::open(&path).unwrap();
+    migrations::run_all(&mut conn).unwrap();
+    let plugin_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM proxy_request_logs WHERE app_type = 'plugin'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(plugin_rows, 2);
     assert_eq!(
         migrations::get_user_version(&conn).unwrap(),
         TARGET_SCHEMA_VERSION

@@ -126,6 +126,37 @@ test('CLI filter options put all, deduped built-ins, then dynamic plugin tools',
   assert.equal(englishOptions[3].label, 'legacy-cli');
 });
 
+test('plugin usage tool resolves its own built-in label', () => {
+  assert.equal(
+    formatGatewayUsageToolLabel(fakeTranslate, 'zh-CN', 'plugin', null, dynamicToolsByKey),
+    'settings.gateway.cli.plugin',
+  );
+});
+
+test('CLI filter options include the plugin usage tool among built-ins', () => {
+  const options = buildGatewayCliFilterOptions(
+    fakeTranslate,
+    'zh-CN',
+    [aiderTool],
+    ['plugin', 'claude', 'agent'],
+  );
+  assert.deepEqual(options.map((option) => option.value), [
+    'all',
+    'plugin',
+    'claude',
+    'agent:aider',
+  ]);
+  assert.equal(options[1].label, 'settings.gateway.cli.plugin');
+});
+
+test('plugin usage tool reports no gateway RPM even if a counter entry exists', () => {
+  const status = {
+    requests_per_minute: 30,
+    requests_per_minute_by_cli: { claude: 8, plugin: 5 } as Record<string, number>,
+  };
+  assert.equal(getGatewayRequestsPerMinute(status, 'plugin'), null);
+});
+
 test('WebSocket request status uses the delivered terminal and keeps handshake fallback distinct', () => {
   const cases: Array<[string, string]> = [
     ['completed', 'gateway.page.requests.websocket.completed'],

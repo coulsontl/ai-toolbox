@@ -351,6 +351,9 @@ const USAGE_ONLY_TOOLS: readonly GatewayUsageTool[] = [
   'mimocode', 'prime_agent', 'devin', 'musecode', 'cmdcode', 'qwencode',
   'workbuddy_ai', 'minimax',
   'qoder_ide', 'qoder_ide_cn', 'qodercli', 'qodercli_cn',
+  // `/plugin/*` and Magpie root `/v1/*` direct requests are not counted by
+  // CLI takeover arrival counters, so show `-` instead of a misleading 0.
+  'plugin',
 ];
 
 /**

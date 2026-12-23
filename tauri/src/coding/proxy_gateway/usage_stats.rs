@@ -5443,6 +5443,92 @@ mod tests {
         assert_eq!(grouped_summary.total_tokens, 6);
     }
 
+    /// `/plugin/*` and Magpie root requests land in the built-in `plugin`
+    /// bucket and remain filterable through every usage read path.
+    #[test]
+    fn plugin_usage_rows_survive_request_logs_and_statistics() {
+        let db = test_db();
+        let settings = ProxyGatewaySettings::default();
+        let filter = GatewayUsageToolFilter::from(GatewayUsageTool::Plugin);
+
+        let mut plugin_row = make_detail("trace-plugin", "provider-plugin", 200, 10, 5);
+        plugin_row.summary.app_type_override = Some("plugin".to_string());
+        plugin_row.summary.cli_key = Some(GatewayUsageTool::Plugin);
+        plugin_row.summary.route_name = "plugin".to_string();
+        plugin_row.summary.trace_id = "SESSION:plugin:provider-plugin:msg_1".to_string();
+        record_request_summary(&db, &settings, &plugin_row).expect("record plugin row");
+
+        let mut magpie_row = make_detail("trace-magpie", "provider-plugin", 200, 20, 7);
+        magpie_row.summary.app_type_override = Some("plugin".to_string());
+        magpie_row.summary.cli_key = Some(GatewayUsageTool::Plugin);
+        magpie_row.summary.route_name = "magpie".to_string();
+        magpie_row.summary.trace_id = "SESSION:plugin:provider-plugin:msg_2".to_string();
+        record_request_summary(&db, &settings, &magpie_row).expect("record magpie row");
+
+        // A native row stays outside the plugin filter.
+        record_request_summary(
+            &db,
+            &settings,
+            &make_detail("trace-claude", "provider-claude", 200, 4, 2),
+        )
+        .expect("record native row");
+
+        let logs = request_logs(
+            &db,
+            &GatewayRequestLogFilters {
+                cli_key: Some(filter.clone()),
+                ..Default::default()
+            },
+            0,
+            100,
+            true,
+        )
+        .expect("plugin request logs");
+        let mut trace_ids = logs
+            .data
+            .iter()
+            .map(|entry| entry.trace_id.as_str())
+            .collect::<Vec<_>>();
+        trace_ids.sort_unstable();
+        assert_eq!(
+            trace_ids,
+            vec![
+                "SESSION:plugin:provider-plugin:msg_1",
+                "SESSION:plugin:provider-plugin:msg_2"
+            ]
+        );
+        assert!(logs
+            .data
+            .iter()
+            .all(|entry| entry.cli_key == GatewayUsageTool::Plugin
+                && entry.app_type.as_deref() == Some("plugin")));
+
+        let summary = usage_summary(&db, None, None, Some(&filter), true).expect("plugin summary");
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.total_tokens, 42);
+
+        let providers =
+            provider_stats(&db, None, None, Some(&filter), true).expect("plugin provider stats");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].cli_key, GatewayUsageTool::Plugin);
+        assert_eq!(providers[0].app_type.as_deref(), Some("plugin"));
+        assert_eq!(providers[0].request_count, 2);
+
+        let models = model_stats(&db, None, None, Some(&filter), true).expect("plugin model stats");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].cli_key, GatewayUsageTool::Plugin);
+        assert_eq!(models[0].request_count, 2);
+        assert_eq!(models[0].total_tokens, 42);
+
+        let by_cli = usage_summary_by_cli(&db, None, None, true).expect("summary by cli");
+        let plugin_summary = by_cli
+            .iter()
+            .find(|item| item.cli_key == GatewayUsageTool::Plugin)
+            .expect("plugin row in summary by cli");
+        assert_eq!(plugin_summary.app_type.as_deref(), Some("plugin"));
+        assert_eq!(plugin_summary.summary.total_requests, 2);
+    }
+
     /// A provider saved under `agent:<id>` must resolve its display name for
     /// request rows that carry the same dynamic app_type.
     #[test]
@@ -8415,6 +8501,20 @@ mod tests {
         assert_eq!(agent.as_app_type(), "agent:aider");
         assert_eq!(agent.agent_id(), Some("aider"));
         assert_eq!(serde_json::to_value(&agent).unwrap(), json!("agent:aider"));
+
+        let plugin: GatewayUsageToolFilter = serde_json::from_value(json!("plugin")).unwrap();
+        assert_eq!(plugin, GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Plugin));
+        assert_eq!(plugin.as_app_type(), "plugin");
+        assert_eq!(serde_json::to_value(&plugin).unwrap(), json!("plugin"));
+        assert_eq!(
+            cli_key_from_app_type("plugin"),
+            Some(GatewayUsageTool::Plugin)
+        );
+        assert_eq!(app_type_filter_values(GatewayUsageTool::Plugin), vec!["plugin"]);
+        assert_eq!(
+            normalized_usage_app_type("plugin").as_deref(),
+            Some("plugin")
+        );
 
         assert!(serde_json::from_value::<GatewayUsageToolFilter>(json!("agent:../bad")).is_err());
         assert!(serde_json::from_value::<GatewayUsageToolFilter>(json!("agent:")).is_err());

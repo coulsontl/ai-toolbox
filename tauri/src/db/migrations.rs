@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::schema::{sql_string_literal, JsonFieldPath};
 
-pub const TARGET_SCHEMA_VERSION: i32 = 42;
+pub const TARGET_SCHEMA_VERSION: i32 = 43;
 const FUTURE_SCHEMA_ERROR_PREFIX: &str = "AI_TOOLBOX_SQLITE_SCHEMA_TOO_NEW";
 
 // ---- the consolidation table ------------------------------------------------
@@ -280,6 +280,9 @@ pub fn run_all(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 42 {
         run_migration_step(conn, 42, migrate_v42)?;
+    }
+    if current_version < 43 {
+        run_migration_step(conn, 43, migrate_v43)?;
     }
 
     Ok(())
@@ -2271,6 +2274,36 @@ fn migrate_v42(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// v43: correct historical `/plugin/*` and Magpie root `/v1/*` usage rows.
+///
+/// Before `GatewayUsageTool::Plugin` existed, those non-takeover direct API
+/// routes borrowed a native CLI key (`grok` / `kimi` / `claude` / `opencode`)
+/// for protocol conversion and wrote that borrowed key into `app_type`,
+/// inventing client usage that never happened. Only proxy detail rows whose
+/// `route_name` is `plugin` or `magpie` are re-attributed; native CLI rows,
+/// session-imported rows and `usage_daily_rollups` stay untouched. Re-running
+/// is a no-op because rows already filed under `plugin` are excluded.
+fn migrate_v43(conn: &Connection) -> Result<(), String> {
+    if !table_exists(conn, "proxy_request_logs")? {
+        return Ok(());
+    }
+    for column in ["route_name", "app_type", "data_source"] {
+        if !table_has_column(conn, "proxy_request_logs", column)? {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "UPDATE proxy_request_logs
+         SET app_type = 'plugin'
+         WHERE COALESCE(data_source, 'proxy') = 'proxy'
+           AND route_name IN ('plugin', 'magpie')
+           AND app_type <> 'plugin'",
+        [],
+    )
+    .map_err(|error| format!("Failed to correct plugin/Magpie request attribution: {error}"))?;
+    Ok(())
+}
+
 fn seed_model_pricing(conn: &Connection) -> Result<(), String> {
     for (model_id, display_name, input, output, cache_read, cache_creation) in MODEL_PRICING_SEED {
         conn.execute(
@@ -2372,6 +2405,78 @@ mod tests {
             !table_has_column(&conn, "usage_daily_rollups", "upstream_model_name").unwrap(),
             "v42 must not touch usage_daily_rollups"
         );
+    }
+
+    #[test]
+    fn migrate_v43_reattributes_plugin_and_magpie_proxy_rows_idempotently() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 app_type TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 data_source TEXT NOT NULL DEFAULT 'proxy',
+                 route_name TEXT
+             );
+             INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, created_at, data_source, route_name)
+             VALUES
+                 ('plugin-grok', 'provider-a', 'grok', 'model-a', 1780000000, 'proxy', 'plugin'),
+                 ('magpie-claude', 'provider-b', 'claude', 'model-b', 1780000000, 'proxy', 'magpie'),
+                 ('magpie-kimi', 'provider-c', 'kimi', 'model-c', 1780000000, 'proxy', 'magpie'),
+                 ('native-claude', 'provider-d', 'claude', 'model-d', 1780000000, 'proxy', 'anthropic'),
+                 ('native-codex', 'provider-e', 'codex', 'model-e', 1780000000, 'proxy', 'openai-compatible'),
+                 ('session-plugin', 'session', 'claude', 'model-f', 1780000000, 'session', 'plugin'),
+                 ('session-magpie', 'session', 'grok', 'model-g', 1780000000, 'session', 'magpie'),
+                 ('already-plugin', 'provider-h', 'plugin', 'model-h', 1780000000, 'proxy', 'plugin');",
+        )
+        .expect("create proxy_request_logs fixture");
+
+        migrate_v43(&conn).expect("first migration");
+        migrate_v43(&conn).expect("second migration");
+
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT request_id, app_type, COALESCE(data_source, 'proxy')
+                 FROM proxy_request_logs ORDER BY request_id",
+            )
+            .expect("prepare rows")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query rows")
+            .collect::<Result<_, _>>()
+            .expect("read rows");
+        assert_eq!(
+            rows,
+            vec![
+                ("already-plugin".to_string(), "plugin".to_string(), "proxy".to_string()),
+                ("magpie-claude".to_string(), "plugin".to_string(), "proxy".to_string()),
+                ("magpie-kimi".to_string(), "plugin".to_string(), "proxy".to_string()),
+                ("native-claude".to_string(), "claude".to_string(), "proxy".to_string()),
+                ("native-codex".to_string(), "codex".to_string(), "proxy".to_string()),
+                ("plugin-grok".to_string(), "plugin".to_string(), "proxy".to_string()),
+                ("session-magpie".to_string(), "grok".to_string(), "session".to_string()),
+                ("session-plugin".to_string(), "claude".to_string(), "session".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn migrate_v43_is_a_no_op_when_columns_are_missing() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        migrate_v43(&conn).expect("missing table is a no-op");
+
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY);
+             INSERT INTO proxy_request_logs (request_id) VALUES ('legacy');",
+        )
+        .expect("create minimal table");
+        migrate_v43(&conn).expect("missing columns is a no-op");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(count, 1);
     }
 
     #[test]

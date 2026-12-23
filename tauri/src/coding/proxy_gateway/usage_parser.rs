@@ -162,6 +162,33 @@ impl TokenUsage {
     }
 }
 
+/// Build a stable usage `request_id` from an upstream envelope id for a raw
+/// `app_type` attribution.
+///
+/// Only native Claude (`app_type == "claude"`) keeps bare `SESSION:{id}` so
+/// proxy rows converge with Claude Code session JSONL import. Every other
+/// attribution — including `/plugin/*` and `/agent/*` traffic whose conversion
+/// pipeline borrows `GatewayCliKey::Claude` — is scoped by app + provider so
+/// it cannot collide with a Claude Code session id.
+pub fn stable_usage_request_id_for_app_type(
+    app_type: &str,
+    provider_id: Option<&str>,
+    envelope_id: Option<&str>,
+    fallback: &str,
+) -> String {
+    let Some(envelope_id) = envelope_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return fallback.to_string();
+    };
+    if app_type == "claude" {
+        return format!("SESSION:{envelope_id}");
+    }
+    let provider = provider_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown");
+    format!("SESSION:{app_type}:{provider}:{envelope_id}")
+}
+
 /// Build a stable usage `request_id` from an upstream envelope id.
 ///
 /// Claude keeps bare `SESSION:{id}` so proxy rows converge with session JSONL import.
@@ -172,19 +199,7 @@ pub fn stable_usage_request_id(
     envelope_id: Option<&str>,
     fallback: &str,
 ) -> String {
-    let Some(envelope_id) = envelope_id.map(str::trim).filter(|value| !value.is_empty()) else {
-        return fallback.to_string();
-    };
-    match cli_key {
-        GatewayCliKey::Claude => format!("SESSION:{envelope_id}"),
-        other => {
-            let provider = provider_id
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("unknown");
-            format!("SESSION:{}:{provider}:{envelope_id}", other.as_str())
-        }
-    }
+    stable_usage_request_id_for_app_type(cli_key.as_str(), provider_id, envelope_id, fallback)
 }
 
 /// Canonical service tier an upstream confirmed in a protocol envelope.
@@ -2129,6 +2144,51 @@ data: [DONE]
         );
         assert_eq!(
             stable_usage_request_id(GatewayCliKey::Codex, Some("p1"), Some(""), "gw-fallback"),
+            "gw-fallback"
+        );
+    }
+
+    #[test]
+    fn stable_usage_request_id_for_app_type_namespaces_plugin_and_agent_rows() {
+        assert_eq!(
+            stable_usage_request_id_for_app_type(
+                "plugin",
+                Some("provider-a"),
+                Some("msg_123"),
+                "gw-fallback"
+            ),
+            "SESSION:plugin:provider-a:msg_123"
+        );
+        assert_eq!(
+            stable_usage_request_id_for_app_type(
+                "agent:my-cli",
+                Some("provider-a"),
+                Some("msg_123"),
+                "gw-fallback"
+            ),
+            "SESSION:agent:my-cli:provider-a:msg_123"
+        );
+        assert_eq!(
+            stable_usage_request_id_for_app_type(
+                "plugin",
+                None,
+                Some("resp_123"),
+                "gw-fallback"
+            ),
+            "SESSION:plugin:unknown:resp_123"
+        );
+        // Only native Claude keeps the bare spelling for session convergence.
+        assert_eq!(
+            stable_usage_request_id_for_app_type(
+                "claude",
+                Some("provider-a"),
+                Some("msg_123"),
+                "gw-fallback"
+            ),
+            "SESSION:msg_123"
+        );
+        assert_eq!(
+            stable_usage_request_id_for_app_type("plugin", Some("p1"), None, "gw-fallback"),
             "gw-fallback"
         );
     }

@@ -1176,6 +1176,10 @@ mod tests {
             gateway_usage_tool_filter("codex").unwrap(),
             GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Codex)
         );
+        assert_eq!(
+            gateway_usage_tool_filter("plugin").unwrap(),
+            GatewayUsageToolFilter::BuiltIn(GatewayUsageTool::Plugin)
+        );
         assert_eq!(gateway_usage_tool_filter("not-a-cli").unwrap_err().status, 400);
     }
 

@@ -149,6 +149,10 @@ pub enum GatewayUsageTool {
     /// Plugin CLI agents without a declared `gateway.usageGroup`. All
     /// `agent:<id>` rows are grouped here so statistics never drop them.
     Agent,
+    /// Non-takeover direct plugin API traffic (`/plugin/<provider_id>/*` and
+    /// the Magpie root `/v1/*` surface). This is a usage statistics dimension
+    /// only; it never names a takeover CLI.
+    Plugin,
 }
 
 impl GatewayUsageTool {
@@ -185,6 +189,7 @@ impl GatewayUsageTool {
             Self::QoderCli,
             Self::QoderCliCn,
             Self::Agent,
+            Self::Plugin,
         ]
     }
 
@@ -221,6 +226,7 @@ impl GatewayUsageTool {
             Self::QoderCli => "qodercli",
             Self::QoderCliCn => "qodercli_cn",
             Self::Agent => "agent",
+            Self::Plugin => "plugin",
         }
     }
 
@@ -239,6 +245,9 @@ impl GatewayUsageTool {
             Self::Workbuddy => GatewayCliKey::Workbuddy,
             Self::Codebuddy => GatewayCliKey::Codebuddy,
             Self::OpenCode => GatewayCliKey::OpenCode,
+            // Non-takeover direct plugin API traffic has no borrowed takeover
+            // CLI; its usage is attributed through `app_type_override` instead.
+            Self::Plugin => return None,
             _ => return None,
         })
     }
@@ -1756,9 +1765,10 @@ pub struct GatewayProjectStats {
 #[serde(rename_all = "snake_case")]
 pub struct GatewayRequestLogSummary {
     /// Row identity for usage storage. Built-in routes derive it from
-    /// `cli_key`; `/agent/<id>/` routes set `agent:<id>` so plugin usage keeps
-    /// its own `app_type` instead of being attributed to the protocol family
-    /// (`kimi` / `grok` / …) that served it.
+    /// `cli_key`; `/agent/<id>/` routes set `agent:<id>` (or a declared usage
+    /// group) and `/plugin/*` / Magpie root routes set `plugin` (or a valid
+    /// caller hint) so plugin usage keeps its own `app_type` instead of being
+    /// attributed to the protocol family (`kimi` / `grok` / …) that served it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_type_override: Option<String>,
     #[serde(default)]

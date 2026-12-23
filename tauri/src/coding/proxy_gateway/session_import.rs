@@ -1528,9 +1528,9 @@ fn default_session_roots(db: &SqliteDbState, cli_key: GatewayUsageTool) -> Vec<P
             roots.extend(desktop::official_session_roots());
             return roots;
         }
-        // Plugin agents record usage through the gateway proxy; there is no
-        // native transcript tree to import.
-        GatewayUsageTool::Agent => return roots,
+        // Plugin agents and direct plugin API traffic record usage through the
+        // gateway proxy; there is no native transcript tree to import.
+        GatewayUsageTool::Agent | GatewayUsageTool::Plugin => return roots,
         GatewayUsageTool::Mimocode => {
             roots.extend(mimocode_db_paths());
             return roots;
@@ -1695,6 +1695,7 @@ fn supports_native_file_scan(tool: GatewayUsageTool) -> bool {
             tool,
             GatewayUsageTool::Hermes
                 | GatewayUsageTool::Agent
+                | GatewayUsageTool::Plugin
                 | GatewayUsageTool::OpenCode
                 | GatewayUsageTool::OpenClaw
                 | GatewayUsageTool::Qwencode
@@ -2012,8 +2013,9 @@ fn session_file_accepted(cli_key: GatewayUsageTool, root: &Path, path: &Path) ->
         | GatewayUsageTool::Mimocode
         | GatewayUsageTool::QoderIde
         | GatewayUsageTool::QoderIdeCn => false,
-        // Agent usage comes from gateway proxy rows, not transcripts.
-        GatewayUsageTool::Agent => false,
+        // Agent and direct plugin API usage come from gateway proxy rows, not
+        // transcripts.
+        GatewayUsageTool::Agent | GatewayUsageTool::Plugin => false,
     }
 }
 

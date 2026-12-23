@@ -1222,6 +1222,8 @@ export type GatewayUsageTool =
   | 'qoder_ide_cn'
   | 'qodercli'
   | 'qodercli_cn'
+  /** Built-in usage tool for `/plugin/*` and Magpie root `/v1/*` direct requests. */
+  | 'plugin'
   /** Plugin CLI agents without a manifest `usageGroup` (`app_type = agent:<id>`). */
   | 'agent';
 
@@ -1248,7 +1250,7 @@ export const GATEWAY_USAGE_TOOLS: readonly GatewayUsageTool[] = [
   'pi', 'oh_my_pi', 'omo_native', 'dsh', 'hermes', 'openclaw', 'kimi_cli', 'zcode',
   'mimocode', 'prime_agent', 'devin', 'musecode', 'cmdcode', 'qwencode',
   'workbuddy', 'workbuddy_ai', 'codebuddy', 'minimax',
-  'qoder_ide', 'qoder_ide_cn', 'qodercli', 'qodercli_cn', 'agent',
+  'qoder_ide', 'qoder_ide_cn', 'qodercli', 'qodercli_cn', 'plugin', 'agent',
 ];
 
 export interface SessionUsageMetadata {

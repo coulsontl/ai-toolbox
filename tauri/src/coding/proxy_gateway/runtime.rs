@@ -75,7 +75,8 @@ use super::types::GatewayConnectivityTestRequest;
 use super::types::ProviderGatewayMeta;
 use super::types::{
     GatewayCliKey, GatewayLiveRequestPhase, GatewayRequestKind, GatewayRequestTransport,
-    GatewayStreamOutcome, ProxyGatewayHealthCheckResult, ProxyGatewaySettings, ProxyGatewayStatus,
+    GatewayStreamOutcome, GatewayUsageTool, ProxyGatewayHealthCheckResult, ProxyGatewaySettings,
+    ProxyGatewayStatus,
 };
 use crate::db::SqliteDbState;
 use chrono::Utc;
@@ -1790,7 +1791,7 @@ fn begin_live_request(
                     return None;
                 }
                 AgentRouteKind::Inference { .. } => (
-                    super::types::GatewayUsageTool::Agent,
+                    GatewayUsageTool::Agent,
                     "agent".to_string(),
                     format!("agent:{}", agent_route.agent_id),
                     agent_route.forwarded_path.clone(),
@@ -1799,36 +1800,44 @@ fn begin_live_request(
         } else if let Some(plugin_route) = self::routes::match_plugin_route(&request.path) {
             match plugin_route.kind {
                 PluginRouteKind::Probe | PluginRouteKind::Models { .. } => return None,
-                PluginRouteKind::Inference { cli_key, .. } => (
-                    cli_key.into(),
-                    "plugin".to_string(),
-                    cli_key.as_str().to_string(),
-                    plugin_route.forwarded_path.clone(),
-                ),
-                PluginRouteKind::NonChat { .. } => (
-                    GatewayCliKey::OpenCode.into(),
-                    "plugin".to_string(),
-                    GatewayCliKey::OpenCode.as_str().to_string(),
-                    plugin_route.forwarded_path.clone(),
-                ),
+                PluginRouteKind::Inference { .. } | PluginRouteKind::NonChat { .. } => {
+                    let app_type = self::observability::app_type_for_request(
+                        request,
+                        context.paths.as_ref(),
+                        context.plugin_manager.as_ref(),
+                    )
+                    .unwrap_or_else(|| GatewayUsageTool::Plugin.as_str().to_string());
+                    let cli_key = super::usage_stats::cli_key_from_app_type(&app_type)
+                        .unwrap_or(GatewayUsageTool::Plugin);
+                    (
+                        cli_key,
+                        "plugin".to_string(),
+                        app_type,
+                        plugin_route.forwarded_path.clone(),
+                    )
+                }
             }
         } else if let Some(magpie_route) = match_magpie_compat_route(&request.path) {
             match magpie_route.kind {
                 MagpieCompatRouteKind::Models
                 | MagpieCompatRouteKind::Quotas
                 | MagpieCompatRouteKind::Route => return None,
-                MagpieCompatRouteKind::Inference { cli_key, .. } => (
-                    cli_key.into(),
-                    "magpie".to_string(),
-                    cli_key.as_str().to_string(),
-                    magpie_route.forwarded_path.clone(),
-                ),
-                MagpieCompatRouteKind::NonChat { .. } => (
-                    GatewayCliKey::OpenCode.into(),
-                    "magpie".to_string(),
-                    GatewayCliKey::OpenCode.as_str().to_string(),
-                    magpie_route.forwarded_path.clone(),
-                ),
+                MagpieCompatRouteKind::Inference { .. } | MagpieCompatRouteKind::NonChat { .. } => {
+                    let app_type = self::observability::app_type_for_request(
+                        request,
+                        context.paths.as_ref(),
+                        context.plugin_manager.as_ref(),
+                    )
+                    .unwrap_or_else(|| GatewayUsageTool::Plugin.as_str().to_string());
+                    let cli_key = super::usage_stats::cli_key_from_app_type(&app_type)
+                        .unwrap_or(GatewayUsageTool::Plugin);
+                    (
+                        cli_key,
+                        "magpie".to_string(),
+                        app_type,
+                        magpie_route.forwarded_path.clone(),
+                    )
+                }
             }
         } else if let Some(route) = match_gateway_route(&request.path) {
             (
@@ -5410,6 +5419,60 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         )];
         assert_eq!(take_internal_peer_override(&mut disabled, true), None);
         assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn begin_live_request_attributes_plugin_and_magpie_routes_to_the_plugin_tool() {
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            metrics_enabled: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings.clone(), None, None);
+        for (path, route_name) in [
+            ("/plugin/demo-plugin/v1/responses", "plugin"),
+            ("/plugin/model-router/v1/chat/completions", "plugin"),
+            ("/plugin/demo/v1/messages", "plugin"),
+            ("/plugin/demo/v1/embeddings", "plugin"),
+            ("/v1/responses", "magpie"),
+            ("/v1/chat/completions", "magpie"),
+            ("/v1/messages", "magpie"),
+        ] {
+            let request = debug_request("POST", path, b"{}");
+            let guard = begin_live_request(&request, &context, &settings)
+                .unwrap_or_else(|| panic!("{path} must produce a live row"));
+            let live = context
+                .live_requests
+                .snapshot()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{path} live snapshot"));
+            assert_eq!(live.app_type, "plugin", "{path}");
+            assert_eq!(live.cli_key, Some(GatewayUsageTool::Plugin), "{path}");
+            assert_eq!(live.route_name, route_name, "{path}");
+            drop(guard);
+            assert!(context.live_requests.snapshot().is_empty());
+        }
+
+        // A valid caller header overrides the plugin bucket in the live row too.
+        let mut codex_request = debug_request("POST", "/plugin/demo/v1/messages", b"{}");
+        codex_request.headers = vec![("x-magpie-caller-agent".to_string(), "codex".to_string())];
+        let guard = begin_live_request(&codex_request, &context, &settings).expect("codex live row");
+        let live = context.live_requests.snapshot().into_iter().next().unwrap();
+        assert_eq!(live.app_type, "codex");
+        assert_eq!(live.cli_key, Some(GatewayUsageTool::Codex));
+        drop(guard);
+
+        let mut agent_request = debug_request("POST", "/v1/responses", b"{}");
+        agent_request.headers = vec![(
+            "x-magpie-caller-agent".to_string(),
+            "agent%3Amy-cli".to_string(),
+        )];
+        let guard = begin_live_request(&agent_request, &context, &settings).expect("agent live row");
+        let live = context.live_requests.snapshot().into_iter().next().unwrap();
+        assert_eq!(live.app_type, "agent:my-cli");
+        assert_eq!(live.cli_key, Some(GatewayUsageTool::Agent));
+        drop(guard);
     }
 }
 

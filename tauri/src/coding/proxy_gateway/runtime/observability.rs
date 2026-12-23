@@ -9,9 +9,11 @@ use crate::coding::proxy_gateway::transformer::AiProtocol;
 use crate::coding::proxy_gateway::types::{
     normalize_service_tier, service_tier_cost_multiplier, GatewayAuxiliaryMetadata, GatewayCliKey,
     GatewayRequestLogDetail, GatewayRequestLogSummary, GatewayRequestTransport,
-    GatewayStreamOutcome, GatewayUsageRecordedEvent, ProxyGatewaySettings,
+    GatewayStreamOutcome, GatewayUsageRecordedEvent, GatewayUsageTool, ProxyGatewaySettings,
 };
-use crate::coding::proxy_gateway::usage_parser::{stable_usage_request_id, TokenUsage};
+use crate::coding::proxy_gateway::usage_parser::{
+    stable_usage_request_id_for_app_type, TokenUsage,
+};
 use crate::coding::proxy_gateway::usage_stats::{self, RecordRequestSummaryOutcome};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -246,19 +248,25 @@ fn record_gateway_observability_inner(
         .filter(|trace_id| !trace_id.is_empty())
         .unwrap_or_else(|| process_local_trace_id(request));
     let upstream_response_body_snapshot = response.upstream_response_body_snapshot();
+    let app_type_override = app_type_for_request(
+        request,
+        context.paths.as_ref(),
+        context.plugin_manager.as_ref(),
+    );
+    let effective_app_type = app_type_override
+        .as_deref()
+        .or_else(|| response.cli_key.map(|cli_key| cli_key.as_str()));
     // Prefer upstream envelope id for stable usage keys (cc-switch c9ac6efd).
     // Fallback remains process-local so request-list/detail still have a unique id.
-    let trace_id = response
-        .cli_key
-        .map(|cli_key| {
-            stable_usage_request_id(
-                cli_key,
-                response.provider_id.as_deref(),
-                usage.envelope_id.as_deref(),
-                &fallback_trace_id,
-            )
-        })
-        .unwrap_or(fallback_trace_id);
+    let trace_id = match effective_app_type {
+        Some(app_type) => stable_usage_request_id_for_app_type(
+            app_type,
+            response.provider_id.as_deref(),
+            usage.envelope_id.as_deref(),
+            &fallback_trace_id,
+        ),
+        None => fallback_trace_id,
+    };
 
     let should_record_summary = settings.request_log_enabled || settings.metrics_enabled;
     if should_record_summary {
@@ -309,11 +317,7 @@ fn record_gateway_observability_inner(
             native_tools: detail_observations.native_tools.clone(),
             rewrites: detail_observations.rewrites.clone(),
             summary: GatewayRequestLogSummary {
-                app_type_override: agent_app_type_from_path(
-                    &request.path,
-                    context.paths.as_ref(),
-                    context.plugin_manager.as_ref(),
-                ),
+                app_type_override: app_type_override.clone(),
                 transport,
                 request_kind,
                 aux_task,
@@ -323,7 +327,10 @@ fn record_gateway_observability_inner(
                 data_source: None,
                 started_at,
                 ended_at,
-                cli_key: response.cli_key.map(Into::into),
+                cli_key: app_type_override
+                    .as_deref()
+                    .and_then(usage_stats::cli_key_from_app_type)
+                    .or_else(|| response.cli_key.map(Into::into)),
                 route_name: response.route_name.clone(),
                 method: request.method.clone(),
                 path: request_log::redact_request_path(&request.path),
@@ -750,6 +757,60 @@ fn agent_app_type_from_path(
         return Some(usage_group);
     }
     Some(format!("agent:{agent_id}"))
+}
+
+/// Resolve the usage `app_type` attribution for one request.
+///
+/// `/agent/<id>/...` keeps the agent manifest attribution. Every `/plugin/*`
+/// and Magpie root `/v1/*` route — including probes and model catalogs that
+/// reach observability (non-GET/HEAD 405s, plugin model lists) — serves direct
+/// plugin API traffic, so it follows `x-magpie-caller-agent` when it names a
+/// valid plugin agent or a known built-in usage tool other than the aggregate
+/// agent bucket, and otherwise falls back to the built-in `plugin` dimension.
+/// Native CLI routes return `None` so the caller keeps its `route.cli_key`
+/// attribution.
+pub(super) fn app_type_for_request(
+    request: &DebugHttpRequest,
+    paths: Option<&crate::coding::proxy_gateway::paths::ProxyGatewayPaths>,
+    plugin_manager: Option<&crate::plugins::PluginManagerState>,
+) -> Option<String> {
+    if let Some(app_type) = agent_app_type_from_path(&request.path, paths, plugin_manager) {
+        return Some(app_type);
+    }
+    if super::routes::match_plugin_route(&request.path).is_some()
+        || super::routes::match_magpie_compat_route(&request.path).is_some()
+    {
+        return Some(plugin_caller_app_type(request));
+    }
+    None
+}
+
+/// The caller hint for `/plugin/*` and Magpie root traffic.
+///
+/// Only a valid dynamic `agent:<id>` or a known built-in usage tool other than
+/// `GatewayUsageTool::Agent` is accepted (built-in names match
+/// case-insensitively and normalize to `as_str()`); every missing, malformed or
+/// unknown value falls back to the built-in `plugin` bucket so no unreadable
+/// `app_type` can ever reach the database.
+fn plugin_caller_app_type(request: &DebugHttpRequest) -> String {
+    let fallback = GatewayUsageTool::Plugin.as_str();
+    let Some(raw) = header_value(&request.headers, "x-magpie-caller-agent") else {
+        return fallback.to_string();
+    };
+    let decoded = super::upstream::percent_decode(raw.trim());
+    let value = decoded.trim();
+    if let Some(agent_id) = value.strip_prefix("agent:") {
+        if crate::plugins::agent_rt::is_valid_agent_id(agent_id) {
+            return value.to_string();
+        }
+    }
+    let normalized = value.to_ascii_lowercase();
+    if let Some(tool) = usage_stats::cli_key_from_app_type(&normalized) {
+        if tool != GatewayUsageTool::Agent {
+            return tool.as_str().to_string();
+        }
+    }
+    fallback.to_string()
 }
 
 fn emit_usage_recorded_event(context: &GatewayRuntimeContext, summary: &GatewayRequestLogSummary) {
@@ -1889,6 +1950,242 @@ mod tests {
         assert!(!should_skip_observability("POST", "/v1/models"));
         assert!(!should_skip_observability("POST", "/v1/chat/completions"));
         assert!(!should_skip_observability("GET", "/v1/chat/completions"));
+    }
+
+    fn request_with_path(id: u64, path: &str) -> DebugHttpRequest {
+        DebugHttpRequest {
+            id,
+            method: "POST".to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn plugin_and_magpie_routes_are_attributed_to_the_plugin_usage_tool() {
+        for path in [
+            "/plugin/demo-plugin/v1/responses",
+            "/plugin/model-router/v1/chat/completions",
+            "/plugin/demo/v1/messages",
+            "/plugin/demo/v1/embeddings",
+            "/plugin/demo/v1/models",
+            "/plugin/demo/v1beta/models",
+            "/plugin/demo/v1",
+            "/plugin/demo/v1beta",
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/embeddings",
+            "/v1/models",
+            "/v1/magpie/quotas",
+            "/v1/magpie/route",
+        ] {
+            let request = request_with_path(1, path);
+            let app_type = app_type_for_request(&request, None, None);
+            assert_eq!(app_type.as_deref(), Some("plugin"), "{path}");
+            assert_eq!(
+                app_type
+                    .as_deref()
+                    .and_then(usage_stats::cli_key_from_app_type),
+                Some(GatewayUsageTool::Plugin),
+                "{path}"
+            );
+        }
+        // Native CLI routes keep their existing route-key attribution.
+        for path in [
+            "/anthropic/v1/messages",
+            "/openai/v1/responses",
+            "/kimi/v1/chat/completions",
+        ] {
+            assert_eq!(
+                app_type_for_request(&request_with_path(1, path), None, None),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_agent_header_overrides_plugin_attribution() {
+        for (header, expected) in [
+            ("codex", "codex"),
+            ("  codex  ", "codex"),
+            ("Codex", "codex"),
+            ("agent:my-cli", "agent:my-cli"),
+            ("agent%3Amy-cli", "agent:my-cli"),
+            ("agent:../bad", "plugin"),
+            ("agent%3A..%2Fbad", "plugin"),
+            ("agent:", "plugin"),
+            ("agent", "plugin"),
+            ("AGENT:my-cli", "plugin"),
+            ("unknown-tool", "plugin"),
+            ("", "plugin"),
+        ] {
+            let mut request = request_with_path(1, "/plugin/demo/v1/messages");
+            request.headers = vec![("X-Magpie-Caller-Agent".to_string(), header.to_string())];
+            assert_eq!(
+                app_type_for_request(&request, None, None).as_deref(),
+                Some(expected),
+                "header {header:?}"
+            );
+        }
+        let request = request_with_path(1, "/v1/responses");
+        assert_eq!(
+            app_type_for_request(&request, None, None).as_deref(),
+            Some("plugin")
+        );
+    }
+
+    #[test]
+    fn plugin_requests_record_the_plugin_app_type_and_namespaced_trace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            metrics_enabled: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths.clone()));
+        let started_at = Utc::now();
+
+        let request = request_with_path(1, "/plugin/demo/v1/messages");
+        let mut response = response_with_upstream_body(json!({"ok": true}));
+        response.provider_id = Some("provider-plugin-messages".to_string());
+        response.token_usage.envelope_id = Some("msg_1".to_string());
+        record_gateway_observability(
+            &request,
+            &response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(20),
+        );
+
+        let logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
+        assert_eq!(logs.total, 1);
+        assert_eq!(logs.data[0].app_type.as_deref(), Some("plugin"));
+        assert_eq!(logs.data[0].cli_key, GatewayUsageTool::Plugin);
+        assert_eq!(
+            logs.data[0].trace_id,
+            "SESSION:plugin:provider-plugin-messages:msg_1"
+        );
+        let detail = detail_for_provider(&db, &paths, "provider-plugin-messages");
+        assert_eq!(detail.summary.app_type_override.as_deref(), Some("plugin"));
+        assert_eq!(detail.summary.cli_key, Some(GatewayUsageTool::Plugin));
+        assert_eq!(detail.summary.trace_id, logs.data[0].trace_id);
+
+        // Native Claude keeps the bare envelope id so session rows converge.
+        let native_request = request_with_path(2, "/anthropic/v1/messages");
+        let mut native_response = response_with_upstream_body(json!({"ok": true}));
+        native_response.provider_id = Some("provider-native-claude".to_string());
+        native_response.token_usage.envelope_id = Some("msg_native".to_string());
+        record_gateway_observability(
+            &native_request,
+            &native_response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(20),
+        );
+        let native_logs = usage_stats::request_logs(
+            &db,
+            &GatewayRequestLogFilters::default(),
+            0,
+            10,
+            true,
+        )
+        .unwrap();
+        let native = native_logs
+            .data
+            .iter()
+            .find(|item| item.provider_id == "provider-native-claude")
+            .expect("native request row");
+        assert_eq!(native.trace_id, "SESSION:msg_native");
+        assert_eq!(native.cli_key, GatewayUsageTool::Claude);
+
+        // A valid caller hint overrides both the attribution and trace namespace.
+        let mut caller_request = request_with_path(3, "/plugin/demo/v1/messages");
+        caller_request.headers =
+            vec![("x-magpie-caller-agent".to_string(), "codex".to_string())];
+        let mut caller_response = response_with_upstream_body(json!({"ok": true}));
+        caller_response.provider_id = Some("provider-caller".to_string());
+        caller_response.token_usage.envelope_id = Some("resp_caller".to_string());
+        record_gateway_observability(
+            &caller_request,
+            &caller_response,
+            &context,
+            started_at,
+            started_at + chrono::Duration::milliseconds(20),
+        );
+        let caller_logs = usage_stats::request_logs(
+            &db,
+            &GatewayRequestLogFilters::default(),
+            0,
+            10,
+            true,
+        )
+        .unwrap();
+        let caller = caller_logs
+            .data
+            .iter()
+            .find(|item| item.provider_id == "provider-caller")
+            .expect("caller request row");
+        assert_eq!(caller.app_type.as_deref(), Some("codex"));
+        assert_eq!(caller.cli_key, GatewayUsageTool::Codex);
+        assert_eq!(caller.trace_id, "SESSION:codex:provider-caller:resp_caller");
+    }
+
+    #[test]
+    fn plugin_model_catalog_requests_record_plugin_instead_of_opencode() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProxyGatewayPaths::new(dir.path());
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let settings = ProxyGatewaySettings {
+            request_log_enabled: true,
+            metrics_enabled: true,
+            ..Default::default()
+        };
+        let context = GatewayRuntimeContext::new(settings, Some(db.clone()), Some(paths.clone()));
+        let started_at = Utc::now();
+
+        for (id, path) in [
+            (1_u64, "/plugin/demo-plugin/v1/models"),
+            (2_u64, "/plugin/demo-plugin/v1beta/models"),
+        ] {
+            let mut request = request_with_path(id, path);
+            request.method = "GET".to_string();
+            let mut response = response_with_upstream_body(json!({"ok": false}));
+            // The plugin pipeline borrows OpenCode for probes and catalogs;
+            // the persisted attribution must never inherit that key.
+            response.cli_key = Some(GatewayCliKey::OpenCode);
+            response.provider_id = Some("provider-catalog".to_string());
+            record_gateway_observability(
+                &request,
+                &response,
+                &context,
+                started_at,
+                started_at + chrono::Duration::milliseconds(10),
+            );
+        }
+
+        let logs =
+            usage_stats::request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+                .unwrap();
+        assert_eq!(logs.total, 2);
+        for entry in &logs.data {
+            let path = entry.path.as_deref().unwrap_or("");
+            assert_eq!(entry.app_type.as_deref(), Some("plugin"), "{path}");
+            assert_eq!(entry.cli_key, GatewayUsageTool::Plugin, "{path}");
+        }
+        for entry in &logs.data {
+            let detail = request_log::get_request_log_detail(&paths, &entry.trace_id)
+                .unwrap()
+                .expect("JSONL detail");
+            assert_eq!(detail.summary.app_type_override.as_deref(), Some("plugin"));
+            assert_eq!(detail.summary.cli_key, Some(GatewayUsageTool::Plugin));
+        }
     }
 
     fn detail_for_provider(

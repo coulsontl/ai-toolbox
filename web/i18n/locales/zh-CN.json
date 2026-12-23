@@ -1450,6 +1450,7 @@
         "qoder_ide_cn": "Qoder CN",
         "qodercli": "Qoder CLI",
         "qodercli_cn": "Qoder CN CLI",
+        "plugin": "插件 API",
         "agent": "Agent",
         "workbuddy_desktop": "WorkBuddy",
         "codebuddy_cli": "CodeBuddy"
