@@ -9,6 +9,7 @@
 
 - 环境变量与默认值：`src/config.rs`（`ServerConfig::from_lookup` 是纯解析入口，所有默认值和校验都在这里；改变量名/默认值必须同步 `docker-compose.yml`、`.env.example`、`docs/docker-deployment.md` 与 `src/tests.rs`）。
 - 启动顺序、监听器、关闭预算：`src/bootstrap.rs`。
+- 启动时会除 `coding::auth_refresh::start`、插件任务/签到调度器外，一并调用 `coding::resource_refresh::start`，与桌面端共享 12 小时远端资源后台自动刷新（启动后延迟 60 秒首次检查；5 分钟内新鲜缓存与 6 小时内 `models.dev` 缓存跳过；刷新结果通过宿主事件广播）。
 - 面板管理员与会话：SQLite `settings` 行的 `panel_admin` / `panel_refresh_tokens`；环境变量只在库中**没有** `panel_admin` 记录时首次播种，之后数据库是唯一事实源。
 - 客户端 IP 与 HTTPS 判定：`src/trusted_proxies.rs`；未配置 `AI_TOOLBOX_TRUSTED_PROXIES` 时完全不信任 `X-Forwarded-*`，直接对端 TCP 地址即客户端 IP。
 - 单端口路由分流：`src/http.rs::fallback_handler` 把 `gateway_proxy::is_gateway_path` 命中的路径转发给内部回环网关，`/health`、`/api/*`、`/_rpc/*`、`/_plugin/*` 永远不进入网关代理；`is_gateway_path` 目前包含 `/v1`、`/plugin`、`/anthropic`、`/openai`、`/grok`、`/kimi`、`/gemini`、`/antigravity`、`/claude-desktop`、`/workbuddy`、`/codebuddy`、`/jina`、`/typesafe`、`/doubao`、`/v1beta`、`/mcp/`、`/agent`、`/chat/completions`、`/responses`、`/messages`、`/api/hello`（前缀按路径段边界匹配，避免 `/jinafoo` 之类误命中）。**非对话接口以 `/plugin/model-router/...` 与 `/plugin/<channel_id>/...` 为主入口**；根路径 `/v1/*` 是 Magpie `<provider>/<model>` 兼容面（含 `POST /v1/videos` 与 `GET/DELETE /v1/videos/{id}`）；`/jina`、`/typesafe`、`/doubao`、`/v1beta` 前缀供单端口反代把这类网关路径直通给内部网关路由使用（实际非对话端点挂在 `/plugin/<id>/...` 下，如 `/plugin/<id>/jina/...`、`/plugin/<id>/doubao/...`）。

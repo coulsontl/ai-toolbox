@@ -54,6 +54,7 @@ pub mod preset_models;
 pub(crate) mod provider_order;
 pub mod proxy_gateway;
 pub mod reapply_applied_runtime;
+pub mod resource_refresh;
 pub mod runtime_location;
 pub mod session_manager;
 pub mod skills;

@@ -1,13 +1,19 @@
 /// <reference types="node" />
 
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   CUSTOM_CHANNEL_CHAT_PROTOCOLS,
   CUSTOM_CHANNEL_PROTOCOLS,
 } from '../../../../../features/coding/plugins/utils/customChannelHelpers.ts';
-import { NON_CHAT_PRESET_MODELS } from '../../../../../features/coding/plugins/utils/nonChatPresetModels.ts';
+import {
+  findCuratedNonChatPresetById,
+  NON_CHAT_PRESET_MODELS,
+  resetNonChatPresetModelsToDefaults,
+  updateNonChatPresetModels,
+} from '../../../../../features/coding/plugins/utils/nonChatPresetModels.ts';
 
 const ALLOWED_INPUT_MODALITIES = new Set(['text', 'image', 'audio', 'video', 'pdf']);
 const ALLOWED_OUTPUT_MODALITIES = new Set(['text', 'image', 'audio', 'video']);
@@ -174,4 +180,85 @@ test('NON_CHAT_PRESET_MODELS annotates vendor protocol capabilities', () => {
     'openai-audio-transcriptions',
     'openai-audio-translations',
   ]);
+});
+
+after(() => {
+  resetNonChatPresetModelsToDefaults();
+});
+
+test('resource non_chat_preset_models.json exactly matches built-in defaults', () => {
+  const resourceJson = readFileSync(
+    new URL('../../../../../../tauri/resources/non_chat_preset_models.json', import.meta.url),
+    'utf8',
+  );
+  const resource = JSON.parse(resourceJson) as unknown;
+  assert.deepEqual(resource, NON_CHAT_PRESET_MODELS);
+});
+
+test('updateNonChatPresetModels hot-updates live presets, sanitizes entries and keeps state on invalid payloads', () => {
+  const liveReference = NON_CHAT_PRESET_MODELS;
+  const payload = [
+    {
+      id: 'Remote-Embedding',
+      name: 'Remote Embedding',
+      developer: 'openai',
+      modelType: 'embedding',
+      protocols: ['openai-embeddings'],
+      modalities: { input: ['text'], output: ['text'] },
+      contextLimit: 8192,
+      temperature: false,
+      futureField: { supported: true },
+    },
+    {
+      id: 'remote-embedding',
+      name: 'Duplicate Should Be Skipped',
+      developer: 'google',
+      modelType: 'embedding',
+      protocols: ['openai-embeddings'],
+      modalities: { input: ['text'], output: ['text'] },
+    },
+    {
+      id: 'remote-video',
+      name: 'Remote Video',
+      developer: 'google',
+      modelType: 'video',
+      protocols: ['openai-video'],
+      modalities: { input: ['text', 'image'], output: ['video'] },
+      compatibleModelTypes: ['decisions'],
+    },
+    { id: 'missing-required-fields' },
+    'not-an-object',
+  ];
+
+  assert.equal(updateNonChatPresetModels(payload), true);
+  assert.equal(NON_CHAT_PRESET_MODELS, liveReference, 'live array reference must stay stable');
+  assert.deepEqual(
+    NON_CHAT_PRESET_MODELS.map((preset) => preset.id),
+    ['Remote-Embedding', 'remote-video'],
+  );
+  assert.equal(
+    (NON_CHAT_PRESET_MODELS[0] as unknown as Record<string, unknown>).futureField,
+    undefined,
+  );
+  assert.equal(findCuratedNonChatPresetById('  REMOTE-EMBEDDING ')?.contextLimit, 8192);
+  assert.equal(findCuratedNonChatPresetById('remote-embedding')?.id, 'Remote-Embedding');
+  assert.equal(findCuratedNonChatPresetById('REMOTE-EMBEDDING')?.temperature, false);
+  assert.equal(findCuratedNonChatPresetById('remote-video')?.modelType, 'video');
+  assert.deepEqual(findCuratedNonChatPresetById('remote-video')?.compatibleModelTypes, [
+    'decisions',
+  ]);
+  assert.equal(findCuratedNonChatPresetById('dall-e-3'), undefined);
+
+  const idsBeforeInvalidUpdate = NON_CHAT_PRESET_MODELS.map((preset) => preset.id);
+  assert.equal(updateNonChatPresetModels([]), false);
+  assert.equal(updateNonChatPresetModels(null), false);
+  assert.equal(updateNonChatPresetModels({}), false);
+  assert.equal(updateNonChatPresetModels([{ id: 'only-id' }]), false);
+  assert.deepEqual(NON_CHAT_PRESET_MODELS.map((preset) => preset.id), idsBeforeInvalidUpdate);
+  assert.equal(findCuratedNonChatPresetById('remote-video')?.name, 'Remote Video');
+
+  resetNonChatPresetModelsToDefaults();
+  assert.equal(findCuratedNonChatPresetById('remote-video'), undefined);
+  assert.ok(findCuratedNonChatPresetById('dall-e-3'));
+  assert.equal(NON_CHAT_PRESET_MODELS.length, 151);
 });

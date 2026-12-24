@@ -224,6 +224,7 @@ pub async fn run(config: ServerConfig) -> Result<(), String> {
 
     // Background schedulers shared with desktop.
     coding::auth_refresh::start(app.clone());
+    coding::resource_refresh::start(app.clone());
     plugin_manager
         .tasks()
         .start(app.clone(), plugin_manager.clone());

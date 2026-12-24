@@ -8,12 +8,21 @@ import { getVersion } from '@tauri-apps/api/app';
 import { openUrl as openUrlExternal } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
 import { getCachedRuntimeCapabilities, isWebRuntime } from '@/platform/runtimeCapabilities';
-import { PRESET_MODELS_REMOTE_URL, updatePresetModels, updateModelsDevCatalog } from '@/constants/presetModels';
+import {
+  notifyPresetModelsUpdated,
+  PRESET_MODELS_REMOTE_URL,
+  updatePresetModels,
+  updateModelsDevCatalog,
+} from '@/constants/presetModels';
 import type {
   ModelsDevCatalogPayload,
   ModelsDevCatalogStatus,
   PresetModel,
 } from '@/constants/presetModels';
+import {
+  NON_CHAT_PRESET_MODELS_REMOTE_URL,
+  updateNonChatPresetModels,
+} from '@/features/coding/plugins/utils/nonChatPresetModels';
 import {
   markGatewayProviderProfilesInitialized,
   GATEWAY_PROVIDER_PROFILES_REMOTE_URL,
@@ -222,6 +231,42 @@ export const fetchRemotePresetModels = async (): Promise<void> => {
 };
 
 /**
+ * Load non-chat preset models from local cache (or bundled defaults).
+ * Returns true if the live preset list was applied.
+ */
+export const loadCachedNonChatPresetModels = async (): Promise<boolean> => {
+  try {
+    const json = await invoke<unknown>('load_cached_non_chat_preset_models');
+    if (updateNonChatPresetModels(json)) {
+      notifyPresetModelsUpdated();
+      console.log('[NonChatPresetModels] Loaded from local cache');
+      return true;
+    }
+  } catch (err) {
+    console.warn('[NonChatPresetModels] Failed to load local cache:', err);
+  }
+  return false;
+};
+
+/**
+ * Fetch non-chat preset models from the remote repository, cache them and
+ * hot-update the live preset list. Falls back silently on errors.
+ */
+export const fetchRemoteNonChatPresetModels = async (): Promise<void> => {
+  try {
+    const json = await invoke<unknown>('fetch_remote_non_chat_preset_models', {
+      url: NON_CHAT_PRESET_MODELS_REMOTE_URL,
+    });
+    if (updateNonChatPresetModels(json)) {
+      notifyPresetModelsUpdated();
+      console.log('[NonChatPresetModels] Updated from remote');
+    }
+  } catch (err) {
+    console.warn('[NonChatPresetModels] Failed to fetch remote, using bundled defaults:', err);
+  }
+};
+
+/**
  * Load the models.dev catalog from local cache (or bundled defaults).
  * Returns the applied payload, or `null` when the backend call fails.
  */
@@ -266,6 +311,9 @@ export const refreshModelsDevCatalog = async (): Promise<ModelsDevCatalogPayload
 export const refreshAllModelCatalogs = async (): Promise<ModelsDevCatalogPayload> => {
   void fetchRemotePresetModels().catch((err) => {
     console.warn('[PresetModels] Failed to refresh curated presets in background:', err);
+  });
+  void fetchRemoteNonChatPresetModels().catch((err) => {
+    console.warn('[NonChatPresetModels] Failed to refresh non-chat presets in background:', err);
   });
   return await refreshModelsDevCatalog();
 };

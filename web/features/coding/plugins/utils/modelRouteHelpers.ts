@@ -9,7 +9,11 @@
 import type { TFunction } from 'i18next';
 import { applyPublicUrl } from '../../../../utils/publicUrl';
 import type { CatalogPresetModel, PresetModel } from '@/constants/presetModels';
-import { NON_CHAT_PRESET_MODELS, type NonChatPresetModel } from './nonChatPresetModels';
+import {
+  findCuratedNonChatPresetById,
+  NON_CHAT_PRESET_MODELS,
+  type NonChatPresetModel,
+} from './nonChatPresetModels';
 import type {
   ModelPricing,
   ModelRouteCondition,
@@ -1608,10 +1612,6 @@ const CATALOG_PROVIDER_DEVELOPER: Readonly<Record<string, ModelRouteDeveloper>> 
   bfl: 'bfl',
 };
 
-const NON_CHAT_PRESETS_BY_ID: ReadonlyMap<string, NonChatPresetModel> = new Map(
-  NON_CHAT_PRESET_MODELS.map((preset) => [preset.id.trim().toLowerCase(), preset]),
-);
-
 /** Developer a preset belongs to; ID inference wins over the npm hint. */
 export function inferPresetModelDeveloper(preset: PresetModel, npm?: string): ModelRouteDeveloper {
   const family = inferModelFamily(preset.id);
@@ -1783,7 +1783,7 @@ function collectModelRoutePresetCandidates(
   for (const [npm, presets] of Object.entries(presetModelsByNpm)) {
     for (const preset of presets ?? []) {
       const key = preset.id.trim().toLowerCase();
-      const nonChatOverride = NON_CHAT_PRESETS_BY_ID.get(key);
+      const nonChatOverride = findCuratedNonChatPresetById(key);
       if (nonChatOverride) {
         // Curated non-chat metadata fully owns shared IDs; never leak L1 chat
         // capabilities such as reasoning/tool_call/attachment/variants.
@@ -1872,7 +1872,7 @@ export function findModelRoutePresetById(
   if (!key) {
     return undefined;
   }
-  const nonChat = NON_CHAT_PRESETS_BY_ID.get(key);
+  const nonChat = findCuratedNonChatPresetById(key);
   if (nonChat) {
     return nonChat;
   }

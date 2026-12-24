@@ -10,6 +10,10 @@ use std::sync::{OnceLock, RwLock};
 const CACHE_FILE_NAME: &str = "gateway_provider_profiles.json";
 const DEFAULT_GATEWAY_PROVIDER_PROFILES_JSON: &str =
     include_str!("../../../resources/gateway_provider_profiles.json");
+pub const GATEWAY_PROVIDER_PROFILES_REMOTE_URL: &str =
+    "https://raw.githubusercontent.com/coulsontl/ai-toolbox/main/tauri/resources/gateway_provider_profiles.json";
+pub const GATEWAY_PROVIDER_PROFILES_MIRROR_URL: &str =
+    "https://cdn.jsdelivr.net/gh/coulsontl/ai-toolbox@main/tauri/resources/gateway_provider_profiles.json";
 const SUPPORTED_PROFILE_TOOLS: [&str; 4] = ["claude", "codex", "grok", "gemini"];
 struct CompatRuleRegistration {
     name: &'static str,
@@ -594,14 +598,12 @@ pub(crate) fn load_gateway_provider_profiles_for_runtime() -> Option<Value> {
         .or_else(|| load_cached_gateway_provider_profiles().ok().flatten())
 }
 
-#[ai_toolbox_rpc_macros::command]
-pub async fn fetch_remote_gateway_provider_profiles(
-    state: crate::host::State<'_, SqliteDbState>,
-    url: String,
+async fn fetch_gateway_provider_profiles_json(
+    client: &reqwest::Client,
+    url: &str,
 ) -> Result<Value, String> {
-    let client = http_client::client_with_timeout(&state, 30).await?;
     let response = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .map_err(|error| format!("Failed to fetch remote provider profiles: {error}"))?;
@@ -613,7 +615,7 @@ pub async fn fetch_remote_gateway_provider_profiles(
         ));
     }
 
-    let mut json: Value = response
+    let json: Value = response
         .json()
         .await
         .map_err(|error| format!("Failed to parse remote provider profiles JSON: {error}"))?;
@@ -621,6 +623,37 @@ pub async fn fetch_remote_gateway_provider_profiles(
     if !is_valid_gateway_provider_profiles(&json) {
         return Err("Remote provider profiles JSON is invalid".to_string());
     }
+
+    Ok(json)
+}
+
+async fn refresh_remote_gateway_provider_profiles_with_cache_status(
+    db: &SqliteDbState,
+    url: &str,
+) -> Result<(Value, bool), String> {
+    let client = http_client::client_with_timeout(db, 30).await?;
+    let requested_url = url.trim();
+    let mut json = match fetch_gateway_provider_profiles_json(&client, requested_url).await {
+        Ok(json) => json,
+        Err(primary_error) => {
+            if requested_url != GATEWAY_PROVIDER_PROFILES_REMOTE_URL {
+                return Err(primary_error);
+            }
+            log::warn!(
+                "[GatewayProviderProfiles] Failed to fetch from {}: {}; falling back to jsDelivr mirror",
+                requested_url,
+                primary_error
+            );
+            fetch_gateway_provider_profiles_json(&client, GATEWAY_PROVIDER_PROFILES_MIRROR_URL)
+                .await
+                .map_err(|mirror_error| {
+                    format!(
+                        "{}; fallback mirror failed: {}",
+                        primary_error, mirror_error
+                    )
+                })?
+        }
+    };
 
     if let Some(previous) = load_gateway_provider_profiles_for_runtime() {
         validate_gateway_provider_profile_compatibility(&previous, &json).map_err(|error| {
@@ -637,13 +670,53 @@ pub async fn fetch_remote_gateway_provider_profiles(
 
     set_active_gateway_provider_profiles(json.clone());
 
-    if let Err(error) = write_cache_file(&json) {
-        log::warn!("[GatewayProviderProfiles] Failed to write cache: {error}");
-    } else {
-        log::info!("[GatewayProviderProfiles] Cache updated from remote");
-    }
+    let cache_written = match write_cache_file(&json) {
+        Ok(()) => {
+            log::info!("[GatewayProviderProfiles] Cache updated from remote");
+            true
+        }
+        Err(error) => {
+            log::warn!("[GatewayProviderProfiles] Failed to write cache: {error}");
+            false
+        }
+    };
 
-    Ok(json)
+    Ok((json, cache_written))
+}
+
+/// Fetch gateway provider profiles from a remote URL, validate compatibility,
+/// merge bundled endpoint defaults, activate and persist the catalog.
+///
+/// Falls back to the jsDelivr mirror when the primary GitHub raw URL fails.
+pub async fn refresh_remote_gateway_provider_profiles(
+    db: &SqliteDbState,
+    url: &str,
+) -> Result<Value, String> {
+    refresh_remote_gateway_provider_profiles_with_cache_status(db, url)
+        .await
+        .map(|(json, _)| json)
+}
+
+/// Refresh gateway provider profiles from the canonical GitHub raw URL (with mirror fallback).
+///
+/// Returns `Ok(true)` only when the refreshed catalog was also persisted to disk.
+pub async fn refresh_remote_gateway_provider_profiles_from_default(
+    db: &SqliteDbState,
+) -> Result<bool, String> {
+    refresh_remote_gateway_provider_profiles_with_cache_status(
+        db,
+        GATEWAY_PROVIDER_PROFILES_REMOTE_URL,
+    )
+    .await
+    .map(|(_, cache_written)| cache_written)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn fetch_remote_gateway_provider_profiles(
+    state: crate::host::State<'_, SqliteDbState>,
+    url: String,
+) -> Result<Value, String> {
+    refresh_remote_gateway_provider_profiles(&state, &url).await
 }
 
 #[cfg(test)]

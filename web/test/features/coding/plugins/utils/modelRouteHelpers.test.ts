@@ -77,7 +77,11 @@ import {
   validateModelRouteTargetWhen,
   type ModelRouteChannelAvailability,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
-import { NON_CHAT_PRESET_MODELS } from '../../../../../features/coding/plugins/utils/nonChatPresetModels.ts';
+import {
+  NON_CHAT_PRESET_MODELS,
+  resetNonChatPresetModelsToDefaults,
+  updateNonChatPresetModels,
+} from '../../../../../features/coding/plugins/utils/nonChatPresetModels.ts';
 
 test('inferModelFamily classifies mainstream model IDs by vendor', () => {
   assert.equal(inferModelFamily('claude-sonnet-4-6'), 'anthropic');
@@ -2964,4 +2968,48 @@ test('resolveModelRouteTargetModelIdFromInput maps aliases back to model ids', (
     'hand-typed-custom-id',
   );
   assert.equal(resolveModelRouteTargetModelIdFromInput('', models), '');
+});
+
+test('collectModelRoutePresets and findModelRoutePresetById reflect hot-updated non-chat presets', () => {
+  const remotePreset = {
+    id: 'remote-realtime-video',
+    name: 'Remote Realtime Video',
+    developer: 'openai',
+    modelType: 'video',
+    protocols: ['openai-video'],
+    modalities: { input: ['text'], output: ['video'] },
+    contextLimit: 8192,
+    outputLimit: 2048,
+  };
+  try {
+    assert.equal(updateNonChatPresetModels([remotePreset]), true);
+
+    const collected = collectModelRoutePresets(
+      { '@ai-sdk/openai': [presetFixture({ id: 'gpt-chat-test', name: 'GPT Chat Test' })] },
+      { developer: 'openai', modelType: 'video' },
+    );
+    assert.deepEqual(
+      collected.map((preset) => preset.id),
+      ['remote-realtime-video'],
+    );
+    assert.equal(
+      (collected[0] as { contextLimit?: number | null } | undefined)?.contextLimit,
+      8192,
+    );
+
+    const found = findModelRoutePresetById(' REMOTE-REALTIME-VIDEO ', {
+      '@ai-sdk/openai': [presetFixture({ id: 'gpt-chat-test' })],
+    });
+    assert.equal(found?.id, 'remote-realtime-video');
+    assert.equal(found?.modelType, 'video');
+    assert.equal(found?.developer, 'openai');
+    const foundFields = found ? presetModelToRouteFields(found) : null;
+    assert.equal(foundFields?.modelType, 'video');
+    assert.equal(foundFields?.displayName, 'Remote Realtime Video');
+  } finally {
+    resetNonChatPresetModelsToDefaults();
+  }
+
+  assert.equal(findModelRoutePresetById('remote-realtime-video', {}), undefined);
+  assert.ok(findModelRoutePresetById('dall-e-3', {}));
 });

@@ -8,18 +8,20 @@
 ## Source of Truth
 
 - `preset_models.json` 是预设模型默认数据（L1 curated）的源码来源。`tauri/src/coding/preset_models.rs` 通过 `include_str!` 在编译期嵌入它；应用启动后前端先读 app data 里的缓存，再回退到这里的 bundled defaults，随后后台拉远端最新版本更新内存和缓存。后端运行期索引同样按「合法 app data 缓存优先，否则 bundled defaults」加载，并保留文件分组与数组顺序。
+- `non_chat_preset_models.json` 是非 Chat 模型预设（模型路由 + 自定义渠道预设表，顶层 JSON 数组）的唯一源码来源。`tauri/src/coding/preset_models.rs` 通过 `include_str!` 在编译期嵌入它；运行时 app data 里的同名文件是远端刷新缓存，后端 `load_cached_non_chat_preset_models` 优先返回合法缓存否则回退 bundled defaults，`fetch_remote_non_chat_preset_models` 从 GitHub raw 主源（失败自动回退 jsDelivr 镜像）拉取、校验后原子写入缓存；前端启动加载缓存并后台热更新 `NON_CHAT_PRESET_MODELS` 与动态索引。解析结构严禁 `deny_unknown_fields`（必须容忍未来新字段）。条目顺序即前端预设选择和展示顺序，不要按字母重排。
 - `models.dev.json` 是 L2 models.dev catalog 的 bundled 默认数据来源（与 Kimi provider catalog add 同源）。`tauri/src/coding/open_code/free_models.rs` 通过 `include_str!` 在编译期嵌入它；运行时 app data 里的 `models.dev.json` 是唯一的磁盘缓存（写入有效 `providers` 对象与 `updated_at`），不是本仓编辑入口。`load_effective_models_dev_catalog()` 优先返回合法缓存（`source="cache"`），否则回退 bundled（`source="bundled"`, `updated_at=None`）；`refresh_models_dev_catalog` / `fetch_and_update_all_providers` 写缓存成功后会同时失效 `preset_models` 运行时索引与 Kimi catalog index，下一次查询即读取新数据，不要另建第二份 models.dev 缓存文件。
 - `model_pricing_v2.json` 是 Gateway 官方模型定价默认数据的唯一源码来源（单一 JSON 数组：每项基础价与可选 `context_tiers` 分档；无分档模型省略 `context_tiers` 键）。`tauri/src/db/model_pricing_seed.rs` 通过 `include_str!` 编译期嵌入它，并在 SQLite migration 后按缓存 → 内置顺序增量补齐 `model_pricing` 表：缺失行 `INSERT OR IGNORE`（带上条目自带的 `context_tiers`），已有行仅在首次未配置分档（`context_tiers = '[]'`）且基础四列仍等于官方默认价时一次性补齐并记录在 `settings/model_pricing_tier_backfilled`，之后即使用户清空分档也不会被重新写回，绝不覆盖用户改过的价格或自定义分档。远端同步同一份 `model_pricing_v2.json`（GitHub raw 主源 + jsDelivr 镜像）。升级后启动时由 `cleanup_legacy_cache_file` 删除 app data 遗留的 v1 `model_pricing.json` 缓存，只删不迁移。解析结构严禁 `deny_unknown_fields`（必须容忍未来新字段）。
 - `gateway_provider_profiles.json` 是 Gateway 内置供应商 endpoint 默认数据的源码来源。`tauri/src/coding/proxy_gateway/provider_profiles.rs` 通过 `include_str!` 编译期嵌入它；运行时 app data 里的同名文件是远端刷新缓存，用于前端启动后动态更新供应商列表、API 格式和 Base URL。
 - `dsh_builtin_models.json` 是 dsh（DeepSeek Harness）内置渠道默认模型的源码来源。`tauri/src/coding/dsh/builtin_models.rs` 通过 `include_str!` 编译期嵌入它。它是**已安装 `@earendil-works/pi-ai` catalog 投影到 dsh `llm-pi-ai` route model profile schema** 的结果（键：`id`/`name`/`api`/`baseURL`/`contextWindow`/`maxTokens`/`reasoning`/`input`/`reasoningEfforts`/`compat`），用来在 dsh 运行时不在场时也能展示与编辑该渠道的默认模型。上游 `thinkingLevelMap` 中值为 `null` 的档位在本文件里**不写键**（缺失即表示不支持）。当前包含 `deepseek` 与 `google`（Gemini 官方渠道）两组；新增厂商时只从已安装 pi-ai 包实际提取，不要凭记忆补。
 - `dsh_provider_catalog.json` 是 dsh 全部内置 route 的默认协议、Base URL 与认证方式的事实源。`tauri/src/coding/dsh/provider_catalog.rs` 通过 `include_str!` 编译期嵌入它；新增供应商时前端用它识别内置厂商、预填厂商默认地址并提示 `api-key` / `extra-env` / `oauth-only` 认证差异。它与 `dsh_builtin_models.json` 都由 `scripts/generate-dsh-provider-resources.mjs` 从 `@earendil-works/pi-ai@1.1.0` 的 `dist/providers/data/*.json` 生成；升级 pi-ai 时重新运行脚本，不要手工编辑。
 - `scripts/generate-dsh-provider-resources.mjs` 只读取 pi-ai 包的 JSON 数据，不导入或执行包代码。它生成的 `dsh_provider_catalog.json` 必须覆盖 `tauri/src/coding/dsh/constants.rs` 的 41 个 route；改名单时同时改脚本里的 `PROVIDER_KEYS`，Rust 测试会校验两边一致。
-- 备份/恢复里读写的 `preset_models.json`、`models.dev.json`、`model_pricing_v2.json`、`gateway_provider_profiles.json` 都是 app data 缓存文件；不要把这些缓存链路误认为仓库内 `tauri/resources/*.json` 会被运行时直接原地改写。
+- 备份/恢复里读写的 `preset_models.json`、`non_chat_preset_models.json`、`models.dev.json`、`model_pricing_v2.json`、`gateway_provider_profiles.json` 都是 app data 缓存文件；不要把这些缓存链路误认为仓库内 `tauri/resources/*.json` 会被运行时直接原地改写。
+- 上述 5 份远端资源（`preset_models.json`、`non_chat_preset_models.json`、`gateway_provider_profiles.json`、`model_pricing_v2.json`、`models.dev.json`）均由共享后台调度器 `coding::resource_refresh` 每 12 小时自动刷新：桌面版与无头 Docker 服务端启动后延迟 60 秒执行首次检查，缓存文件 `modified` 距今不足 5 分钟时跳过当次拉取，`models.dev.json` 在 `source == "cache"` 且 `updated_at` 距今不足 6 小时时跳过；实际刷新成功时向前端广播 `remote-resources-refreshed` 事件（payload 为刷新资源 key 数组），前端据此重新加载对应本地缓存。
 
 ## 核心设计决策（Why）
 
 - 这些 JSON 放在 `tauri/resources/`，是为了让应用在无网络、缓存缺失或远端拉取失败时仍有稳定的默认模型数据可用。
-- `preset_models.json` 的数组顺序是用户可见语义，不只是排版。前端预设模型选择 UI 直接按分组数组顺序渲染，不会再做二次排序。
+- `preset_models.json` 与 `non_chat_preset_models.json` 的数组顺序是用户可见语义，不只是排版。前端预设模型选择 UI 直接按数组顺序渲染，不会再做二次排序。
 - `gateway_provider_profiles.json` 的 endpoint 是内置供应商默认 URL、API 格式、providerType 和 provider 兼容能力的事实源。前端保存内置供应商时只应持久化 `meta.gatewayProfile={tool,profileId,endpointId}` 引用和用户覆盖项，Base URL 继续使用表单中的用户可编辑值；不要把 `meta.apiFormat` / `meta.providerType` / `apiKeyField` / `reasoningField` / `defaultMaxTokens` / 图片策略 / `codexChatReasoning` 等 profile 派生快照写进 provider meta。
 - Gateway provider 专属兼容能力必须通过 `gateway_provider_profiles.json` 的明确 profile/endpoint 暴露给用户选择，或通过用户显式 provider meta 配置启用；不要让 runtime 仅凭模型名猜测 provider。比如自定义渠道里 `model=deepseek-*`、`qwen*`、`MiniMax-*` 不应触发 DeepSeek/Qwen/MiniMax 专属请求改写。
 - `gateway_provider_profiles.json` 的 `compat` 是 catalog 描述，不是 runtime 执行入口；但后端 validator 会拒绝未知 compat 名称，防止 profile 声明和 runtime 实现漂移。新增 compat 名称时必须同步更新 `tauri/src/coding/proxy_gateway/provider_profiles.rs` 的白名单、runtime adapter/测试和架构文档。
@@ -85,8 +87,8 @@ sequenceDiagram
 - `tauri/src/coding/kimi/preset_models.rs` 的 base-url 预设匹配同样读取有效 models.dev catalog，并使用可热失效的解析索引。
 - `tauri/src/db/model_pricing_seed.rs` 依赖 `model_pricing_v2.json` 作为 Gateway 官方模型定价与长上下文分档的唯一默认数据；运行时缓存 / 内置 / 远端同步只增量插入缺失行，只对首次未配置分档且基础价仍为官方默认值的已有模型一次性补齐分档，不覆盖用户改过的价格、自定义分档或主动清空的分档。
 - `tauri/src/coding/dsh/builtin_models.rs` 依赖 `dsh_builtin_models.json`，`tauri/src/coding/dsh/provider_catalog.rs` 依赖 `dsh_provider_catalog.json`。前端不直接读这两个文件，只消费 `read_dsh_runtime_config` 返回的 `builtinProviders` / `catalogApi` / `catalogBaseUrl` 与内置模型目录。
-- `web/app/providers.tsx` 在启动时先加载 preset models / Gateway provider profiles 本地缓存，再异步拉远端并更新前端内存态。
-- 备份恢复模块会单独备份和恢复 app data 下的 `preset_models.json`、`models.dev.json`、`model_pricing_v2.json` 与 `gateway_provider_profiles.json` 缓存文件。
+- `web/app/providers.tsx` 在启动时先加载 preset models / non-chat preset models / Gateway provider profiles 本地缓存，再异步拉远端并更新前端内存态，同时监听 `remote-resources-refreshed` 事件热同步本地缓存。
+- 备份恢复模块会单独备份和恢复 app data 下的 `preset_models.json`、`non_chat_preset_models.json`、`models.dev.json`、`model_pricing_v2.json` 与 `gateway_provider_profiles.json` 缓存文件。
 
 ## 典型变更场景（按需）
 

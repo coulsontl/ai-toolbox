@@ -7,6 +7,9 @@
  * that the model router offers as pick-list presets and that custom channels
  * offer per protocol.
  *
+ * The compile-time defaults mirror `tauri/resources/non_chat_preset_models.json`
+ * and can be replaced in place by the cached / remotely refreshed payload.
+ *
  * Pure data and types only: no React, Tauri, JSON or runtime `@/` imports, so
  * Node can load this module directly in unit tests.
  */
@@ -773,8 +776,11 @@ const DECISION_MODELS: readonly NonChatPresetModel[] = [
   },
 ];
 
-/** Every curated non-chat preset, grouped by capability in pick-list order. */
-export const NON_CHAT_PRESET_MODELS: readonly NonChatPresetModel[] = [
+/** Remote URL for fetching the latest non-chat preset models JSON. */
+export const NON_CHAT_PRESET_MODELS_REMOTE_URL =
+  'https://raw.githubusercontent.com/coulsontl/ai-toolbox/main/tauri/resources/non_chat_preset_models.json';
+
+const DEFAULT_NON_CHAT_PRESET_MODELS: readonly NonChatPresetModel[] = [
   ...EMBEDDING_MODELS,
   ...RERANK_MODELS,
   ...IMAGE_MODELS,
@@ -782,3 +788,193 @@ export const NON_CHAT_PRESET_MODELS: readonly NonChatPresetModel[] = [
   ...AUDIO_MODELS,
   ...DECISION_MODELS,
 ];
+
+const NON_CHAT_MODEL_TYPES: ReadonlySet<string> = new Set([
+  'embedding',
+  'rerank',
+  'image',
+  'video',
+  'audio',
+  'systemone',
+  'decisions',
+]);
+
+const clonePreset = (preset: NonChatPresetModel): NonChatPresetModel => ({
+  ...preset,
+  protocols: [...preset.protocols],
+  modalities: {
+    input: [...preset.modalities.input],
+    output: [...preset.modalities.output],
+  },
+  ...(preset.compatibleModelTypes
+    ? { compatibleModelTypes: [...preset.compatibleModelTypes] }
+    : {}),
+});
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const readNonEmptyString = (value: unknown): string | null => {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+};
+
+const readNonEmptyStringArray = (value: unknown): string[] | null => {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    const text = readNonEmptyString(item);
+    if (!text) {
+      return null;
+    }
+    if (!result.includes(text)) {
+      result.push(text);
+    }
+  }
+  return result.length > 0 ? result : null;
+};
+
+const readOptionalPositiveNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+
+const readOptionalBoolean = (value: unknown): boolean | undefined =>
+  typeof value === 'boolean' ? value : undefined;
+
+const sanitizeNonChatPresetModel = (raw: unknown): NonChatPresetModel | null => {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const id = readNonEmptyString(raw.id);
+  const name = readNonEmptyString(raw.name);
+  const developer = readNonEmptyString(raw.developer);
+  const modelType = readNonEmptyString(raw.modelType);
+  if (!id || !name || !developer || !modelType || !NON_CHAT_MODEL_TYPES.has(modelType)) {
+    return null;
+  }
+  const protocols = readNonEmptyStringArray(raw.protocols);
+  if (!protocols) {
+    return null;
+  }
+  const modalities = raw.modalities;
+  if (!isRecord(modalities)) {
+    return null;
+  }
+  const input = readNonEmptyStringArray(modalities.input);
+  const output = readNonEmptyStringArray(modalities.output);
+  if (!input || !output) {
+    return null;
+  }
+
+  const preset: NonChatPresetModel = {
+    id,
+    name,
+    developer: developer as ModelRouteDeveloper,
+    modelType: modelType as NonChatModelRouteModelType,
+    protocols: protocols as CustomChannelProtocol[],
+    modalities: { input, output },
+  };
+
+  if (raw.compatibleModelTypes !== undefined) {
+    const compatible = readNonEmptyStringArray(raw.compatibleModelTypes);
+    if (compatible && compatible.every((type) => NON_CHAT_MODEL_TYPES.has(type))) {
+      preset.compatibleModelTypes = compatible as NonChatModelRouteModelType[];
+    }
+  }
+  const contextLimit = readOptionalPositiveNumber(raw.contextLimit);
+  if (contextLimit !== undefined) {
+    preset.contextLimit = contextLimit;
+  }
+  const outputLimit = readOptionalPositiveNumber(raw.outputLimit);
+  if (outputLimit !== undefined) {
+    preset.outputLimit = outputLimit;
+  }
+  const vision = readOptionalBoolean(raw.vision);
+  if (vision !== undefined) {
+    preset.vision = vision;
+  }
+  const temperature = readOptionalBoolean(raw.temperature);
+  if (temperature !== undefined) {
+    preset.temperature = temperature;
+  }
+  return preset;
+};
+
+const sanitizeNonChatPresetModels = (raw: unknown): NonChatPresetModel[] => {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seenIds = new Set<string>();
+  const cleaned: NonChatPresetModel[] = [];
+  for (const entry of raw) {
+    const preset = sanitizeNonChatPresetModel(entry);
+    if (!preset) {
+      continue;
+    }
+    const key = preset.id.toLowerCase();
+    if (seenIds.has(key)) {
+      continue;
+    }
+    seenIds.add(key);
+    cleaned.push(preset);
+  }
+  return cleaned;
+};
+
+const createDefaultNonChatPresetModels = (): NonChatPresetModel[] =>
+  DEFAULT_NON_CHAT_PRESET_MODELS.map(clonePreset);
+
+/**
+ * Every curated non-chat preset, grouped by capability in pick-list order.
+ *
+ * Mutated in place by `updateNonChatPresetModels` / reset by
+ * `resetNonChatPresetModelsToDefaults` so existing imports stay valid.
+ */
+export const NON_CHAT_PRESET_MODELS: NonChatPresetModel[] = createDefaultNonChatPresetModels();
+
+let nonChatPresetsById = new Map<string, NonChatPresetModel>();
+
+const rebuildNonChatPresetIndex = () => {
+  nonChatPresetsById = new Map(
+    NON_CHAT_PRESET_MODELS.map((preset) => [preset.id.trim().toLowerCase(), preset]),
+  );
+};
+
+rebuildNonChatPresetIndex();
+
+/** Case-insensitive lookup against the live (hot-updated) non-chat presets. */
+export function findCuratedNonChatPresetById(id: string): NonChatPresetModel | undefined {
+  const key = id.trim().toLowerCase();
+  if (!key) {
+    return undefined;
+  }
+  return nonChatPresetsById.get(key);
+}
+
+/**
+ * Replace the live non-chat preset list from a cached / remote payload.
+ *
+ * Invalid entries and unknown fields are ignored, duplicate ids keep the first
+ * occurrence, and an empty sanitized result leaves the current data untouched.
+ */
+export function updateNonChatPresetModels(raw: unknown): boolean {
+  const cleaned = sanitizeNonChatPresetModels(raw);
+  if (cleaned.length === 0) {
+    return false;
+  }
+  NON_CHAT_PRESET_MODELS.length = 0;
+  NON_CHAT_PRESET_MODELS.push(...cleaned);
+  rebuildNonChatPresetIndex();
+  return true;
+}
+
+/** Restore the compile-time default presets (used by tests and recovery). */
+export function resetNonChatPresetModelsToDefaults(): void {
+  NON_CHAT_PRESET_MODELS.length = 0;
+  NON_CHAT_PRESET_MODELS.push(...createDefaultNonChatPresetModels());
+  rebuildNonChatPresetIndex();
+}

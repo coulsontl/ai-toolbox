@@ -19,7 +19,9 @@ import {
   setWindowBackgroundColor,
   installUpdate,
   loadCachedPresetModels,
+  loadCachedNonChatPresetModels,
   fetchRemotePresetModels,
+  fetchRemoteNonChatPresetModels,
   loadCachedModelsDevCatalog,
   refreshModelsDevCatalog,
   loadCachedGatewayProviderProfiles,
@@ -276,6 +278,47 @@ const AppInitializer: React.FC<{ children: React.ReactNode }> = ({ children }) =
     };
   }, []);
 
+  // The shared background scheduler refreshes remote resource caches and
+  // broadcasts which keys changed; reload only the affected local caches.
+  React.useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    const setupListener = async () => {
+      try {
+        const dispose = await listen<string[]>('remote-resources-refreshed', (event) => {
+          const refreshed = Array.isArray(event.payload) ? event.payload : [];
+          if (refreshed.includes('preset_models')) {
+            void loadCachedPresetModels();
+          }
+          if (refreshed.includes('non_chat_preset_models')) {
+            void loadCachedNonChatPresetModels();
+          }
+          if (refreshed.includes('gateway_provider_profiles')) {
+            void loadCachedGatewayProviderProfiles();
+          }
+          if (refreshed.includes('models_dev_catalog')) {
+            void loadCachedModelsDevCatalog();
+          }
+        });
+        if (cancelled) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
+      } catch (error) {
+        console.error('Failed to setup remote resource refresh listener:', error);
+      }
+    };
+
+    setupListener();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   return (
     <>
       {children}
@@ -322,9 +365,11 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
       await initTheme();
       // Load preset models: local cache first (fast), then remote (background)
       await loadCachedPresetModels();
+      await loadCachedNonChatPresetModels();
       const cachedModelsDevCatalog = await loadCachedModelsDevCatalog();
       await loadCachedGatewayProviderProfiles();
       fetchRemotePresetModels();
+      fetchRemoteNonChatPresetModels();
       if (isModelsDevCatalogStale(cachedModelsDevCatalog)) {
         refreshModelsDevCatalog().catch((error) => {
           console.warn('[ModelsDevCatalog] Background refresh failed:', error);

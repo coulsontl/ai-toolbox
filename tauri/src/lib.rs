@@ -1482,6 +1482,9 @@ pub fn run() {
                 // Shared official-account OAuth refresh: startup pass + per-tool intervals.
                 coding::auth_refresh::start(app_handle.clone());
 
+                // Shared remote-resource cache refresh: delayed first pass + 12-hour loop.
+                coding::resource_refresh::start(app_handle.clone());
+
                 // Plugin scheduled tasks: 15-second dispatch loop. Only due
                 // `runner: "host"` tasks may start Bun; sandbox/event tasks run
                 // in-process or through a plugin page.
@@ -2732,6 +2735,8 @@ pub fn run() {
             // Preset Models
             coding::preset_models::fetch_remote_preset_models,
             coding::preset_models::load_cached_preset_models,
+            coding::preset_models::fetch_remote_non_chat_preset_models,
+            coding::preset_models::load_cached_non_chat_preset_models,
             coding::preset_models::get_models_dev_catalog_status,
             coding::preset_models::load_models_dev_catalog_presets,
             coding::preset_models::refresh_models_dev_catalog,

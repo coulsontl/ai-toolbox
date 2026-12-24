@@ -14,6 +14,7 @@
 - runtime tab 分成两类：OpenCode/OpenClaw 是“配置文件路径模块”，Claude/Codex/Grok CLI/Gemini CLI 是“根目录模块”。后续 prompt、auth、plugins、skills 等派生路径都必须先尊重这个分层。
 - `config-changed`、`wsl-sync-request-*`、`skills-changed`、`mcp-changed` 是跨模块联动的主事件契约；事件本身不保存状态，只触发后续动作。Grok 使用 `wsl-sync-request-grok`，与其他根目录模块保持同一监听层语义。
 - provider 增删改、排序和导入操作需要继续触发 `config-changed`；全局监听器会用它刷新托盘并主动清空 Gateway provider 缓存。
+- `resource_refresh` 是桌面与无头 Docker 服务端共享的远端资源后台刷新入口：启动后延迟 60 秒首次检查、每 12 小时刷新 5 份 app data 缓存（5 分钟内新鲜缓存跳过，`models.dev` 6 小时内跳过），刷新成功后广播 `remote-resources-refreshed` 事件；各资源模块暴露可复用的刷新 helper，调度器不重复实现下载、校验与写缓存逻辑。
 - Magic Context 配置是 CortexKit 共享文件，不是 OpenCode plugin options 或 Pi extension 文件。AI Toolbox 当前只管理用户级配置；本机 Unix 路径优先使用 `$XDG_CONFIG_HOME/cortexkit/magic-context.jsonc`，未设置时回退 `~/.config/cortexkit/magic-context.jsonc`，Windows 使用 `%USERPROFILE%\.config\cortexkit\magic-context.jsonc`。Magic Context 上游支持的项目级配置不在当前配置卡片/API 范围内。WSL Direct 下用户级路径必须按 WSL 用户 home 派生为 UNC 路径。
 
 ## 核心设计决策（Why）
@@ -21,7 +22,7 @@
 - runtime tab 的运行时路径统一收敛到 `runtime_location.rs`，避免每个模块各自判断 WSL UNC、默认路径和派生路径，导致逻辑分叉。
 - dsh/Hermes 的目录优先级解析器仍由工具模块复用，`runtime_location` 调用同一解析器登记状态并统一判断 UNC；保存目录后必须刷新缓存，再通知 WSL 设置页与自动同步。不要因路径代码位于工具模块就把它排除在 Direct 状态集合之外。
 - 托盘刷新采用全局 `config-changed` 事件，而不是每个模块各自直接操作托盘，这样主窗口和托盘入口可以共享一套刷新机制。
-- 共享模型预设目录分两层：L1 curated `preset_models.json`（app data 合法缓存优先，否则 bundled）与 L2 `models.dev.json`（同样缓存优先，否则 bundled）。`preset_models::invalidate_runtime_indexes()` 与 `kimi::preset_models::invalidate_catalog_index()` 是缓存刷新后的统一热失效入口：`free_models::refresh_models_dev_catalog_cache` 与 `fetch_and_update_all_providers` 写缓存成功后集中调用两者，`fetch_remote_preset_models` 写缓存成功后调用 `invalidate_runtime_indexes()`。新增会改写这两份缓存的入口时不要漏掉失效调用；查询语义上 L1 已声明 id 的字段永不穿透到 L2（包括显式缺失的 modalities/reasoning/limits）。
+- 共享模型预设目录分两层：L1 curated `preset_models.json`（app data 合法缓存优先，否则 bundled）与 L2 `models.dev.json`（同样缓存优先，否则 bundled）。`preset_models::invalidate_runtime_indexes()` 与 `kimi::preset_models::invalidate_catalog_index()` 是缓存刷新后的统一热失效入口：`free_models::refresh_models_dev_catalog_cache` 与 `fetch_and_update_all_providers` 写缓存成功后集中调用两者，`refresh_remote_preset_models`（含 `fetch_remote_preset_models` 命令与后台调度器入口）写缓存成功后调用 `invalidate_runtime_indexes()`。新增会改写这两份缓存的入口时不要漏掉失效调用；查询语义上 L1 已声明 id 的字段永不穿透到 L2（包括显式缺失的 modalities/reasoning/limits）。
 - WSL 自动同步用 `lib.rs` 里的事件监听器集中触发，而不是在每个业务命令里直接调用 WSL 同步实现；这样可把“是否开启自动同步”判断统一放在监听器层。
 
 ## 关键流程

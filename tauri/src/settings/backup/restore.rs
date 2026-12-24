@@ -1662,6 +1662,24 @@ fn restore_from_archive_with_plan<R: Read + Seek>(
                         format!("Failed to extract preset models cache file: {}", e)
                     })?;
                 }
+            } else if file_name == "non_chat_preset_models.json" {
+                // Restore non_chat_preset_models.json to app data directory
+                if let Some(cache_path) =
+                    crate::coding::preset_models::get_non_chat_preset_models_cache_path()
+                {
+                    if let Some(parent) = cache_path.parent() {
+                        if !parent.exists() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("Failed to create cache directory: {}", e))?;
+                        }
+                    }
+                    let mut outfile = File::create(&cache_path).map_err(|e| {
+                        format!("Failed to create non-chat preset models cache file: {}", e)
+                    })?;
+                    std::io::copy(&mut file, &mut outfile).map_err(|e| {
+                        format!("Failed to extract non-chat preset models cache file: {}", e)
+                    })?;
+                }
             } else if file_name == "model_pricing_v2.json" {
                 // Restore model_pricing_v2.json to app data directory
                 if let Some(cache_path) =

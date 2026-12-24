@@ -10,12 +10,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 const CACHE_FILE_NAME: &str = "preset_models.json";
+const NON_CHAT_CACHE_FILE_NAME: &str = "non_chat_preset_models.json";
 
 /// Unique suffix source for temporary cache files.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Bundled preset models JSON (compile-time embedded from resources/)
 const DEFAULT_PRESET_MODELS_JSON: &str = include_str!("../../resources/preset_models.json");
+const DEFAULT_NON_CHAT_PRESET_MODELS_JSON: &str =
+    include_str!("../../resources/non_chat_preset_models.json");
+
+pub const PRESET_MODELS_REMOTE_URL: &str =
+    "https://raw.githubusercontent.com/coulsontl/ai-toolbox/main/tauri/resources/preset_models.json";
+pub const PRESET_MODELS_MIRROR_URL: &str =
+    "https://cdn.jsdelivr.net/gh/coulsontl/ai-toolbox@main/tauri/resources/preset_models.json";
+pub const NON_CHAT_PRESET_MODELS_REMOTE_URL: &str =
+    "https://raw.githubusercontent.com/coulsontl/ai-toolbox/main/tauri/resources/non_chat_preset_models.json";
+pub const NON_CHAT_PRESET_MODELS_MIRROR_URL: &str =
+    "https://cdn.jsdelivr.net/gh/coulsontl/ai-toolbox@main/tauri/resources/non_chat_preset_models.json";
 
 /// App data directory path, set once at startup by lib.rs
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -29,13 +41,22 @@ pub fn set_cache_dir(dir: PathBuf) {
     let _ = CACHE_DIR.set(dir);
 }
 
+fn cache_file_path(file_name: &str) -> Option<PathBuf> {
+    CACHE_DIR.get().map(|dir| dir.join(file_name))
+}
+
 fn get_cache_file_path() -> Option<PathBuf> {
-    CACHE_DIR.get().map(|dir| dir.join(CACHE_FILE_NAME))
+    cache_file_path(CACHE_FILE_NAME)
 }
 
 /// Public getter for the cache file path (used by backup/restore)
 pub fn get_preset_models_cache_path() -> Option<PathBuf> {
     get_cache_file_path()
+}
+
+/// Public getter for the non-chat preset cache file path (used by backup/restore)
+pub fn get_non_chat_preset_models_cache_path() -> Option<PathBuf> {
+    cache_file_path(NON_CHAT_CACHE_FILE_NAME)
 }
 
 // ============================================================================
@@ -45,6 +66,15 @@ pub fn get_preset_models_cache_path() -> Option<PathBuf> {
 fn get_bundled_preset_models() -> Option<Value> {
     let data: Value = serde_json::from_str(DEFAULT_PRESET_MODELS_JSON).ok()?;
     if is_valid_preset_models(&data) {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn get_bundled_non_chat_preset_models() -> Option<Value> {
+    let data: Value = serde_json::from_str(DEFAULT_NON_CHAT_PRESET_MODELS_JSON).ok()?;
+    if is_valid_non_chat_preset_models(&data) {
         Some(data)
     } else {
         None
@@ -734,27 +764,35 @@ fn supports_reasoning_in_indexes(indexes: &PresetRuntimeIndexes, model_id: &str)
 // File-based cache read / write
 // ============================================================================
 
-fn read_cache_file() -> Option<Value> {
-    let path = get_cache_file_path()?;
+fn read_cache_file_named(file_name: &str) -> Option<Value> {
+    let path = cache_file_path(file_name)?;
     let content = fs::read_to_string(&path).ok()?;
     serde_json::from_str(&content).ok()
 }
 
+fn read_cache_file() -> Option<Value> {
+    read_cache_file_named(CACHE_FILE_NAME)
+}
+
+fn read_non_chat_cache_file() -> Option<Value> {
+    read_cache_file_named(NON_CHAT_CACHE_FILE_NAME)
+}
+
 /// Atomic write: write to .tmp then rename
-fn write_cache_file(data: &Value) -> Result<(), String> {
-    let path =
-        get_cache_file_path().ok_or_else(|| "Cache directory not initialized".to_string())?;
+fn write_cache_file_to(file_name: &str, data: &Value, label: &str) -> Result<(), String> {
+    let path = cache_file_path(file_name)
+        .ok_or_else(|| "Cache directory not initialized".to_string())?;
 
     let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(
         "{}.{}.{}.tmp",
-        CACHE_FILE_NAME,
+        file_name,
         std::process::id(),
         unique
     ));
 
     let json = serde_json::to_string(data)
-        .map_err(|e| format!("Failed to serialize preset models cache: {}", e))?;
+        .map_err(|e| format!("Failed to serialize {} cache: {}", label, e))?;
 
     if let Some(parent) = path.parent() {
         if !parent.exists() {
@@ -775,10 +813,61 @@ fn write_cache_file(data: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn write_cache_file(data: &Value) -> Result<(), String> {
+    write_cache_file_to(CACHE_FILE_NAME, data, "preset models")
+}
+
+fn write_non_chat_cache_file(data: &Value) -> Result<(), String> {
+    write_cache_file_to(NON_CHAT_CACHE_FILE_NAME, data, "non-chat preset models")
+}
+
 /// Validate that the JSON looks like a preset models map
 /// (non-empty object with at least one key).
 fn is_valid_preset_models(data: &Value) -> bool {
     data.as_object().map(|m| !m.is_empty()).unwrap_or(false)
+}
+
+fn is_non_empty_string(value: &Value) -> bool {
+    value
+        .as_str()
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn is_non_empty_string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .map(|items| !items.is_empty() && items.iter().all(is_non_empty_string))
+        .unwrap_or(false)
+}
+
+/// Validate that the JSON looks like a non-chat preset models array.
+///
+/// Unknown future fields are tolerated. At least one entry must carry the
+/// fields needed to offer it in the model router / custom channel presets.
+pub(crate) fn is_valid_non_chat_preset_models(data: &Value) -> bool {
+    let Some(items) = data.as_array() else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let Some(object) = item.as_object() else {
+            return false;
+        };
+        let required_strings_present = ["id", "name", "developer", "modelType"]
+            .iter()
+            .all(|field| object.get(*field).is_some_and(is_non_empty_string));
+        let protocols_valid = object
+            .get("protocols")
+            .is_some_and(is_non_empty_string_array);
+        let modalities_valid = object
+            .get("modalities")
+            .and_then(Value::as_object)
+            .is_some_and(|modalities| {
+                modalities.get("input").is_some_and(is_non_empty_string_array)
+                    && modalities.get("output").is_some_and(is_non_empty_string_array)
+            });
+        required_strings_present && protocols_valid && modalities_valid
+    })
 }
 
 /// Bundled preset model ids, in file order.
@@ -978,17 +1067,12 @@ pub fn load_cached_preset_models() -> Result<Option<Value>, String> {
     Ok(get_bundled_preset_models())
 }
 
-/// Fetch preset models JSON from a remote URL, save to local cache,
-/// and return the data to the frontend.
-#[ai_toolbox_rpc_macros::command]
-pub async fn fetch_remote_preset_models(
-    state: crate::host::State<'_, SqliteDbState>,
-    url: String,
+async fn fetch_remote_preset_models_json(
+    client: &reqwest::Client,
+    url: &str,
 ) -> Result<Value, String> {
-    let client = http_client::client_with_timeout(&state, 30).await?;
-
     let response = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("Failed to fetch remote preset models: {}", e))?;
@@ -1010,15 +1094,200 @@ pub async fn fetch_remote_preset_models(
         return Err("Remote preset models JSON is empty or invalid".to_string());
     }
 
-    // Save to local cache file
-    if let Err(e) = write_cache_file(&json) {
-        log::warn!("[PresetModels] Failed to write cache: {}", e);
-    } else {
-        log::info!("[PresetModels] Cache updated from remote");
-        invalidate_runtime_indexes();
+    Ok(json)
+}
+
+async fn refresh_remote_preset_models_with_cache_status(
+    db: &SqliteDbState,
+    url: &str,
+) -> Result<(Value, bool), String> {
+    let client = http_client::client_with_timeout(db, 30).await?;
+    let requested_url = url.trim();
+    let json = match fetch_remote_preset_models_json(&client, requested_url).await {
+        Ok(json) => json,
+        Err(primary_error) => {
+            if requested_url != PRESET_MODELS_REMOTE_URL {
+                return Err(primary_error);
+            }
+            log::warn!(
+                "[PresetModels] Failed to fetch from {}: {}; falling back to jsDelivr mirror",
+                requested_url,
+                primary_error
+            );
+            fetch_remote_preset_models_json(&client, PRESET_MODELS_MIRROR_URL)
+                .await
+                .map_err(|mirror_error| {
+                    format!(
+                        "{}; fallback mirror failed: {}",
+                        primary_error, mirror_error
+                    )
+                })?
+        }
+    };
+
+    let cache_written = match write_cache_file(&json) {
+        Ok(()) => {
+            log::info!("[PresetModels] Cache updated from remote");
+            invalidate_runtime_indexes();
+            true
+        }
+        Err(e) => {
+            log::warn!("[PresetModels] Failed to write cache: {}", e);
+            false
+        }
+    };
+
+    Ok((json, cache_written))
+}
+
+/// Fetch preset models JSON from a remote URL, save to local cache and
+/// invalidate runtime indexes so consumers hot-reload the new L1 catalog.
+///
+/// Falls back to the jsDelivr mirror when the primary GitHub raw URL fails.
+pub async fn refresh_remote_preset_models(
+    db: &SqliteDbState,
+    url: &str,
+) -> Result<Value, String> {
+    refresh_remote_preset_models_with_cache_status(db, url)
+        .await
+        .map(|(json, _)| json)
+}
+
+/// Refresh preset models from the canonical GitHub raw URL (with mirror fallback).
+///
+/// Returns `Ok(true)` only when the refreshed JSON was also persisted to disk.
+pub async fn refresh_remote_preset_models_from_default(
+    db: &SqliteDbState,
+) -> Result<bool, String> {
+    refresh_remote_preset_models_with_cache_status(db, PRESET_MODELS_REMOTE_URL)
+        .await
+        .map(|(_, cache_written)| cache_written)
+}
+
+/// Fetch preset models JSON from a remote URL, save to local cache,
+/// and return the data to the frontend.
+#[ai_toolbox_rpc_macros::command]
+pub async fn fetch_remote_preset_models(
+    state: crate::host::State<'_, SqliteDbState>,
+    url: String,
+) -> Result<Value, String> {
+    refresh_remote_preset_models(&state, &url).await
+}
+
+/// Load non-chat preset models: local cache first, then bundled defaults.
+#[ai_toolbox_rpc_macros::command]
+pub fn load_cached_non_chat_preset_models() -> Result<Option<Value>, String> {
+    if let Some(data) = read_non_chat_cache_file() {
+        if is_valid_non_chat_preset_models(&data) {
+            return Ok(Some(data));
+        }
+    }
+    Ok(get_bundled_non_chat_preset_models())
+}
+
+async fn fetch_non_chat_preset_json(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch remote non-chat preset models: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Remote non-chat preset models request failed: {}",
+            response.status()
+        ));
+    }
+
+    let json: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse remote non-chat preset models JSON: {}", e))?;
+
+    if !is_valid_non_chat_preset_models(&json) {
+        return Err("Remote non-chat preset models JSON is empty or invalid".to_string());
     }
 
     Ok(json)
+}
+
+async fn refresh_remote_non_chat_preset_models_with_cache_status(
+    db: &SqliteDbState,
+    url: &str,
+) -> Result<(Value, bool), String> {
+    let client = http_client::client_with_timeout(db, 30).await?;
+    let requested_url = url.trim();
+    let json = match fetch_non_chat_preset_json(&client, requested_url).await {
+        Ok(json) => json,
+        Err(primary_error) => {
+            if requested_url != NON_CHAT_PRESET_MODELS_REMOTE_URL {
+                return Err(primary_error);
+            }
+            log::warn!(
+                "[NonChatPresetModels] Failed to fetch from {}: {}; falling back to jsDelivr mirror",
+                requested_url,
+                primary_error
+            );
+            fetch_non_chat_preset_json(&client, NON_CHAT_PRESET_MODELS_MIRROR_URL)
+                .await
+                .map_err(|mirror_error| {
+                    format!(
+                        "{}; fallback mirror failed: {}",
+                        primary_error, mirror_error
+                    )
+                })?
+        }
+    };
+
+    let cache_written = match write_non_chat_cache_file(&json) {
+        Ok(()) => {
+            log::info!("[NonChatPresetModels] Cache updated from remote");
+            true
+        }
+        Err(e) => {
+            log::warn!("[NonChatPresetModels] Failed to write cache: {}", e);
+            false
+        }
+    };
+
+    Ok((json, cache_written))
+}
+
+/// Fetch non-chat preset models JSON from a remote URL, save to local cache,
+/// and return the data to the frontend. Falls back to the jsDelivr mirror when
+/// the primary GitHub raw URL fails.
+pub async fn refresh_remote_non_chat_preset_models(
+    db: &SqliteDbState,
+    url: &str,
+) -> Result<Value, String> {
+    refresh_remote_non_chat_preset_models_with_cache_status(db, url)
+        .await
+        .map(|(json, _)| json)
+}
+
+/// Refresh non-chat preset models from the canonical GitHub raw URL (with mirror fallback).
+///
+/// Returns `Ok(true)` only when the refreshed JSON was also persisted to disk.
+pub async fn refresh_remote_non_chat_preset_models_from_default(
+    db: &SqliteDbState,
+) -> Result<bool, String> {
+    refresh_remote_non_chat_preset_models_with_cache_status(
+        db,
+        NON_CHAT_PRESET_MODELS_REMOTE_URL,
+    )
+    .await
+    .map(|(_, cache_written)| cache_written)
+}
+
+#[ai_toolbox_rpc_macros::command]
+pub async fn fetch_remote_non_chat_preset_models(
+    state: crate::host::State<'_, SqliteDbState>,
+    url: String,
+) -> Result<Value, String> {
+    refresh_remote_non_chat_preset_models(&state, &url).await
 }
 
 /// Read the current models.dev catalog status (cache vs bundled fallback,
@@ -2572,4 +2841,207 @@ mod tests {
         let rebuilt = super::runtime_indexes();
         assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
     }
+    fn valid_non_chat_preset_entry() -> Value {
+        json!({
+            "id": "unit-test-embedding",
+            "name": "Unit Test Embedding",
+            "developer": "openai",
+            "modelType": "embedding",
+            "protocols": ["openai-embeddings"],
+            "modalities": { "input": ["text"], "output": ["text"] },
+            "futureField": { "nested": true }
+        })
+    }
+
+    #[test]
+    fn bundled_non_chat_preset_models_is_valid_and_unique() {
+        let data: Value = serde_json::from_str(super::DEFAULT_NON_CHAT_PRESET_MODELS_JSON)
+            .expect("bundled non-chat preset models JSON should parse");
+        assert!(super::is_valid_non_chat_preset_models(&data));
+
+        let items = data
+            .as_array()
+            .expect("non-chat preset models should be an array");
+        assert_eq!(items.len(), 151);
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut covered_protocols = std::collections::HashSet::new();
+        let mut covered_types = std::collections::HashSet::new();
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .expect("entry id should be a string");
+            assert!(
+                seen_ids.insert(id.to_lowercase()),
+                "duplicate non-chat preset id: {id}"
+            );
+
+            let model_type = item
+                .get("modelType")
+                .and_then(Value::as_str)
+                .expect("entry modelType should be a string");
+            covered_types.insert(model_type.to_string());
+            for compatible in item
+                .get("compatibleModelTypes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                covered_types.insert(
+                    compatible
+                        .as_str()
+                        .expect("compatible model type should be a string")
+                        .to_string(),
+                );
+            }
+
+            for protocol in item
+                .get("protocols")
+                .and_then(Value::as_array)
+                .expect("entry protocols should be an array")
+            {
+                covered_protocols.insert(
+                    protocol
+                        .as_str()
+                        .expect("protocol should be a string")
+                        .to_string(),
+                );
+            }
+        }
+
+        for protocol in [
+            "openai-embeddings",
+            "jina-embeddings",
+            "gemini-embeddings",
+            "jina-rerank",
+            "typesafe-systemone",
+            "openai-decisions",
+            "openai-image-generation",
+            "openai-image-edit",
+            "openai-video",
+            "seedance-video",
+            "openai-audio-speech",
+            "openai-audio-transcriptions",
+            "openai-audio-translations",
+        ] {
+            assert!(
+                covered_protocols.contains(protocol),
+                "missing non-chat protocol coverage: {protocol}"
+            );
+        }
+
+        for model_type in [
+            "embedding",
+            "rerank",
+            "image",
+            "video",
+            "audio",
+            "systemone",
+            "decisions",
+        ] {
+            assert!(
+                covered_types.contains(model_type),
+                "missing non-chat model type coverage: {model_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_chat_preset_models_validator_rejects_empty_and_invalid_payloads() {
+        assert!(super::is_valid_non_chat_preset_models(
+            &json!([valid_non_chat_preset_entry()])
+        ));
+        // At least one valid entry is required; malformed siblings are ignored.
+        assert!(super::is_valid_non_chat_preset_models(&json!([
+            "not-an-object",
+            { "id": "partial" },
+            valid_non_chat_preset_entry()
+        ])));
+
+        assert!(!super::is_valid_non_chat_preset_models(&json!(null)));
+        assert!(!super::is_valid_non_chat_preset_models(&json!({})));
+        assert!(!super::is_valid_non_chat_preset_models(&json!([])));
+        assert!(!super::is_valid_non_chat_preset_models(&json!([
+            "not-an-object"
+        ])));
+        assert!(!super::is_valid_non_chat_preset_models(&json!([{}])));
+
+        for field in ["id", "name", "developer", "modelType"] {
+            let mut entry = valid_non_chat_preset_entry();
+            entry
+                .as_object_mut()
+                .expect("entry should be an object")
+                .insert(field.to_string(), json!(""));
+            assert!(
+                !super::is_valid_non_chat_preset_models(&json!([entry])),
+                "blank {field} should be rejected"
+            );
+
+            let mut entry = valid_non_chat_preset_entry();
+            entry
+                .as_object_mut()
+                .expect("entry should be an object")
+                .remove(field);
+            assert!(
+                !super::is_valid_non_chat_preset_models(&json!([entry])),
+                "missing {field} should be rejected"
+            );
+        }
+
+        for invalid_protocols in [
+            json!(null),
+            json!([]),
+            json!([""]),
+            json!(["   "]),
+            json!([1]),
+            json!("openai-embeddings"),
+        ] {
+            let mut entry = valid_non_chat_preset_entry();
+            entry
+                .as_object_mut()
+                .expect("entry should be an object")
+                .insert("protocols".to_string(), invalid_protocols);
+            assert!(!super::is_valid_non_chat_preset_models(&json!([
+                entry
+            ])));
+        }
+
+        for (input, output) in [
+            (json!([]), json!(["text"])),
+            (json!(["text"]), json!([])),
+            (json!([" "]), json!(["text"])),
+            (json!(["text"]), json!([1])),
+            (json!("text"), json!(["text"])),
+        ] {
+            let mut entry = valid_non_chat_preset_entry();
+            entry
+                .as_object_mut()
+                .expect("entry should be an object")
+                .insert(
+                    "modalities".to_string(),
+                    json!({ "input": input, "output": output }),
+                );
+            assert!(!super::is_valid_non_chat_preset_models(&json!([
+                entry
+            ])));
+        }
+
+        let mut entry = valid_non_chat_preset_entry();
+        entry
+            .as_object_mut()
+            .expect("entry should be an object")
+            .remove("modalities");
+        assert!(!super::is_valid_non_chat_preset_models(&json!([entry])));
+    }
+
+    #[test]
+    fn load_cached_non_chat_preset_models_falls_back_to_bundled() {
+        let loaded = super::load_cached_non_chat_preset_models()
+            .expect("loading non-chat presets should not fail");
+        let expected: Value = serde_json::from_str(super::DEFAULT_NON_CHAT_PRESET_MODELS_JSON)
+            .expect("bundled non-chat JSON should parse");
+        assert_eq!(loaded, Some(expected));
+    }
+
 }

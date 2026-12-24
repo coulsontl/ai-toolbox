@@ -1,0 +1,3062 @@
+[
+  {
+    "id": "text-embedding-3-large",
+    "name": "Text Embedding 3 Large",
+    "developer": "openai",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8191,
+    "temperature": false
+  },
+  {
+    "id": "text-embedding-3-small",
+    "name": "Text Embedding 3 Small",
+    "developer": "openai",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8191,
+    "temperature": false
+  },
+  {
+    "id": "text-embedding-ada-002",
+    "name": "Text Embedding Ada 002",
+    "developer": "openai",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "gemini-embedding-2",
+    "name": "Gemini Embedding 2",
+    "developer": "google",
+    "modelType": "embedding",
+    "protocols": [
+      "gemini-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video",
+        "pdf"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gemini-embedding-001",
+    "name": "Gemini Embedding 001",
+    "developer": "google",
+    "modelType": "embedding",
+    "protocols": [
+      "gemini-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 2048,
+    "temperature": false
+  },
+  {
+    "id": "text-embedding-004",
+    "name": "Text Embedding 004",
+    "developer": "google",
+    "modelType": "embedding",
+    "protocols": [
+      "gemini-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 2048,
+    "temperature": false
+  },
+  {
+    "id": "jina-embeddings-v4",
+    "name": "Jina Embeddings v4",
+    "developer": "jina",
+    "modelType": "embedding",
+    "protocols": [
+      "jina-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "jina-embeddings-v3",
+    "name": "Jina Embeddings v3",
+    "developer": "jina",
+    "modelType": "embedding",
+    "protocols": [
+      "jina-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "jina-clip-v2",
+    "name": "Jina CLIP v2",
+    "developer": "jina",
+    "modelType": "embedding",
+    "protocols": [
+      "jina-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "jina-embeddings-v2-base-en",
+    "name": "Jina Embeddings v2 Base EN",
+    "developer": "jina",
+    "modelType": "embedding",
+    "protocols": [
+      "jina-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "jina-embeddings-v2-base-zh",
+    "name": "Jina Embeddings v2 Base ZH",
+    "developer": "jina",
+    "modelType": "embedding",
+    "protocols": [
+      "jina-embeddings",
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "doubao-embedding-vision-251215",
+    "name": "Doubao Embedding Vision 251215",
+    "developer": "bytedance",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "image",
+        "text",
+        "video"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 128000,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-embedding-vision-250615",
+    "name": "Doubao Embedding Vision 250615",
+    "developer": "bytedance",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "image",
+        "text",
+        "video"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 128000,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-embedding-large-text-250515",
+    "name": "Doubao Embedding Large Text 250515",
+    "developer": "bytedance",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 4096,
+    "temperature": false
+  },
+  {
+    "id": "doubao-embedding-text-240715",
+    "name": "Doubao Embedding Text 240715",
+    "developer": "bytedance",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 512,
+    "temperature": false
+  },
+  {
+    "id": "text-embedding-v4",
+    "name": "Text Embedding V4",
+    "developer": "qwen",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "text-embedding-v3",
+    "name": "Text Embedding V3",
+    "developer": "qwen",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-embedding-8b",
+    "name": "Qwen3 Embedding 8B",
+    "developer": "qwen",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-embedding-4b",
+    "name": "Qwen3 Embedding 4B",
+    "developer": "qwen",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-embedding-0.6b",
+    "name": "Qwen3 Embedding 0.6B",
+    "developer": "qwen",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "embed-v4.0",
+    "name": "Embed v4.0",
+    "developer": "cohere",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 128000,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "embed-multilingual-v3.0",
+    "name": "Embed Multilingual v3.0",
+    "developer": "cohere",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 512,
+    "temperature": false
+  },
+  {
+    "id": "embed-english-v3.0",
+    "name": "Embed English v3.0",
+    "developer": "cohere",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 512,
+    "temperature": false
+  },
+  {
+    "id": "voyage-3.5",
+    "name": "Voyage 3.5",
+    "developer": "voyage",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32000,
+    "temperature": false
+  },
+  {
+    "id": "voyage-3.5-lite",
+    "name": "Voyage 3.5 Lite",
+    "developer": "voyage",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32000,
+    "temperature": false
+  },
+  {
+    "id": "voyage-3-large",
+    "name": "Voyage 3 Large",
+    "developer": "voyage",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32000,
+    "temperature": false
+  },
+  {
+    "id": "voyage-code-3",
+    "name": "Voyage Code 3",
+    "developer": "voyage",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32000,
+    "temperature": false
+  },
+  {
+    "id": "voyage-multimodal-3",
+    "name": "Voyage Multimodal 3",
+    "developer": "voyage",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32000,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "mistral-embed",
+    "name": "Mistral Embed",
+    "developer": "mistral",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8000,
+    "temperature": false
+  },
+  {
+    "id": "codestral-embed",
+    "name": "Codestral Embed",
+    "developer": "mistral",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "embedding-3",
+    "name": "Embedding-3",
+    "developer": "zhipu",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "embedding-2",
+    "name": "Embedding-2",
+    "developer": "zhipu",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "nvidia/llama-nemotron-embed-vl-1b-v2",
+    "name": "Llama Nemotron Embed VL 1B v2",
+    "developer": "nvidia",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "nvidia/llama-embed-nemotron-8b",
+    "name": "Llama Embed Nemotron 8B",
+    "developer": "nvidia",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "BAAI/bge-m3",
+    "name": "BGE-M3",
+    "developer": "other",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "bge-m3",
+    "name": "bge-m3",
+    "developer": "other",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "BAAI/bge-large-zh-v1.5",
+    "name": "BGE Large ZH v1.5",
+    "developer": "other",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 512,
+    "temperature": false
+  },
+  {
+    "id": "BAAI/bge-large-en-v1.5",
+    "name": "BGE Large EN v1.5",
+    "developer": "other",
+    "modelType": "embedding",
+    "protocols": [
+      "openai-embeddings"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 512,
+    "temperature": false
+  },
+  {
+    "id": "jina-reranker-v3",
+    "name": "Jina Reranker v3",
+    "developer": "jina",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "jina-reranker-v2-base-multilingual",
+    "name": "Jina Reranker v2 Base Multilingual",
+    "developer": "jina",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "jina-reranker-m0",
+    "name": "Jina Reranker m0",
+    "developer": "jina",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "jina-colbert-v2",
+    "name": "Jina ColBERT v2",
+    "developer": "jina",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "rerank-v3.5",
+    "name": "Rerank v3.5",
+    "developer": "cohere",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 4096,
+    "temperature": false
+  },
+  {
+    "id": "rerank-multilingual-v3.0",
+    "name": "Rerank Multilingual v3.0",
+    "developer": "cohere",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 4096,
+    "temperature": false
+  },
+  {
+    "id": "rerank-english-v3.0",
+    "name": "Rerank English v3.0",
+    "developer": "cohere",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 4096,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-reranker-8b",
+    "name": "Qwen3 Reranker 8B",
+    "developer": "qwen",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-reranker-4b",
+    "name": "Qwen3 Reranker 4B",
+    "developer": "qwen",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-reranker-0.6b",
+    "name": "Qwen3 Reranker 0.6B",
+    "developer": "qwen",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 32768,
+    "temperature": false
+  },
+  {
+    "id": "gte-rerank-v2",
+    "name": "GTE Rerank v2",
+    "developer": "qwen",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "rerank-2.5",
+    "name": "Rerank 2.5",
+    "developer": "voyage",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "rerank-2.5-lite",
+    "name": "Rerank 2.5 Lite",
+    "developer": "voyage",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "rerank-2",
+    "name": "Rerank 2",
+    "developer": "voyage",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+    "name": "Llama Nemotron Rerank VL 1B v2",
+    "developer": "nvidia",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 10240,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "nvidia/rerank-qa-mistral-4b",
+    "name": "Rerank QA Mistral 4B",
+    "developer": "nvidia",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 128000,
+    "temperature": false
+  },
+  {
+    "id": "BAAI/bge-reranker-v2-m3",
+    "name": "BGE Reranker v2 M3",
+    "developer": "other",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "bge-reranker-v2-m3",
+    "name": "bge-reranker-v2-m3",
+    "developer": "other",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "bge-reranker-large",
+    "name": "bge-reranker-large",
+    "developer": "other",
+    "modelType": "rerank",
+    "protocols": [
+      "jina-rerank"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 512,
+    "temperature": false
+  },
+  {
+    "id": "gpt-image-2",
+    "name": "GPT Image 2",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gpt-image-1.5",
+    "name": "GPT Image 1.5",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gpt-image-1",
+    "name": "GPT Image 1",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gpt-image-1-mini",
+    "name": "GPT Image 1 Mini",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "chatgpt-image-latest",
+    "name": "ChatGPT Image Latest",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gpt-4o-image",
+    "name": "GPT-4o Image",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "dall-e-3",
+    "name": "DALL-E 3",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "dall-e-2",
+    "name": "DALL-E 2",
+    "developer": "openai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gemini-3.1-flash-image",
+    "name": "Gemini 3.1 Flash Image",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video",
+        "pdf"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 131072,
+    "outputLimit": 32768,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "gemini-3.1-flash-lite-image",
+    "name": "Gemini 3.1 Flash Lite Image",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 65536,
+    "outputLimit": 4096,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "gemini-3-pro-image",
+    "name": "Gemini 3 Pro Image",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 65536,
+    "outputLimit": 32768,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "gemini-3-pro-image-preview",
+    "name": "Gemini 3 Pro Image Preview",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "outputLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gemini-2.5-flash-image",
+    "name": "Gemini 2.5 Flash Image",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 32768,
+    "outputLimit": 32768,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "gemini-2.5-flash-image-preview",
+    "name": "Gemini 2.5 Flash Image Preview",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 32768,
+    "outputLimit": 32768,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "imagen-4.0-ultra-generate-001",
+    "name": "Imagen 4.0 Ultra Generate 001",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "imagen-4.0-generate-001",
+    "name": "Imagen 4.0 Generate 001",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "imagen-4.0-fast-generate-001",
+    "name": "Imagen 4.0 Fast Generate 001",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "imagen-4.0",
+    "name": "Imagen 4.0",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "imagen-3.0-generate-002",
+    "name": "Imagen 3.0 Generate 002",
+    "developer": "google",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-5-0-pro-260628",
+    "name": "Doubao Seedream 5.0 Pro",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-5-0-flash-260915",
+    "name": "Doubao Seedream 5.0 Flash",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-5-0-260128",
+    "name": "Doubao Seedream 5.0",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-4-5-251128",
+    "name": "Doubao Seedream 4.5 251128",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-4-5",
+    "name": "Doubao Seedream 4.5",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-4-0-250828",
+    "name": "Doubao Seedream 4.0 250828",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedream-4-0",
+    "name": "Doubao Seedream 4.0",
+    "developer": "bytedance",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "qwen-image-plus",
+    "name": "Qwen Image Plus",
+    "developer": "qwen",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "qwen-image",
+    "name": "Qwen Image",
+    "developer": "qwen",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "temperature": false
+  },
+  {
+    "id": "qwen-image-edit",
+    "name": "Qwen Image Edit",
+    "developer": "qwen",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "wanx2.1-t2i-plus",
+    "name": "Wanx 2.1 T2I Plus",
+    "developer": "qwen",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "wanx2.1-t2i-turbo",
+    "name": "Wanx 2.1 T2I Turbo",
+    "developer": "qwen",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "grok-imagine-image",
+    "name": "Grok Imagine Image",
+    "developer": "xai",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "contextLimit": 16000,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "cogview-4",
+    "name": "CogView-4",
+    "developer": "zhipu",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "cogview-3-plus",
+    "name": "CogView-3 Plus",
+    "developer": "zhipu",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "flux-2-max",
+    "name": "FLUX.2 Max",
+    "developer": "bfl",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "flux-2-pro",
+    "name": "FLUX.2 Pro",
+    "developer": "bfl",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "flux-2-flex",
+    "name": "FLUX.2 Flex",
+    "developer": "bfl",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "flux-kontext-max",
+    "name": "FLUX Kontext Max",
+    "developer": "bfl",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "flux-kontext-pro",
+    "name": "FLUX Kontext Pro",
+    "developer": "bfl",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation",
+      "openai-image-edit"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "flux-1.1-pro",
+    "name": "FLUX 1.1 Pro",
+    "developer": "bfl",
+    "modelType": "image",
+    "protocols": [
+      "openai-image-generation"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "image"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "sora-2-pro",
+    "name": "Sora 2 Pro",
+    "developer": "openai",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "sora-2",
+    "name": "Sora 2",
+    "developer": "openai",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedance-2-5-260628",
+    "name": "Doubao Seedance 2.5",
+    "developer": "bytedance",
+    "modelType": "video",
+    "protocols": [
+      "seedance-video",
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedance-2-0-260128",
+    "name": "Doubao Seedance 2.0",
+    "developer": "bytedance",
+    "modelType": "video",
+    "protocols": [
+      "seedance-video",
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedance-2-0-fast-260128",
+    "name": "Doubao Seedance 2.0 Fast",
+    "developer": "bytedance",
+    "modelType": "video",
+    "protocols": [
+      "seedance-video",
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedance-2-0-mini-260615",
+    "name": "Doubao Seedance 2.0 Mini",
+    "developer": "bytedance",
+    "modelType": "video",
+    "protocols": [
+      "seedance-video",
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedance-1-0-pro-250528",
+    "name": "Doubao Seedance 1.0 Pro",
+    "developer": "bytedance",
+    "modelType": "video",
+    "protocols": [
+      "seedance-video",
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "doubao-seedance-1-0-pro-fast-251015",
+    "name": "Doubao Seedance 1.0 Pro Fast",
+    "developer": "bytedance",
+    "modelType": "video",
+    "protocols": [
+      "seedance-video",
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "veo-3.1",
+    "name": "Veo 3.1",
+    "developer": "google",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "veo-3.1-fast",
+    "name": "Veo 3.1 Fast",
+    "developer": "google",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "veo-3",
+    "name": "Veo 3",
+    "developer": "google",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "veo-3-fast",
+    "name": "Veo 3 Fast",
+    "developer": "google",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "veo-2",
+    "name": "Veo 2",
+    "developer": "google",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "grok-imagine-video-1.5",
+    "name": "Grok Imagine Video 1.5",
+    "developer": "xai",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "grok-imagine-video-1.5-lite",
+    "name": "Grok Imagine Video 1.5 Lite",
+    "developer": "xai",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "grok-imagine-video",
+    "name": "Grok Imagine Video",
+    "developer": "xai",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "wan2.2-t2v-plus",
+    "name": "Wan 2.2 T2V Plus",
+    "developer": "qwen",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "wan2.1-t2v-turbo",
+    "name": "Wan 2.1 T2V Turbo",
+    "developer": "qwen",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "wan2.1-i2v-turbo",
+    "name": "Wan 2.1 I2V Turbo",
+    "developer": "qwen",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "cogvideox-3",
+    "name": "CogVideoX-3",
+    "developer": "zhipu",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "cogvideox-2",
+    "name": "CogVideoX-2",
+    "developer": "zhipu",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "MiniMax-Hailuo-02",
+    "name": "MiniMax Hailuo 02",
+    "developer": "minimax",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "video-01",
+    "name": "Video-01",
+    "developer": "minimax",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "nvidia/cosmos-transfer2_5-2b",
+    "name": "Cosmos Transfer 2.5 2B",
+    "developer": "nvidia",
+    "modelType": "video",
+    "protocols": [
+      "openai-video"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "video"
+      ]
+    },
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gpt-4o-mini-tts",
+    "name": "GPT-4o Mini TTS",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "tts-1-hd",
+    "name": "TTS-1 HD",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "tts-1",
+    "name": "TTS-1",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "gpt-4o-transcribe",
+    "name": "GPT-4o Transcribe",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-transcriptions"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "gpt-4o-mini-transcribe",
+    "name": "GPT-4o Mini Transcribe",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-transcriptions"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "whisper-1",
+    "name": "Whisper-1",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "gpt-realtime-2.1",
+    "name": "GPT-Realtime-2.1",
+    "developer": "openai",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech",
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "audio",
+        "image"
+      ],
+      "output": [
+        "text",
+        "audio"
+      ]
+    },
+    "contextLimit": 128000,
+    "outputLimit": 32000,
+    "vision": true,
+    "temperature": false
+  },
+  {
+    "id": "gemini-3.1-flash-tts-preview",
+    "name": "Gemini 3.1 Flash TTS Preview",
+    "developer": "google",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": true
+  },
+  {
+    "id": "gemini-2.5-pro-preview-tts",
+    "name": "Gemini 2.5 Pro Preview TTS",
+    "developer": "google",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": true
+  },
+  {
+    "id": "gemini-2.5-flash-preview-tts",
+    "name": "Gemini 2.5 Flash Preview TTS",
+    "developer": "google",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "gemini-3.5-live-translate-preview",
+    "name": "Gemini 3.5 Live Translate Preview",
+    "developer": "google",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech",
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "audio",
+        "text"
+      ]
+    },
+    "contextLimit": 16384,
+    "vision": false,
+    "temperature": true
+  },
+  {
+    "id": "gemini-3.1-flash-live-preview",
+    "name": "Gemini 3.1 Flash Live Preview",
+    "developer": "google",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech",
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "output": [
+        "text",
+        "audio"
+      ]
+    },
+    "contextLimit": 131072,
+    "outputLimit": 65536,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "qwen3-tts-flash",
+    "name": "Qwen3-TTS Flash",
+    "developer": "qwen",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-asr-flash",
+    "name": "Qwen3-ASR Flash",
+    "developer": "qwen",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-transcriptions"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 53248,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "qwen3-omni-flash-realtime",
+    "name": "Qwen3-Omni Flash Realtime",
+    "developer": "qwen",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech",
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output": [
+        "text",
+        "audio"
+      ]
+    },
+    "contextLimit": 65536,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "qwen3-livetranslate-flash-realtime",
+    "name": "Qwen3-LiveTranslate Flash Realtime",
+    "developer": "qwen",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech",
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output": [
+        "text",
+        "audio"
+      ]
+    },
+    "contextLimit": 53248,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "qwen-omni-turbo-realtime",
+    "name": "Qwen-Omni Turbo Realtime",
+    "developer": "qwen",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech",
+      "openai-audio-transcriptions",
+      "openai-audio-translations"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "output": [
+        "text",
+        "audio"
+      ]
+    },
+    "contextLimit": 32768,
+    "vision": true,
+    "temperature": true
+  },
+  {
+    "id": "voxtral-mini-tts-latest",
+    "name": "Voxtral Mini TTS (latest)",
+    "developer": "mistral",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "voxtral-mini-latest",
+    "name": "Voxtral Mini (latest)",
+    "developer": "mistral",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-transcriptions"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "stepaudio-2.5-tts",
+    "name": "StepAudio 2.5 TTS",
+    "developer": "step",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "stepaudio-2.5-asr",
+    "name": "StepAudio 2.5 ASR",
+    "developer": "step",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-transcriptions"
+    ],
+    "modalities": {
+      "input": [
+        "audio"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "step-tts-2",
+    "name": "Step TTS 2",
+    "developer": "step",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "mimo-v2.5-tts",
+    "name": "MiMo-V2.5-TTS",
+    "developer": "xiaomi",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "mimo-v2.5-tts-voicedesign",
+    "name": "MiMo-V2.5-TTS-VoiceDesign",
+    "developer": "xiaomi",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "mimo-v2.5-tts-voiceclone",
+    "name": "MiMo-V2.5-TTS-VoiceClone",
+    "developer": "xiaomi",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "speech-02-hd",
+    "name": "Speech-02 HD",
+    "developer": "minimax",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "speech-02-turbo",
+    "name": "Speech-02 Turbo",
+    "developer": "minimax",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "nvidia/magpie-tts-zeroshot",
+    "name": "Magpie TTS Zeroshot",
+    "developer": "nvidia",
+    "modelType": "audio",
+    "protocols": [
+      "openai-audio-speech"
+    ],
+    "modalities": {
+      "input": [
+        "text",
+        "audio"
+      ],
+      "output": [
+        "audio"
+      ]
+    },
+    "contextLimit": 8192,
+    "vision": false,
+    "temperature": false
+  },
+  {
+    "id": "decider",
+    "name": "Decider",
+    "developer": "other",
+    "modelType": "systemone",
+    "compatibleModelTypes": [
+      "decisions"
+    ],
+    "protocols": [
+      "typesafe-systemone",
+      "openai-decisions"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  },
+  {
+    "id": "system-one",
+    "name": "System One",
+    "developer": "other",
+    "modelType": "systemone",
+    "protocols": [
+      "typesafe-systemone"
+    ],
+    "modalities": {
+      "input": [
+        "text"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "temperature": false
+  }
+]

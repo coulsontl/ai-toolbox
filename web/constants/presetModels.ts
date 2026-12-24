@@ -82,7 +82,7 @@ export const subscribePresetModels = (listener: PresetModelsListener): (() => vo
   };
 };
 
-const notifyPresetModelsUpdated = () => {
+export const notifyPresetModelsUpdated = () => {
   presetModelsVersion += 1;
   presetModelsListeners.forEach((listener) => listener());
 };

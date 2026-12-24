@@ -248,7 +248,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
     }
     if matches!(
         command,
-        "fetch_remote_preset_models" | "load_cached_preset_models" | "get_models_dev_catalog_status" | "load_models_dev_catalog_presets" |
+        "fetch_remote_preset_models" | "load_cached_preset_models" | "fetch_remote_non_chat_preset_models" | "load_cached_non_chat_preset_models" | "get_models_dev_catalog_status" | "load_models_dev_catalog_presets" |
         "refresh_models_dev_catalog" | "get_opencode_config_path" | "get_opencode_v2_config_mode" |
         "set_opencode_v2_config_mode" | "get_opencode_config_path_info" | "read_opencode_config" | "get_opencode_preview" |
         "save_opencode_auth_config" | "save_opencode_config" | "list_opencode_markdown_agents" | "save_opencode_markdown_agent" |
@@ -1375,6 +1375,8 @@ async fn coding_file_clis_b(
     match command {
         "fetch_remote_preset_models" => invoke_rpc!(crate::coding::preset_models::__rpc_fetch_remote_preset_models, app, args),
         "load_cached_preset_models" => invoke_rpc!(crate::coding::preset_models::__rpc_load_cached_preset_models, app, args),
+        "fetch_remote_non_chat_preset_models" => invoke_rpc!(crate::coding::preset_models::__rpc_fetch_remote_non_chat_preset_models, app, args),
+        "load_cached_non_chat_preset_models" => invoke_rpc!(crate::coding::preset_models::__rpc_load_cached_non_chat_preset_models, app, args),
         "get_models_dev_catalog_status" => invoke_rpc!(crate::coding::preset_models::__rpc_get_models_dev_catalog_status, app, args),
         "load_models_dev_catalog_presets" => invoke_rpc!(crate::coding::preset_models::__rpc_load_models_dev_catalog_presets, app, args),
         "refresh_models_dev_catalog" => invoke_rpc!(crate::coding::preset_models::__rpc_refresh_models_dev_catalog, app, args),
