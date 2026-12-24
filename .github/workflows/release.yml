@@ -488,36 +488,21 @@ jobs:
           echo "Listing bundles in tauri/target..."
           find tauri/target -maxdepth 4 -type f \( -name "*.msi" -o -name "*.dmg" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" -o -name "*.sig" \) 2>/dev/null || true
 
-  # Both macOS architectures are built serially on one arm64 macos-15 runner.
-  # Two parallel macos-26 legs queued behind a congested runner pool and each
-  # paid a cold build; one runner shares the frontend build, sidecar build and
-  # Rust cache across both targets, and macos-15 avoids the macos-26 /
-  # macos-latest backlog.
-  build-macos:
-    name: Build macOS (aarch64 + x86_64)
+  # macOS is split across three jobs: the frontend is built once on Linux, the
+  # two Rust architectures are cross-compiled in parallel on Ubuntu with
+  # cargo-zigbuild (zig + MacOSX11.3.sdk, producing Mach-O binaries), and a
+  # single macos-15 runner only bundles, signs and uploads. This takes Rust
+  # compilation off the resource-constrained Mac runner entirely.
+  build-macos-frontend:
+    name: Build macOS Frontend
     needs: create-release
     permissions:
-      contents: write
-    runs-on: macos-15
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      # Placed before `Inject rolling beta version` on purpose: the injection
-      # rewrites Cargo.toml/Cargo.lock versions, which would invalidate the
-      # cache key if the cache step ran afterwards.
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            tauri -> target
-            cli -> target
-          key: release-macos-dual
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -530,6 +515,87 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # The committed tauri.conf.json always carries the stable version; a
+      # beta build injects the computed rolling version so the executable,
+      # `app.getVersion()` and latest.json all agree on it.
+      - name: Inject rolling beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/set-tauri-version.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Verify injected beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/check-versions.mjs "${{ needs.create-release.outputs.version }}"
+
+      # `tauri-build` embeds `frontendDist: ../dist` when compiled with
+      # `tauri/custom-protocol`, so the same dist/ feeds the Linux
+      # cross-compile legs and the Mac bundler.
+      - name: Build frontend
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm build
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-frontend-dist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  build-macos-bin:
+    name: Cross-compile macOS (${{ matrix.arch }})
+    needs: [create-release, build-macos-frontend]
+    permissions:
+      contents: read
+    # Both architectures compile on ubuntu-24.04-arm (4C/16G): the PoC timed it
+    # 42% faster than ubuntu-latest. Same rationale as `docker-build`: public
+    # repositories get native ARM64 runners for free; if this repository ever
+    # becomes private, switch back to ubuntu-latest.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      # Pinned, PoC-verified digest of ghcr.io/rust-cross/cargo-zigbuild
+      # (rustc 1.93.0, zig 0.16.0, MacOSX11.3.sdk). Do not float to `latest`.
+      ZIGBUILD_IMAGE: ghcr.io/rust-cross/cargo-zigbuild@sha256:e98041d7748fa23021dc2ceabd710cf86548bdec7e934da7cc6c152f15566e69
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: aarch64
+          - target: x86_64-apple-darwin
+            arch: x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-frontend-dist
+          path: dist
+
+      # Placed before `Inject rolling beta version` on purpose: the injection
+      # rewrites Cargo.toml/Cargo.lock versions, which would invalidate the
+      # cache key if the cache step ran afterwards.
+      - name: Cache cargo-zigbuild registry and target dirs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo-zigbuild-cache/registry
+            ~/.cargo-zigbuild-cache/git
+            tauri/target/${{ matrix.target }}
+            cli/target/${{ matrix.target }}
+          key: release-macos-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('tauri/Cargo.lock', 'cli/Cargo.lock') }}
+          restore-keys: |
+            release-macos-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+
       - name: Inject rolling beta version
         if: github.event_name == 'workflow_dispatch'
         run: node scripts/set-tauri-version.mjs "${{ needs.create-release.outputs.version }}"
@@ -541,6 +607,181 @@ jobs:
       - name: Update models.dev.json from models.dev
         run: node scripts/update-models.mjs
         continue-on-error: true
+
+      - name: Pull cargo-zigbuild image
+        shell: bash
+        run: docker pull "$ZIGBUILD_IMAGE"
+
+      # `docker run` instead of a job-level container: the job-level container
+      # would run as root and break actions/cache + download/upload-artifact,
+      # while this invocation runs as the host runner user. HOME and
+      # XDG_CACHE_HOME point at writable /tmp paths inside the container (the
+      # repo and cache mounts are writable because they carry the same numeric
+      # uid), CARGO_HOME lives on the host cache mount, and RUSTUP_HOME / PATH
+      # are inherited from the image (its rustup proxies and cargo-zigbuild
+      # binary live in /usr/local/cargo/bin).
+      - name: Cross-compile with cargo-zigbuild
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          HOST_CACHE_DIR="$HOME/.cargo-zigbuild-cache"
+          mkdir -p "$HOST_CACHE_DIR/registry" "$HOST_CACHE_DIR/git" "out/$ARCH"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp/zigbuild-home \
+            -e XDG_CACHE_HOME=/tmp/zigbuild-cache \
+            -e CARGO_HOME=/cargo-cache \
+            -e CARGO_INCREMENTAL=0 \
+            -e RUST_BACKTRACE=short \
+            -e TARGET="$TARGET" \
+            -e ARCH="$ARCH" \
+            -v "$PWD:/work" \
+            -v "$HOST_CACHE_DIR:/cargo-cache" \
+            -w /work \
+            "$ZIGBUILD_IMAGE" \
+            bash -euo pipefail -c '
+              mkdir -p "$HOME" "$XDG_CACHE_HOME" "out/$ARCH"
+
+              echo "== cargo-zigbuild container toolchain =="
+              rustc --version
+              cargo --version
+              zig version
+              cargo zigbuild --version || true
+              echo "SDKROOT=${SDKROOT:-unset}"
+              ls -la "${SDKROOT:-/opt}"
+
+              echo "== building aitoolbox CLI sidecar for $TARGET =="
+              cargo zigbuild --release --manifest-path cli/Cargo.toml --target "$TARGET"
+
+              echo "== building ai-toolbox desktop app for $TARGET =="
+              cargo zigbuild --release --manifest-path tauri/Cargo.toml --target "$TARGET" --features tauri/custom-protocol
+
+              echo "== collecting binaries =="
+              cp "tauri/target/$TARGET/release/ai-toolbox" "out/$ARCH/ai-toolbox"
+              cp "cli/target/$TARGET/release/aitoolbox" "out/$ARCH/aitoolbox"
+              chmod +x "out/$ARCH/ai-toolbox" "out/$ARCH/aitoolbox"
+              chmod -R a+rX out
+              ls -lh "out/$ARCH"
+            '
+
+      - name: Verify Mach-O binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            aarch64-apple-darwin) EXPECTED_ARCH="arm64" ;;
+            x86_64-apple-darwin) EXPECTED_ARCH="x86_64" ;;
+            *) echo "::error::Unexpected target: $TARGET"; exit 1 ;;
+          esac
+
+          for binary in "out/$ARCH/ai-toolbox" "out/$ARCH/aitoolbox"; do
+            if [ ! -s "$binary" ]; then
+              echo "::error::Missing or empty binary: $binary"
+              exit 1
+            fi
+            file_info="$(file -b "$binary")"
+            echo "$binary => $file_info"
+            if [[ "$file_info" != *Mach-O* ]]; then
+              echo "::error::$binary is not a Mach-O binary: $file_info"
+              exit 1
+            fi
+            if [[ "$file_info" != *"$EXPECTED_ARCH"* ]]; then
+              echo "::error::$binary architecture mismatch (expected $EXPECTED_ARCH): $file_info"
+              exit 1
+            fi
+          done
+          ls -lh "out/$ARCH"
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-bin-${{ matrix.arch }}
+          path: out/${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  build-macos:
+    name: Bundle & Sign macOS (aarch64 + x86_64)
+    needs: [create-release, build-macos-frontend, build-macos-bin]
+    permissions:
+      contents: write
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Must run before bundling: it rewrites tauri.conf.json's version, which
+      # drives the `.dmg` filename and the Info.plist version on beta builds.
+      - name: Inject rolling beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/set-tauri-version.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Verify injected beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/check-versions.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-frontend-dist
+          path: dist
+
+      - name: Download aarch64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-bin-aarch64
+          path: prebuilt/aarch64
+
+      - name: Download x64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-bin-x64
+          path: prebuilt/x64
+
+      # `tauri bundle` does not compile anything: it copies the main binary
+      # from `target/<triple>/release/<cargo bin name>` and resolves the
+      # externalBin sidecar as `binaries/<name>-<triple>` relative to
+      # tauri.conf.json.
+      - name: Stage prebuilt binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p \
+            tauri/target/aarch64-apple-darwin/release \
+            tauri/target/x86_64-apple-darwin/release \
+            tauri/binaries
+          install -m 755 prebuilt/aarch64/ai-toolbox tauri/target/aarch64-apple-darwin/release/ai-toolbox
+          install -m 755 prebuilt/x64/ai-toolbox tauri/target/x86_64-apple-darwin/release/ai-toolbox
+          install -m 755 prebuilt/aarch64/aitoolbox tauri/binaries/aitoolbox-aarch64-apple-darwin
+          install -m 755 prebuilt/x64/aitoolbox tauri/binaries/aitoolbox-x86_64-apple-darwin
+          for binary in \
+            tauri/target/aarch64-apple-darwin/release/ai-toolbox \
+            tauri/target/x86_64-apple-darwin/release/ai-toolbox \
+            tauri/binaries/aitoolbox-aarch64-apple-darwin \
+            tauri/binaries/aitoolbox-x86_64-apple-darwin; do
+            echo "=== $binary ==="
+            file "$binary"
+            lipo -info "$binary"
+            otool -L "$binary" || true
+          done
 
       - name: Prepare Tauri signing key
         shell: bash
@@ -588,43 +829,6 @@ jobs:
           fi
           echo "✅ Tauri signing key prepared"
 
-      - name: Verify Rust and Tauri toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v cargo
-          cargo --version
-          cargo metadata --manifest-path tauri/Cargo.toml --no-deps --format-version 1 >/dev/null
-          pnpm tauri --version
-
-      # Built once here so neither per-architecture `tauri build` invocation
-      # below reruns `pnpm build` (the sidecar config overrides
-      # `beforeBuildCommand` with an empty string).
-      - name: Build frontend
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: pnpm build
-
-      - name: Build aitoolbox CLI sidecar (aarch64 & x86_64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p tauri/binaries
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --manifest-path cli/Cargo.toml --target "$target"
-            cp "cli/target/$target/release/aitoolbox" "tauri/binaries/aitoolbox-$target"
-            chmod +x "tauri/binaries/aitoolbox-$target"
-          done
-          # `beforeBuildCommand: ""` disables the hook for the two tauri-action
-          # invocations below; the CLI merges this config over tauri.conf.json.
-          printf '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["binaries/aitoolbox"]}}\n' > tauri/tauri.cli-bundle.json
-          # tauri-action parses `args` with string-argv, which treats a
-          # backslash as an escape character (measured: `D:\a\x` becomes
-          # `D:ax`). Publish a forward-slash absolute path so the same value
-          # survives both string-argv and the Tauri CLI's file lookup.
-          CONFIG_PATH="$(node -e "process.stdout.write(process.cwd().split(String.fromCharCode(92)).join('/') + '/tauri/tauri.cli-bundle.json')")"
-          echo "TAURI_CLI_BUNDLE_CONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
-
       - name: Prepare Apple code signing (optional)
         shell: bash
         env:
@@ -671,72 +875,133 @@ jobs:
           fi
           echo "✅ Apple code signing environment prepared"
 
-      - name: Build Tauri App (aarch64-apple-darwin)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          NODE_OPTIONS: --max-old-space-size=4096
-        with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          tauriScript: pnpm tauri
-          projectPath: tauri
-          # `tauri.conf.json` sets `createUpdaterArtifacts`, so every build leg
-          # produces its own `latest.json` and would race on the same release
-          # asset. `assemble-latest-json` builds the manifest once from all
-          # platforms instead.
-          includeUpdaterJson: false
-          args: --target aarch64-apple-darwin --bundles dmg,app --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
-
-      - name: Build Tauri App (x86_64-apple-darwin)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          NODE_OPTIONS: --max-old-space-size=4096
-        with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          tauriScript: pnpm tauri
-          projectPath: tauri
-          includeUpdaterJson: false
-          args: --target x86_64-apple-darwin --bundles dmg,app --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
-
-      # The macOS updater archive is uploaded by tauri-action under a fixed
-      # name (`AI.Toolbox_<arch>.app.tar.gz`). A new build would overwrite
-      # the bytes behind a URL that the previous published manifest still
-      # references, so old clients would download the new archive and fail
-      # signature verification. Upload a versioned copy and remove the fixed
-      # name; manifests only ever point at versioned archives.
-      - name: Version the macOS updater assets
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-          TAG: ${{ env.RELEASE_TAG }}
-          VERSION: ${{ needs.create-release.outputs.version }}
+      # No Cargo compilation here: `tauri bundle` consumes the staged binaries
+      # and `tauri.cli-bundle.json` adds the externalBin sidecar on top of
+      # tauri.conf.json (which keeps createUpdaterArtifacts=true).
+      - name: Bundle macOS apps (no Cargo compilation)
         shell: bash
         run: |
           set -euo pipefail
-          for arch in aarch64 x64; do
-            fixed="AI.Toolbox_${arch}.app.tar.gz"
-            tmp=$(mktemp -d)
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              --pattern "$fixed" --pattern "${fixed}.sig" --dir "$tmp"
-            versioned="AI.Toolbox_${VERSION}_${arch}.app.tar.gz"
-            cp "$tmp/$fixed" "$tmp/$versioned"
-            cp "$tmp/${fixed}.sig" "$tmp/${versioned}.sig"
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              "$tmp/$versioned" "$tmp/${versioned}.sig"
-            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
-              --jq '.[] | [.id, .name] | @tsv' |
-            while IFS=$'\t' read -r asset_id asset_name; do
-              if [ "$asset_name" = "$fixed" ] || [ "$asset_name" = "${fixed}.sig" ]; then
-                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+          printf '{"bundle":{"externalBin":["binaries/aitoolbox"]}}\n' > tauri/tauri.cli-bundle.json
+          CONFIG_PATH="$PWD/tauri/tauri.cli-bundle.json"
+          echo "Using merged config: $CONFIG_PATH"
+          cat "$CONFIG_PATH"
+          pnpm tauri bundle --target aarch64-apple-darwin --bundles dmg,app --config "$CONFIG_PATH"
+          pnpm tauri bundle --target x86_64-apple-darwin --bundles dmg,app --config "$CONFIG_PATH"
+
+      - name: Verify .app code signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            app=""
+            for candidate in "tauri/target/$target/release/bundle/macos/"*.app; do
+              if [ -d "$candidate" ]; then
+                app="$candidate"
+                break
               fi
             done
-            echo "Uploaded $versioned; removed the fixed-name assets."
+            if [ -z "$app" ]; then
+              echo "::error::No .app bundle found for $target"
+              exit 1
+            fi
+            echo "=== $app ==="
+            codesign -vvv --deep --strict "$app"
+            codesign -dv --verbose=2 "$app" 2>&1 | grep -E 'Identifier|TeamIdentifier|Signature|CodeDirectory|Authority' || true
+          done
+
+      # Upload through the REST API by release id rather than by tag: a draft
+      # release's tag can answer 404 through `gh release upload`, and the
+      # versioned beta archive names never touch the fixed-name assets the
+      # previous published manifest still references. Beta builds upload
+      # versioned archives; stable tag releases keep the fixed names (v1.2.7
+      # contract).
+      - name: Stage and upload macOS release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+          IS_BETA: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          for pair in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x64"; do
+            target="${pair%%:*}"
+            arch="${pair##*:}"
+            bundle_dir="tauri/target/$target/release/bundle"
+
+            dmg_src="$bundle_dir/dmg/AI Toolbox_${VERSION}_${arch}.dmg"
+            if [ ! -s "$dmg_src" ]; then
+              echo "::error::Missing DMG for $target: $dmg_src"
+              exit 1
+            fi
+            cp "$dmg_src" "upload/AI.Toolbox_${VERSION}_${arch}.dmg"
+
+            archive_src="$bundle_dir/macos/AI Toolbox.app.tar.gz"
+            if [ ! -s "$archive_src" ]; then
+              echo "::error::Missing updater archive for $target: $archive_src"
+              exit 1
+            fi
+            if [ "$IS_BETA" = "true" ]; then
+              archive_name="AI.Toolbox_${VERSION}_${arch}.app.tar.gz"
+            else
+              archive_name="AI.Toolbox_${arch}.app.tar.gz"
+            fi
+            cp "$archive_src" "upload/$archive_name"
+            if [ -s "${archive_src}.sig" ]; then
+              cp "${archive_src}.sig" "upload/${archive_name}.sig"
+            fi
+          done
+
+          REQUIRED_FILES=()
+          for arch in aarch64 x64; do
+            REQUIRED_FILES+=("upload/AI.Toolbox_${VERSION}_${arch}.dmg")
+            if [ "$IS_BETA" = "true" ]; then
+              archive_name="AI.Toolbox_${VERSION}_${arch}.app.tar.gz"
+            else
+              archive_name="AI.Toolbox_${arch}.app.tar.gz"
+            fi
+            REQUIRED_FILES+=("upload/$archive_name")
+            if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              REQUIRED_FILES+=("upload/${archive_name}.sig")
+            fi
+          done
+          for file in "${REQUIRED_FILES[@]}"; do
+            if [ ! -s "$file" ]; then
+              echo "::error::Expected release asset missing or empty: $file"
+              exit 1
+            fi
+          done
+          ls -lh upload
+
+          # Delete same-named assets first so a re-run overwrites idempotently
+          # (equivalent to `gh release upload --clobber`, addressed by id).
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+            --jq '.[] | [.id, .name] | @tsv' > existing-assets.tsv
+          for filepath in upload/*; do
+            filename="$(basename "$filepath")"
+            while IFS=$'\t' read -r asset_id asset_name; do
+              [ -n "$asset_id" ] || continue
+              if [ "$asset_name" = "$filename" ]; then
+                echo "Deleting existing asset: $filename ($asset_id)"
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+              fi
+            done < existing-assets.tsv
+          done
+
+          for filepath in upload/*; do
+            filename="$(basename "$filepath")"
+            echo "Uploading $filename ..."
+            curl -fsSL --retry 3 --retry-delay 5 -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$filepath" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$filename"
+            echo
+            echo "Uploaded $filename"
           done
 
       - name: List generated bundles (debug)
@@ -1332,7 +1597,7 @@ jobs:
   mark-beta-failed:
     name: Restore the beta release after a failed round
     runs-on: ubuntu-latest
-    needs: [create-release, build, build-macos, test]
+    needs: [create-release, build, build-macos-frontend, build-macos-bin, build-macos, test]
     if: github.event_name == 'workflow_dispatch' && failure() && !cancelled()
     permissions:
       contents: write
