@@ -304,27 +304,10 @@ fn exit_watchdog_due(request_still_pending: bool) -> bool {
 }
 
 /// Bring the main window forward, rebuilding it first when lightweight mode
-/// destroyed it.
+/// destroyed it. Delegates to the asynchronous wake path so no blocking native
+/// webview creation runs inside the tray menu callback.
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if crate::lightweight::is_lightweight_mode() {
-        if let Err(error) = crate::lightweight::exit_lightweight_mode(app) {
-            eprintln!("Failed to exit lightweight mode: {error}");
-        }
-        return;
-    }
-    // macOS: Switch back to Regular mode to show in Dock
-    #[cfg(target_os = "macos")]
-    {
-        use tauri::ActivationPolicy;
-        let _ = app.set_activation_policy(ActivationPolicy::Regular);
-    }
-
-    if let Some(window) = crate::main_window(app) {
-        // show() does not restore a minimized window on Windows.
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    crate::lightweight::wake_main_window(app, "tray_show");
 }
 
 /// Bring the main window forward and navigate it to `path`. In lightweight
@@ -476,20 +459,18 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 navigate_main_window_to_route(app, PLUGINS_PERSONAS_PATH);
             } else if event_id == TRAY_LIGHTWEIGHT_MENU_ID {
                 if crate::lightweight::is_lightweight_mode() {
-                    if let Err(e) = crate::lightweight::exit_lightweight_mode(app) {
-                        eprintln!("Failed to exit lightweight mode: {}", e);
-                    }
+                    crate::lightweight::wake_main_window(app, "tray_toggle");
                 } else {
                     // Persist while the window is alive: the plugin cannot read
                     // it after entering lightweight mode destroys it.
                     use tauri_plugin_window_state::AppHandleExt;
                     if let Err(error) = app.save_window_state(crate::WINDOW_STATE_FLAGS) {
-                        eprintln!(
+                        log::warn!(
                             "Failed to persist window state before lightweight mode: {error}"
                         );
                     }
                     if let Err(e) = crate::lightweight::enter_lightweight_mode(app) {
-                        eprintln!("Failed to enter lightweight mode: {}", e);
+                        log::warn!("Failed to enter lightweight mode: {}", e);
                     }
                 }
             } else if event_id == TRAY_QUIT_MENU_ID {

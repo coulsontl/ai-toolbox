@@ -1159,24 +1159,11 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // When a second instance is launched, show and focus the existing window
-            if lightweight::is_lightweight_mode() {
-                if let Err(e) = lightweight::exit_lightweight_mode(app) {
-                    warn!("Failed to exit lightweight mode on second instance: {e}");
-                }
-                return;
-            }
-            if let Some(window) = main_window(app) {
-                // macOS: Switch back to Regular mode to show in Dock
-                #[cfg(target_os = "macos")]
-                {
-                    use tauri::ActivationPolicy;
-                    let _ = app.set_activation_policy(ActivationPolicy::Regular);
-                }
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            info!(
+                "收到第二实例唤醒请求 (lightweight_mode={})",
+                lightweight::is_lightweight_mode()
+            );
+            lightweight::wake_main_window(app, "single_instance");
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
@@ -1199,20 +1186,10 @@ pub fn run() {
             info!("开始执行 setup()...");
             let app_handle = app.handle().clone();
 
-            #[cfg(all(feature = "desktop", target_os = "linux"))]
-            if auto_downgrade_enabled {
-                start_linux_wayland_webview_auto_downgrade_watchdog(
-                    app_handle.clone(),
-                    wayland_webview_workaround_level,
-                    egl_failure_flag.clone(),
-                    single_instance_lock_holder.clone(),
-                );
-            }
-
-            // Create main window with platform-specific configuration
+            // Resolve the asset scope and initialize data/cache directories
+            // before deciding whether to create the main window: a
+            // start_lightweight launch skips window creation entirely.
             app_paths::configure_image_asset_scope(&app_handle, &app_paths::resolved_data_dir())?;
-            info!("正在创建主窗口...");
-            let _window = build_main_window(&app_handle, None).expect("Failed to create main window");
 
             // Create app data directory
             info!("正在获取应用数据目录...");
@@ -1260,8 +1237,8 @@ pub fn run() {
                         {
                             // DB schema is too new to open. Instead of a native
                             // dialog + browser, record the recovery message and
-                            // show the main window so the frontend can render the
-                            // auto-upgrade recovery screen (no DB access).
+                            // build the main window so the frontend can render
+                            // the auto-upgrade recovery screen (no DB access).
                             let message = db::migrations::future_schema_user_message(&e);
                             if let Some(recovery) =
                                 app_handle.try_state::<startup_recovery::StartupRecovery>()
@@ -1270,16 +1247,56 @@ pub fn run() {
                                     *guard = Some(message);
                                 }
                             }
-                            if let Some(window) = main_window(&app_handle) {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
+                            // Startup settings are only read after the database
+                            // opens, so the main window has not been created yet.
+                            let window = build_main_window(&app_handle, None)
+                                .expect("Failed to create main window");
+                            let _ = window.show();
+                            let _ = window.set_focus();
                             return Ok(());
                         }
                     }
                     panic!("Failed to initialize SQLite database: {}", e);
                 }
             };
+
+            // Read startup behavior synchronously before creating the main
+            // window, so start_lightweight can skip build_main_window entirely
+            // instead of creating WebView2 just to destroy it moments later.
+            let (launch_on_startup, keep_computer_awake, start_minimized, start_lightweight) =
+                match settings::store::load_settings_from_sqlite_state(&db_state) {
+                    Ok(settings) => (
+                        settings.launch_on_startup,
+                        settings.keep_computer_awake,
+                        settings.start_minimized,
+                        settings.start_lightweight,
+                    ),
+                    Err(error) => {
+                        warn!("读取启动设置失败: {}", error);
+                        (false, false, false, false)
+                    }
+                };
+
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            if !start_lightweight && auto_downgrade_enabled {
+                start_linux_wayland_webview_auto_downgrade_watchdog(
+                    app_handle.clone(),
+                    wayland_webview_workaround_level,
+                    egl_failure_flag.clone(),
+                    single_instance_lock_holder.clone(),
+                );
+            }
+
+            if start_lightweight {
+                // Start directly in lightweight mode without creating the main
+                // window (and its native WebView2).
+                lightweight::enter_lightweight_mode_at_startup(&app_handle);
+            } else {
+                // Create main window with platform-specific configuration
+                info!("正在创建主窗口...");
+                let _window = build_main_window(&app_handle, None)
+                    .expect("Failed to create main window");
+            }
 
             tauri::async_runtime::block_on(async {
                 if let Err(e) =
@@ -1527,37 +1544,25 @@ pub fn run() {
             });
 
             // Enable auto-launch if setting is true, and handle start_minimized /
-            // start_lightweight
+            // start_lightweight using the settings read before window creation.
             let app_handle_clone = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                let (start_minimized, start_lightweight) = {
-                    let sqlite_state = app_handle_clone.state::<SqliteDbState>();
-                    match settings::store::load_settings_from_sqlite_state(&sqlite_state) {
-                        Ok(settings) => {
-                            if settings.launch_on_startup {
-                                let _ = auto_launch::enable_auto_launch();
-                            }
-                            if settings.keep_computer_awake {
-                                if let Err(error) = keep_awake::set_keep_awake(true).await {
-                                    warn!("Failed to restore keep awake at startup: {error}");
-                                }
-                            }
-                            (settings.start_minimized, settings.start_lightweight)
-                        }
-                        Err(error) => {
-                            warn!("读取启动设置失败: {}", error);
-                            (false, false)
-                        }
+                if launch_on_startup {
+                    let _ = auto_launch::enable_auto_launch();
+                }
+                if keep_computer_awake {
+                    if let Err(error) = keep_awake::set_keep_awake(true).await {
+                        warn!("Failed to restore keep awake at startup: {error}");
                     }
-                }; // db lock released here
+                }
 
                 if start_lightweight {
-                    // Enter lightweight mode at startup: destroy the window before
-                    // it is ever shown (no meaningful geometry to save).
-                    if let Err(e) = lightweight::enter_lightweight_mode(&app_handle_clone) {
-                        warn!("Failed to enter lightweight mode at startup: {e}");
-                    }
-                } else if !start_minimized {
+                    // The window was never created; entering lightweight mode
+                    // already happened synchronously in setup().
+                    return;
+                }
+
+                if !start_minimized {
                     // Show window unless start_minimized is enabled
                     if let Some(window) = main_window(&app_handle_clone) {
                         let _ = window.show();
@@ -3410,18 +3415,7 @@ pub fn run() {
                 // Handle macOS dock icon click when app is hidden
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
-                    use tauri::ActivationPolicy;
-                    // Switch back to Regular mode to show in Dock
-                    let _ = app_handle.set_activation_policy(ActivationPolicy::Regular);
-                    if let Some(window) = main_window(app_handle) {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    } else if lightweight::is_lightweight_mode() {
-                        // Dock click while in lightweight mode: rebuild the window.
-                        if let Err(e) = lightweight::exit_lightweight_mode(app_handle) {
-                            warn!("Failed to exit lightweight mode on Reopen: {e}");
-                        }
-                    }
+                    lightweight::wake_main_window(app_handle, "macos_reopen");
                 }
                 // Destroying the main window in lightweight mode leaves no alive
                 // window, which Tauri reports as an automatic ExitRequested with no

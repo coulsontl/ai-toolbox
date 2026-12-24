@@ -25,7 +25,6 @@ mod utils;
 
 use std::sync::Mutex;
 
-use log::warn;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -108,26 +107,12 @@ pub fn handle_deeplink_url(app: &AppHandle, url: &str, focus_window: bool) -> bo
     }
 }
 
-/// Show and focus the main window (mirror of the existing single-instance
-/// callback behavior). Rebuilds the window first when the app is in
-/// lightweight mode (main window destroyed). No-op if the window doesn't exist.
+/// Show and focus the main window through the shared lightweight-mode wake
+/// path. Rebuilds the window asynchronously when lightweight mode destroyed it
+/// (never synchronously, since Windows dispatches deep links inside a
+/// main-thread `WM_COPYDATA` callback).
 fn focus_main_window(app: &AppHandle) {
-    if crate::lightweight::is_lightweight_mode() {
-        if let Err(e) = crate::lightweight::exit_lightweight_mode(app) {
-            warn!("Failed to exit lightweight mode on deeplink: {e}");
-        }
-        return;
-    }
-    if let Some(window) = crate::main_window(app) {
-        #[cfg(target_os = "macos")]
-        {
-            use tauri::ActivationPolicy;
-            let _ = app.set_activation_policy(ActivationPolicy::Regular);
-        }
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    crate::lightweight::wake_main_window(app, "deeplink");
 }
 
 /// Register the `on_open_url` handler. Must be called from `setup()` after the

@@ -264,7 +264,7 @@ async fn native_guard() -> tokio::sync::MutexGuard<'static, ()> {
 ///
 /// The barrier is a task posted to the same queue, so once it has run, every
 /// teardown queued before it has run too.
-async fn settle_main_thread<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+pub(crate) async fn settle_main_thread<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let (tx, rx) = std::sync::mpsc::channel();
     if app
         .run_on_main_thread(move || {

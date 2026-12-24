@@ -5,6 +5,11 @@ use tauri::{Manager, Runtime};
 
 static LIGHTWEIGHT_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Set once `window.destroy()` succeeds in [`enter_lightweight_mode`]. The next
+/// wake-up consumes this flag and waits for the queued `WindowMessage::Destroy`
+/// to settle on the main thread before creating a fresh native webview.
+static NEEDS_TEARDOWN_SETTLE: AtomicBool = AtomicBool::new(false);
+
 /// Window geometry captured before the main window is destroyed, restored when
 /// the window is rebuilt. Physical pixels are converted to logical units so the
 /// values can be fed back into `WebviewWindowBuilder`.
@@ -58,6 +63,16 @@ fn take_saved_geometry() -> Option<WindowGeometry> {
         .and_then(|mut guard| guard.take())
 }
 
+/// Put back geometry captured before a rebuild that failed. A non-empty slot
+/// wins, so a newer concurrently captured value is never overwritten.
+fn restore_saved_geometry_if_empty(geometry: Option<WindowGeometry>) {
+    if let Ok(mut guard) = SAVED_GEOMETRY.lock() {
+        if guard.is_none() {
+            *guard = geometry;
+        }
+    }
+}
+
 fn capture_window_geometry<R: Runtime>(window: &tauri::Window<R>) -> Option<WindowGeometry> {
     // A never-shown window (e.g. start-lightweight startup) has no meaningful
     // geometry worth restoring on rebuild.
@@ -83,6 +98,12 @@ pub fn is_lightweight_mode() -> bool {
 }
 
 fn refresh_tray_menus_async<R: Runtime>(app: &tauri::AppHandle<R>) {
+    // Skip before `tray::create_tray` manages `TrayIcon` (e.g. cold-start
+    // deep-link wake-up during `setup()`), otherwise `refresh_tray_menus`
+    // would panic looking up `app.state::<TrayIcon>()`.
+    if app.try_state::<tauri::tray::TrayIcon>().is_none() {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = crate::tray::refresh_tray_menus(&app).await;
@@ -102,6 +123,29 @@ fn show_and_focus_main_window<R: Runtime>(app: &tauri::AppHandle<R>, window: &ta
     let _ = window.set_focus();
 }
 
+/// Enter lightweight mode directly during `setup()` so a cold start with
+/// `start_lightweight = true` never builds and immediately destroys a native
+/// WebView2 window.
+pub fn enter_lightweight_mode_at_startup<R: Runtime>(app: &tauri::AppHandle<R>) {
+    LIGHTWEIGHT_MODE.store(true, Ordering::Release);
+
+    if let Some(state) = app.try_state::<crate::coding::deeplink::DeepLinkState>() {
+        state.mark_frontend_not_ready();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::ActivationPolicy;
+        let _ = app.set_activation_policy(ActivationPolicy::Accessory);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+
+    // The tray has not been created yet during setup(), so there are no tray
+    // menus to refresh here; `create_tray` reads the current mode on creation.
+    log::info!("Entered lightweight mode (startup)");
+}
+
 /// Destroy the main window to release WebView memory while keeping the backend
 /// (tray, gateway, schedulers) running. Idempotent: entering again while the
 /// window is already absent just re-asserts the flag.
@@ -113,16 +157,24 @@ pub fn enter_lightweight_mode<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(
         .map(|state| state.mark_frontend_not_ready())
         .unwrap_or(false);
 
+    // macOS: hide the app from the Dock even when there is no live main window
+    // to destroy (re-entering lightweight mode is idempotent).
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::ActivationPolicy;
+        let _ = app.set_activation_policy(ActivationPolicy::Accessory);
+    }
+
     if let Some(window) = crate::main_window(app) {
         store_saved_geometry(capture_window_geometry(&window));
 
-        #[cfg(target_os = "macos")]
-        {
-            use tauri::ActivationPolicy;
-            let _ = app.set_activation_policy(ActivationPolicy::Accessory);
-        }
-
+        // Destroying a webview only queues its native teardown on the main
+        // thread. Mark settle-needed *before* calling `destroy()` so a
+        // concurrent wake-up cannot slip between `destroy()` returning and
+        // this flag being observed.
+        let previous_teardown_settle = NEEDS_TEARDOWN_SETTLE.swap(true, Ordering::AcqRel);
         if let Err(error) = window.destroy() {
+            NEEDS_TEARDOWN_SETTLE.store(previous_teardown_settle, Ordering::Release);
             LIGHTWEIGHT_MODE.store(previous_mode, Ordering::Release);
             if frontend_was_ready {
                 if let Some(state) = deeplink_state {
@@ -138,32 +190,97 @@ pub fn enter_lightweight_mode<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(
     Ok(())
 }
 
-/// Rebuild the main window from its saved geometry and leave lightweight mode.
-/// When the window is already alive this only brings it to the front.
-pub fn exit_lightweight_mode<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
-    if let Some(window) = crate::main_window(app) {
-        show_and_focus_main_window(app, &window);
-        LIGHTWEIGHT_MODE.store(false, Ordering::Release);
-        refresh_tray_menus_async(app);
-        return Ok(());
+/// Wake (or rebuild) the main window without blocking the caller.
+///
+/// This is the single entry point for every wake source: second-instance
+/// activation, tray menu clicks, deep links and macOS Reopen.
+///
+/// Why the work always runs on a spawned task, never inline:
+/// - On Windows, `tauri-plugin-single-instance` delivers second-instance
+///   activations inside a synchronous cross-process
+///   `SendMessageW(hwnd, WM_COPYDATA, ...)` call. The deep-link plugin's
+///   Windows URL handoff uses the same `WM_COPYDATA` path, and tray menu
+///   clicks arrive in `on_menu_event` on the main thread.
+/// - `tauri-runtime-wry` executes `send_user_message` (and
+///   `app.run_on_main_thread`) synchronously and inline when called from the
+///   main thread. Building a WebView2 window inside the `WM_COPYDATA` stack
+///   frame runs WebView2 creation and its message pump inside a cross-process
+///   synchronous `SendMessage` call, deadlocking both processes: the existing
+///   instance hangs (`AppHangB1`) and the launching instance blocks in
+///   `SendMessageW`.
+/// - Spawning a Tokio task and creating the window inside `spawn_blocking`
+///   keeps it off the main-thread callback stack, so `tauri-runtime-wry` posts
+///   `Message::CreateWindow` to the top-level event loop instead of running it
+///   inline.
+pub fn wake_main_window<R: Runtime>(app: &tauri::AppHandle<R>, source: &'static str) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        wake_main_window_async(app, source).await;
+    });
+}
+
+async fn wake_main_window_async<R: Runtime>(app: tauri::AppHandle<R>, source: &'static str) {
+    // Share the lock with mini-browser/plugin webview creation so native
+    // webview operations stay serialized, and so two concurrent wake requests
+    // cannot both attempt to recreate the "main" window.
+    let _guard = crate::mini_browser::native_webview_lock().await;
+
+    // Wait for any queued teardown of the previous webview to run on the main
+    // thread before creating a new WebView2 environment.
+    if NEEDS_TEARDOWN_SETTLE.swap(false, Ordering::AcqRel) {
+        crate::mini_browser::settle_main_thread(&app).await;
+    }
+
+    if let Some(window) = crate::main_window(&app) {
+        show_and_focus_main_window(&app, &window);
+        if LIGHTWEIGHT_MODE.swap(false, Ordering::AcqRel) {
+            refresh_tray_menus_async(&app);
+            log::info!("Exited lightweight mode ({source})");
+        }
+        return;
     }
 
     let geometry = take_saved_geometry();
-    crate::build_main_window(app, geometry)
-        .map_err(|e| format!("Failed to rebuild main window: {e}"))?;
+    let app_for_build = app.clone();
+    let build_result = tokio::task::spawn_blocking(move || {
+        crate::build_main_window(&app_for_build, geometry).map(|_| ())
+    })
+    .await;
 
-    if let Some(window) = crate::main_window(app) {
-        show_and_focus_main_window(app, &window);
+    match build_result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            restore_saved_geometry_if_empty(geometry);
+            log::warn!("Failed to exit lightweight mode ({source}): {error}");
+            return;
+        }
+        Err(error) => {
+            restore_saved_geometry_if_empty(geometry);
+            log::warn!("Failed to exit lightweight mode ({source}): {error}");
+            return;
+        }
+    }
+
+    if let Some(window) = crate::main_window(&app) {
+        show_and_focus_main_window(&app, &window);
     }
     LIGHTWEIGHT_MODE.store(false, Ordering::Release);
-    refresh_tray_menus_async(app);
-    log::info!("Exited lightweight mode");
-    Ok(())
+    refresh_tray_menus_async(&app);
+    log::info!("Exited lightweight mode ({source})");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialize tests that touch process-wide lightweight state.
+    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_test_state() -> std::sync::MutexGuard<'static, ()> {
+        TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn converts_physical_metrics_to_logical_units() {
@@ -185,6 +302,7 @@ mod tests {
 
     #[test]
     fn saved_geometry_round_trips_once() {
+        let _guard = lock_test_state();
         store_saved_geometry(None);
         assert!(take_saved_geometry().is_none());
 
@@ -201,5 +319,62 @@ mod tests {
         assert!(take_saved_geometry().is_none());
 
         store_saved_geometry(None);
+    }
+
+    #[test]
+    fn restore_saved_geometry_restores_empty_slot() {
+        let _guard = lock_test_state();
+        store_saved_geometry(None);
+
+        let geometry = WindowGeometry {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 600.0,
+            maximized: true,
+        };
+        restore_saved_geometry_if_empty(Some(geometry));
+        assert_eq!(take_saved_geometry(), Some(geometry));
+        assert!(take_saved_geometry().is_none());
+
+        store_saved_geometry(None);
+    }
+
+    #[test]
+    fn restore_saved_geometry_keeps_existing_geometry() {
+        let _guard = lock_test_state();
+        let existing = WindowGeometry {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            maximized: false,
+        };
+        let newer = WindowGeometry {
+            x: 5.0,
+            y: 6.0,
+            width: 7.0,
+            height: 8.0,
+            maximized: true,
+        };
+        store_saved_geometry(Some(existing));
+
+        restore_saved_geometry_if_empty(Some(newer));
+        assert_eq!(take_saved_geometry(), Some(existing));
+
+        store_saved_geometry(None);
+    }
+
+    #[test]
+    fn teardown_settle_flag_is_consumed_once() {
+        let _guard = lock_test_state();
+        NEEDS_TEARDOWN_SETTLE.store(false, Ordering::Release);
+        assert!(!NEEDS_TEARDOWN_SETTLE.swap(false, Ordering::AcqRel));
+
+        NEEDS_TEARDOWN_SETTLE.store(true, Ordering::Release);
+        assert!(NEEDS_TEARDOWN_SETTLE.swap(false, Ordering::AcqRel));
+        assert!(!NEEDS_TEARDOWN_SETTLE.swap(false, Ordering::AcqRel));
+
+        NEEDS_TEARDOWN_SETTLE.store(false, Ordering::Release);
     }
 }
