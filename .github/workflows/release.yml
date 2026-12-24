@@ -302,14 +302,6 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             bundle: nsis,msi
-          # macos-26 is the arm64 image; the x64 leg cross-compiles there
-          # instead of using the slower Intel runner.
-          - platform: macos-26
-            target: x86_64-apple-darwin
-            bundle: dmg,app
-          - platform: macos-26
-            target: aarch64-apple-darwin
-            bundle: dmg,app
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundle: deb,appimage,rpm
@@ -324,10 +316,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Add macOS targets
-        if: runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # Placed before `Inject rolling beta version` on purpose: the injection
+      # rewrites Cargo.toml/Cargo.lock versions, which would invalidate the
+      # cache key if the cache step ran afterwards.
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tauri -> target
+            cli -> target
+          key: release-${{ matrix.target }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -452,8 +450,182 @@ jobs:
           CONFIG_PATH="$(node -e "process.stdout.write(process.cwd().split(String.fromCharCode(92)).join('/') + '/tauri/tauri.cli-bundle.json')")"
           echo "TAURI_CLI_BUNDLE_CONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
 
+      - name: Build Tauri App
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          NODE_OPTIONS: --max-old-space-size=4096
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tauriScript: pnpm tauri
+          projectPath: tauri
+          # `tauri.conf.json` sets `createUpdaterArtifacts`, so every matrix leg
+          # produces its own `latest.json` and tries to upload it to the same
+          # release. They race: the first wins and the rest get
+          # `Not Found - update-a-release-asset` (2026-10-31, the Windows leg
+          # failed that way after macOS had already uploaded). The manifest is
+          # assembled once from all platforms by `assemble-latest-json`, so the
+          # per-leg upload is both redundant and the source of the race.
+          includeUpdaterJson: false
+          # WiX msi requires a numeric-only prerelease identifier (<= 65535),
+          # which the rolling beta stamp `beta.261024a` can never satisfy; the
+          # beta channel ships NSIS only, formal releases keep both bundles.
+          #
+          # The sidecar config must be absolute: tauri-action resolves a
+          # relative `--config` against `projectPath` (tauri/), while `pnpm
+          # tauri` launches the CLI with the repository root as its cwd (pnpm
+          # walks up to the package.json that defines the script), so a
+          # relative path cannot satisfy both. The path is published by the
+          # sidecar step with forward slashes (see the string-argv note).
+          args: --target ${{ matrix.target }} --bundles ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'windows-latest' && 'nsis' || matrix.bundle }} --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
+
+      - name: List generated bundles (debug)
+        if: always()
+        shell: bash
+        run: |
+          echo "Listing bundles in tauri/target..."
+          find tauri/target -maxdepth 4 -type f \( -name "*.msi" -o -name "*.dmg" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" -o -name "*.sig" \) 2>/dev/null || true
+
+  # Both macOS architectures are built serially on one arm64 macos-15 runner.
+  # Two parallel macos-26 legs queued behind a congested runner pool and each
+  # paid a cold build; one runner shares the frontend build, sidecar build and
+  # Rust cache across both targets, and macos-15 avoids the macos-26 /
+  # macos-latest backlog.
+  build-macos:
+    name: Build macOS (aarch64 + x86_64)
+    needs: create-release
+    permissions:
+      contents: write
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      # Placed before `Inject rolling beta version` on purpose: the injection
+      # rewrites Cargo.toml/Cargo.lock versions, which would invalidate the
+      # cache key if the cache step ran afterwards.
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tauri -> target
+            cli -> target
+          key: release-macos-dual
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Inject rolling beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/set-tauri-version.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Verify injected beta version
+        if: github.event_name == 'workflow_dispatch'
+        run: node scripts/check-versions.mjs "${{ needs.create-release.outputs.version }}"
+
+      - name: Update models.dev.json from models.dev
+        run: node scripts/update-models.mjs
+        continue-on-error: true
+
+      - name: Prepare Tauri signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_RAW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          RAW="$TAURI_SIGNING_PRIVATE_KEY_RAW"
+
+          # Skip if no signing key provided
+          if [ -z "$RAW" ]; then
+            echo "⏭️ No TAURI_SIGNING_PRIVATE_KEY provided, skipping signing key preparation"
+            exit 0
+          fi
+
+          KEY_PATH="$RUNNER_TEMP/tauri_signing.key"
+
+          # 解析私钥格式
+          if echo "$RAW" | head -n1 | grep -q '^untrusted comment:'; then
+            printf '%s\n' "$RAW" > "$KEY_PATH"
+          elif DECODED=$(printf '%s' "$RAW" | (base64 --decode 2>/dev/null || base64 -D 2>/dev/null)) \
+               && echo "$DECODED" | head -n1 | grep -q '^untrusted comment:'; then
+            printf '%s\n' "$DECODED" > "$KEY_PATH"
+          elif echo "$RAW" | grep -Eq '^[A-Za-z0-9+/=]+$'; then
+            ONE=$(printf '%s' "$RAW" | tr -d '\r\n')
+            printf '%s\n%s\n' "untrusted comment: tauri signing key" "$ONE" > "$KEY_PATH"
+          else
+            echo "❌ TAURI_SIGNING_PRIVATE_KEY format not recognized" >&2
+            exit 1
+          fi
+
+          # 编码为 base64 环境变量
+          if command -v base64 >/dev/null 2>&1; then
+            KEY_B64=$(base64 < "$KEY_PATH" | tr -d '\r\n')
+          elif command -v openssl >/dev/null 2>&1; then
+            KEY_B64=$(openssl base64 -A -in "$KEY_PATH")
+          else
+            KEY_B64=$(KEY_PATH="$KEY_PATH" node -e "process.stdout.write(require('fs').readFileSync(process.env.KEY_PATH).toString('base64'))")
+          fi
+          echo "TAURI_SIGNING_PRIVATE_KEY=$KEY_B64" >> "$GITHUB_ENV"
+
+          if [ -n "$TAURI_KEY_PASSWORD" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$TAURI_KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+          echo "✅ Tauri signing key prepared"
+
+      - name: Verify Rust and Tauri toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo
+          cargo --version
+          cargo metadata --manifest-path tauri/Cargo.toml --no-deps --format-version 1 >/dev/null
+          pnpm tauri --version
+
+      # Built once here so neither per-architecture `tauri build` invocation
+      # below reruns `pnpm build` (the sidecar config overrides
+      # `beforeBuildCommand` with an empty string).
+      - name: Build frontend
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm build
+
+      - name: Build aitoolbox CLI sidecar (aarch64 & x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tauri/binaries
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --manifest-path cli/Cargo.toml --target "$target"
+            cp "cli/target/$target/release/aitoolbox" "tauri/binaries/aitoolbox-$target"
+            chmod +x "tauri/binaries/aitoolbox-$target"
+          done
+          # `beforeBuildCommand: ""` disables the hook for the two tauri-action
+          # invocations below; the CLI merges this config over tauri.conf.json.
+          printf '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["binaries/aitoolbox"]}}\n' > tauri/tauri.cli-bundle.json
+          # tauri-action parses `args` with string-argv, which treats a
+          # backslash as an escape character (measured: `D:\a\x` becomes
+          # `D:ax`). Publish a forward-slash absolute path so the same value
+          # survives both string-argv and the Tauri CLI's file lookup.
+          CONFIG_PATH="$(node -e "process.stdout.write(process.cwd().split(String.fromCharCode(92)).join('/') + '/tauri/tauri.cli-bundle.json')")"
+          echo "TAURI_CLI_BUNDLE_CONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
+
       - name: Prepare Apple code signing (optional)
-        if: runner.os == 'macOS'
         shell: bash
         env:
           APPLE_CERTIFICATE_RAW: ${{ secrets.APPLE_CERTIFICATE }}
@@ -499,7 +671,7 @@ jobs:
           fi
           echo "✅ Apple code signing environment prepared"
 
-      - name: Build Tauri App
+      - name: Build Tauri App (aarch64-apple-darwin)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -510,25 +682,26 @@ jobs:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           tauriScript: pnpm tauri
           projectPath: tauri
-          # `tauri.conf.json` sets `createUpdaterArtifacts`, so every matrix leg
-          # produces its own `latest.json` and tries to upload it to the same
-          # release. They race: the first wins and the rest get
-          # `Not Found - update-a-release-asset` (2026-10-31, the Windows leg
-          # failed that way after macOS had already uploaded). The manifest is
-          # assembled once from all platforms by `assemble-latest-json`, so the
-          # per-leg upload is both redundant and the source of the race.
+          # `tauri.conf.json` sets `createUpdaterArtifacts`, so every build leg
+          # produces its own `latest.json` and would race on the same release
+          # asset. `assemble-latest-json` builds the manifest once from all
+          # platforms instead.
           includeUpdaterJson: false
-          # WiX msi requires a numeric-only prerelease identifier (<= 65535),
-          # which the rolling beta stamp `beta.261024a` can never satisfy; the
-          # beta channel ships NSIS only, formal releases keep both bundles.
-          #
-          # The sidecar config must be absolute: tauri-action resolves a
-          # relative `--config` against `projectPath` (tauri/), while `pnpm
-          # tauri` launches the CLI with the repository root as its cwd (pnpm
-          # walks up to the package.json that defines the script), so a
-          # relative path cannot satisfy both. The path is published by the
-          # sidecar step with forward slashes (see the string-argv note).
-          args: --target ${{ matrix.target }} --bundles ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'windows-latest' && 'nsis' || matrix.bundle }} --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
+          args: --target aarch64-apple-darwin --bundles dmg,app --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
+
+      - name: Build Tauri App (x86_64-apple-darwin)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          NODE_OPTIONS: --max-old-space-size=4096
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tauriScript: pnpm tauri
+          projectPath: tauri
+          includeUpdaterJson: false
+          args: --target x86_64-apple-darwin --bundles dmg,app --config ${{ env.TAURI_CLI_BUNDLE_CONFIG }}
 
       # The macOS updater archive is uploaded by tauri-action under a fixed
       # name (`AI.Toolbox_<arch>.app.tar.gz`). A new build would overwrite
@@ -537,7 +710,7 @@ jobs:
       # signature verification. Upload a versioned copy and remove the fixed
       # name; manifests only ever point at versioned archives.
       - name: Version the macOS updater assets
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
@@ -546,28 +719,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case "${{ matrix.target }}" in
-            aarch64-apple-darwin) arch=aarch64 ;;
-            x86_64-apple-darwin) arch=x64 ;;
-            *) echo "::error::Unexpected macOS target"; exit 1 ;;
-          esac
-          fixed="AI.Toolbox_${arch}.app.tar.gz"
-          tmp=$(mktemp -d)
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            --pattern "$fixed" --pattern "${fixed}.sig" --dir "$tmp"
-          versioned="AI.Toolbox_${VERSION}_${arch}.app.tar.gz"
-          cp "$tmp/$fixed" "$tmp/$versioned"
-          cp "$tmp/${fixed}.sig" "$tmp/${versioned}.sig"
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            "$tmp/$versioned" "$tmp/${versioned}.sig"
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
-            --jq '.[] | [.id, .name] | @tsv' |
-          while IFS=$'\t' read -r asset_id asset_name; do
-            if [ "$asset_name" = "$fixed" ] || [ "$asset_name" = "${fixed}.sig" ]; then
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
-            fi
+          for arch in aarch64 x64; do
+            fixed="AI.Toolbox_${arch}.app.tar.gz"
+            tmp=$(mktemp -d)
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              --pattern "$fixed" --pattern "${fixed}.sig" --dir "$tmp"
+            versioned="AI.Toolbox_${VERSION}_${arch}.app.tar.gz"
+            cp "$tmp/$fixed" "$tmp/$versioned"
+            cp "$tmp/${fixed}.sig" "$tmp/${versioned}.sig"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "$tmp/$versioned" "$tmp/${versioned}.sig"
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+              --jq '.[] | [.id, .name] | @tsv' |
+            while IFS=$'\t' read -r asset_id asset_name; do
+              if [ "$asset_name" = "$fixed" ] || [ "$asset_name" = "${fixed}.sig" ]; then
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+              fi
+            done
+            echo "Uploaded $versioned; removed the fixed-name assets."
           done
-          echo "Uploaded $versioned; removed the fixed-name assets."
 
       - name: List generated bundles (debug)
         if: always()
@@ -923,7 +1093,7 @@ jobs:
   update-homebrew-cask:
     name: Update Homebrew Cask
     runs-on: ubuntu-latest
-    needs: [create-release, build, test]
+    needs: [create-release, build, build-macos, test]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'beta')
     permissions:
       contents: write
@@ -1043,7 +1213,7 @@ jobs:
     # Runs after update-homebrew-cask so both manifest-update jobs never push
     # to the default branch concurrently.
     runs-on: ubuntu-latest
-    needs: [create-release, build, test, update-homebrew-cask]
+    needs: [create-release, build, build-macos, test, update-homebrew-cask]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'beta')
     permissions:
       contents: write
@@ -1162,7 +1332,7 @@ jobs:
   mark-beta-failed:
     name: Restore the beta release after a failed round
     runs-on: ubuntu-latest
-    needs: [create-release, build, test]
+    needs: [create-release, build, build-macos, test]
     if: github.event_name == 'workflow_dispatch' && failure() && !cancelled()
     permissions:
       contents: write
@@ -1197,7 +1367,7 @@ jobs:
   assemble-latest-json:
     name: Assemble latest.json
     runs-on: ubuntu-latest
-    needs: [create-release, build, test]
+    needs: [create-release, build, build-macos, test]
     permissions:
       contents: write
     timeout-minutes: 30

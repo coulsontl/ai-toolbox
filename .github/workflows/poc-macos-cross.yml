@@ -1,0 +1,608 @@
+name: PoC macOS Cross-Compile (Ubuntu -> Single Mac Bundle)
+
+# Zero-risk feasibility probe for taking macOS Rust compilation off the Mac:
+#   1. build-frontend      - build dist/ once on ubuntu-latest and share it.
+#   2. cross-compile-macos - cargo-zigbuild (zig + macOS SDK) inside a Linux
+#                            container builds both Mach-O binaries (app + CLI
+#                            sidecar) for aarch64 and x86_64 in parallel.
+#   3. bundle-macos        - ONE Mac runner only (no Rust compilation, no Cargo
+#                            cache) runs `tauri bundle` on the prebuilt
+#                            binaries, signs (real cert when secrets exist,
+#                            otherwise ad-hoc "-"), and verifies with codesign.
+#
+# Manual dispatch only, `contents: read`, never touches Releases or tags.
+on:
+  workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: 'macOS runner label for the single bundle job'
+        type: choice
+        options:
+          - macos-15
+          - macos-26-intel
+          - macos-26
+        default: macos-15
+      zigbuild_image:
+        description: 'cargo-zigbuild container image (pin a tag or swap mirrors here)'
+        type: string
+        default: ghcr.io/rust-cross/cargo-zigbuild:latest
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+
+jobs:
+  build-frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      build_seconds: ${{ steps.frontend.outputs.seconds }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # `tauri-build` embeds `frontendDist: ../dist` when compiled with
+      # `tauri/custom-protocol`, so the same dist/ feeds both the Linux
+      # cross-compile legs and the Mac bundler.
+      - name: Build frontend
+        id: frontend
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          pnpm build
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          echo "seconds=${ELAPSED}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Frontend build"
+            echo ""
+            echo "- Elapsed: ${ELAPSED}s"
+            echo "- Output size: $(du -sh dist | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  cross-compile-macos:
+    name: Cross-compile ${{ matrix.target }}
+    needs: build-frontend
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            arch: x64
+            runner: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      # The container runs as the runner's uid/gid (see below), so everything it
+      # writes here stays owned by `runner` and both `actions/cache` and
+      # `upload-artifact` can read/save it without a chown pass.
+      - name: Cache cargo registry and target dirs
+        id: cargo_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo-zigbuild-cache/registry
+            ~/.cargo-zigbuild-cache/git
+            tauri/target/${{ matrix.target }}
+            cli/target/${{ matrix.target }}
+          key: cargo-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('tauri/Cargo.lock', 'cli/Cargo.lock') }}
+          restore-keys: |
+            cargo-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+
+      - name: Pull cargo-zigbuild image
+        id: pull_image
+        shell: bash
+        env:
+          IMAGE: ${{ inputs.zigbuild_image }}
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          docker pull "$IMAGE"
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          echo "pull_seconds=${ELAPSED}" >> "$GITHUB_OUTPUT"
+          echo "Image pull elapsed: ${ELAPSED}s"
+
+      # `docker run` instead of a job-level container: the job-level container
+      # would run as root and break actions/cache + download/upload-artifact,
+      # while this invocation runs as the host runner user. HOME and
+      # XDG_CACHE_HOME point at writable /tmp paths inside the container (the
+      # repo and cache mounts are writable because they carry the same numeric
+      # uid), CARGO_HOME lives on the host cache mount, and RUSTUP_HOME / PATH
+      # are inherited from the image (its rustup proxies and cargo-zigbuild
+      # binary live in /usr/local/cargo/bin).
+      - name: Cross-compile with cargo-zigbuild
+        id: cross_build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ inputs.zigbuild_image }}
+        run: |
+          set -euo pipefail
+          HOST_CACHE_DIR="$HOME/.cargo-zigbuild-cache"
+          mkdir -p "$HOST_CACHE_DIR/registry" "$HOST_CACHE_DIR/git" "out/$ARCH"
+          START_TS=$(date +%s)
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp/zigbuild-home \
+            -e XDG_CACHE_HOME=/tmp/zigbuild-cache \
+            -e CARGO_HOME=/cargo-cache \
+            -e CARGO_INCREMENTAL=0 \
+            -e RUST_BACKTRACE=short \
+            -e TARGET="$TARGET" \
+            -e ARCH="$ARCH" \
+            -v "$PWD:/work" \
+            -v "$HOST_CACHE_DIR:/cargo-cache" \
+            -w /work \
+            "$IMAGE" \
+            bash -euo pipefail -c '
+              mkdir -p "$HOME" "$XDG_CACHE_HOME" "out/$ARCH"
+
+              echo "== cargo-zigbuild container toolchain =="
+              rustc --version
+              cargo --version
+              zig version
+              cargo zigbuild --version || true
+              echo "SDKROOT=${SDKROOT:-unset}"
+              ls -la "${SDKROOT:-/opt}"
+
+              echo "== building aitoolbox CLI sidecar for $TARGET =="
+              cargo zigbuild --release --manifest-path cli/Cargo.toml --target "$TARGET"
+
+              echo "== building ai-toolbox desktop app for $TARGET =="
+              cargo zigbuild --release --manifest-path tauri/Cargo.toml --target "$TARGET" --features tauri/custom-protocol
+
+              echo "== collecting binaries =="
+              cp "tauri/target/$TARGET/release/ai-toolbox" "out/$ARCH/ai-toolbox"
+              cp "cli/target/$TARGET/release/aitoolbox" "out/$ARCH/aitoolbox"
+              chmod +x "out/$ARCH/ai-toolbox" "out/$ARCH/aitoolbox"
+              chmod -R a+rX out
+              ls -lh "out/$ARCH"
+            '
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          echo "elapsed=${ELAPSED}" >> "$GITHUB_OUTPUT"
+          echo "Container build elapsed: ${ELAPSED}s"
+
+      - name: Verify binaries and record timing
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          MATRIX_RUNNER: ${{ matrix.runner }}
+          IMAGE: ${{ inputs.zigbuild_image }}
+          CACHE_HIT: ${{ steps.cargo_cache.outputs.cache-hit }}
+          PULL_SECONDS: ${{ steps.pull_image.outputs.pull_seconds }}
+          ELAPSED_SECONDS: ${{ steps.cross_build.outputs.elapsed }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            aarch64-apple-darwin) EXPECTED_ARCH="arm64" ;;
+            x86_64-apple-darwin) EXPECTED_ARCH="x86_64" ;;
+            *) echo "::error::Unexpected target: $TARGET"; exit 1 ;;
+          esac
+
+          for binary in "out/$ARCH/ai-toolbox" "out/$ARCH/aitoolbox"; do
+            if [ ! -s "$binary" ]; then
+              echo "::error::Missing or empty binary: $binary"
+              exit 1
+            fi
+            file_info="$(file -b "$binary")"
+            echo "$binary => $file_info"
+            if [[ "$file_info" != *Mach-O* ]]; then
+              echo "::error::$binary is not a Mach-O binary: $file_info"
+              exit 1
+            fi
+            if [[ "$file_info" != *"$EXPECTED_ARCH"* ]]; then
+              echo "::error::$binary architecture mismatch (expected $EXPECTED_ARCH): $file_info"
+              exit 1
+            fi
+          done
+          ls -lh "out/$ARCH"
+
+          {
+            echo "## Cross-compile ${TARGET}"
+            echo ""
+            echo "- Runner: ${MATRIX_RUNNER} (${RUNNER_OS}/${RUNNER_ARCH})"
+            echo "- Image: ${IMAGE}"
+            echo "- Cargo cache hit: ${CACHE_HIT:-false}"
+            echo "- Image pull: ${PULL_SECONDS:-unknown}s"
+            echo "- Compile (container run): ${ELAPSED_SECONDS:-unknown}s"
+            echo ""
+            echo "### Binaries"
+            echo ""
+            echo '```'
+            ls -lh "out/${ARCH}"
+            file "out/${ARCH}/ai-toolbox" "out/${ARCH}/aitoolbox"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-bin-${{ matrix.arch }}
+          path: out/${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  bundle-macos:
+    name: Bundle on one Mac (${{ inputs.mac_runner }})
+    needs: [build-frontend, cross-compile-macos]
+    runs-on: ${{ inputs.mac_runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Record job start time
+        shell: bash
+        run: echo "POC_BUNDLE_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      - name: Download aarch64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-bin-aarch64
+          path: poc-bins/aarch64
+
+      - name: Download x64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-bin-x64
+          path: poc-bins/x64
+
+      # `tauri bundle` does not compile anything: it copies the main binary
+      # from `target/<triple>/release/<cargo bin name>` and resolves the
+      # externalBin sidecar as `binaries/<name>-<triple>` relative to
+      # tauri.conf.json.
+      - name: Stage prebuilt binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p \
+            tauri/target/aarch64-apple-darwin/release \
+            tauri/target/x86_64-apple-darwin/release \
+            tauri/binaries
+          ls -la poc-bins/aarch64 poc-bins/x64
+          install -m 755 poc-bins/aarch64/ai-toolbox tauri/target/aarch64-apple-darwin/release/ai-toolbox
+          install -m 755 poc-bins/x64/ai-toolbox tauri/target/x86_64-apple-darwin/release/ai-toolbox
+          install -m 755 poc-bins/aarch64/aitoolbox tauri/binaries/aitoolbox-aarch64-apple-darwin
+          install -m 755 poc-bins/x64/aitoolbox tauri/binaries/aitoolbox-x86_64-apple-darwin
+          ls -lh \
+            tauri/target/aarch64-apple-darwin/release/ai-toolbox \
+            tauri/target/x86_64-apple-darwin/release/ai-toolbox \
+            tauri/binaries/aitoolbox-aarch64-apple-darwin \
+            tauri/binaries/aitoolbox-x86_64-apple-darwin
+
+      - name: Verify native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          command -v cargo >/dev/null || { echo "::error::cargo not found (tauri bundle needs it for cargo metadata)"; exit 1; }
+          cargo --version
+          pnpm tauri --version
+          for tool in file lipo otool codesign hdiutil; do
+            command -v "$tool" >/dev/null || { echo "::error::Missing required macOS tool: $tool"; exit 1; }
+          done
+
+      - name: Inspect Mach-O binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT="$RUNNER_TEMP/macho-report.txt"
+          : > "$REPORT"
+          for binary in \
+            "tauri/target/aarch64-apple-darwin/release/ai-toolbox" \
+            "tauri/target/x86_64-apple-darwin/release/ai-toolbox" \
+            "tauri/binaries/aitoolbox-aarch64-apple-darwin" \
+            "tauri/binaries/aitoolbox-x86_64-apple-darwin"; do
+            {
+              echo "=== $binary ==="
+              ls -lh "$binary"
+              file "$binary"
+              lipo -info "$binary"
+              echo "--- otool -L ---"
+              otool -L "$binary" || true
+              echo "--- LC_BUILD_VERSION / LC_VERSION_MIN_MACOSX ---"
+              otool -l "$binary" | grep -A3 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' || echo "(no LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX found)"
+              echo ""
+            } >> "$REPORT"
+          done
+          cat "$REPORT"
+          {
+            echo "## Mach-O binary inspection"
+            echo ""
+            echo '```'
+            cat "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Prepare the updater signing key (same format handling as release.yml)
+      # and write the merged sidecar config. Without a signing key Tauri fails
+      # to sign updater artifacts, so createUpdaterArtifacts is turned off for
+      # this PoC run; with a key it stays enabled and produces .app.tar.gz + .sig.
+      - name: Prepare Tauri signing key and sidecar bundle config
+        id: prepare_signing
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_RAW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          RAW="$TAURI_SIGNING_PRIVATE_KEY_RAW"
+
+          if [ -n "$RAW" ]; then
+            KEY_PATH="$RUNNER_TEMP/tauri_signing.key"
+
+            # 解析私钥格式
+            if echo "$RAW" | head -n1 | grep -q '^untrusted comment:'; then
+              printf '%s\n' "$RAW" > "$KEY_PATH"
+            elif DECODED=$(printf '%s' "$RAW" | (base64 --decode 2>/dev/null || base64 -D 2>/dev/null)) \
+                 && echo "$DECODED" | head -n1 | grep -q '^untrusted comment:'; then
+              printf '%s\n' "$DECODED" > "$KEY_PATH"
+            elif echo "$RAW" | grep -Eq '^[A-Za-z0-9+/=]+$'; then
+              ONE=$(printf '%s' "$RAW" | tr -d '\r\n')
+              printf '%s\n%s\n' "untrusted comment: tauri signing key" "$ONE" > "$KEY_PATH"
+            else
+              echo "::error::TAURI_SIGNING_PRIVATE_KEY format not recognized"
+              exit 1
+            fi
+
+            # Tauri CLI base64-decodes TAURI_SIGNING_PRIVATE_KEY once, so the
+            # env var must be the base64 of the whole (two-line) key file.
+            KEY_B64=$(base64 < "$KEY_PATH" | tr -d '\r\n')
+            echo "TAURI_SIGNING_PRIVATE_KEY=$KEY_B64" >> "$GITHUB_ENV"
+            if [ -n "$TAURI_KEY_PASSWORD" ]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$TAURI_KEY_PASSWORD" >> "$GITHUB_ENV"
+            fi
+            UPDATER_ARTIFACTS=true
+            echo "Tauri updater signing key prepared; createUpdaterArtifacts=true"
+          else
+            UPDATER_ARTIFACTS=false
+            echo "No TAURI_SIGNING_PRIVATE_KEY provided; createUpdaterArtifacts=false for this PoC run"
+          fi
+
+          printf '{"bundle":{"externalBin":["binaries/aitoolbox"],"createUpdaterArtifacts":%s}}\n' "$UPDATER_ARTIFACTS" > tauri/tauri.cli-bundle.json
+          echo "updater_artifacts=${UPDATER_ARTIFACTS}" >> "$GITHUB_OUTPUT"
+          cat tauri/tauri.cli-bundle.json
+
+      - name: Prepare Apple code signing (optional)
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_RAW: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD_RAW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_RAW: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_RAW: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER_RAW: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_CONTENT_RAW: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          APPLE_ID_RAW: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD_RAW: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID_RAW: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # Only export non-empty Apple signing variables so an unconfigured
+          # repository falls back cleanly to `bundle.macOS.signingIdentity: "-"`
+          # in tauri.conf.json (an empty APPLE_SIGNING_IDENTITY would override it).
+          if [ -z "$APPLE_CERTIFICATE_RAW" ]; then
+            echo "No APPLE_CERTIFICATE provided, falling back to ad-hoc bundle signing"
+            exit 0
+          fi
+
+          echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE_RAW" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_CERTIFICATE_PASSWORD_RAW" ]; then
+            echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD_RAW" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$APPLE_SIGNING_IDENTITY_RAW" ]; then
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY_RAW" >> "$GITHUB_ENV"
+          else
+            echo "::warning::APPLE_CERTIFICATE is set without APPLE_SIGNING_IDENTITY; set APPLE_SIGNING_IDENTITY to override tauri.conf.json's ad-hoc fallback."
+          fi
+
+          if [ -n "$APPLE_API_KEY_RAW" ] && [ -n "$APPLE_API_ISSUER_RAW" ] && [ -n "$APPLE_API_KEY_CONTENT_RAW" ]; then
+            KEY_FILE="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_RAW}.p8"
+            printf '%s\n' "$APPLE_API_KEY_CONTENT_RAW" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            echo "APPLE_API_KEY=$APPLE_API_KEY_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
+          elif [ -n "$APPLE_ID_RAW" ] && [ -n "$APPLE_PASSWORD_RAW" ] && [ -n "$APPLE_TEAM_ID_RAW" ]; then
+            echo "APPLE_ID=$APPLE_ID_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_PASSWORD=$APPLE_PASSWORD_RAW" >> "$GITHUB_ENV"
+            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID_RAW" >> "$GITHUB_ENV"
+          fi
+          echo "Apple code signing environment prepared"
+
+      # No Cargo build here: `tauri bundle` consumes the staged binaries and
+      # `tauri.cli-bundle.json` supplies externalBin + the updater-artifact
+      # toggle. `tauri.conf.json` stays untouched.
+      - name: Bundle macOS apps (no Cargo compilation)
+        id: bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONFIG_PATH="$PWD/tauri/tauri.cli-bundle.json"
+          echo "Using merged config: $CONFIG_PATH"
+          cat "$CONFIG_PATH"
+
+          AARCH64_START=$(date +%s)
+          pnpm tauri bundle --target aarch64-apple-darwin --bundles dmg,app --config "$CONFIG_PATH"
+          AARCH64_ELAPSED=$(( $(date +%s) - AARCH64_START ))
+
+          X64_START=$(date +%s)
+          pnpm tauri bundle --target x86_64-apple-darwin --bundles dmg,app --config "$CONFIG_PATH"
+          X64_ELAPSED=$(( $(date +%s) - X64_START ))
+
+          echo "aarch64_seconds=${AARCH64_ELAPSED}" >> "$GITHUB_OUTPUT"
+          echo "x64_seconds=${X64_ELAPSED}" >> "$GITHUB_OUTPUT"
+          echo "aarch64 bundle: ${AARCH64_ELAPSED}s; x64 bundle: ${X64_ELAPSED}s"
+
+      - name: Verify .app code signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT="$RUNNER_TEMP/codesign-report.txt"
+          : > "$REPORT"
+          STATUS=0
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            app=""
+            for candidate in "tauri/target/$target/release/bundle/macos/"*.app; do
+              if [ -d "$candidate" ]; then
+                app="$candidate"
+                break
+              fi
+            done
+            if [ -z "$app" ]; then
+              echo "::error::No .app bundle found for $target"
+              STATUS=1
+              continue
+            fi
+            {
+              echo "=== $app ==="
+              ls -la "$app/Contents/MacOS"
+              if codesign -vvv --deep --strict "$app" 2>&1; then
+                echo "codesign verification: OK"
+              else
+                echo "codesign verification: FAILED"
+                STATUS=1
+              fi
+              codesign -dv --verbose=2 "$app" 2>&1 | grep -E 'Identifier|TeamIdentifier|Signature|CodeDirectory|Authority' || true
+              echo ""
+            } >> "$REPORT" 2>&1
+          done
+          cat "$REPORT"
+          {
+            echo "## Code signature verification"
+            echo ""
+            echo '```'
+            cat "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$STATUS"
+
+      - name: Collect bundle artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p poc-artifacts
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "poc-artifacts/$target"
+            if [ -d "tauri/target/$target/release/bundle" ]; then
+              find "tauri/target/$target/release/bundle" -type f \
+                \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.sig' \) \
+                -exec cp {} "poc-artifacts/$target/" \;
+            fi
+          done
+          echo "Collected artifacts:"
+          find poc-artifacts -type f -exec ls -lh {} \;
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            dmg_found=false
+            for candidate in "poc-artifacts/$target/"*.dmg; do
+              if [ -f "$candidate" ]; then
+                dmg_found=true
+                break
+              fi
+            done
+            if [ "$dmg_found" != "true" ]; then
+              echo "::error::No .dmg produced for $target"
+              exit 1
+            fi
+          done
+
+      - name: Upload PoC bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: poc-macos-bundles
+          path: poc-artifacts
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Write bundle timing summary
+        if: always()
+        shell: bash
+        env:
+          FRONTEND_SECONDS: ${{ needs.build-frontend.outputs.build_seconds }}
+          AARCH64_SECONDS: ${{ steps.bundle.outputs.aarch64_seconds }}
+          X64_SECONDS: ${{ steps.bundle.outputs.x64_seconds }}
+          MAC_RUNNER: ${{ inputs.mac_runner }}
+          ZIGBUILD_IMAGE: ${{ inputs.zigbuild_image }}
+          UPDATER_ARTIFACTS: ${{ steps.prepare_signing.outputs.updater_artifacts }}
+        run: |
+          set -euo pipefail
+          JOB_END=$(date +%s)
+          JOB_START="${POC_BUNDLE_START:-$JOB_END}"
+          JOB_TOTAL=$(( JOB_END - JOB_START ))
+          {
+            echo "## PoC bundle summary"
+            echo ""
+            echo "- Mac runner: ${MAC_RUNNER}"
+            echo "- cargo-zigbuild image: ${ZIGBUILD_IMAGE}"
+            echo "- Updater artifacts enabled: ${UPDATER_ARTIFACTS:-unknown}"
+            echo ""
+            echo "| Phase | Seconds |"
+            echo "| --- | --- |"
+            echo "| Frontend build (separate job) | ${FRONTEND_SECONDS:-n/a} |"
+            echo "| Bundle aarch64-apple-darwin | ${AARCH64_SECONDS:-n/a} |"
+            echo "| Bundle x86_64-apple-darwin | ${X64_SECONDS:-n/a} |"
+            echo "| Bundle job total (timer start -> summary) | ${JOB_TOTAL} |"
+            echo ""
+            echo "Cross-compile timings (image pull, cache hit, compile seconds) are recorded in the \`cross-compile-macos\` job summaries."
+            echo ""
+            echo "### Artifacts"
+            echo ""
+            echo '```'
+            find poc-artifacts -type f -exec ls -lh {} + 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

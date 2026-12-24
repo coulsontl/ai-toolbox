@@ -13,7 +13,9 @@ edition = "2021"
 
 [lib]
 name = "ai_toolbox_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# This repository only ships the desktop app and the headless server; there are
+# no iOS/Android targets, so the unused staticlib/cdylib outputs are removed.
+crate-type = ["rlib"]
 
 [[bin]]
 name = "ai-toolbox"
@@ -232,11 +234,13 @@ secret-service = { version = "5.2.0", default-features = false, features = [
 # --features headless` and would leak wry/tao/gtk into the audit.
 
 [profile.release]
-lto = true
+# ThinLTO lets codegen-units stay at Cargo's parallel default: fat LTO with
+# codegen-units = 1 thrashed swap on the 7 GB macOS runner and a single link
+# took 55 minutes.
+lto = "thin"
 strip = true
 opt-level = 3
 panic = "abort"
-codegen-units = 1
 
 [profile.dev]
 debug = "line-tables-only"
