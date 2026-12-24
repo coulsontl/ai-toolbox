@@ -942,10 +942,10 @@ fn codex_reasoning_effort_revision_backfills_retained_row_without_revival() {
         1
     );
     let request_id = format!("SESSION:codex:{PARENT}:resp-effort");
-    assert_eq!(parsers::revision(GatewayUsageTool::Codex), 10);
+    assert_eq!(parsers::revision(GatewayUsageTool::Codex), 11);
 
     // Reproduce a revision-9 ledger entry whose row was stored with a NULL
-    // reasoning_effort, then let the revision-10 re-read backfill it.
+    // reasoning_effort, then let the current re-read backfill it.
     let parsed = parsers::parse_file(GatewayUsageTool::Codex, &file, THEN - 100)
         .unwrap()
         .records
@@ -1380,6 +1380,198 @@ fn codex_legacy_first_keeps_one_call_and_adopts_the_response_identity() {
             .and_then(|record| record.envelope_id.as_deref()),
         Some("resp-late")
     );
+}
+
+#[test]
+fn codex_token_usage_record_own_model_wins_over_turn_context_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let usage = |input: u64, output: u64| {
+        json!({
+            "input_tokens": input,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": output,
+            "reasoning_output_tokens": 0,
+            "total_tokens": input + output
+        })
+    };
+    let mut own = codex_token_usage_record("resp-own", usage(1000, 50), THEN);
+    own["payload"]["model"] = json!("record-model");
+    let mut unknown_own = codex_token_usage_record("resp-unknown", usage(3000, 70), THEN + 2);
+    unknown_own["payload"]["model"] = json!("unknown");
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"event_msg","timestamp":THEN - 9,"payload":{"type":"task_started"}}),
+            json!({"type":"turn_context","payload":{"model":"turn-old"}}),
+            own,
+            json!({"type":"turn_context","payload":{"model":"turn-new"}}),
+            codex_token_usage_record("resp-after", usage(2000, 60), THEN + 1),
+            unknown_own,
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayCliKey::Codex, root.path());
+    assert_eq!(result.failed_files, 0);
+    let models: Vec<(String, String)> = db
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT request_id, model FROM proxy_request_logs ORDER BY request_id",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        models,
+        vec![
+            (
+                format!("SESSION:codex:{PARENT}:resp-after"),
+                "turn-new".to_string(),
+            ),
+            (
+                format!("SESSION:codex:{PARENT}:resp-own"),
+                "record-model".to_string(),
+            ),
+            (
+                format!("SESSION:codex:{PARENT}:resp-unknown"),
+                "turn-new".to_string(),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn codex_legacy_upgrade_uses_record_model_or_keeps_request_model_across_switch() {
+    let usage = json!({
+        "input_tokens": 1000,
+        "cached_input_tokens": 400,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 50,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 1050
+    });
+    // Legacy token_count first (model still unknown), then a model switch and
+    // the authoritative record carrying its own model.
+    let legacy = |usage: &Value| {
+        json!({"type":"event_msg","timestamp":THEN,"payload":{
+            "type":"token_count",
+            "info":{"total_token_usage":usage,"last_token_usage":usage},
+            "rate_limits":{"limit_id":"codex"}}})
+    };
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let mut late = codex_token_usage_record("resp-late", usage.clone(), THEN + 1);
+    late["payload"]["model"] = json!("request-model");
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"event_msg","timestamp":THEN - 9,"payload":{"type":"task_started"}}),
+            legacy(&usage),
+            json!({"type":"turn_context","payload":{"model":"new-model"}}),
+            late,
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Codex, root.path()).inserted_records,
+        1
+    );
+    let row_model = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT model FROM proxy_request_logs WHERE request_id = ?1",
+                [format!("SESSION:codex:{PARENT}:resp-late")],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(row_model, "request-model");
+
+    // A token_count that ran under a known model keeps that request-time model
+    // even if the model switched before the authoritative record arrived.
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"event_msg","timestamp":THEN - 9,"payload":{"type":"task_started"}}),
+            json!({"type":"turn_context","payload":{"model":"old-model"}}),
+            legacy(&usage),
+            json!({"type":"turn_context","payload":{"model":"new-model"}}),
+            codex_token_usage_record("resp-keep", usage, THEN + 1),
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    assert_eq!(
+        run_sync(&db, GatewayCliKey::Codex, root.path()).inserted_records,
+        1
+    );
+    let row_model = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT model FROM proxy_request_logs WHERE request_id = ?1",
+                [format!("SESSION:codex:{PARENT}:resp-keep")],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(row_model, "old-model");
+}
+
+#[test]
+fn codex_late_token_count_keeps_the_locked_record_model_after_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(format!("rollout-{PARENT}.jsonl"));
+    let usage = json!({
+        "input_tokens": 1000,
+        "cached_input_tokens": 400,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 50,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 1050
+    });
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session_meta","timestamp":THEN - 10,"payload":{"id":PARENT}}),
+            json!({"type":"event_msg","timestamp":THEN - 9,"payload":{"type":"task_started"}}),
+            json!({"type":"turn_context","payload":{"model":"old-model"}}),
+            codex_token_usage_record("resp-locked", usage.clone(), THEN),
+            json!({"type":"turn_context","payload":{"model":"new-model"}}),
+            json!({"type":"event_msg","timestamp":THEN + 1,"payload":{
+                "type":"token_count",
+                "info":{"total_token_usage":usage,"last_token_usage":usage},
+                "rate_limits":{"limit_id":"codex"}}}),
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayCliKey::Codex, root.path());
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 1, "the mirror must not add a row");
+    let row_model = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT model FROM proxy_request_logs WHERE request_id = ?1",
+                [format!("SESSION:codex:{PARENT}:resp-locked")],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(row_model, "old-model");
 }
 
 /// Issue #432: a Codex call that the gateway recorded as `incomplete` (an
@@ -3064,6 +3256,138 @@ fn opencode_v2_records_only_the_settled_aggregate_remainder() {
             ),
         ]
     );
+}
+
+#[test]
+fn opencode_v2_aggregate_inherits_a_sole_message_model_without_guessing() {
+    for tool in [GatewayUsageTool::OpenCode, GatewayUsageTool::Mimocode] {
+        let root = tempfile::tempdir().unwrap();
+        let native_path = if tool == GatewayUsageTool::OpenCode {
+            root.path().join("opencode.db")
+        } else {
+            root.path().join("mimocode.db")
+        };
+        let native = Connection::open(&native_path).unwrap();
+        native
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT,
+                    time_created INTEGER, time_updated INTEGER, tokens_input INTEGER DEFAULT 0,
+                    tokens_output INTEGER DEFAULT 0, tokens_reasoning INTEGER DEFAULT 0,
+                    tokens_cache_read INTEGER DEFAULT 0, tokens_cache_write INTEGER DEFAULT 0,
+                    model TEXT);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                    seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+        // Single-model session with an aggregate remainder and no session model.
+        native
+            .execute(
+                "INSERT INTO session_v2 (id, fork_session_id, time_created, time_updated,
+                    tokens_input, tokens_output, tokens_reasoning, model)
+                 VALUES ('ses-single', NULL, ?1, ?1, 300, 20, 0, NULL)",
+                [THEN * 1000],
+            )
+            .unwrap();
+        native
+            .execute(
+                "INSERT INTO session_message VALUES ('msg-single', 'ses-single', 'assistant', 0, ?1, ?1, ?2)",
+                params![
+                    THEN * 1000,
+                    opencode_v2_assistant("solo-model", 100, THEN).to_string()
+                ],
+            )
+            .unwrap();
+        // Multi-model session: the aggregate must stay unknown rather than
+        // pick one of the two models.
+        native
+            .execute(
+                "INSERT INTO session_v2 (id, fork_session_id, time_created, time_updated,
+                    tokens_input, tokens_output, tokens_reasoning, model)
+                 VALUES ('ses-multi', NULL, ?1, ?1, 500, 50, 0, 'unknown')",
+                [THEN * 1000],
+            )
+            .unwrap();
+        native
+            .execute(
+                "INSERT INTO session_message VALUES ('msg-multi-a', 'ses-multi', 'assistant', 0, ?1, ?1, ?2)",
+                params![
+                    THEN * 1000,
+                    opencode_v2_assistant("model-a", 100, THEN).to_string()
+                ],
+            )
+            .unwrap();
+        native
+            .execute(
+                "INSERT INTO session_message VALUES ('msg-multi-b', 'ses-multi', 'assistant', 1, ?1, ?1, ?2)",
+                params![
+                    (THEN + 1) * 1000,
+                    opencode_v2_assistant("model-b", 200, THEN + 1).to_string()
+                ],
+            )
+            .unwrap();
+        // JSON-encoded `"unknown"` model id is still a placeholder.
+        native
+            .execute(
+                "INSERT INTO session_v2 (id, fork_session_id, time_created, time_updated,
+                    tokens_input, tokens_output, tokens_reasoning, model)
+                 VALUES ('ses-json', NULL, ?1, ?1, 150, 10, 0, ?2)",
+                params![THEN * 1000, json!({"id": "unknown"}).to_string()],
+            )
+            .unwrap();
+        native
+            .execute(
+                "INSERT INTO session_message VALUES ('msg-json', 'ses-json', 'assistant', 0, ?1, ?1, ?2)",
+                params![
+                    THEN * 1000,
+                    opencode_v2_assistant("model-json", 50, THEN).to_string()
+                ],
+            )
+            .unwrap();
+        drop(native);
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let sync_root = if tool == GatewayUsageTool::OpenCode {
+            root.path().to_path_buf()
+        } else {
+            native_path
+        };
+        let result = run_sync(&db, tool, &sync_root);
+        assert_eq!(result.failed_files, 0, "tool={}", tool.as_str());
+        let rows: Vec<(String, String)> = db
+            .with_conn(|conn| {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT request_id, model FROM proxy_request_logs
+                         WHERE app_type = ?1 AND request_id LIKE '%:aggregate'
+                         ORDER BY request_id",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let rows = statement
+                    .query_map([tool.as_str()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|error| error.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    format!("SESSION:{}:ses-json:aggregate", tool.as_str()),
+                    "model-json".to_string(),
+                ),
+                (
+                    format!("SESSION:{}:ses-multi:aggregate", tool.as_str()),
+                    "unknown".to_string(),
+                ),
+                (
+                    format!("SESSION:{}:ses-single:aggregate", tool.as_str()),
+                    "solo-model".to_string(),
+                ),
+            ]
+        );
+    }
 }
 
 /// A transcript mirror carries no token counts: Antigravity usage comes from
@@ -5637,6 +5961,439 @@ fn qoder_fork_run_logs_collect_background_usage_with_attribution_and_dedupe() {
         second.scanned_files, 1,
         "only the transcript file is enumerated; unchanged fork run is skipped"
     );
+}
+
+fn qoder_fork_row_model(db: &SqliteDbState, request_suffix: &str) -> String {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT model FROM proxy_request_logs WHERE request_id LIKE ?1",
+            [format!("%:request:{request_suffix}")],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .unwrap()
+}
+
+#[test]
+fn qoder_fork_model_recovers_from_multiline_remote_chat_inside_started_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir
+        .path()
+        .join("logs")
+        .join("runs")
+        .join("run-remote-chat");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(dir.path().join(".auth")).unwrap();
+    fs::write(
+        dir.path()
+            .join(".auth")
+            .join("dynamic-texts.json"),
+        json!({
+            "schemaVersion": 3,
+            "locales": {
+                "en": {
+                    "modelSelector.item.dfmodel": "DeepSeek-Flash"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let log_content = [
+        format!(
+            "{} INFO  fork.agent.started fork_label=\"compact\" session=sess-a",
+            relative_iso_timestamp(620)
+        ),
+        format!(
+            "{} INFO  debug.message [remote-chat] output token configuration {{",
+            relative_iso_timestamp(619)
+        ),
+        "  type: 'output_token_configuration',".to_string(),
+        "  config: {".to_string(),
+        "    retries: 2".to_string(),
+        "  },".to_string(),
+        "  modelKey: 'dfmodel',".to_string(),
+        "  temperature: 0.7".to_string(),
+        "}".to_string(),
+        // `completed` omits `session` and `model`: both are recovered from the
+        // matching `fork.agent.started` window.
+        format!(
+            "{} INFO  fork.agent.completed fork_label=\"compact\" request_id=fork-req-chat input_tokens=1000 output_tokens=80 cache_read_input_tokens=600",
+            relative_iso_timestamp(610)
+        ),
+        format!(
+            "{} INFO  debug.message [ForkCompletionBilling] request_id=fork-req-chat input_tokens=1000 output_tokens=80 cache_read_input_tokens=600 credits=missing",
+            relative_iso_timestamp(610)
+        ),
+    ]
+    .join("\n");
+    fs::write(run_dir.join("qodercli.log"), log_content).unwrap();
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 1);
+    assert_eq!(
+        qoder_fork_row_model(&db, "fork-req-chat"),
+        "DeepSeek-Flash"
+    );
+    let session_id: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT session_id FROM proxy_request_logs
+                 WHERE request_id LIKE '%:request:fork-req-chat'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(session_id, "sess-a");
+}
+
+#[test]
+fn qoder_fork_model_uses_recent_turn_started_model_per_session_without_window_pollution() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir.path().join("logs").join("runs").join("run-turns");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let log_content = [
+        // Out-of-window remote-chat lightweight call must never leak into a fork.
+        format!(
+            "{} INFO  debug.message [remote-chat] output token configuration {{",
+            relative_iso_timestamp(700)
+        ),
+        "  modelKey: 'lite',".to_string(),
+        "}".to_string(),
+        format!(
+            "{} INFO  [session=11111111-2222-4333-8444-555555555555 turn=t1] turn.started model=\"auto\" prompt_length=8",
+            relative_iso_timestamp(690)
+        ),
+        format!(
+            "{} INFO  [session=other-session turn=t2] turn.started model=\"gfmodel\" prompt_length=8",
+            relative_iso_timestamp(680)
+        ),
+        format!(
+            "{} INFO  [session=11111111-2222-4333-8444-555555555555 turn=t3] turn.started model=\"dfmodel\" prompt_length=8",
+            relative_iso_timestamp(670)
+        ),
+        format!(
+            "{} INFO  fork.agent.started fork_label=\"prompt_suggestion\" session=11111111-2222-4333-8444-555555555555",
+            relative_iso_timestamp(660)
+        ),
+        format!(
+            "{} INFO  fork.agent.started fork_label=\"compact\" session=other-session",
+            relative_iso_timestamp(650)
+        ),
+        format!(
+            "{} INFO  fork.agent.completed fork_label=\"prompt_suggestion\" session=11111111-2222-4333-8444-555555555555 request_id=fork-req-turn-a input_tokens=400 output_tokens=40",
+            relative_iso_timestamp(640)
+        ),
+        format!(
+            "{} INFO  fork.agent.completed fork_label=\"compact\" session=other-session request_id=fork-req-turn-b input_tokens=300 output_tokens=30",
+            relative_iso_timestamp(630)
+        ),
+    ]
+    .join("\n");
+    fs::write(run_dir.join("qodercli.log"), log_content).unwrap();
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 2);
+    assert_eq!(
+        qoder_fork_row_model(&db, "fork-req-turn-a"),
+        "dfmodel",
+        "the session's most recent turn.started model wins"
+    );
+    assert_eq!(qoder_fork_row_model(&db, "fork-req-turn-b"), "gfmodel");
+}
+
+#[test]
+fn qoder_fork_model_falls_back_to_cli_transcript_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir.path().join("logs").join("runs").join("run-transcript");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    write_jsonl(
+        &projects.join("sess.jsonl"),
+        &[
+            json!({
+                "type": "user",
+                "sessionId": "sess-cli-own",
+                "businessIdentity": {"product": "cli"},
+                "cwd": "D:/work/cli",
+                "timestamp": relative_iso_timestamp(800),
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "sess-cli-own",
+                "timestamp": relative_iso_timestamp(790),
+                "message": {
+                    "id": "m1",
+                    "model": "dfmodel",
+                    "usage": {"request_id": "req-main-own", "input_tokens": 100, "output_tokens": 10}
+                }
+            }),
+        ],
+    );
+    fs::write(
+        run_dir.join("qodercli.log"),
+        format!(
+            "{} INFO  fork.agent.completed fork_label=\"compact\" session=sess-cli-own request_id=fork-req-transcript input_tokens=500 output_tokens=50",
+            relative_iso_timestamp(600)
+        ),
+    )
+    .unwrap();
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 2);
+    assert_eq!(
+        qoder_fork_row_model(&db, "fork-req-transcript"),
+        "dfmodel"
+    );
+    let project_path: Option<String> = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT project_path FROM proxy_request_logs
+                 WHERE request_id LIKE '%:request:fork-req-transcript'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(project_path.as_deref(), Some("D:/work/cli"));
+}
+
+#[test]
+fn qoder_fork_model_falls_back_to_existing_db_ownership_and_ignores_unknown_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir.path().join("logs").join("runs").join("run-db");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("qodercli.log"),
+        [
+            format!(
+                "{} INFO  fork.agent.completed fork_label=\"compact\" session=sess-db-model request_id=fork-req-db-model input_tokens=500 output_tokens=50",
+                relative_iso_timestamp(600)
+            ),
+            format!(
+                "{} INFO  fork.agent.completed fork_label=\"compact\" session=sess-db-unknown request_id=fork-req-db-unknown input_tokens=500 output_tokens=50",
+                relative_iso_timestamp(600)
+            ),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let now = Utc::now().timestamp();
+    let seed = |session: &str, identity: &str, model: &str, created_at: i64, provider: Option<&str>| {
+        let mut record = parsers::native_record(
+            GatewayUsageTool::QoderCli,
+            session,
+            identity,
+            Some(model.to_string()),
+            TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                ..Default::default()
+            },
+            created_at,
+        );
+        record.metadata.granularity = SessionUsageGranularity::Request;
+        record.metadata.call_count = Some(1);
+        record.metadata.native_provider = provider.map(str::to_string);
+        db.with_conn(|conn| write_record(conn, &record))
+            .unwrap();
+    };
+    // Newest row is a fork row (`gfmodel`) and a newer main row is `unknown`;
+    // neither may override the older valid main-session model `dfmodel`.
+    seed(
+        "sess-db-model",
+        "request:seed-main-valid",
+        "dfmodel",
+        now - 3 * 86_400,
+        None,
+    );
+    seed(
+        "sess-db-model",
+        "request:seed-main-unknown",
+        "unknown",
+        now - 86_400,
+        None,
+    );
+    seed(
+        "sess-db-model",
+        "request:seed-fork-newer",
+        "gfmodel",
+        now - 3_600,
+        Some("qoder_fork:compact"),
+    );
+    seed(
+        "sess-db-unknown",
+        "request:seed-unknown-only",
+        "unknown",
+        now - 86_400,
+        None,
+    );
+
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 2);
+    assert_eq!(qoder_fork_row_model(&db, "fork-req-db-model"), "dfmodel");
+    assert_eq!(
+        qoder_fork_row_model(&db, "fork-req-db-unknown"),
+        "unknown"
+    );
+}
+
+#[test]
+fn qoder_fork_model_stays_unknown_without_any_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir.path().join("logs").join("runs").join("run-missing");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("qodercli.log"),
+        format!(
+            "{} INFO  fork.agent.completed fork_label=\"compact\" session=ghost-session request_id=fork-req-missing input_tokens=500 output_tokens=50",
+            relative_iso_timestamp(600)
+        ),
+    )
+    .unwrap();
+
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 1);
+    assert_eq!(qoder_fork_row_model(&db, "fork-req-missing"), "unknown");
+}
+
+#[test]
+fn qoder_revision_upgrade_repairs_existing_unknown_fork_row_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let run_dir = dir.path().join("logs").join("runs").join("run-upgrade");
+    fs::create_dir_all(&projects).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let log_path = run_dir.join("qodercli.log");
+    let completed_ts = relative_iso_timestamp(610);
+    let log_content = [
+        format!(
+            "{} INFO  fork.agent.started fork_label=\"compact\" session=sess-upgrade",
+            relative_iso_timestamp(620)
+        ),
+        format!(
+            "{} INFO  debug.message [remote-chat] output token configuration {{",
+            relative_iso_timestamp(619)
+        ),
+        "  modelKey: 'dfmodel',".to_string(),
+        "}".to_string(),
+        format!(
+            "{completed_ts} INFO  fork.agent.completed fork_label=\"compact\" session=sess-upgrade request_id=fork-req-upgrade input_tokens=1000 output_tokens=80 cache_read_input_tokens=600"
+        ),
+    ]
+    .join("\n");
+    fs::write(&log_path, &log_content).unwrap();
+
+    let created_at = chrono::DateTime::parse_from_rfc3339(&completed_ts)
+        .unwrap()
+        .timestamp();
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let mut old_record = parsers::native_record(
+        GatewayUsageTool::QoderCli,
+        "sess-upgrade",
+        "request:fork-req-upgrade",
+        Some("unknown".to_string()),
+        TokenUsage {
+            input_tokens: Some(400),
+            output_tokens: Some(80),
+            cache_read_tokens: Some(600),
+            ..Default::default()
+        },
+        created_at,
+    );
+    old_record.metadata.granularity = SessionUsageGranularity::Request;
+    old_record.metadata.call_count = Some(1);
+    old_record.metadata.native_provider = Some("qoder_fork:compact".to_string());
+    let metadata = fs::metadata(&log_path).unwrap();
+    let mut old_state = SourceState {
+        parser_revision: 6,
+        scanned_runs: BTreeMap::from([(
+            "run-upgrade".to_string(),
+            (modified_nanos(&metadata), metadata.len()),
+        )]),
+        ..Default::default()
+    };
+    old_state.records.insert(
+        old_record.request_id.clone(),
+        ImportedRecord {
+            fingerprint: old_record.fingerprint(),
+            envelope_id: old_record.usage.envelope_id.clone(),
+            ..Default::default()
+        },
+    );
+    db.with_conn(|conn| {
+        write_record(conn, &old_record)?;
+        save_state(conn, "qodercli:fork_runs", &old_state)
+    })
+    .unwrap();
+
+    let result = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(
+        result.inserted_records, 0,
+        "existing fork row must be updated, not inserted again"
+    );
+    assert_eq!(result.updated_records, 1);
+    assert_eq!(
+        result.scanned_files, 1,
+        "the revision bump rescans the unchanged run log"
+    );
+    let (rows, model): (i64, String) = db
+        .with_conn(|conn| {
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM proxy_request_logs WHERE request_id = ?1",
+                    ["SESSION:qodercli:sess-upgrade:request:fork-req-upgrade"],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            let model: String = conn
+                .query_row(
+                    "SELECT model FROM proxy_request_logs WHERE request_id = ?1",
+                    ["SESSION:qodercli:sess-upgrade:request:fork-req-upgrade"],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok((rows, model))
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(model, "dfmodel");
+
+    let repeat = run_sync(&db, GatewayUsageTool::QoderCli, &projects);
+    assert_eq!(repeat.inserted_records, 0);
+    assert_eq!(repeat.updated_records, 0);
+    assert_eq!(repeat.scanned_files, 0);
 }
 
 #[test]

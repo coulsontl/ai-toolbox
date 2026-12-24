@@ -229,6 +229,7 @@ const providerDisplayName = (
   providerId?: string | null,
   providerName?: string | null,
   nativeProvider?: string | null,
+  errorCategory?: string | null,
 ) => {
   if (providerName) {
     return providerName;
@@ -238,6 +239,9 @@ const providerDisplayName = (
     return nativeProvider ? `${source} · ${nativeProvider}` : source;
   }
   if (!providerId || providerId === 'unknown') {
+    if (errorCategory === 'cooling_down') {
+      return t('gateway.page.requests.providerCoolingDown');
+    }
     return t('gateway.page.requests.providerUnselected');
   }
   return providerId;
@@ -887,7 +891,13 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         const duration = attempt.duration_ms != null ? ` (${formatDuration(attempt.duration_ms)})` : '';
         return `${attempt.provider_name ?? attempt.provider_id ?? '-'}: ${attempt.status_code ?? '-'}${duration}`;
       }).join(' → ');
-      const detailProviderName = providerDisplayName(t, detail.provider_id, detail.provider_name);
+      const detailProviderName = providerDisplayName(
+        t,
+        detail.provider_id,
+        detail.provider_name,
+        null,
+        detail.error_category,
+      );
       const requestDisplay = deriveGatewayRequestDisplay(detail);
       const requestDisplayTitle = detail.data_source === 'session' && !requestDisplay.modelApplicable
         ? t('gateway.page.requests.localSession')
@@ -1174,7 +1184,13 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                   const attemptUpstreamModelId = attempt.upstream_model_id?.trim() ?? '';
                   const attemptUpstreamModelName = attempt.upstream_model_name?.trim() ?? '';
                   const attemptUpstreamModelLabel = attemptUpstreamModelName || attemptUpstreamModelId;
-                  const attemptProviderName = providerDisplayName(t, attempt.provider_id, attempt.provider_name);
+                  const attemptProviderName = providerDisplayName(
+                    t,
+                    attempt.provider_id,
+                    attempt.provider_name,
+                    null,
+                    attempt.error_category,
+                  );
                   return (
                     <div
                       key={`${attempt.provider_id ?? 'unknown'}-${index}`}
@@ -1466,6 +1482,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
           record.provider_id,
           record.provider_name,
           record.usage_metadata?.native_provider,
+          record.error_category,
         );
         return (
           <div className={styles.tableMainCell}>
@@ -1568,6 +1585,7 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                       record.provider_id,
                       record.provider_name,
                       record.usage_metadata?.native_provider,
+                      record.error_category,
                     ),
                     qualifiers: [record.reasoning_effort, tierLabel, compactionLabel],
                   }) || formatModelQualifiers(requestDisplayTitle, [

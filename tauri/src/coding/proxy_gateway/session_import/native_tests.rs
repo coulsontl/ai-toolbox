@@ -294,6 +294,64 @@ fn pi_fork_chain_drops_ancestor_usage_when_the_oldest_link_is_gone() {
     }
 }
 
+#[test]
+fn pi_model_change_backfills_usage_without_a_model_and_keeps_explicit_models() {
+    for tool in [GatewayUsageTool::Pi, GatewayUsageTool::OhMyPi] {
+        let root = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        write_jsonl(
+            &root.path().join("session.jsonl"),
+            &[
+                json!({"type":"session","id":"model-change-session"}),
+                json!({"type":"model_change","timestamp":THEN-5,"provider":"pi","modelId":"model-a"}),
+                json!({"type":"compaction","id":"summary-a","timestamp":THEN,
+                    "usage":{"input":4,"output":1,"cacheRead":0,"cacheWrite":0}}),
+                json!({"type":"branch_summary","id":"branch-a","timestamp":THEN,
+                    "usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0}}),
+                json!({"type":"model_change","timestamp":THEN,"provider":"pi","model":"model-b"}),
+                json!({"type":"model_usage","id":"explicit","timestamp":THEN,"model":"explicit-model",
+                    "usage":{"input":3,"output":1,"cacheRead":0,"cacheWrite":0}}),
+                json!({"type":"compaction","id":"summary-explicit","timestamp":THEN,
+                    "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0}}),
+                json!({"type":"model_usage","id":"message-own","timestamp":THEN,"model":"message-model",
+                    "usage":{"input":5,"output":1,"cacheRead":0,"cacheWrite":0}}),
+                json!({"type":"compaction","id":"summary-message","timestamp":THEN,
+                    "usage":{"input":6,"output":1,"cacheRead":0,"cacheWrite":0}}),
+            ],
+        );
+        assert_eq!(run_sync(&db, tool, root.path()).inserted_records, 6);
+        let models: std::collections::HashMap<String, String> = db
+            .with_conn(|conn| {
+                let mut statement = conn
+                    .prepare("SELECT request_id, model FROM proxy_request_logs")
+                    .map_err(|error| error.to_string())?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|error| error.to_string())?;
+                rows.collect::<Result<std::collections::HashMap<_, _>, _>>()
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let model_of = |id: &str| {
+            models
+                .get(&format!(
+                    "SESSION:{}:model-change-session:{id}",
+                    tool.as_str()
+                ))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing record {id}"))
+        };
+        assert_eq!(model_of("summary-a"), "model-a");
+        assert_eq!(model_of("branch-a"), "model-a");
+        assert_eq!(model_of("explicit"), "explicit-model");
+        assert_eq!(model_of("summary-explicit"), "explicit-model");
+        assert_eq!(model_of("message-own"), "message-model");
+        assert_eq!(model_of("summary-message"), "message-model");
+    }
+}
+
 fn dsh_message(turn: u64, step: u64, input: u64, output: u64) -> Value {
     json!({"type":"assistant/message","seq":turn*100+step,"time":THEN*1000,"surfaceOp":"append",
         "data":{"turn":turn,"step":step,"message":{"id":format!("message-{turn}-{step}"),"source":{"provider":"dsh-provider","model":"dsh-model"}},
@@ -592,6 +650,84 @@ fn grok_turns_preserve_model_call_counts_and_ignore_total_and_subagent_mirrors()
     );
 }
 
+#[test]
+fn grok_unified_log_recovers_models_per_session_and_clears_on_custom() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    write_jsonl(
+        &logs.join("unified.jsonl"),
+        &[
+            json!({"ts":THEN,"sid":"sid-a","msg":"session created",
+                "ctx":{"cwd":"/repo/a","model":"grok-4.2"}}),
+            json!({"ts":THEN,"sid":"sid-b","msg":"session created",
+                "ctx":{"cwd":"/repo/b","model_id":"grok-4.2-mini"}}),
+            json!({"ts":THEN+1,"sid":"sid-a","msg":"shell.turn.inference_done",
+                "ctx":{"loop_index":1,"attempts":1,"prompt_tokens":100,"completion_tokens":10}}),
+            json!({"ts":THEN+2,"sid":"sid-b","msg":"shell.turn.inference_done",
+                "ctx":{"loop_index":1,"attempts":1,"model":"grok-own-b",
+                    "prompt_tokens":200,"completion_tokens":20}}),
+            json!({"ts":THEN+3,"sid":"sid-a","msg":"model changed",
+                "ctx":{"modelId":"grok-4.3"}}),
+            json!({"ts":THEN+4,"sid":"sid-a","msg":"shell.turn.inference_done",
+                "ctx":{"loop_index":2,"attempts":1,"prompt_tokens":300,"completion_tokens":30}}),
+            json!({"ts":THEN+5,"sid":"sid-a","msg":"model_changed",
+                "ctx":{"model":"custom"}}),
+            json!({"ts":THEN+6,"sid":"sid-a","msg":"shell.turn.inference_done",
+                "ctx":{"loop_index":3,"attempts":1,"prompt_tokens":400,"completion_tokens":40}}),
+            json!({"ts":THEN+7,"sid":"sid-b","msg":"shell.turn.inference_done",
+                "ctx":{"loop_index":2,"attempts":1,"prompt_tokens":500,"completion_tokens":50}}),
+            json!({"ts":THEN+8,"sid":"sid-a","msg":"shell.turn.inference_done",
+                "ctx":{"loop_index":4,"attempts":1,"model_name":"grok-explicit-a",
+                    "prompt_tokens":600,"completion_tokens":60}}),
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    assert_eq!(
+        run_sync(&db, GatewayUsageTool::Grok, root.path()).inserted_records,
+        6
+    );
+    let rows: Vec<(i64, String, Option<String>)> = db
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT input_tokens, model, project_path FROM proxy_request_logs
+                     WHERE app_type = 'grok' ORDER BY input_tokens",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (100, "grok-4.2".to_string(), Some("/repo/a".to_string())),
+            (200, "grok-own-b".to_string(), Some("/repo/b".to_string())),
+            (300, "grok-4.3".to_string(), Some("/repo/a".to_string())),
+            (400, "unknown".to_string(), Some("/repo/a".to_string())),
+            (
+                500,
+                "grok-4.2-mini".to_string(),
+                Some("/repo/b".to_string())
+            ),
+            (
+                600,
+                "grok-explicit-a".to_string(),
+                Some("/repo/a".to_string())
+            ),
+        ]
+    );
+}
+
 fn desktop_fixture(root: &Path, include_transcript: bool, timestamp: i64) -> (PathBuf, Value) {
     let audit = root.join("local-session/audit.jsonl");
     fs::create_dir_all(audit.parent().unwrap()).unwrap();
@@ -730,6 +866,220 @@ fn kimi_wire_and_store_mirrors_use_the_same_native_event_identity() {
     assert_eq!(
         run_sync(&db, GatewayUsageTool::Kimi, root.path()).inserted_records,
         0
+    );
+}
+
+#[test]
+fn kimi_loop_request_recovers_models_effort_and_provider_without_step_end() {
+    let root = tempfile::tempdir().unwrap();
+    let wire_dir = root.path().join("sessions/kimi-recover/agents/main");
+    fs::create_dir_all(&wire_dir).unwrap();
+    let base = THEN * 1000;
+    write_jsonl(
+        &wire_dir.join("wire.jsonl"),
+        &[
+            json!({"type":"context.append_loop_event","time":base,"agentId":"main",
+                "event":{"type":"step.begin","uuid":"step-loop","turnId":"0","step":1}}),
+            json!({"type":"llm.request","time":base+10,"agentId":"main","kind":"loop",
+                "turnStep":"0.1","model":"kimi-k3","modelAlias":"kimi-code/kimi-k3",
+                "thinkingEffort":"off"}),
+            json!({"type":"usage.record","agentId":"main","model":"agent-loop",
+                "messageId":"msg-loop","time":base+500,"usageScope":"turn",
+                "usage":{"inputOther":100,"output":20,"inputCacheRead":10,
+                    "inputCacheCreation":0}}),
+            json!({"type":"context.append_loop_event","time":base+1_000,"agentId":"main",
+                "event":{"type":"step.begin","uuid":"step-missing","turnId":"0","step":2}}),
+            json!({"type":"llm.request","time":base+1_010,"agentId":"main","kind":"loop",
+                "turnStep":"0.2","model":"kimi-k3-turbo","modelAlias":"axon/kimi",
+                "thinkingEffort":" MAX "}),
+            json!({"type":"usage.record","agentId":"main","messageId":"msg-missing",
+                "time":base+1_500,"usageScope":"turn",
+                "usage":{"inputOther":200,"output":30,"inputCacheRead":0,
+                    "inputCacheCreation":0}}),
+            json!({"type":"context.append_loop_event","time":base+2_000,"agentId":"main",
+                "event":{"type":"step.end","uuid":"step-missing","messageId":"msg-missing",
+                    "llmFirstTokenLatencyMs":200,"llmStreamDurationMs":800}}),
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::Kimi, root.path());
+    assert_eq!(result.failed_files, 0);
+    let rows: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    )> = db
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT model, reasoning_effort,
+                            json_extract(usage_metadata, '$.native_provider'),
+                            duration_ms, first_token_ms
+                     FROM proxy_request_logs WHERE app_type = 'kimi'
+                     ORDER BY created_at",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "kimi-k3".to_string(),
+                Some("none".to_string()),
+                Some("kimi-code".to_string()),
+                None,
+                None,
+            ),
+            (
+                "kimi-k3-turbo".to_string(),
+                Some("max".to_string()),
+                Some("axon".to_string()),
+                Some(1_000),
+                Some(200),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn kimi_step_end_usage_is_imported_once_and_skips_steps_with_usage_record() {
+    let root = tempfile::tempdir().unwrap();
+    let wire_dir = root.path().join("sessions/kimi-multi/agents/main");
+    fs::create_dir_all(&wire_dir).unwrap();
+    let base = THEN * 1000;
+    write_jsonl(
+        &wire_dir.join("wire.jsonl"),
+        &[
+            json!({"type":"context.append_loop_event","time":base,"agentId":"main",
+                "event":{"type":"step.begin","uuid":"step-only","turnId":"0","step":1}}),
+            json!({"type":"llm.request","time":base+10,"agentId":"main","kind":"loop",
+                "turnStep":"0.1","model":"kimi-step-end",
+                "modelAlias":"kimi-code/kimi-step-end","thinkingEffort":"high"}),
+            json!({"type":"context.append_loop_event","time":base+1_000,"agentId":"main",
+                "event":{"type":"step.end","uuid":"step-only","messageId":"step-only-msg",
+                    "llmFirstTokenLatencyMs":300,"llmStreamDurationMs":700,
+                    "usage":{"inputOther":100,"output":20,"inputCacheRead":10,
+                        "inputCacheCreation":0}}}),
+            json!({"type":"context.append_loop_event","time":base+2_000,"agentId":"main",
+                "event":{"type":"step.begin","uuid":"step-both","turnId":"0","step":2}}),
+            json!({"type":"llm.request","time":base+2_010,"agentId":"main","kind":"loop",
+                "turnStep":"0.2","model":"kimi-both","thinkingEffort":"low"}),
+            json!({"type":"usage.record","agentId":"main","model":"agent-loop",
+                "messageId":"both-msg","time":base+2_500,"usageScope":"turn",
+                "usage":{"inputOther":200,"output":30,"inputCacheRead":0,
+                    "inputCacheCreation":0}}),
+            json!({"type":"context.append_loop_event","time":base+3_000,"agentId":"main",
+                "event":{"type":"step.end","uuid":"step-both","messageId":"both-msg",
+                    "llmFirstTokenLatencyMs":100,"llmStreamDurationMs":900,
+                    "usage":{"inputOther":200,"output":30,"inputCacheRead":0,
+                        "inputCacheCreation":0}}}),
+            json!({"type":"context.append_loop_event","time":base+4_000,"agentId":"main",
+                "event":{"type":"step.begin","uuid":"no-msg","turnId":"0","step":3}}),
+            json!({"type":"llm.request","time":base+4_010,"agentId":"main","kind":"loop",
+                "turnStep":"0.3","model":"kimi-no-msg"}),
+            json!({"type":"context.append_loop_event","time":base+5_000,"agentId":"main",
+                "event":{"type":"step.end","uuid":"no-msg",
+                    "llmFirstTokenLatencyMs":50,"llmStreamDurationMs":450,
+                    "usage":{"inputOther":40,"output":5,"inputCacheRead":0,
+                        "inputCacheCreation":0}}}),
+        ],
+    );
+    let db = SqliteDbState::in_memory_for_test().unwrap();
+    let result = run_sync(&db, GatewayUsageTool::Kimi, root.path());
+    assert_eq!(result.failed_files, 0);
+    assert_eq!(result.inserted_records, 3);
+    let rows: Vec<(
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+    )> = db
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT request_id, model, input_tokens, output_tokens,
+                            cache_read_tokens, duration_ms, first_token_ms, reasoning_effort
+                     FROM proxy_request_logs WHERE app_type = 'kimi' ORDER BY created_at",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    let row_for = |model: &str| {
+        rows.iter()
+            .find(|row| row.1 == model)
+            .unwrap_or_else(|| panic!("missing row for {model}"))
+    };
+    let step_end = row_for("kimi-step-end");
+    assert_eq!(
+        (
+            step_end.2,
+            step_end.3,
+            step_end.4,
+            step_end.5,
+            step_end.6,
+            step_end.7.as_deref(),
+        ),
+        (100, 20, 10, Some(1_000), Some(300), Some("high"))
+    );
+    let both = row_for("kimi-both");
+    assert_eq!(
+        (
+            both.2,
+            both.3,
+            both.5,
+            both.6,
+            both.7.as_deref(),
+        ),
+        (200, 30, Some(1_000), Some(100), Some("low"))
+    );
+    let no_msg = row_for("kimi-no-msg");
+    assert_eq!(
+        no_msg.0,
+        "SESSION:kimi:kimi-multi:main:step:no-msg"
+    );
+    assert_eq!(
+        (
+            no_msg.2,
+            no_msg.3,
+            no_msg.5,
+            no_msg.6,
+        ),
+        (40, 5, Some(500), Some(50))
     );
 }
 

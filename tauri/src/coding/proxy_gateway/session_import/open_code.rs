@@ -144,6 +144,24 @@ fn session_difference_record(
     if usage.total_tokens().unwrap_or(0) == 0 {
         return None;
     }
+    let aggregate_model = aggregate
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("unknown"))
+        .map(str::to_string);
+    let model = aggregate_model.unwrap_or_else(|| {
+        let models = records
+            .iter()
+            .map(|record| record.model.trim())
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("unknown"))
+            .collect::<std::collections::BTreeSet<_>>();
+        if models.len() == 1 {
+            models.into_iter().next().unwrap().to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
     Some(SessionUsageRecord {
         metadata: SessionUsageMetadata {
             granularity: SessionUsageGranularity::Session,
@@ -154,10 +172,7 @@ fn session_difference_record(
         cli_key: tool,
         app_type_override: None,
         // Native session metadata, never a guess from the current settings.
-        model: aggregate
-            .model
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+        model,
         usage,
         created_at: session.watermark / 1000,
         session_id: session.id.clone(),

@@ -211,7 +211,22 @@ fn record_gateway_observability_inner(
     let cache_creation_tokens = usage.cache_creation_tokens;
     let cache_creation_1h_tokens = usage.cache_creation_1h_tokens;
     let total_tokens = usage.total_tokens();
-    enqueue_middleware_usage(context, request, response, usage, duration_ms);
+    let app_type_override = app_type_for_request(
+        request,
+        context.paths.as_ref(),
+        context.plugin_manager.as_ref(),
+    );
+    let effective_app_type = app_type_override
+        .as_deref()
+        .or_else(|| response.cli_key.map(|cli_key| cli_key.as_str()));
+    enqueue_middleware_usage(
+        context,
+        request,
+        response,
+        usage,
+        duration_ms,
+        effective_app_type,
+    );
     let settings = context.settings_snapshot();
     // Route-key WebSocket auxiliary turns now carry their own metadata from the
     // relay. This fallback only classifies early failures and non-routed tasks
@@ -248,14 +263,6 @@ fn record_gateway_observability_inner(
         .filter(|trace_id| !trace_id.is_empty())
         .unwrap_or_else(|| process_local_trace_id(request));
     let upstream_response_body_snapshot = response.upstream_response_body_snapshot();
-    let app_type_override = app_type_for_request(
-        request,
-        context.paths.as_ref(),
-        context.plugin_manager.as_ref(),
-    );
-    let effective_app_type = app_type_override
-        .as_deref()
-        .or_else(|| response.cli_key.map(|cli_key| cli_key.as_str()));
     // Prefer upstream envelope id for stable usage keys (cc-switch c9ac6efd).
     // Fallback remains process-local so request-list/detail still have a unique id.
     let trace_id = match effective_app_type {
@@ -940,6 +947,7 @@ fn enqueue_middleware_usage(
     response: &DebugHttpResponse,
     usage: &TokenUsage,
     duration_ms: u64,
+    effective_app_type: Option<&str>,
 ) {
     let Some(manager) = context.plugin_manager.as_ref() else {
         return;
@@ -961,6 +969,7 @@ fn enqueue_middleware_usage(
         &request_path,
         success,
         cost,
+        effective_app_type,
     ));
 }
 
@@ -974,11 +983,15 @@ fn middleware_usage_row(
     request_path: &str,
     success: bool,
     cost: Option<f64>,
+    effective_app_type: Option<&str>,
 ) -> Value {
     // Magpie's row fields come first, in its own vocabulary, so a Magpie
     // middleware reading `row.provider` / `row.ttftMs` works unchanged; the
     // gateway's original camelCase fields stay beside them for older plugins.
-    let agent = response.cli_key.map(|key| key.as_str()).unwrap_or_default();
+    // `agent` / `cliKey` follow the same attribution as the persisted summary:
+    // plugin and Magpie routes never expose the borrowed pipeline CLI key.
+    let cli_key = effective_app_type.or_else(|| response.cli_key.map(|key| key.as_str()));
+    let agent = cli_key.unwrap_or_default();
     let model = response
         .upstream_model_id
         .clone()
@@ -1012,7 +1025,7 @@ fn middleware_usage_row(
         "tries": response.attempt_count,
         "cost": cost,
         // Gateway-native aliases.
-        "cliKey": response.cli_key.map(|key| key.as_str()),
+        "cliKey": cli_key,
         "route": response.route_name,
         "path": request_path,
         "providerId": response.provider_id,
@@ -2467,7 +2480,15 @@ mod tests {
             output_tokens: Some(3),
             ..TokenUsage::default()
         };
-        let row = middleware_usage_row(&response, &usage, 42, "/v1/messages", false, Some(0.25));
+        let row = middleware_usage_row(
+            &response,
+            &usage,
+            42,
+            "/v1/messages",
+            false,
+            Some(0.25),
+            None,
+        );
         assert_eq!(row["rejected"], true);
         assert_eq!(row["providerAccount"], "demo#2");
         assert_eq!(row["input"], 12);
@@ -2480,10 +2501,99 @@ mod tests {
         let mut ok = response;
         ok.error_category = None;
         ok.plugin_account = None;
-        let row = middleware_usage_row(&ok, &usage, 10, "/v1/messages", true, None);
+        let row = middleware_usage_row(&ok, &usage, 10, "/v1/messages", true, None, None);
         assert_eq!(row["rejected"], false);
         assert_eq!(row["providerAccount"], "");
         assert!(row["cost"].is_null());
+    }
+
+    #[test]
+    fn middleware_usage_row_uses_effective_app_type_for_plugin_magpie_and_native_routes() {
+        let usage = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            ..TokenUsage::default()
+        };
+
+        // `/plugin/*` and Magpie root traffic borrow a native pipeline CLI key;
+        // `onUsage` must see the resolved attribution instead.
+        for (path, header, borrowed, expected) in [
+            (
+                "/plugin/demo/v1/responses",
+                None,
+                GatewayCliKey::Claude,
+                "plugin",
+            ),
+            (
+                "/v1/chat/completions",
+                None,
+                GatewayCliKey::Grok,
+                "plugin",
+            ),
+            (
+                "/v1/chat/completions",
+                Some("codex"),
+                GatewayCliKey::Grok,
+                "codex",
+            ),
+            (
+                "/plugin/demo/v1/responses",
+                Some("agent:my-cli"),
+                GatewayCliKey::Kimi,
+                "agent:my-cli",
+            ),
+        ] {
+            let mut request = request_with_path(1, path);
+            if let Some(header) = header {
+                request.headers =
+                    vec![("x-magpie-caller-agent".to_string(), header.to_string())];
+            }
+            let mut response = response_with_upstream_body(json!({"ok": true}));
+            response.cli_key = Some(borrowed);
+            let app_type = app_type_for_request(&request, None, None);
+            assert!(app_type.is_some(), "{path}");
+            let effective = app_type
+                .as_deref()
+                .or_else(|| response.cli_key.map(|key| key.as_str()));
+            let row = middleware_usage_row(&response, &usage, 12, path, true, None, effective);
+            assert_eq!(row["agent"], expected, "{path} {header:?}");
+            assert_eq!(row["cliKey"], expected, "{path} {header:?}");
+        }
+
+        // Native CLI routes have no override and keep the route's own CLI key.
+        let request = request_with_path(2, "/anthropic/v1/messages");
+        let mut response = response_with_upstream_body(json!({"ok": true}));
+        response.cli_key = Some(GatewayCliKey::Claude);
+        let app_type = app_type_for_request(&request, None, None);
+        assert!(app_type.is_none());
+        let effective = app_type
+            .as_deref()
+            .or_else(|| response.cli_key.map(|key| key.as_str()));
+        let row = middleware_usage_row(
+            &response,
+            &usage,
+            12,
+            "/anthropic/v1/messages",
+            true,
+            None,
+            effective,
+        );
+        assert_eq!(row["agent"], "claude");
+        assert_eq!(row["cliKey"], "claude");
+
+        // When neither an override nor a borrowed key exists the fields stay empty.
+        response.cli_key = None;
+        let row = middleware_usage_row(
+            &response,
+            &usage,
+            12,
+            "/anthropic/v1/messages",
+            true,
+            None,
+            None,
+        );
+        assert_eq!(row["agent"], "");
+        assert!(row["cliKey"].is_null());
     }
 
     #[test]

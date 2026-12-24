@@ -160,7 +160,9 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // fallback, and legacy flush slack).
         // 10: record the turn's raw reasoning effort (`persistent` preserved)
         // and backfill retained session rows.
-        GatewayUsageTool::Codex => 10,
+        // 11: prefer a `token_usage_record`'s own model and lock the request's
+        // model across a later `token_count` / legacy identity upgrade.
+        GatewayUsageTool::Codex => 11,
         // 5: bracket each call with the `turn/start` / `request/header` /
         // `llm/retry-started` event that sent it and the settled message.
         // 6: derive `first_token_ms` from the earliest chunk in `data.stream`.
@@ -179,15 +181,24 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // still import from the `updates.jsonl` mirror. Each inference also
         // carries its own `model_elapsed_ms`.
         // 5: persist native `ctx.ttft_ms` from `logs/unified.jsonl`.
-        GatewayUsageTool::Grok => 5,
+        // 6: recover per-session models from `session created` / `model changed`
+        // and prefer the inference event's own model, clearing stale models on
+        // `custom`/`unknown`.
+        GatewayUsageTool::Grok => 6,
         // 3: preserve `usage_row_duration` for OpenCode JSON files instead of
         // overwriting it with an empty `trigger_ms`, and enable the OpenCode
         // token/duration branch for MiMoCode SQLite rows.
-        GatewayUsageTool::OpenCode | GatewayUsageTool::Mimocode => 3,
+        // 4: when a `session_v2` aggregate has no usable model, inherit the
+        // sole distinct model of its settled messages; keep `unknown` when
+        // there are zero or multiple models.
+        GatewayUsageTool::OpenCode | GatewayUsageTool::Mimocode => 4,
         // 3: extract native `llmFirstTokenLatencyMs` / `llmStreamDurationMs`
         // and fallback step durations from Kimi Code loop events; time Python
         // Kimi CLI steps from `StepBegin`/`StepRetry` to `StatusUpdate`.
-        GatewayUsageTool::Kimi | GatewayUsageTool::KimiCli => 3,
+        // 4: recover Kimi Code models/providers/effort from loop requests,
+        // filter the synthetic `agent-loop` placeholder, and import usage
+        // carried only on `step.end.usage` without double counting.
+        GatewayUsageTool::Kimi | GatewayUsageTool::KimiCli => 4,
         // 3: decode zstd-compressed `transcript_events.event_zstd` rows and
         // extract Pi-compatible `duration_ms`/`first_token_ms`.
         GatewayUsageTool::OpenClaw => 3,
@@ -196,15 +207,19 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // provider's own TTFT + streaming duration (fields 11/12).
         // 5: preserve full output tokens (including thoughts) and persist
         // `first_token_ms` from field 11 alongside `duration_ms`.
-        GatewayUsageTool::Antigravity => 5,
+        // 6: prefer tiered model field 21, map the four confirmed AGY
+        // orchestrator aliases, and keep an existing known model when a rescan
+        // yields `unknown`.
+        GatewayUsageTool::Antigravity => 6,
         // Tools added after the original sixteen start on 2. They move to 3
         // when their transcript gains a duration the parser can read.
         // 4: persist native `ttft` when present on Pi-family messages.
         // 5: parse floating-point millisecond `duration` and `ttft` values.
+        // 6: track `model_change` for entries that omit an explicit model.
         GatewayUsageTool::Pi
         | GatewayUsageTool::OhMyPi
         | GatewayUsageTool::OmoNative
-        | GatewayUsageTool::PrimeAgent => 5,
+        | GatewayUsageTool::PrimeAgent => 6,
         GatewayUsageTool::Musecode | GatewayUsageTool::Qwencode => 3,
         // 4: match top-level `"role":"user"` messages so the first turn in a
         // WorkBuddy/CodeBuddy session gets a start timestamp.
@@ -230,7 +245,11 @@ pub(super) fn revision(cli_key: GatewayUsageTool) -> u32 {
         // 6: split Qoder Desktop App vs CLI turns via `businessIdentity.product`
         // (with `main.sqlite` + legacy `local.db` session fallback for older
         // transcripts) and collect background fork usage from `logs/runs`.
-        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => 6,
+        // 7: recover background fork models from same-run context
+        // (`fork.agent.started`/`[remote-chat]` windows and `turn.started`) and
+        // CLI transcript / database session ownership, repairing historical
+        // `model=unknown` fork rows in place.
+        GatewayUsageTool::QoderCli | GatewayUsageTool::QoderCliCn => 7,
         // 3: read the project from `chat_session.project_uri` when the session
         // table no longer has `cwd`, so an upgraded schema no longer fails the
         // whole scan at prepare time.
@@ -1602,6 +1621,12 @@ fn codex_reasoning_effort(payload: &Value) -> Option<String> {
     .map(|effort| effort.to_ascii_lowercase())
 }
 
+fn usable_codex_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown"))
+        .then(|| trimmed.to_string())
+}
+
 fn parse_codex_lines(
     reader: Box<dyn BufRead>,
     initial_thread_id: String,
@@ -1621,8 +1646,9 @@ fn parse_codex_lines(
     let mut project_path: Option<String> = None;
     // Dual-write bookkeeping; see `apply_codex_token_usage_record`.
     let mut response_ids = std::collections::HashSet::<String>::new();
-    let mut pending_responses = Vec::<Counters>::new();
-    let mut legacy_before_response: Option<(Counters, String)> = None;
+    let mut pending_responses = Vec::<(Counters, String)>::new();
+    // `(last_token_usage, legacy request id, token_count explicitly reported a model)`
+    let mut legacy_before_response: Option<(Counters, String, bool)> = None;
     let mut timer = CodexRequestTimer::default();
     for line in reader.lines() {
         let line = line.map_err(|error| error.to_string())?;
@@ -1708,10 +1734,11 @@ fn parse_codex_lines(
                 if total.is_none() && last.is_none() {
                     continue;
                 }
-                if let Some(name) = string(info, &["/model", "/model_name"])
+                let reported_model = string(info, &["/model", "/model_name"])
                     .or_else(|| string(payload, &["/model"]))
-                {
-                    model = name;
+                    .and_then(|name| usable_codex_model(&name));
+                if let Some(name) = &reported_model {
+                    model = name.clone();
                 }
                 if let Some(effort) =
                     codex_reasoning_effort(payload).or_else(|| codex_reasoning_effort(info))
@@ -1735,7 +1762,7 @@ fn parse_codex_lines(
                 let mirrored = last.as_ref().is_some_and(|last| {
                     pending_responses
                         .iter()
-                        .position(|pending| pending == last)
+                        .position(|(pending, _)| pending == last)
                         .map(|index| pending_responses.remove(index))
                         .is_some()
                 });
@@ -1782,7 +1809,11 @@ fn parse_codex_lines(
                     // Remember that this call was counted before its
                     // authoritative record arrived; that record will adopt this
                     // row's identity instead of billing the same call again.
-                    legacy_before_response = Some((last, request_id.clone()));
+                    legacy_before_response = Some((
+                        last,
+                        request_id.clone(),
+                        reported_model.is_some(),
+                    ));
                 }
                 if let Some(request_id) = &request_id {
                     parsed.records.push(SessionUsageRecord {
@@ -1813,6 +1844,9 @@ fn parse_codex_lines(
                 let Some(usage) = payload.get("usage").and_then(Counters::parse) else {
                     continue;
                 };
+                let own_model = string(payload, &["/model", "/model_name", "/info/model"])
+                    .and_then(|name| usable_codex_model(&name));
+                let locked_model = own_model.clone().unwrap_or_else(|| model.clone());
                 let response_id = string(payload, &["/response_id"]);
                 if let Some(response_id) = &response_id {
                     if !response_ids.insert(response_id.clone()) {
@@ -1829,20 +1863,28 @@ fn parse_codex_lines(
                 if owner_mismatch {
                     // Still remember it, so a fork's legacy mirror — if one
                     // follows — is consumed instead of counted.
-                    pending_responses.push(usage);
+                    pending_responses.push((usage, locked_model));
                     continue;
                 }
-                if let Some((mirror, counted_id)) = legacy_before_response.take() {
+                if let Some((mirror, counted_id, token_count_had_model)) =
+                    legacy_before_response.take()
+                {
                     if mirror == usage {
                         // The legacy notification came first and was counted.
                         // Hijack its identity so an overlapping runtime segment
                         // (or a later scan) still sees one call.
-                        if let Some(response_id) = &response_id {
-                            if let Some(record) = parsed
-                                .records
-                                .iter_mut()
-                                .find(|record| record.request_id == counted_id)
-                            {
+                        if let Some(record) = parsed
+                            .records
+                            .iter_mut()
+                            .find(|record| record.request_id == counted_id)
+                        {
+                            let should_update_model = own_model.is_some()
+                                || (!token_count_had_model
+                                    && usable_codex_model(&record.model).is_none());
+                            if should_update_model && usable_codex_model(&locked_model).is_some() {
+                                record.model = locked_model.clone();
+                            }
+                            if let Some(response_id) = &response_id {
                                 record
                                     .legacy_request_ids
                                     .push(record.request_id.clone());
@@ -1861,7 +1903,7 @@ fn parse_codex_lines(
                 if token_usage.total_tokens().is_none() {
                     continue;
                 }
-                pending_responses.push(usage);
+                pending_responses.push((usage, locked_model.clone()));
                 let (duration_ms, first_token_ms) =
                     timer.finish_usage_record(timestamp_millis(&value));
                 // `usage` includes the cached and cache-write parts; the
@@ -1887,7 +1929,7 @@ fn parse_codex_lines(
                     legacy_request_ids: Vec::new(),
                     cli_key: GatewayUsageTool::Codex,
                     app_type_override: None,
-                    model: model.clone(),
+                    model: own_model.unwrap_or_else(|| model.clone()),
                     usage,
                     created_at,
                     session_id: thread_id.clone(),

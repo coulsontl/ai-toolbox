@@ -4,7 +4,7 @@ use super::parsers::{
 };
 use super::{GatewayUsageTool, SessionUsageGranularity, TokenUsage};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Grok ≥ 0.2 writes one log per install at `~/.grok/logs/unified.jsonl`.
@@ -119,21 +119,67 @@ pub(super) fn parse(path: &Path, fallback: i64) -> Result<ParsedSession, String>
 /// `prompt_tokens` includes the cached prompt and `completion_tokens` includes
 /// reasoning, so the importer's fresh/cached split is derived here. Events
 /// without any token key are skipped: old log lines only carry timing.
+fn usable_grok_model(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    (!trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("unknown")
+        && !trimmed.eq_ignore_ascii_case("custom"))
+        .then(|| trimmed.to_string())
+}
+
 fn parse_unified_log(path: &Path, _fallback: i64) -> Result<ParsedSession, String> {
     let mut records = BTreeMap::new();
-    // `session created` events carry the session's working directory; the
-    // per-turn `inference_done` events do not. Map it by session so a log
-    // holding several sessions attributes each turn to its own project — a
-    // session whose `session created` is not in the log keeps no project rather
-    // than borrowing another session's directory.
-    let mut projects = std::collections::HashMap::<String, String>::new();
+    // `session created` events carry the session's working directory and
+    // initial model; the per-turn `inference_done` events do not. Map both by
+    // session so a log holding several sessions never borrows another
+    // session's project or model.
+    let mut projects = HashMap::<String, String>::new();
+    let mut models = HashMap::<String, String>::new();
     let pending = read_jsonl(path, |_, value| {
         match value.get("msg").and_then(Value::as_str) {
             Some("session created") => {
-                if let (Some(session), Some(cwd)) =
-                    (string(&value, &["/sid"]), string(&value, &["/ctx/cwd"]))
+                let Some(session) = string(&value, &["/sid"]) else {
+                    return;
+                };
+                if let Some(cwd) = string(&value, &["/ctx/cwd"]) {
+                    projects.insert(session.clone(), cwd);
+                }
+                if let Some(model) = string(
+                    &value,
+                    &[
+                        "/ctx/model",
+                        "/ctx/model_id",
+                        "/ctx/modelId",
+                        "/ctx/model_name",
+                    ],
+                )
+                .and_then(|model| usable_grok_model(&model))
                 {
-                    projects.insert(session, cwd);
+                    models.insert(session, model);
+                }
+                return;
+            }
+            Some("model changed" | "model_changed") => {
+                let Some(session) = string(&value, &["/sid"]) else {
+                    return;
+                };
+                match string(
+                    &value,
+                    &[
+                        "/ctx/model",
+                        "/ctx/model_id",
+                        "/ctx/modelId",
+                        "/ctx/model_name",
+                    ],
+                )
+                .and_then(|model| usable_grok_model(&model))
+                {
+                    Some(model) => {
+                        models.insert(session, model);
+                    }
+                    None => {
+                        models.remove(&session);
+                    }
                 }
                 return;
             }
@@ -143,8 +189,16 @@ fn parse_unified_log(path: &Path, _fallback: i64) -> Result<ParsedSession, Strin
         let Some(ctx) = value.get("ctx").filter(|ctx| ctx.is_object()) else {
             return;
         };
-        let turn_project =
-            string(&value, &["/sid"]).and_then(|session| projects.get(&session).cloned());
+        let Some(session) = string(&value, &["/sid"]) else {
+            return;
+        };
+        let turn_project = projects.get(&session).cloned();
+        let turn_model = string(
+            ctx,
+            &["/model", "/model_id", "/modelId", "/model_name"],
+        )
+        .and_then(|model| usable_grok_model(&model))
+        .or_else(|| models.get(&session).cloned());
         let token_keys = [
             "prompt_tokens",
             "cached_prompt_tokens",
@@ -154,9 +208,6 @@ fn parse_unified_log(path: &Path, _fallback: i64) -> Result<ParsedSession, Strin
         if !token_keys.iter().any(|key| ctx.get(*key).is_some()) {
             return;
         }
-        let Some(session) = string(&value, &["/sid"]) else {
-            return;
-        };
         let Some(created_at) = timestamp(&value) else {
             return;
         };
@@ -182,7 +233,7 @@ fn parse_unified_log(path: &Path, _fallback: i64) -> Result<ParsedSession, Strin
             "inference:{created_at}:{loop_index}:{attempts}:{prompt}:{cached}:{completion}:{reasoning}"
         );
         let mut record =
-            native_record(GatewayUsageTool::Grok, &session, &identity, None, usage, created_at);
+            native_record(GatewayUsageTool::Grok, &session, &identity, turn_model, usage, created_at);
         // The client reports how long the model itself ran, retries excluded,
         // and native `ttft_ms` when available.
         record.duration_ms =

@@ -3,6 +3,7 @@ use super::parsers::{
     timestamp, ParsedSession,
 };
 use super::{GatewayUsageTool, SessionUsageGranularity, TokenUsage};
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -157,17 +158,26 @@ fn proto_duration_ms(bytes: &[u8]) -> Option<u64> {
         .checked_add(nanos / 1_000_000)
 }
 
+fn proto_model_name(bytes: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(bytes).ok()?;
+    name.chars()
+        .all(|character| character.is_ascii_graphic() || character == ' ')
+        .then(|| name.to_string())
+}
+
 /// Decodes one record out of `gen_metadata.data`.
 ///
 /// Field numbers (reverse-engineered by tokei; no official schema):
 /// - 1 = one generation record, nested:
-///   - 19 = model name
+///   - 19 = base model name
+///   - 21 = tiered model id (newer builds; matches model selection)
 ///   - 4 = token buckets `{2: input (fresh), 3: output incl. thoughts,
 ///     5: cache read, 9: thoughts, 10: response text}`
 ///   - 11 / 12 = time-to-first-token / streaming duration (Duration)
 ///   - 9 → 4 → 1 = generation start time (seconds)
 fn decode_generation(data: &[u8], fallback_timestamp: Option<u64>) -> Option<Generation> {
-    let mut model = String::new();
+    let mut base_model = None;
+    let mut tiered_model = None;
     let mut input = 0u64;
     let mut output = 0u64;
     let mut cached = 0u64;
@@ -185,15 +195,21 @@ fn decode_generation(data: &[u8], fallback_timestamp: Option<u64>) -> Option<Gen
                 stream_ms = field.bytes.as_deref().and_then(proto_duration_ms);
             }
             19 => {
-                if let Some(bytes) = field.bytes {
-                    if let Ok(name) = String::from_utf8(bytes) {
-                        if name
-                            .chars()
-                            .all(|character| character.is_ascii_graphic() || character == ' ')
-                        {
-                            model = name;
-                        }
-                    }
+                if let Some(name) = field
+                    .bytes
+                    .as_deref()
+                    .and_then(proto_model_name)
+                {
+                    base_model = Some(name);
+                }
+            }
+            21 => {
+                if let Some(name) = field
+                    .bytes
+                    .as_deref()
+                    .and_then(proto_model_name)
+                {
+                    tiered_model = Some(name);
                 }
             }
             4 => {
@@ -236,6 +252,34 @@ fn decode_generation(data: &[u8], fallback_timestamp: Option<u64>) -> Option<Gen
     {
         return None;
     }
+    // Orchestrator's field 19 names the planner/worker role (or just
+    // "Gemini Flash"), while field 21 carries the concrete tiered model id.
+    // Only the confirmed AGY orchestrator aliases are mapped; unknown ids keep
+    // their configured pricing.
+    let orchestrator_model = match base_model.as_deref() {
+        Some("gemini-pro-orchestrator") => Some("gemini-4-carbon"),
+        Some("gemini-pro-orchestrator-argon" | "gemini-pro-orchestrator-g1-pro") => {
+            Some("gemini-4-argon")
+        }
+        Some("gemini-pro-orchestrator-neon") => Some("gemini-4-neon"),
+        Some("gemini-flash-worker-agy") => Some("gemini-4-hydrogen"),
+        _ => None,
+    };
+    let tiered_model = tiered_model.filter(|name| {
+        if orchestrator_model.is_none() {
+            return true;
+        }
+        let normalized = name.trim().to_ascii_lowercase();
+        !(normalized.contains("orchestrator")
+            || normalized == "gemini-flash"
+            || normalized == "gemini-flash-worker-agy")
+    });
+    let model = [tiered_model, orchestrator_model.map(str::to_string), base_model]
+        .into_iter()
+        .flatten()
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty() && !name.eq_ignore_ascii_case("unknown"))
+        .unwrap_or_else(|| "unknown".to_string());
     // Field 4.3 already contains thoughts (`response + thoughts`), matching
     // Antigravity's own transcript usage, Gemini/OpenCode billing semantics,
     // and `duration_ms = ttft_ms + stream_ms` (which covers the thinking
@@ -246,11 +290,7 @@ fn decode_generation(data: &[u8], fallback_timestamp: Option<u64>) -> Option<Gen
         response.unwrap_or(0).saturating_add(thoughts)
     };
     Some(Generation {
-        model: if model.is_empty() {
-            "unknown".to_string()
-        } else {
-            model
-        },
+        model,
         input,
         output,
         cached,
@@ -343,6 +383,44 @@ fn apply_generation_timing(record: &mut super::SessionUsageRecord, generation: &
     }
 }
 
+fn preserve_known_models(
+    db: &super::SqliteDbState,
+    records: &mut [super::SessionUsageRecord],
+) -> Result<(), String> {
+    if !records
+        .iter()
+        .any(|record| record.model.eq_ignore_ascii_case("unknown"))
+    {
+        return Ok(());
+    }
+    db.with_conn(|conn| {
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT model FROM proxy_request_logs
+                 WHERE request_id = ?1
+                   AND data_source = 'session'
+                   AND model IS NOT NULL
+                   AND TRIM(model) != ''
+                   AND LOWER(model) != 'unknown'
+                 LIMIT 1",
+            )
+            .map_err(|error| error.to_string())?;
+        for record in records
+            .iter_mut()
+            .filter(|record| record.model.eq_ignore_ascii_case("unknown"))
+        {
+            if let Some(model) = statement
+                .query_row([&record.request_id], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(|error| error.to_string())?
+            {
+                record.model = model;
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn sync_databases(
     db: &super::SqliteDbState,
     roots: &[PathBuf],
@@ -388,6 +466,7 @@ pub(super) fn sync_databases(
             record.metadata.granularity = SessionUsageGranularity::Request;
             records.push(record);
         }
+        preserve_known_models(db, &mut records)?;
         let next_state = super::SourceState {
             cost_reconciliation_fingerprint: old_state.cost_reconciliation_fingerprint.clone(),
             cost_reconciliation_sources: old_state.cost_reconciliation_sources.clone(),
@@ -680,6 +759,70 @@ mod tests {
             field_bytes(2, &[1, 2, 3]),
         ]
         .concat()
+    }
+
+    fn generation_record_with_models(base: Option<&str>, tiered: Option<&str>) -> Vec<u8> {
+        let tokens = [field_varint(2, 100), field_varint(3, 10)].concat();
+        let timestamp = field_bytes(4, &field_varint(1, 1_750_000_000));
+        let mut record = [
+            field_bytes(4, &tokens),
+            field_bytes(9, &timestamp),
+        ]
+        .concat();
+        if let Some(base) = base {
+            record.extend(field_bytes(19, base.as_bytes()));
+        }
+        if let Some(tiered) = tiered {
+            record.extend(field_bytes(21, tiered.as_bytes()));
+        }
+        record
+    }
+
+    #[test]
+    fn generation_model_prefers_tiered_field_and_maps_confirmed_orchestrator_aliases() {
+        let model = |base: Option<&str>, tiered: Option<&str>| {
+            decode_generation(&generation_record_with_models(base, tiered), None)
+                .unwrap()
+                .model
+        };
+        assert_eq!(
+            model(Some("gemini-2.5-pro"), Some("gemini-4-argon-high")),
+            "gemini-4-argon-high"
+        );
+        assert_eq!(
+            model(Some("gemini-pro-orchestrator"), None),
+            "gemini-4-carbon"
+        );
+        assert_eq!(
+            model(Some("gemini-pro-orchestrator-argon"), Some("gemini-flash")),
+            "gemini-4-argon"
+        );
+        assert_eq!(
+            model(
+                Some("gemini-pro-orchestrator-g1-pro"),
+                Some("Gemini-Orchestrator-tier")
+            ),
+            "gemini-4-argon"
+        );
+        assert_eq!(
+            model(
+                Some("gemini-pro-orchestrator-neon"),
+                Some("gemini-flash-worker-agy")
+            ),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            model(Some("gemini-flash-worker-agy"), None),
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            model(
+                Some("gemini-pro-orchestrator-neon"),
+                Some("gemini-4-neon-high")
+            ),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(model(Some("unknown"), Some("unknown")), "unknown");
     }
 
     #[test]
@@ -1007,5 +1150,57 @@ mod tests {
         assert!(is_transcript(Path::new(
             "/home/me/.gemini/antigravity-ide/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl"
         )));
+    }
+
+    #[test]
+    fn rescanning_an_unknown_model_keeps_the_existing_known_model() {
+        let root = tempfile::tempdir().unwrap();
+        let session = "33333333-4444-4555-8666-777777777777";
+        let connection = conversation_db(root.path(), session);
+        let tokens = [field_varint(2, 100), field_varint(3, 10)].concat();
+        let timestamp = field_bytes(4, &field_varint(1, 1_750_000_000));
+        let known = [
+            field_bytes(21, b"gemini-4-neon"),
+            field_bytes(4, &tokens),
+            field_bytes(9, &timestamp),
+        ]
+        .concat();
+        connection
+            .execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+                [field_bytes(1, &known)],
+            )
+            .unwrap();
+        let db = crate::db::SqliteDbState::in_memory_for_test().unwrap();
+        let mut states = HashMap::new();
+        let mut claims = HashMap::new();
+        let roots = vec![root.path().to_path_buf()];
+        let first = sync_databases(&db, &roots, &mut states, &mut claims, 1_800_000_100).unwrap();
+        assert_eq!(first.inserted_records, 1);
+        let request_id = format!("SESSION:antigravity:{session}:gen:1:0");
+        let model_of = || -> String {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT model FROM proxy_request_logs WHERE request_id = ?1",
+                    [&request_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+        };
+        assert_eq!(model_of(), "gemini-4-neon");
+
+        let unknown = [field_bytes(4, &tokens), field_bytes(9, &timestamp)].concat();
+        connection
+            .execute(
+                "UPDATE gen_metadata SET data = ?1 WHERE idx = 1",
+                [field_bytes(1, &unknown)],
+            )
+            .unwrap();
+        let second = sync_databases(&db, &roots, &mut states, &mut claims, 1_800_000_160).unwrap();
+        assert_eq!(second.failed_files, 0);
+        assert_eq!(second.scanned_files, 1);
+        assert_eq!(model_of(), "gemini-4-neon");
     }
 }

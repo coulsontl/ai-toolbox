@@ -2544,6 +2544,13 @@ fn extract_provider_request_id(canonical_request_id: &str) -> Option<&str> {
         .filter(|rid| !rid.is_empty())
 }
 
+/// A session model usable for background fork fallback: non-empty and not the
+/// placeholder `"unknown"`.
+fn qoder_usable_model(model: &str) -> Option<&str> {
+    let trimmed = model.trim();
+    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown")).then_some(trimmed)
+}
+
 /// Load existing Qoder session ownership and known provider request IDs from
 /// SQLite so background fork logs can still resolve unchanged historical
 /// sessions and dedupe against previously imported transcript/IDE rows.
@@ -2557,9 +2564,12 @@ fn load_existing_qoder_index(
     db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT request_id, app_type, session_id, project_path
+                "SELECT request_id, app_type, session_id, project_path, model,
+                        COALESCE(json_extract(usage_metadata, '$.native_provider'), '')
+                            LIKE 'qoder_fork:%'
                  FROM proxy_request_logs
-                 WHERE data_source = 'session' AND app_type IN (?1, ?2)",
+                 WHERE data_source = 'session' AND app_type IN (?1, ?2)
+                 ORDER BY created_at DESC",
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
@@ -2569,14 +2579,21 @@ fn load_existing_qoder_index(
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
         for row in rows {
-            let (req_id, app_type, session_id, project_path) =
+            let (req_id, app_type, session_id, project_path, model, is_fork_row) =
                 row.map_err(|error| error.to_string())?;
-            if let Some(raw_rid) = extract_provider_request_id(&req_id) {
-                known_requests.insert(raw_rid.to_string());
+            // Fork rows carry their own `fork.agent.completed` request id; do not
+            // treat them as already-known transcript/IDE requests, otherwise a
+            // parser revision rescan would skip and never repair them.
+            if !is_fork_row {
+                if let Some(raw_rid) = extract_provider_request_id(&req_id) {
+                    known_requests.insert(raw_rid.to_string());
+                }
             }
             if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
                 let owner_tool = if app_type == ide_tool.as_str() {
@@ -2584,9 +2601,25 @@ fn load_existing_qoder_index(
                 } else {
                     cli_tool
                 };
-                ownership
+                let owner = ownership
                     .entry(sid)
-                    .or_insert((owner_tool, project_path.filter(|p| !p.trim().is_empty())));
+                    .or_insert_with(|| qoder_fork_logs::SessionOwnership {
+                        tool: owner_tool,
+                        project_path: None,
+                        model: None,
+                    });
+                if owner
+                    .project_path
+                    .as_deref()
+                    .is_none_or(|path| path.trim().is_empty())
+                {
+                    owner.project_path = project_path.filter(|path| !path.trim().is_empty());
+                }
+                if !is_fork_row && owner.model.is_none() {
+                    if let Some(model) = model.as_deref().and_then(qoder_usable_model) {
+                        owner.model = Some(model.to_string());
+                    }
+                }
             }
         }
         Ok(())
@@ -2928,16 +2961,18 @@ fn sync_sources_core_with_qoder_contexts(
         }
     }
     // Tools with a dedicated sync adapter keep their legacy walk. Qoder IDE's
-    // database is read only by `qoder_ide::sync_database` below; `session_files`
-    // still reports that database so cost reconciliation can price it, but
-    // handing it to the transcript loop parses binary as JSON and counts a
-    // failed file on every sync. ZCode keeps going through `parse_file`, which
-    // has its own database branch.
+    // and MiMoCode's databases are read only by their SQLite sync adapters
+    // below; `session_files` still reports those databases so cost
+    // reconciliation can price them, but handing them to the transcript loop
+    // parses binary as JSON and counts a failed file on every sync. ZCode keeps
+    // going through `parse_file`, which has its own database branch.
     for (cli_key, root) in sources {
         if reader_tools.contains(cli_key)
             || matches!(
                 *cli_key,
-                GatewayUsageTool::QoderIde | GatewayUsageTool::QoderIdeCn
+                GatewayUsageTool::QoderIde
+                    | GatewayUsageTool::QoderIdeCn
+                    | GatewayUsageTool::Mimocode
             )
         {
             continue;
@@ -3077,9 +3112,26 @@ fn sync_sources_core_with_qoder_contexts(
                         known.insert(raw_rid.to_string());
                     }
                     if !record.session_id.is_empty() {
-                        ownership
+                        let owner = ownership
                             .entry(record.session_id.clone())
-                            .or_insert((record.cli_key, record.project_path.clone()));
+                            .or_insert_with(|| qoder_fork_logs::SessionOwnership {
+                                tool: record.cli_key,
+                                project_path: None,
+                                model: None,
+                            });
+                        if owner
+                            .project_path
+                            .as_deref()
+                            .is_none_or(|path| path.trim().is_empty())
+                        {
+                            owner.project_path = record
+                                .project_path
+                                .clone()
+                                .filter(|path| !path.trim().is_empty());
+                        }
+                        if let Some(model) = qoder_usable_model(&record.model) {
+                            owner.model = Some(model.to_string());
+                        }
                     }
                 }
             }

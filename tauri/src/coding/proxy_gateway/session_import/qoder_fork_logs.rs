@@ -29,9 +29,28 @@ use std::path::Path;
 /// `skill_evolution_suggestions.created_at` when attributing `source_session_id`.
 const SKILL_EVOLUTION_MATCH_WINDOW_MS: i64 = 15_000;
 
-/// Known session attribution `(target_tool, optional_cwd)` assembled from
-/// transcripts, `main.sqlite`, and existing database rows.
-pub(super) type SessionOwnershipMap = HashMap<String, (GatewayUsageTool, Option<String>)>;
+/// Maximum number of follow-up lines scanned after a multi-line
+/// `[remote-chat]` header line.
+const REMOTE_CHAT_SCAN_LINES: usize = 32;
+
+/// Known session attribution assembled from transcripts, `main.sqlite`, and
+/// existing database rows.
+#[derive(Clone, Debug)]
+pub struct SessionOwnership {
+    pub tool: GatewayUsageTool,
+    pub project_path: Option<String>,
+    pub model: Option<String>,
+}
+
+pub(super) type SessionOwnershipMap = HashMap<String, SessionOwnership>;
+
+/// One active `fork.agent.started` window awaiting its `fork.agent.completed`.
+#[derive(Clone, Debug)]
+struct ActiveForkStart {
+    fork_label: String,
+    session_id: Option<String>,
+    model: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 struct ParsedForkCall {
@@ -58,6 +77,37 @@ struct LastForkContext {
     model: Option<String>,
     completed_at_ms: Option<i64>,
     created_at: Option<i64>,
+}
+
+/// Recognized Qoder log event positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QoderLogEvent {
+    ForkAgentStarted,
+    ForkAgentCompleted,
+    TurnStarted,
+    ForkCompletionBilling,
+    RemoteChat,
+}
+
+/// Strictly parsed Qoder log line: `<timestamp> <LEVEL> [context] <EVENT> [payload]`.
+#[derive(Debug)]
+struct ParsedQoderLogLine<'a> {
+    timestamp_ms: i64,
+    timestamp_secs: i64,
+    event: QoderLogEvent,
+    /// Content inside the optional `[session=... turn=...]` label immediately
+    /// following the log level.
+    context: Option<&'a str>,
+    /// Text strictly after the recognized event marker.
+    payload: &'a str,
+}
+
+/// Outcome of looking up an explicit `request_id` / `requestId` field.
+#[derive(Debug, PartialEq, Eq)]
+enum RequestIdField {
+    Absent,
+    Valid(String),
+    Invalid,
 }
 
 /// Sync background fork usage from `<config_dir>/logs/runs/*/qodercli.log`.
@@ -137,8 +187,7 @@ pub(super) fn sync_runs(
 
     for (run_id, path, stamp, size) in changed_runs {
         result.scanned_files += 1;
-        let fallback_secs = (stamp / 1_000_000_000) as i64;
-        let parsed_calls = match parse_run_log(&path, &run_id, fallback_secs) {
+        let parsed_calls = match parse_run_log(&path, &run_id) {
             Ok(calls) => calls,
             Err(error) => {
                 result.failed_files += 1;
@@ -251,11 +300,23 @@ fn build_fork_record(
         .map(|rid| format!("request:{rid}"))
         .unwrap_or_else(|| format!("fork:{}:{}", call.run_id, call.line_no));
 
-    let raw_model = call.model.as_deref().or_else(|| {
-        call.session_id
-            .as_deref()
-            .and_then(|sid| app_context.session_model(sid))
+    let real_session_id = call.session_id.as_deref().or_else(|| {
+        (!resolved_session.starts_with("fork:")).then_some(resolved_session.as_str())
     });
+    let ownership_model = real_session_id
+        .and_then(|sid| session_ownership.get(sid))
+        .and_then(|owner| owner.model.as_deref())
+        .filter(|model| !is_missing_model(model) && is_clean_identifier_or_model(model));
+    let raw_model = call
+        .model
+        .as_deref()
+        .filter(|model| !is_missing_model(model) && is_clean_identifier_or_model(model))
+        .or(ownership_model)
+        .or_else(|| {
+            real_session_id
+                .and_then(|sid| app_context.session_model(sid))
+                .filter(|model| !is_missing_model(model) && is_clean_identifier_or_model(model))
+        });
     let model = raw_model
         .map(|value| resolve_model_name(value, Some(dynamic_labels)))
         .unwrap_or_else(|| "unknown".to_string());
@@ -287,11 +348,12 @@ fn resolve_fork_attribution(
     session_ownership: &SessionOwnershipMap,
 ) -> (String, GatewayUsageTool, Option<String>) {
     if let Some(sid) = call.session_id.as_deref() {
-        if let Some((owner_tool, owner_cwd)) = session_ownership.get(sid) {
-            let cwd = owner_cwd
+        if let Some(owner) = session_ownership.get(sid) {
+            let cwd = owner
+                .project_path
                 .clone()
                 .or_else(|| app_context.session_cwd(sid).map(str::to_string));
-            return (sid.to_string(), *owner_tool, cwd);
+            return (sid.to_string(), owner.tool, cwd);
         }
         if app_context.is_app_session(sid) {
             return (
@@ -309,10 +371,12 @@ fn resolve_fork_attribution(
         {
             let (target_tool, cwd) = session_ownership
                 .get(source_sid)
-                .map(|(tool, cwd)| {
+                .map(|owner| {
                     (
-                        *tool,
-                        cwd.clone()
+                        owner.tool,
+                        owner
+                            .project_path
+                            .clone()
                             .or_else(|| app_context.session_cwd(source_sid).map(str::to_string)),
                     )
                 })
@@ -341,23 +405,22 @@ fn resolve_fork_attribution(
 /// Stream-parse one `qodercli.log` file, extracting background fork usage calls
 /// while deduplicating `fork.agent.completed` and `[ForkCompletionBilling]` rows
 /// that describe the same provider `request_id`.
-fn parse_run_log(
-    path: &Path,
-    run_id: &str,
-    fallback_secs: i64,
-) -> Result<Vec<ParsedForkCall>, String> {
+fn parse_run_log(path: &Path, run_id: &str) -> Result<Vec<ParsedForkCall>, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    parse_run_log_from_reader(Box::new(BufReader::new(file)), run_id, fallback_secs)
+    parse_run_log_from_reader(Box::new(BufReader::new(file)), run_id)
 }
 
 fn parse_run_log_from_reader(
     mut reader: Box<dyn BufRead>,
     run_id: &str,
-    fallback_secs: i64,
 ) -> Result<Vec<ParsedForkCall>, String> {
     let mut calls = Vec::<ParsedForkCall>::new();
     let mut by_request_id = HashMap::<String, usize>::new();
     let mut last_ctx = LastForkContext::default();
+    let mut turn_models_by_session = HashMap::<String, String>::new();
+    let mut active_forks = Vec::<ActiveForkStart>::new();
+    let mut remote_chat_remaining = 0usize;
+    let mut remote_chat_depth = 0i32;
     let mut line_buf = String::new();
     let mut line_no = 0usize;
 
@@ -371,130 +434,420 @@ fn parse_run_log_from_reader(
         }
         line_no += 1;
 
-        let is_fork_completed = line_buf.contains("fork.agent.completed");
-        let is_billing = !is_fork_completed && line_buf.contains("[ForkCompletionBilling]");
-        if !is_fork_completed && !is_billing {
-            continue;
+        // Continuation lines of a multi-line `[remote-chat]` JS object dump.
+        // Only lines without an RFC3339 timestamp prefix are accepted; the
+        // next timestamped log line ends the scan immediately.
+        if remote_chat_remaining > 0 {
+            if !starts_with_rfc3339_timestamp(&line_buf) {
+                if let Some(model_key) = extract_remote_chat_model_key(&line_buf) {
+                    record_active_fork_model(&mut active_forks, model_key);
+                }
+                remote_chat_remaining -= 1;
+                remote_chat_depth += brace_depth_delta(&line_buf);
+                if line_buf.contains('}') && remote_chat_depth <= 0 {
+                    remote_chat_remaining = 0;
+                }
+                continue;
+            }
+            remote_chat_remaining = 0;
         }
 
-        let fields = parse_kv_fields(&line_buf);
-        let (completed_at_ms, created_at) = parse_line_timestamp(&line_buf, fallback_secs);
-
-        if is_fork_completed {
-            let fork_label = first_field(&fields, &["fork_label", "forkLabel", "label"])
-                .unwrap_or_else(|| "fork".to_string());
-            let request_id = first_field(&fields, &["request_id", "requestId"]);
-            let session_id = first_field(&fields, &["session", "session_id", "sessionId"]);
-            let model = first_field(&fields, &["model", "model_id", "model_key", "modelKey"]);
-            let input_tokens = parse_u64_field(&fields, &["input_tokens", "inputTokens"]);
-            let output_tokens = parse_u64_field(&fields, &["output_tokens", "outputTokens"]);
-            let cache_read_tokens = parse_u64_field(
-                &fields,
-                &[
-                    "cache_read_input_tokens",
-                    "cache_read_tokens",
-                    "cacheReadInputTokens",
-                ],
-            );
-            let cache_creation_tokens = parse_u64_field(
-                &fields,
-                &[
-                    "cache_creation_input_tokens",
-                    "cache_write_input_tokens",
-                    "cacheCreationInputTokens",
-                ],
-            );
-            let credits = parse_credits_field(&fields, &["credits", "original_credits"]);
-            let duration_ms =
-                parse_opt_u64_field(&fields, &["duration_ms", "elapsed_ms", "durationMs"]);
-
-            last_ctx = LastForkContext {
-                fork_label: Some(fork_label.clone()),
-                session_id: session_id.clone(),
-                model: model.clone(),
-                completed_at_ms: Some(completed_at_ms),
-                created_at: Some(created_at),
-            };
-
-            let call = ParsedForkCall {
-                run_id: run_id.to_string(),
-                line_no,
-                fork_label,
-                request_id: request_id.clone(),
-                session_id,
-                model,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_creation_tokens,
-                credits,
-                duration_ms,
-                completed_at_ms,
-                created_at,
-            };
-
-            insert_or_merge_call(&mut calls, &mut by_request_id, call);
-            continue;
-        }
-
-        // `[ForkCompletionBilling]` lines include per-request rows and a
-        // trailing summary row. Skip summary rows (no individual `request_id`
-        // or explicit aggregate markers) so we never double count.
-        if is_billing_summary_line(&line_buf, &fields) {
-            continue;
-        }
-        let Some(request_id) = first_field(&fields, &["request_id", "requestId"]) else {
+        // Strictly require a real Qoder header and a recognized event at the
+        // start of the log message. Nested log text captured inside
+        // `hook.started` / `tool_response` payloads is never treated as an
+        // event.
+        let Some(parsed) = parse_qoder_log_line(&line_buf) else {
             continue;
         };
-        let fork_label = first_field(&fields, &["fork_label", "forkLabel", "label"])
-            .or_else(|| last_ctx.fork_label.clone())
-            .unwrap_or_else(|| "fork".to_string());
-        let session_id = first_field(&fields, &["session", "session_id", "sessionId"])
-            .or_else(|| last_ctx.session_id.clone());
-        let model = first_field(&fields, &["model", "model_id", "model_key", "modelKey"])
-            .or_else(|| last_ctx.model.clone());
-        let input_tokens = parse_u64_field(&fields, &["input_tokens", "inputTokens"]);
-        let output_tokens = parse_u64_field(&fields, &["output_tokens", "outputTokens"]);
-        let cache_read_tokens = parse_u64_field(
-            &fields,
-            &[
-                "cache_read_input_tokens",
-                "cache_read_tokens",
-                "cacheReadInputTokens",
-            ],
-        );
-        let cache_creation_tokens = parse_u64_field(
-            &fields,
-            &[
-                "cache_creation_input_tokens",
-                "cache_write_input_tokens",
-                "cacheCreationInputTokens",
-            ],
-        );
-        let credits = parse_credits_field(&fields, &["credits", "original_credits"]);
-        let duration_ms =
-            parse_opt_u64_field(&fields, &["duration_ms", "elapsed_ms", "durationMs"]);
 
-        let call = ParsedForkCall {
-            run_id: run_id.to_string(),
-            line_no,
-            fork_label,
-            request_id: Some(request_id),
-            session_id,
-            model,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-            credits,
-            duration_ms,
-            completed_at_ms: last_ctx.completed_at_ms.unwrap_or(completed_at_ms),
-            created_at: last_ctx.created_at.unwrap_or(created_at),
-        };
-        insert_or_merge_call(&mut calls, &mut by_request_id, call);
+        let mut fields = parsed.context.map(parse_kv_fields).unwrap_or_default();
+        fields.extend(parse_kv_fields(parsed.payload));
+        let completed_at_ms = parsed.timestamp_ms;
+        let created_at = parsed.timestamp_secs;
+
+        match parsed.event {
+            QoderLogEvent::RemoteChat => {
+                if let Some(model_key) = extract_remote_chat_model_key(parsed.payload) {
+                    record_active_fork_model(&mut active_forks, model_key);
+                }
+                let depth = brace_depth_delta(parsed.payload);
+                if depth > 0 || !parsed.payload.contains('}') {
+                    remote_chat_remaining = REMOTE_CHAT_SCAN_LINES;
+                    remote_chat_depth = depth.max(0);
+                }
+            }
+            QoderLogEvent::ForkAgentStarted => {
+                let fork_label = first_field(&fields, &["fork_label", "forkLabel", "label"])
+                    .unwrap_or_else(|| "fork".to_string());
+                let session_id = first_field(&fields, &["session", "session_id", "sessionId"]);
+                let model =
+                    first_model_field(&fields, &["model", "model_id", "model_key", "modelKey"]);
+                active_forks.push(ActiveForkStart {
+                    fork_label,
+                    session_id,
+                    model,
+                });
+            }
+            QoderLogEvent::TurnStarted => {
+                let session_id = first_field(&fields, &["session", "session_id", "sessionId"]);
+                let model =
+                    first_model_field(&fields, &["model", "model_id", "model_key", "modelKey"]);
+                if let (Some(session_id), Some(model)) = (session_id, model) {
+                    turn_models_by_session.insert(session_id, model);
+                }
+            }
+            QoderLogEvent::ForkAgentCompleted => {
+                let request_id = match parse_request_id_field(&fields) {
+                    RequestIdField::Absent => None,
+                    RequestIdField::Valid(id) => Some(id),
+                    // An explicitly present but malformed `request_id` must
+                    // discard the event instead of falling back to a synthetic
+                    // `fork:<run>:<line>` identity.
+                    RequestIdField::Invalid => continue,
+                };
+                let fork_label = first_field(&fields, &["fork_label", "forkLabel", "label"])
+                    .unwrap_or_else(|| "fork".to_string());
+                let own_session_id = first_field(&fields, &["session", "session_id", "sessionId"]);
+                let own_model =
+                    first_model_field(&fields, &["model", "model_id", "model_key", "modelKey"]);
+                let window = take_matching_fork_start(
+                    &mut active_forks,
+                    &fork_label,
+                    own_session_id.as_deref(),
+                );
+                let session_id = own_session_id
+                    .or_else(|| window.as_ref().and_then(|window| window.session_id.clone()));
+                let model = own_model
+                    .or_else(|| window.and_then(|window| window.model))
+                    .or_else(|| {
+                        session_id
+                            .as_deref()
+                            .and_then(|sid| turn_models_by_session.get(sid).cloned())
+                    });
+                let input_tokens = parse_u64_field(&fields, &["input_tokens", "inputTokens"]);
+                let output_tokens = parse_u64_field(&fields, &["output_tokens", "outputTokens"]);
+                let cache_read_tokens = parse_u64_field(
+                    &fields,
+                    &[
+                        "cache_read_input_tokens",
+                        "cache_read_tokens",
+                        "cacheReadInputTokens",
+                    ],
+                );
+                let cache_creation_tokens = parse_u64_field(
+                    &fields,
+                    &[
+                        "cache_creation_input_tokens",
+                        "cache_write_input_tokens",
+                        "cacheCreationInputTokens",
+                    ],
+                );
+                let credits = parse_credits_field(&fields, &["credits", "original_credits"]);
+                let duration_ms =
+                    parse_opt_u64_field(&fields, &["duration_ms", "elapsed_ms", "durationMs"]);
+
+                last_ctx = LastForkContext {
+                    fork_label: Some(fork_label.clone()),
+                    session_id: session_id.clone(),
+                    model: model.clone(),
+                    completed_at_ms: Some(completed_at_ms),
+                    created_at: Some(created_at),
+                };
+
+                let call = ParsedForkCall {
+                    run_id: run_id.to_string(),
+                    line_no,
+                    fork_label,
+                    request_id,
+                    session_id,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    credits,
+                    duration_ms,
+                    completed_at_ms,
+                    created_at,
+                };
+
+                insert_or_merge_call(&mut calls, &mut by_request_id, call);
+            }
+            QoderLogEvent::ForkCompletionBilling => {
+                // `[ForkCompletionBilling]` lines include per-request rows and
+                // a trailing summary row. Skip summary rows (no individual
+                // `request_id` or explicit aggregate markers) so we never
+                // double count.
+                if is_billing_summary_line(parsed.payload, &fields) {
+                    continue;
+                }
+                let RequestIdField::Valid(request_id) = parse_request_id_field(&fields) else {
+                    continue;
+                };
+                let fork_label = first_field(&fields, &["fork_label", "forkLabel", "label"])
+                    .or_else(|| last_ctx.fork_label.clone())
+                    .unwrap_or_else(|| "fork".to_string());
+                let session_id = first_field(&fields, &["session", "session_id", "sessionId"])
+                    .or_else(|| last_ctx.session_id.clone());
+                let model =
+                    first_model_field(&fields, &["model", "model_id", "model_key", "modelKey"])
+                        .or_else(|| last_ctx.model.clone());
+                let input_tokens = parse_u64_field(&fields, &["input_tokens", "inputTokens"]);
+                let output_tokens = parse_u64_field(&fields, &["output_tokens", "outputTokens"]);
+                let cache_read_tokens = parse_u64_field(
+                    &fields,
+                    &[
+                        "cache_read_input_tokens",
+                        "cache_read_tokens",
+                        "cacheReadInputTokens",
+                    ],
+                );
+                let cache_creation_tokens = parse_u64_field(
+                    &fields,
+                    &[
+                        "cache_creation_input_tokens",
+                        "cache_write_input_tokens",
+                        "cacheCreationInputTokens",
+                    ],
+                );
+                let credits = parse_credits_field(&fields, &["credits", "original_credits"]);
+                let duration_ms =
+                    parse_opt_u64_field(&fields, &["duration_ms", "elapsed_ms", "durationMs"]);
+
+                let call = ParsedForkCall {
+                    run_id: run_id.to_string(),
+                    line_no,
+                    fork_label,
+                    request_id: Some(request_id),
+                    session_id,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    credits,
+                    duration_ms,
+                    completed_at_ms: last_ctx.completed_at_ms.unwrap_or(completed_at_ms),
+                    created_at: last_ctx.created_at.unwrap_or(created_at),
+                };
+                insert_or_merge_call(&mut calls, &mut by_request_id, call);
+            }
+        }
     }
 
     Ok(calls)
+}
+
+/// Strictly parse a Qoder log header and recognized event position:
+/// `<RFC3339-timestamp> <LEVEL> [optional [context...] label] <EVENT> [payload]`.
+///
+/// The event must start the log message right after `<LEVEL>` (or after the
+/// single optional context label). Any other event — such as `hook.started`
+/// or `tool_response` — returns `None`, even if its payload embeds text that
+/// looks like a fork event.
+fn parse_qoder_log_line(line: &str) -> Option<ParsedQoderLogLine<'_>> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (timestamp_token, after_timestamp) = split_log_token(line)?;
+    let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp_token).ok()?;
+    let (level_token, after_level) = split_log_token(after_timestamp)?;
+    if !is_valid_log_level(level_token) {
+        return None;
+    }
+
+    let mut rest = after_level;
+    let mut context = None;
+    if let Some(after_open) = rest.strip_prefix('[') {
+        if let Some(close_offset) = after_open.find(']') {
+            let inner = &after_open[..close_offset];
+            let after_close = &after_open[close_offset + 1..];
+            // A single `[key=value ...]` label right after the level is a
+            // context prefix, not an event. `[ForkCompletionBilling]` and
+            // `[remote-chat]` contain no `=` and therefore remain events.
+            if inner.contains('=')
+                && (after_close.is_empty() || after_close.starts_with(char::is_whitespace))
+            {
+                context = Some(inner);
+                rest = after_close.trim_start();
+            }
+        }
+    }
+
+    let (event, payload) = match_event_at_start(rest)?;
+    Some(ParsedQoderLogLine {
+        timestamp_ms: timestamp.timestamp_millis(),
+        timestamp_secs: timestamp.timestamp(),
+        event,
+        context,
+        payload,
+    })
+}
+
+/// Split the first whitespace-delimited token off `input`, returning the token
+/// and the trimmed remainder. Returns `None` when no whitespace separator
+/// exists.
+fn split_log_token(input: &str) -> Option<(&str, &str)> {
+    let split_at = input.find(char::is_whitespace)?;
+    Some((&input[..split_at], input[split_at..].trim_start()))
+}
+
+fn is_valid_log_level(token: &str) -> bool {
+    matches!(
+        token.to_ascii_uppercase().as_str(),
+        "TRACE" | "DEBUG" | "INFO" | "WARN" | "WARNING" | "ERROR" | "FATAL"
+    )
+}
+
+fn match_event_at_start(rest: &str) -> Option<(QoderLogEvent, &str)> {
+    const SIMPLE_EVENTS: [(&str, QoderLogEvent); 3] = [
+        ("fork.agent.started", QoderLogEvent::ForkAgentStarted),
+        ("fork.agent.completed", QoderLogEvent::ForkAgentCompleted),
+        ("turn.started", QoderLogEvent::TurnStarted),
+    ];
+    for (name, event) in SIMPLE_EVENTS {
+        if let Some(payload) = strip_event_marker(rest, name) {
+            return Some((event, payload));
+        }
+    }
+    if let Some(after_debug) = strip_event_marker(rest, "debug.message") {
+        if let Some(payload) = strip_event_marker(after_debug, "[ForkCompletionBilling]") {
+            return Some((QoderLogEvent::ForkCompletionBilling, payload));
+        }
+        if let Some(payload) = strip_event_marker(after_debug, "[remote-chat]") {
+            return Some((QoderLogEvent::RemoteChat, payload));
+        }
+        return None;
+    }
+    if let Some(payload) = strip_event_marker(rest, "[ForkCompletionBilling]") {
+        return Some((QoderLogEvent::ForkCompletionBilling, payload));
+    }
+    if let Some(payload) = strip_event_marker(rest, "[remote-chat]") {
+        return Some((QoderLogEvent::RemoteChat, payload));
+    }
+    None
+}
+
+/// Match an event marker that must be followed by whitespace or end of line.
+fn strip_event_marker<'a>(input: &'a str, marker: &str) -> Option<&'a str> {
+    let after = input.strip_prefix(marker)?;
+    if after.is_empty() {
+        Some("")
+    } else if after.starts_with(char::is_whitespace) {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
+fn starts_with_rfc3339_timestamp(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(|token| chrono::DateTime::parse_from_rfc3339(token).is_ok())
+}
+
+fn brace_depth_delta(line: &str) -> i32 {
+    line.chars().fold(0, |depth, ch| match ch {
+        '{' => depth + 1,
+        '}' => depth - 1,
+        _ => depth,
+    })
+}
+
+fn record_active_fork_model(active_forks: &mut [ActiveForkStart], model: String) {
+    let Some(window) = active_forks.last_mut() else {
+        return;
+    };
+    if window.model.is_none() && !is_missing_model(&model) && is_clean_identifier_or_model(&model) {
+        window.model = Some(model);
+    }
+}
+
+fn take_matching_fork_start(
+    active_forks: &mut Vec<ActiveForkStart>,
+    fork_label: &str,
+    session_id: Option<&str>,
+) -> Option<ActiveForkStart> {
+    let mut index = session_id.and_then(|sid| {
+        active_forks.iter().rposition(|window| {
+            window.fork_label == fork_label && window.session_id.as_deref() == Some(sid)
+        })
+    });
+    if index.is_none() {
+        index = active_forks
+            .iter()
+            .rposition(|window| window.fork_label == fork_label);
+    }
+    index.map(|index| active_forks.remove(index))
+}
+
+/// Extract `modelKey` from a `[remote-chat]` JS object dump, accepting
+/// `modelKey: 'x'`, `modelKey: "x"`, `"modelKey": "x"` and `modelKey=x`.
+fn extract_remote_chat_model_key(line: &str) -> Option<String> {
+    const KEY: &str = "modelKey";
+    let mut search_from = 0;
+    while let Some(offset) = line[search_from..].find(KEY) {
+        let key_start = search_from + offset;
+        let key_end = key_start + KEY.len();
+        search_from = key_end;
+        let boundary = line[..key_start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+        if !boundary {
+            continue;
+        }
+        let mut rest = line[key_end..].trim_start();
+        if let Some(stripped) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+            rest = stripped.trim_start();
+        }
+        let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(first) = rest.chars().next() else {
+            continue;
+        };
+        let value = if first == '"' || first == '\'' {
+            let body = &rest[first.len_utf8()..];
+            let Some(end) = find_closing_quote(body, first) else {
+                continue;
+            };
+            &body[..end]
+        } else {
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '}' | ';'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let value = value.trim();
+        if !is_missing_model(value) && is_clean_identifier_or_model(value) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Locate the closing quote of a JS string literal, skipping backslash-escaped
+/// characters. Escaped content is kept raw so the cleanliness check rejects it
+/// instead of decoding nested log text.
+fn find_closing_quote(body: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(index);
+        }
+    }
+    None
 }
 
 fn insert_or_merge_call(
@@ -546,15 +899,6 @@ fn is_billing_summary_line(line: &str, fields: &HashMap<String, String>) -> bool
     lowered.contains("summary") && !fields.contains_key("request_id") && !fields.contains_key("requestId")
 }
 
-fn parse_line_timestamp(line: &str, fallback_secs: i64) -> (i64, i64) {
-    if let Some(first_token) = line.split_whitespace().next() {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(first_token) {
-            return (dt.timestamp_millis(), dt.timestamp());
-        }
-    }
-    (fallback_secs.saturating_mul(1000), fallback_secs)
-}
-
 fn is_placeholder_value(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
@@ -562,14 +906,57 @@ fn is_placeholder_value(value: &str) -> bool {
     )
 }
 
+fn is_missing_model(value: &str) -> bool {
+    is_placeholder_value(value) || value.trim().eq_ignore_ascii_case("unknown")
+}
+
+/// Reject values that still contain quoting, escaping, or control-character
+/// artifacts (for example escaped JSON fragments captured inside another log
+/// payload) so they can never leak into identifiers or model names.
+fn is_clean_identifier_or_model(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| matches!(ch, '"' | '\'' | '\\') || ch.is_ascii_control())
+}
+
 fn first_field(fields: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
         fields
             .get(*key)
             .map(|v| v.trim())
-            .filter(|v| !is_placeholder_value(v))
+            .filter(|v| !is_placeholder_value(v) && is_clean_identifier_or_model(v))
             .map(str::to_string)
     })
+}
+
+fn first_model_field(fields: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        fields
+            .get(*key)
+            .map(|value| value.trim())
+            .filter(|value| !is_missing_model(value) && is_clean_identifier_or_model(value))
+            .map(str::to_string)
+    })
+}
+
+/// Resolve an explicit `request_id` / `requestId` field while distinguishing
+/// an absent key from a present-but-malformed value.
+fn parse_request_id_field(fields: &HashMap<String, String>) -> RequestIdField {
+    for key in ["request_id", "requestId"] {
+        let Some(raw) = fields.get(key) else {
+            continue;
+        };
+        let value = raw.trim();
+        if is_placeholder_value(value) {
+            continue;
+        }
+        if is_clean_identifier_or_model(value) {
+            return RequestIdField::Valid(value.to_string());
+        }
+        return RequestIdField::Invalid;
+    }
+    RequestIdField::Absent
 }
 
 fn parse_u64_field(fields: &HashMap<String, String>, keys: &[&str]) -> u64 {
@@ -671,4 +1058,367 @@ fn parse_kv_fields(line: &str) -> HashMap<String, String> {
 
 fn is_key_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn parse_log(log: &str) -> Vec<ParsedForkCall> {
+        parse_run_log_from_reader(Box::new(Cursor::new(log.as_bytes().to_vec())), "run-1")
+            .expect("parse run log")
+    }
+
+    fn timestamp_ms(rfc3339: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .expect("valid rfc3339")
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn qoder_log_header_parser_requires_strict_layout() {
+        let parsed = parse_qoder_log_line(
+            "2026-06-01T10:00:00Z warn [session=a turn=b] fork.agent.started x=1",
+        )
+        .expect("valid header");
+        assert_eq!(parsed.event, QoderLogEvent::ForkAgentStarted);
+        assert_eq!(parsed.context, Some("session=a turn=b"));
+        assert_eq!(parsed.payload, "x=1");
+
+        let parsed = parse_qoder_log_line(
+            "2026-06-01T10:00:00Z INFO [ForkCompletionBilling] request_id=\"r\"",
+        )
+        .expect("direct billing event");
+        assert_eq!(parsed.event, QoderLogEvent::ForkCompletionBilling);
+        assert_eq!(parsed.context, None);
+        assert_eq!(parsed.payload, "request_id=\"r\"");
+
+        let parsed = parse_qoder_log_line("2026-06-01T10:00:00Z INFO [remote-chat] modelKey: 'm'")
+            .expect("direct remote-chat event");
+        assert_eq!(parsed.event, QoderLogEvent::RemoteChat);
+        assert_eq!(parsed.payload, "modelKey: 'm'");
+
+        for rejected in [
+            // Leading indentation (dump continuation line).
+            "  2026-06-01T10:00:00Z INFO fork.agent.completed x=1",
+            // Missing level.
+            "2026-06-01T10:00:00Z fork.agent.completed x=1",
+            // Unknown level.
+            "2026-06-01T10:00:00Z NOTICE fork.agent.completed x=1",
+            // Non-Qoder bare text.
+            "fork.agent.completed fork_label=\"compact\"",
+            // Other events embedding fork markers.
+            "2026-06-01T10:00:00Z INFO hook.started fork.agent.completed x=1",
+            "2026-06-01T10:00:00Z INFO tool_response [ForkCompletionBilling] x=1",
+            "2026-06-01T10:00:00Z INFO debug.message [rg] turn.started x=1",
+            // Event token must end at whitespace or end of line.
+            "2026-06-01T10:00:00Z INFO fork.agent.completed_extra x=1",
+        ] {
+            assert!(
+                parse_qoder_log_line(rejected).is_none(),
+                "expected rejection for: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_started_embedded_fork_completion_is_ignored() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=11111111-2222-4333-8444-555555555555 turn=22222222-3333-4444-8555-666666666666] hook.started tool_output "#,
+            r#"fork.agent.completed fork_label=\"compact\" request_id=\"req-1\" model=\"\\\"mode-0123456789abcdef0123456789abcdef\\\"\" input_tokens=7374 output_tokens=7351 cache_read_input_tokens=166016"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert!(
+            calls.is_empty(),
+            "embedded hook.started payload must not produce calls: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn tool_response_and_debug_message_embedded_events_are_ignored() {
+        let log = concat!(
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-1 turn=turn-1] tool_response {"output":"fork.agent.completed fork_label=\"compact\" request_id=\"req-1\" input_tokens=10 output_tokens=20 [ForkCompletionBilling] request_id=\"req-2\" input_tokens=30 output_tokens=40 fork.agent.started fork_label=\"compact\" model=\"fake\" turn.started model=\"fake\" [remote-chat] modelKey: 'fake'"}"#,
+            "\n",
+            r#"2026-06-01T10:00:02.000Z INFO debug.message [shell] [ForkCompletionBilling] request_id=\"req-3\" input_tokens=50 output_tokens=60"#,
+            "\n",
+            r#"2026-06-01T10:00:03.000Z INFO debug.message [shell] fork.agent.completed fork_label=\"compact\" request_id=\"req-4\" input_tokens=70 output_tokens=80"#,
+            "\n",
+            r#"2026-06-01T10:00:04.000Z INFO debug.message [shell] fork.agent.started fork_label=\"compact\" model=\"fake-shell\""#,
+            "\n",
+            r#"2026-06-01T10:00:05.000Z INFO debug.message [shell] turn.started model=\"fake-shell\""#,
+            "\n",
+            r#"2026-06-01T10:00:06.000Z INFO debug.message [shell] [remote-chat] modelKey: 'fake-shell'"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert!(
+            calls.is_empty(),
+            "embedded tool/debug events must not produce calls: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn embedded_events_do_not_pollute_active_fork_or_session_model() {
+        let log = concat!(
+            // Real active fork window with no model yet.
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-1] fork.agent.started fork_label="compact""#,
+            "\n",
+            // Embedded events try to poison the active window and session state.
+            r#"2026-06-01T10:00:02.000Z INFO [session=sess-1 turn=turn-1] tool_response turn.started model=\"fake-session\" fork.agent.started fork_label=\"compact\" model=\"fake-window\" [ForkCompletionBilling] request_id=\"req-1\" input_tokens=1 output_tokens=1 [remote-chat] modelKey: 'fake-remote'"#,
+            "\n",
+            r#"2026-06-01T10:00:03.000Z INFO debug.message [shell] [remote-chat] modelKey: 'fake-shell'"#,
+            "\n",
+            // Real completion without its own model must stay model-less.
+            r#"2026-06-01T10:00:04.000Z INFO [session=sess-1] fork.agent.completed fork_label="compact" request_id="req-real" input_tokens=100 output_tokens=50"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].request_id.as_deref(), Some("req-real"));
+        assert_eq!(calls[0].session_id.as_deref(), Some("sess-1"));
+        assert_eq!(calls[0].fork_label, "compact");
+        assert_eq!(calls[0].model, None);
+        assert_eq!(calls[0].input_tokens, 100);
+        assert_eq!(calls[0].output_tokens, 50);
+    }
+
+    #[test]
+    fn non_qoder_bare_and_malformed_lines_are_ignored() {
+        let log = concat!(
+            r#"fork.agent.completed fork_label="compact" request_id="req-1" input_tokens=10 output_tokens=20"#,
+            "\n",
+            r#"[ForkCompletionBilling] request_id="req-2" input_tokens=10 output_tokens=20"#,
+            "\n",
+            r#"fork.agent.started fork_label="compact" model="m""#,
+            "\n",
+            r#"turn.started model="m""#,
+            "\n",
+            r#"[remote-chat] modelKey: 'm'"#,
+            "\n",
+            // Indented lines belong to multi-line dumps, not Qoder headers.
+            r#"  2026-06-01T10:00:00.000Z INFO fork.agent.completed fork_label="compact" request_id="req-3" input_tokens=10 output_tokens=20"#,
+            "\n",
+            // Unknown level, embedded events and unrelated debug tags.
+            r#"2026-06-01T10:00:00.000Z NOTICE fork.agent.completed request_id="req-4" input_tokens=10"#,
+            "\n",
+            r#"2026-06-01T10:00:00.000Z INFO hook.started fork.agent.completed request_id="req-5" input_tokens=10"#,
+            "\n",
+            r#"2026-06-01T10:00:00.000Z INFO debug.message [rg] fork.agent.completed request_id="req-6" input_tokens=10"#,
+            "\n",
+        );
+        assert!(parse_log(&log).is_empty());
+    }
+
+    #[test]
+    fn malformed_request_id_discards_whole_event() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO fork.agent.completed fork_label="compact" request_id=\"req-1\" input_tokens=10 output_tokens=20"#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [ForkCompletionBilling] request_id=\"req-2\" input_tokens=30 output_tokens=40"#,
+            "\n",
+            r#"2026-06-01T10:00:02.000Z INFO fork.agent.completed fork_label="compact" request_id="req\"3" input_tokens=50 output_tokens=60"#,
+            "\n",
+            r#"2026-06-01T10:00:03.000Z INFO debug.message [ForkCompletionBilling] request_id=req\4 input_tokens=70 output_tokens=80"#,
+            "\n",
+            // A clean event after the rejected ones still parses.
+            r#"2026-06-01T10:00:04.000Z INFO fork.agent.completed fork_label="compact" request_id="req-good" input_tokens=90 output_tokens=100"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].request_id.as_deref(), Some("req-good"));
+        assert_eq!(calls[0].input_tokens, 90);
+        assert_eq!(calls[0].output_tokens, 100);
+    }
+
+    #[test]
+    fn dirty_model_is_rejected_and_falls_back_to_context_or_window() {
+        // Standalone dirty model values are treated as missing.
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO fork.agent.completed fork_label="compact" request_id="req-1" model=\"mode-xxx\" input_tokens=10 output_tokens=20"#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO fork.agent.completed fork_label="compact" request_id="req-2" model="\\\"mode-0123456789abcdef0123456789abcdef\\\"\" input_tokens=30 output_tokens=40"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].model, None);
+        assert_eq!(calls[1].model, None);
+
+        // Falls back to the session model recorded by a real `turn.started`.
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=sess-ctx turn=turn-ctx] turn.started model="dfmodel""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-ctx] fork.agent.completed fork_label="compact" request_id="req-ctx" model=\"mode-xxx\" input_tokens=10 output_tokens=20"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model.as_deref(), Some("dfmodel"));
+
+        // Falls back to the model recorded on the matching fork window.
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=sess-win] fork.agent.started fork_label="compact" model="window-model""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-win] fork.agent.completed fork_label="compact" request_id="req-win" model=\"mode-xxx\" input_tokens=10 output_tokens=20"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model.as_deref(), Some("window-model"));
+    }
+
+    #[test]
+    fn remote_chat_model_key_rejects_escaped_values_and_accepts_clean_ones() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=sess-rc] fork.agent.started fork_label="compact""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO debug.message [remote-chat] modelKey: "mo\"del""#,
+            "\n",
+            r#"2026-06-01T10:00:02.000Z INFO [session=sess-rc] fork.agent.completed fork_label="compact" request_id="req-rc-dirty" input_tokens=10 output_tokens=20"#,
+            "\n",
+            r#"2026-06-01T10:00:03.000Z INFO [session=sess-rc2] fork.agent.started fork_label="compact""#,
+            "\n",
+            r#"2026-06-01T10:00:04.000Z INFO [remote-chat] modelKey: 'clean-model'"#,
+            "\n",
+            r#"2026-06-01T10:00:05.000Z INFO [session=sess-rc2] fork.agent.completed fork_label="compact" request_id="req-rc-clean" input_tokens=10 output_tokens=20"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].request_id.as_deref(), Some("req-rc-dirty"));
+        assert_eq!(calls[0].model, None);
+        assert_eq!(calls[1].request_id.as_deref(), Some("req-rc-clean"));
+        assert_eq!(calls[1].model.as_deref(), Some("clean-model"));
+    }
+
+    #[test]
+    fn valid_qoder_log_events_parse_normally() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=11111111-2222-4333-8444-555555555555 turn=22222222-3333-4444-8555-666666666666] turn.started model="dfmodel""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [session=11111111-2222-4333-8444-555555555555] fork.agent.started fork_label="compact""#,
+            "\n",
+            r#"2026-06-01T10:00:02.000Z INFO debug.message [remote-chat] modelKey: 'remote-model'"#,
+            "\n",
+            r#"2026-06-01T10:00:03.000Z INFO fork.agent.completed fork_label="compact" request_id="req-1" input_tokens=10 output_tokens=20 cache_read_input_tokens=30"#,
+            "\n",
+            r#"2026-06-01T10:00:04.000Z INFO debug.message [ForkCompletionBilling] request_id="req-2" input_tokens=40 output_tokens=50 cache_creation_input_tokens=60 credits=0.5 duration_ms=1200"#,
+            "\n",
+            r#"2026-06-01T10:00:05.000Z INFO [ForkCompletionBilling] request_id="req-3" input_tokens=70 output_tokens=80"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 3);
+
+        let first = &calls[0];
+        assert_eq!(first.request_id.as_deref(), Some("req-1"));
+        assert_eq!(first.fork_label, "compact");
+        assert_eq!(first.session_id.as_deref(), Some("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(first.model.as_deref(), Some("remote-model"));
+        assert_eq!(first.input_tokens, 10);
+        assert_eq!(first.output_tokens, 20);
+        assert_eq!(first.cache_read_tokens, 30);
+        assert_eq!(first.cache_creation_tokens, 0);
+        assert_eq!(
+            first.completed_at_ms,
+            timestamp_ms("2026-06-01T10:00:03.000Z")
+        );
+        assert_eq!(
+            first.created_at,
+            timestamp_ms("2026-06-01T10:00:03.000Z") / 1000
+        );
+
+        let second = &calls[1];
+        assert_eq!(second.request_id.as_deref(), Some("req-2"));
+        assert_eq!(second.fork_label, "compact");
+        assert_eq!(second.session_id.as_deref(), Some("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(second.model.as_deref(), Some("remote-model"));
+        assert_eq!(second.input_tokens, 40);
+        assert_eq!(second.output_tokens, 50);
+        assert_eq!(second.cache_creation_tokens, 60);
+        assert_eq!(second.credits, Some(0.5));
+        assert_eq!(second.duration_ms, Some(1200));
+        assert_eq!(
+            second.completed_at_ms,
+            timestamp_ms("2026-06-01T10:00:03.000Z")
+        );
+
+        let third = &calls[2];
+        assert_eq!(third.request_id.as_deref(), Some("req-3"));
+        assert_eq!(third.fork_label, "compact");
+        assert_eq!(third.session_id.as_deref(), Some("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(third.model.as_deref(), Some("remote-model"));
+        assert_eq!(third.input_tokens, 70);
+        assert_eq!(third.output_tokens, 80);
+        assert_eq!(
+            third.completed_at_ms,
+            timestamp_ms("2026-06-01T10:00:03.000Z")
+        );
+    }
+
+    #[test]
+    fn turn_started_model_is_used_when_fork_has_no_model() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=sess-turn turn=turn-1] turn.started model="dfmodel""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-turn] fork.agent.completed fork_label="compact" request_id="req-turn" input_tokens=12 output_tokens=34"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].request_id.as_deref(), Some("req-turn"));
+        assert_eq!(calls[0].session_id.as_deref(), Some("sess-turn"));
+        assert_eq!(calls[0].model.as_deref(), Some("dfmodel"));
+        assert_eq!(calls[0].input_tokens, 12);
+        assert_eq!(calls[0].output_tokens, 34);
+    }
+
+    #[test]
+    fn remote_chat_continuation_scan_accepts_only_unprefixed_lines() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=sess-multi] fork.agent.started fork_label="compact""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-multi] debug.message [remote-chat] {"#,
+            "\n",
+            r#"  modelKey: 'multi-model',"#,
+            "\n",
+            r#"  temperature: 0.2"#,
+            "\n",
+            // The next timestamped line stops the scan even without a closing
+            // brace, and is parsed as a regular event.
+            r#"2026-06-01T10:00:02.000Z INFO [session=sess-multi] fork.agent.completed fork_label="compact" request_id="req-multi" input_tokens=11 output_tokens=22"#,
+            "\n",
+            r#"  modelKey: 'should-not-apply',"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].request_id.as_deref(), Some("req-multi"));
+        assert_eq!(calls[0].model.as_deref(), Some("multi-model"));
+    }
+
+    #[test]
+    fn non_remote_chat_lines_never_open_continuation_scan() {
+        let log = concat!(
+            r#"2026-06-01T10:00:00.000Z INFO [session=sess-scan] fork.agent.started fork_label="compact""#,
+            "\n",
+            r#"2026-06-01T10:00:01.000Z INFO [session=sess-scan] tool_response {"output":"[remote-chat] {"}"#,
+            "\n",
+            r#"  modelKey: 'fake-continuation',"#,
+            "\n",
+            r#"2026-06-01T10:00:02.000Z INFO [session=sess-scan] debug.message [shell] [remote-chat] {"#,
+            "\n",
+            r#"  modelKey: 'fake-shell-continuation',"#,
+            "\n",
+            r#"2026-06-01T10:00:03.000Z INFO [session=sess-scan] fork.agent.completed fork_label="compact" request_id="req-scan" input_tokens=5 output_tokens=6"#,
+            "\n",
+        );
+        let calls = parse_log(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].request_id.as_deref(), Some("req-scan"));
+        assert_eq!(calls[0].model, None);
+    }
 }

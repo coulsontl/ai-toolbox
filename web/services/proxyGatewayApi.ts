@@ -438,6 +438,7 @@ export interface GatewayRequestLogItem {
   status_code: number;
   success: boolean;
   error_message: string | null;
+  error_category: string | null;
   created_at: string;
   duration_ms: number;
   input_tokens: number;

@@ -35,6 +35,7 @@ fn parse_inner(
     // Pi/OMP/Prime-style transcripts record the working directory on the
     // session header line.
     let mut project_path: Option<String> = None;
+    let mut current_model: Option<String> = None;
     let mut records = BTreeMap::<String, SessionUsageRecord>::new();
     let pending = read_jsonl(path, |index, value| {
         if value.get("type").and_then(Value::as_str) == Some("session") {
@@ -50,12 +51,27 @@ fn parse_inner(
             }
             return;
         }
+        if value.get("type").and_then(Value::as_str) == Some("model_change") {
+            current_model = string(&value, &["/modelId", "/model"])
+                .map(|model| model.trim().to_string())
+                .filter(|model| !model.eq_ignore_ascii_case("unknown"));
+            return;
+        }
         let record = if tool == GatewayUsageTool::OpenClaw {
             super::open_claw::parse_entry(&session, index, &value, fallback)
         } else {
             parse_entry(tool, &session, index, &value, fallback)
         };
         if let Some(mut record) = record {
+            if record.model.trim().is_empty()
+                || record.model.eq_ignore_ascii_case("unknown")
+            {
+                if let Some(model) = &current_model {
+                    record.model = model.clone();
+                }
+            } else {
+                current_model = Some(record.model.clone());
+            }
             if record.project_path.is_none() {
                 record.project_path = project_path.clone();
             }

@@ -1125,7 +1125,7 @@ pub fn request_logs_with_plugin_rows(
                     route_name, method, path, stream_outcome, reasoning_effort,
                     COALESCE(data_source, 'proxy'), json(usage_metadata), extra_tokens, transport, request_kind,
                     service_tier, compaction_mode, native_tools_used, aux_task, aux_route_source,
-                    pricing_tier, upstream_model_name, provider_name
+                    pricing_tier, upstream_model_name, provider_name, error_category
              FROM proxy_request_logs l
              {where_clause}
              ORDER BY created_at DESC
@@ -1196,6 +1196,7 @@ pub fn request_logs_with_plugin_rows(
                         }
                     },
                     error_message: row.get(14)?,
+                    error_category: row.get(35)?,
                     created_at: timestamp_to_utc(row.get(15)?),
                     duration_ms: row.get::<_, i64>(12)?.max(0) as u64,
                     input_tokens,
@@ -3212,6 +3213,15 @@ fn session_usage_rollup_condition(alias: Option<&str>) -> String {
     format!("{prefix}provider_id <> 'session'")
 }
 
+/// Locally rejected requests that never routed to an upstream channel keep the
+/// placeholder provider id `unknown` (or an empty legacy value). They remain in
+/// request logs for diagnosis, but must stay out of usage statistics and the
+/// daily rollup archive.
+fn routed_provider_sql_condition(alias: Option<&str>) -> String {
+    let prefix = alias.map(|value| format!("{value}.")).unwrap_or_default();
+    format!("LOWER(TRIM(COALESCE({prefix}provider_id, ''))) NOT IN ('', 'unknown')")
+}
+
 fn build_usage_stats_where(
     start_date: Option<i64>,
     end_date: Option<i64>,
@@ -3304,6 +3314,7 @@ fn build_rollup_where(
     if !include_session {
         conditions.push(session_usage_rollup_condition(alias));
     }
+    conditions.push(routed_provider_sql_condition(alias));
     format_where_clause(conditions)
 }
 
@@ -3320,7 +3331,10 @@ fn usage_applicable_detail_condition(alias: &str, include_compact: bool) -> Stri
     } else {
         valid_model
     };
-    format!("(({alias}.request_kind = 'request' AND {ordinary}) OR ({alias}.request_kind = 'websocket_warmup' AND ({alias}.input_tokens + {alias}.output_tokens + {alias}.cache_read_tokens + {alias}.cache_creation_tokens) > 0))")
+    format!(
+        "(({alias}.request_kind = 'request' AND {ordinary}) OR ({alias}.request_kind = 'websocket_warmup' AND ({alias}.input_tokens + {alias}.output_tokens + {alias}.cache_read_tokens + {alias}.cache_creation_tokens) > 0)) AND ({alias}.data_source = 'session' OR {})",
+        routed_provider_sql_condition(Some(alias))
+    )
 }
 
 fn valid_detail_model_sql_condition(alias: &str) -> String {
@@ -6515,6 +6529,164 @@ mod tests {
         assert_eq!(model_rows[0].total_tokens, 26);
         assert_eq!(model_rows[0].success_rate, Some(50.0));
         assert_eq!(model_rows[0].cache_hit_rate, Some(0.0));
+    }
+
+    #[test]
+    fn unrouted_local_rejects_stay_in_request_logs_but_stay_out_of_stats_and_rollups() {
+        let db = test_db();
+        insert_provider(&db, "provider-alpha", "Alpha Provider");
+        let settings = ProxyGatewaySettings {
+            log_retention_days: 0,
+            ..Default::default()
+        };
+        let ended_at = Utc::now() - Duration::days(60);
+
+        let mut cooling_down = make_detail("trace-cooling-down", "unknown", 503, 0, 0);
+        cooling_down.summary.provider_name = None;
+        cooling_down.summary.error_category = Some("cooling_down".to_string());
+        cooling_down.summary.success = false;
+        cooling_down.summary.first_token_ms = None;
+        cooling_down.summary.duration_ms = 19;
+        cooling_down.summary.ended_at = ended_at;
+        cooling_down.summary.started_at = ended_at - Duration::milliseconds(19);
+        cooling_down.summary.requested_model = Some("local-rejected-model".to_string());
+        cooling_down.summary.upstream_model_id = Some("upstream/local-rejected-model".to_string());
+        record_request_summary(&db, &settings, &cooling_down)
+            .expect("record cooling down reject");
+
+        let mut upstream = make_detail("trace-upstream", "provider-alpha", 200, 10, 5);
+        upstream.summary.first_token_ms = None;
+        upstream.summary.duration_ms = 300;
+        upstream.summary.ended_at = ended_at;
+        upstream.summary.started_at = ended_at - Duration::milliseconds(300);
+        record_request_summary(&db, &settings, &upstream).expect("record upstream success");
+
+        // 1. Request details keep the local rejection for diagnosis.
+        let logs = request_logs(&db, &GatewayRequestLogFilters::default(), 0, 10, true)
+            .expect("request logs");
+        assert_eq!(logs.total, 2);
+        let cooling_row = logs
+            .data
+            .iter()
+            .find(|item| item.trace_id == "trace-cooling-down")
+            .expect("cooling down row stays in request details");
+        assert_eq!(cooling_row.provider_id, "unknown");
+        assert_eq!(cooling_row.status_code, 503);
+        assert_eq!(cooling_row.error_category.as_deref(), Some("cooling_down"));
+        assert!(!cooling_row.success);
+
+        // Historical archive rows written before this rule are filtered too.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_count, success_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, avg_latency_ms, latency_sample_count
+                ) VALUES (
+                    '2020-01-01', 'claude', 'unknown', 'anthropic/claude-sonnet-4-5',
+                    4, 0, 0, 0, 0, 0, '0.000000', 19, 4
+                )",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .expect("insert historical unknown rollup");
+
+        let cli_filter = GatewayUsageToolFilter::from(GatewayUsageTool::from(GatewayCliKey::Claude));
+
+        // 2. Usage statistics exclude the unrouted row from every view.
+        let summary = usage_summary(&db, None, None, Some(&cli_filter), true)
+            .expect("usage summary");
+        assert_eq!(summary.total_requests, 1);
+        assert_eq!(summary.success_rate, 100.0);
+        assert_eq!(summary.total_tokens, 15);
+
+        let provider_rows = provider_stats(&db, None, None, Some(&cli_filter), true)
+            .expect("provider stats");
+        assert_eq!(provider_rows.len(), 1);
+        assert_eq!(provider_rows[0].provider_id, "provider-alpha");
+        assert_eq!(provider_rows[0].request_count, 1);
+        assert_eq!(provider_rows[0].success_rate, 100.0);
+        assert_eq!(provider_rows[0].avg_latency_ms, Some(300));
+
+        let model_rows = model_stats(&db, None, None, Some(&cli_filter), true)
+            .expect("model stats");
+        assert_eq!(model_rows.len(), 1);
+        assert_eq!(model_rows[0].model, "anthropic/claude-sonnet-4-5");
+        assert_eq!(model_rows[0].request_count, 1);
+        assert_eq!(model_rows[0].avg_latency_ms, Some(300));
+
+        let trend_start = Utc
+            .with_ymd_and_hms(2019, 12, 31, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let trend_end = Utc::now().timestamp() + 3600;
+        let trend_rows = usage_trends(
+            &db,
+            Some(trend_start),
+            Some(trend_end),
+            Some(&cli_filter),
+            true,
+        )
+        .expect("usage trends");
+        let trend_requests: u64 = trend_rows.iter().map(|row| row.request_count).sum();
+        assert_eq!(trend_requests, 1);
+
+        // 3. Rolling up old details never archives an unknown-provider bucket.
+        db.with_conn(|conn| rollup_and_prune(conn, 30))
+            .expect("rollup and prune");
+        let (unknown_rollups, provider_rollups, remaining_logs) = db
+            .with_conn(|conn| {
+                let unknown_rollups: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM usage_daily_rollups
+                         WHERE provider_id = 'unknown' AND date <> '2020-01-01'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let provider_rollups: Vec<(String, i64, i64, i64)> = conn
+                    .prepare(
+                        "SELECT provider_id, request_count, latency_sample_count, avg_latency_ms
+                         FROM usage_daily_rollups
+                         WHERE provider_id = 'provider-alpha'
+                         ORDER BY date",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .map_err(|error| error.to_string())?
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| error.to_string())?;
+                let remaining_logs: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| row.get(0))
+                    .map_err(|error| error.to_string())?;
+                Ok((unknown_rollups, provider_rollups, remaining_logs))
+            })
+            .expect("inspect rollups");
+        assert_eq!(unknown_rollups, 0, "unrouted reject must not be archived");
+        assert_eq!(
+            provider_rollups,
+            vec![("provider-alpha".to_string(), 1, 1, 300)]
+        );
+        assert_eq!(remaining_logs, 0, "rolled-up detail rows are pruned");
+
+        // Archived and historical unknown-provider buckets stay out of statistics.
+        let summary_after = usage_summary(&db, None, None, Some(&cli_filter), true)
+            .expect("summary after rollup");
+        assert_eq!(summary_after.total_requests, 1);
+        assert_eq!(summary_after.success_rate, 100.0);
+        let providers_after = provider_stats(&db, None, None, Some(&cli_filter), true)
+            .expect("provider stats after rollup");
+        assert_eq!(providers_after.len(), 1);
+        assert_eq!(providers_after[0].provider_id, "provider-alpha");
+        assert_eq!(providers_after[0].avg_latency_ms, Some(300));
+        let models_after = model_stats(&db, None, None, Some(&cli_filter), true)
+            .expect("model stats after rollup");
+        assert_eq!(models_after.len(), 1);
+        assert_eq!(models_after[0].avg_latency_ms, Some(300));
     }
 
     #[test]

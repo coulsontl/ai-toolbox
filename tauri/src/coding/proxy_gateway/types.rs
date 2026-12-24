@@ -1582,6 +1582,10 @@ pub struct GatewayRequestLogItem {
     pub status_code: u16,
     pub success: bool,
     pub error_message: Option<String>,
+    /// Persisted failure category (`cooling_down`, …) so list rows can explain
+    /// locally rejected requests that never routed to a provider.
+    #[serde(default)]
+    pub error_category: Option<String>,
     pub created_at: DateTime<Utc>,
     pub duration_ms: u64,
     pub input_tokens: u64,
