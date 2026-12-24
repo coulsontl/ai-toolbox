@@ -202,11 +202,13 @@ FROM debian:13-slim AS runtime
 
 # ca-certificates: outbound HTTPS; curl: diagnostics; tzdata: TZ support;
 # tini: PID 1 reaper that forwards SIGTERM to ai-toolbox-server;
+# git + openssh-client: Git/monorepo plugin installs and source refreshes,
+# Skills Git pulls, and non-interactive SSH clones;
 # python3 + python3-venv: real system Python with venv/ensurepip for plugins
 # and MCP servers (avoids slow first-run interpreter downloads).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl tzdata tini python3 python3-venv \
+        ca-certificates curl tzdata tini python3 python3-venv git openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 65532 nonroot \
     && useradd -u 65532 -g 65532 -d /data/home -M -s /bin/sh nonroot \

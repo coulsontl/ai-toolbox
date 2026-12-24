@@ -39,6 +39,7 @@ pub mod extension_webview;
 #[path = "extension_webview_headless.rs"]
 pub mod extension_webview;
 pub mod gateway_bridge;
+pub mod git_plugin;
 pub mod installer;
 pub mod market;
 pub mod middleware_rt;

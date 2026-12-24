@@ -7297,7 +7297,8 @@
       "npm": "npm",
       "github": "GitHub",
       "local": "本地",
-      "builtin": "内置"
+      "builtin": "内置",
+      "git": "Git"
     },
     "units": {
       "day": "{{value}} 天",
@@ -7343,6 +7344,7 @@
         "enable": "启用",
         "disable": "停用",
         "update": "更新",
+        "refreshSource": "更新源码",
         "reload": "重载"
       },
       "confirmUninstallTitle": "卸载插件",
@@ -8728,15 +8730,15 @@
       "title": "安装插件",
       "sourceType": "来源类型",
       "sourceNpm": "npm 包",
-      "sourceGithub": "GitHub",
+      "sourceGithub": "Git / GitHub",
       "sourceLocal": "本地",
       "spec": "安装源",
       "npmPlaceholder": "@scope/plugin 或 plugin@1.2.0",
-      "githubPlaceholder": "owner/repo",
+      "githubPlaceholder": "owner/repo#main:subdir",
       "localPlaceholder": "选择插件目录或 .middleware.js 文件",
       "browseFolder": "选择目录",
       "browseFile": "选择 .middleware.js",
-      "hint": "npm 与 GitHub 插件会通过 Bun 安装到插件工作区；本地插件直接引用原路径。",
+      "hint": "支持 npm 包、Git/GitHub 仓库（含 #ref:subdir 指定 monorepo 子目录，内网 git+http:// 仅限可信网络）及本地目录或中间件文件。",
       "install": "安装",
       "success": "已安装 {{name}}",
       "failed": "安装失败：{{error}}",

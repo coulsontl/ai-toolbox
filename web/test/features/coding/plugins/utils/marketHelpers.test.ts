@@ -79,6 +79,8 @@ test('getMarketListingKey and getMarketInstallSpec prefer a trimmed installSpec'
 test('isGithubInstallSpec only accepts github-prefixed specs', () => {
   assert.equal(isGithubInstallSpec('github:owner/repo'), true);
   assert.equal(isGithubInstallSpec('  github:owner/repo  '), true);
+  assert.equal(isGithubInstallSpec('GITHUB:owner/repo'), true);
+  assert.equal(isGithubInstallSpec('GitHub:owner/repo#main:plugins/foo'), true);
   assert.equal(isGithubInstallSpec('npm:@scope/pkg'), false);
   assert.equal(isGithubInstallSpec('owner/repo'), false);
   assert.equal(isGithubInstallSpec(''), false);
@@ -240,5 +242,195 @@ test('resolveMarketInstallCommand formats GitHub and npm commands', () => {
       listing({ builtinAgentId: 'antigravity_app', package: 'builtin:antigravity_app' }),
     ),
     null,
+  );
+});
+
+test('resolveMarketExternalLink maps GitHub monorepo refs and subdirectories to tree URLs', () => {
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ package: '', installSpec: 'github:owner/repo#main:plugins/foo' }),
+    ),
+    { kind: 'github', url: 'https://github.com/owner/repo/tree/main/plugins/foo' },
+  );
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ package: '', installSpec: 'github:owner/repo#:plugins/foo' }),
+    ),
+    { kind: 'github', url: 'https://github.com/owner/repo/tree/HEAD/plugins/foo' },
+  );
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ package: '', installSpec: 'github:owner/repo#main' }),
+    ),
+    { kind: 'github', url: 'https://github.com/owner/repo/tree/main' },
+  );
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ package: 'placeholder', installSpec: 'github:owner/repo#main:plugins/foo' }),
+    ),
+    { kind: 'github', url: 'https://github.com/owner/repo/tree/main/plugins/foo' },
+  );
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ package: '', installSpec: 'GITHUB:owner/repo#main:plugins/foo' }),
+    ),
+    { kind: 'github', url: 'https://github.com/owner/repo/tree/main/plugins/foo' },
+  );
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ package: '', installSpec: 'GitHub:owner/repo#:plugins/foo' }),
+    ),
+    { kind: 'github', url: 'https://github.com/owner/repo/tree/HEAD/plugins/foo' },
+  );
+});
+
+test('resolveMarketExternalLink links git sources and package-less listings to http(s) repositories', () => {
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({
+        package: '',
+        installSpec: 'git+http://10.0.0.10:3101/group/repo.git#main:modelscope',
+        repository: 'http://10.0.0.10:3101/group/repo',
+      }),
+    ),
+    { kind: 'github', url: 'http://10.0.0.10:3101/group/repo' },
+  );
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({
+        package: 'internal-plugin',
+        installSpec: 'gitlab:owner/repo',
+        repository: 'https://gitlab.example.com/owner/repo',
+      }),
+    ),
+    { kind: 'github', url: 'https://gitlab.example.com/owner/repo' },
+  );
+  // A package-less listing (e.g. a git install record) with a self-hosted
+  // repository URL keeps a clickable link.
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({
+        package: '',
+        repository: 'https://git.internal.example.com/team/repo',
+      }),
+    ),
+    { kind: 'github', url: 'https://git.internal.example.com/team/repo' },
+  );
+  // Non-http(s) repositories are never offered as browser links.
+  assert.equal(
+    resolveMarketExternalLink(
+      listing({ package: '', repository: 'git+ssh://git@host/repo.git' }),
+    ),
+    null,
+  );
+  assert.equal(
+    resolveMarketExternalLink(
+      listing({ package: '', repository: 'javascript:alert(1)' }),
+    ),
+    null,
+  );
+  assert.equal(
+    resolveMarketExternalLink(
+      listing({
+        package: '',
+        installSpec: 'git+ssh://git@host/repo.git',
+        repository: 'git+ssh://git@host/repo.git',
+      }),
+    ),
+    null,
+  );
+  // Built-in listings stay registry-less even when a repository is present.
+  assert.equal(
+    resolveMarketExternalLink(
+      listing({ package: 'builtin:search-x', repository: 'https://example.com/repo' }),
+    ),
+    null,
+  );
+  // An unverified listing with an invalid repository still falls back to npm.
+  assert.deepEqual(
+    resolveMarketExternalLink(
+      listing({ unverified: true, repository: 'not a url' }),
+    ),
+    {
+      kind: 'npm',
+      url: 'https://www.npmjs.com/package/@magpie-community/opencode-qoder-auth',
+    },
+  );
+});
+
+test('resolveMarketInstallCommand points monorepo and non-GitHub git specs at the aitoolbox CLI', () => {
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'github:owner/repo#main:plugins/foo' }),
+    ),
+    'aitoolbox plugin install github:owner/repo#main:plugins/foo',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'github:owner/repo#:plugins/foo' }),
+    ),
+    'aitoolbox plugin install github:owner/repo#:plugins/foo',
+  );
+  // Uppercase/mixed-case GitHub prefixes follow the same subdirectory branch.
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'GITHUB:owner/repo#main:plugins/foo' }),
+    ),
+    'aitoolbox plugin install GITHUB:owner/repo#main:plugins/foo',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'GITHUB:owner/repo' }),
+    ),
+    'bun add GITHUB:owner/repo',
+  );
+  // A ref-only GitHub spec still works with Bun.
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'github:owner/repo#main' }),
+    ),
+    'bun add github:owner/repo#main',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({
+        package: '',
+        installSpec: 'git+https://host.example.com/group/repo.git#main:plugins/foo',
+      }),
+    ),
+    'aitoolbox plugin install git+https://host.example.com/group/repo.git#main:plugins/foo',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({
+        package: '',
+        installSpec: 'git+http://10.0.0.10:3101/group/repo.git#main:modelscope',
+      }),
+    ),
+    'aitoolbox plugin install git+http://10.0.0.10:3101/group/repo.git#main:modelscope',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'gitlab:owner/repo' }),
+    ),
+    'aitoolbox plugin install gitlab:owner/repo',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'bitbucket:owner/repo' }),
+    ),
+    'aitoolbox plugin install bitbucket:owner/repo',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'git+ssh://git@github.com/owner/repo.git#main' }),
+    ),
+    'aitoolbox plugin install git+ssh://git@github.com/owner/repo.git#main',
+  );
+  assert.equal(
+    resolveMarketInstallCommand(
+      listing({ package: '', installSpec: 'https://git.example.com/owner/repo.git' }),
+    ),
+    'aitoolbox plugin install https://git.example.com/owner/repo.git',
   );
 });

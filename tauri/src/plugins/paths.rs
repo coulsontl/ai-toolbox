@@ -80,6 +80,20 @@ impl PluginPaths {
         self.root().join("builtin-plugins")
     }
 
+    /// `<app_data>/plugins/git-plugins` — Git monorepo subdirectory plugins
+    /// materialised by cloning the repository and copying one subdirectory.
+    pub fn git_plugins_dir(&self) -> PathBuf {
+        self.root().join("git-plugins")
+    }
+
+    /// `<app_data>/plugins/git-plugins/<slug>-<hash8>`, a collision-free
+    /// directory for one Git subdirectory plugin. Reuses the same deterministic
+    /// name scheme as plugin data directories so the name can never escape
+    /// `git-plugins/`.
+    pub fn git_plugin_dir(&self, package_name: &str) -> PathBuf {
+        self.git_plugins_dir().join(plugin_data_dir_name(package_name))
+    }
+
     /// `<app_data>/plugins/cache/markets`.
     pub fn market_cache_dir(&self) -> PathBuf {
         self.root().join("cache").join("markets")
@@ -229,6 +243,7 @@ impl PluginPaths {
             self.runtime_host_dir(),
             self.bun_runtimes_dir(),
             self.data_dir(),
+            self.git_plugins_dir(),
         ] {
             fs::create_dir_all(&dir)
                 .map_err(|error| format!("Failed to create {}: {error}", dir.display()))?;
@@ -322,6 +337,11 @@ mod tests {
         assert_eq!(paths.auth_lock_path(), root.join("plugin-auth.json.lock"));
         assert_eq!(paths.account_ref_key_path(), root.join("account-ref.key"));
         assert_eq!(paths.builtin_plugins_dir(), root.join("builtin-plugins"));
+        assert_eq!(paths.git_plugins_dir(), root.join("git-plugins"));
+        assert_eq!(
+            paths.git_plugin_dir("@scope/demo"),
+            root.join("git-plugins").join("scope-demo-6b73fbdc")
+        );
         assert_eq!(paths.market_cache_dir(), root.join("cache").join("markets"));
         assert_eq!(
             paths.market_cache_path("magpie-community"),
@@ -419,8 +439,42 @@ mod tests {
             paths.runtime_host_dir(),
             paths.bun_runtimes_dir(),
             paths.data_dir(),
+            paths.git_plugins_dir(),
         ] {
             assert!(dir.is_dir(), "{} was not created", dir.display());
+        }
+    }
+
+    #[test]
+    fn git_plugin_dirs_are_deterministic_and_cannot_escape_the_git_plugins_dir() {
+        let paths = PluginPaths::new(PathBuf::from("/data/app"));
+        assert_eq!(
+            paths.git_plugin_dir("@scope/demo"),
+            paths.git_plugin_dir("@scope/demo")
+        );
+        assert_ne!(
+            paths.git_plugin_dir("@scope/demo"),
+            paths.git_plugin_dir("scope-demo")
+        );
+        assert_eq!(
+            paths.git_plugin_dir("@scope/demo").parent(),
+            Some(paths.git_plugins_dir().as_path())
+        );
+
+        for package_name in ["../../evil", "..\\..\\evil", "C:/Windows", "CON", "", "   "] {
+            let directory = paths.git_plugin_dir(package_name);
+            assert_eq!(directory.parent(), Some(paths.git_plugins_dir().as_path()));
+            let name = directory
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            assert!(!name.contains(".."), "{name}");
+            assert!(!name.contains('/'), "{name}");
+            assert!(!name.contains('\\'), "{name}");
+            assert!(!name.contains(':'), "{name}");
+            assert!(!is_reserved_windows_name(&name), "{name}");
+            assert!(name.len() <= 32 + 1 + 8, "{name}");
         }
     }
 

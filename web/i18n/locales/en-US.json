@@ -7300,7 +7300,8 @@
       "npm": "npm",
       "github": "GitHub",
       "local": "Local",
-      "builtin": "Built-in"
+      "builtin": "Built-in",
+      "git": "Git"
     },
     "units": {
       "day": "{{value}}d",
@@ -7346,6 +7347,7 @@
         "enable": "Enable",
         "disable": "Disable",
         "update": "Update",
+        "refreshSource": "Refresh",
         "reload": "Reload"
       },
       "confirmUninstallTitle": "Uninstall plugin",
@@ -8731,15 +8733,15 @@
       "title": "Install plugin",
       "sourceType": "Source",
       "sourceNpm": "npm package",
-      "sourceGithub": "GitHub",
+      "sourceGithub": "Git / GitHub",
       "sourceLocal": "Local",
       "spec": "Install source",
       "npmPlaceholder": "@scope/plugin or plugin@1.2.0",
-      "githubPlaceholder": "owner/repo",
+      "githubPlaceholder": "owner/repo#main:subdir",
       "localPlaceholder": "Choose a plugin directory or .middleware.js file",
       "browseFolder": "Choose folder",
       "browseFile": "Choose .middleware.js",
-      "hint": "npm and GitHub plugins are installed into the plugin workspace with Bun; local plugins are referenced in place.",
+      "hint": "Supports npm packages, Git/GitHub repositories (including #ref:subdir for monorepo subdirectories; private-network git+http:// only on trusted networks), and local directories or middleware files.",
       "install": "Install",
       "success": "Installed {{name}}",
       "failed": "Install failed: {{error}}",

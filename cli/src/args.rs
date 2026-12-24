@@ -128,7 +128,8 @@ pub enum PluginCommand {
     Get {
         id: String,
     },
-    /// Install a plugin from a local path, npm package or github: spec
+    /// Install a plugin from a local path, npm package, GitHub / Git repository,
+    /// or a monorepo subdirectory (`#ref:subdir` or `#:subdir`)
     Install {
         spec: String,
         #[arg(long)]
@@ -138,7 +139,8 @@ pub enum PluginCommand {
     Reload {
         id: Option<String>,
     },
-    /// Check for plugin updates, or update them (latest npm / GitHub reinstall)
+    /// Check for plugin updates, or update them (npm / GitHub versions, or Git
+    /// subdirectory plugins checked via `git ls-remote` commit SHA and refreshed from source)
     Update {
         id: Option<String>,
         /// Only report available updates; do not install anything

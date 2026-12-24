@@ -40,6 +40,7 @@ pub const PLUGINS_MANIFEST_ZIP_PATH: &str = "plugins/manifest.json";
 pub const PLUGINS_KEYS_PREFIX: &str = "plugins/keys/";
 pub const PLUGINS_AUTH_ZIP_PATH: &str = "plugins/auth/plugin-auth.json";
 pub const PLUGINS_PACKAGES_PREFIX: &str = "plugins/packages/";
+pub const PLUGINS_GIT_PLUGINS_PREFIX: &str = "plugins/git-plugins/";
 pub const PLUGINS_DATA_PREFIX: &str = "plugins/data/";
 pub const PLUGINS_TASK_STORAGE_PREFIX: &str = "plugins/task-storage/";
 pub const PLUGINS_LOCAL_PREFIX: &str = "plugins/local/";
@@ -131,6 +132,8 @@ pub struct PluginsBackupSections {
     pub task_storage: Option<BackedUpSectionFingerprint>,
     #[serde(default)]
     pub packages: Option<BackedUpSectionFingerprint>,
+    #[serde(default)]
+    pub git_plugins: Option<BackedUpSectionFingerprint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,7 +172,7 @@ pub struct PluginConflictItem {
     pub kind: String,
     pub id: String,
     pub name: String,
-    /// `"npm"` | `"github"` | `"local"` | `"data"`.
+    /// `"npm"` | `"github"` | `"git"` | `"local"` | `"data"`.
     pub source_type: String,
     pub local_version: Option<String>,
     pub backup_version: Option<String>,
@@ -268,6 +271,20 @@ pub fn write_plugins_to_backup_zip<W: Write + Seek>(
         manifest.sections.packages = section_fingerprint(&package_files)?;
         manifest.managed_plugins = collect_managed_plugins(db, paths)?;
 
+        let git_plugin_files = collect_files(
+            &paths.git_plugins_dir(),
+            &paths.git_plugins_dir(),
+            git_plugins_walk_policy(),
+        )?;
+        write_files_to_backup_zip(
+            zip,
+            &git_plugin_files,
+            PLUGINS_GIT_PLUGINS_PREFIX,
+            options,
+            added_zip_directories,
+        )?;
+        manifest.sections.git_plugins = section_fingerprint(&git_plugin_files)?;
+
         let data_files = collect_files(&paths.data_dir(), &paths.data_dir(), data_walk_policy())?;
         write_files_to_backup_zip(
             zip,
@@ -332,10 +349,14 @@ fn collect_managed_plugins(
     let records = plugin_store::list_installed_plugins(db)?;
     let mut managed = Vec::new();
     for record in records {
-        if record.source_type == "local" || record.package_name.trim().is_empty() {
+        if !matches!(record.source_type.as_str(), "npm" | "github" | "git")
+            || record.package_name.trim().is_empty()
+        {
             continue;
         }
-        let Some(package_dir) = package_node_modules_dir(paths, &record.package_name) else {
+        let Some(package_dir) =
+            managed_plugin_dir(paths, &record.source_type, &record.package_name)
+        else {
             log::warn!(
                 "Skipped managed plugin '{}' in the backup: unsafe package name '{}'",
                 record.id,
@@ -346,7 +367,7 @@ fn collect_managed_plugins(
         if !package_dir.is_dir() {
             continue;
         }
-        let files = collect_files(&package_dir, &paths.packages_dir(), packages_walk_policy())?;
+        let files = collect_managed_plugin_files(paths, &record.source_type, &package_dir)?;
         let (content_hash, latest_mtime_ms) = fingerprint_files(&files)?;
         let version = read_package_json_version(&package_dir.join("package.json"))
             .filter(|version| !version.is_empty())
@@ -525,21 +546,23 @@ pub(crate) fn inspect_plugin_restore_conflicts(
         .iter()
         .map(|record| (record.id.as_str(), record))
         .collect();
-    let backed_up_package_names: HashSet<&str> = manifest
+    let backed_up_keys: HashSet<(&str, &str)> = manifest
         .managed_plugins
         .iter()
-        .map(|plugin| plugin.package_name.as_str())
+        .map(|plugin| (plugin.source_type.as_str(), plugin.package_name.as_str()))
         .collect();
     let mut conflicts = Vec::new();
 
     for backed_up in &manifest.managed_plugins {
-        let Some(package_dir) = package_node_modules_dir(paths, &backed_up.package_name) else {
+        let Some(package_dir) =
+            managed_plugin_dir(paths, &backed_up.source_type, &backed_up.package_name)
+        else {
             continue;
         };
         if !package_dir.is_dir() {
             continue;
         }
-        let files = collect_files(&package_dir, &paths.packages_dir(), packages_walk_policy())?;
+        let files = collect_managed_plugin_files(paths, &backed_up.source_type, &package_dir)?;
         let (local_hash, local_mtime_ms) = fingerprint_files(&files)?;
         if local_hash == backed_up.content_hash {
             continue;
@@ -574,20 +597,22 @@ pub(crate) fn inspect_plugin_restore_conflicts(
     // Installed after the backup and therefore absent from its manifest.
     for record in installed
         .iter()
-        .filter(|record| record.source_type != "local")
+        .filter(|record| matches!(record.source_type.as_str(), "npm" | "github" | "git"))
     {
         if record.package_name.trim().is_empty()
-            || backed_up_package_names.contains(record.package_name.as_str())
+            || backed_up_keys.contains(&(record.source_type.as_str(), record.package_name.as_str()))
         {
             continue;
         }
-        let Some(package_dir) = package_node_modules_dir(paths, &record.package_name) else {
+        let Some(package_dir) =
+            managed_plugin_dir(paths, &record.source_type, &record.package_name)
+        else {
             continue;
         };
         if !package_dir.is_dir() {
             continue;
         }
-        let files = collect_files(&package_dir, &paths.packages_dir(), packages_walk_policy())?;
+        let files = collect_managed_plugin_files(paths, &record.source_type, &package_dir)?;
         let (_, local_mtime_ms) = fingerprint_files(&files)?;
         if local_mtime_ms > manifest.created_at_ms + MTIME_TOLERANCE_MS {
             conflicts.push(PluginConflictItem {
@@ -871,6 +896,20 @@ pub(crate) fn create_pre_restore_plugin_backup<R: Read + Seek>(
         )?;
         record_backup_entries(&mut entries, &package_files, PLUGINS_PACKAGES_PREFIX);
 
+        let git_plugin_files = collect_files(
+            &paths.git_plugins_dir(),
+            &paths.git_plugins_dir(),
+            git_plugins_walk_policy(),
+        )?;
+        write_files_to_backup_zip(
+            &mut zip,
+            &git_plugin_files,
+            PLUGINS_GIT_PLUGINS_PREFIX,
+            options,
+            &mut added,
+        )?;
+        record_backup_entries(&mut entries, &git_plugin_files, PLUGINS_GIT_PLUGINS_PREFIX);
+
         let data_files = collect_files(&paths.data_dir(), &paths.data_dir(), data_walk_policy())?;
         write_files_to_backup_zip(
             &mut zip,
@@ -1084,25 +1123,39 @@ pub(crate) fn restore_plugin_entries<R: Read + Seek>(
     } else {
         HashSet::new()
     };
-    let conflict_packages: Vec<&str> = if keep_local {
-        manifest
-            .managed_plugins
-            .iter()
-            .filter(|plugin| conflict_ids.contains(plugin.id.as_str()))
-            .map(|plugin| plugin.package_name.as_str())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Only npm/GitHub packages live in `plugins/packages`, so only their
+    // conflicts may hold back `package.json` / `bun.lock`. A conflicting Git
+    // subdirectory plugin is isolated in its own `git-plugins/` directory and
+    // must not block restoring the Bun workspace files.
+    let mut conflict_packages: Vec<&str> = Vec::new();
+    let mut conflict_git_dirs: HashSet<String> = HashSet::new();
+    if keep_local {
+        for plugin in &manifest.managed_plugins {
+            if !conflict_ids.contains(plugin.id.as_str()) {
+                continue;
+            }
+            if plugin.source_type == "git" {
+                if let Some(dir_name) = paths
+                    .git_plugin_dir(&plugin.package_name)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                {
+                    conflict_git_dirs.insert(dir_name);
+                }
+            } else if matches!(plugin.source_type.as_str(), "npm" | "github") {
+                conflict_packages.push(plugin.package_name.as_str());
+            }
+        }
+    }
     // A managed plugin installed after the backup is not in the manifest, so it
     // never contributes to `conflict_packages`. The local workspace files must
     // still be preserved in that case, otherwise the restore overwrites the
     // dependency entry of the newly installed plugin with the older backup.
-    let has_managed_plugin_conflict = keep_local
-        && plan
-            .conflicts
-            .iter()
-            .any(|conflict| conflict.kind == "managed_plugin");
+    let has_packages_conflict = keep_local
+        && plan.conflicts.iter().any(|conflict| {
+            conflict.kind == "managed_plugin"
+                && matches!(conflict.source_type.as_str(), "npm" | "github")
+        });
     let skip_auth = keep_local
         && plan
             .conflicts
@@ -1136,7 +1189,7 @@ pub(crate) fn restore_plugin_entries<R: Read + Seek>(
             }
             let relative_path = relative_path.to_string();
             if relative_path == "package.json" {
-                if has_managed_plugin_conflict {
+                if has_packages_conflict {
                     merge_non_conflicting_package_json(
                         &mut entry,
                         paths,
@@ -1153,7 +1206,7 @@ pub(crate) fn restore_plugin_entries<R: Read + Seek>(
                 }
                 continue;
             }
-            if has_managed_plugin_conflict && relative_path == "bun.lock" {
+            if has_packages_conflict && relative_path == "bun.lock" {
                 continue;
             }
             if keep_local && package_path_belongs_to_conflict(&relative_path, &conflict_packages) {
@@ -1163,6 +1216,29 @@ pub(crate) fn restore_plugin_entries<R: Read + Seek>(
                 &mut entry,
                 &paths.packages_dir(),
                 &relative_path,
+                restore_result,
+            )?;
+        } else if let Some(relative_path) = name.strip_prefix(PLUGINS_GIT_PLUGINS_PREFIX) {
+            if relative_path.is_empty() {
+                continue;
+            }
+            // Git plugin directories are top-level `<slug>-<hash8>` entries;
+            // installer temp dirs (`.staging-*` / `.old-*`) are never restored
+            // even if a backup carries them.
+            let top_dir = relative_path
+                .split_once('/')
+                .map(|(dir, _)| dir)
+                .unwrap_or(relative_path);
+            if is_git_plugin_temp_dir_name(top_dir) {
+                continue;
+            }
+            if keep_local && conflict_git_dirs.contains(top_dir) {
+                continue;
+            }
+            write_plugin_entry_to_root(
+                &mut entry,
+                &paths.git_plugins_dir(),
+                relative_path,
                 restore_result,
             )?;
         } else if name == PLUGINS_AUTH_ZIP_PATH {
@@ -1520,6 +1596,58 @@ fn package_node_modules_dir(paths: &PluginPaths, package_name: &str) -> Option<P
     Some(path)
 }
 
+/// Where a managed plugin's content lives on disk, by source type.
+///
+/// npm/GitHub packages live in `plugins/packages/node_modules/<name>`; Git
+/// monorepo subdirectory plugins live in `plugins/git-plugins/<slug>-<hash8>`.
+/// Local path plugins, built-in plugins and unknown source types are not
+/// managed here and return `None`.
+fn managed_plugin_dir(
+    paths: &PluginPaths,
+    source_type: &str,
+    package_name: &str,
+) -> Option<PathBuf> {
+    match source_type {
+        "git" => {
+            if package_name.trim().is_empty() {
+                return None;
+            }
+            let directory = paths.git_plugin_dir(package_name);
+            if directory.parent() == Some(paths.git_plugins_dir().as_path()) {
+                Some(directory)
+            } else {
+                None
+            }
+        }
+        "npm" | "github" => package_node_modules_dir(paths, package_name),
+        _ => None,
+    }
+}
+
+/// Collect the files of one managed plugin with the same root and walk policy
+/// used by both packaging and conflict preflight, so fingerprints always match.
+fn collect_managed_plugin_files(
+    paths: &PluginPaths,
+    source_type: &str,
+    package_dir: &Path,
+) -> Result<Vec<CollectedFile>, String> {
+    if source_type == "git" {
+        // `.staging-*` / `.old-*` are installer temp dirs only at the top level
+        // of `git-plugins/`. Inside one plugin's root they are normal package
+        // content and must stay part of its fingerprint, matching the full
+        // `git-plugins/` tree walk.
+        let mut policy = git_plugins_walk_policy();
+        policy.skip_root_dir = |_| false;
+        collect_files(package_dir, &paths.git_plugins_dir(), policy)
+    } else {
+        collect_files(package_dir, &paths.packages_dir(), packages_walk_policy())
+    }
+}
+
+fn is_git_plugin_temp_dir_name(name: &str) -> bool {
+    name.starts_with(".staging-") || name.starts_with(".old-")
+}
+
 fn package_path_belongs_to_conflict(relative_path: &str, conflict_packages: &[&str]) -> bool {
     conflict_packages.iter().any(|package_name| {
         let prefix = format!("node_modules/{package_name}");
@@ -1660,6 +1788,8 @@ struct CollectedFile {
 #[derive(Clone, Copy)]
 struct WalkPolicy<'a> {
     skip_dir_names: &'a [&'a str],
+    /// Skip direct children of the walk root by name (tmp/staging dirs).
+    skip_root_dir: fn(&str) -> bool,
     skip_file: fn(&Path) -> bool,
     follow_symlinks: bool,
 }
@@ -1667,14 +1797,27 @@ struct WalkPolicy<'a> {
 fn packages_walk_policy() -> WalkPolicy<'static> {
     WalkPolicy {
         skip_dir_names: &[".git", ".cache", "cache"],
+        skip_root_dir: |_| false,
         skip_file: is_package_skipped_file,
         follow_symlinks: true,
+    }
+}
+
+/// Git subdirectory plugins are materialised without symlinks, so links are
+/// never followed. Installer temp dirs at the top level and `.git` are skipped.
+fn git_plugins_walk_policy() -> WalkPolicy<'static> {
+    WalkPolicy {
+        skip_dir_names: &[".git"],
+        skip_root_dir: is_git_plugin_temp_dir_name,
+        skip_file: is_plugin_junk_file,
+        follow_symlinks: false,
     }
 }
 
 fn data_walk_policy() -> WalkPolicy<'static> {
     WalkPolicy {
         skip_dir_names: &[],
+        skip_root_dir: |_| false,
         skip_file: is_plugin_junk_file,
         follow_symlinks: false,
     }
@@ -1683,6 +1826,7 @@ fn data_walk_policy() -> WalkPolicy<'static> {
 fn task_storage_walk_policy() -> WalkPolicy<'static> {
     WalkPolicy {
         skip_dir_names: &[],
+        skip_root_dir: |_| false,
         skip_file: is_plugin_junk_file,
         follow_symlinks: false,
     }
@@ -1691,6 +1835,7 @@ fn task_storage_walk_policy() -> WalkPolicy<'static> {
 fn local_plugin_walk_policy() -> WalkPolicy<'static> {
     WalkPolicy {
         skip_dir_names: &[".git", "node_modules", ".cache", "cache", "target"],
+        skip_root_dir: |_| false,
         skip_file: is_plugin_junk_file,
         follow_symlinks: false,
     }
@@ -1827,6 +1972,9 @@ fn walk_collect(
         if file_type.is_dir() {
             let name = file_name_string(&path);
             if policy.skip_dir_names.contains(&name.as_str()) {
+                continue;
+            }
+            if relative_prefix.is_empty() && (policy.skip_root_dir)(&name) {
                 continue;
             }
             let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -2938,6 +3086,494 @@ mod tests {
             .app_data_dir()
             .join(PLUGINS_REFRESH_REQUIRED_FLAG_FILENAME)
             .exists());
+    }
+
+    fn git_plugin_fixture_files(directory: &Path, version: &str, index_content: &str) {
+        write_file(
+            &directory.join("package.json"),
+            format!(r#"{{"name":"git-demo","version":"{version}"}}"#).as_bytes(),
+        );
+        write_file(
+            &directory.join("src").join("index.ts"),
+            index_content.as_bytes(),
+        );
+        write_file(
+            &directory.join(".ai-toolbox-git.json"),
+            br#"{"commitSha":"0123456789abcdef","treeSha":"fedcba9876543210","spec":"https://example.com/repo#:packages/demo","subdir":"packages/demo","installedAt":"2026-12-01T00:00:00Z"}"#,
+        );
+    }
+
+    fn directory_name(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn git_plugin_packaging_and_restore_roundtrip_skips_installer_temp_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path().join("source-appdata"));
+        paths.ensure_dirs().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        let git_dir = paths.git_plugin_dir("git-demo");
+        git_plugin_fixture_files(&git_dir, "1.2.3", "export const demo = 1;");
+        write_file(
+            &paths
+                .git_plugins_dir()
+                .join(".staging-deadbeef")
+                .join("package.json"),
+            b"staging",
+        );
+        write_file(
+            &paths
+                .git_plugins_dir()
+                .join(".old-deadbeef")
+                .join("package.json"),
+            b"old",
+        );
+        seed_plugin_record(&db, &installed_plugin("git-demo", "git-demo", "git", ""));
+
+        let (bytes, manifest) = build_plugins_zip(&paths, &db, true);
+        let names = zip_file_names(&bytes);
+        let dir_name = directory_name(&git_dir);
+
+        for expected in [
+            format!("plugins/git-plugins/{dir_name}/package.json"),
+            format!("plugins/git-plugins/{dir_name}/src/index.ts"),
+            format!("plugins/git-plugins/{dir_name}/.ai-toolbox-git.json"),
+        ] {
+            assert!(
+                names.iter().any(|name| name == &expected),
+                "missing {expected} in {names:?}"
+            );
+        }
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains(".staging-") || name.contains(".old-")),
+            "installer temp dirs must not be packaged: {names:?}"
+        );
+        let git_section = manifest
+            .sections
+            .git_plugins
+            .as_ref()
+            .expect("git plugins section fingerprint");
+        assert_eq!(git_section.file_count, 3);
+        let backed_up_git = manifest
+            .managed_plugins
+            .iter()
+            .find(|plugin| plugin.package_name == "git-demo")
+            .expect("git plugin must be recorded as a managed plugin");
+        assert_eq!(backed_up_git.source_type, "git");
+        assert_eq!(backed_up_git.version, "1.2.3");
+
+        // Restore into a clean app data directory.
+        let restored_root = tempfile::tempdir().unwrap();
+        let restored_paths = PluginPaths::new(restored_root.path());
+        restored_paths.ensure_dirs().unwrap();
+        let plan = PluginRestorePlan {
+            pre_restore_enabled: true,
+            plugins_content_included: true,
+            manifest: Some(manifest),
+            conflicts: Vec::new(),
+        };
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut result = RestoreResult::default();
+        restore_plugin_entries(
+            &mut archive,
+            &restored_paths,
+            &plan,
+            PluginConflictPolicy::OverwriteWithBackup,
+            &mut result,
+        )
+        .unwrap();
+
+        let restored_dir = restored_paths.git_plugin_dir("git-demo");
+        assert_eq!(
+            restored_dir,
+            restored_paths.git_plugins_dir().join(&dir_name)
+        );
+        assert_eq!(
+            fs::read_to_string(restored_dir.join("src").join("index.ts")).unwrap(),
+            "export const demo = 1;"
+        );
+        assert!(restored_dir.join("package.json").is_file());
+        assert!(restored_dir.join(".ai-toolbox-git.json").is_file());
+        assert!(!restored_paths
+            .git_plugins_dir()
+            .join(".staging-deadbeef")
+            .exists());
+        assert!(!restored_paths
+            .git_plugins_dir()
+            .join(".old-deadbeef")
+            .exists());
+        assert!(
+            result.plugin_warnings.is_empty(),
+            "{:?}",
+            result.plugin_warnings
+        );
+    }
+
+    #[test]
+    fn single_git_plugin_fingerprint_includes_temp_like_dirs_inside_plugin_root() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path().join("source-appdata"));
+        paths.ensure_dirs().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        let git_dir = paths.git_plugin_dir("git-demo");
+        git_plugin_fixture_files(&git_dir, "1.2.3", "export const demo = 1;");
+        write_file(
+            &git_dir.join(".staging-inside").join("keep.txt"),
+            b"keep-staging",
+        );
+        write_file(&git_dir.join(".old-inside").join("keep.txt"), b"keep-old");
+        seed_plugin_record(&db, &installed_plugin("git-demo", "git-demo", "git", ""));
+
+        let single_files = collect_managed_plugin_files(&paths, "git", &git_dir).unwrap();
+        let single_names: Vec<&str> = single_files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(single_files.len(), 5, "{single_names:?}");
+        assert!(
+            single_names.contains(&".staging-inside/keep.txt"),
+            "{single_names:?}"
+        );
+        assert!(
+            single_names.contains(&".old-inside/keep.txt"),
+            "{single_names:?}"
+        );
+        let (single_hash, _) = fingerprint_files(&single_files).unwrap();
+
+        let (bytes, manifest) = build_plugins_zip(&paths, &db, true);
+        let names = zip_file_names(&bytes);
+        let dir_name = directory_name(&git_dir);
+        for expected in [
+            format!("plugins/git-plugins/{dir_name}/.staging-inside/keep.txt"),
+            format!("plugins/git-plugins/{dir_name}/.old-inside/keep.txt"),
+        ] {
+            assert!(
+                names.iter().any(|name| name == &expected),
+                "missing {expected} in {names:?}"
+            );
+        }
+        let backed_up_git = manifest
+            .managed_plugins
+            .iter()
+            .find(|plugin| plugin.package_name == "git-demo")
+            .expect("git plugin must be recorded as a managed plugin");
+        assert_eq!(backed_up_git.content_hash, single_hash);
+        assert_eq!(
+            manifest
+                .sections
+                .git_plugins
+                .as_ref()
+                .expect("git plugins section fingerprint")
+                .file_count,
+            5
+        );
+    }
+
+    #[test]
+    fn keep_local_newer_preserves_newer_git_plugin_and_still_restores_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        paths.ensure_dirs().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        let local_git_dir = paths.git_plugin_dir("git-demo");
+        git_plugin_fixture_files(&local_git_dir, "2.0.0", "export const demo = 2;");
+        seed_plugin_record(&db, &installed_plugin("git-demo", "git-demo", "git", ""));
+
+        write_file(
+            &paths.packages_dir().join("package.json"),
+            br#"{"dependencies":{"local-only":"1.0.0"}}"#,
+        );
+        write_file(&paths.packages_dir().join("bun.lock"), b"local-lock");
+
+        let manifest = PluginsBackupManifest {
+            version: 1,
+            created_at_ms: 1_000,
+            plugins_content_included: true,
+            managed_plugins: vec![
+                BackedUpManagedPlugin {
+                    id: "git-demo".into(),
+                    package_name: "git-demo".into(),
+                    display_name: "Git demo".into(),
+                    source_type: "git".into(),
+                    version: "1.0.0".into(),
+                    content_hash: "stale".into(),
+                    latest_mtime_ms: 1_000,
+                },
+                BackedUpManagedPlugin {
+                    id: "git-other".into(),
+                    package_name: "git-other".into(),
+                    display_name: "Git other".into(),
+                    source_type: "git".into(),
+                    version: "1.0.0".into(),
+                    content_hash: "anything".into(),
+                    latest_mtime_ms: 1_000,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let conflicts = inspect_plugin_restore_conflicts(&paths, &db, &manifest).unwrap();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        let git_conflict = &conflicts[0];
+        assert_eq!(git_conflict.kind, "managed_plugin");
+        assert_eq!(git_conflict.id, "git-demo");
+        assert_eq!(git_conflict.source_type, "git");
+        assert_eq!(git_conflict.local_version.as_deref(), Some("2.0.0"));
+        assert_eq!(git_conflict.backup_version.as_deref(), Some("1.0.0"));
+
+        let demo_dir_name = directory_name(&paths.git_plugin_dir("git-demo"));
+        let other_dir_name = directory_name(&paths.git_plugin_dir("git-other"));
+        let backup_package_json = r#"{"dependencies":{"git-unrelated":"1.0.0"}}"#;
+        let demo_package_entry = format!("plugins/git-plugins/{demo_dir_name}/package.json");
+        let demo_index_entry = format!("plugins/git-plugins/{demo_dir_name}/src/index.ts");
+        let other_package_entry = format!("plugins/git-plugins/{other_dir_name}/package.json");
+        let other_index_entry = format!("plugins/git-plugins/{other_dir_name}/src/index.ts");
+        let bytes = build_zip(&[
+            (
+                &demo_package_entry,
+                br#"{"name":"git-demo","version":"1.0.0"}"#,
+            ),
+            (&demo_index_entry, b"export const demo = 1;"),
+            (
+                &other_package_entry,
+                br#"{"name":"git-other","version":"1.0.0"}"#,
+            ),
+            (&other_index_entry, b"export const other = 1;"),
+            (
+                "plugins/packages/package.json",
+                backup_package_json.as_bytes(),
+            ),
+            ("plugins/packages/bun.lock", b"backup-lock"),
+        ]);
+        let plan = PluginRestorePlan {
+            pre_restore_enabled: true,
+            plugins_content_included: true,
+            manifest: Some(manifest),
+            conflicts,
+        };
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut result = RestoreResult::default();
+
+        restore_plugin_entries(
+            &mut archive,
+            &paths,
+            &plan,
+            PluginConflictPolicy::KeepLocalNewer,
+            &mut result,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(local_git_dir.join("src").join("index.ts")).unwrap(),
+            "export const demo = 2;"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                paths
+                    .git_plugin_dir("git-other")
+                    .join("src")
+                    .join("index.ts")
+            )
+            .unwrap(),
+            "export const other = 1;"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.git_plugin_dir("git-other").join("package.json")).unwrap(),
+            r#"{"name":"git-other","version":"1.0.0"}"#
+        );
+        // A conflicting Git plugin must not hold back the Bun workspace files.
+        assert_eq!(
+            fs::read_to_string(paths.packages_dir().join("package.json")).unwrap(),
+            backup_package_json
+        );
+        assert_eq!(
+            fs::read_to_string(paths.packages_dir().join("bun.lock")).unwrap(),
+            "backup-lock"
+        );
+        assert!(paths
+            .app_data_dir()
+            .join(PLUGINS_REFRESH_REQUIRED_FLAG_FILENAME)
+            .exists());
+        assert!(
+            result.plugin_warnings.is_empty(),
+            "{:?}",
+            result.plugin_warnings
+        );
+    }
+
+    #[test]
+    fn newly_installed_git_plugin_is_reported_as_managed_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        paths.ensure_dirs().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        let late_git_dir = paths.git_plugin_dir("late-git");
+        write_file(
+            &late_git_dir.join("package.json"),
+            br#"{"name":"late-git","version":"1.0.0"}"#,
+        );
+        set_file_mtime(&late_git_dir.join("package.json"), 2_000_000_000_000);
+        seed_plugin_record(&db, &installed_plugin("late-git", "late-git", "git", ""));
+
+        let manifest = PluginsBackupManifest {
+            version: 1,
+            created_at_ms: 1_000,
+            plugins_content_included: true,
+            managed_plugins: vec![BackedUpManagedPlugin {
+                id: "existing-git".into(),
+                package_name: "existing-git".into(),
+                display_name: "Existing".into(),
+                source_type: "git".into(),
+                version: "1.0.0".into(),
+                content_hash: "anything".into(),
+                latest_mtime_ms: 1_000,
+            }],
+            ..Default::default()
+        };
+
+        let conflicts = inspect_plugin_restore_conflicts(&paths, &db, &manifest).unwrap();
+        let late_conflict = conflicts
+            .iter()
+            .find(|item| item.id == "late-git")
+            .expect("newly installed git plugin must be reported");
+        assert_eq!(late_conflict.kind, "managed_plugin");
+        assert_eq!(late_conflict.source_type, "git");
+        assert!(late_conflict.backup_version.is_none());
+        assert_eq!(late_conflict.backup_modified_ms, Some(1_000));
+        assert_eq!(
+            late_conflict.target_path.as_deref(),
+            Some(late_git_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn pre_restore_backup_snapshots_git_plugin_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        paths.ensure_dirs().unwrap();
+
+        let git_dir = paths.git_plugin_dir("git-demo");
+        git_plugin_fixture_files(&git_dir, "1.2.3", "export const demo = 1;");
+        write_file(
+            &paths
+                .git_plugins_dir()
+                .join(".staging-temp")
+                .join("package.json"),
+            b"staging",
+        );
+
+        let plan = PluginRestorePlan {
+            pre_restore_enabled: true,
+            plugins_content_included: true,
+            manifest: Some(PluginsBackupManifest::default()),
+            conflicts: Vec::new(),
+        };
+        let mut archive = ZipArchive::new(Cursor::new(build_zip(&[(
+            "plugins/packages/package.json",
+            b"backup",
+        )])))
+        .unwrap();
+
+        let backup_path = create_pre_restore_plugin_backup(&mut archive, &paths, &plan).unwrap();
+        let backup_bytes = fs::read(&backup_path).unwrap();
+        let names = zip_file_names(&backup_bytes);
+        let dir_name = directory_name(&git_dir);
+
+        for expected in [
+            format!("plugins/git-plugins/{dir_name}/package.json"),
+            format!("plugins/git-plugins/{dir_name}/src/index.ts"),
+            format!("plugins/git-plugins/{dir_name}/.ai-toolbox-git.json"),
+        ] {
+            assert!(
+                names.iter().any(|name| name == &expected),
+                "missing {expected} in {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|name| name.contains(".staging-")),
+            "{names:?}"
+        );
+
+        let mut pre_restore_archive = ZipArchive::new(Cursor::new(backup_bytes)).unwrap();
+        let mut manifest_entry = pre_restore_archive
+            .by_name(PRE_RESTORE_BACKUP_MANIFEST_PATH)
+            .unwrap();
+        let mut manifest_text = String::new();
+        manifest_entry.read_to_string(&mut manifest_text).unwrap();
+        let manifest: PreRestoreBackupManifest = serde_json::from_str(&manifest_text).unwrap();
+        assert!(manifest.entries.iter().any(|entry| {
+            entry.zip_path.starts_with("plugins/git-plugins/")
+                && entry.source_path.ends_with("package.json")
+        }));
+    }
+
+    #[test]
+    fn legacy_manifest_without_git_plugins_field_still_plans_and_restores() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        paths.ensure_dirs().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+
+        let old_manifest_json = r#"{
+            "version": 1,
+            "createdAtMs": 1000,
+            "pluginsContentIncluded": true,
+            "managedPlugins": [],
+            "localPlugins": [],
+            "sections": {
+                "packages": {
+                    "contentHash": "legacy",
+                    "latestMtimeMs": 1000,
+                    "fileCount": 1,
+                    "totalBytes": 1
+                }
+            }
+        }"#;
+        let manifest: PluginsBackupManifest = serde_json::from_str(old_manifest_json).unwrap();
+        assert!(manifest.sections.git_plugins.is_none());
+        assert!(manifest.sections.packages.is_some());
+
+        let bytes = build_zip(&[
+            ("plugins/manifest.json", old_manifest_json.as_bytes()),
+            ("plugins/packages/package.json", b"{\"dependencies\":{}}"),
+        ]);
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let plan = plan_plugin_restore(&mut archive, &paths, &db, true).unwrap();
+        assert!(plan.restores_content());
+        assert!(plan.conflicts.is_empty());
+        assert!(plan
+            .manifest
+            .as_ref()
+            .unwrap()
+            .sections
+            .git_plugins
+            .is_none());
+
+        let mut result = RestoreResult::default();
+        restore_plugin_entries(
+            &mut archive,
+            &paths,
+            &plan,
+            PluginConflictPolicy::OverwriteWithBackup,
+            &mut result,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(paths.packages_dir().join("package.json")).unwrap(),
+            "{\"dependencies\":{}}"
+        );
+        assert!(
+            result.plugin_warnings.is_empty(),
+            "{:?}",
+            result.plugin_warnings
+        );
     }
 
     #[test]

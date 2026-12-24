@@ -28,9 +28,14 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 
 1. npm 包名：`@scope/pkg`、`@scope/pkg@1.2.3`、`my-plugin`
 2. GitHub 仓库：`github:owner/repo`（未锁定，更新检查与后台自动更新会读取 `HEAD/package.json` 的 `version`）或 `github:owner/repo#branch`（带 `#ref` 视为锁定版本，检查跳过，仅显式单插件更新按原 spec 重装）
-3. 本机插件目录：绝对路径或 `file://` URL。本机目录是原地引用，AI Toolbox 不复制、不删除源码。
-4. 单文件中间件：`*.middleware.js`、`*.middleware.mjs`、`*.gateway.js`、`*.gateway.mjs`，在网关进程内 `rquickjs` 沙箱运行。
-5. 单文件异步钩子：`*.hooks.js`、`*.hooks.mjs`、`*.hooks.ts`、`*.hooks.mts`，在 Bun 宿主内运行；后缀与中间件、`magpie.gateway` 绝不重叠。
+3. **Git 仓库与 Monorepo 子目录**：语法为 `#<ref>:<subdir>`，省略 ref 时写作 `#:<subdir>`。支持 `github:owner/repo#main:plugins/foo`、`owner/repo#:plugins/foo`、`gitlab:`、`bitbucket:`、`git+https://`、`git+http://`（明文传输仅限可信内网）、`git+ssh://`、`git://`，以及路径以 `.git` 结尾的自建 `http(s)://...git#ref:subdir`（自动归一化为 `git+http(s)://...`）。
+   - 凭据边界：HTTP(S) 与 `git+http(s)://` 严禁在 URL 中嵌入用户名、密码或 Token（入口直接拒绝），请使用系统 git credential helper 或 SSH key；`git+ssh://` 允许 `user@` 但拒绝密码，非交互模式下默认校验 `known_hosts`（`BatchMode=yes`）。
+   - 物化与依赖：通过系统 `git` 浅克隆后校验子目录边界与 symlink 安全（子目录内任何符号链接都会被拒绝），把子目录复制到 `<app_data>/plugins/git-plugins/<slug-hash>/`（不含 `.git`）。仅当 `package.json` 声明 `dependencies` / `optionalDependencies` 时执行 `bun install --ignore-scripts --production`（零依赖插件跳过 Bun）；不支持 `workspace:` 协议依赖。安装记录的 `sourceType` 为 `"git"`。
+   - 更新检测：安装时写入 `.ai-toolbox-git.json` 记录 `commitSha`。检查更新通过 `git ls-remote` 对比远端 commit SHA：仅 7–64 位十六进制 commit SHA 视为 pinned 跳过；分支（如 `#main:subdir`）、标签与 `#:subdir` 默认分支支持检查更新与后台自动更新。显式单插件更新即使 commit 未变也会重新拉取并刷新源码。
+   - 兼容说明：不带 `:subdir` 的旧 npm / GitHub 来源继续走原有 Bun workspace 路径，行为不变。
+4. 本机插件目录：绝对路径或 `file://` URL。本机目录是原地引用，AI Toolbox 不复制、不删除源码。
+5. 单文件中间件：`*.middleware.js`、`*.middleware.mjs`、`*.gateway.js`、`*.gateway.mjs`，在网关进程内 `rquickjs` 沙箱运行。
+6. 单文件异步钩子：`*.hooks.js`、`*.hooks.mjs`、`*.hooks.ts`、`*.hooks.mts`，在 Bun 宿主内运行；后缀与中间件、`magpie.gateway` 绝不重叠。
 
 插件包、dist 清单/tgz、市场 registry 与 Bun 归档都使用同一套下载策略：先请求官方直连地址，失败最多重试 3 次（间隔 500ms / 1.5s）；只有 HTTP 429/5xx 与 timeout / connect / request / body / decode 错误会重试，其它 4xx、非法 JSON、超大响应与完整性校验失败会立即结束该源的直连重试。直连最终失败且设置里配置了 `update_github_mirror` 时，改用镜像地址再试最多 2 次——即使直连返回的是非法 JSON，只要配置了镜像仍会按兜底尝试镜像一次。dist 响应会校验响应 host（固定官方 host 或配置镜像的 origin），dist tgz 必须通过 `sha512`，Bun 归档必须匹配编译期固定的 SHA-256；任何校验失败都不安装。日志与错误消息里的镜像 URL 会经 `redact_url_userinfo` 去掉 `user:pass@`，网络错误保留完整 source 链但不会包含可能带凭据的 URL。
 
@@ -2898,7 +2903,7 @@ aitoolbox plugin reload my-plugin-id --json
 # 或只重载全部
 aitoolbox plugin reload --json
 
-# 3.1) npm/GitHub 插件查更新或更新（本地插件请继续用 reload）
+# 3.1) npm / GitHub / Git 子目录插件查更新或更新（本地插件请继续用 reload）
 aitoolbox plugin update --check-only --json
 aitoolbox plugin update my-plugin-id --json
 aitoolbox plugin update --json

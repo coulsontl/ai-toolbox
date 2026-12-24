@@ -8,6 +8,9 @@ import type {
 } from '../../../../../services/pluginsApi.ts';
 
 import {
+  gitRepositoryFromSpec,
+  githubRepositoryFromSpec,
+  hasRegistryPackage,
   resolveInstalledPluginListing,
   resolveInstalledPluginName,
 } from '../../../../../features/coding/plugins/utils/installedPluginMarket.ts';
@@ -399,4 +402,179 @@ test('resolveInstalledPluginListing passes blank optional fields through unchang
   assert.equal(resolved.latestVersion, null);
   assert.equal(resolved.description, '');
   assert.deepEqual(resolved.marketIds, []);
+});
+
+test('hasRegistryPackage keeps npm and GitHub installs out of local, built-in and git sources', () => {
+  assert.equal(hasRegistryPackage('npm'), true);
+  assert.equal(hasRegistryPackage('github'), true);
+  assert.equal(hasRegistryPackage('git'), false);
+  assert.equal(hasRegistryPackage('local'), false);
+  assert.equal(hasRegistryPackage('builtin'), false);
+});
+
+test('githubRepositoryFromSpec maps monorepo ref and subdirectory forms', () => {
+  assert.equal(
+    githubRepositoryFromSpec('github:owner/repo'),
+    'https://github.com/owner/repo',
+  );
+  assert.equal(
+    githubRepositoryFromSpec('  github:owner/repo/  '),
+    'https://github.com/owner/repo',
+  );
+  assert.equal(
+    githubRepositoryFromSpec('github:owner/repo#main'),
+    'https://github.com/owner/repo/tree/main',
+  );
+  assert.equal(
+    githubRepositoryFromSpec('github:owner/repo#main:plugins/foo'),
+    'https://github.com/owner/repo/tree/main/plugins/foo',
+  );
+  assert.equal(
+    githubRepositoryFromSpec('github:owner/repo#:plugins/foo'),
+    'https://github.com/owner/repo/tree/HEAD/plugins/foo',
+  );
+  assert.equal(
+    githubRepositoryFromSpec('github:owner/repo#main:'),
+    'https://github.com/owner/repo/tree/main',
+  );
+  assert.equal(
+    githubRepositoryFromSpec('GitHub:owner/repo#main:plugins/foo'),
+    'https://github.com/owner/repo/tree/main/plugins/foo',
+  );
+
+  assert.equal(githubRepositoryFromSpec('gitlab:owner/repo'), null);
+  assert.equal(githubRepositoryFromSpec('github:'), null);
+  assert.equal(githubRepositoryFromSpec('github:#main:plugins/foo'), null);
+  assert.equal(githubRepositoryFromSpec(''), null);
+});
+
+test('gitRepositoryFromSpec resolves hosted definitions and browser-openable URLs', () => {
+  assert.equal(
+    gitRepositoryFromSpec('github:owner/repo#main:plugins/foo'),
+    'https://github.com/owner/repo/tree/main/plugins/foo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('gitlab:owner/repo'),
+    'https://gitlab.com/owner/repo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('gitlab:owner/repo#main'),
+    'https://gitlab.com/owner/repo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('gitlab:owner/repo#main:plugins/foo'),
+    'https://gitlab.com/owner/repo/-/tree/main/plugins/foo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('gitlab:owner/repo#:plugins/foo'),
+    'https://gitlab.com/owner/repo/-/tree/HEAD/plugins/foo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('bitbucket:owner/repo#main:plugins/foo'),
+    'https://bitbucket.org/owner/repo',
+  );
+
+  // Web-openable Git URLs drop the `git+` wrapper, fragment and `.git`.
+  assert.equal(
+    gitRepositoryFromSpec('git+https://host.example.com/group/repo.git#main:plugins/foo'),
+    'https://host.example.com/group/repo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('git+http://10.0.0.10:3101/group/repo.git#main:modelscope'),
+    'http://10.0.0.10:3101/group/repo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('https://git.example.com/owner/repo.git#main:foo'),
+    'https://git.example.com/owner/repo',
+  );
+  assert.equal(
+    gitRepositoryFromSpec('http://git.example.com/owner/repo'),
+    'http://git.example.com/owner/repo',
+  );
+
+  // SSH and bare git schemes cannot be opened in a browser.
+  assert.equal(
+    gitRepositoryFromSpec('git+ssh://git@github.com/owner/repo.git#main:plugins/foo'),
+    null,
+  );
+  assert.equal(gitRepositoryFromSpec('git://git.example.com/owner/repo.git'), null);
+  assert.equal(gitRepositoryFromSpec('git+file:///etc/passwd'), null);
+  assert.equal(gitRepositoryFromSpec('https://host.example.com/'), null);
+  assert.equal(gitRepositoryFromSpec('   '), null);
+});
+
+test('resolveInstalledPluginListing maps monorepo GitHub specs to tree URLs', () => {
+  const resolved = resolveInstalledPluginListing(
+    installedPlugin({
+      sourceType: 'github',
+      spec: 'github:owner/repo#main:plugins/foo',
+      packageName: 'magpie-plugin-foo',
+    }),
+    null,
+    options,
+  );
+
+  assert.equal(resolved.package, 'magpie-plugin-foo');
+  assert.equal(resolved.installSpec, 'github:owner/repo#main:plugins/foo');
+  assert.equal(resolved.repository, 'https://github.com/owner/repo/tree/main/plugins/foo');
+});
+
+test('resolveInstalledPluginListing keeps git install spec and repository without registry package', () => {
+  const gitHubSubdir = resolveInstalledPluginListing(
+    installedPlugin({
+      sourceType: 'git',
+      spec: 'github:owner/repo#main:plugins/foo',
+      packageName: 'magpie-monorepo-plugin',
+    }),
+    null,
+    options,
+  );
+  assert.equal(gitHubSubdir.package, '');
+  assert.equal(gitHubSubdir.installSpec, 'github:owner/repo#main:plugins/foo');
+  assert.equal(
+    gitHubSubdir.repository,
+    'https://github.com/owner/repo/tree/main/plugins/foo',
+  );
+
+  const intranetGit = resolveInstalledPluginListing(
+    installedPlugin({
+      sourceType: 'git',
+      spec: 'git+http://10.0.0.10:3101/group/repo.git#main:modelscope',
+      packageName: 'modelscope-plugin',
+    }),
+    null,
+    options,
+  );
+  assert.equal(intranetGit.package, '');
+  assert.equal(
+    intranetGit.installSpec,
+    'git+http://10.0.0.10:3101/group/repo.git#main:modelscope',
+  );
+  assert.equal(intranetGit.repository, 'http://10.0.0.10:3101/group/repo');
+
+  const sshGit = resolveInstalledPluginListing(
+    installedPlugin({
+      sourceType: 'git',
+      spec: 'git+ssh://git@github.com/owner/repo.git#main',
+      packageName: 'ssh-plugin',
+    }),
+    null,
+    options,
+  );
+  assert.equal(sshGit.package, '');
+  assert.equal(sshGit.installSpec, 'git+ssh://git@github.com/owner/repo.git#main');
+  assert.equal(sshGit.repository, null);
+
+  const blankSpec = resolveInstalledPluginListing(
+    installedPlugin({
+      sourceType: 'git',
+      spec: '   ',
+      packageName: 'blank-plugin',
+    }),
+    null,
+    options,
+  );
+  assert.equal(blankSpec.package, '');
+  assert.equal(blankSpec.installSpec, null);
+  assert.equal(blankSpec.repository, null);
 });

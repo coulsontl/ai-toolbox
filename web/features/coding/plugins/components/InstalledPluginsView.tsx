@@ -695,6 +695,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const sourceLabel = (sourceType: string) => {
     if (sourceType === 'builtin') return t('plugins.source.builtin');
     if (sourceType === 'github') return t('plugins.source.github');
+    if (sourceType === 'git') return t('plugins.source.git');
     if (sourceType === 'local') return t('plugins.source.local');
     return t('plugins.source.npm');
   };
@@ -998,6 +999,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const showSourceTag =
               plugin.sourceType === 'builtin'
               || plugin.sourceType === 'github'
+              || plugin.sourceType === 'git'
               || plugin.sourceType === 'local';
             const providerList = plugin.providers.join(
               i18n.language.startsWith('zh') ? '、' : ', ',
@@ -1129,6 +1131,20 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                             <Download size={14} aria-hidden="true" />
                           )}
                           <span>{t('plugins.installed.actions.update')}</span>
+                        </button>
+                      ) : plugin.sourceType === 'git' ? (
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          disabled={updating || updatingAll}
+                          onClick={() => void handleUpdate(plugin)}
+                        >
+                          {updating ? (
+                            <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                          ) : (
+                            <RefreshCw size={14} aria-hidden="true" />
+                          )}
+                          <span>{t('plugins.installed.actions.refreshSource')}</span>
                         </button>
                       ) : null}
                       {canManageAccounts ? (

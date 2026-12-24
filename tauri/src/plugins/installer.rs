@@ -19,6 +19,7 @@ use crate::db::SqliteDbState;
 
 use super::bun_runtime::{BunProbe, BunRuntime};
 use super::dist;
+use super::git_plugin::{self, BeforeReplaceHook};
 use super::market;
 use super::paths::PluginPaths;
 use super::store;
@@ -133,6 +134,14 @@ pub enum PluginSource {
     Git {
         spec: String,
     },
+    /// A Git repository subdirectory (`#<ref>:<subdir>` or `#:<subdir>`),
+    /// shallow-cloned and materialised into `plugins/git-plugins/`.
+    GitSubdir {
+        spec: String,
+        clone_url: String,
+        reference: Option<String>,
+        subdir: String,
+    },
     Local {
         spec: String,
         path: PathBuf,
@@ -151,6 +160,7 @@ impl PluginSource {
             Self::Npm { spec, .. }
             | Self::Github { spec, .. }
             | Self::Git { spec }
+            | Self::GitSubdir { spec, .. }
             | Self::Local { spec, .. }
             | Self::Builtin { spec, .. } => spec,
         }
@@ -160,6 +170,7 @@ impl PluginSource {
         match self {
             Self::Npm { .. } => "npm",
             Self::Github { .. } | Self::Git { .. } => "github",
+            Self::GitSubdir { .. } => "git",
             Self::Local { .. } => "local",
             Self::Builtin { .. } => "builtin",
         }
@@ -176,30 +187,43 @@ impl PluginSource {
 /// Resolve what the user typed into a source. Local paths win over npm names so
 /// `./plugin.middleware.js` is never mistaken for a package.
 pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
-    let spec = spec.trim();
-    if spec.is_empty() {
+    let raw_spec = spec.trim();
+    if raw_spec.is_empty() {
         return Err("A plugin source is required".to_string());
     }
+    let normalized_spec = normalize_source_scheme_case(raw_spec);
+    let spec = normalized_spec.as_str();
 
-    if let Some(rest) = spec.strip_prefix("builtin:") {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(spec, "builtin:") {
         let id = rest.trim();
         let def = super::builtin_plugins::find_builtin_plugin(id)
             .filter(|def| def.id == id)
-            .ok_or_else(|| format!("Unknown built-in plugin '{spec}'"))?;
+            .ok_or_else(|| {
+                format!(
+                    "Unknown built-in plugin '{}'",
+                    dist::redact_url_userinfo(spec)
+                )
+            })?;
         return Ok(PluginSource::Builtin {
             id: def.id.to_string(),
             spec: def.spec.to_string(),
         });
     }
 
-    if let Some(rest) = spec.strip_prefix("npm:") {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(spec, "npm:") {
         let after = rest.trim();
         if after.is_empty() || contains_unsafe_source_chars(after) {
-            return Err(format!("'{after}' is not an npm package name"));
+            return Err(format!(
+                "'{}' is not an npm package name",
+                dist::redact_url_userinfo(after)
+            ));
         }
         let (package_name, _version) = split_npm_spec(after);
         if !market::is_valid_package_name(package_name) {
-            return Err(format!("'{after}' is not an npm package name"));
+            return Err(format!(
+                "'{}' is not an npm package name",
+                dist::redact_url_userinfo(after)
+            ));
         }
         return Ok(PluginSource::Npm {
             spec: after.to_string(),
@@ -207,29 +231,31 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
         });
     }
 
-    if let Some(rest) = spec.strip_prefix("github:") {
-        let owner_repo = parse_git_repo_spec(rest)?;
+    if let Some(rest) = strip_ascii_prefix_ignore_case(spec, "github:") {
+        let (owner, repo, fragment) = parse_git_repo_spec(rest)?;
+        if let Some(subdir) = fragment.as_ref().and_then(|fragment| fragment.subdir.clone()) {
+            return Ok(PluginSource::GitSubdir {
+                spec: spec.to_string(),
+                clone_url: format!("https://github.com/{owner}/{repo}.git"),
+                reference: fragment.and_then(|fragment| fragment.reference),
+                subdir,
+            });
+        }
         return Ok(PluginSource::Github {
             spec: spec.to_string(),
-            owner: owner_repo.0,
-            repo: owner_repo.1,
+            owner,
+            repo,
         });
     }
-    if let Some(rest) = spec
-        .strip_prefix("gitlab:")
-        .or_else(|| spec.strip_prefix("bitbucket:"))
-    {
-        parse_git_repo_spec(rest)?;
-        return Ok(PluginSource::Git {
-            spec: spec.to_string(),
-        });
+    if let Some(rest) = strip_ascii_prefix_ignore_case(spec, "gitlab:") {
+        return parse_hosted_git_shorthand(spec, "gitlab.com", rest);
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(spec, "bitbucket:") {
+        return parse_hosted_git_shorthand(spec, "bitbucket.org", rest);
     }
 
     if spec.starts_with("git+") || spec.starts_with("git://") {
-        validate_git_url(spec)?;
-        return Ok(PluginSource::Git {
-            spec: spec.to_string(),
-        });
+        return parse_git_url_source(spec);
     }
 
     if spec.starts_with("https://") || spec.starts_with("http://") {
@@ -252,7 +278,7 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
 
     // `owner/repo[#ref]` is GitHub shorthand unless a local path with that
     // exact name exists.
-    if let Ok((owner, repo, reference)) = parse_github_shorthand(spec) {
+    if let Ok((owner, repo, fragment)) = parse_github_shorthand(spec) {
         if Path::new(spec).exists() {
             let path = resolve_local_path(spec)?;
             return Ok(PluginSource::Local {
@@ -260,7 +286,19 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
                 path,
             });
         }
-        let normalized = match reference {
+        if let Some(subdir) = fragment.as_ref().and_then(|fragment| fragment.subdir.clone()) {
+            let reference_part = fragment
+                .as_ref()
+                .and_then(|fragment| fragment.reference.clone())
+                .unwrap_or_default();
+            return Ok(PluginSource::GitSubdir {
+                spec: format!("github:{owner}/{repo}#{reference_part}:{subdir}"),
+                clone_url: format!("https://github.com/{owner}/{repo}.git"),
+                reference: fragment.and_then(|fragment| fragment.reference),
+                subdir,
+            });
+        }
+        let normalized = match fragment.and_then(|fragment| fragment.reference) {
             Some(reference) => format!("github:{owner}/{repo}#{reference}"),
             None => format!("github:{owner}/{repo}"),
         };
@@ -282,8 +320,46 @@ pub fn parse_source(spec: &str) -> Result<PluginSource, String> {
     }
 
     Err(format!(
-        "'{spec}' is not an npm package name, npm:<pkg>, github:owner/repo, owner/repo, a git URL, or a local plugin path"
+        "'{}' is not an npm package name, npm:<pkg>, github:owner/repo, owner/repo, a git URL, or a local plugin path",
+        dist::redact_url_userinfo(spec)
     ))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let value_bytes = value.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if value_bytes.len() >= prefix_bytes.len()
+        && value_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    {
+        Some(&value[prefix_bytes.len()..])
+    } else {
+        None
+    }
+}
+
+/// Normalize the scheme of a recognized source spec to lowercase while leaving
+/// the repository path, ref and subdirectory untouched. Drive-rooted local
+/// paths such as `C://...` are never mistaken for a URL scheme.
+fn normalize_source_scheme_case(spec: &str) -> String {
+    if is_drive_path(spec) {
+        return spec.to_string();
+    }
+    for prefix in ["builtin:", "npm:", "github:", "gitlab:", "bitbucket:"] {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(spec, prefix) {
+            return format!("{prefix}{rest}");
+        }
+    }
+    if let Some(index) = spec.find("://") {
+        let scheme = &spec[..index];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        {
+            return format!("{}://{}", scheme.to_ascii_lowercase(), &spec[index + 3..]);
+        }
+    }
+    spec.to_string()
 }
 
 /// Characters that must never reach a package/git spec handed to Bun: shell
@@ -304,28 +380,102 @@ fn contains_unsafe_source_chars(value: &str) -> bool {
 fn is_safe_git_ref(reference: &str) -> bool {
     !reference.is_empty()
         && reference.len() <= 256
+        && !reference.starts_with('-')
+        && !reference.starts_with('/')
+        && !reference.ends_with('/')
         && !reference.contains("..")
         && !reference.contains("@{")
         && !reference.contains(':')
+        && !reference.contains('#')
         && !reference.contains('\\')
         && !contains_unsafe_source_chars(reference)
 }
 
-/// Parse the `owner/repo[#ref]` tail shared by `github:`, `gitlab:` and
-/// `bitbucket:` specs.
-fn parse_git_repo_spec(rest: &str) -> Result<(String, String), String> {
+/// Validate a monorepo subdirectory inside a Git plugin spec: relative,
+/// `/`-separated, at most 256 bytes, no empty/`.`/`..` segments, and no
+/// whitespace, control characters, backslashes or shell metacharacters.
+pub(super) fn validate_git_subdir(subdir: &str) -> Result<(), String> {
+    if subdir.is_empty() {
+        return Err("Git subdirectory must not be empty".to_string());
+    }
+    if subdir.len() > 256 {
+        return Err("Git subdirectory is too long (at most 256 bytes)".to_string());
+    }
+    if subdir.starts_with('/') {
+        return Err("Git subdirectory must be relative (no leading '/')".to_string());
+    }
+    if subdir.contains('\\')
+        || subdir.contains(':')
+        || subdir.contains('#')
+        || subdir.contains('\0')
+    {
+        return Err("Git subdirectory contains unsafe characters".to_string());
+    }
+    if contains_unsafe_source_chars(subdir) {
+        return Err("Git subdirectory contains unsafe characters".to_string());
+    }
+    for segment in subdir.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "Git subdirectory '{subdir}' contains an invalid path segment"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RepoFragment {
+    reference: Option<String>,
+    subdir: Option<String>,
+}
+
+/// Parse the `#...` fragment shared by Git sources: either `ref`, `ref:subdir`
+/// or `:subdir` (an empty ref means the repository default branch).
+fn parse_repo_fragment(fragment: &str) -> Result<RepoFragment, String> {
+    match fragment.split_once(':') {
+        Some((reference, subdir)) => {
+            let reference = if reference.is_empty() {
+                None
+            } else {
+                if !is_safe_git_ref(reference) {
+                    return Err("Git source refs contain unsafe characters".to_string());
+                }
+                Some(reference.to_string())
+            };
+            validate_git_subdir(subdir)?;
+            Ok(RepoFragment {
+                reference,
+                subdir: Some(subdir.to_string()),
+            })
+        }
+        None => {
+            if !is_safe_git_ref(fragment) {
+                return Err("Git source refs contain unsafe characters".to_string());
+            }
+            Ok(RepoFragment {
+                reference: Some(fragment.to_string()),
+                subdir: None,
+            })
+        }
+    }
+}
+
+fn split_git_fragment(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once('#') {
+        Some((head, fragment)) => (head, Some(fragment)),
+        None => (spec, None),
+    }
+}
+
+/// Parse the `owner/repo[#ref|#ref:subdir|#:subdir]` tail shared by
+/// `github:`, `gitlab:` and `bitbucket:` specs.
+fn parse_git_repo_spec(rest: &str) -> Result<(String, String, Option<RepoFragment>), String> {
     if contains_unsafe_source_chars(rest) {
         return Err("Git sources contain unsafe characters".to_string());
     }
-    let path = match rest.split_once('#') {
-        Some((path, reference)) => {
-            if !is_safe_git_ref(reference) {
-                return Err("Git source refs contain unsafe characters".to_string());
-            }
-            path
-        }
-        None => rest,
-    };
+    let (path, fragment) = split_git_fragment(rest);
+    let parsed_fragment = fragment.map(parse_repo_fragment).transpose()?;
     let path = path.trim_end_matches('/');
     let (owner, repo) = path
         .split_once('/')
@@ -333,7 +483,26 @@ fn parse_git_repo_spec(rest: &str) -> Result<(String, String), String> {
     if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
         return Err("Git sources must be owner/repo".to_string());
     }
-    Ok((owner.to_string(), repo.to_string()))
+    Ok((owner.to_string(), repo.to_string(), parsed_fragment))
+}
+
+fn parse_hosted_git_shorthand(
+    spec: &str,
+    host: &str,
+    rest: &str,
+) -> Result<PluginSource, String> {
+    let (owner, repo, fragment) = parse_git_repo_spec(rest)?;
+    if let Some(subdir) = fragment.as_ref().and_then(|fragment| fragment.subdir.clone()) {
+        return Ok(PluginSource::GitSubdir {
+            spec: spec.to_string(),
+            clone_url: format!("https://{host}/{owner}/{repo}.git"),
+            reference: fragment.and_then(|fragment| fragment.reference),
+            subdir,
+        });
+    }
+    Ok(PluginSource::Git {
+        spec: spec.to_string(),
+    })
 }
 
 fn is_valid_git_repo_part(value: &str, require_leading_alnum: bool) -> bool {
@@ -350,28 +519,25 @@ fn is_valid_git_repo_part(value: &str, require_leading_alnum: bool) -> bool {
         .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
 }
 
-/// GitHub's `owner/repo[#ref]` shorthand. A scoped npm name (`@scope/pkg`),
-/// paths, drive-rooted values and anything with unsafe characters are not
-/// shorthand.
-fn parse_github_shorthand(spec: &str) -> Result<(String, String, Option<String>), String> {
+/// GitHub's `owner/repo[#ref|#ref:subdir|#:subdir]` shorthand. A scoped npm
+/// name (`@scope/pkg`), paths, drive-rooted values and anything with unsafe
+/// characters are not shorthand.
+fn parse_github_shorthand(
+    spec: &str,
+) -> Result<(String, String, Option<RepoFragment>), String> {
     if spec.starts_with('@')
         || spec.starts_with('.')
         || spec.starts_with('/')
         || spec.starts_with('\\')
         || is_drive_path(spec)
-        || spec.contains(':')
     {
         return Err("not a GitHub shorthand".to_string());
     }
-    let (path, reference) = match spec.split_once('#') {
-        Some((path, reference)) => {
-            if !is_safe_git_ref(reference) {
-                return Err("git ref contains unsafe characters".to_string());
-            }
-            (path, Some(reference.to_string()))
-        }
-        None => (spec, None),
-    };
+    let (path, fragment) = split_git_fragment(spec);
+    if path.contains(':') {
+        return Err("not a GitHub shorthand".to_string());
+    }
+    let parsed_fragment = fragment.map(parse_repo_fragment).transpose()?;
     if contains_unsafe_source_chars(path) {
         return Err("git shorthand contains unsafe characters".to_string());
     }
@@ -382,108 +548,230 @@ fn parse_github_shorthand(spec: &str) -> Result<(String, String, Option<String>)
     if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
         return Err("not a GitHub shorthand".to_string());
     }
-    Ok((owner.to_string(), repo.to_string(), reference))
+    Ok((owner.to_string(), repo.to_string(), parsed_fragment))
 }
 
-/// Validate a `git+https://`, `git+ssh://` or `git://` URL. Only those
-/// schemes are accepted; `git+file://` and other disguised local schemes are
-/// refused instead of being handed to Bun.
-fn validate_git_url(spec: &str) -> Result<(), String> {
+fn git_url_authority(raw_url: &str) -> &str {
+    let after_scheme = raw_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw_url);
+    after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme)
+}
+
+fn raw_git_url_path(raw_url: &str) -> Option<&str> {
+    let after_scheme = raw_url.split_once("://").map(|(_, rest)| rest)?;
+    let slash = after_scheme.find('/')?;
+    let path = &after_scheme[slash..];
+    Some(path.split(['?', '#']).next().unwrap_or(path))
+}
+
+/// Validate a Git remote URL with `url::Url` so host:port addresses parse
+/// correctly. Rejects query strings, empty hosts/paths, `.`/`..` segments and
+/// embedded credentials: HTTP(S) URLs never carry userinfo (use git's
+/// credential helper or an SSH key), SSH URLs may carry `git@` but no password.
+fn validate_git_clone_url(raw_url: &str) -> Result<url::Url, String> {
+    if raw_url.contains("file://") {
+        return Err("Git URLs must name a repository host".to_string());
+    }
+    let raw_path = raw_git_url_path(raw_url)
+        .ok_or_else(|| "Git URLs must include a repository path".to_string())?;
+    let trimmed_path = raw_path.trim_matches('/');
+    if trimmed_path.is_empty()
+        || trimmed_path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("Git URLs must include a repository path".to_string());
+    }
+    let url = url::Url::parse(raw_url).map_err(|error| {
+        format!(
+            "Invalid Git URL '{}': {error}",
+            dist::redact_url_userinfo(raw_url)
+        )
+    })?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if url
+        .host_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Err("Git URLs must include a repository host".to_string());
+    }
+    if url.query().is_some() {
+        return Err("Git URLs must not carry a query string".to_string());
+    }
+    let authority = git_url_authority(raw_url);
+    match scheme.as_str() {
+        "http" | "https" => {
+            if !url.username().is_empty() || url.password().is_some() || authority.contains('@') {
+                return Err(
+                    "Git HTTP(S) URLs must not embed credentials; configure a system git credential helper or use an SSH key instead"
+                        .to_string(),
+                );
+            }
+        }
+        "ssh" => {
+            if url.password().is_some() {
+                return Err(
+                    "SSH Git URLs must not embed a password; use an SSH key instead".to_string(),
+                );
+            }
+            if authority.contains('@') && url.username().is_empty() {
+                return Err("SSH Git URLs have an empty user name".to_string());
+            }
+        }
+        "git" => {
+            if !url.username().is_empty() || url.password().is_some() || authority.contains('@') {
+                return Err("git:// URLs must not embed credentials".to_string());
+            }
+        }
+        other => return Err(format!("Unsupported Git URL scheme '{other}'")),
+    }
+    Ok(url)
+}
+
+/// Validate and classify `git+http://`, `git+https://`, `git+ssh://` and
+/// `git://` specs, with or without a `#ref:subdir` fragment.
+fn parse_git_url_source(spec: &str) -> Result<PluginSource, String> {
     if contains_unsafe_source_chars(spec) || spec.contains('\\') {
         return Err("Git URLs contain unsafe characters".to_string());
     }
-    let rest = if let Some(rest) = spec.strip_prefix("git+https://") {
-        rest
-    } else if let Some(rest) = spec.strip_prefix("git+ssh://") {
-        rest
-    } else if let Some(rest) = spec.strip_prefix("git://") {
-        rest
+    let (repo_part, fragment) = split_git_fragment(spec);
+    let clone_url = if let Some(rest) = repo_part.strip_prefix("git+") {
+        if !(rest.starts_with("http://")
+            || rest.starts_with("https://")
+            || rest.starts_with("ssh://"))
+        {
+            return Err(
+                "Only git+https://, git+http://, git+ssh:// and git:// URLs are supported for git sources"
+                    .to_string(),
+            );
+        }
+        rest.to_string()
+    } else if repo_part.starts_with("git://") {
+        repo_part.to_string()
     } else {
         return Err(
-            "Only git+https://, git+ssh:// and git:// URLs are supported for git sources"
+            "Only git+https://, git+http://, git+ssh:// and git:// URLs are supported for git sources"
                 .to_string(),
         );
     };
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('-') || rest.contains("file://") {
-        return Err("Git URLs must name a repository host".to_string());
+    validate_git_clone_url(&clone_url)?;
+    let parsed_fragment = fragment.map(parse_repo_fragment).transpose()?;
+    if let Some(parsed_fragment) = parsed_fragment {
+        if let Some(subdir) = parsed_fragment.subdir {
+            return Ok(PluginSource::GitSubdir {
+                spec: spec.to_string(),
+                clone_url,
+                reference: parsed_fragment.reference,
+                subdir,
+            });
+        }
     }
-    // The authority (up to the first path separator or scp-style colon) must
-    // be non-empty, and the path after it must be non-empty too.
-    let authority_end = rest
-        .find(['/', ':'])
-        .ok_or_else(|| "Git URLs must include a repository path".to_string())?;
-    let authority = &rest[..authority_end];
-    let path = &rest[authority_end + 1..];
-    if authority.is_empty() || path.is_empty() {
-        return Err("Git URLs must include a repository host and path".to_string());
+    Ok(PluginSource::Git {
+        spec: spec.to_string(),
+    })
+}
+
+fn parse_github_url_path(path: &str) -> Result<(String, String), String> {
+    let (owner, repo) = path
+        .split_once('/')
+        .ok_or_else(|| "GitHub URLs must name an owner and repository".to_string())?;
+    if repo.contains('/') {
+        return Err("GitHub URLs must name an owner and repository".to_string());
     }
-    Ok(())
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
+        return Err("GitHub URLs must name an owner and repository".to_string());
+    }
+    Ok((owner.to_string(), repo.to_string()))
 }
 
 /// Accept hosted repository pages: GitHub URLs are normalized to
-/// `github:owner/repo[#ref]`; GitLab and Bitbucket URLs are validated and
-/// passed to Bun unchanged.
+/// `github:owner/repo[#ref[:subdir]]`; GitLab and Bitbucket URLs keep their
+/// form (and support `#ref:subdir`); any other host is accepted only for bare
+/// HTTP(S) URLs whose path ends in `.git`, normalized to `git+http(s)://...`.
 fn parse_hosted_git_url(spec: &str) -> Result<PluginSource, String> {
     if contains_unsafe_source_chars(spec) || spec.contains('\\') {
         return Err("Git URLs contain unsafe characters".to_string());
     }
-    let after_scheme = spec
-        .strip_prefix("https://")
-        .or_else(|| spec.strip_prefix("http://"))
-        .ok_or_else(|| "Unsupported URL scheme".to_string())?;
-    let (authority, rest) = after_scheme
-        .split_once('/')
-        .ok_or_else(|| "Git URLs must name a repository owner and repo".to_string())?;
-    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
-        return Err("Git URLs must not carry credentials or ports".to_string());
-    }
-    let host = authority.to_ascii_lowercase();
+    let (repo_part, fragment) = split_git_fragment(spec);
+    let parsed_url = validate_git_clone_url(repo_part)?;
+    let parsed_fragment = fragment.map(parse_repo_fragment).transpose()?;
+    let reference = parsed_fragment
+        .as_ref()
+        .and_then(|fragment| fragment.reference.clone());
+    let subdir = parsed_fragment
+        .as_ref()
+        .and_then(|fragment| fragment.subdir.clone());
+    let host = parsed_url
+        .host_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
-    let (path, reference) = match rest.split_once('#') {
-        Some((path, reference)) => {
-            if !is_safe_git_ref(reference) {
-                return Err("Git URL refs contain unsafe characters".to_string());
+    if matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org")
+        && parsed_url.port().is_some()
+    {
+        return Err("Hosted Git URLs must not include a port".to_string());
+    }
+    let raw_path = raw_git_url_path(repo_part)
+        .unwrap_or_default()
+        .trim_matches('/');
+    let clone_without_fragment = repo_part.trim_end_matches('/').to_string();
+    match host.as_str() {
+        "github.com" => {
+            let (owner, repo) = parse_github_url_path(raw_path)?;
+            if let Some(subdir) = subdir {
+                let reference_part = reference.clone().unwrap_or_default();
+                return Ok(PluginSource::GitSubdir {
+                    spec: format!("github:{owner}/{repo}#{reference_part}:{subdir}"),
+                    clone_url: format!("https://github.com/{owner}/{repo}.git"),
+                    reference,
+                    subdir,
+                });
             }
-            (path, Some(reference))
+            let normalized = match reference {
+                Some(reference) => format!("github:{owner}/{repo}#{reference}"),
+                None => format!("github:{owner}/{repo}"),
+            };
+            Ok(PluginSource::Github {
+                spec: normalized,
+                owner,
+                repo,
+            })
         }
-        None => (rest, None),
-    };
-    if path.contains('?') {
-        return Err("Git URLs must not carry a query string".to_string());
-    }
-    let path = path.trim_end_matches('/');
-    if path.is_empty() || path.split('/').any(|part| part.is_empty() || part == "..") {
-        return Err("Git URLs must include a repository path".to_string());
-    }
-    if host == "github.com" {
-        let (owner, repo) = path
-            .split_once('/')
-            .ok_or_else(|| "GitHub URLs must name an owner and repository".to_string())?;
-        if repo.contains('/') {
-            return Err("GitHub URLs must name an owner and repository".to_string());
+        "gitlab.com" | "bitbucket.org" => {
+            if let Some(subdir) = subdir {
+                return Ok(PluginSource::GitSubdir {
+                    spec: spec.to_string(),
+                    clone_url: clone_without_fragment,
+                    reference,
+                    subdir,
+                });
+            }
+            Ok(PluginSource::Git {
+                spec: spec.to_string(),
+            })
         }
-        let repo = repo.strip_suffix(".git").unwrap_or(repo);
-        if !is_valid_git_repo_part(owner, true) || !is_valid_git_repo_part(repo, false) {
-            return Err("GitHub URLs must name an owner and repository".to_string());
+        _ => {
+            if !raw_path.ends_with(".git") {
+                return Err(format!(
+                    "Unsupported git host '{host}'; use github.com, gitlab.com, bitbucket.org, a repository URL ending in .git, or add a git+https:// / git+http:// prefix"
+                ));
+            }
+            let normalized = match fragment {
+                Some(fragment) => format!("git+{clone_without_fragment}#{fragment}"),
+                None => format!("git+{clone_without_fragment}"),
+            };
+            parse_git_url_source(&normalized)
         }
-        let normalized = match reference {
-            Some(reference) => format!("github:{owner}/{repo}#{reference}"),
-            None => format!("github:{owner}/{repo}"),
-        };
-        return Ok(PluginSource::Github {
-            spec: normalized,
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-        });
     }
-    if host == "gitlab.com" || host == "bitbucket.org" {
-        return Ok(PluginSource::Git {
-            spec: spec.to_string(),
-        });
-    }
-    Err(format!(
-        "Unsupported git host '{host}'; use github.com, gitlab.com, bitbucket.org or a git+https:// / git+ssh:// URL"
-    ))
 }
 
 fn looks_like_local_path(spec: &str) -> bool {
@@ -3043,6 +3331,25 @@ async fn run_bun_command_in_workspace(
     Ok(())
 }
 
+/// Install the production dependencies of one materialised Git plugin
+/// subdirectory with Bun, reusing the safe Bun execution wrapper above
+/// (`--ignore-scripts`, no inherited `BUN_OPTIONS` / `NODE_OPTIONS`). Callers
+/// only reach this when the package actually declares dependencies.
+pub(super) async fn install_plugin_dependencies_in_dir(
+    runtime: &BunRuntime,
+    directory: &Path,
+) -> Result<(), String> {
+    let bun = runtime.ensure().await?;
+    run_bun_command_in_workspace(
+        directory,
+        &bun.path,
+        &["install", "--ignore-scripts", "--production"],
+        "bun install --ignore-scripts --production",
+        BUN_ADD_TIMEOUT,
+    )
+    .await
+}
+
 /// Run `bun add --ignore-scripts <spec>` in the plugin workspace.
 async fn run_bun_add(runtime: &BunRuntime, paths: &PluginPaths, spec: &str) -> Result<(), String> {
     let summary = format!("bun add {spec}");
@@ -3441,6 +3748,8 @@ pub fn plugin_target_path(paths: &PluginPaths, record: &InstalledPluginRecord) -
         super::builtin_plugins::builtin_plugin_dir_for_record(paths, record)
     } else if record.source_type == "local" {
         PathBuf::from(&record.local_path)
+    } else if record.source_type == "git" {
+        paths.git_plugin_dir(&record.package_name)
     } else {
         paths
             .packages_dir()
@@ -3497,7 +3806,7 @@ fn record_from_inspection(
 
 /// Why an installed package cannot be used, naming the capabilities it does
 /// declare instead of the generic "not a plugin" message.
-fn unknown_plugin_error(label: &str, inspection: &PackageInspection) -> String {
+pub(super) fn unknown_plugin_error(label: &str, inspection: &PackageInspection) -> String {
     let unsupported = &inspection.contributions.unsupported_features;
     if unsupported.is_empty() {
         format!(
@@ -3748,6 +4057,23 @@ pub async fn install_plugin(
     spec: &str,
     market_id: Option<String>,
 ) -> Result<InstalledPluginRecord, String> {
+    install_plugin_with_options(db, paths, runtime, client, spec, market_id, None, None).await
+}
+
+/// Same as [`install_plugin`], with an optional hook to release Windows file
+/// handles right before an existing Git plugin directory is replaced, and an
+/// optional application proxy URL for Git commands.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_plugin_with_options(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    runtime: &BunRuntime,
+    client: Option<&reqwest::Client>,
+    spec: &str,
+    market_id: Option<String>,
+    before_replace: Option<BeforeReplaceHook>,
+    proxy_url: Option<&str>,
+) -> Result<InstalledPluginRecord, String> {
     let source = match parse_source(spec) {
         Ok(source) => source,
         Err(parse_error) => match resolve_community_short_name(db, paths, spec)? {
@@ -3757,6 +4083,28 @@ pub async fn install_plugin(
     };
     let market_id = market_id.filter(|value| !value.trim().is_empty());
     let mirror = dist::configured_github_mirror(db);
+
+    if let PluginSource::GitSubdir {
+        clone_url,
+        reference,
+        subdir,
+        ..
+    } = &source
+    {
+        return install_git_subdir_plugin(
+            db,
+            paths,
+            runtime,
+            &source,
+            clone_url.as_str(),
+            reference.as_deref(),
+            subdir.as_str(),
+            market_id,
+            before_replace,
+            proxy_url,
+        )
+        .await;
+    }
 
     let (id, inspection, source_type, local_path) = match &source {
         PluginSource::Local { path, .. } => {
@@ -3792,12 +4140,19 @@ pub async fn install_plugin(
             // passed inspection: `bun add` can report success while leaving
             // nothing (platform mismatch) or a package this version rejects,
             // and either way its dependency/lock residue must be rolled back.
+            let bun_spec = source.spec();
             let snapshot = WorkspaceDepsSnapshot::capture(&paths.packages_dir());
-            install_package_with_bun_with_mirror(runtime, paths, client, spec, mirror.as_deref())
-                .await?;
+            install_package_with_bun_with_mirror(
+                runtime,
+                paths,
+                client,
+                bun_spec,
+                mirror.as_deref(),
+            )
+            .await?;
             let package_name = match &source {
                 PluginSource::Npm { package_name, .. } => Ok(package_name.clone()),
-                _ => installed_package_name_for_spec(&paths.packages_dir(), spec),
+                _ => installed_package_name_for_spec(&paths.packages_dir(), bun_spec),
             };
             let (package_name, inspection) =
                 finalize_workspace_package_install(paths, &snapshot, package_name)?;
@@ -3808,9 +4163,11 @@ pub async fn install_plugin(
                 String::new(),
             )
         }
+        PluginSource::GitSubdir { .. } => unreachable!("Git subdirectory sources are handled above"),
     };
 
-    finalize_installed_plugin(
+    let previous = store::get_installed_plugin(db, &id)?;
+    let record = finalize_installed_plugin(
         db,
         paths,
         id,
@@ -3819,7 +4176,154 @@ pub async fn install_plugin(
         market_id,
         local_path,
         inspection,
-    )
+    )?;
+    if let Some(previous) = previous {
+        if previous.source_type != record.source_type {
+            if previous.source_type == "git" {
+                if let Some(hook) = before_replace.as_ref() {
+                    hook(Some(previous.id.clone())).await;
+                }
+            }
+            if let Err(error) =
+                cleanup_previous_source_after_switch(paths, runtime, &previous, &record.source_type)
+                    .await
+            {
+                log::warn!(
+                    "Failed to clean up the previous source of plugin '{}': {error}",
+                    record.id
+                );
+            }
+        }
+    }
+    Ok(record)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_git_subdir_plugin(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    runtime: &BunRuntime,
+    source: &PluginSource,
+    clone_url: &str,
+    reference: Option<&str>,
+    subdir: &str,
+    market_id: Option<String>,
+    before_replace: Option<BeforeReplaceHook>,
+    proxy_url: Option<&str>,
+) -> Result<InstalledPluginRecord, String> {
+    let options = git_plugin::GitCloneOptions {
+        clone_url,
+        reference,
+        subdir,
+        spec: source.spec(),
+        proxy_url,
+    };
+    let staged = git_plugin::stage_git_plugin(paths, runtime, &options).await?;
+    let package_name = staged.inspection.package_name.trim().to_string();
+    if package_name.is_empty() {
+        let _ = fs::remove_dir_all(&staged.staging_dir);
+        return Err("The Git plugin package.json has no package name".to_string());
+    }
+    let previous = match store::get_installed_plugin(db, &package_name) {
+        Ok(previous) => previous,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staged.staging_dir);
+            return Err(error);
+        }
+    };
+    let target_dir = paths.git_plugin_dir(&package_name);
+    let commit_result = if previous.is_some() && !target_dir.exists() {
+        // Switching from another source type to Git: the stale workspace or
+        // local files still need their handles released even though there is
+        // no Git target directory to rename aside yet.
+        if let Some(hook) = before_replace.as_ref() {
+            hook(Some(package_name.clone())).await;
+        }
+        git_plugin::commit_staged_git_plugin_dir(
+            paths,
+            &package_name,
+            &staged.staging_dir,
+            || async {},
+        )
+        .await
+    } else {
+        let hook = before_replace.clone();
+        let hook_package_name = package_name.clone();
+        git_plugin::commit_staged_git_plugin_dir(
+            paths,
+            &package_name,
+            &staged.staging_dir,
+            move || async move {
+                if let Some(hook) = hook {
+                    hook(Some(hook_package_name)).await;
+                }
+            },
+        )
+        .await
+    };
+    if let Err(error) = commit_result {
+        let _ = fs::remove_dir_all(&staged.staging_dir);
+        return Err(error);
+    }
+    let record = finalize_installed_plugin(
+        db,
+        paths,
+        package_name,
+        source.spec().to_string(),
+        source.source_type(),
+        market_id,
+        String::new(),
+        staged.inspection,
+    )?;
+    if let Some(previous) = previous {
+        if previous.source_type != record.source_type {
+            if let Err(error) =
+                cleanup_previous_source_after_switch(paths, runtime, &previous, &record.source_type)
+                    .await
+            {
+                log::warn!(
+                    "Failed to clean up the previous source of plugin '{}': {error}",
+                    record.id
+                );
+            }
+        }
+    }
+    Ok(record)
+}
+
+/// Remove the previous source's files after one plugin moved between source
+/// types: a former Bun workspace package is dropped from `packages/`, and a
+/// former Git subdirectory plugin's materialised directory is deleted.
+async fn cleanup_previous_source_after_switch(
+    paths: &PluginPaths,
+    runtime: &BunRuntime,
+    previous: &InstalledPluginRecord,
+    new_source_type: &str,
+) -> Result<(), String> {
+    if previous.source_type == new_source_type {
+        return Ok(());
+    }
+    if previous.source_type == "git" {
+        let directory = paths.git_plugin_dir(&previous.package_name);
+        let root = paths.git_plugins_dir();
+        if directory != root && directory.starts_with(&root) && directory.is_dir() {
+            remove_directory_with_retry(&directory)?;
+        }
+        return Ok(());
+    }
+    // npm and GitHub plugins share the Bun workspace package. Switching between
+    // them already replaced that package in place, so running the workspace
+    // uninstall cleanup here would delete the newly installed plugin.
+    if matches!(new_source_type, "npm" | "github") {
+        return Ok(());
+    }
+    if matches!(previous.source_type.as_str(), "npm" | "github")
+        && !previous.package_name.trim().is_empty()
+    {
+        let probe = runtime.probe().await;
+        cleanup_uninstalled_plugin_package(paths, previous, probe.as_ref()).await?;
+    }
+    Ok(())
 }
 
 /// Install a package whose version is known to come from the official dist
@@ -4239,7 +4743,7 @@ async fn drop_workspace_dependencies(
 /// Remove a plugin's files after its record has been deleted.
 ///
 /// Local records are referenced in place and only unlinked; built-in plugins
-/// only drop their materialised directory (the app binary keeps the source);
+/// and Git subdirectory plugins only drop their owned materialised directory;
 /// npm/GitHub packages are removed from the Bun workspace. Uninstalling never
 /// downloads Bun: only an already-probed runtime is used.
 pub async fn uninstall_plugin(
@@ -4253,6 +4757,14 @@ pub async fn uninstall_plugin(
         let root = paths.builtin_plugins_dir();
         if dir != root && dir.starts_with(&root) && dir.is_dir() {
             remove_directory_with_retry(&dir)?;
+        }
+        return Ok(());
+    }
+    if record.source_type == "git" {
+        let directory = paths.git_plugin_dir(&record.package_name);
+        let root = paths.git_plugins_dir();
+        if directory != root && directory.starts_with(&root) && directory.is_dir() {
+            remove_directory_with_retry(&directory)?;
         }
         return Ok(());
     }
@@ -4346,6 +4858,7 @@ async fn cleanup_uninstalled_plugin_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::git_plugin::test_support::GitRepoFixture;
 
     fn write_package(dir: &Path, package_json: &str) {
         fs::create_dir_all(dir).unwrap();
@@ -5465,6 +5978,417 @@ mod tests {
         }
         assert!(parse_source("github:owner/..").is_err());
         assert!(parse_source("https://github.com/owner/../x").is_err());
+    }
+
+    #[test]
+    fn parse_source_extracts_git_subdirectory_specs() {
+        let github_ref = parse_source("github:owner/repo#main:packages/demo").unwrap();
+        assert_eq!(
+            github_ref,
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#main:packages/demo".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "packages/demo".to_string(),
+            }
+        );
+        assert_eq!(github_ref.source_type(), "git");
+        assert_eq!(github_ref.spec(), "github:owner/repo#main:packages/demo");
+
+        assert_eq!(
+            parse_source("github:owner/repo#:packages/demo").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#:packages/demo".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: None,
+                subdir: "packages/demo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("gitlab:group/repo#v1.0.0:plugins/a").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "gitlab:group/repo#v1.0.0:plugins/a".to_string(),
+                clone_url: "https://gitlab.com/group/repo.git".to_string(),
+                reference: Some("v1.0.0".to_string()),
+                subdir: "plugins/a".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("bitbucket:owner/repo#dev:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "bitbucket:owner/repo#dev:sub".to_string(),
+                clone_url: "https://bitbucket.org/owner/repo.git".to_string(),
+                reference: Some("dev".to_string()),
+                subdir: "sub".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("owner/repo#main:packages/demo").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#main:packages/demo".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "packages/demo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("owner/repo#:packages/demo").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#:packages/demo".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: None,
+                subdir: "packages/demo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://github.com/owner/repo#main:packages/demo").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#main:packages/demo".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "packages/demo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://gitlab.com/group/subgroup/repo.git#dev:plugins/a").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "https://gitlab.com/group/subgroup/repo.git#dev:plugins/a".to_string(),
+                clone_url: "https://gitlab.com/group/subgroup/repo.git".to_string(),
+                reference: Some("dev".to_string()),
+                subdir: "plugins/a".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://bitbucket.org/owner/repo#:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "https://bitbucket.org/owner/repo#:sub".to_string(),
+                clone_url: "https://bitbucket.org/owner/repo".to_string(),
+                reference: None,
+                subdir: "sub".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("git+https://git.example.com/owner/repo.git#main:plugins/a").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+https://git.example.com/owner/repo.git#main:plugins/a".to_string(),
+                clone_url: "https://git.example.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "plugins/a".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("git+http://git.example.com:8080/owner/repo.git#:plugins/a").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+http://git.example.com:8080/owner/repo.git#:plugins/a".to_string(),
+                clone_url: "http://git.example.com:8080/owner/repo.git".to_string(),
+                reference: None,
+                subdir: "plugins/a".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("git+ssh://git@git.example.com/owner/repo.git#main:plugins/a").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+ssh://git@git.example.com/owner/repo.git#main:plugins/a".to_string(),
+                clone_url: "ssh://git@git.example.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "plugins/a".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("https://git.example.com/owner/repo.git#main:plugins/a").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+https://git.example.com/owner/repo.git#main:plugins/a".to_string(),
+                clone_url: "https://git.example.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "plugins/a".to_string(),
+            }
+        );
+
+        // Specs without a subdirectory keep their original source types.
+        assert_eq!(
+            parse_source("github:owner/repo#main").unwrap().source_type(),
+            "github"
+        );
+        assert_eq!(
+            parse_source("git+http://git.example.com:8080/owner/repo.git")
+                .unwrap()
+                .source_type(),
+            "github"
+        );
+    }
+
+    #[test]
+    fn parse_source_matches_schemes_case_insensitively_and_redacts_failures() {
+        assert_eq!(
+            parse_source("GITHUB:owner/repo#main:packages/demo").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#main:packages/demo".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "packages/demo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("HTTPS://github.com/owner/repo#main:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "github:owner/repo#main:sub".to_string(),
+                clone_url: "https://github.com/owner/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "sub".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("GIT+HTTP://10.0.0.10:3101/admin/repo.git#main:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+http://10.0.0.10:3101/admin/repo.git#main:sub".to_string(),
+                clone_url: "http://10.0.0.10:3101/admin/repo.git".to_string(),
+                reference: Some("main".to_string()),
+                subdir: "sub".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("GIT+SSH://git@github.com/owner/repo.git#:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+ssh://git@github.com/owner/repo.git#:sub".to_string(),
+                clone_url: "ssh://git@github.com/owner/repo.git".to_string(),
+                reference: None,
+                subdir: "sub".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("GITLAB:owner/repo#dev:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "gitlab:owner/repo#dev:sub".to_string(),
+                clone_url: "https://gitlab.com/owner/repo.git".to_string(),
+                reference: Some("dev".to_string()),
+                subdir: "sub".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("BITBUCKET:owner/repo").unwrap(),
+            PluginSource::Git {
+                spec: "bitbucket:owner/repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("GIT://github.com/owner/repo").unwrap(),
+            PluginSource::Git {
+                spec: "git://github.com/owner/repo".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("NPM:plain-package").unwrap(),
+            PluginSource::Npm {
+                spec: "plain-package".to_string(),
+                package_name: "plain-package".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("BUILTIN:search-x").unwrap(),
+            PluginSource::Builtin {
+                id: "search-x".to_string(),
+                spec: "builtin:search-x".to_string(),
+            }
+        );
+
+        for invalid in [
+            "ftp://alice:secret@host/repo",
+            "FTP://alice:secret@host/repo",
+            "HTTPS://alice:secret@github.com/owner/repo",
+            "GIT+HTTPS://alice:secret@github.com/owner/repo.git#main:sub",
+            "NPM:https://alice:secret@host/repo",
+        ] {
+            let error = parse_source(invalid).unwrap_err();
+            for secret in ["alice", "secret"] {
+                assert!(
+                    !error.contains(secret),
+                    "{invalid} leaked {secret}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_source_rejects_unsafe_git_subdirectories_refs_and_credentials() {
+        for invalid in [
+            "github:owner/repo#main:",
+            "github:owner/repo#main:/absolute",
+            "github:owner/repo#main:../escape",
+            "github:owner/repo#main:a/../b",
+            "github:owner/repo#main:a/./b",
+            "github:owner/repo#main:a//b",
+            "github:owner/repo#main:.",
+            "github:owner/repo#main:..",
+            "github:owner/repo#main:a\\b",
+            "github:owner/repo#main:a:b",
+            "github:owner/repo#main:a#b",
+            "github:owner/repo#main:a b",
+            "github:owner/repo#main:a;rm",
+            "github:owner/repo#main..bad:sub",
+            "github:owner/repo#@{:sub",
+            "github:owner/repo#main;rm:sub",
+            "github:owner/repo#a b:sub",
+            "github:owner/repo#-evil:subdir",
+            "github:owner/repo#--upload-pack=cmd:subdir",
+            "github:owner/repo#/main:subdir",
+            "github:owner/repo#main/:subdir",
+            "git+https://user@github.com/owner/repo.git#:sub",
+            "git+https://user:pass@github.com/owner/repo.git#main:sub",
+            "git+http://token@git.example.com/owner/repo.git#:sub",
+            "git+http://user:pass@git.example.com:8080/owner/repo.git#:sub",
+            "https://user@github.com/owner/repo#:sub",
+            "https://@github.com/owner/repo#sub",
+            "git+ssh://git:secret@github.com/owner/repo.git#main:sub",
+            "git+ssh://:secret@github.com/owner/repo.git#:sub",
+            "git://user@github.com/owner/repo#:sub",
+            "git+https://git.example.com/owner/repo.git?x=1#:sub",
+            "https://github.com/owner/repo?x=1#:sub",
+            "https://git.example.com/owner/repo#main:sub",
+            "git+file:///etc/passwd#:sub",
+            "git+ftp://git.example.com/repo.git#:sub",
+        ] {
+            assert!(parse_source(invalid).is_err(), "{invalid} must be refused");
+        }
+        let too_long = format!(
+            "github:owner/repo#main:{}",
+            std::iter::repeat("a/").take(129).collect::<String>() + "a"
+        );
+        assert!(parse_source(&too_long).is_err());
+
+        let error = parse_source("https://git.example.com/owner/repo#main:sub").unwrap_err();
+        assert!(error.contains(".git"), "{error}");
+        assert!(error.contains("git+https://"), "{error}");
+        let error = parse_source("git+https://user:pass@github.com/owner/repo.git#:sub")
+            .unwrap_err();
+        assert!(error.contains("must not embed credentials"), "{error}");
+        assert!(!error.contains("pass"), "{error}");
+
+        for hosted_port in [
+            "https://github.com:8443/owner/repo#main:sub",
+            "HTTPS://gitlab.com:8443/group/repo.git#main:sub",
+            "https://bitbucket.org:8443/owner/repo#main:sub",
+        ] {
+            let error = parse_source(hosted_port).unwrap_err();
+            assert!(error.contains("must not include a port"), "{hosted_port}: {error}");
+        }
+        assert_eq!(
+            parse_source("https://git.example.com:8443/owner/repo.git#:sub").unwrap(),
+            PluginSource::GitSubdir {
+                spec: "git+https://git.example.com:8443/owner/repo.git#:sub".to_string(),
+                clone_url: "https://git.example.com:8443/owner/repo.git".to_string(),
+                reference: None,
+                subdir: "sub".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn git_subdirectory_plugin_installs_without_bun_and_uninstalls_cleanly() {
+        let fixture = GitRepoFixture::new();
+        fixture.write_file(
+            "packages/demo/package.json",
+            r#"{"name":"git-demo","version":"2.3.4","main":"index.js","magpie":{"page":{"file":"index.html"}}}"#,
+        );
+        fixture.write_file("packages/demo/index.js", "export default {};\n");
+        fixture.write_file("packages/demo/index.html", "<html>demo</html>");
+        fixture.write_file("packages/demo/nested/extra.txt", "extra\n");
+        fixture.write_file("README.md", "root readme must not be copied\n");
+        let commit_sha = fixture.commit_and_push("initial package");
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path().join("appdata"));
+        let runtime = BunRuntime::new(db.clone(), paths.clone());
+        let spec = fixture.spec(None, "packages/demo");
+
+        let record = install_plugin(&db, &paths, &runtime, None, &spec, None)
+            .await
+            .unwrap();
+        assert_eq!(record.id, "git-demo");
+        assert_eq!(record.package_name, "git-demo");
+        assert_eq!(record.source_type, "git");
+        assert_eq!(record.spec, spec);
+        assert_eq!(record.version, "2.3.4");
+        assert_eq!(record.last_error, None);
+        assert_eq!(
+            store::get_installed_plugin(&db, "git-demo")
+                .unwrap()
+                .unwrap()
+                .spec,
+            spec
+        );
+
+        let target = plugin_target_path(&paths, &record);
+        assert_eq!(target, paths.git_plugin_dir("git-demo"));
+        assert!(target.is_dir());
+        assert!(target.join("package.json").is_file());
+        assert!(target.join("index.html").is_file());
+        assert!(target.join("nested").join("extra.txt").is_file());
+        assert!(!target.join(".git").exists());
+        assert!(!target.join("README.md").exists());
+        assert!(
+            !paths.packages_dir().exists(),
+            "a zero-dependency Git plugin must not invoke Bun"
+        );
+        let meta = git_plugin::read_git_plugin_meta(&target).unwrap();
+        assert_eq!(meta.commit_sha, commit_sha);
+        assert_eq!(meta.spec, spec);
+        assert_eq!(meta.subdir, "packages/demo");
+        let entries: Vec<_> = fs::read_dir(paths.git_plugins_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![target.file_name().unwrap().to_os_string()],
+            "no staging or backup directories may be left behind"
+        );
+
+        // Reinstalling replaces the directory atomically and passes the known
+        // installed package name to the before-replace hook.
+        let hook_calls =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let hook_calls_for_hook = hook_calls.clone();
+        let hook: git_plugin::BeforeReplaceHook =
+            std::sync::Arc::new(move |plugin_id: Option<String>| {
+                let calls = hook_calls_for_hook.clone();
+                Box::pin(async move {
+                    calls.lock().unwrap().push(plugin_id);
+                })
+            });
+        let reinstalled = install_plugin_with_options(
+            &db,
+            &paths,
+            &runtime,
+            None,
+            &spec,
+            None,
+            Some(hook),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reinstalled.id, "git-demo");
+        assert_eq!(
+            *hook_calls.lock().unwrap(),
+            vec![Some("git-demo".to_string())]
+        );
+        assert_eq!(
+            fs::read_dir(paths.git_plugins_dir()).unwrap().count(),
+            1,
+            "the replaced directory must be removed after a successful swap"
+        );
+
+        let uninstall = prepare_plugin_uninstall(&db, "git-demo").unwrap();
+        uninstall_plugin(&paths, &runtime, uninstall)
+            .await
+            .unwrap();
+        assert!(!target.exists());
+        assert!(paths.git_plugins_dir().is_dir());
+        assert!(!paths.packages_dir().exists());
+        assert!(store::get_installed_plugin(&db, "git-demo")
+            .unwrap()
+            .is_none());
     }
 
 

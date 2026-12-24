@@ -5,9 +5,12 @@ import { useTranslation } from 'react-i18next';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { installPlugin, type InstalledPluginRecord } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
+import {
+  detectPluginInstallSourceType,
+  normalizePluginInstallSpec,
+  type PluginInstallSourceType,
+} from '../utils/pluginInstallSpec';
 import styles from './PluginModals.module.less';
-
-type InstallSourceType = 'npm' | 'github' | 'local';
 
 interface PluginInstallModalProps {
   open: boolean;
@@ -24,20 +27,20 @@ const PluginInstallModal: React.FC<PluginInstallModalProps> = ({
   onInstalled,
 }) => {
   const { t } = useTranslation();
-  const [sourceType, setSourceType] = React.useState<InstallSourceType>('npm');
+  const [sourceType, setSourceType] = React.useState<PluginInstallSourceType>('npm');
   const [spec, setSpec] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!open) return;
-    setSourceType('npm');
+    setSourceType(detectPluginInstallSourceType(initialSpec));
     setSpec(initialSpec);
     setBusy(false);
     setError(null);
   }, [initialSpec, open]);
 
-  const sourceLabels: Record<InstallSourceType, string> = {
+  const sourceLabels: Record<PluginInstallSourceType, string> = {
     npm: t('plugins.installModal.sourceNpm'),
     github: t('plugins.installModal.sourceGithub'),
     local: t('plugins.installModal.sourceLocal'),
@@ -49,13 +52,7 @@ const PluginInstallModal: React.FC<PluginInstallModalProps> = ({
       ? t('plugins.installModal.githubPlaceholder')
       : t('plugins.installModal.localPlaceholder');
 
-  const normalizeSpec = (): string => {
-    const value = spec.trim();
-    if (sourceType === 'github' && value && !value.startsWith('github:')) {
-      return `github:${value}`;
-    }
-    return value;
-  };
+  const normalizeSpec = (): string => normalizePluginInstallSpec(sourceType, spec);
 
   const choosePath = async (directory: boolean) => {
     const selected = await openDialog({
@@ -111,7 +108,7 @@ const PluginInstallModal: React.FC<PluginInstallModalProps> = ({
             </span>
             <div className={styles.formControl}>
               <div className={styles.segmented}>
-                {(['npm', 'github', 'local'] as InstallSourceType[]).map((type) => (
+                {(['npm', 'github', 'local'] as PluginInstallSourceType[]).map((type) => (
                   <button
                     key={type}
                     type="button"

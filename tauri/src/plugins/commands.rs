@@ -20,6 +20,7 @@ use super::extension_process::{self, ExtensionProcessPrepareRequest, PreparedPro
 use super::extension_tray;
 use super::extension_webview::{self, ExtensionWebviewBounds};
 use super::gateway_bridge;
+use super::git_plugin::BeforeReplaceHook;
 use super::installer;
 use super::market;
 use super::middleware_rt::stats::MiddlewareStateView;
@@ -160,6 +161,34 @@ fn installed_by_package(
 
 pub(crate) async fn reload_runtimes(manager: &PluginManagerState) {
     reload_runtimes_inner(manager, None, true).await;
+}
+
+/// Stop runtimes that may hold a plugin's files open on Windows before its
+/// installed directory is replaced. When `plugin_id` is unknown (for example a
+/// reinstall that switches source types before the package name is read), every
+/// runtime is stopped so no stale handle blocks the replacement.
+pub(super) async fn stop_runtimes_before_plugin_replace(
+    manager: &PluginManagerState,
+    app: Option<&AppHandle>,
+    plugin_id: Option<&str>,
+) {
+    match plugin_id {
+        Some(id) => {
+            manager.readers().cancel_for_plugin(id);
+            tasks::scheduler::stop_tasks_for_plugin(manager, id);
+            if let Some(app) = app {
+                extension_webview::destroy_for_plugin(app, id).await;
+            }
+        }
+        None => {
+            manager.readers().cancel_all();
+            manager.tasks().stop_all();
+            if let Some(app) = app {
+                extension_webview::destroy_all(app).await;
+            }
+        }
+    }
+    manager.host().stop_for_plugin_removal().await;
 }
 
 /// Reload every runtime after one plugin changed.
@@ -434,13 +463,50 @@ pub async fn plugins_install(
             None
         }
     };
-    let record = installer::install_plugin(
+    let proxy_url = match manager.proxy_url().await {
+        Ok(value) if !value.trim().is_empty() => Some(value),
+        Ok(_) => None,
+        Err(_) => {
+            // Do not echo the underlying error: proxy URLs may contain
+            // credentials.
+            log::warn!("Failed to resolve the plugin proxy URL; Git operations will run directly");
+            None
+        }
+    };
+    let hook_spec = installer::parse_source(&spec)
+        .ok()
+        .map(|source| source.spec().to_string())
+        .unwrap_or_else(|| spec.trim().to_string());
+    let hook_manager = manager.clone();
+    let hook_app = app.clone();
+    let before_replace: BeforeReplaceHook = std::sync::Arc::new(move |plugin_id: Option<String>| {
+        let manager = hook_manager.clone();
+        let app = hook_app.clone();
+        let spec = hook_spec.clone();
+        Box::pin(async move {
+            let target_id = match plugin_id {
+                Some(plugin_id) => Some(plugin_id),
+                None => store::list_installed_plugins(manager.db())
+                    .ok()
+                    .and_then(|records| {
+                        records
+                            .into_iter()
+                            .find(|record| record.spec == spec || record.id == spec)
+                            .map(|record| record.id)
+                    }),
+            };
+            stop_runtimes_before_plugin_replace(&manager, Some(&app), target_id.as_deref()).await;
+        })
+    });
+    let record = installer::install_plugin_with_options(
         manager.db(),
         manager.paths(),
         manager.bun(),
         client.as_ref(),
         &spec,
         market_id,
+        Some(before_replace),
+        proxy_url.as_deref(),
     )
     .await?;
     // The package may declare `aiToolbox.tasks`; materialize them immediately so

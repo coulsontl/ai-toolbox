@@ -10,9 +10,11 @@
   - `/usr/local/bin/ai-toolbox-server`：零 GUI 依赖的无头服务端，单进程提供面板静态站点、受保护 RPC/SSE、面板管理员认证与单端口反向代理网关，并执行优雅停机。
   - `/usr/local/bin/aitoolbox`：与桌面端同源的 CLI 客户端，在容器内操作本机 Control API。
   - `/usr/local/bin/bun`：固定版本 `1.4.2`，构建时强制校验 SHA-256（`amd64` 为 `bun-linux-x64-baseline.zip`，`arm64` 为 `bun-linux-aarch64.zip`）；插件宿主识别为系统 Bun，不联网下载。
+  - 系统 `git` 与 `openssh-client`：支持 Git / monorepo 子目录插件安装、`git ls-remote` 更新检查与源码刷新、Skills 的 Git 拉取，以及 `git+ssh://` / SSH 同步所需的 OpenSSH 客户端。
   - `/app/ui`：浏览器面板静态资源；`/app/LICENSE`、`/app/NOTICE`、`/app/licenses`。
 - 多阶段构建：`node:22-bookworm-slim` 构建前端（corepack + pnpm），`rust:1-bookworm` 构建服务端与 CLI（`amd64 → arm64` 使用 aarch64 交叉工具链，不经 QEMU），`debian:13-slim` 拉取并校验 Bun。bookworm（glibc 2.36）构建的二进制在 debian:13（glibc 2.41）上向前兼容。
 - 所有持久状态都在 `/data`：SQLite 主库、日志、插件包与运行态、凭据、网关数据、Skills 中央仓库、缓存、`HOME` 等。
+- **Git 来源的凭据与主机校验**：容器以 `nonroot` 运行（`HOME=/data/home`）。HTTP(S) 与 `git+http(s)://` URL 禁止嵌入用户名、密码或 Token，需使用系统 git credential helper 或 SSH key；`git+http://` 明文传输仅限可信内网。使用 `git+ssh://` 时需预先在 `/data/home/.ssh/known_hosts` 配置已知主机指纹——Git 非交互运行默认带 `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` 严格校验主机指纹，不会弹出交互确认；相关私钥与 `known_hosts` 建议放在 `/data/home/.ssh/`（位于 `/data` 卷内，注意归属 `65532:65532` 且私钥权限收紧）。
 
 ## 2. 快速部署与端口拓扑
 
@@ -197,6 +199,7 @@ docker exec ai-toolbox aitoolbox --help
 - **网关请求返回 401/403**：默认 Fail-Closed，先确认面板中至少有一把**已启用**的 API Key 且请求正确携带 `Authorization: Bearer <key>`（仅非回环来源要求 Key，本机回环请求默认放行）；缺失/无效/停用返回 401 `invalid_api_key`，IP 不在全局或单 Key 白名单返回 403 `api_key_ip_forbidden`；请求 `/mcp/plugins` 或 `/mcp/magpie/tools` 返回 403 `api_key_channel_forbidden` 表示使用了渠道受限 Key，应改用不带渠道限制的全局 Key；`/health` 仅 `GET`/`HEAD` 免 Key，`POST /health` 受保护；不要在公网设置 `AI_TOOLBOX_ALLOW_NO_KEY=1`。
 - **远程 OAuth 回调失败**：确认粘贴的是完整回调 URL、来自当前仍在等待的登录流程（15 分钟有效）且主机是 `localhost` 或 `127.0.0.1`；不要粘贴 `0.0.0.0`、局域网 IP、`https://` 或带用户信息的 URL；若回调端口被保留端口（面板、网关、Control API）占用会被拒绝，需重新发起登录并使用工具给出的回调端口。
 - **Bun / 插件安装失败**：`docker exec ai-toolbox /usr/local/bin/bun --version` 应为 `1.4.2`；检查 `/data/plugins/keys/` 权限与主密钥（无效 `AI_TOOLBOX_MASTER_KEY` 会导致凭据读写失败并记录错误）；确认容器具备出站网络/代理访问 npm registry 与官方 dist 分支；插件运行态与缓存都在 `/data/plugins`，确认磁盘空间充足。
+- **Git / monorepo 插件安装或更新失败**：先执行 `docker exec ai-toolbox git --version` 与 `docker exec ai-toolbox ssh -V` 确认 `git` 与 `openssh-client` 可用；检查容器出站网络/代理与内网 Git 服务连通性；`git+http://` 仅用于可信内网，优先使用 `git+https://`；HTTP(S) URL 禁止嵌入凭据，请改用 git credential helper 或 SSH key；`git+ssh://` 失败时确认私钥和 `/data/home/.ssh/known_hosts` 已就绪（默认 `BatchMode=yes` 严格校验主机指纹且不交互询问）。Git 子目录插件物化在 `/data/plugins/git-plugins/`，确认 `/data` 归属 `65532:65532` 且磁盘空间充足。
 - **SSH 同步失败**：确认远端为 Linux/macOS 且使用 POSIX Shell（远端 Windows OpenSSH 默认 `cmd.exe`/PowerShell 会被明确拒绝）；检查容器到远端的网络连通性、用户名/认证方式/私钥；使用 `private_key_path` 时确认文件存在于容器内（`~` = `/data/home`）且可读；远端权限不足会记录在同步结果/警告中。
 - **备份恢复后凭据不可用**：检查 `AI_TOOLBOX_MASTER_KEY` 是否与备份时一致，或 `/data/plugins/keys/master.key` 是否随备份一起恢复；主密钥缺失/不匹配时凭据读取 fail-closed，不会自动覆盖生成新密钥导致旧数据丢失。
 - **Docker 构建失败**：网络受限时传 `--build-arg HTTP_PROXY=... --build-arg HTTPS_PROXY=...`；Bun 下载慢或 GitHub 不可达时用 `BUN_DOWNLOAD_BASE` 指向可信镜像源（校验和仍必须匹配固定值）；`rust-builder` 仅支持 `amd64 → amd64`、`amd64 → arm64`、`arm64 → arm64`；修改 Cargo 版本但未同步锁文件时运行 `node scripts/sync-tauri-version.mjs`，否则 `cargo build --locked` 会失败。

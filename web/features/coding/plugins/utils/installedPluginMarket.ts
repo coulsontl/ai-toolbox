@@ -59,17 +59,128 @@ export const resolveInstalledPluginName = (
   return plugin.id;
 };
 
-/** Local directories and built-in agents have no registry package to install. */
-const hasRegistryPackage = (sourceType: string): boolean =>
+/**
+ * Local directories, built-in plugins and generic git sources have no npm
+ * registry package: the installed detail card must not synthesize npm links
+ * or `npm install` commands for them.
+ */
+export const hasRegistryPackage = (sourceType: string): boolean =>
   sourceType === 'npm' || sourceType === 'github';
 
-const githubRepositoryFromSpec = (spec: string): string | null => {
-  const value = trimmed(spec);
-  if (!value.startsWith('github:')) {
+const stripPrefixIgnoreCase = (value: string, prefix: string): string | null =>
+  (value.slice(0, prefix.length).toLowerCase() === prefix
+    ? value.slice(prefix.length)
+    : null);
+
+interface GitSpecParts {
+  path: string;
+  ref: string;
+  subdir: string;
+}
+
+/** Split an `owner/repo[#ref[:subdir]]` tail into repository path, ref and subdir. */
+const parseGitSpecTail = (tail: string): GitSpecParts | null => {
+  const value = tail.trim();
+  if (!value) {
     return null;
   }
-  const repoPath = value.slice('github:'.length).trim();
-  return repoPath ? `https://github.com/${repoPath}` : null;
+  const hashIndex = value.indexOf('#');
+  const rawPath = hashIndex === -1 ? value : value.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? '' : value.slice(hashIndex + 1);
+  const repoPath = rawPath.replace(/^\/+|\/+$/g, '');
+  if (!repoPath) {
+    return null;
+  }
+  const colonIndex = fragment.indexOf(':');
+  const ref = (colonIndex === -1 ? fragment : fragment.slice(0, colonIndex)).trim();
+  const subdir = (colonIndex === -1 ? '' : fragment.slice(colonIndex + 1))
+    .trim()
+    .replace(/^\/+|\/+$/g, '');
+  return { path: repoPath, ref, subdir };
+};
+
+export const githubRepositoryFromSpec = (spec: string): string | null => {
+  const tail = stripPrefixIgnoreCase(trimmed(spec), 'github:');
+  if (tail === null) {
+    return null;
+  }
+  const parts = parseGitSpecTail(tail);
+  if (!parts) {
+    return null;
+  }
+  const base = `https://github.com/${parts.path}`;
+  if (parts.ref && parts.subdir) {
+    return `${base}/tree/${parts.ref}/${parts.subdir}`;
+  }
+  if (parts.ref) {
+    return `${base}/tree/${parts.ref}`;
+  }
+  if (parts.subdir) {
+    return `${base}/tree/HEAD/${parts.subdir}`;
+  }
+  return base;
+};
+
+/** Strip scheme wrappers, fragments and `.git` from a browser-openable Git URL. */
+const webRepositoryUrlFromSpec = (spec: string): string | null => {
+  const value = trimmed(spec);
+  const lower = value.toLowerCase();
+  let url: string | null = null;
+  if (lower.startsWith('git+https://') || lower.startsWith('git+http://')) {
+    url = value.slice('git+'.length);
+  } else if (lower.startsWith('https://') || lower.startsWith('http://')) {
+    url = value;
+  }
+  if (!url) {
+    return null;
+  }
+  const withoutFragment = url.split('#', 1)[0];
+  const cleaned = withoutFragment
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '');
+  const afterScheme = cleaned.replace(/^https?:\/\//i, '');
+  const pathStart = afterScheme.indexOf('/');
+  if (pathStart <= 0 || pathStart === afterScheme.length - 1) {
+    return null;
+  }
+  return cleaned;
+};
+
+/**
+ * Repository URL for a `sourceType === 'git'` record. GitHub shorthand follows
+ * the same monorepo-aware mapping as GitHub installs; GitLab and Bitbucket
+ * specs resolve to their hosted repository page (GitLab appends `/-/tree/...`
+ * when a subdirectory was selected), and web-openable Git URLs drop their
+ * `git+` wrapper, fragment and `.git` suffix. `git+ssh://` / `git://` URLs
+ * cannot be opened in a browser and yield `null`.
+ */
+export const gitRepositoryFromSpec = (spec: string): string | null => {
+  const value = trimmed(spec);
+  if (!value) {
+    return null;
+  }
+  if (stripPrefixIgnoreCase(value, 'github:') !== null) {
+    return githubRepositoryFromSpec(value);
+  }
+  const gitlabTail = stripPrefixIgnoreCase(value, 'gitlab:');
+  if (gitlabTail !== null) {
+    const parts = parseGitSpecTail(gitlabTail);
+    if (!parts) {
+      return null;
+    }
+    const base = `https://gitlab.com/${parts.path}`;
+    if (parts.subdir) {
+      return `${base}/-/tree/${parts.ref || 'HEAD'}/${parts.subdir}`;
+    }
+    return base;
+  }
+  const bitbucketTail = stripPrefixIgnoreCase(value, 'bitbucket:');
+  if (bitbucketTail !== null) {
+    const parts = parseGitSpecTail(bitbucketTail);
+    return parts ? `https://bitbucket.org/${parts.path}` : null;
+  }
+  return webRepositoryUrlFromSpec(value);
 };
 
 /**
@@ -84,7 +195,8 @@ const githubRepositoryFromSpec = (spec: string): string | null => {
  * sources keep their package name, keeping npm links and install commands away
  * from local and built-in plugins. GitHub installs keep their `github:` spec
  * and repository URL so the detail card offers the right external link and
- * install command.
+ * install command; generic `git` installs keep their spec and browser-openable
+ * repository URL the same way.
  */
 export const resolveInstalledPluginListing = (
   plugin: InstalledPluginRecord,
@@ -106,9 +218,15 @@ export const resolveInstalledPluginListing = (
   }
 
   const githubSource = plugin.sourceType === 'github';
+  const gitSource = plugin.sourceType === 'git';
+  const repository = githubSource
+    ? githubRepositoryFromSpec(plugin.spec)
+    : gitSource
+      ? gitRepositoryFromSpec(plugin.spec)
+      : null;
   return {
     package: hasRegistryPackage(plugin.sourceType) ? plugin.packageName : '',
-    installSpec: githubSource ? plugin.spec || null : null,
+    installSpec: githubSource || gitSource ? trimmed(plugin.spec) || null : null,
     name: resolveInstalledPluginName(plugin, null),
     icon: plugin.icon,
     providers: plugin.providers,
@@ -120,7 +238,7 @@ export const resolveInstalledPluginListing = (
     installedVersion: plugin.version || null,
     latestVersion,
     description: options.description,
-    repository: githubSource ? githubRepositoryFromSpec(plugin.spec) : null,
+    repository,
     homepage: null,
     license: null,
     npmPublished: null,

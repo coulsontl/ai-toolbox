@@ -16,6 +16,7 @@ use crate::update_mirror::apply_update_github_mirror;
 
 use super::commands;
 use super::dist;
+use super::git_plugin::{self, BeforeReplaceHook};
 use super::installer::{self, verify_updated_version};
 use super::market;
 use super::store;
@@ -116,6 +117,21 @@ fn unpinned_github_repo(spec: &str) -> Option<(String, String)> {
     }
 }
 
+/// Whether a Git subdirectory spec pins a commit SHA in its `#ref`.
+///
+/// Branch and tag refs are tracked and update when the remote moves; a commit
+/// SHA (7 to 64 hex digits, same rule as Magpie's `hexSHA`) is immutable and
+/// skipped like an npm version pin.
+fn is_pinned_git_subdir_spec(spec: &str) -> bool {
+    match installer::parse_source(spec) {
+        Ok(installer::PluginSource::GitSubdir {
+            reference: Some(reference),
+            ..
+        }) => git_plugin::is_hex_commit_sha(&reference),
+        _ => false,
+    }
+}
+
 pub(super) fn auto_update_candidates(
     records: &[InstalledPluginRecord],
 ) -> Vec<&InstalledPluginRecord> {
@@ -127,7 +143,9 @@ pub(super) fn auto_update_candidates(
                     && !record.package_name.trim().is_empty()
                     && !is_pinned_npm_spec(&record.spec))
                     || (record.source_type == "github"
-                        && unpinned_github_repo(&record.spec).is_some()))
+                        && unpinned_github_repo(&record.spec).is_some())
+                    || (record.source_type == "git"
+                        && !is_pinned_git_subdir_spec(&record.spec)))
         })
         .collect()
 }
@@ -675,6 +693,99 @@ pub(super) async fn check_and_update_plugins_locked(
                     items.push(failed_item(record, "", &error));
                 }
             },
+            "git" => match installer::parse_source(&record.spec) {
+                Ok(installer::PluginSource::GitSubdir {
+                    clone_url,
+                    reference,
+                    ..
+                }) => {
+                    if is_pinned_git_subdir_spec(&record.spec) {
+                        items.push(skipped_item(record, SKIP_PINNED));
+                        continue;
+                    }
+                    let proxy_url = match manager.proxy_url().await {
+                        Ok(value) if !value.trim().is_empty() => Some(value),
+                        Ok(_) => None,
+                        Err(_) => {
+                            // Do not echo the underlying error: proxy URLs may
+                            // contain credentials.
+                            log::warn!(
+                                "Failed to resolve the plugin proxy URL for Git checks; using a direct connection"
+                            );
+                            None
+                        }
+                    };
+                    let latest_commit = match git_plugin::ls_remote_commit(
+                        &clone_url,
+                        reference.as_deref(),
+                        proxy_url.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(commit) => commit,
+                        Err(error) => {
+                            record_failure(manager, record, &error);
+                            items.push(failed_item(record, "", &error));
+                            continue;
+                        }
+                    };
+                    let latest_short = git_plugin::short_commit(&latest_commit);
+                    let local_commit = git_plugin::read_git_plugin_meta(&installer::plugin_target_path(
+                        manager.paths(),
+                        record,
+                    ))
+                    .map(|meta| meta.commit_sha)
+                    .unwrap_or_default();
+                    if git_plugin::same_commit(&local_commit, &latest_commit) {
+                        if apply && plugin_id.is_some() {
+                            match apply_git_subdir_update(
+                                manager,
+                                record,
+                                proxy_url.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(saved) => items.push(updated_item(
+                                    record,
+                                    &saved,
+                                    "Reinstalled from source",
+                                )),
+                                Err(error) => {
+                                    record_failure(manager, record, &error);
+                                    items.push(failed_item(record, &latest_short, &error));
+                                }
+                            }
+                        } else {
+                            items.push(PluginUpdateItem {
+                                latest_version: record.version.clone(),
+                                status: STATUS_UP_TO_DATE.to_string(),
+                                ..base_item(record)
+                            });
+                        }
+                        continue;
+                    }
+                    if !apply {
+                        items.push(PluginUpdateItem {
+                            latest_version: latest_short,
+                            status: STATUS_AVAILABLE.to_string(),
+                            ..base_item(record)
+                        });
+                        continue;
+                    }
+                    match apply_git_subdir_update(manager, record, proxy_url.as_deref()).await {
+                        Ok(saved) => items.push(updated_item(record, &saved, "")),
+                        Err(error) => {
+                            record_failure(manager, record, &error);
+                            items.push(failed_item(record, &latest_short, &error));
+                        }
+                    }
+                }
+                Ok(_) => items.push(skipped_item(record, SKIP_UNSUPPORTED)),
+                Err(error) => {
+                    record_failure(manager, record, &error);
+                    items.push(failed_item(record, "", &error));
+                }
+            },
             _ => items.push(skipped_item(record, SKIP_UNSUPPORTED)),
         }
     }
@@ -784,6 +895,38 @@ async fn apply_github_update(
     store::upsert_installed_plugin(manager.db(), &restored)
 }
 
+async fn apply_git_subdir_update(
+    manager: &PluginManagerState,
+    original: &InstalledPluginRecord,
+    proxy_url: Option<&str>,
+) -> Result<InstalledPluginRecord, String> {
+    let hook_manager = manager.clone();
+    let hook_plugin_id = original.id.clone();
+    let before_replace: BeforeReplaceHook = std::sync::Arc::new(move |plugin_id: Option<String>| {
+        let manager = hook_manager.clone();
+        let fallback_plugin_id = hook_plugin_id.clone();
+        Box::pin(async move {
+            let plugin_id = plugin_id.unwrap_or(fallback_plugin_id);
+            commands::stop_runtimes_before_plugin_replace(&manager, None, Some(&plugin_id))
+                .await;
+        })
+    });
+    let installed = installer::install_plugin_with_options(
+        manager.db(),
+        manager.paths(),
+        manager.bun(),
+        None,
+        &original.spec,
+        original.market_id.clone(),
+        Some(before_replace),
+        proxy_url,
+    )
+    .await?;
+    let mut restored = installed;
+    restore_user_owned_fields(&mut restored, original);
+    store::upsert_installed_plugin(manager.db(), &restored)
+}
+
 fn record_failure(manager: &PluginManagerState, record: &InstalledPluginRecord, error: &str) {
     log::warn!("plugin update failed for {}: {error}", record.id);
     manager
@@ -796,6 +939,7 @@ mod tests {
     use super::*;
     use crate::db::SqliteDbState;
     use crate::plugins::dist::test_http_server::{self, TestReply};
+    use crate::plugins::git_plugin::test_support::GitRepoFixture;
     use crate::plugins::PluginManager;
     use chrono::TimeZone;
     use serde_json::json;
@@ -1290,5 +1434,239 @@ mod tests {
         assert_eq!(mirror_server.hits(), 1);
         direct_server.abort();
         mirror_server.abort();
+    }
+
+    fn write_git_plugin_package(fixture: &GitRepoFixture, html: &str) {
+        fixture.write_file(
+            "packages/demo/package.json",
+            r#"{"name":"git-demo","version":"1.0.0","main":"index.js","magpie":{"page":{"file":"index.html"}}}"#,
+        );
+        fixture.write_file("packages/demo/index.js", "export default {};\n");
+        fixture.write_file("packages/demo/index.html", html);
+    }
+
+    #[test]
+    fn git_subdir_specs_are_pinned_only_for_commit_shas_and_auto_updated_when_unpinned() {
+        assert!(!is_pinned_git_subdir_spec(
+            "git://127.0.0.1:1/repo.git#:packages/demo"
+        ));
+        assert!(!is_pinned_git_subdir_spec(
+            "git://127.0.0.1:1/repo.git#main:packages/demo"
+        ));
+        assert!(!is_pinned_git_subdir_spec(
+            "git://127.0.0.1:1/repo.git#v1.0.0:packages/demo"
+        ));
+        assert!(!is_pinned_git_subdir_spec("github:owner/repo#main"));
+        assert!(is_pinned_git_subdir_spec(
+            "git://127.0.0.1:1/repo.git#abcdef1:packages/demo"
+        ));
+        assert!(is_pinned_git_subdir_spec(&format!(
+            "github:owner/repo#{}:packages/demo",
+            "0123456789ABCDEF".repeat(2) + "01234567"
+        )));
+        assert!(is_pinned_git_subdir_spec(
+            "https://github.com/owner/repo#deadbeef:packages/demo"
+        ));
+
+        let mut records = vec![
+            record(
+                "git-branch",
+                "git",
+                "git://127.0.0.1:1/repo.git#main:packages/demo",
+                "1.0.0",
+            ),
+            record(
+                "git-default",
+                "git",
+                "git://127.0.0.1:1/repo.git#:packages/demo",
+                "1.0.0",
+            ),
+            record(
+                "git-pinned",
+                "git",
+                "git://127.0.0.1:1/repo.git#abcdef1:packages/demo",
+                "1.0.0",
+            ),
+            record(
+                "git-disabled",
+                "git",
+                "git://127.0.0.1:1/repo.git#main:packages/demo",
+                "1.0.0",
+            ),
+        ];
+        records[3].enabled = false;
+
+        let ids: Vec<&str> = auto_update_candidates(&records)
+            .into_iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["git-branch", "git-default"]);
+    }
+
+    #[tokio::test]
+    async fn git_branch_plugins_check_apply_and_preserve_user_owned_fields() {
+        let fixture = GitRepoFixture::new();
+        write_git_plugin_package(&fixture, "<html>version A</html>");
+        let commit_a = fixture.commit_and_push("commit A");
+        let spec = fixture.spec(Some("main"), "packages/demo");
+
+        let db = test_db();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), dir.path().to_path_buf());
+        let installed = installer::install_plugin(
+            manager.db(),
+            manager.paths(),
+            manager.bun(),
+            None,
+            &spec,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed.id, "git-demo");
+        assert_eq!(installed.source_type, "git");
+
+        let mut original = installed.clone();
+        original.options = json!({ "mode": "custom" });
+        original.enabled = false;
+        original.installed_at = "2025-01-01T00:00:00Z".to_string();
+        original.sort_order = Some(7);
+        let original = store::upsert_installed_plugin(&db, &original).unwrap();
+        let target = installer::plugin_target_path(manager.paths(), &original);
+        assert_eq!(
+            git_plugin::read_git_plugin_meta(&target)
+                .unwrap()
+                .commit_sha,
+            commit_a
+        );
+        assert!(target.join("index.html").is_file());
+
+        fixture.write_file("packages/demo/index.html", "<html>version B</html>");
+        let commit_b = fixture.commit_and_push("commit B keeps version 1.0.0");
+        assert_ne!(commit_a, commit_b);
+
+        let summary = check_plugins_read_only(&manager, None).await.unwrap();
+        assert_eq!(summary.available_count, 1, "{summary:?}");
+        let item = &summary.items[0];
+        assert_eq!(item.status, STATUS_AVAILABLE);
+        assert_eq!(item.latest_version, commit_b[..7]);
+        assert_eq!(item.current_version, "1.0.0");
+        assert_eq!(
+            git_plugin::read_git_plugin_meta(&target)
+                .unwrap()
+                .commit_sha,
+            commit_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("index.html")).unwrap(),
+            "<html>version A</html>"
+        );
+
+        let summary = check_and_update_plugins(&manager, None, true, true)
+            .await
+            .unwrap();
+        assert_eq!(summary.updated_count, 1, "{summary:?}");
+        assert_eq!(summary.items[0].status, STATUS_UPDATED);
+        assert_eq!(summary.items[0].latest_version, "1.0.0");
+        let updated = store::get_installed_plugin(&db, "git-demo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.spec, original.spec);
+        assert_eq!(updated.options, json!({ "mode": "custom" }));
+        assert!(!updated.enabled);
+        assert_eq!(updated.installed_at, "2025-01-01T00:00:00Z");
+        assert_eq!(updated.sort_order, Some(7));
+        assert_eq!(updated.market_id, original.market_id);
+        assert_eq!(updated.version, "1.0.0");
+        assert_eq!(
+            git_plugin::read_git_plugin_meta(&target)
+                .unwrap()
+                .commit_sha,
+            commit_b
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("index.html")).unwrap(),
+            "<html>version B</html>"
+        );
+
+        let summary = check_plugins_read_only(&manager, Some("git-demo"))
+            .await
+            .unwrap();
+        assert_eq!(summary.available_count, 0, "{summary:?}");
+        assert_eq!(summary.items[0].status, STATUS_UP_TO_DATE);
+        assert_eq!(summary.items[0].latest_version, "1.0.0");
+
+        // An explicit single-plugin refresh reinstalls even when the commit
+        // did not change, and still keeps the user-owned fields.
+        let summary = check_and_update_plugins(&manager, Some("git-demo"), true, true)
+            .await
+            .unwrap();
+        assert_eq!(summary.updated_count, 1, "{summary:?}");
+        assert_eq!(summary.items[0].status, STATUS_UPDATED);
+        assert_eq!(summary.items[0].message, "Reinstalled from source");
+        let reinstalled = store::get_installed_plugin(&db, "git-demo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reinstalled.options, json!({ "mode": "custom" }));
+        assert!(!reinstalled.enabled);
+        assert_eq!(reinstalled.installed_at, "2025-01-01T00:00:00Z");
+        assert_eq!(reinstalled.sort_order, Some(7));
+    }
+
+    #[tokio::test]
+    async fn pinned_git_commit_installs_and_is_skipped_by_updates() {
+        let fixture = GitRepoFixture::new();
+        write_git_plugin_package(&fixture, "<html>version A</html>");
+        let commit_a = fixture.commit_and_push("commit A");
+        fixture.write_file("packages/demo/index.html", "<html>version B</html>");
+        let commit_b = fixture.commit_and_push("commit B");
+        assert_ne!(commit_a, commit_b);
+
+        let db = test_db();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(db.clone(), dir.path().to_path_buf());
+        let spec = fixture.spec(Some(&commit_a), "packages/demo");
+        let installed = installer::install_plugin(
+            manager.db(),
+            manager.paths(),
+            manager.bun(),
+            None,
+            &spec,
+            None,
+        )
+        .await
+        .unwrap();
+        let target = installer::plugin_target_path(manager.paths(), &installed);
+        assert_eq!(
+            git_plugin::read_git_plugin_meta(&target)
+                .unwrap()
+                .commit_sha,
+            commit_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("index.html")).unwrap(),
+            "<html>version A</html>"
+        );
+        assert!(auto_update_candidates(&[installed.clone()]).is_empty());
+
+        let summary = check_plugins_read_only(&manager, Some("git-demo"))
+            .await
+            .unwrap();
+        assert_eq!(summary.items[0].status, STATUS_SKIPPED);
+        assert_eq!(summary.items[0].message, SKIP_PINNED);
+        assert!(summary.items[0].latest_version.is_empty());
+
+        let summary = check_and_update_plugins(&manager, Some("git-demo"), true, true)
+            .await
+            .unwrap();
+        assert_eq!(summary.items[0].status, STATUS_SKIPPED);
+        assert_eq!(summary.items[0].message, SKIP_PINNED);
+        assert_eq!(summary.updated_count, 0);
+        assert_eq!(
+            git_plugin::read_git_plugin_meta(&target)
+                .unwrap()
+                .commit_sha,
+            commit_a
+        );
     }
 }

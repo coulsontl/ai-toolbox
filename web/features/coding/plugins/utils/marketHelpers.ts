@@ -8,6 +8,7 @@
  */
 
 import type { MarketPluginListing } from '../../../../services/pluginsApi';
+import { githubRepositoryFromSpec } from './installedPluginMarket';
 
 /** Built-in market source that lists community repos discovered on GitHub. */
 export const GITHUB_DISCOVER_MARKET_ID = 'magpie-github-discover';
@@ -26,13 +27,34 @@ const trimmed = (value: string | null | undefined): string => (value ?? '').trim
 const trimZeroDecimal = (text: string): string =>
   text.endsWith('.0') ? text.slice(0, -2) : text;
 
-const githubUrlFromSpec = (spec: string | null | undefined): string | null => {
-  const value = trimmed(spec);
-  if (!value.startsWith('github:')) {
-    return null;
+const isHttpUrl = (value: string): boolean => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
   }
-  const repoPath = value.slice('github:'.length).trim();
-  return repoPath ? `https://github.com/${repoPath}` : null;
+};
+
+/** Whether the spec points at a non-GitHub git source instead of npm/GitHub shorthand. */
+const isNonGithubGitSpec = (spec: string): boolean => {
+  const value = trimmed(spec).toLowerCase();
+  return value.startsWith('gitlab:')
+    || value.startsWith('bitbucket:')
+    || value.startsWith('git+')
+    || value.startsWith('git://')
+    || value.startsWith('https://')
+    || value.startsWith('http://');
+};
+
+/** Whether a GitHub spec selects a monorepo subdirectory (`#ref:subdir` / `#:subdir`). */
+const githubSpecHasSubdir = (spec: string): boolean => {
+  const value = trimmed(spec).toLowerCase();
+  if (!value.startsWith('github:')) {
+    return false;
+  }
+  const hashIndex = value.indexOf('#');
+  return hashIndex !== -1 && value.slice(hashIndex + 1).includes(':');
 };
 
 /** Install spec handed to `installPlugin`; falls back to the npm package. */
@@ -43,9 +65,9 @@ export const getMarketInstallSpec = (listing: MarketPluginListing): string =>
 export const getMarketListingKey = (listing: MarketPluginListing): string =>
   trimmed(listing.installSpec) || listing.package;
 
-/** Whether the install spec points straight at a GitHub repository. */
+/** Whether the install spec points straight at a GitHub repository (ASCII case-insensitive). */
 export const isGithubInstallSpec = (spec: string | null | undefined): boolean =>
-  Boolean(spec && spec.trim().startsWith('github:'));
+  trimmed(spec).toLowerCase().startsWith('github:');
 
 /**
  * Official plugins (built-in agents and `builtin:<id>` packages shipped in the
@@ -93,7 +115,10 @@ export const formatCompactCount = (value: number): string => {
 /**
  * External link for a listing: its GitHub repository when it installs from
  * GitHub (or is an unreviewed repo with a repository URL), else its npm page.
- * Official built-in plugins have no registry page.
+ * Official built-in plugins have no registry page. Non-GitHub git sources and
+ * package-less listings (self-hosted Gitea / GitLab / Bitbucket repositories)
+ * link to their browser-openable `http(s)://` repository URL, rendered with the
+ * existing GitHub link kind.
  */
 export const resolveMarketExternalLink = (
   listing: MarketPluginListing,
@@ -101,12 +126,20 @@ export const resolveMarketExternalLink = (
   if (isBuiltinMarketListing(listing)) {
     return null;
   }
+  const installSpec = trimmed(listing.installSpec);
   const repository = trimmed(listing.repository);
-  if (isGithubInstallSpec(listing.installSpec) || (listing.unverified && repository)) {
-    const url = repository || githubUrlFromSpec(listing.installSpec);
+  const webRepository = isHttpUrl(repository) ? repository : '';
+  if (isGithubInstallSpec(installSpec)) {
+    const url = webRepository || githubRepositoryFromSpec(installSpec);
     if (url) {
       return { kind: 'github', url };
     }
+  }
+  if (
+    webRepository
+    && (listing.unverified || isNonGithubGitSpec(installSpec) || !trimmed(listing.package))
+  ) {
+    return { kind: 'github', url: webRepository };
   }
   const packageName = trimmed(listing.package);
   if (packageName) {
@@ -122,8 +155,16 @@ export const resolveMarketInstallCommand = (
   if (isBuiltinMarketListing(listing)) {
     return null;
   }
-  if (isGithubInstallSpec(listing.installSpec)) {
-    return `bun add ${trimmed(listing.installSpec)}`;
+  const installSpec = trimmed(listing.installSpec);
+  if (isGithubInstallSpec(installSpec)) {
+    // Bun cannot install a monorepo subdirectory, so point those readers at the
+    // app CLI (which understands `#ref:subdir`) instead of a misleading command.
+    return githubSpecHasSubdir(installSpec)
+      ? `aitoolbox plugin install ${installSpec}`
+      : `bun add ${installSpec}`;
+  }
+  if (isNonGithubGitSpec(installSpec)) {
+    return `aitoolbox plugin install ${installSpec}`;
   }
   const packageName = trimmed(listing.package);
   return packageName ? `npm install ${packageName}` : null;
