@@ -35,6 +35,7 @@ import {
   getPluginMarketListings,
   listPluginMarkets,
   listPluginTools,
+  reloadPlugin,
   setPluginEnabled,
   syncPluginToolsMcpServer,
   uninstallPlugin,
@@ -147,6 +148,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [updatingAll, setUpdatingAll] = React.useState(false);
   const [updatingIds, setUpdatingIds] = React.useState<Set<string>>(() => new Set());
+  const [reloadingIds, setReloadingIds] = React.useState<Set<string>>(() => new Set());
   // Built-in agents are virtual rows with no package to update; keep them out
   // of the "update all" target list even if a host reports one.
   const availableUpdateItems = React.useMemo(() => {
@@ -471,6 +473,29 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       );
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleReload = async (plugin: InstalledPluginRecord) => {
+    setReloadingIds((current) => new Set(current).add(plugin.id));
+    try {
+      await reloadPlugin(plugin.id);
+      await onDataChanged();
+      message.success(
+        t('plugins.installed.reloadSuccess', {
+          name: installedDisplayName(plugin),
+        }),
+      );
+    } catch (error) {
+      message.error(
+        t('plugins.installed.actionFailed', { error: formatPluginError(error) }),
+      );
+    } finally {
+      setReloadingIds((current) => {
+        const next = new Set(current);
+        next.delete(plugin.id);
+        return next;
+      });
     }
   };
 
@@ -950,6 +975,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
             const isBuiltinAgent = isBuiltin && category === 'agent';
             const updateItem = isBuiltin ? undefined : updateItems[plugin.id];
             const updating = updatingIds.has(plugin.id);
+            const reloading = reloadingIds.has(plugin.id);
             const openablePages = plugin.enabled ? plugin.pages ?? [] : [];
             const declaredTabs = plugin.tabs ?? [];
             const openableTabs = plugin.enabled ? declaredTabs : [];
@@ -1189,12 +1215,27 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                           <span>{t('plugins.installed.actions.options')}</span>
                         </button>
                       )}
+                      {isBuiltinAgent ? null : (
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          disabled={busy || reloading}
+                          onClick={() => void handleReload(plugin)}
+                        >
+                          {reloading ? (
+                            <Loader2 size={14} className={styles.spin} aria-hidden="true" />
+                          ) : (
+                            <RefreshCw size={14} aria-hidden="true" />
+                          )}
+                          <span>{t('plugins.installed.actions.reload')}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={`${styles.textButton} ${
                           plugin.enabled ? '' : styles.textButtonAccent
                         }`}
-                        disabled={busy}
+                        disabled={busy || reloading}
                         onClick={() => void handleToggle(plugin, !plugin.enabled)}
                       >
                         {busy ? (
@@ -1213,7 +1254,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
                       <button
                         type="button"
                         className={`${styles.textButton} ${styles.textButtonDanger}`}
-                        disabled={busy}
+                        disabled={busy || reloading}
                         onClick={() => openUninstallConfirm(plugin)}
                       >
                         <Trash2 size={14} aria-hidden="true" />

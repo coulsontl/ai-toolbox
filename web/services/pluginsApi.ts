@@ -1655,6 +1655,10 @@ export const uninstallPlugin = (
 export const setPluginEnabled = (id: string, enabled: boolean): Promise<InstalledPluginRecord> =>
   invoke<InstalledPluginRecord>('plugins_set_enabled', { id, enabled });
 
+/** Reload the runtime of one plugin (or every plugin when `id` is omitted). */
+export const reloadPlugin = (id?: string): Promise<InstalledPluginRecord[]> =>
+  invoke<InstalledPluginRecord[]>('plugins_reload', { id: id ?? null });
+
 export const setPluginOptions = (id: string, options: unknown): Promise<InstalledPluginRecord> =>
   invoke<InstalledPluginRecord>('plugins_set_options', { id, options });
 

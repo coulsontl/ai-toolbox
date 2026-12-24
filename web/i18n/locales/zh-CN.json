@@ -7342,13 +7342,15 @@
         "grants": "目录权限",
         "enable": "启用",
         "disable": "停用",
-        "update": "更新"
+        "update": "更新",
+        "reload": "重载"
       },
       "confirmUninstallTitle": "卸载插件",
       "confirmUninstallContent": "将卸载「{{name}}」。插件保存的本地数据（KV 与文件）默认保留，重新安装后可继续使用。",
       "confirmUninstallBuiltinContent": "将卸载「{{name}}」。它会回到未安装状态并从顶部入口隐藏；已有配置、账号与登录状态都会保留，可随时在插件市场重新安装。",
       "toggleLabel": "启用或停用 {{name}}",
       "toggleSuccess": "已更新 {{name}} 的启用状态",
+      "reloadSuccess": "已重载 {{name}}",
       "uninstallSuccess": "已卸载 {{name}}",
       "actionFailed": "操作失败：{{error}}",
       "purgeData": "同时删除该插件保存的本地数据（KV 与文件）",

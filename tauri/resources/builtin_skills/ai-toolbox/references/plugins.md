@@ -2950,7 +2950,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 ```
 
 - `plugin providers` / `GET /v1/plugins/providers` 会缓存宿主 `providers` RPC 的结果 60 秒，可能返回最多约 60 秒前的模型/渠道列表；Provider 选项、自动签到、账号策略与渠道标签不进入该缓存，每次读取都会从数据库重新合并。安装/卸载/更新/启停/重载/重排插件、修改插件选项或 Provider 选项、登录/登出、保存插件设置与重启 Bun 宿主都会主动清空该缓存。需要立即重新探测时用 `aitoolbox plugin refresh-models`（L1，刷新全部）；`POST /v1/plugins/providers/<provider>/refresh-models` 同样会重建全部 Provider 的列表，不会只探测 URL 里的那一个。
-- `plugin reload` 是 L1 可逆写操作。默认授权模式下会弹窗；设置页可以单独开启「本地插件重载免确认」，但只对本地目录来源生效。
+- `plugin reload` 是 L1 可逆写操作。默认授权模式下会弹窗；设置页可以单独开启「本地插件重载免确认」，但只对本地目录来源生效。桌面端也可在「插件中心 → 已安装」插件行的「重载」按钮触发单个插件重载，等价于 `aitoolbox plugin reload <id>`（仅重载该插件运行时，不需要整页刷新）；内置 Agent 不显示该按钮。
 - 页面清单的 `file` 或 `service.port` 改动后，旧页面 token 会被撤销；下次打开页面重新签发，不要沿用旧标签页。
 - `plugin install` 本地目录是 L1；`npm` / `github:` 远程来源是 L2，每次都要用户确认。
 - 改 `package.json` 的页面 / Tab / 托盘清单、`fsRoots`、`net.allowHosts`、权限、图标、Provider 列表后必须 reload，宿主才会重新探测；Tab / 托盘清单可用 `aitoolbox plugin list --json` 的 `tabs` / `tray` 与 `contributions.hasTabs` / `hasTray` 核对，目录授权状态用 §8.3 的 Bridge 或插件中心查看。运行时 `setItems` 覆盖不写数据库，reload / 禁用 / 卸载都会清掉；需要固化请改 `package.json`。
