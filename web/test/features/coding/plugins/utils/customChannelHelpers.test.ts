@@ -570,7 +570,96 @@ test('collectPresetModelsForProtocol reads the protocol npm group and dedupes', 
     ['claude-test'],
   );
   assert.deepEqual(collectPresetModelsForProtocol(presetMap, 'gemini'), []);
-  assert.deepEqual(collectPresetModelsForProtocol(presetMap, 'seedance-video'), []);
+  // Non-chat protocols never read the L1 chat npm map.
+  const seedance = collectPresetModelsForProtocol(presetMap, 'seedance-video');
+  assert.deepEqual(
+    seedance.map((preset) => preset.id),
+    [
+      'doubao-seedance-2-5-260628',
+      'doubao-seedance-2-0-260128',
+      'doubao-seedance-2-0-fast-260128',
+      'doubao-seedance-2-0-mini-260615',
+      'doubao-seedance-1-0-pro-250528',
+      'doubao-seedance-1-0-pro-fast-251015',
+    ],
+  );
+  assert.equal(seedance.some((preset) => preset.id === 'model-a'), false);
+});
+
+test('collectPresetModelsForProtocol serves curated non-chat presets for every non-chat protocol', () => {
+  const presetMap = {
+    '@ai-sdk/openai': [{ id: 'gpt-test', name: 'GPT Test' }],
+  };
+  const idsFor = (protocol: CustomChannelProtocol) =>
+    collectPresetModelsForProtocol(presetMap, protocol).map((preset) => preset.id);
+
+  // Embeddings: vendor-specific protocol plus OpenAI-compatible fallbacks.
+  assert.ok(idsFor('openai-embeddings').includes('text-embedding-3-large'));
+  assert.ok(idsFor('openai-embeddings').includes('qwen3-embedding-8b'));
+  assert.ok(idsFor('jina-embeddings').includes('jina-embeddings-v4'));
+  assert.ok(idsFor('gemini-embeddings').includes('gemini-embedding-2'));
+  assert.equal(
+    idsFor('openai-embeddings').some((id) => id === 'gpt-test'),
+    false,
+  );
+
+  // Rerank.
+  const rerank = idsFor('jina-rerank');
+  assert.ok(rerank.includes('jina-reranker-v3'));
+  assert.ok(rerank.includes('rerank-v3.5'));
+  assert.ok(rerank.includes('qwen3-reranker-8b'));
+
+  // Image generation and editing.
+  const imageGeneration = idsFor('openai-image-generation');
+  assert.ok(imageGeneration.includes('dall-e-3'));
+  assert.ok(imageGeneration.includes('gpt-image-2'));
+  const imageEdit = idsFor('openai-image-edit');
+  assert.ok(imageEdit.includes('gpt-image-2'));
+  assert.ok(imageEdit.includes('qwen-image-edit'));
+  assert.equal(imageEdit.includes('dall-e-3'), false);
+
+  // Video.
+  const openaiVideo = idsFor('openai-video');
+  assert.ok(openaiVideo.includes('sora-2'));
+  assert.ok(openaiVideo.includes('doubao-seedance-2-5-260628'));
+  assert.equal(openaiVideo.includes('gpt-test'), false);
+  const seedance = idsFor('seedance-video');
+  assert.ok(seedance.includes('doubao-seedance-2-5-260628'));
+  assert.equal(seedance.includes('sora-2'), false);
+
+  // Audio.
+  assert.ok(idsFor('openai-audio-speech').includes('tts-1'));
+  assert.ok(idsFor('openai-audio-transcriptions').includes('whisper-1'));
+  assert.ok(idsFor('openai-audio-translations').includes('whisper-1'));
+  assert.equal(idsFor('openai-audio-translations').includes('gpt-4o-transcribe'), false);
+
+  // Decision bridges.
+  const systemone = idsFor('typesafe-systemone');
+  assert.ok(systemone.includes('decider'));
+  assert.ok(systemone.includes('system-one'));
+  assert.deepEqual(idsFor('openai-decisions'), ['decider']);
+
+  // Every non-chat protocol is non-empty, deduped and only lists matching presets.
+  for (const protocol of CUSTOM_CHANNEL_PROTOCOLS) {
+    if (CUSTOM_CHANNEL_CHAT_PROTOCOLS.includes(protocol)) {
+      continue;
+    }
+    const presets = collectPresetModelsForProtocol(presetMap, protocol);
+    assert.ok(presets.length > 0, `${protocol} must offer presets`);
+    const ids = presets.map((preset) => preset.id.toLowerCase());
+    assert.equal(new Set(ids).size, ids.length, `${protocol} presets must be deduped`);
+    for (const preset of presets) {
+      assert.ok(
+        (preset as { protocols?: readonly string[] }).protocols?.includes(protocol),
+        `${preset.id} must declare protocol ${protocol}`,
+      );
+    }
+  }
+
+  // Chat protocols keep reading only their npm group.
+  assert.deepEqual(idsFor('openai-responses'), ['gpt-test']);
+  assert.deepEqual(collectPresetModelsForProtocol({}, 'openai-chat'), []);
+  assert.deepEqual(collectPresetModelsForProtocol({}, 'anthropic'), []);
 });
 
 test('formatCustomChannelKeyPreview appends the hidden-key count', () => {

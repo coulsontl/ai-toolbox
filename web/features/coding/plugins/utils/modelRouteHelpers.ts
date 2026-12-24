@@ -8,7 +8,8 @@
 
 import type { TFunction } from 'i18next';
 import { applyPublicUrl } from '../../../../utils/publicUrl';
-import type { PresetModel } from '@/constants/presetModels';
+import type { CatalogPresetModel, PresetModel } from '@/constants/presetModels';
+import { NON_CHAT_PRESET_MODELS, type NonChatPresetModel } from './nonChatPresetModels';
 import type {
   ModelPricing,
   ModelRouteCondition,
@@ -44,6 +45,14 @@ export type ModelRouteDeveloper =
   | 'meta'
   | 'mistral'
   | 'step'
+  | 'bytedance'
+  | 'tencent'
+  | 'xiaomi'
+  | 'nvidia'
+  | 'cohere'
+  | 'jina'
+  | 'voyage'
+  | 'bfl'
   | 'other';
 
 /** Display order shared by the group list, collapse-all and summaries. */
@@ -60,6 +69,14 @@ export const MODEL_ROUTE_DEVELOPER_ORDER: readonly ModelRouteDeveloper[] = [
   'meta',
   'mistral',
   'step',
+  'bytedance',
+  'tencent',
+  'xiaomi',
+  'nvidia',
+  'cohere',
+  'jina',
+  'voyage',
+  'bfl',
   'other',
 ];
 
@@ -77,6 +94,14 @@ export const MODEL_DEVELOPER_BRAND: Readonly<Record<ModelRouteDeveloper, string>
   meta: 'Meta',
   mistral: 'Mistral',
   step: 'StepFun',
+  bytedance: 'ByteDance',
+  tencent: 'Tencent',
+  xiaomi: 'Xiaomi',
+  nvidia: 'Nvidia',
+  cohere: 'Cohere',
+  jina: 'Jina',
+  voyage: 'Voyage',
+  bfl: 'BFL',
   other: 'Other',
 };
 
@@ -160,6 +185,22 @@ export function modelRouteDeveloperLabel(developer: string, t: TFunction): strin
       return t('plugins.routes.developer.mistral');
     case 'step':
       return t('plugins.routes.developer.step');
+    case 'bytedance':
+      return t('plugins.routes.developer.bytedance');
+    case 'tencent':
+      return t('plugins.routes.developer.tencent');
+    case 'xiaomi':
+      return t('plugins.routes.developer.xiaomi');
+    case 'nvidia':
+      return t('plugins.routes.developer.nvidia');
+    case 'cohere':
+      return t('plugins.routes.developer.cohere');
+    case 'jina':
+      return t('plugins.routes.developer.jina');
+    case 'voyage':
+      return t('plugins.routes.developer.voyage');
+    case 'bfl':
+      return t('plugins.routes.developer.bfl');
     default:
       return t('plugins.routes.developer.other');
   }
@@ -180,10 +221,23 @@ export function inferModelFamily(modelId: string): ModelRouteDeveloper {
   if (normalized.includes('claude') || normalized.includes('anthropic')) {
     return 'anthropic';
   }
-  if (normalized.includes('gemini') || normalized.includes('gemma')) {
+  if (
+    normalized.includes('gemini')
+    || normalized.includes('gemma')
+    || normalized.startsWith('imagen-')
+    || normalized.startsWith('veo-')
+    || normalized.startsWith('text-embedding-004')
+  ) {
     return 'google';
   }
-  if (normalized.includes('qwen') || normalized.includes('qwq')) {
+  if (
+    normalized.includes('qwen')
+    || normalized.includes('qwq')
+    || normalized.startsWith('text-embedding-v')
+    || normalized.startsWith('wanx')
+    || normalized.startsWith('wan2')
+    || normalized.startsWith('gte-rerank')
+  ) {
     return 'qwen';
   }
   if (normalized.includes('deepseek')) {
@@ -193,6 +247,10 @@ export function inferModelFamily(modelId: string): ModelRouteDeveloper {
     normalized.includes('glm')
     || normalized.includes('zhipu')
     || normalized.includes('bigmodel')
+    || normalized.includes('cogview')
+    || normalized.includes('cogvideo')
+    || normalized === 'embedding-2'
+    || normalized === 'embedding-3'
   ) {
     return 'zhipu';
   }
@@ -202,17 +260,90 @@ export function inferModelFamily(modelId: string): ModelRouteDeveloper {
   if (normalized.includes('grok')) {
     return 'xai';
   }
-  if (normalized.includes('minimax') || normalized.includes('abab')) {
+  if (
+    normalized.includes('minimax')
+    || normalized.includes('abab')
+    || normalized.includes('hailuo')
+    || normalized.startsWith('speech-02')
+    || normalized.startsWith('video-01')
+  ) {
     return 'minimax';
+  }
+  if (
+    normalized.startsWith('nvidia/')
+    || normalized.startsWith('nemotron')
+    || normalized.startsWith('cosmos-')
+    || normalized.startsWith('magpie-tts')
+  ) {
+    return 'nvidia';
+  }
+  if (normalized.includes('hunyuan') || normalized.startsWith('tencent')) {
+    return 'tencent';
+  }
+  if (normalized.startsWith('mimo-') || normalized.includes('xiaomi')) {
+    return 'xiaomi';
+  }
+  if (
+    normalized.includes('doubao')
+    || normalized.includes('seedream')
+    || normalized.includes('seedance')
+    || normalized.includes('bytedance')
+  ) {
+    return 'bytedance';
+  }
+  if (normalized.startsWith('jina-') || normalized.startsWith('jina/')) {
+    return 'jina';
+  }
+  if (
+    normalized.includes('cohere')
+    || normalized.startsWith('embed-v')
+    || normalized.startsWith('embed-multilingual')
+    || normalized.startsWith('embed-english')
+    || normalized.startsWith('rerank-v')
+    || normalized.startsWith('rerank-multilingual')
+    || normalized.startsWith('rerank-english')
+  ) {
+    return 'cohere';
+  }
+  if (normalized.startsWith('voyage-') || normalized.startsWith('rerank-2')) {
+    return 'voyage';
+  }
+  if (
+    normalized.startsWith('flux-')
+    || normalized.startsWith('flux.')
+    || normalized.startsWith('black-forest-labs')
+  ) {
+    return 'bfl';
+  }
+  if (
+    normalized.includes('mistral')
+    || normalized.includes('mixtral')
+    || normalized.includes('codestral')
+    || normalized.startsWith('voxtral')
+  ) {
+    return 'mistral';
   }
   if (normalized.includes('llama')) {
     return 'meta';
   }
-  if (normalized.includes('mistral') || normalized.includes('mixtral')) {
-    return 'mistral';
-  }
-  if (normalized.startsWith('step-') || normalized.startsWith('stepfun')) {
+  if (
+    normalized.startsWith('step-')
+    || normalized.startsWith('stepfun')
+    || normalized.startsWith('stepaudio')
+  ) {
     return 'step';
+  }
+  if (
+    normalized.startsWith('text-embedding-')
+    || normalized.startsWith('whisper-')
+    || normalized.startsWith('tts-1')
+    || normalized.startsWith('dall-e-')
+    || normalized.startsWith('sora-')
+    || normalized.startsWith('gpt-image-')
+    || normalized.startsWith('chatgpt-image-')
+    || normalized.startsWith('gpt-realtime-')
+  ) {
+    return 'openai';
   }
   if (normalized.includes('gpt') || normalized.includes('codex')) {
     return 'openai';
@@ -1432,6 +1563,55 @@ const PRESET_NPM_DEVELOPER: Readonly<Record<string, ModelRouteDeveloper>> = {
   '@ai-sdk/xai': 'xai',
 };
 
+/** models.dev provider IDs mapped onto a built-in developer when the ID is generic. */
+const CATALOG_PROVIDER_DEVELOPER: Readonly<Record<string, ModelRouteDeveloper>> = {
+  anthropic: 'anthropic',
+  openai: 'openai',
+  google: 'google',
+  'google-vertex': 'google',
+  'google-vertex-anthropic': 'anthropic',
+  deepseek: 'deepseek',
+  alibaba: 'qwen',
+  'alibaba-cn': 'qwen',
+  'alibaba-coding-plan': 'qwen',
+  'alibaba-coding-plan-cn': 'qwen',
+  zhipuai: 'zhipu',
+  'zhipuai-coding-plan': 'zhipu',
+  zai: 'zhipu',
+  'zai-coding-plan': 'zhipu',
+  moonshotai: 'kimi',
+  'moonshotai-cn': 'kimi',
+  'kimi-for-coding': 'kimi',
+  xai: 'xai',
+  minimax: 'minimax',
+  'minimax-cn': 'minimax',
+  'minimax-coding-plan': 'minimax',
+  'minimax-cn-coding-plan': 'minimax',
+  meta: 'meta',
+  mistral: 'mistral',
+  stepfun: 'step',
+  bytedance: 'bytedance',
+  volcengine: 'bytedance',
+  ark: 'bytedance',
+  tencent: 'tencent',
+  'tencent-tokenhub': 'tencent',
+  'tencent-coding-plan': 'tencent',
+  xiaomi: 'xiaomi',
+  'xiaomi-token-plan-ams': 'xiaomi',
+  'xiaomi-token-plan-cn': 'xiaomi',
+  'xiaomi-token-plan-sgp': 'xiaomi',
+  nvidia: 'nvidia',
+  cohere: 'cohere',
+  jina: 'jina',
+  voyage: 'voyage',
+  'black-forest-labs': 'bfl',
+  bfl: 'bfl',
+};
+
+const NON_CHAT_PRESETS_BY_ID: ReadonlyMap<string, NonChatPresetModel> = new Map(
+  NON_CHAT_PRESET_MODELS.map((preset) => [preset.id.trim().toLowerCase(), preset]),
+);
+
 /** Developer a preset belongs to; ID inference wins over the npm hint. */
 export function inferPresetModelDeveloper(preset: PresetModel, npm?: string): ModelRouteDeveloper {
   const family = inferModelFamily(preset.id);
@@ -1445,6 +1625,102 @@ export function inferPresetModelDeveloper(preset: PresetModel, npm?: string): Mo
     }
   }
   return 'other';
+}
+
+/** One preset as offered by the model-route editor, with its route kind resolved. */
+export interface ModelRoutePresetModel extends PresetModel {
+  developer: ModelRouteDeveloper;
+  modelType: ModelRouteModelType;
+  /** Additional kinds this preset serves, e.g. `decider` for `decisions`. */
+  compatibleModelTypes?: readonly ModelRouteModelType[];
+}
+
+/** Minimal preset shape needed to infer a route model type. */
+export type PresetModelTypeSource = Partial<PresetModel> & {
+  id: string;
+  modelType?: string;
+};
+
+/**
+ * Infer a preset's route model type.
+ *
+ * An explicit supported `modelType` wins. Otherwise a non-text output modality
+ * is decisive; text-output presets fall back to ID keywords so embeddings,
+ * rerankers, audio and media generators are recognized without guessing.
+ */
+export function inferPresetModelType(preset: PresetModelTypeSource): ModelRouteModelType {
+  const explicit = preset.modelType?.trim().toLowerCase();
+  if (explicit && isBuiltinModelRouteModelType(explicit)) {
+    return explicit;
+  }
+  const normalizedId = preset.id.trim().toLowerCase();
+  const outputs = new Set(
+    (preset.modalities?.output ?? [])
+      .map((modality) => modality.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (outputs.has('video')) {
+    return 'video';
+  }
+  if (outputs.has('image')) {
+    return 'image';
+  }
+  if (outputs.has('audio')) {
+    return 'audio';
+  }
+  if (normalizedId.includes('rerank') || normalizedId.includes('colbert')) {
+    return 'rerank';
+  }
+  if (
+    normalizedId.includes('embed')
+    || normalizedId.includes('bge-')
+    || normalizedId.includes('voyage-')
+    || normalizedId.includes('jina-clip')
+  ) {
+    return 'embedding';
+  }
+  if (
+    normalizedId.includes('tts')
+    || normalizedId.includes('whisper')
+    || normalizedId.includes('transcribe')
+    || normalizedId.includes('asr')
+    || normalizedId.includes('speech')
+    || normalizedId.includes('voxtral')
+    || normalizedId.includes('realtime')
+    || normalizedId.includes('audio')
+    || normalizedId.includes('live-translate')
+    || normalizedId.includes('live-preview')
+    || normalizedId.includes('magpie')
+  ) {
+    return 'audio';
+  }
+  if (
+    normalizedId.includes('sora')
+    || normalizedId.includes('veo')
+    || normalizedId.includes('seedance')
+    || normalizedId.includes('cogvideo')
+    || normalizedId.includes('hailuo')
+    || normalizedId.includes('t2v')
+    || normalizedId.includes('i2v')
+    || normalizedId.includes('cosmos-transfer')
+    || normalizedId.includes('video')
+  ) {
+    return 'video';
+  }
+  if (
+    normalizedId.includes('image')
+    || normalizedId.includes('dall-e')
+    || normalizedId.includes('imagen')
+    || normalizedId.includes('seedream')
+    || normalizedId.includes('cogview')
+    || normalizedId.includes('flux-')
+    || normalizedId.includes('flux.')
+    || normalizedId.includes('wanx')
+    || normalizedId.includes('t2i')
+  ) {
+    return 'image';
+  }
+  return 'chat';
 }
 
 /**
@@ -1480,6 +1756,151 @@ export function collectPresetModelsForDeveloper(
   return collected;
 }
 
+function resolveCatalogModelDeveloper(model: CatalogPresetModel): ModelRouteDeveloper {
+  const family = inferModelFamily(model.id);
+  if (family !== 'other') {
+    return family;
+  }
+  const provider = CATALOG_PROVIDER_DEVELOPER[model.providerId.trim().toLowerCase()];
+  return provider ?? 'other';
+}
+
+/** L1 curated presets → curated non-chat presets → L2 models.dev catalog. */
+function collectModelRoutePresetCandidates(
+  presetModelsByNpm: Record<string, PresetModel[]>,
+  catalogModels: readonly CatalogPresetModel[] = [],
+): ModelRoutePresetModel[] {
+  const seen = new Set<string>();
+  const collected: ModelRoutePresetModel[] = [];
+  const push = (key: string, preset: ModelRoutePresetModel) => {
+    if (!key || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    collected.push(preset);
+  };
+
+  for (const [npm, presets] of Object.entries(presetModelsByNpm)) {
+    for (const preset of presets ?? []) {
+      const key = preset.id.trim().toLowerCase();
+      const nonChatOverride = NON_CHAT_PRESETS_BY_ID.get(key);
+      if (nonChatOverride) {
+        // Curated non-chat metadata fully owns shared IDs; never leak L1 chat
+        // capabilities such as reasoning/tool_call/attachment/variants.
+        push(key, nonChatOverride);
+      } else {
+        push(key, {
+          ...preset,
+          developer: inferPresetModelDeveloper(preset, npm),
+          modelType: inferPresetModelType(preset),
+        });
+      }
+    }
+  }
+
+  for (const preset of NON_CHAT_PRESET_MODELS) {
+    push(preset.id.trim().toLowerCase(), preset);
+  }
+
+  for (const model of catalogModels) {
+    const key = model.id.trim().toLowerCase();
+    if (!key || seen.has(key)) {
+      continue;
+    }
+    push(key, {
+      ...model,
+      developer: resolveCatalogModelDeveloper(model),
+      modelType: inferPresetModelType(model),
+    });
+  }
+
+  return collected;
+}
+
+/** Options narrowing the model-route editor's preset pick-list. */
+export interface CollectModelRoutePresetsOptions {
+  developer?: string;
+  modelType?: ModelRouteModelType;
+  catalogModels?: readonly CatalogPresetModel[];
+}
+
+/**
+ * Merge L1 presets, curated non-chat presets and the L2 catalog into one
+ * ordered, deduped pick-list.
+ *
+ * A built-in developer filters by exact developer; empty or custom developers
+ * list every preset. A non-chat `modelType` keeps matching presets (including
+ * `compatibleModelTypes`, e.g. `decider` for `decisions`); a missing or `chat`
+ * type keeps every kind so users can search non-chat models before changing
+ * the type.
+ */
+export function collectModelRoutePresets(
+  presetModelsByNpm: Record<string, PresetModel[]>,
+  options: CollectModelRoutePresetsOptions = {},
+): ModelRoutePresetModel[] {
+  const requestedDeveloper = options.developer?.trim().toLowerCase() ?? '';
+  const filterDeveloper = requestedDeveloper && isBuiltinModelRouteDeveloper(requestedDeveloper)
+    ? requestedDeveloper
+    : '';
+  const requestedModelType = options.modelType;
+  const filterModelType = requestedModelType && requestedModelType !== 'chat'
+    ? requestedModelType
+    : '';
+  return collectModelRoutePresetCandidates(presetModelsByNpm, options.catalogModels)
+    .filter((preset) => {
+      if (filterDeveloper && preset.developer !== filterDeveloper) {
+        return false;
+      }
+      if (
+        filterModelType
+        && preset.modelType !== filterModelType
+        && !preset.compatibleModelTypes?.includes(filterModelType)
+      ) {
+        return false;
+      }
+      return true;
+    });
+}
+
+/** Exact (case-insensitive) preset lookup: curated non-chat / L1, then L2. */
+export function findModelRoutePresetById(
+  modelId: string,
+  presetModelsByNpm: Record<string, PresetModel[]>,
+  catalogModels: readonly CatalogPresetModel[] = [],
+): ModelRoutePresetModel | undefined {
+  const key = modelId.trim().toLowerCase();
+  if (!key) {
+    return undefined;
+  }
+  const nonChat = NON_CHAT_PRESETS_BY_ID.get(key);
+  if (nonChat) {
+    return nonChat;
+  }
+  for (const [npm, presets] of Object.entries(presetModelsByNpm)) {
+    for (const preset of presets ?? []) {
+      if (preset.id.trim().toLowerCase() !== key) {
+        continue;
+      }
+      return {
+        ...preset,
+        developer: inferPresetModelDeveloper(preset, npm),
+        modelType: inferPresetModelType(preset),
+      };
+    }
+  }
+  for (const model of catalogModels) {
+    if (model.id.trim().toLowerCase() !== key) {
+      continue;
+    }
+    return {
+      ...model,
+      developer: resolveCatalogModelDeveloper(model),
+      modelType: inferPresetModelType(model),
+    };
+  }
+  return undefined;
+}
+
 /** Fields the model-info dialog reads from one picked preset. */
 export interface PresetModelRouteFields {
   modelId: string;
@@ -1493,32 +1914,42 @@ export interface PresetModelRouteFields {
 export function presetModelToRouteFields(
   preset: PresetModel,
   fallbackDeveloper?: string,
+  preferredModelType?: ModelRouteModelType,
 ): PresetModelRouteFields {
-  const inferredDeveloper = inferModelFamily(preset.id);
+  const routePreset = preset as Partial<ModelRoutePresetModel>;
+  const explicitDeveloper = typeof routePreset.developer === 'string'
+    ? routePreset.developer.trim()
+    : '';
+  const inferredDeveloper = explicitDeveloper || inferModelFamily(preset.id);
+  const normalizedDeveloper = normalizeDeveloperName(inferredDeveloper);
   const fallback = fallbackDeveloper?.trim();
-  const developer = inferredDeveloper !== 'other'
-    ? inferredDeveloper
+  const developer = normalizedDeveloper !== 'other'
+    ? normalizedDeveloper
     : fallback || 'other';
+  const modelType = preferredModelType
+    && routePreset.compatibleModelTypes?.includes(preferredModelType)
+    ? preferredModelType
+    : inferPresetModelType(preset);
+  const explicitVision = Boolean((preset as Partial<NonChatPresetModel>).vision);
   const inputModalities = preset.modalities?.input?.length
     ? [...preset.modalities.input]
     : ['text'];
   const outputModalities = preset.modalities?.output?.length
     ? [...preset.modalities.output]
     : ['text'];
-  const onlyImageOutput = outputModalities.every((modality) => modality === 'image');
   return {
     modelId: preset.id,
     displayName: preset.name?.trim() || preset.id,
     developer,
-    modelType: onlyImageOutput ? 'image' : 'chat',
+    modelType,
     modelCard: {
       contextLimit: preset.contextLimit ?? null,
       maxOutputTokens: preset.outputLimit ?? null,
       toolCall: Boolean(preset.tool_call),
-      vision: Boolean(preset.attachment) || inputModalities.includes('image'),
+      vision: explicitVision || Boolean(preset.attachment) || inputModalities.includes('image'),
       reasoning: Boolean(preset.reasoning),
       reasoningEfforts: collectPresetReasoningEfforts(preset.variants),
-      temperature: preset.temperature !== false,
+      temperature: modelType === 'chat' ? preset.temperature !== false : Boolean(preset.temperature),
       inputModalities,
       outputModalities,
     },

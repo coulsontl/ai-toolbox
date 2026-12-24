@@ -8598,6 +8598,14 @@
         "meta": "Meta",
         "mistral": "Mistral",
         "step": "StepFun",
+        "bytedance": "ByteDance",
+        "tencent": "Tencent",
+        "xiaomi": "Xiaomi",
+        "nvidia": "Nvidia",
+        "cohere": "Cohere",
+        "jina": "Jina",
+        "voyage": "Voyage",
+        "bfl": "BFL",
         "other": "Other"
       },
       "modelType": {

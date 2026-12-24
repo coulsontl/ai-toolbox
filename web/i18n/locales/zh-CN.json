@@ -8595,6 +8595,14 @@
         "meta": "Meta",
         "mistral": "Mistral",
         "step": "阶跃",
+        "bytedance": "字节跳动",
+        "tencent": "腾讯",
+        "xiaomi": "小米",
+        "nvidia": "NVIDIA",
+        "cohere": "Cohere",
+        "jina": "Jina",
+        "voyage": "Voyage",
+        "bfl": "BFL",
         "other": "其他"
       },
       "modelType": {

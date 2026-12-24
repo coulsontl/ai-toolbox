@@ -6,12 +6,14 @@
  * of the plugin center already understands, so the accounts table, the
  * add-to-CLI flow and the model router can treat them as normal channels.
  *
- * Everything here is deterministic and dependency-free (type-only imports) so
- * it can be unit tested without React, Tauri or the Bun host.
+ * Everything here is deterministic and dependency-free (type-only `@/`
+ * imports plus the pure non-chat preset table) so it can be unit tested
+ * without React, Tauri or the Bun host.
  */
 
 import type { TFunction } from 'i18next';
 import type { PresetModel } from '@/constants/presetModels';
+import { NON_CHAT_PRESET_MODELS } from './nonChatPresetModels';
 import type {
   ChannelKeyQuotaSnapshot,
   ChannelQuotaItem,
@@ -1360,29 +1362,42 @@ export function buildChannelTableGridLayout(
 }
 
 /**
- * Preset models offered for one protocol, deduped by ID in JSON order.
+ * Preset models offered for one protocol, deduped by ID in order.
  *
- * The map is passed in rather than imported so tests and callers can use the
- * live `PRESET_MODELS` object without this module depending on app startup.
+ * Chat protocols read their npm group from `presetModelsByNpm`; non-chat
+ * protocols read from the curated `NON_CHAT_PRESET_MODELS` table by protocol
+ * capability. The map is passed in rather than imported so tests and callers
+ * can use the live `PRESET_MODELS` object without this module depending on
+ * app startup.
  */
 export function collectPresetModelsForProtocol(
   presetModelsByNpm: Record<string, PresetModel[]>,
   protocol: CustomChannelProtocol,
 ): PresetModel[] {
-  const npm = PROTOCOL_PRESET_NPM[protocol];
-  if (!npm) {
-    return [];
-  }
   const seen = new Set<string>();
   const presets: PresetModel[] = [];
-  for (const preset of presetModelsByNpm[npm] ?? []) {
+  const push = (preset: PresetModel) => {
     const id = preset.id.trim();
     const key = id.toLowerCase();
     if (!id || seen.has(key)) {
-      continue;
+      return;
     }
     seen.add(key);
     presets.push(preset);
+  };
+
+  const npm = PROTOCOL_PRESET_NPM[protocol];
+  if (npm) {
+    for (const preset of presetModelsByNpm[npm] ?? []) {
+      push(preset);
+    }
+    return presets;
+  }
+
+  for (const preset of NON_CHAT_PRESET_MODELS) {
+    if (preset.protocols.includes(protocol)) {
+      push(preset);
+    }
   }
   return presets;
 }

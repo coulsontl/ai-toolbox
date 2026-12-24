@@ -14,6 +14,7 @@ import {
   buildModelRouteProviderModelIds,
   buildModelRouteTableGridLayout,
   collectModelRouteModelTypeOptions,
+  collectModelRoutePresets,
   collectModelRouteProviderOptions,
   collectModelRouteTagOptions,
   collectPresetModelsForDeveloper,
@@ -32,6 +33,7 @@ import {
   EMPTY_MODEL_ROUTE_PRICING_DRAFT,
   filterModelRoutePreviewGroups,
   filterModelRoutes,
+  findModelRoutePresetById,
   flattenModelRouteConditions,
   formatModelRouteConditionSummary,
   formatModelRouterRetrySummary,
@@ -44,15 +46,19 @@ import {
   inferImportedModelDeveloper,
   inferModelFamily,
   inferPluginProtocolLabel,
+  inferPresetModelType,
   isNestedModelRouteCondition,
   isPricingDraftEmpty,
+  MODEL_DEVELOPER_BRAND,
   MODEL_ROUTE_CONDITION_FIELD_KEYS,
   MODEL_ROUTE_DAILY_TIME_PATTERN,
+  MODEL_ROUTE_DEVELOPER_ORDER,
   MODEL_ROUTE_HEADER_SUGGESTIONS,
   MODEL_ROUTE_MODEL_TYPES,
   MODEL_ROUTE_OPTIONAL_COLUMNS,
   MODEL_ROUTE_REASONING_EFFORTS,
   MODEL_ROUTE_REQUEST_FORMATS,
+  modelRouteDeveloperLabel,
   modelRouteModelTypeLabel,
   normalizeModelRouteCard,
   normalizeModelRouteColumnVisibility,
@@ -71,6 +77,7 @@ import {
   validateModelRouteTargetWhen,
   type ModelRouteChannelAvailability,
 } from '../../../../../features/coding/plugins/utils/modelRouteHelpers.ts';
+import { NON_CHAT_PRESET_MODELS } from '../../../../../features/coding/plugins/utils/nonChatPresetModels.ts';
 
 test('inferModelFamily classifies mainstream model IDs by vendor', () => {
   assert.equal(inferModelFamily('claude-sonnet-4-6'), 'anthropic');
@@ -97,6 +104,173 @@ test('inferModelFamily classifies mainstream model IDs by vendor', () => {
   assert.equal(inferModelFamily('stepfun-3'), 'step');
   assert.equal(inferModelFamily('agnes-3.0-flash'), 'other');
   assert.equal(inferModelFamily(''), 'other');
+});
+
+test('inferModelFamily recognizes non-chat model and vendor prefixes', () => {
+  // OpenAI non-chat families.
+  assert.equal(inferModelFamily('text-embedding-3-large'), 'openai');
+  assert.equal(inferModelFamily('text-embedding-3-small'), 'openai');
+  assert.equal(inferModelFamily('text-embedding-ada-002'), 'openai');
+  assert.equal(inferModelFamily('whisper-1'), 'openai');
+  assert.equal(inferModelFamily('tts-1'), 'openai');
+  assert.equal(inferModelFamily('tts-1-hd'), 'openai');
+  assert.equal(inferModelFamily('dall-e-3'), 'openai');
+  assert.equal(inferModelFamily('sora-2'), 'openai');
+  assert.equal(inferModelFamily('gpt-image-2'), 'openai');
+  assert.equal(inferModelFamily('chatgpt-image-latest'), 'openai');
+  assert.equal(inferModelFamily('gpt-realtime-2.1'), 'openai');
+  assert.equal(inferModelFamily('gpt-4o-transcribe'), 'openai');
+
+  // Google non-chat families; Qwen embedding/rerank/wan prefixes.
+  assert.equal(inferModelFamily('text-embedding-004'), 'google');
+  assert.equal(inferModelFamily('gemini-embedding-2'), 'google');
+  assert.equal(inferModelFamily('imagen-4.0-generate-001'), 'google');
+  assert.equal(inferModelFamily('veo-3.1-fast'), 'google');
+  assert.equal(inferModelFamily('text-embedding-v4'), 'qwen');
+  assert.equal(inferModelFamily('text-embedding-v3'), 'qwen');
+  assert.equal(inferModelFamily('wanx2.1-t2i-plus'), 'qwen');
+  assert.equal(inferModelFamily('wan2.2-t2v-plus'), 'qwen');
+  assert.equal(inferModelFamily('gte-rerank-v2'), 'qwen');
+
+  // ByteDance / Tencent / Xiaomi / Nvidia.
+  assert.equal(inferModelFamily('doubao-embedding-vision-251215'), 'bytedance');
+  assert.equal(inferModelFamily('doubao-seedream-5-0'), 'bytedance');
+  assert.equal(inferModelFamily('doubao-seedance-2-5-260628'), 'bytedance');
+  assert.equal(inferModelFamily('seedream-4-0'), 'bytedance');
+  assert.equal(inferModelFamily('seedance-2-0'), 'bytedance');
+  assert.equal(inferModelFamily('bytedance-model'), 'bytedance');
+  assert.equal(inferModelFamily('hunyuan-large'), 'tencent');
+  assert.equal(inferModelFamily('tencent-hunyuan'), 'tencent');
+  assert.equal(inferModelFamily('mimo-v2.5-tts'), 'xiaomi');
+  assert.equal(inferModelFamily('xiaomi-model'), 'xiaomi');
+  assert.equal(inferModelFamily('nvidia/llama-nemotron-embed-vl-1b-v2'), 'nvidia');
+  assert.equal(inferModelFamily('nvidia/rerank-qa-mistral-4b'), 'nvidia');
+  assert.equal(inferModelFamily('nemotron-4'), 'nvidia');
+  assert.equal(inferModelFamily('cosmos-transfer2_5-2b'), 'nvidia');
+  assert.equal(inferModelFamily('magpie-tts-zeroshot'), 'nvidia');
+
+  // Jina / Cohere / Voyage / BFL / Mistral / Zhipu / MiniMax / Step.
+  assert.equal(inferModelFamily('jina-embeddings-v4'), 'jina');
+  assert.equal(inferModelFamily('jina/rerank'), 'jina');
+  assert.equal(inferModelFamily('cohere-embed'), 'cohere');
+  assert.equal(inferModelFamily('embed-v4.0'), 'cohere');
+  assert.equal(inferModelFamily('embed-multilingual-v3.0'), 'cohere');
+  assert.equal(inferModelFamily('embed-english-v3.0'), 'cohere');
+  assert.equal(inferModelFamily('rerank-v3.5'), 'cohere');
+  assert.equal(inferModelFamily('rerank-multilingual-v3.0'), 'cohere');
+  assert.equal(inferModelFamily('rerank-english-v3.0'), 'cohere');
+  assert.equal(inferModelFamily('voyage-3.5'), 'voyage');
+  assert.equal(inferModelFamily('voyage-multimodal-3'), 'voyage');
+  assert.equal(inferModelFamily('rerank-2.5'), 'voyage');
+  assert.equal(inferModelFamily('rerank-2'), 'voyage');
+  assert.equal(inferModelFamily('flux-2-max'), 'bfl');
+  assert.equal(inferModelFamily('flux.1-pro'), 'bfl');
+  assert.equal(inferModelFamily('black-forest-labs/flux'), 'bfl');
+  assert.equal(inferModelFamily('voxtral-mini-latest'), 'mistral');
+  assert.equal(inferModelFamily('codestral-embed'), 'mistral');
+  assert.equal(inferModelFamily('cogview-4'), 'zhipu');
+  assert.equal(inferModelFamily('cogvideox-3'), 'zhipu');
+  assert.equal(inferModelFamily('embedding-2'), 'zhipu');
+  assert.equal(inferModelFamily('embedding-3'), 'zhipu');
+  assert.equal(inferModelFamily('MiniMax-Hailuo-02'), 'minimax');
+  assert.equal(inferModelFamily('speech-02-hd'), 'minimax');
+  assert.equal(inferModelFamily('video-01'), 'minimax');
+  assert.equal(inferModelFamily('stepaudio-2.5-asr'), 'step');
+  assert.equal(inferModelFamily('step-tts-2'), 'step');
+
+  // Unknown embeddings and unrelated IDs stay under `other`.
+  assert.equal(inferModelFamily('BAAI/bge-m3'), 'other');
+  assert.equal(inferModelFamily('bge-reranker-v2-m3'), 'other');
+  assert.equal(inferModelFamily('meta-llama-4'), 'meta');
+});
+
+test('inferPresetModelType prefers explicit type, then output modality, then ID keywords', () => {
+  assert.equal(
+    inferPresetModelType({
+      id: 'custom-model',
+      modelType: 'video',
+      modalities: { input: ['text'], output: ['image'] },
+    }),
+    'video',
+  );
+  assert.equal(
+    inferPresetModelType({
+      id: 'custom-model',
+      modelType: 'bogus',
+      modalities: { input: ['text'], output: ['audio'] },
+    }),
+    'audio',
+  );
+  assert.equal(
+    inferPresetModelType({
+      id: 'opaque-1',
+      modalities: { input: ['text'], output: ['video'] },
+    }),
+    'video',
+  );
+  assert.equal(
+    inferPresetModelType({
+      id: 'opaque-2',
+      modalities: { input: ['text', 'image'], output: ['image'] },
+    }),
+    'image',
+  );
+
+  assert.equal(inferPresetModelType({ id: 'text-embedding-3-large' }), 'embedding');
+  assert.equal(inferPresetModelType({ id: 'BAAI/bge-m3' }), 'embedding');
+  assert.equal(inferPresetModelType({ id: 'voyage-3.5' }), 'embedding');
+  assert.equal(inferPresetModelType({ id: 'jina-clip-v2' }), 'embedding');
+  assert.equal(inferPresetModelType({ id: 'BAAI/bge-reranker-v2-m3' }), 'rerank');
+  assert.equal(inferPresetModelType({ id: 'jina-colbert-v2' }), 'rerank');
+
+  assert.equal(inferPresetModelType({ id: 'whisper-1' }), 'audio');
+  assert.equal(inferPresetModelType({ id: 'gpt-realtime-2.1' }), 'audio');
+  assert.equal(inferPresetModelType({ id: 'gemini-3.5-live-translate-preview' }), 'audio');
+  assert.equal(inferPresetModelType({ id: 'voxtral-mini-latest' }), 'audio');
+  assert.equal(inferPresetModelType({ id: 'qwen3-asr-flash' }), 'audio');
+
+  assert.equal(inferPresetModelType({ id: 'sora-2' }), 'video');
+  assert.equal(inferPresetModelType({ id: 'veo-3.1' }), 'video');
+  assert.equal(inferPresetModelType({ id: 'wan2.2-t2v-plus' }), 'video');
+  assert.equal(inferPresetModelType({ id: 'MiniMax-Hailuo-02' }), 'video');
+
+  assert.equal(inferPresetModelType({ id: 'dall-e-3' }), 'image');
+  assert.equal(inferPresetModelType({ id: 'imagen-4.0' }), 'image');
+  assert.equal(inferPresetModelType({ id: 'flux-2-max' }), 'image');
+  assert.equal(inferPresetModelType({ id: 'doubao-seedream-5-0' }), 'image');
+  assert.equal(inferPresetModelType({ id: 'wanx2.1-t2i-plus' }), 'image');
+  assert.equal(inferPresetModelType({ id: 'cogview-4' }), 'image');
+
+  assert.equal(inferPresetModelType({ id: 'gpt-5.1' }), 'chat');
+  assert.equal(
+    inferPresetModelType({
+      id: 'xiaomi/mimo-v2-omni',
+      modalities: { input: ['text', 'image', 'audio'], output: ['text'] },
+    }),
+    'chat',
+  );
+  assert.equal(
+    inferPresetModelType({
+      id: 'Qwen/Qwen3-Omni-30B-A3B-Thinking',
+      modalities: { input: ['text', 'audio'], output: ['text'] },
+    }),
+    'chat',
+  );
+  assert.equal(
+    inferPresetModelType({
+      id: 'qwen-omni-turbo-realtime',
+      modalities: { input: ['text', 'audio'], output: ['text', 'audio'] },
+    }),
+    'audio',
+  );
+  assert.equal(
+    inferPresetModelType({ id: 'decider', modelType: 'systemone' }),
+    'systemone',
+  );
+  assert.equal(
+    inferPresetModelType({ id: 'decision-x', modelType: 'decisions' }),
+    'decisions',
+  );
 });
 
 test('resolveModelRouteDeveloper prefers an explicit developer over ID, displayName and single channel', () => {
@@ -358,6 +532,61 @@ test('filterModelRoutes matches developer, model type and remark', () => {
   assert.deepEqual(search('embedding'), ['route-vector']);
   assert.deepEqual(search('向量模型'), ['route-vector']);
   assert.deepEqual(search('my gateway'), ['route-custom']);
+});
+
+test('MODEL_ROUTE_DEVELOPER_ORDER appends non-chat vendors before other', () => {
+  assert.deepEqual(
+    [...MODEL_ROUTE_DEVELOPER_ORDER],
+    [
+      'anthropic',
+      'openai',
+      'google',
+      'deepseek',
+      'qwen',
+      'zhipu',
+      'kimi',
+      'xai',
+      'minimax',
+      'meta',
+      'mistral',
+      'step',
+      'bytedance',
+      'tencent',
+      'xiaomi',
+      'nvidia',
+      'cohere',
+      'jina',
+      'voyage',
+      'bfl',
+      'other',
+    ],
+  );
+  assert.equal(MODEL_DEVELOPER_BRAND.bytedance, 'ByteDance');
+  assert.equal(MODEL_DEVELOPER_BRAND.tencent, 'Tencent');
+  assert.equal(MODEL_DEVELOPER_BRAND.xiaomi, 'Xiaomi');
+  assert.equal(MODEL_DEVELOPER_BRAND.nvidia, 'Nvidia');
+  assert.equal(MODEL_DEVELOPER_BRAND.cohere, 'Cohere');
+  assert.equal(MODEL_DEVELOPER_BRAND.jina, 'Jina');
+  assert.equal(MODEL_DEVELOPER_BRAND.voyage, 'Voyage');
+  assert.equal(MODEL_DEVELOPER_BRAND.bfl, 'BFL');
+
+  const t = ((key: string) => key) as unknown as TFunction;
+  for (const developer of [
+    'bytedance',
+    'tencent',
+    'xiaomi',
+    'nvidia',
+    'cohere',
+    'jina',
+    'voyage',
+    'bfl',
+  ]) {
+    assert.equal(
+      modelRouteDeveloperLabel(developer, t),
+      `plugins.routes.developer.${developer}`,
+    );
+  }
+  assert.equal(modelRouteDeveloperLabel('My Gateway', t), 'My Gateway');
 });
 
 test('MODEL_ROUTE_MODEL_TYPES and labels cover all eight route kinds', () => {
@@ -1289,6 +1518,295 @@ test('collectPresetModelsForDeveloper flattens, filters and dedupes in JSON orde
   assert.equal(collectPresetModelsForDeveloper(presetMap, 'my-vendor').length, 5);
 });
 
+test('collectModelRoutePresets merges L1, curated non-chat and L2 presets with precedence', () => {
+  const presetMap = {
+    '@ai-sdk/openai': [
+      presetFixture({ id: 'gpt-test', name: 'GPT Test' }),
+      presetFixture({
+        id: 'gemini-2.5-flash-image',
+        name: 'L1 Gemini Image',
+        modalities: { input: ['text'], output: ['text', 'image'] },
+      }),
+      presetFixture({ id: 'text-embedding-3-small', name: 'L1 Dup Embedding' }),
+    ],
+    '@ai-sdk/anthropic': [presetFixture({ id: 'claude-test', name: 'Claude Test' })],
+  };
+  const catalogModels = [
+    {
+      id: 'gpt-test',
+      name: 'Catalog GPT Duplicate',
+      npm: '@ai-sdk/openai',
+      providerId: 'openai',
+    },
+    {
+      id: 'catalog-embed',
+      name: 'Catalog Embed',
+      npm: '@ai-sdk/openai',
+      providerId: 'cohere',
+    },
+    {
+      id: 'gpt-image-catalog',
+      name: 'Catalog Image',
+      npm: '@ai-sdk/openai',
+      providerId: 'openai',
+      modalities: { input: ['text'], output: ['image'] },
+    },
+    {
+      id: 'some-video-x',
+      name: 'Catalog Video',
+      npm: '@ai-sdk/openai-compatible',
+      providerId: 'tencent',
+      modalities: { input: ['text'], output: ['video'] },
+    },
+  ];
+
+  const all = collectModelRoutePresets(presetMap, { catalogModels });
+  const allIds = all.map((preset) => preset.id);
+  assert.deepEqual(
+    allIds.slice(0, 4),
+    ['gpt-test', 'gemini-2.5-flash-image', 'text-embedding-3-small', 'claude-test'],
+  );
+  assert.equal(
+    new Set(allIds.map((id) => id.toLowerCase())).size,
+    allIds.length,
+    'merged presets must be globally unique',
+  );
+
+  // Shared IDs keep one entry with curated non-chat metadata.
+  assert.equal(allIds.filter((id) => id === 'gemini-2.5-flash-image').length, 1);
+  const geminiImage = all.find((preset) => preset.id === 'gemini-2.5-flash-image');
+  assert.equal(geminiImage?.modelType, 'image');
+  assert.equal(geminiImage?.developer, 'google');
+  assert.equal(geminiImage?.name, 'Gemini 2.5 Flash Image');
+  assert.equal(geminiImage?.contextLimit, 32768);
+  assert.equal(allIds.filter((id) => id === 'text-embedding-3-small').length, 1);
+  const embedding = all.find((preset) => preset.id === 'text-embedding-3-small');
+  assert.equal(embedding?.modelType, 'embedding');
+  assert.equal(embedding?.developer, 'openai');
+  assert.equal(embedding?.contextLimit, 8191);
+
+  // L1 precedes curated non-chat presets, which precede L2 catalog entries.
+  assert.ok(allIds.indexOf('claude-test') < allIds.indexOf('text-embedding-3-large'));
+  const lastCuratedIndex = allIds.indexOf('system-one');
+  assert.ok(lastCuratedIndex < allIds.indexOf('catalog-embed'));
+  assert.ok(allIds.indexOf('catalog-embed') < allIds.indexOf('gpt-image-catalog'));
+  assert.ok(allIds.indexOf('gpt-image-catalog') < allIds.indexOf('some-video-x'));
+
+  // L1 wins over a same-ID catalog entry.
+  assert.equal(allIds.filter((id) => id === 'gpt-test').length, 1);
+  const gptTest = all.find((preset) => preset.id === 'gpt-test');
+  assert.equal(gptTest?.name, 'GPT Test');
+  assert.equal(gptTest?.modelType, 'chat');
+
+  // L2 generic IDs use providerId mapping; output modality infers the type.
+  const catalogEmbed = all.find((preset) => preset.id === 'catalog-embed');
+  assert.equal(catalogEmbed?.developer, 'cohere');
+  assert.equal(catalogEmbed?.modelType, 'embedding');
+  const catalogVideo = all.find((preset) => preset.id === 'some-video-x');
+  assert.equal(catalogVideo?.developer, 'tencent');
+  assert.equal(catalogVideo?.modelType, 'video');
+});
+
+test('collectModelRoutePresets filters by developer and non-chat model type', () => {
+  const presetMap = {
+    '@ai-sdk/openai': [
+      presetFixture({ id: 'gpt-test', name: 'GPT Test' }),
+      presetFixture({ id: 'gemini-2.5-flash-image', name: 'L1 Gemini Image' }),
+    ],
+  };
+  const catalogModels = [
+    {
+      id: 'gpt-image-catalog',
+      name: 'Catalog Image',
+      npm: '@ai-sdk/openai',
+      providerId: 'openai',
+      modalities: { input: ['text'], output: ['image'] },
+    },
+  ];
+
+  const openaiImages = collectModelRoutePresets(presetMap, {
+    developer: 'openai',
+    modelType: 'image',
+    catalogModels,
+  });
+  assert.ok(openaiImages.length > 0);
+  assert.ok(openaiImages.every((preset) =>
+    preset.developer === 'openai' && preset.modelType === 'image'));
+  const openaiImageIds = openaiImages.map((preset) => preset.id);
+  assert.ok(openaiImageIds.includes('dall-e-3'));
+  assert.ok(openaiImageIds.includes('gpt-image-2'));
+  assert.ok(openaiImageIds.includes('gpt-image-catalog'));
+  assert.equal(openaiImageIds.includes('gemini-2.5-flash-image'), false);
+  assert.equal(openaiImageIds.includes('sora-2'), false);
+  assert.equal(openaiImageIds.includes('gpt-test'), false);
+
+  // A missing type and an explicit `chat` both show every kind for the vendor.
+  const openaiAll = collectModelRoutePresets(presetMap, {
+    developer: 'openai',
+    catalogModels,
+  });
+  const openaiChat = collectModelRoutePresets(presetMap, {
+    developer: 'openai',
+    modelType: 'chat',
+    catalogModels,
+  });
+  const openaiAllIds = openaiAll.map((preset) => preset.id);
+  assert.deepEqual(openaiChat.map((preset) => preset.id), openaiAllIds);
+  assert.ok(openaiAllIds.includes('gpt-test'));
+  assert.ok(openaiAllIds.includes('text-embedding-3-small'));
+  assert.ok(openaiAllIds.includes('dall-e-3'));
+  assert.ok(openaiAllIds.includes('sora-2'));
+  assert.ok(openaiAllIds.indexOf('gpt-test') < openaiAllIds.indexOf('dall-e-3'));
+  assert.ok(openaiAll.every((preset) => preset.developer === 'openai'));
+
+  // Custom or empty developers do not filter by vendor.
+  const customImages = collectModelRoutePresets(presetMap, {
+    developer: 'my-vendor',
+    modelType: 'image',
+    catalogModels,
+  });
+  assert.ok(customImages.some((preset) => preset.id === 'gemini-2.5-flash-image'));
+  assert.ok(customImages.some((preset) => preset.id === 'dall-e-3'));
+  const unfiltered = collectModelRoutePresets(presetMap, { catalogModels });
+  assert.equal(
+    collectModelRoutePresets(presetMap, { developer: 'my-vendor', catalogModels }).length,
+    unfiltered.length,
+  );
+  assert.ok(unfiltered.length > openaiAll.length);
+
+  // `decider` answers decisions via compatibleModelTypes.
+  assert.deepEqual(
+    collectModelRoutePresets(presetMap, { modelType: 'decisions' }).map((preset) => preset.id),
+    ['decider'],
+  );
+  assert.deepEqual(
+    collectModelRoutePresets(presetMap, { modelType: 'systemone' }).map((preset) => preset.id),
+    ['decider', 'system-one'],
+  );
+  assert.ok(
+    collectModelRoutePresets(presetMap, { modelType: 'video' })
+      .every((preset) => preset.modelType === 'video'),
+  );
+  assert.ok(
+    collectModelRoutePresets(presetMap, { modelType: 'audio' })
+      .every((preset) => preset.modelType === 'audio'),
+  );
+  assert.ok(
+    collectModelRoutePresets(presetMap, { modelType: 'rerank' })
+      .every((preset) => preset.modelType === 'rerank'),
+  );
+  assert.ok(
+    collectModelRoutePresets(presetMap, { modelType: 'embedding' })
+      .every((preset) => preset.modelType === 'embedding'),
+  );
+});
+
+test('shared non-chat preset IDs do not inherit L1 chat capabilities', () => {
+  const presetMap = {
+    '@ai-sdk/google': [
+      presetFixture({
+        id: 'gemini-2.5-flash-image',
+        name: 'L1 Gemini Image',
+        reasoning: true,
+        tool_call: true,
+        attachment: true,
+        modalities: { input: ['text', 'image'], output: ['text', 'image'] },
+      }),
+    ],
+  };
+
+  const collected = collectModelRoutePresets(presetMap);
+  const collectedPreset = collected.find((preset) => preset.id === 'gemini-2.5-flash-image');
+  assert.ok(collectedPreset);
+  const collectedFields = presetModelToRouteFields(collectedPreset);
+  assert.equal(collectedFields.modelType, 'image');
+  assert.equal(collectedFields.modelCard.reasoning, false);
+  assert.equal(collectedFields.modelCard.toolCall, false);
+  assert.deepEqual(collectedFields.modelCard.outputModalities, ['image']);
+
+  const found = findModelRoutePresetById('gemini-2.5-flash-image', presetMap);
+  assert.ok(found);
+  const foundFields = presetModelToRouteFields(found);
+  assert.equal(foundFields.modelType, 'image');
+  assert.equal(foundFields.modelCard.reasoning, false);
+  assert.equal(foundFields.modelCard.toolCall, false);
+});
+
+test('findModelRoutePresetById looks up curated non-chat, L1 and L2 presets case-insensitively', () => {
+  const presetMap = {
+    '@ai-sdk/openai': [
+      presetFixture({ id: 'gpt-test', name: 'GPT Test' }),
+      presetFixture({ id: 'gemini-2.5-flash-image', name: 'L1 Gemini Image' }),
+    ],
+    '@ai-sdk/anthropic': [presetFixture({ id: 'claude-test', name: 'Claude Test' })],
+  };
+  const catalogModels = [
+    {
+      id: 'gpt-test',
+      name: 'Catalog GPT Duplicate',
+      npm: '@ai-sdk/openai',
+      providerId: 'openai',
+    },
+    {
+      id: 'catalog-embed',
+      name: 'Catalog Embed',
+      npm: '@ai-sdk/openai',
+      providerId: 'cohere',
+    },
+    {
+      id: 'some-video-x',
+      name: 'Catalog Video',
+      npm: '@ai-sdk/openai-compatible',
+      providerId: 'tencent',
+      modalities: { input: ['text'], output: ['video'] },
+    },
+  ];
+
+  const dallE = findModelRoutePresetById('  DALL-E-3 ', presetMap, catalogModels);
+  assert.equal(dallE?.id, 'dall-e-3');
+  assert.equal(dallE?.developer, 'openai');
+  assert.equal(dallE?.modelType, 'image');
+  assert.deepEqual(dallE?.modalities?.output, ['image']);
+
+  const decider = findModelRoutePresetById('DECIDER', presetMap, catalogModels);
+  assert.equal(decider?.modelType, 'systemone');
+  assert.deepEqual(decider?.compatibleModelTypes, ['decisions']);
+  assert.deepEqual(
+    (decider as { protocols?: readonly string[] } | undefined)?.protocols,
+    ['typesafe-systemone', 'openai-decisions'],
+  );
+  assert.equal(decider?.developer, 'other');
+
+  const geminiImage = findModelRoutePresetById(
+    'gemini-2.5-flash-image',
+    presetMap,
+    catalogModels,
+  );
+  assert.equal(geminiImage?.modelType, 'image');
+  assert.equal(geminiImage?.developer, 'google');
+  assert.equal(geminiImage?.name, 'Gemini 2.5 Flash Image');
+  assert.equal(geminiImage?.contextLimit, 32768);
+
+  const claude = findModelRoutePresetById('claude-test', presetMap, catalogModels);
+  assert.equal(claude?.modelType, 'chat');
+  assert.equal(claude?.developer, 'anthropic');
+
+  // L1 wins over a same-ID L2 catalog entry.
+  const gpt = findModelRoutePresetById('gpt-test', presetMap, catalogModels);
+  assert.equal(gpt?.name, 'GPT Test');
+  assert.equal(gpt?.modelType, 'chat');
+
+  const catalogEmbed = findModelRoutePresetById('catalog-embed', presetMap, catalogModels);
+  assert.equal(catalogEmbed?.developer, 'cohere');
+  assert.equal(catalogEmbed?.modelType, 'embedding');
+  const catalogVideo = findModelRoutePresetById('some-video-x', presetMap, catalogModels);
+  assert.equal(catalogVideo?.developer, 'tencent');
+  assert.equal(catalogVideo?.modelType, 'video');
+
+  assert.equal(findModelRoutePresetById('missing-model', presetMap, catalogModels), undefined);
+  assert.equal(findModelRoutePresetById('   ', presetMap, catalogModels), undefined);
+});
+
 test('presetModelToRouteFields maps limits, capabilities and modalities', () => {
   const fields = presetModelToRouteFields(presetFixture({
     id: 'gpt-test',
@@ -1331,6 +1849,112 @@ test('presetModelToRouteFields marks image-only output and falls back for unknow
     'my-vendor',
   );
   assert.equal(fallbackFields.developer, 'my-vendor');
+});
+
+test('presetModelToRouteFields maps every non-chat model kind', () => {
+  const getPreset = (id: string) => {
+    const preset = NON_CHAT_PRESET_MODELS.find((item) => item.id === id);
+    assert.ok(preset, `missing non-chat preset ${id}`);
+    return preset;
+  };
+
+  const embeddingFields = presetModelToRouteFields(getPreset('text-embedding-3-large'));
+  assert.equal(embeddingFields.modelType, 'embedding');
+  assert.equal(embeddingFields.developer, 'openai');
+  assert.deepEqual(embeddingFields.modelCard.inputModalities, ['text']);
+  assert.deepEqual(embeddingFields.modelCard.outputModalities, ['text']);
+  assert.equal(embeddingFields.modelCard.contextLimit, 8191);
+  assert.equal(embeddingFields.modelCard.temperature, false);
+  assert.equal(embeddingFields.modelCard.toolCall, false);
+  assert.equal(embeddingFields.modelCard.vision, false);
+
+  const rerankFields = presetModelToRouteFields(getPreset('rerank-2.5'));
+  assert.equal(rerankFields.modelType, 'rerank');
+  assert.equal(rerankFields.developer, 'voyage');
+  assert.deepEqual(rerankFields.modelCard.outputModalities, ['text']);
+  assert.equal(rerankFields.modelCard.temperature, false);
+
+  const imageFields = presetModelToRouteFields(getPreset('gpt-image-2'));
+  assert.equal(imageFields.modelType, 'image');
+  assert.equal(imageFields.developer, 'openai');
+  assert.deepEqual(imageFields.modelCard.inputModalities, ['text', 'image']);
+  assert.deepEqual(imageFields.modelCard.outputModalities, ['image']);
+  assert.equal(imageFields.modelCard.vision, true);
+  assert.equal(imageFields.modelCard.temperature, false);
+  assert.equal(imageFields.modelCard.contextLimit, 8192);
+
+  const geminiImageFields = presetModelToRouteFields(getPreset('gemini-2.5-flash-image'));
+  assert.equal(geminiImageFields.modelType, 'image');
+  assert.equal(geminiImageFields.developer, 'google');
+  assert.equal(geminiImageFields.modelCard.temperature, true);
+  assert.equal(geminiImageFields.modelCard.vision, true);
+  assert.deepEqual(geminiImageFields.modelCard.outputModalities, ['image']);
+
+  const videoFields = presetModelToRouteFields(getPreset('sora-2'));
+  assert.equal(videoFields.modelType, 'video');
+  assert.equal(videoFields.developer, 'openai');
+  assert.deepEqual(videoFields.modelCard.inputModalities, ['text', 'image']);
+  assert.deepEqual(videoFields.modelCard.outputModalities, ['video']);
+  assert.equal(videoFields.modelCard.vision, true);
+  assert.equal(videoFields.modelCard.temperature, false);
+
+  const ttsFields = presetModelToRouteFields(getPreset('gpt-4o-mini-tts'));
+  assert.equal(ttsFields.modelType, 'audio');
+  assert.equal(ttsFields.developer, 'openai');
+  assert.deepEqual(ttsFields.modelCard.inputModalities, ['text']);
+  assert.deepEqual(ttsFields.modelCard.outputModalities, ['audio']);
+  assert.equal(ttsFields.modelCard.vision, false);
+  assert.equal(ttsFields.modelCard.temperature, false);
+
+  const asrFields = presetModelToRouteFields(getPreset('whisper-1'));
+  assert.equal(asrFields.modelType, 'audio');
+  assert.deepEqual(asrFields.modelCard.inputModalities, ['audio']);
+  assert.deepEqual(asrFields.modelCard.outputModalities, ['text']);
+  assert.equal(asrFields.modelCard.temperature, false);
+
+  const realtimeFields = presetModelToRouteFields(getPreset('gpt-realtime-2.1'));
+  assert.equal(realtimeFields.modelType, 'audio');
+  assert.equal(realtimeFields.modelCard.contextLimit, 128000);
+  assert.equal(realtimeFields.modelCard.maxOutputTokens, 32000);
+  assert.deepEqual(realtimeFields.modelCard.inputModalities, ['text', 'audio', 'image']);
+  assert.deepEqual(realtimeFields.modelCard.outputModalities, ['text', 'audio']);
+  assert.equal(realtimeFields.modelCard.vision, true);
+
+  const systemOneFields = presetModelToRouteFields(getPreset('decider'));
+  assert.equal(systemOneFields.modelType, 'systemone');
+  assert.equal(systemOneFields.developer, 'other');
+  assert.equal(systemOneFields.modelCard.temperature, false);
+  assert.equal(
+    presetModelToRouteFields(getPreset('decider'), undefined, 'decisions').modelType,
+    'decisions',
+  );
+  assert.equal(
+    presetModelToRouteFields(getPreset('decider'), undefined, 'chat').modelType,
+    'systemone',
+  );
+
+  const decisionsPreset = {
+    id: 'decision-probe',
+    name: 'Decision Probe',
+    developer: 'other',
+    modelType: 'decisions',
+    modalities: { input: ['text'], output: ['text'] },
+  };
+  const decisionsFields = presetModelToRouteFields(decisionsPreset);
+  assert.equal(decisionsFields.modelType, 'decisions');
+  assert.equal(decisionsFields.developer, 'other');
+  assert.equal(decisionsFields.modelCard.temperature, false);
+
+  // Explicit `other` falls back to a custom vendor, and chat temperature keeps
+  // its historical default-on contract.
+  assert.equal(presetModelToRouteFields(getPreset('bge-m3')).developer, 'other');
+  assert.equal(
+    presetModelToRouteFields(getPreset('bge-m3'), 'my-vendor').developer,
+    'my-vendor',
+  );
+  const chatDefaultFields = presetModelToRouteFields(presetFixture({ id: 'gpt-test' }));
+  assert.equal(chatDefaultFields.modelType, 'chat');
+  assert.equal(chatDefaultFields.modelCard.temperature, true);
 });
 
 test('normalizeModelRouteCard fills defaults and derives vision from image input', () => {

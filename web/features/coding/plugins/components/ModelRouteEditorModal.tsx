@@ -4,8 +4,8 @@ import { Save, Sparkles, Undo2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import {
-  findPresetModelById,
   getPresetModelsVersion,
+  MODELS_DEV_CATALOG_MODELS,
   PRESET_MODELS,
   subscribePresetModels,
   type PresetModel,
@@ -22,10 +22,11 @@ import {
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
-  collectPresetModelsForDeveloper,
+  collectModelRoutePresets,
   decideGlobalPricingMutation,
   DEFAULT_MODEL_ROUTE_CARD,
   EMPTY_MODEL_ROUTE_PRICING_DRAFT,
+  findModelRoutePresetById,
   isBuiltinModelRouteDeveloper,
   MODEL_DEVELOPER_BRAND,
   MODEL_ROUTE_DEVELOPER_ORDER,
@@ -55,7 +56,7 @@ interface ModelRouteEditorModalProps {
 }
 
 const INPUT_MODALITIES = ['text', 'image', 'audio', 'video', 'pdf'] as const;
-const OUTPUT_MODALITIES = ['text', 'image', 'audio'] as const;
+const OUTPUT_MODALITIES = ['text', 'image', 'audio', 'video'] as const;
 const CONTEXT_QUICK_VALUES = [128_000, 200_000, 400_000, 1_000_000];
 const OUTPUT_QUICK_VALUES = [8_000, 32_000, 64_000, 128_000];
 
@@ -269,8 +270,12 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
 
   const presetModels = React.useMemo(() => {
     void presetModelsVersion;
-    return collectPresetModelsForDeveloper(PRESET_MODELS, developer);
-  }, [developer, presetModelsVersion]);
+    return collectModelRoutePresets(PRESET_MODELS, {
+      developer,
+      modelType,
+      catalogModels: MODELS_DEV_CATALOG_MODELS,
+    });
+  }, [developer, modelType, presetModelsVersion]);
 
   const presetById = React.useMemo(
     () => new Map(presetModels.map((preset) => [preset.id, preset])),
@@ -284,13 +289,15 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
 
   const matchedPreset = React.useMemo(() => {
     void presetModelsVersion;
-    return modelId.trim() ? findPresetModelById(modelId.trim()) : undefined;
+    return modelId.trim()
+      ? findModelRoutePresetById(modelId.trim(), PRESET_MODELS, MODELS_DEV_CATALOG_MODELS)
+      : undefined;
   }, [modelId, presetModelsVersion]);
 
   const modelIdChanged = route !== null && modelId.trim() !== route.modelId;
 
   const applyPresetFields = (preset: PresetModel) => {
-    const fields = presetModelToRouteFields(preset, developer);
+    const fields = presetModelToRouteFields(preset, developer, modelType);
     setModelId(fields.modelId);
     setDisplayName(fields.displayName);
     if (!developer.trim()) {
@@ -313,7 +320,8 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     if (!matchedPreset) {
       return;
     }
-    const fields = presetModelToRouteFields(matchedPreset, developer);
+    const fields = presetModelToRouteFields(matchedPreset, developer, modelType);
+    setModelType(fields.modelType);
     setModelCard(fields.modelCard);
     void performPricingLookup(fields.modelId, { resetDraft: true });
   };
@@ -508,11 +516,19 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
     if (!preset) {
       return <span>{option.label}</span>;
     }
+    const displayModelType = preset.compatibleModelTypes?.includes(modelType)
+      ? modelType
+      : preset.modelType;
     return (
       <span className={styles.presetOption}>
-        <span className={styles.presetOptionId}>{preset.id}</span>
+        <span className={styles.presetOptionId} title={preset.id}>{preset.id}</span>
         {preset.name && preset.name !== preset.id ? (
           <span className={styles.presetOptionName}>{preset.name}</span>
+        ) : null}
+        {preset.modelType !== 'chat' ? (
+          <span className={styles.presetOptionType}>
+            {modelRouteModelTypeLabel(displayModelType, t)}
+          </span>
         ) : null}
         {preset.contextLimit ? (
           <span className={styles.presetOptionMeta}>{formatTokenCount(preset.contextLimit)}</span>
@@ -589,8 +605,17 @@ const ModelRouteEditorModal: React.FC<ModelRouteEditorModalProps> = ({
                   optionRender={renderPresetOption}
                   filterOption={(inputValue, option) => {
                     const preset = presetById.get(String(option?.value ?? ''));
-                    const haystack = `${option?.value ?? ''} ${preset?.name ?? ''}`.toLowerCase();
-                    return haystack.includes(inputValue.toLowerCase());
+                    const localizedType = preset
+                      ? modelRouteModelTypeLabel(preset.modelType, t)
+                      : '';
+                    const haystack = [
+                      option?.value ?? '',
+                      preset?.id ?? '',
+                      preset?.name ?? '',
+                      preset?.modelType ?? '',
+                      localizedType,
+                    ].join(' ').toLowerCase();
+                    return haystack.includes(inputValue.trim().toLowerCase());
                   }}
                 />
                 <span className={modalStyles.sectionHint}>

@@ -358,11 +358,14 @@
 }
 
 .presetOptionId {
-  flex: 0 0 auto;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
   color: var(--color-text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11.5px;
   font-weight: 600;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -381,6 +384,17 @@
   color: var(--color-text-tertiary);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
+}
+
+.presetOptionType {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--color-bg-hover);
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
 }
 
 // ---- associations dialog ----------------------------------------------------

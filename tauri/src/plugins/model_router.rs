@@ -79,7 +79,7 @@ const MODEL_ROUTE_TYPES: &[&str] = &[
 ];
 const DEFAULT_MODEL_TYPE: &str = "chat";
 const ALLOWED_INPUT_MODALITIES: &[&str] = &["text", "image", "audio", "video", "pdf"];
-const ALLOWED_OUTPUT_MODALITIES: &[&str] = &["text", "image", "audio"];
+const ALLOWED_OUTPUT_MODALITIES: &[&str] = &["text", "image", "audio", "video"];
 /// Canonical ordering matches the row order the UI offers. `ultra` is not
 /// user-selectable here; only the Codex writer's own catalogue knows it.
 pub(crate) const ALLOWED_REASONING_EFFORTS: &[&str] =
@@ -2348,7 +2348,7 @@ mod tests {
         );
         assert_eq!(
             saved.model_card.output_modalities,
-            vec!["audio".to_string(), "text".to_string()]
+            vec!["audio".to_string(), "text".to_string(), "video".to_string()]
         );
         assert_eq!(
             saved.model_card.reasoning_efforts,
@@ -2398,6 +2398,50 @@ mod tests {
             .map_err(|error| error.to_string())
         })
         .expect("seed model pricing");
+    }
+
+    #[test]
+    fn video_output_modality_is_kept_and_unknown_output_modalities_are_filtered() {
+        let card = normalize_model_card(PluginModelRouteCard {
+            input_modalities: vec!["text".to_string(), "image".to_string()],
+            output_modalities: vec![
+                " VIDEO ".to_string(),
+                "video".to_string(),
+                "image".to_string(),
+                "text".to_string(),
+                "audio".to_string(),
+                "embedding".to_string(),
+                "bogus".to_string(),
+            ],
+            ..PluginModelRouteCard::default()
+        });
+        assert_eq!(
+            card.output_modalities,
+            vec![
+                "video".to_string(),
+                "image".to_string(),
+                "text".to_string(),
+                "audio".to_string(),
+            ]
+        );
+        assert_eq!(
+            card.input_modalities,
+            vec!["text".to_string(), "image".to_string()]
+        );
+
+        let db = test_db();
+        let mut input = route_input("video-model", vec![target("a", "m")]);
+        input.model_type = Some("video".to_string());
+        input.model_card = Some(PluginModelRouteCard {
+            output_modalities: vec!["video".to_string()],
+            ..PluginModelRouteCard::default()
+        });
+        let saved = upsert_model_route(&db, input).expect("video route");
+        assert_eq!(saved.model_card.output_modalities, vec!["video".to_string()]);
+        let stored = get_model_route_by_model_id(&db, "video-model")
+            .unwrap()
+            .expect("stored video route");
+        assert_eq!(stored.model_card.output_modalities, vec!["video".to_string()]);
     }
 
     #[test]
