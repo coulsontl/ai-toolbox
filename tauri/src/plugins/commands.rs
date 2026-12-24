@@ -49,7 +49,7 @@ use super::types::{
 use super::updater::{self, PluginUpdateSummary};
 use super::{PluginManager, PluginManagerState};
 
-fn now_rfc3339() -> String {
+pub(super) fn now_rfc3339() -> String {
     chrono::Local::now().to_rfc3339()
 }
 
@@ -1641,6 +1641,23 @@ pub fn plugins_remove_market(
     store::delete_market_source(manager.db(), &id)
 }
 
+/// Fold one market refresh outcome into its source record.
+///
+/// A failed refresh (an offline fallback snapshot or cached copy) is not a
+/// fresh sync: it keeps the previous `last_synced_at` so a stale cache is not
+/// marked as just synced.
+fn apply_market_refresh_outcome(
+    source: &mut MarketSourceRecord,
+    outcome: &market::MarketFetchOutcome,
+    synced_at: String,
+) {
+    source.plugin_count = outcome.listings.len();
+    if outcome.last_error.is_none() {
+        source.last_synced_at = Some(synced_at);
+    }
+    source.last_error = outcome.last_error.clone();
+}
+
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_refresh_markets(
     manager: State<'_, PluginManagerState>,
@@ -1663,9 +1680,7 @@ pub async fn plugins_refresh_markets(
             mirror.as_deref(),
         )
         .await;
-        source.plugin_count = outcome.listings.len();
-        source.last_synced_at = Some(now_rfc3339());
-        source.last_error = outcome.last_error;
+        apply_market_refresh_outcome(&mut source, &outcome, now_rfc3339());
         refreshed.push(store::upsert_market_source(db, &source)?);
     }
     Ok(refreshed)
@@ -1799,9 +1814,7 @@ pub async fn plugins_market_listings(
                     mirror.as_deref(),
                 )
                 .await;
-                source.plugin_count = outcome.listings.len();
-                source.last_synced_at = Some(now_rfc3339());
-                source.last_error = outcome.last_error;
+                apply_market_refresh_outcome(&mut source, &outcome, now_rfc3339());
                 store::upsert_market_source(db, &source)?;
                 outcome.listings
             }
@@ -4841,5 +4854,82 @@ mod tests {
             .collect();
 
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn market_refresh_outcome_keeps_previous_sync_time_when_the_fetch_fails() {
+        let mut source = MarketSourceRecord {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            url: "https://example.com/registry.json".to_string(),
+            enabled: true,
+            plugin_count: 3,
+            last_synced_at: Some("2026-12-01T00:00:00Z".to_string()),
+            last_error: None,
+            ..MarketSourceRecord::default()
+        };
+        let failure = market::MarketFetchOutcome {
+            listings: vec![market::MarketListing {
+                package: "cached".to_string(),
+                name: "Cached".to_string(),
+                ..Default::default()
+            }],
+            last_error: Some("network down".to_string()),
+            from_fallback: false,
+        };
+        apply_market_refresh_outcome(
+            &mut source,
+            &failure,
+            "2026-12-24T12:00:00Z".to_string(),
+        );
+        assert_eq!(
+            source.last_synced_at.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(source.last_error.as_deref(), Some("network down"));
+        assert_eq!(source.plugin_count, 1);
+
+        let success = market::MarketFetchOutcome {
+            listings: vec![
+                market::MarketListing {
+                    package: "a".to_string(),
+                    name: "A".to_string(),
+                    ..Default::default()
+                },
+                market::MarketListing {
+                    package: "b".to_string(),
+                    name: "B".to_string(),
+                    ..Default::default()
+                },
+            ],
+            last_error: None,
+            from_fallback: false,
+        };
+        apply_market_refresh_outcome(
+            &mut source,
+            &success,
+            "2026-12-24T12:30:00Z".to_string(),
+        );
+        assert_eq!(
+            source.last_synced_at.as_deref(),
+            Some("2026-12-24T12:30:00Z")
+        );
+        assert_eq!(source.last_error, None);
+        assert_eq!(source.plugin_count, 2);
+
+        // A source that was never synced stays unsynced after a failure.
+        let mut never_synced = MarketSourceRecord {
+            id: "never".to_string(),
+            name: "Never".to_string(),
+            url: "https://example.com/registry.json".to_string(),
+            enabled: true,
+            ..MarketSourceRecord::default()
+        };
+        apply_market_refresh_outcome(
+            &mut never_synced,
+            &failure,
+            "2026-12-24T12:00:00Z".to_string(),
+        );
+        assert_eq!(never_synced.last_synced_at, None);
     }
 }

@@ -17,29 +17,44 @@ import type {
 export interface InstalledPluginListingOptions {
   /** Description used when the installed record has no market listing. */
   description: string;
+  /** Latest version already detected by update checks; beats listing/record versions. */
+  latestVersion?: string | null;
 }
 
 const trimmed = (value: string | null | undefined): string => (value ?? '').trim();
 
+const hasNonEmptySummary = (
+  summary: Record<string, string> | null | undefined,
+): boolean => (summary
+  ? Object.values(summary).some((value) => trimmed(value).length > 0)
+  : false);
+
 /**
- * Market name, installed display name, package name, then the internal id.
- * The installed record often leaves `displayName` empty, while the market
- * index carries the human-facing name (e.g. "Qoder").
+ * Explicit human-readable name first (the plugin's own `magpie.name`, e.g.
+ * "AnyRouter"), then the market index name (e.g. "Qoder" for packages that
+ * only name themselves in the market), then display name, package name and id.
+ *
+ * A display name that merely repeats the package name carries no human-facing
+ * meaning, so it does not block the market name.
  */
 export const resolveInstalledPluginName = (
   plugin: InstalledPluginRecord,
   listing?: MarketPluginListing | null,
 ): string => {
+  const displayName = trimmed(plugin.displayName);
+  const packageName = trimmed(plugin.packageName);
+  if (displayName && displayName !== packageName) {
+    return displayName;
+  }
   const marketName = trimmed(listing?.name);
   if (marketName) {
     return marketName;
   }
-  const displayName = trimmed(plugin.displayName);
   if (displayName) {
     return displayName;
   }
-  if (plugin.packageName) {
-    return plugin.packageName;
+  if (packageName) {
+    return packageName;
   }
   return plugin.id;
 };
@@ -62,22 +77,31 @@ const githubRepositoryFromSpec = (spec: string): string | null => {
  *
  * A matching market listing is shallow-copied with `installed` forced to true,
  * so a stale market cache never renders an install button for something that
- * is already installed. Without a listing the record itself supplies the card
- * data; only registry-backed sources keep their package name, keeping npm
- * links and install commands away from local and built-in plugins. GitHub
- * installs keep their `github:` spec and repository URL so the detail card
- * offers the right external link and install command.
+ * is already installed. Its name, icon, providers, summary and versions are
+ * merged so empty or stale market cache fields fall back to the installed
+ * record and a freshly detected update version wins over cached ones. Without
+ * a listing the record itself supplies the card data; only registry-backed
+ * sources keep their package name, keeping npm links and install commands away
+ * from local and built-in plugins. GitHub installs keep their `github:` spec
+ * and repository URL so the detail card offers the right external link and
+ * install command.
  */
 export const resolveInstalledPluginListing = (
   plugin: InstalledPluginRecord,
   listing: MarketPluginListing | null | undefined,
   options: InstalledPluginListingOptions,
 ): MarketPluginListing => {
+  const latestVersion = trimmed(options.latestVersion) || plugin.version || null;
   if (listing) {
     return {
       ...listing,
+      name: resolveInstalledPluginName(plugin, listing),
+      icon: trimmed(listing.icon) ? listing.icon : plugin.icon,
+      providers: (listing.providers?.length ?? 0) > 0 ? listing.providers : plugin.providers,
+      summary: hasNonEmptySummary(listing.summary) ? listing.summary : plugin.summary,
       installed: true,
       installedVersion: plugin.version || listing.installedVersion || null,
+      latestVersion: trimmed(options.latestVersion) || listing.latestVersion || null,
     };
   }
 
@@ -94,7 +118,7 @@ export const resolveInstalledPluginListing = (
     marketIds: plugin.marketId ? [plugin.marketId] : [],
     installed: true,
     installedVersion: plugin.version || null,
-    latestVersion: plugin.version || null,
+    latestVersion,
     description: options.description,
     repository: githubSource ? githubRepositoryFromSpec(plugin.spec) : null,
     homepage: null,

@@ -1029,7 +1029,7 @@ async fn update(context: &ServerContext, body: &Value) -> ApiResult<Value> {
 
     let action_summary = match &id {
         Some(id) => format!("Update plugin '{id}' to its latest package"),
-        None => "Update every installed plugin that has a newer npm version".to_string(),
+        None => "Update every installed plugin that has a newer npm or GitHub version".to_string(),
     };
     approve_write(
         context,

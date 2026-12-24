@@ -21,9 +21,11 @@ use super::channel_usage::http::UsageHttpClient;
 use super::channel_usage::types::ChannelQuotaRecord;
 use super::channel_usage::{refresh_channel_usage_with_client, MAX_USAGE_REFRESH_CONCURRENCY};
 use super::custom_channels::{self, CustomChannelRecord, SyncCustomChannelModelsInput};
+use super::dist;
 use super::gateway_bridge::{self, PluginProviderRow};
+use super::market;
 use super::store;
-use super::types::{InstalledPluginRecord, PluginAccountMetaRecord};
+use super::types::{InstalledPluginRecord, MarketSourceRecord, PluginAccountMetaRecord};
 use super::{updater, PluginManagerState};
 
 /// Refresh an OAuth token once it is this close to expiry (or already past).
@@ -34,6 +36,9 @@ pub const MIN_REFRESH_LEAD_MS: i64 = 60_000;
 pub const MAX_REFRESH_LEAD_MS: i64 = 86_400_000;
 /// How often a custom channel with `auto_sync_models` refreshes its models.
 pub const CUSTOM_CHANNEL_AUTO_SYNC_INTERVAL_MINUTES: i64 = 60;
+/// How long a market source that failed a background refresh is skipped, so an
+/// offline install does not retry a dead URL on every pass.
+pub const MARKET_REFRESH_FAILURE_BACKOFF_SECS: i64 = 30 * 60;
 
 fn beijing_zone() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).expect("UTC+8 is a valid fixed offset")
@@ -44,10 +49,10 @@ fn beijing_now() -> DateTime<FixedOffset> {
 }
 
 /// One startup/interval pass: renew due OAuth tokens and run the periodic
-/// maintenance tasks (plugin update check, custom-channel model sync and usage
-/// refresh). The account portion may be empty; the update check is independent
-/// of plugin accounts. Daily check-ins are scheduled separately by
-/// [`super::checkin::CheckinScheduler`].
+/// maintenance tasks (plugin update check, custom-channel model sync, usage
+/// refresh and stale market refresh). The account portion may be empty; the
+/// update check is independent of plugin accounts. Daily check-ins are
+/// scheduled separately by [`super::checkin::CheckinScheduler`].
 pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Option<&AppHandle>) {
     let accounts = match auth::list_accounts(manager.db(), manager.paths()) {
         Ok(accounts) => accounts,
@@ -82,6 +87,7 @@ pub async fn run_plugin_background_pass(manager: &PluginManagerState, app: Optio
     maybe_auto_update_plugins(manager, app).await;
     maybe_auto_sync_custom_channel_models(manager, app).await;
     maybe_auto_refresh_custom_channel_usage(manager, app).await;
+    maybe_refresh_stale_markets(manager, app).await;
 }
 
 /// Whether a custom channel's periodic model sync is due.
@@ -169,6 +175,139 @@ async fn maybe_auto_update_plugins(manager: &PluginManagerState, app: Option<&Ap
             log::warn!("plugin auto-update pass failed: {error}");
             manager.host().record_log("updater", "error", &error);
         }
+    }
+}
+
+/// Whether a failed background market refresh is still inside its backoff
+/// window.
+fn market_refresh_backoff_active(
+    last_failure: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    last_failure.is_some_and(|failed_at| {
+        now.signed_duration_since(failed_at)
+            < chrono::Duration::seconds(MARKET_REFRESH_FAILURE_BACKOFF_SECS)
+    })
+}
+
+/// Whether a market source should be refreshed by the background pass now:
+/// enabled, cache stale (older than [`market::MARKET_CACHE_TTL_SECS`]), and
+/// not inside the failure backoff window.
+pub(super) fn market_refresh_due(
+    source: &MarketSourceRecord,
+    last_failure: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    source.enabled
+        && market::is_market_cache_stale(source, now)
+        && !market_refresh_backoff_active(last_failure, now)
+}
+
+/// Silently refresh enabled market sources whose cached registry is older than
+/// [`market::MARKET_CACHE_TTL_SECS`].
+///
+/// With no due source this returns before building an HTTP client or touching
+/// the network. A failed refresh keeps the previous cache and `last_synced_at`
+/// untouched (only `last_error` is recorded) and backs that source off for
+/// [`MARKET_REFRESH_FAILURE_BACKOFF_SECS`], so an offline machine does not
+/// retry a dead URL every pass. Successful refreshes clear the backoff and
+/// emit `plugin-markets-updated` once at the end.
+async fn maybe_refresh_stale_markets(manager: &PluginManagerState, app: Option<&AppHandle>) {
+    let sources = match store::list_market_sources(manager.db()) {
+        Ok(sources) => sources,
+        Err(error) => {
+            log::warn!("market background refresh could not read market sources: {error}");
+            return;
+        }
+    };
+    let now = Utc::now();
+    let due: Vec<MarketSourceRecord> = {
+        let failures = manager
+            .market_refresh_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sources
+            .into_iter()
+            .filter(|source| {
+                market_refresh_due(source, failures.get(&source.id).copied(), now)
+            })
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let client = match manager.http_client().await {
+        Ok(client) => client,
+        Err(error) => {
+            log::warn!("market background refresh could not build an HTTP client: {error}");
+            return;
+        }
+    };
+    let mirror = dist::configured_github_mirror(manager.db());
+    let mut refreshed_ids: Vec<String> = Vec::new();
+    for mut source in due {
+        let outcome = market::refresh_market_source_with_mirror(
+            &client,
+            manager.paths(),
+            &source,
+            mirror.as_deref(),
+        )
+        .await;
+        if outcome.last_error.is_none() {
+            source.plugin_count = outcome.listings.len();
+            source.last_synced_at = Some(super::commands::now_rfc3339());
+            source.last_error = None;
+            match store::upsert_market_source(manager.db(), &source) {
+                Ok(_) => {
+                    let mut failures = manager
+                        .market_refresh_failures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    failures.remove(&source.id);
+                    refreshed_ids.push(source.id);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "market background refresh could not save '{}': {error}",
+                        source.id
+                    );
+                }
+            }
+        } else {
+            let error = outcome.last_error.unwrap_or_default();
+            log::warn!(
+                "market background refresh failed for '{}': {error}",
+                source.id
+            );
+            // Keep the previous cache, plugin count and `last_synced_at`; a
+            // failed refresh must not look like a fresh sync.
+            source.last_error = Some(error);
+            if let Err(save_error) = store::upsert_market_source(manager.db(), &source) {
+                log::warn!(
+                    "market background refresh could not record the error of '{}': {save_error}",
+                    source.id
+                );
+            }
+            let mut failures = manager
+                .market_refresh_failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            failures.insert(source.id, Utc::now());
+        }
+    }
+    if refreshed_ids.is_empty() {
+        return;
+    }
+    if let Some(app) = app {
+        let _ = app.emit(
+            "plugin-markets-updated",
+            json!({ "marketIds": refreshed_ids }),
+        );
+    } else {
+        log::info!(
+            "plugin background pass refreshed {} market source(s) without an AppHandle",
+            refreshed_ids.len()
+        );
     }
 }
 
@@ -1233,5 +1372,157 @@ mod tests {
             !manager.paths().custom_channel_quotas_path().exists(),
             "no candidate must not write cache or make requests"
         );
+    }
+
+    fn market_source_for_test(
+        id: &str,
+        enabled: bool,
+        last_synced_at: Option<String>,
+    ) -> MarketSourceRecord {
+        MarketSourceRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            url: "https://example.com/registry.json".to_string(),
+            enabled,
+            last_synced_at,
+            ..MarketSourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn market_refresh_due_respects_enabled_staleness_and_failure_backoff() {
+        let now = Utc::now();
+        assert_eq!(MARKET_REFRESH_FAILURE_BACKOFF_SECS, 30 * 60);
+        assert_eq!(market::MARKET_CACHE_TTL_SECS, 6 * 3600);
+        let fresh_sync = Some((now - chrono::Duration::minutes(60)).to_rfc3339());
+
+        let stale = market_source_for_test("stale", true, None);
+        assert!(market_refresh_due(&stale, None, now));
+        assert!(!market_refresh_due(
+            &market_source_for_test("fresh", true, fresh_sync.clone()),
+            None,
+            now
+        ));
+        assert!(!market_refresh_due(
+            &market_source_for_test("disabled", false, None),
+            None,
+            now
+        ));
+
+        let failed_29m = Some(now - chrono::Duration::minutes(29));
+        assert!(market_refresh_backoff_active(failed_29m, now));
+        assert!(!market_refresh_due(&stale, failed_29m, now));
+
+        let failed_31m = Some(now - chrono::Duration::minutes(31));
+        assert!(!market_refresh_backoff_active(failed_31m, now));
+        assert!(market_refresh_due(&stale, failed_31m, now));
+
+        let failed_exactly_30m = Some(now - chrono::Duration::seconds(MARKET_REFRESH_FAILURE_BACKOFF_SECS));
+        assert!(!market_refresh_backoff_active(failed_exactly_30m, now));
+        assert!(market_refresh_due(&stale, failed_exactly_30m, now));
+
+        // A failure inside the window still does not make a fresh or disabled
+        // source due.
+        assert!(!market_refresh_due(
+            &market_source_for_test("fresh", true, fresh_sync),
+            failed_29m,
+            now
+        ));
+        assert!(!market_refresh_due(
+            &market_source_for_test("disabled", false, None),
+            failed_29m,
+            now
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_markets_refresh_in_background_and_failures_back_off() {
+        use crate::plugins::dist::test_http_server::{self, TestReply};
+        use crate::plugins::types::PluginSettings;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let db = SqliteDbState::in_memory_for_test().expect("in-memory database");
+        let manager = PluginManager::new(db.clone(), root.path().to_path_buf());
+        let mut settings = PluginSettings::default();
+        settings.follow_app_proxy = false;
+        store::save_plugin_settings(&db, &settings).unwrap();
+
+        // Materialize the built-in markets and mark them fresh so only the
+        // custom sources below are due.
+        for mut source in store::list_market_sources(&db).unwrap() {
+            source.last_synced_at = Some(Utc::now().to_rfc3339());
+            source.last_error = None;
+            store::upsert_market_source(&db, &source).unwrap();
+        }
+
+        let healthy_server = test_http_server::start(vec![TestReply::Body(
+            br#"{"version":1,"plugins":[{"package":"demo-pkg","name":"Demo"}]}"#.to_vec(),
+        )])
+        .await;
+        let failing_server =
+            test_http_server::start(vec![TestReply::Status(404)]).await;
+        store::upsert_market_source(
+            &db,
+            &MarketSourceRecord {
+                id: "healthy-market".to_string(),
+                name: "Healthy".to_string(),
+                url: format!("{}/registry.json", healthy_server.base_url),
+                enabled: true,
+                ..MarketSourceRecord::default()
+            },
+        )
+        .unwrap();
+        store::upsert_market_source(
+            &db,
+            &MarketSourceRecord {
+                id: "failing-market".to_string(),
+                name: "Failing".to_string(),
+                url: format!("{}/registry.json", failing_server.base_url),
+                enabled: true,
+                ..MarketSourceRecord::default()
+            },
+        )
+        .unwrap();
+
+        maybe_refresh_stale_markets(&manager, None).await;
+
+        let healthy = store::get_market_source(&db, "healthy-market")
+            .unwrap()
+            .unwrap();
+        assert_eq!(healthy.plugin_count, 1);
+        assert!(healthy.last_synced_at.is_some());
+        assert_eq!(healthy.last_error, None);
+        assert!(manager
+            .paths()
+            .market_cache_path("healthy-market")
+            .exists());
+        assert_eq!(healthy_server.hits(), 1);
+
+        let failing = store::get_market_source(&db, "failing-market")
+            .unwrap()
+            .unwrap();
+        assert_eq!(failing.plugin_count, 0);
+        assert_eq!(
+            failing.last_synced_at, None,
+            "a failed refresh must not look like a fresh sync"
+        );
+        assert!(failing
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("404")));
+        assert!(!manager
+            .paths()
+            .market_cache_path("failing-market")
+            .exists());
+        assert_eq!(failing_server.hits(), 1);
+
+        // A second pass refreshes neither: the healthy market is fresh and the
+        // failing one is backed off.
+        maybe_refresh_stale_markets(&manager, None).await;
+        assert_eq!(healthy_server.hits(), 1);
+        assert_eq!(failing_server.hits(), 1);
+
+        healthy_server.abort();
+        failing_server.abort();
     }
 }

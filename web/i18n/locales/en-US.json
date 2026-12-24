@@ -8901,7 +8901,7 @@
       "npmRegistryHint": "Custom plugin package registry URL",
       "refreshAll": "Refresh",
       "autoUpdate": "Auto-update",
-      "autoUpdateHint": "Only enabled npm plugins on unpinned versions; enabled state and options are preserved.",
+      "autoUpdateHint": "Only enabled npm and GitHub plugins on unpinned versions; enabled state and options are preserved.",
       "updateInterval": "Check frequency",
       "updateIntervalHint": "How often to check for new versions in the background",
       "updateIntervalHours": "Every {{hours}} h",

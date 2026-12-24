@@ -32,7 +32,7 @@
 | Gemini CLI | yes | 15m | Lead 5m inside Gemini ensure_fresh |
 | Codex | yes | 12h | Lead 3d inside Codex ensure_fresh |
 | Kimi | yes | 15m | Lead inside Kimi ensure_fresh |
-| Plugins | yes | 15m | Delegates to `plugins::background_tasks::run_plugin_background_pass`: renews plugin OAuth tokens only when one is within 15 minutes of expiry (or expired with a refresh token), then runs due npm plugin auto-updates and custom-channel maintenance. It does **not** run daily check-ins: those now run in the independent 30-second `plugins::checkin::CheckinScheduler` (`PluginManager::checkin()`, started beside `tasks()` in desktop `lib.rs` and headless `crates/server/src/bootstrap.rs`). Reads SQLite / `plugin-auth.json` first; never starts Bun without a candidate; auto-updates are skipped entirely when disabled, not due, or no candidate exists |
+| Plugins | yes | 15m | Delegates to `plugins::background_tasks::run_plugin_background_pass`: renews plugin OAuth tokens only when one is within 15 minutes of expiry (or expired with a refresh token), then runs due npm and unpinned GitHub plugin auto-updates, custom-channel maintenance, and the stale market cache refresh (6h TTL, 30m failure backoff). It does **not** run daily check-ins: those now run in the independent 30-second `plugins::checkin::CheckinScheduler` (`PluginManager::checkin()`, started beside `tasks()` in desktop `lib.rs` and headless `crates/server/src/bootstrap.rs`). Reads SQLite / `plugin-auth.json` first; never starts Bun without a candidate; auto-updates are skipped entirely when disabled, not due, or no candidate exists |
 
 ## Gotchas
 

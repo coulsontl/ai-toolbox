@@ -1,17 +1,22 @@
 //! Plugin update checks and application.
 //!
 //! The updater deliberately reuses the existing install path
-//! (`installer::install_plugin`) and npm lookup (`market::fetch_npm_latest_version`)
-//! so a plugin update behaves exactly like a fresh install followed by restoring
-//! the user-owned record fields. All package mutations are serialized by
-//! `PluginManager::update_lock`.
+//! (`installer::update_git_plugin` / `installer::install_plugin`) and the
+//! lightweight version lookups (`market::fetch_npm_latest_version` and the raw
+//! GitHub `HEAD/package.json` probe) so a plugin update behaves exactly like a
+//! fresh install followed by restoring the user-owned record fields. All
+//! package mutations are serialized by `PluginManager::update_lock`.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::update_mirror::apply_update_github_mirror;
 
 use super::commands;
 use super::dist;
-use super::installer;
+use super::installer::{self, verify_updated_version};
 use super::market;
 use super::store;
 use super::types::{InstalledPluginRecord, PluginSettings};
@@ -27,8 +32,15 @@ const STATUS_FAILED: &str = "failed";
 const SKIP_LOCAL: &str = "Local plugins are not updated automatically";
 const SKIP_PINNED: &str = "The plugin version is pinned in its spec";
 const SKIP_NO_PACKAGE: &str = "The plugin has no npm package name";
-const SKIP_GITHUB: &str = "GitHub plugins can only be refreshed with a single-plugin update";
+const SKIP_NON_GITHUB_GIT: &str =
+    "Only GitHub plugin sources can be checked for updates; refresh this Git source with a single-plugin update";
 const SKIP_UNSUPPORTED: &str = "Unsupported plugin source";
+
+/// Timeout for the raw GitHub `package.json` probe.
+const GITHUB_PACKAGE_JSON_TIMEOUT_SECS: u64 = 10;
+/// Streaming cap for one `HEAD/package.json` response. A plugin manifest is a
+/// few kilobytes; anything larger is a misconfigured mirror or hostile server.
+const MAX_GITHUB_PACKAGE_JSON_BYTES: usize = 1024 * 1024;
 
 /// Where the version an update targets came from. A package the npm registry
 /// does not carry is installed straight from the official dist branch instead
@@ -80,6 +92,30 @@ fn is_pinned_npm_spec(spec: &str) -> bool {
     }
 }
 
+/// Whether a GitHub spec pins a branch, tag or commit with `#ref`.
+///
+/// A `#ref` is treated like an npm `@version`: the plugin is pinned and update
+/// checks must skip it instead of silently moving the user off the ref.
+fn is_pinned_github_spec(spec: &str) -> bool {
+    matches!(
+        installer::parse_source(spec),
+        Ok(installer::PluginSource::Github { spec, .. }) if spec.contains('#')
+    )
+}
+
+/// The `(owner, repo)` of an unpinned `PluginSource::Github` spec.
+///
+/// Returns `None` for pinned `#ref` specs and for non-GitHub git sources, which
+/// have no GitHub raw `package.json` to read a version from.
+fn unpinned_github_repo(spec: &str) -> Option<(String, String)> {
+    match installer::parse_source(spec) {
+        Ok(installer::PluginSource::Github { spec, owner, repo }) if !spec.contains('#') => {
+            Some((owner, repo))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn auto_update_candidates(
     records: &[InstalledPluginRecord],
 ) -> Vec<&InstalledPluginRecord> {
@@ -87,9 +123,11 @@ pub(super) fn auto_update_candidates(
         .iter()
         .filter(|record| {
             record.enabled
-                && record.source_type == "npm"
-                && !record.package_name.trim().is_empty()
-                && !is_pinned_npm_spec(&record.spec)
+                && ((record.source_type == "npm"
+                    && !record.package_name.trim().is_empty()
+                    && !is_pinned_npm_spec(&record.spec))
+                    || (record.source_type == "github"
+                        && unpinned_github_repo(&record.spec).is_some()))
         })
         .collect()
 }
@@ -113,6 +151,200 @@ pub(super) fn auto_update_due(settings: &PluginSettings, now: DateTime<Utc>) -> 
     now.signed_duration_since(last.with_timezone(&Utc)) >= Duration::hours(interval_hours)
 }
 
+/// How one unpinned GitHub record should be handled for a fresh remote
+/// `package.json` version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GithubUpdateDecision {
+    UpToDate,
+    Available,
+    ReinstallFromSource,
+    Update,
+}
+
+fn github_update_decision(
+    current_version: &str,
+    latest_version: &str,
+    apply: bool,
+    single_plugin: bool,
+) -> GithubUpdateDecision {
+    if is_newer_version(current_version, latest_version) {
+        if apply {
+            GithubUpdateDecision::Update
+        } else {
+            GithubUpdateDecision::Available
+        }
+    } else if apply && single_plugin {
+        // An explicit single-plugin refresh also reinstalls an up-to-date
+        // plugin, so edits made without bumping `version` still take effect.
+        GithubUpdateDecision::ReinstallFromSource
+    } else {
+        GithubUpdateDecision::UpToDate
+    }
+}
+
+enum GithubProbeError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn classify_github_probe_error(safe_url: &str, error: reqwest::Error) -> GithubProbeError {
+    let retryable = dist::is_retryable_reqwest_error(&error);
+    let message = format!(
+        "GitHub package.json request for {safe_url} failed: {}",
+        dist::format_reqwest_error(&error.without_url())
+    );
+    if retryable {
+        GithubProbeError::Retryable(message)
+    } else {
+        GithubProbeError::Fatal(message)
+    }
+}
+
+/// Read the `version` field of
+/// `https://raw.githubusercontent.com/{owner}/{repo}/HEAD/package.json`.
+async fn fetch_github_latest_version(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    mirror: Option<&str>,
+) -> Result<String, String> {
+    let direct_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/package.json");
+    fetch_github_latest_version_from(
+        client,
+        &direct_url,
+        mirror,
+        &dist::default_retry_delays(),
+    )
+    .await
+}
+
+/// Same as [`fetch_github_latest_version`] with an explicit direct URL and
+/// retry delays, so tests can exercise it against a loopback server.
+async fn fetch_github_latest_version_from(
+    client: &Client,
+    direct_url: &str,
+    mirror: Option<&str>,
+    retry_delays: &[std::time::Duration],
+) -> Result<String, String> {
+    match fetch_github_package_json_with_retries(client, direct_url, retry_delays).await {
+        Ok(version) => Ok(version),
+        Err(direct_error) => {
+            let Some(mirror) = mirror.map(str::trim).filter(|mirror| !mirror.is_empty()) else {
+                return Err(direct_error);
+            };
+            let mirror_url = apply_update_github_mirror(direct_url, mirror);
+            log::info!(
+                "Falling back to the configured GitHub mirror for {}: {}",
+                dist::redact_url_userinfo(direct_url),
+                dist::redact_url_userinfo(&mirror_url)
+            );
+            let mirror_retry_delays = &retry_delays[..retry_delays.len().min(1)];
+            match fetch_github_package_json_with_retries(
+                client,
+                &mirror_url,
+                mirror_retry_delays,
+            )
+            .await
+            {
+                Ok(version) => Ok(version),
+                Err(mirror_error) => Err(format!(
+                    "{direct_error}. The configured GitHub mirror also failed: {mirror_error}"
+                )),
+            }
+        }
+    }
+}
+
+async fn fetch_github_package_json_with_retries(
+    client: &Client,
+    url: &str,
+    retry_delays: &[std::time::Duration],
+) -> Result<String, String> {
+    let attempts = retry_delays.len() + 1;
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match fetch_github_package_json_once(client, url).await {
+            Ok(version) => return Ok(version),
+            Err(GithubProbeError::Fatal(error)) => return Err(error),
+            Err(GithubProbeError::Retryable(error)) => {
+                last_error = error;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(retry_delays[attempt]).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn fetch_github_package_json_once(
+    client: &Client,
+    url: &str,
+) -> Result<String, GithubProbeError> {
+    let safe_url = dist::redact_url_userinfo(url);
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(
+            GITHUB_PACKAGE_JSON_TIMEOUT_SECS,
+        ))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, "ai-toolbox")
+        .send()
+        .await
+        .map_err(|error| classify_github_probe_error(&safe_url, error))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("GitHub package.json {safe_url} returned HTTP {status}");
+        return Err(if dist::is_retryable_http_status(status) {
+            GithubProbeError::Retryable(message)
+        } else {
+            GithubProbeError::Fatal(message)
+        });
+    }
+    if let Some(length) = response.content_length() {
+        if length > MAX_GITHUB_PACKAGE_JSON_BYTES as u64 {
+            return Err(GithubProbeError::Fatal(format!(
+                "GitHub package.json {safe_url} is {length} bytes; the limit is {MAX_GITHUB_PACKAGE_JSON_BYTES}"
+            )));
+        }
+    }
+
+    let mut response = response;
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_GITHUB_PACKAGE_JSON_BYTES {
+                    return Err(GithubProbeError::Fatal(format!(
+                        "GitHub package.json {safe_url} exceeded the {MAX_GITHUB_PACKAGE_JSON_BYTES}-byte limit"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => return Err(classify_github_probe_error(&safe_url, error)),
+        }
+    }
+
+    let value: Value = serde_json::from_slice(&body).map_err(|error| {
+        GithubProbeError::Fatal(format!(
+            "GitHub package.json {safe_url} is invalid JSON: {error}"
+        ))
+    })?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if version.is_empty() {
+        return Err(GithubProbeError::Fatal(format!(
+            "GitHub package.json {safe_url} has no version"
+        )));
+    }
+    Ok(version.to_string())
+}
+
 /// Restore the fields the user owns after `install_plugin` rewrites the record.
 ///
 /// `install_plugin` itself preserves enabled/options when the reinstall is
@@ -130,29 +362,6 @@ fn restore_user_owned_fields(
     updated.market_id = original.market_id.clone();
     // The user owns the middleware order; an update must never reset it.
     updated.sort_order = original.sort_order;
-}
-
-/// Check that an install really moved the plugin to the version the update
-/// targeted.
-///
-/// An install can report success while leaving the old copy in place (a lock
-/// that kept the previous dist tarball, an incomplete Bun copy). Writing the
-/// new record anyway would show a version the files do not have, so the
-/// caller restores the original record when this fails. A version that parses
-/// as equal or newer passes; an unparseable non-empty version is accepted,
-/// because refusing it would block sources whose versions are not semver.
-fn verify_updated_version(installed_version: &str, expected_version: &str) -> Result<(), String> {
-    if installed_version.trim().is_empty() {
-        return Err(format!(
-            "The installed plugin reports no version; expected at least {expected_version}"
-        ));
-    }
-    if is_newer_version(installed_version, expected_version) {
-        return Err(format!(
-            "The plugin is still at {installed_version}; {expected_version} was expected"
-        ));
-    }
-    Ok(())
 }
 
 fn base_item(record: &InstalledPluginRecord) -> PluginUpdateItem {
@@ -190,6 +399,19 @@ fn failed_item(
     PluginUpdateItem {
         latest_version: latest_version.to_string(),
         status: STATUS_FAILED.to_string(),
+        message: message.to_string(),
+        ..base_item(record)
+    }
+}
+
+fn updated_item(
+    record: &InstalledPluginRecord,
+    saved: &InstalledPluginRecord,
+    message: &str,
+) -> PluginUpdateItem {
+    PluginUpdateItem {
+        latest_version: saved.version.clone(),
+        status: STATUS_UPDATED.to_string(),
         message: message.to_string(),
         ..base_item(record)
     }
@@ -241,8 +463,10 @@ pub(super) async fn check_and_update_plugins_locked(
         records.iter().collect()
     };
 
-    let needs_npm = targets.iter().any(|record| record.source_type == "npm");
-    let client = if needs_npm {
+    let needs_http = targets
+        .iter()
+        .any(|record| matches!(record.source_type.as_str(), "npm" | "github"));
+    let client = if needs_http {
         Some(manager.http_client().await?)
     } else {
         None
@@ -258,13 +482,15 @@ pub(super) async fn check_and_update_plugins_locked(
             items.push(skipped_item(record, SKIP_LOCAL));
             continue;
         }
-        if record.source_type == "npm" && record.package_name.trim().is_empty() {
-            items.push(skipped_item(record, SKIP_NO_PACKAGE));
-            continue;
-        }
-        if is_pinned_npm_spec(&record.spec) {
-            items.push(skipped_item(record, SKIP_PINNED));
-            continue;
+        if record.source_type == "npm" {
+            if record.package_name.trim().is_empty() {
+                items.push(skipped_item(record, SKIP_NO_PACKAGE));
+                continue;
+            }
+            if is_pinned_npm_spec(&record.spec) {
+                items.push(skipped_item(record, SKIP_PINNED));
+                continue;
+            }
         }
 
         match record.source_type.as_str() {
@@ -359,26 +585,96 @@ pub(super) async fn check_and_update_plugins_locked(
                     }
                 }
             }
-            "github" => {
-                // A full check has no registry version to compare; only a
-                // single-plugin apply may refresh the source.
-                if !apply || plugin_id.is_none() {
-                    items.push(skipped_item(record, SKIP_GITHUB));
-                    continue;
-                }
-                match apply_github_update(manager, record).await {
-                    Ok(saved) => items.push(PluginUpdateItem {
-                        latest_version: saved.version.clone(),
-                        status: STATUS_UPDATED.to_string(),
-                        message: "Reinstalled from source".to_string(),
-                        ..base_item(record)
-                    }),
-                    Err(error) => {
-                        record_failure(manager, record, &error);
-                        items.push(failed_item(record, "", &error));
+            "github" => match installer::parse_source(&record.spec) {
+                Ok(installer::PluginSource::Github { spec, owner, repo }) => {
+                    if is_pinned_github_spec(&spec) {
+                        items.push(skipped_item(record, SKIP_PINNED));
+                        continue;
+                    }
+                    let Some(client) = client.as_ref() else {
+                        items.push(failed_item(
+                            record,
+                            "",
+                            "The GitHub HTTP client is unavailable",
+                        ));
+                        continue;
+                    };
+                    let latest = match fetch_github_latest_version(
+                        client,
+                        &owner,
+                        &repo,
+                        github_mirror.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(latest) => latest,
+                        Err(error) => {
+                            record_failure(manager, record, &error);
+                            items.push(failed_item(record, "", &error));
+                            continue;
+                        }
+                    };
+                    match github_update_decision(
+                        &record.version,
+                        &latest,
+                        apply,
+                        plugin_id.is_some(),
+                    ) {
+                        GithubUpdateDecision::UpToDate => items.push(PluginUpdateItem {
+                            latest_version: latest,
+                            status: STATUS_UP_TO_DATE.to_string(),
+                            ..base_item(record)
+                        }),
+                        GithubUpdateDecision::Available => items.push(PluginUpdateItem {
+                            latest_version: latest,
+                            status: STATUS_AVAILABLE.to_string(),
+                            ..base_item(record)
+                        }),
+                        GithubUpdateDecision::ReinstallFromSource => {
+                            match apply_github_update(manager, record, None).await {
+                                Ok(saved) => items.push(updated_item(
+                                    record,
+                                    &saved,
+                                    "Reinstalled from source",
+                                )),
+                                Err(error) => {
+                                    record_failure(manager, record, &error);
+                                    items.push(failed_item(record, &latest, &error));
+                                }
+                            }
+                        }
+                        GithubUpdateDecision::Update => {
+                            match apply_github_update(manager, record, Some(&latest)).await {
+                                Ok(saved) => items.push(updated_item(record, &saved, "")),
+                                Err(error) => {
+                                    record_failure(manager, record, &error);
+                                    items.push(failed_item(record, &latest, &error));
+                                }
+                            }
+                        }
                     }
                 }
-            }
+                Ok(installer::PluginSource::Git { .. }) => {
+                    if !(apply && plugin_id.is_some()) {
+                        items.push(skipped_item(record, SKIP_NON_GITHUB_GIT));
+                        continue;
+                    }
+                    match apply_github_update(manager, record, None).await {
+                        Ok(saved) => {
+                            items.push(updated_item(record, &saved, "Reinstalled from source"))
+                        }
+                        Err(error) => {
+                            record_failure(manager, record, &error);
+                            items.push(failed_item(record, "", &error));
+                        }
+                    }
+                }
+                Ok(_) => items.push(skipped_item(record, SKIP_UNSUPPORTED)),
+                Err(error) => {
+                    record_failure(manager, record, &error);
+                    items.push(failed_item(record, "", &error));
+                }
+            },
             _ => items.push(skipped_item(record, SKIP_UNSUPPORTED)),
         }
     }
@@ -473,14 +769,14 @@ async fn apply_npm_update(
 async fn apply_github_update(
     manager: &PluginManagerState,
     original: &InstalledPluginRecord,
+    expected_version: Option<&str>,
 ) -> Result<InstalledPluginRecord, String> {
-    let installed = installer::install_plugin(
+    let installed = installer::update_git_plugin(
         manager.db(),
         manager.paths(),
         manager.bun(),
-        None,
-        &original.spec,
-        original.market_id.clone(),
+        original,
+        expected_version,
     )
     .await?;
     let mut restored = installed;
@@ -499,6 +795,7 @@ fn record_failure(manager: &PluginManagerState, record: &InstalledPluginRecord, 
 mod tests {
     use super::*;
     use crate::db::SqliteDbState;
+    use crate::plugins::dist::test_http_server::{self, TestReply};
     use crate::plugins::PluginManager;
     use chrono::TimeZone;
     use serde_json::json;
@@ -538,15 +835,61 @@ mod tests {
     }
 
     #[test]
-    fn candidates_are_enabled_unpinned_npm_records_only() {
+    fn github_specs_are_pinned_only_with_a_ref_and_only_github_is_probeable() {
+        assert_eq!(
+            unpinned_github_repo("github:owner/repo"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        assert_eq!(
+            unpinned_github_repo("https://github.com/owner/repo"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        assert_eq!(
+            unpinned_github_repo("owner/repo"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        assert!(!is_pinned_github_spec("github:owner/repo"));
+        assert!(!is_pinned_github_spec("https://github.com/owner/repo"));
+
+        for pinned in [
+            "github:owner/repo#main",
+            "github:owner/repo#v1.0.0",
+            "https://github.com/owner/repo#main",
+            "owner/repo#dev",
+        ] {
+            assert!(is_pinned_github_spec(pinned), "{pinned}");
+            assert_eq!(unpinned_github_repo(pinned), None, "{pinned}");
+        }
+
+        for non_github in [
+            "gitlab:owner/repo",
+            "bitbucket:owner/repo",
+            "git+https://github.com/owner/repo.git",
+            "git+ssh://git@github.com/owner/repo.git",
+            "git://github.com/owner/repo",
+        ] {
+            assert_eq!(unpinned_github_repo(non_github), None, "{non_github}");
+            assert!(!is_pinned_github_spec(non_github), "{non_github}");
+        }
+        assert_eq!(unpinned_github_repo("npm:demo"), None);
+    }
+
+    #[test]
+    fn candidates_include_enabled_unpinned_npm_and_github_records() {
         let mut records = vec![
             record("enabled", "npm", "enabled@latest", "1.0.0"),
             record("disabled", "npm", "disabled", "1.0.0"),
             record("pinned", "npm", "pinned@1.0.0", "1.0.0"),
             record("github", "github", "github:owner/repo", "1.0.0"),
+            record("github-ref", "github", "github:owner/repo#main", "1.0.0"),
+            record("github-tag", "github", "github:owner/repo#v1.0.0", "1.0.0"),
+            record("github-disabled", "github", "github:owner/repo", "1.0.0"),
+            record("gitlab", "github", "gitlab:owner/repo", "1.0.0"),
+            record("git-url", "github", "git+https://github.com/owner/repo.git", "1.0.0"),
             record("local", "local", "/tmp/demo", "1.0.0"),
         ];
         records[1].enabled = false;
+        records[6].enabled = false;
         let mut empty = record("empty", "npm", "empty", "1.0.0");
         empty.package_name.clear();
         records.push(empty);
@@ -555,7 +898,51 @@ mod tests {
             .into_iter()
             .map(|record| record.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["enabled"]);
+        assert_eq!(ids, vec!["enabled", "github"]);
+    }
+
+    #[test]
+    fn github_update_decision_compares_versions_and_allows_explicit_reinstall() {
+        assert_eq!(
+            github_update_decision("1.0.0", "1.1.0", false, true),
+            GithubUpdateDecision::Available
+        );
+        assert_eq!(
+            github_update_decision("1.0.0", "1.1.0", false, false),
+            GithubUpdateDecision::Available
+        );
+        assert_eq!(
+            github_update_decision("1.0.0", "1.1.0", true, true),
+            GithubUpdateDecision::Update
+        );
+        assert_eq!(
+            github_update_decision("1.0.0", "1.1.0", true, false),
+            GithubUpdateDecision::Update
+        );
+        assert_eq!(
+            github_update_decision("1.0.0", "1.0.0", false, true),
+            GithubUpdateDecision::UpToDate
+        );
+        assert_eq!(
+            github_update_decision("1.0.0", "1.0.0", true, true),
+            GithubUpdateDecision::ReinstallFromSource
+        );
+        assert_eq!(
+            github_update_decision("1.0.0", "1.0.0", true, false),
+            GithubUpdateDecision::UpToDate
+        );
+        assert_eq!(
+            github_update_decision("1.1.0", "1.0.0", false, true),
+            GithubUpdateDecision::UpToDate
+        );
+        assert_eq!(
+            github_update_decision("1.1.0", "1.0.0", true, true),
+            GithubUpdateDecision::ReinstallFromSource
+        );
+        assert_eq!(
+            github_update_decision("1.1.0", "1.0.0", true, false),
+            GithubUpdateDecision::UpToDate
+        );
     }
 
     #[test]
@@ -715,5 +1102,193 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("not installed"));
+    }
+
+    fn test_client() -> Client {
+        Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn github_probe_reads_the_trimmed_package_version() {
+        let server = test_http_server::start(vec![TestReply::Body(
+            br#"{"name":"demo","version":" 1.2.3 "}"#.to_vec(),
+        )])
+        .await;
+        let direct_url = format!("{}/owner/repo/HEAD/package.json", server.base_url);
+
+        let version = fetch_github_latest_version_from(
+            &test_client(),
+            &direct_url,
+            None,
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(version, "1.2.3");
+        assert_eq!(server.hits(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_probe_retries_transient_statuses() {
+        let server = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(429),
+            TestReply::Body(br#"{"version":"2.0.0"}"#.to_vec()),
+        ])
+        .await;
+        let direct_url = format!("{}/owner/repo/HEAD/package.json", server.base_url);
+
+        let version = fetch_github_latest_version_from(
+            &test_client(),
+            &direct_url,
+            None,
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(version, "2.0.0");
+        assert_eq!(server.hits(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_probe_does_not_retry_not_found() {
+        let server = test_http_server::start(vec![
+            TestReply::Status(404),
+            TestReply::Body(br#"{"version":"2.0.0"}"#.to_vec()),
+        ])
+        .await;
+        let direct_url = format!("{}/owner/repo/HEAD/package.json", server.base_url);
+
+        let error = fetch_github_latest_version_from(
+            &test_client(),
+            &direct_url,
+            None,
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("404"), "{error}");
+        assert_eq!(server.hits(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_probe_rejects_invalid_json_and_missing_version() {
+        let invalid_server = test_http_server::start(vec![TestReply::Body(b"not json".to_vec())])
+            .await;
+        let invalid_url = format!("{}/owner/repo/HEAD/package.json", invalid_server.base_url);
+        let error = fetch_github_latest_version_from(
+            &test_client(),
+            &invalid_url,
+            None,
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("invalid JSON"), "{error}");
+        assert_eq!(invalid_server.hits(), 1);
+        invalid_server.abort();
+
+        let empty_server = test_http_server::start(vec![TestReply::Body(
+            br#"{"name":"demo","version":"   "}"#.to_vec(),
+        )])
+        .await;
+        let empty_url = format!("{}/owner/repo/HEAD/package.json", empty_server.base_url);
+        let error = fetch_github_latest_version_from(
+            &test_client(),
+            &empty_url,
+            None,
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("has no version"), "{error}");
+        assert_eq!(empty_server.hits(), 1);
+        empty_server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_probe_falls_back_to_mirror_after_direct_failures() {
+        let direct_server = test_http_server::start(vec![
+            TestReply::Status(503),
+            TestReply::Status(503),
+            TestReply::Status(503),
+        ])
+        .await;
+        let mirror_server = test_http_server::start(vec![TestReply::Body(
+            br#"{"version":"3.1.0"}"#.to_vec(),
+        )])
+        .await;
+        let direct_url = format!("{}/owner/repo/HEAD/package.json", direct_server.base_url);
+
+        let version = fetch_github_latest_version_from(
+            &test_client(),
+            &direct_url,
+            Some(&mirror_server.base_url),
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(version, "3.1.0");
+        assert_eq!(direct_server.hits(), 3);
+        assert_eq!(mirror_server.hits(), 1);
+        direct_server.abort();
+        mirror_server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_probe_falls_back_to_mirror_on_client_error() {
+        let direct_server = test_http_server::start(vec![TestReply::Status(404)]).await;
+        let mirror_server = test_http_server::start(vec![TestReply::Body(
+            br#"{"version":"3.2.0"}"#.to_vec(),
+        )])
+        .await;
+        let direct_url = format!("{}/owner/repo/HEAD/package.json", direct_server.base_url);
+
+        let version = fetch_github_latest_version_from(
+            &test_client(),
+            &direct_url,
+            Some(&mirror_server.base_url),
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(version, "3.2.0");
+        assert_eq!(direct_server.hits(), 1);
+        assert_eq!(mirror_server.hits(), 1);
+        direct_server.abort();
+        mirror_server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_probe_mirror_failure_redacts_credentials() {
+        let direct_server = test_http_server::start(vec![TestReply::Status(404)]).await;
+        let mirror_server = test_http_server::start(vec![TestReply::Status(404)]).await;
+        let direct_url = format!("{}/owner/repo/HEAD/package.json", direct_server.base_url);
+        let mirror = format!("http://alice:hunter2@{}", mirror_server.address);
+
+        let error = fetch_github_latest_version_from(
+            &test_client(),
+            &direct_url,
+            Some(&mirror),
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("mirror also failed"), "{error}");
+        assert!(!error.contains("alice"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert_eq!(direct_server.hits(), 1);
+        assert_eq!(mirror_server.hits(), 1);
+        direct_server.abort();
+        mirror_server.abort();
     }
 }

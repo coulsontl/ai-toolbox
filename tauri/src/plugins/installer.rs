@@ -34,6 +34,7 @@ use super::types::{
     PluginReaderSupport, PluginTabManifest, PluginTaskManifest, PluginTrayManifest,
     PluginTrayMenuItem, DEFAULT_GATEWAY_WIDGET_HEIGHT, DEFAULT_GATEWAY_WIDGET_SPAN,
 };
+use super::version::is_newer_version;
 
 /// Single-file middleware entries Magpie accepts, in match order.
 const MIDDLEWARE_FILE_SUFFIXES: [&str; 4] = [
@@ -3614,6 +3615,76 @@ fn finalize_workspace_package_install(
     result
 }
 
+/// Check that an install really moved the plugin to the version the update
+/// targeted.
+///
+/// An install can report success while leaving the old copy in place (a lock
+/// that kept the previous dist tarball, an incomplete Bun copy). Writing the
+/// new record anyway would show a version the files do not have, so the
+/// caller restores the original record when this fails. A version that parses
+/// as equal or newer passes; an unparseable non-empty version is accepted,
+/// because refusing it would block sources whose versions are not semver.
+pub(super) fn verify_updated_version(
+    installed_version: &str,
+    expected_version: &str,
+) -> Result<(), String> {
+    if installed_version.trim().is_empty() {
+        return Err(format!(
+            "The installed plugin reports no version; expected at least {expected_version}"
+        ));
+    }
+    if is_newer_version(installed_version, expected_version) {
+        return Err(format!(
+            "The plugin is still at {installed_version}; {expected_version} was expected"
+        ));
+    }
+    Ok(())
+}
+
+/// The dependency specifier `packages/package.json` records for `package_name`.
+fn workspace_dependency_spec(packages_dir: &Path, package_name: &str) -> Option<String> {
+    let bytes = fs::read(packages_dir.join("package.json")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .and_then(|dependencies| dependencies.get(package_name))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Whether `packages/package.json` already depends on `package_name` with
+/// exactly `spec` — the shape `bun update <package>` refreshes in place.
+fn workspace_has_matching_dependency(packages_dir: &Path, package_name: &str, spec: &str) -> bool {
+    let package_name = package_name.trim();
+    !package_name.is_empty()
+        && workspace_dependency_spec(packages_dir, package_name).as_deref() == Some(spec.trim())
+}
+
+/// Validate a Git plugin updated in place and verify it reached the targeted
+/// version before anything is written to the database.
+///
+/// `finalize_workspace_package_install` already rolls the workspace back when
+/// the installed copy is unusable; a stale copy that still reports an older
+/// version gets the same rollback here so `package.json` / `bun.lock` keep
+/// describing the old version alongside the untouched database record.
+fn finalize_git_update(
+    paths: &PluginPaths,
+    snapshot: &WorkspaceDepsSnapshot,
+    package_name: Result<String, String>,
+    expected_version: Option<&str>,
+) -> Result<(String, PackageInspection), String> {
+    let (package_name, inspection) =
+        finalize_workspace_package_install(paths, snapshot, package_name)?;
+    if let Some(expected) = expected_version {
+        if let Err(error) = verify_updated_version(&inspection.version, expected) {
+            rollback_workspace(snapshot);
+            return Err(error);
+        }
+    }
+    Ok((package_name, inspection))
+}
+
 /// Install one plugin and persist its record. Reinstalling the same package
 /// replaces the record in place, preserving `enabled` and user options.
 /// Resolve a community short or display name (`WorkBuddy`, `Qoder`) from the
@@ -3783,6 +3854,81 @@ pub(super) async fn install_plugin_from_dist(
         package.to_string(),
         "npm",
         market_id,
+        String::new(),
+        inspection,
+    )
+}
+
+/// Refresh an installed Git/GitHub plugin from its saved spec.
+///
+/// `bun add` keeps the commit recorded in `bun.lock` when
+/// `packages/package.json` already names the same spec, so an in-place upgrade
+/// uses `bun update --ignore-scripts --no-cache <package>` instead. When the
+/// dependency is missing or names a different specifier, the package is
+/// removed and installed again through the normal spec path. Failures roll the
+/// workspace dependency files back, and a version mismatch with
+/// `expected_version` is rejected before the database record is written.
+pub(super) async fn update_git_plugin(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    runtime: &BunRuntime,
+    original: &InstalledPluginRecord,
+    expected_version: Option<&str>,
+) -> Result<InstalledPluginRecord, String> {
+    ensure_packages_dir(paths)?;
+    let packages_dir = paths.packages_dir();
+    mend_package_json(&packages_dir)?;
+    mend_dist_lock(runtime, paths).await;
+    let snapshot = WorkspaceDepsSnapshot::capture(&packages_dir);
+
+    let package_name = original.package_name.trim().to_string();
+    let update_result =
+        if workspace_has_matching_dependency(&packages_dir, &package_name, &original.spec) {
+            run_bun_in_workspace(
+                runtime,
+                paths,
+                &["update", "--ignore-scripts", "--no-cache", &package_name],
+                &format!("bun update {package_name}"),
+                BUN_UPDATE_TIMEOUT,
+            )
+            .await
+        } else {
+            if !package_name.is_empty()
+                && workspace_dependency_spec(&packages_dir, &package_name).is_some()
+            {
+                if let Err(error) = run_bun_remove(runtime, paths, &package_name).await {
+                    log::warn!("Failed to remove the previous dependency of {package_name}: {error}");
+                }
+            }
+            let mirror = dist::configured_github_mirror(db);
+            install_package_with_bun_with_mirror(
+                runtime,
+                paths,
+                None,
+                &original.spec,
+                mirror.as_deref(),
+            )
+            .await
+        };
+    if let Err(error) = update_result {
+        rollback_workspace(&snapshot);
+        return Err(error);
+    }
+
+    let resolved_name = if package_name.is_empty() {
+        installed_package_name_for_spec(&packages_dir, &original.spec)
+    } else {
+        Ok(package_name)
+    };
+    let (_, inspection) =
+        finalize_git_update(paths, &snapshot, resolved_name, expected_version)?;
+    finalize_installed_plugin(
+        db,
+        paths,
+        original.id.clone(),
+        original.spec.clone(),
+        &original.source_type,
+        original.market_id.clone(),
         String::new(),
         inspection,
     )
@@ -6938,6 +7084,128 @@ mod tests {
         );
         assert!(!packages.join("bun.lock").exists());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn workspace_dependency_match_requires_the_exact_spec() {
+        let root = tempfile::tempdir().unwrap();
+        let packages = root.path().join("packages");
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(
+            packages.join("package.json"),
+            br#"{"name":"ai-toolbox-plugins","private":true,"dependencies":{"demo":"github:owner/repo"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            workspace_dependency_spec(&packages, "demo").as_deref(),
+            Some("github:owner/repo")
+        );
+        assert!(workspace_has_matching_dependency(
+            &packages,
+            "demo",
+            "github:owner/repo"
+        ));
+        assert!(workspace_has_matching_dependency(
+            &packages,
+            " demo ",
+            " github:owner/repo "
+        ));
+        assert!(!workspace_has_matching_dependency(
+            &packages,
+            "demo",
+            "github:other/repo"
+        ));
+        assert!(!workspace_has_matching_dependency(
+            &packages,
+            "demo",
+            "github:owner/repo#main"
+        ));
+        assert!(!workspace_has_matching_dependency(
+            &packages,
+            "",
+            "github:owner/repo"
+        ));
+        assert!(!workspace_has_matching_dependency(
+            &packages,
+            "missing",
+            "github:owner/repo"
+        ));
+
+        let empty = root.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(workspace_dependency_spec(&empty, "demo"), None);
+        assert!(!workspace_has_matching_dependency(
+            &empty,
+            "demo",
+            "github:owner/repo"
+        ));
+    }
+
+    #[test]
+    fn finalize_git_update_rolls_back_workspace_when_the_installed_version_is_stale() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(root.path());
+        let packages = paths.packages_dir();
+        let target = packages.join("node_modules/demo-pkg");
+        write_package(
+            &target,
+            r#"{"name":"demo-pkg","version":"1.0.0","main":"index.js","magpie":{"providers":["demo"]}}"#,
+        );
+        let original_package_json =
+            b"{\"name\":\"ai-toolbox-plugins\",\"private\":true,\"dependencies\":{\"demo-pkg\":\"github:owner/repo\"}}\n"
+                .to_vec();
+        let original_lock = b"{\"lockfileVersion\":1,\"old\":true}\n".to_vec();
+        fs::write(packages.join("package.json"), &original_package_json).unwrap();
+        fs::write(packages.join("bun.lock"), &original_lock).unwrap();
+
+        let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+        // Simulate a refresh that reported success but left the old copy.
+        fs::write(
+            packages.join("package.json"),
+            b"{\"name\":\"ai-toolbox-plugins\",\"private\":true,\"dependencies\":{\"demo-pkg\":\"github:owner/repo\"},\"updated\":true}\n",
+        )
+        .unwrap();
+        fs::write(packages.join("bun.lock"), b"{\"lockfileVersion\":1,\"new\":true}\n").unwrap();
+
+        let error = finalize_git_update(
+            &paths,
+            &snapshot,
+            Ok("demo-pkg".to_string()),
+            Some("1.1.0"),
+        )
+        .unwrap_err();
+        assert!(error.contains("still at 1.0.0"), "{error}");
+        assert_eq!(
+            fs::read(packages.join("package.json")).unwrap(),
+            original_package_json
+        );
+        assert_eq!(fs::read(packages.join("bun.lock")).unwrap(), original_lock);
+
+        // A matching version passes and keeps the new workspace files.
+        let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+        fs::write(packages.join("bun.lock"), b"{\"lockfileVersion\":1,\"new\":true}\n").unwrap();
+        let (package_name, inspection) = finalize_git_update(
+            &paths,
+            &snapshot,
+            Ok("demo-pkg".to_string()),
+            Some("1.0.0"),
+        )
+        .unwrap();
+        assert_eq!(package_name, "demo-pkg");
+        assert_eq!(inspection.version, "1.0.0");
+        assert_eq!(
+            fs::read(packages.join("bun.lock")).unwrap(),
+            b"{\"lockfileVersion\":1,\"new\":true}\n"
+        );
+
+        // A reinstall without a version target skips the version comparison.
+        let snapshot = WorkspaceDepsSnapshot::capture(&packages);
+        fs::write(packages.join("bun.lock"), b"{\"lockfileVersion\":1,\"reinstalled\":true}\n")
+            .unwrap();
+        let (_, inspection) =
+            finalize_git_update(&paths, &snapshot, Ok("demo-pkg".to_string()), None).unwrap();
+        assert_eq!(inspection.version, "1.0.0");
     }
 
     fn workspace_plugin_record(package_name: &str) -> InstalledPluginRecord {

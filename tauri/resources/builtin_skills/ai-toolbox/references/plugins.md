@@ -27,12 +27,14 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 在「插件中心 → 安装插件」中支持：
 
 1. npm 包名：`@scope/pkg`、`@scope/pkg@1.2.3`、`my-plugin`
-2. GitHub 仓库：`github:owner/repo` 或 `github:owner/repo#branch`
+2. GitHub 仓库：`github:owner/repo`（未锁定，更新检查与后台自动更新会读取 `HEAD/package.json` 的 `version`）或 `github:owner/repo#branch`（带 `#ref` 视为锁定版本，检查跳过，仅显式单插件更新按原 spec 重装）
 3. 本机插件目录：绝对路径或 `file://` URL。本机目录是原地引用，AI Toolbox 不复制、不删除源码。
 4. 单文件中间件：`*.middleware.js`、`*.middleware.mjs`、`*.gateway.js`、`*.gateway.mjs`，在网关进程内 `rquickjs` 沙箱运行。
 5. 单文件异步钩子：`*.hooks.js`、`*.hooks.mjs`、`*.hooks.ts`、`*.hooks.mts`，在 Bun 宿主内运行；后缀与中间件、`magpie.gateway` 绝不重叠。
 
 插件包、dist 清单/tgz、市场 registry 与 Bun 归档都使用同一套下载策略：先请求官方直连地址，失败最多重试 3 次（间隔 500ms / 1.5s）；只有 HTTP 429/5xx 与 timeout / connect / request / body / decode 错误会重试，其它 4xx、非法 JSON、超大响应与完整性校验失败会立即结束该源的直连重试。直连最终失败且设置里配置了 `update_github_mirror` 时，改用镜像地址再试最多 2 次——即使直连返回的是非法 JSON，只要配置了镜像仍会按兜底尝试镜像一次。dist 响应会校验响应 host（固定官方 host 或配置镜像的 origin），dist tgz 必须通过 `sha512`，Bun 归档必须匹配编译期固定的 SHA-256；任何校验失败都不安装。日志与错误消息里的镜像 URL 会经 `redact_url_userinfo` 去掉 `user:pass@`，网络错误保留完整 source 链但不会包含可能带凭据的 URL。
+
+GitHub 插件版本探测请求 `https://raw.githubusercontent.com/{owner}/{repo}/HEAD/package.json`（10 秒超时、响应上限 1 MiB），只接受非空 `version` 字符串；直连失败按上述同一策略重试（429/5xx 与 timeout/connect/request/body/decode），最终失败且配置了 `update_github_mirror` 时经 `apply_update_github_mirror` 走镜像兜底，日志与错误中的镜像 URL 同样脱敏。
 
 ### 2.2 多市场注册
 
@@ -65,6 +67,7 @@ AI Toolbox 的插件体系兼容 [Magpie](https://github.com/magpie-community) �
 - `kind` 支持 `provider`、`middleware`（含 `hooks` 别名）、`both`、`page`、`agent`、`extension`、`privacy` 与 `tools`；缺省按 `provider` 处理。`privacy`（隐私规则包 / 模型）归为扩展插件 `PluginKind::Extension`，`tools`（仅导出工具 / 宿主入口的包）归为 Provider 并保留 Bun 入口；扩展插件（自定义顶栏 Tab / 数据源读取器）使用 `extension`；旧的 `reader` 分类名不再识别。
 - 多个市场源包含同一个 `package` 时会合并去重，并记录所有来源。
 - 网络失败时回退到各市场源的本地缓存；内置 `magpie-community` 还有编译期离线兜底。
+- 已启用市场源的缓存 TTL 为 6 小时：后台 pass 只刷新 `lastSyncedAt` 缺失/非法或超过 6 小时的源，没有到期源时不创建 HTTP 客户端、不发请求。刷新成功更新 `pluginCount` / `lastSyncedAt` 并清空 `lastError`，同时广播 `plugin-markets-updated` 事件（payload `{ "marketIds": [...] }`）；刷新失败保留旧缓存与原 `lastSyncedAt`（仅记录 `lastError`），同一源失败后 30 分钟内不再重试，成功后清除退避。手动刷新与首次拉取失败同样不会更新 `lastSyncedAt`。
 
 ### 2.3 渠道账号与 16 个 CLI
 
@@ -2956,7 +2959,7 @@ aitoolbox provider test --cli codex --id <providerId> --json
 - 纯 Reader / Agent / rquickjs 中间件 / Page / Panel 插件的安装、启停、卸载或选项变更不会进入 Bun 宿主的 `{ plugins, options }` 签名：宿主未运行就不启动，运行中签名不变就 0 重启、不中断在途流；只有签名变化才触发重启，并先最多等待 5 秒排空在途请求。单插件变更只取消该插件自己的 Reader worker。
 - 插件 Agent 的 `collectSessionUsage` 按 `{ records, nextCursor, done }` 分页采集，整轮复用同一个 JS 模块与 Reader worker；只读采集在网关写锁之外执行，不阻塞内置 CLI 或手动同步。后台 60 秒同步在上一轮插件采集未完成时只跳过插件部分；截断轮保持 `pending` 并在下次继续。
 - 插件全局设置也可用 CLI 维护：`aitoolbox plugin settings` 读取；`--bun-path` / `--clear-bun-path`、`--node-path` / `--clear-node-path`、`--npm-registry` / `--china-mirror`、`--follow-app-proxy`、`--auto-update true|false`、`--auto-update-interval <HOURS>`、`--reader-max-file-mb <MB>`（0 不限或 16–4096）、`--reader-job-timeout-secs <SECS>`（0 不限或 60–7200）、`--reader-idle-timeout-secs <SECS>`（10–600）做局部更新。只想改一个字段时不要先 GET 再整体 PUT，后端会保留未传字段；`lastAutoUpdateCheckAt` 由后端维护，不要手工写。Reader 限额保存后对下一次同步/重建/探测立即生效。
-- `plugin update --check-only` 只查询版本，不写 `lastAutoUpdateCheckAt`；实际更新会下载并执行新版本代码（L2），并保留原 `spec` / `options` / `enabled` / `installedAt` / `marketId`。锁定版本、本地插件、GitHub check-only 会返回 `skipped`；全量 npm 检查包含已停用插件，更新后仍保持停用。
+- `plugin update --check-only` 只查询版本，不写 `lastAutoUpdateCheckAt`；实际更新会下载并执行新版本代码（L2），并保留原 `spec` / `options` / `enabled` / `installedAt` / `marketId`。检查支持 npm 与未锁定 `#ref` 的 GitHub 插件（GitHub 读取 raw `HEAD/package.json` 的 `version`，带镜像兜底）；`github:owner/repo#ref` 锁定版本、本地插件、非 GitHub Git 来源（GitLab / Bitbucket / `git+*`）与缺少 npm 包名的记录在检查/全量更新中返回 `skipped`，但单插件 apply 可按原 spec 重装（GitHub 版本未变化时消息为 `Reinstalled from source`）。全量检查包含已停用插件，更新后仍保持停用。
 - 渠道级每日自动签到用 `aitoolbox plugin provider-auto-checkin <provider> --enabled true|false`；该开关与自动签到编排计划双向同步（关闭会从所有计划移除该渠道，开启会加入首个启用计划；无启用计划则启用/预置默认 `07:00–07:30` 计划）。桌面「渠道与账号」页头的「自动签到」入口可管理计划、错峰区间、失败重试与签到记录；同一套 `plugins_checkin_*` 后端也已暴露为 Control API（`/v1/plugins/checkin/*`）与 `aitoolbox plugin checkin ...` 子命令（`status` / `set-enabled` / `plan-upsert` / `plan-enable` / `plan-disable` / `plan-delete` / `plan-run` / `retry` / `runs` / `runs-clear`，写操作按 L1/L2 授权并在授权前严格校验 body/query，响应经脱敏边界返回）。渠道选项用 `aitoolbox plugin provider-options <provider> [--set '<JSON>']`。
 - 渠道标签：插件渠道标签存于 `PluginSettings.provider_tags`（按 provider id 映射，空列表会删除条目），随 `plugin providers` 每行以 `tags` 返回；自定义渠道标签存于自定义渠道记录的 `tags` 字段（随 `CustomChannelView` 返回）。用 `aitoolbox plugin provider-tags <provider> (--tag <tag>... | --clear)` 设置/清空插件渠道标签（L1，`PUT /v1/plugins/providers/:provider/tags`，body `{ "tags": [...] }`），自定义渠道用 `aitoolbox channel create/update --tag <tag>... / --clear-tags` 或 `--json-body` 的 `tags`；批量管理走桌面命令 `plugins_bulk_manage_channel_tags`。标签统一 trim、去空、去重保序，单标签最多 40 字符、最多 32 个，超限或类型错误在授权前返回 400。
 - Bun 宿主需要复位时用 `aitoolbox plugin host-restart`（L1，可逆但有中断）；`aitoolbox plugin bun-probe <path>` 只验证一个可执行文件，不写入设置。
@@ -2985,8 +2988,8 @@ aitoolbox provider test --cli codex --id <providerId> --json
 | 添加到 CLI 后仍不通 | `aitoolbox provider list --cli <key>`；`aitoolbox gateway clis --json` 看目标 CLI 是否已被接管；Base URL 是否指向网关 | 直接 `aitoolbox provider test`（后端用原始凭据）；不要先 `restore`，否则会丢 aggregate 配置 |
 | 请求日志里看不到插件流量 | 网关是否启动；客户端是否真的经网关；插件 Provider 是否被选中 | `aitoolbox gateway status`、`aitoolbox gateway logs` |
 | 修改代码后行为没变 | 是否执行了 `aitoolbox plugin reload`；Bun host 是否被复用 | reload 指定 id；必要时 disable→enable |
-| npm 插件有新版本但没自动更新 | `aitoolbox plugin settings` 的 `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；插件是否 enabled；spec 是否锁定版本；Bun 是否可用 | 打开自动更新或 `aitoolbox plugin update`；锁定版本改为未锁定 spec 后重装；先 `plugin bun-ensure` |
-| `plugin update` 提示 skipped | 来源是 local/GitHub check-only/锁定版本，或没有 npm 包名 | 本地插件用 `plugin reload`；GitHub 用单插件 `plugin update <id>`；锁定版本需改 spec |
+| npm / GitHub 插件有新版本但没自动更新 | `aitoolbox plugin settings` 的 `autoUpdateEnabled` / `autoUpdateIntervalHours` / `lastAutoUpdateCheckAt`；插件是否 enabled；npm spec 是否锁定版本、GitHub spec 是否带 `#ref` 或不是 GitHub 来源；Bun 是否可用；GitHub 版本探测是否因直连/镜像失败而记 `lastError` | 打开自动更新或 `aitoolbox plugin update`；锁定版本改为未锁定 spec 后重装；`#ref` 改为未锁定 `github:owner/repo`；非 GitHub Git 来源用单插件 `plugin update <id>`；先 `plugin bun-ensure` |
+| `plugin update` 提示 skipped | 来源是本地目录、npm 锁定版本或缺少 npm 包名、GitHub `#ref` 锁定版本，或非 GitHub Git 来源出现在检查/全量更新中 | 本地插件用 `plugin reload`；锁定版本或 `#ref` 需改 spec 后重装；非 GitHub Git 来源用单插件 `plugin update <id>` 刷新源码 |
 | `plugin tools` 返回空表 | 插件是否有 Provider 入口并导出 `tool` 钩子；`execute` 是否为函数；工具名是否匹配 `^[A-Za-z0-9_-]{1,48}$` | 修正入口/工具定义后 `plugin reload` |
 | MCP 客户端看不到插件工具 | 网关是否启动；配置的 URL 是否指向 `/mcp/plugins`；是否执行过 `plugin sync-tools-mcp` | 启动网关并重新 `plugin sync-tools-mcp`；`plugin tools` 核对 `gatewayRunning` 与 `mcpServerId` |
 | 工具调用返回 `isError` | `plugin logs`；工具参数是否符合声明的 `args` schema；插件 `execute` 是否抛错或超过 10 分钟（600000 ms）超时；声明 `skills:read` 时看 `skillsError` / `ctx.readSkill` 是否读取失败的 `SKILL.md` | 修正参数/实现后 reload；多模态返回检查 content part 是否含合法 `type` / `data` / `mimeType` |

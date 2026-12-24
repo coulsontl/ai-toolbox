@@ -56,18 +56,76 @@ const marketListing = (
 
 const options = { description: 'Installed locally' };
 
-test('resolveInstalledPluginName prefers market name, then display name, package and id', () => {
-  const plugin = installedPlugin({ displayName: '  Qoder Auth  ' });
+test('resolveInstalledPluginName prefers an explicit magpie name over stale or package-degraded market names', () => {
+  const anyrouter = installedPlugin({
+    packageName: '@magpie-community/anyrouter-auth',
+    displayName: '  AnyRouter  ',
+  });
 
-  assert.equal(resolveInstalledPluginName(plugin, marketListing({ name: '  Qoder  ' })), 'Qoder');
-  assert.equal(resolveInstalledPluginName(plugin, marketListing({ name: '   ' })), 'Qoder Auth');
-  assert.equal(resolveInstalledPluginName(plugin, null), 'Qoder Auth');
+  // A market cache that degraded to the package name must not hide the
+  // plugin's own human-readable name.
   assert.equal(
-    resolveInstalledPluginName(installedPlugin()),
+    resolveInstalledPluginName(
+      anyrouter,
+      marketListing({ name: '@magpie-community/anyrouter-auth' }),
+    ),
+    'AnyRouter',
+  );
+  // A stale market name also loses to the plugin's own declaration.
+  assert.equal(
+    resolveInstalledPluginName(anyrouter, marketListing({ name: 'OpenCode AnyRouter Auth' })),
+    'AnyRouter',
+  );
+  assert.equal(resolveInstalledPluginName(anyrouter, null), 'AnyRouter');
+
+  const gptFree = installedPlugin({
+    packageName: '@magpie-community/gptfree-pool',
+    displayName: 'GPTFree号池',
+  });
+  assert.equal(
+    resolveInstalledPluginName(
+      gptFree,
+      marketListing({ name: '@magpie-community/gptfree-pool' }),
+    ),
+    'GPTFree号池',
+  );
+});
+
+test('resolveInstalledPluginName falls back to market name when display name is empty or repeats the package name', () => {
+  const emptyDisplayName = installedPlugin();
+
+  assert.equal(
+    resolveInstalledPluginName(emptyDisplayName, marketListing({ name: '  Qoder  ' })),
+    'Qoder',
+  );
+
+  const repeatedPackageName = installedPlugin({
+    displayName: '@magpie-community/opencode-qoder-auth',
+  });
+  assert.equal(
+    resolveInstalledPluginName(repeatedPackageName, marketListing({ name: 'Qoder' })),
+    'Qoder',
+  );
+
+  // Without a human-facing market name, fall back to display name, package
+  // name, then the internal id.
+  assert.equal(
+    resolveInstalledPluginName(emptyDisplayName, marketListing({ name: '   ' })),
     '@magpie-community/opencode-qoder-auth',
   );
   assert.equal(
-    resolveInstalledPluginName(installedPlugin({ packageName: '' })),
+    resolveInstalledPluginName(repeatedPackageName, null),
+    '@magpie-community/opencode-qoder-auth',
+  );
+  assert.equal(
+    resolveInstalledPluginName(emptyDisplayName),
+    '@magpie-community/opencode-qoder-auth',
+  );
+  assert.equal(
+    resolveInstalledPluginName(
+      installedPlugin({ displayName: '  ', packageName: '' }),
+      marketListing({ name: '' }),
+    ),
     'plugin-qoder',
   );
 });
@@ -108,6 +166,103 @@ test('resolveInstalledPluginListing falls back to the market version when the re
     ).installedVersion,
     null,
   );
+});
+
+test('resolveInstalledPluginListing keeps local metadata when cached market fields are empty or stale', () => {
+  const plugin = installedPlugin({
+    displayName: 'AnyRouter',
+    packageName: '@magpie-community/anyrouter-auth',
+    spec: 'npm:@magpie-community/anyrouter-auth',
+    icon: 'local-icon',
+    providers: ['anyrouter'],
+    summary: { en: 'Local summary', 'zh-CN': '本地简介' },
+    version: '1.4.0',
+  });
+  const listing = marketListing({
+    package: '@magpie-community/anyrouter-auth',
+    name: '@magpie-community/anyrouter-auth',
+    icon: '   ',
+    providers: [],
+    summary: { en: '  ', 'zh-CN': '' },
+    installed: false,
+    installedVersion: '1.3.0',
+    latestVersion: '1.3.0',
+  });
+
+  const resolved = resolveInstalledPluginListing(plugin, listing, {
+    description: 'Installed locally',
+    latestVersion: ' 1.5.0 ',
+  });
+
+  assert.equal(resolved.name, 'AnyRouter');
+  assert.equal(resolved.icon, 'local-icon');
+  assert.deepEqual(resolved.providers, ['anyrouter']);
+  assert.deepEqual(resolved.summary, { en: 'Local summary', 'zh-CN': '本地简介' });
+  assert.equal(resolved.package, '@magpie-community/anyrouter-auth');
+  assert.equal(resolved.installed, true);
+  assert.equal(resolved.installedVersion, '1.4.0');
+  assert.equal(resolved.latestVersion, '1.5.0');
+  assert.equal(resolved.description, listing.description);
+});
+
+test('resolveInstalledPluginListing uses non-empty market metadata and keeps version precedence', () => {
+  const plugin = installedPlugin({
+    displayName: '',
+    icon: 'local-icon',
+    providers: ['qoder'],
+    summary: { en: 'Local summary' },
+    version: '1.2.3',
+  });
+  const listing = marketListing({
+    name: 'Qoder',
+    icon: 'market-icon',
+    providers: ['qoder-market'],
+    summary: { en: 'Market summary' },
+    installedVersion: '1.1.0',
+    latestVersion: '1.3.0',
+  });
+
+  const merged = resolveInstalledPluginListing(plugin, listing, {
+    description: '',
+    latestVersion: '   ',
+  });
+
+  assert.equal(merged.name, 'Qoder');
+  assert.equal(merged.icon, 'market-icon');
+  assert.deepEqual(merged.providers, ['qoder-market']);
+  assert.deepEqual(merged.summary, { en: 'Market summary' });
+  assert.equal(merged.installedVersion, '1.2.3');
+  // A blank detected version falls back to the cached listing version.
+  assert.equal(merged.latestVersion, '1.3.0');
+  // A detected version wins over the cached listing version.
+  assert.equal(
+    resolveInstalledPluginListing(plugin, listing, {
+      description: '',
+      latestVersion: '1.4.0',
+    }).latestVersion,
+    '1.4.0',
+  );
+  assert.equal(
+    resolveInstalledPluginListing(plugin, marketListing({ latestVersion: null }), {
+      description: '',
+    }).latestVersion,
+    null,
+  );
+});
+
+test('resolveInstalledPluginListing uses the detected latest version without a market listing', () => {
+  const detected = resolveInstalledPluginListing(installedPlugin(), undefined, {
+    description: 'Installed locally',
+    latestVersion: ' 2.1.0 ',
+  });
+  assert.equal(detected.latestVersion, '2.1.0');
+  assert.equal(detected.installedVersion, '1.2.3');
+
+  const blankDetected = resolveInstalledPluginListing(installedPlugin(), undefined, {
+    description: 'Installed locally',
+    latestVersion: '   ',
+  });
+  assert.equal(blankDetected.latestVersion, '1.2.3');
 });
 
 test('resolveInstalledPluginListing builds an npm listing when the market has no entry', () => {

@@ -53,20 +53,26 @@ type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | '
 
 interface PluginMarketViewProps {
   refreshKey: number;
+  /** Bumped when the backend refreshes markets in the background. */
+  marketRefreshKey?: number;
   pluginSettings: PluginSettings | null;
   chinaMirrorBusy: boolean;
   onToggleChinaMirror: (enabled: boolean) => void;
   onDataChanged: () => Promise<void>;
   onListingCountChange: (count: number) => void;
+  /** Tells the parent a manual market refresh finished so installed names reload. */
+  onMarketsRefreshed?: () => void;
 }
 
 const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   refreshKey,
+  marketRefreshKey = 0,
   pluginSettings,
   chinaMirrorBusy,
   onToggleChinaMirror,
   onDataChanged,
   onListingCountChange,
+  onMarketsRefreshed,
 }) => {
   const { t, i18n } = useTranslation();
   const { message } = App.useApp();
@@ -100,7 +106,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
 
   React.useEffect(() => {
     void loadMarkets();
-  }, [loadMarkets, refreshKey]);
+  }, [loadMarkets, refreshKey, marketRefreshKey]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -146,7 +152,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
 
   React.useEffect(() => {
     void loadListings();
-  }, [loadListings, refreshKey, reloadToken]);
+  }, [loadListings, refreshKey, reloadToken, marketRefreshKey]);
 
   // Every new result set (filter change, search, refresh) starts at the first
   // batch so a large market never renders hundreds of cards at once.
@@ -163,6 +169,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     try {
       await refreshPluginMarkets();
       await Promise.all([loadMarkets(), loadListings()]);
+      onMarketsRefreshed?.();
       message.success(t('plugins.market.refreshed'));
     } catch (refreshError) {
       setError(

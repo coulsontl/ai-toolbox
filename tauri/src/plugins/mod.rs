@@ -109,6 +109,10 @@ pub struct PluginManager {
     /// Serializes package mutations: installs, uninstalls, record edits,
     /// reloads and update checks. Background updates use `try_lock`.
     pub(crate) update_lock: tokio::sync::Mutex<()>,
+    /// Last failed background market refresh per source id, so an offline
+    /// install backs off instead of retrying a dead URL every pass.
+    pub(crate) market_refresh_failures:
+        std::sync::Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
 }
 
 pub type PluginManagerState = Arc<PluginManager>;
@@ -226,6 +230,7 @@ impl PluginManager {
             checkin: Arc::new(checkin::CheckinScheduler::new()),
             page_server: Arc::new(PluginPageServer::new()),
             update_lock: tokio::sync::Mutex::new(()),
+            market_refresh_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 

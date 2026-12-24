@@ -8898,7 +8898,7 @@
       "npmRegistryHint": "自定义插件包源地址",
       "refreshAll": "刷新",
       "autoUpdate": "自动更新",
-      "autoUpdateHint": "仅自动更新已启用且未锁定版本的 npm 插件；更新后保留原启用状态与选项。",
+      "autoUpdateHint": "仅自动更新已启用且未锁定版本的 npm 与 GitHub 插件；更新后保留原启用状态与选项。",
       "updateInterval": "检查频率",
       "updateIntervalHint": "后台每隔多久检查一次新版本",
       "updateIntervalHours": "每 {{hours}} 小时",

@@ -180,6 +180,13 @@ const PluginsPage: React.FC = () => {
   const [bunBusy, setBunBusy] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [refreshKey, setRefreshKey] = React.useState(0);
+  // Installed view re-reads the market index when a manual market refresh
+  // completes or the backend reports a background market refresh.
+  const [marketRefreshKey, setMarketRefreshKey] = React.useState(0);
+  // Market view only reloads on backend events; its own manual refresh already
+  // reloads markets and listings, so feeding its callback back here would
+  // double-fetch.
+  const [marketEventRefreshKey, setMarketEventRefreshKey] = React.useState(0);
   const [installedPluginsLoaded, setInstalledPluginsLoaded] = React.useState(false);
   const [activePluginAccountCount, setActivePluginAccountCount] = React.useState<number | null>(
     null,
@@ -1003,6 +1010,13 @@ const PluginsPage: React.FC = () => {
         setRefreshKey((current) => current + 1);
       },
     ));
+    // The backend finishes a background market refresh; only the market-fed
+    // views need to re-read their caches. Skip the shared refresh so installed
+    // plugins are not re-probed (Bun host included).
+    subscribe(listen('plugin-markets-updated', () => {
+      setMarketRefreshKey((current) => current + 1);
+      setMarketEventRefreshKey((current) => current + 1);
+    }));
     // Persona changes also land as `config-changed`; keep the sidebar badge and
     // shared settings in sync without raising page-level errors.
     subscribe(listen<string>('config-changed', (event) => {
@@ -1350,6 +1364,7 @@ const PluginsPage: React.FC = () => {
                 loading={loading}
                 refreshing={installedRefreshing}
                 refreshKey={refreshKey}
+                marketRefreshKey={marketRefreshKey}
                 onRefresh={() => void handleRefreshInstalled()}
                 onCheckUpdates={handleCheckUpdates}
                 onUpdateSummary={handleUpdateSummary}
@@ -1451,11 +1466,13 @@ const PluginsPage: React.FC = () => {
             <div style={{ display: activeTab === 'market' ? undefined : 'none' }}>
               <PluginMarketView
                 refreshKey={refreshKey}
+                marketRefreshKey={marketEventRefreshKey}
                 pluginSettings={pluginSettings}
                 chinaMirrorBusy={chinaMirrorBusy}
                 onToggleChinaMirror={(enabled) => void handleToggleChinaMirror(enabled)}
                 onDataChanged={reloadSharedDataAfterPluginChange}
                 onListingCountChange={setMarketCount}
+                onMarketsRefreshed={() => setMarketRefreshKey((current) => current + 1)}
               />
             </div>
           ) : null}

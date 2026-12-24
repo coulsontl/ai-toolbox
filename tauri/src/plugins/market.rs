@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::Client;
@@ -57,6 +58,27 @@ const NPM_REQUEST_TIMEOUT_SECS: u64 = 6;
 const NPM_SEARCH_TIMEOUT_SECS: u64 = 10;
 const NPM_CONCURRENCY: usize = 6;
 pub const NPM_CACHE_TTL_SECS: i64 = 3600;
+
+/// How long a market source's cached registry stays fresh before the
+/// background pass silently refreshes it.
+pub const MARKET_CACHE_TTL_SECS: i64 = 6 * 3600;
+
+/// Whether a market source's cached registry is missing, unreadable or at
+/// least [`MARKET_CACHE_TTL_SECS`] old.
+pub fn is_market_cache_stale(source: &MarketSourceRecord, now: DateTime<Utc>) -> bool {
+    let Some(last_synced_at) = source
+        .last_synced_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+    else {
+        return true;
+    };
+    now.signed_duration_since(last_synced_at.with_timezone(&Utc))
+        >= chrono::Duration::seconds(MARKET_CACHE_TTL_SECS)
+}
+
 const NPM_DOWNLOADS_BASE_URL: &str = "https://api.npmjs.org";
 const NPM_SEARCH_PAGE_SIZE: usize = 30;
 
@@ -1573,6 +1595,7 @@ pub async fn search_npm(
 mod tests {
     use super::dist::test_http_server::{self, TestReply};
     use super::*;
+    use chrono::TimeZone;
     use serde_json::json;
 
     fn installed(package: &str, version: &str) -> InstalledPluginRecord {
@@ -1665,6 +1688,48 @@ mod tests {
         assert!(outcome.from_fallback);
         assert_eq!(outcome.last_error.as_deref(), Some("network down"));
         assert!(!outcome.listings.is_empty());
+    }
+
+    #[test]
+    fn market_cache_is_stale_after_six_hours_or_without_a_timestamp() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
+        let source_with_sync = |last_synced_at: Option<&str>| MarketSourceRecord {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            url: "https://example.com/registry.json".to_string(),
+            enabled: true,
+            last_synced_at: last_synced_at.map(str::to_string),
+            ..MarketSourceRecord::default()
+        };
+        assert_eq!(MARKET_CACHE_TTL_SECS, 6 * 3600);
+
+        for missing_or_invalid in [None, Some(""), Some("   "), Some("not-a-date")] {
+            assert!(
+                is_market_cache_stale(&source_with_sync(missing_or_invalid), now),
+                "{missing_or_invalid:?}"
+            );
+        }
+
+        let fresh = (now - chrono::Duration::seconds(MARKET_CACHE_TTL_SECS - 1)).to_rfc3339();
+        assert!(!is_market_cache_stale(&source_with_sync(Some(&fresh)), now));
+        let padded = format!("  {fresh}  ");
+        assert!(!is_market_cache_stale(&source_with_sync(Some(&padded)), now));
+
+        let exact_boundary = (now - chrono::Duration::seconds(MARKET_CACHE_TTL_SECS)).to_rfc3339();
+        assert!(is_market_cache_stale(
+            &source_with_sync(Some(&exact_boundary)),
+            now
+        ));
+        let older = (now - chrono::Duration::hours(7)).to_rfc3339();
+        assert!(is_market_cache_stale(&source_with_sync(Some(&older)), now));
+
+        // A timestamp with a non-UTC offset is compared as the same instant.
+        assert!(!is_market_cache_stale(
+            &source_with_sync(Some("2026-12-24T19:00:00+08:00")),
+            now
+        ));
+        let future = (now + chrono::Duration::hours(1)).to_rfc3339();
+        assert!(!is_market_cache_stale(&source_with_sync(Some(&future)), now));
     }
 
     #[test]

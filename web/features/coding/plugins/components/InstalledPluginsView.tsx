@@ -99,6 +99,8 @@ interface InstalledPluginsViewProps {
   refreshing?: boolean;
   /** Bumped by the page refresh; re-reads the optional market index. */
   refreshKey: number;
+  /** Bumped when market sources refresh (manual refresh or backend event). */
+  marketRefreshKey?: number;
   onRefresh?: () => void;
   onCheckUpdates: () => Promise<PluginUpdateSummary>;
   onUpdateSummary: (summary: PluginUpdateSummary) => void;
@@ -123,6 +125,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
   loading,
   refreshing = false,
   refreshKey,
+  marketRefreshKey = 0,
   onRefresh,
   onCheckUpdates,
   onUpdateSummary,
@@ -170,8 +173,9 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
 
   // The market index supplies the human-facing names and the detail card. It
   // is optional decoration: a failed load only degrades those extras and never
-  // blocks the installed list. The page refresh bumps `refreshKey` to re-read
-  // the index, so a refreshed market source also updates installed names.
+  // blocks the installed list. The page refresh bumps `refreshKey`, and market
+  // refreshes bump `marketRefreshKey`, so a refreshed market source also
+  // updates installed names without triggering a full provider re-probe.
   React.useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -192,7 +196,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [refreshKey]);
+  }, [refreshKey, marketRefreshKey]);
 
   // Built-in agents are listed with `package = "builtin:<id>"` while the
   // installed record carries the bare `<id>` as its package name, so index
@@ -229,6 +233,18 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
         : undefined;
     },
     [marketListingByKey],
+  );
+
+  // Row titles, toggle/uninstall toasts and the uninstall dialog all use the
+  // same resolved name so they never fall back to a bare package name.
+  const installedDisplayName = React.useCallback(
+    (plugin: InstalledPluginRecord) =>
+      resolveInstalledPluginName(plugin, marketListingFor(plugin))
+      || plugin.displayName
+      || plugin.packageName
+      || plugin.spec
+      || '',
+    [marketListingFor],
   );
 
   // Tools are optional decoration for this page: a failing backend command
@@ -446,7 +462,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       await onDataChanged();
       message.success(
         t('plugins.installed.toggleSuccess', {
-          name: plugin.displayName || plugin.packageName,
+          name: installedDisplayName(plugin),
         }),
       );
     } catch (error) {
@@ -593,7 +609,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
       await onDataChanged();
       message.success(
         t('plugins.installed.uninstallSuccess', {
-          name: target.displayName || target.packageName,
+          name: installedDisplayName(target),
         }),
       );
       setUninstallTarget(null);
@@ -989,6 +1005,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
               setDetail({
                 listing: resolveInstalledPluginListing(plugin, marketListing, {
                   description: getPluginSummary(plugin.summary, i18n.language),
+                  latestVersion: updateItem?.latestVersion ?? null,
                 }),
                 marketName: detailMarketName,
               });
@@ -1361,19 +1378,13 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
           {uninstallBuiltinAgent ? (
             <p className={styles.uninstallText}>
               {t('plugins.installed.confirmUninstallBuiltinContent', {
-                name: uninstallTarget?.displayName
-                  || uninstallTarget?.packageName
-                  || uninstallTarget?.spec
-                  || '',
+                name: uninstallTarget ? installedDisplayName(uninstallTarget) : '',
               })}
             </p>
           ) : (
             <p className={styles.uninstallText}>
               {t('plugins.installed.confirmUninstallContent', {
-                name: uninstallTarget?.displayName
-                  || uninstallTarget?.packageName
-                  || uninstallTarget?.spec
-                  || '',
+                name: uninstallTarget ? installedDisplayName(uninstallTarget) : '',
               })}
             </p>
           )}
