@@ -16,6 +16,8 @@ export interface LeftNavSidebarItem {
   tooltip?: string;
   /** Sync status dot rendered at the end of the row (or as a badge when collapsed). */
   statusColor?: LeftNavStatusColor;
+  /** Non-color status text exposed through the accessible name and Tooltip. */
+  statusLabel?: string;
   onClick: () => void;
 }
 
@@ -56,13 +58,23 @@ const LeftNavSidebar: React.FC<LeftNavSidebarProps> = ({
   const { t } = useTranslation();
 
   const renderItem = (item: LeftNavSidebarItem) => {
-    const tooltipTitle = collapsed ? (item.tooltip ?? item.label) : undefined;
+    const baseTooltip = item.tooltip ?? item.label;
+    const statusTooltip =
+      item.statusLabel && !baseTooltip.includes(item.statusLabel)
+        ? `${baseTooltip} · ${item.statusLabel}`
+        : baseTooltip;
+    // Collapsed entries always have a tooltip; expanded entries only need one
+    // when they carry a non-color status that the dot alone cannot convey.
+    const tooltipTitle = collapsed || item.statusLabel ? statusTooltip : undefined;
+    const ariaLabel = item.statusLabel
+      ? `${item.label} (${item.statusLabel})`
+      : item.label;
     return (
       <Tooltip key={item.key} title={tooltipTitle} placement="right">
         <button
           type="button"
           className={joinClassNames(styles.navItem, item.active && styles.navItemActive)}
-          aria-label={item.label}
+          aria-label={ariaLabel}
           aria-current={item.active ? 'page' : undefined}
           onClick={item.onClick}
         >
@@ -112,8 +124,9 @@ const LeftNavSidebar: React.FC<LeftNavSidebarProps> = ({
                 alt=""
                 className={styles.brandMark}
                 aria-hidden="true"
+                data-tauri-drag-region
               />
-              <span>Toolbox</span>
+              <span data-tauri-drag-region>Toolbox</span>
             </div>
             <Tooltip title={t('settings.nav.collapse')} placement="right">
               <button

@@ -1292,7 +1292,11 @@
       "expand": "展开",
       "collapse": "收起",
       "expandGroup": "展开已收起入口 ({{count}})",
-      "collapseGroup": "收起已展开入口 ({{count}})"
+      "collapseGroup": "收起已展开入口 ({{count}})",
+      "statusDisabled": "未启用",
+      "statusConnected": "正常",
+      "statusIdle": "待同步",
+      "statusError": "同步失败"
     },
     "currentLanguage": "当前语言",
     "currentTheme": "当前主题",

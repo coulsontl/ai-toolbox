@@ -704,6 +704,23 @@ const MainLayout: React.FC = () => {
       }))
     : [];
 
+  // Status dots are color-only; mirror each color with a localized status
+  // label so screen readers and tooltips can convey SSH/WSL sync state.
+  const getLeftNavStatusLabel = (
+    statusColor: NonNullable<LeftNavSidebarItem['statusColor']>,
+  ): string => {
+    switch (statusColor) {
+      case 'gray':
+        return t('settings.leftNav.statusDisabled');
+      case 'orange':
+        return t('settings.leftNav.statusIdle');
+      case 'red':
+        return t('settings.leftNav.statusError');
+      default:
+        return t('settings.leftNav.statusConnected');
+    }
+  };
+
   // Bottom sidebar entries reuse the top toolbar's visibility, status color
   // rules and saved drag order, rendered as vertical sidebar rows instead.
   const leftNavBottomItemByKey = new Map<string, LeftNavSidebarItem>();
@@ -714,18 +731,20 @@ const MainLayout: React.FC = () => {
         : sshStatus.lastSyncStatus === 'error'
           ? 'error'
           : 'idle';
+    const sshStatusColor = !sshConfig.enabled
+      ? 'gray'
+      : sshSyncStatus === 'error'
+        ? 'red'
+        : sshSyncStatus === 'idle'
+          ? 'orange'
+          : 'green';
     leftNavBottomItemByKey.set('ssh', {
       key: 'ssh',
       label: 'SSH',
       icon: <Terminal size={16} />,
       tooltip: t('settings.ssh.indicator.tooltip'),
-      statusColor: !sshConfig.enabled
-        ? 'gray'
-        : sshSyncStatus === 'error'
-          ? 'red'
-          : sshSyncStatus === 'idle'
-            ? 'orange'
-            : 'green',
+      statusColor: sshStatusColor,
+      statusLabel: getLeftNavStatusLabel(sshStatusColor),
       onClick: () => window.dispatchEvent(new CustomEvent('open-ssh-settings')),
     });
   }
@@ -736,16 +755,18 @@ const MainLayout: React.FC = () => {
         : status?.lastSyncStatus === 'success'
           ? 'success'
           : 'idle';
+    const wslStatusColor = !(config?.enabled ?? false)
+      ? 'gray'
+      : wslSyncStatus === 'error'
+        ? 'red'
+        : 'green';
     leftNavBottomItemByKey.set('wsl', {
       key: 'wsl',
       label: 'WSL',
       icon: <Server size={16} />,
       tooltip: t('settings.wsl.indicator.tooltip'),
-      statusColor: !(config?.enabled ?? false)
-        ? 'gray'
-        : wslSyncStatus === 'error'
-          ? 'red'
-          : 'green',
+      statusColor: wslStatusColor,
+      statusLabel: getLeftNavStatusLabel(wslStatusColor),
       onClick: () => window.dispatchEvent(new CustomEvent('open-wsl-settings')),
     });
   }

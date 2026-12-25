@@ -1292,7 +1292,11 @@
       "expand": "Expand",
       "collapse": "Collapse",
       "expandGroup": "Expand collapsed entries ({{count}})",
-      "collapseGroup": "Collapse expanded entries ({{count}})"
+      "collapseGroup": "Collapse expanded entries ({{count}})",
+      "statusDisabled": "Disabled",
+      "statusConnected": "Synced",
+      "statusIdle": "Pending sync",
+      "statusError": "Sync failed"
     },
     "currentLanguage": "Current Language",
     "currentTheme": "Current Theme",

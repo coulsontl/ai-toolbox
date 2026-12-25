@@ -523,6 +523,29 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
   assert.match(mainLayoutSource, /navigate\(getLastGatewayPath\(\)\)/);
   assert.match(mainLayoutSource, /navigate\(getLastPluginsPath\(\)\)/);
 
+  // SSH / WSL dots stay visual-only, but each color gets a matching status
+  // label for the accessible name and tooltip.
+  assert.match(mainLayoutSource, /const getLeftNavStatusLabel = \(/);
+  assert.match(mainLayoutSource, /statusLabel: getLeftNavStatusLabel\(sshStatusColor\)/);
+  assert.match(mainLayoutSource, /statusLabel: getLeftNavStatusLabel\(wslStatusColor\)/);
+  for (const key of ['statusDisabled', 'statusConnected', 'statusIdle', 'statusError']) {
+    assert.match(mainLayoutSource, new RegExp(`settings\\.leftNav\\.${key}`));
+  }
+  assert.match(leftNavSidebarSource, /statusLabel\?: string;/);
+  assert.match(leftNavSidebarSource, /const baseTooltip = item\.tooltip \?\? item\.label;/);
+  assert.match(
+    leftNavSidebarSource,
+    /item\.statusLabel && !baseTooltip\.includes\(item\.statusLabel\)\s*\?\s*`\$\{baseTooltip\} · \$\{item\.statusLabel\}`\s*:\s*baseTooltip;/,
+  );
+  assert.match(
+    leftNavSidebarSource,
+    /const tooltipTitle = collapsed \|\| item\.statusLabel \? statusTooltip : undefined;/,
+  );
+  assert.match(
+    leftNavSidebarSource,
+    /const ariaLabel = item\.statusLabel\s*\?\s*`\$\{item\.label\} \(\$\{item\.statusLabel\}\)`\s*:\s*item\.label;/,
+  );
+
   // Sidebar chrome: scheme A wordmark header, collapse toggle, right-side tooltips.
   // The brand mark reuses the app-icon AI glyph without its blue background,
   // paired with the "Toolbox" wordmark.
@@ -533,9 +556,10 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
     leftNavSidebarSource,
     /import AiMarkIcon from '@\/assets\/ai-mark\.png';/,
   );
+  // macOS drag regions do not inherit: both brand children carry the attribute too.
   assert.match(
     leftNavSidebarSource,
-    /<img\s+src=\{AiMarkIcon\}\s+alt=""\s+className=\{styles\.brandMark\}\s+aria-hidden="true"\s*\/>\s*<span>Toolbox<\/span>/,
+    /<img\s+src=\{AiMarkIcon\}\s+alt=""\s+className=\{styles\.brandMark\}\s+aria-hidden="true"\s+data-tauri-drag-region\s*\/>\s*<span data-tauri-drag-region>Toolbox<\/span>/,
   );
   assert.doesNotMatch(
     leftNavSidebarSource,
@@ -605,9 +629,15 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
     leftNavSidebarStylesSource,
     /\.navItem \{[\s\S]*?padding: 0 12px;[\s\S]*?border: none;[\s\S]*?border-radius: 999px;[\s\S]*?background: transparent;/,
   );
+  // Light-theme active text uses the darker primary-active tone so the label
+  // stays WCAG AA (4.63:1 on the selected pill); hover matches.
   assert.match(
     leftNavSidebarStylesSource,
-    /\.navItemActive \{[\s\S]*?background: var\(--color-bg-selected\);[\s\S]*?color: var\(--ant-color-primary, #1677ff\);/,
+    /\.navItemActive \{[\s\S]*?background: var\(--color-bg-selected\);[\s\S]*?color: var\(--ant-color-primary-active, #096dd9\);[\s\S]*?&:hover \{[\s\S]*?color: var\(--ant-color-primary-active, #096dd9\);/,
+  );
+  assert.doesNotMatch(
+    leftNavSidebarStylesSource,
+    /\.navItemActive \{[\s\S]*?color: var\(--ant-color-primary, #1677ff\);/,
   );
   assert.match(
     leftNavSidebarStylesSource,
@@ -722,7 +752,17 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
       `en-US settings.tabVisibility.${key}`,
     );
   }
-  for (const key of ['ariaLabel', 'expand', 'collapse', 'expandGroup', 'collapseGroup']) {
+  for (const key of [
+    'ariaLabel',
+    'expand',
+    'collapse',
+    'expandGroup',
+    'collapseGroup',
+    'statusDisabled',
+    'statusConnected',
+    'statusIdle',
+    'statusError',
+  ]) {
     assert.equal(typeof zhLocale.settings.leftNav[key], 'string', `zh-CN settings.leftNav.${key}`);
     assert.equal(typeof enLocale.settings.leftNav[key], 'string', `en-US settings.leftNav.${key}`);
   }
@@ -730,6 +770,14 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
   assert.equal(zhLocale.settings.leftNav.collapse, '收起');
   assert.equal(enLocale.settings.leftNav.expand, 'Expand');
   assert.equal(enLocale.settings.leftNav.collapse, 'Collapse');
+  assert.equal(zhLocale.settings.leftNav.statusDisabled, '未启用');
+  assert.equal(zhLocale.settings.leftNav.statusConnected, '正常');
+  assert.equal(zhLocale.settings.leftNav.statusIdle, '待同步');
+  assert.equal(zhLocale.settings.leftNav.statusError, '同步失败');
+  assert.equal(enLocale.settings.leftNav.statusDisabled, 'Disabled');
+  assert.equal(enLocale.settings.leftNav.statusConnected, 'Synced');
+  assert.equal(enLocale.settings.leftNav.statusIdle, 'Pending sync');
+  assert.equal(enLocale.settings.leftNav.statusError, 'Sync failed');
   assert.equal(zhLocale.settings.leftNav.more, undefined);
   assert.equal(enLocale.settings.leftNav.more, undefined);
   assert.doesNotMatch(zhLocale.settings.tabVisibility.collapsedHintLeft, /更多/);

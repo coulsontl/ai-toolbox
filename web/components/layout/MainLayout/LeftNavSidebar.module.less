@@ -199,14 +199,15 @@
   padding: 0;
 }
 
-/* Selected state: soft primary tint pill with primary text and icon. */
+/* Selected state: soft primary tint pill with primary text and icon (the
+   darker primary-active tone keeps light-theme text >= 4.5:1 on the tint). */
 .navItemActive {
   background: var(--color-bg-selected);
-  color: var(--ant-color-primary, #1677ff);
+  color: var(--ant-color-primary-active, #096dd9);
 
   &:hover {
     background: var(--color-bg-selected);
-    color: var(--ant-color-primary, #1677ff);
+    color: var(--ant-color-primary-active, #096dd9);
   }
 }
 
