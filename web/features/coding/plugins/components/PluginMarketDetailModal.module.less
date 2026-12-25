@@ -272,6 +272,8 @@
 .installCommandCode {
   overflow: hidden;
   max-width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 3px 8px;
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-tag);
@@ -281,6 +283,44 @@
   font-size: 11.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.installCommandRow {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.installCommandCopy {
+  display: inline-flex;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--pl-border);
+  border-radius: var(--pl-radius-control);
+  background: var(--pl-surface);
+  color: var(--pl-text-secondary);
+  cursor: pointer;
+  transition:
+    color 150ms var(--pl-ease),
+    background-color 150ms var(--pl-ease),
+    border-color 150ms var(--pl-ease);
+
+  &:hover {
+    border-color: var(--pl-border-strong);
+    background: var(--pl-surface-hover);
+    color: var(--pl-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
 }
 
 .footer {
@@ -353,6 +393,7 @@
 @media (prefers-reduced-motion: reduce) {
   .installPill,
   .npmLink,
+  .installCommandCopy,
   .closeButton,
   .spin {
     transition: none;

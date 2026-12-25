@@ -1,8 +1,9 @@
 import React from 'react';
-import { Modal } from 'antd';
-import { Check, Download, ExternalLink, Loader2 } from 'lucide-react';
+import { App, Modal, Tooltip } from 'antd';
+import { Check, Copy, Download, ExternalLink, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl } from '@/services';
+import { copyTextToClipboard } from '@/services/clipboardApi';
 import type { MarketPluginListing } from '@/services';
 import {
   formatRelativeTime,
@@ -34,6 +35,7 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
   onClose,
 }) => {
   const { t, i18n } = useTranslation();
+  const { message } = App.useApp();
 
   if (!listing) {
     return null;
@@ -68,6 +70,16 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
   const updatedLabel = listing.pushedAt
     ? formatRelativeTime(listing.pushedAt, i18n.language)
     : '';
+
+  const handleCopyInstallCommand = async () => {
+    if (!installCommand) return;
+    try {
+      await copyTextToClipboard(installCommand);
+      message.success(t('common.copied'));
+    } catch {
+      message.error(t('common.copyFailed'));
+    }
+  };
 
   return (
     <Modal
@@ -239,7 +251,21 @@ const PluginMarketDetailModal: React.FC<PluginMarketDetailModalProps> = ({
                 <span className={styles.installCommandLabel}>
                   {t('plugins.market.detail.installCommand')}
                 </span>
-                <code className={styles.installCommandCode}>{installCommand}</code>
+                <div className={styles.installCommandRow}>
+                  <code className={styles.installCommandCode} title={installCommand}>
+                    {installCommand}
+                  </code>
+                  <Tooltip title={t('common.copy')}>
+                    <button
+                      type="button"
+                      className={styles.installCommandCopy}
+                      aria-label={t('common.copy')}
+                      onClick={() => void handleCopyInstallCommand()}
+                    >
+                      <Copy size={14} aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                </div>
               </div>
             ) : null}
           </section>
