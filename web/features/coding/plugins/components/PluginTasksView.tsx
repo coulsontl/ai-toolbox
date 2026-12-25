@@ -32,6 +32,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   deletePluginTask,
   deleteTaskScript,
@@ -844,30 +845,26 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
       </div>
 
       <div className={styles.filterBar}>
-        <div className={styles.segmented} role="group" aria-label={t('plugins.tasks.title')}>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${subview === 'instances' ? styles.segmentButtonActive : ''}`}
-            onClick={() => {
-              setSubview('instances');
-              setQuery('');
-            }}
-          >
-            <span>{t('plugins.tasks.tabs.instances')}</span>
-            <span className={styles.segmentCount}>{tasks.length}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${subview === 'scripts' ? styles.segmentButtonActive : ''}`}
-            onClick={() => {
-              setSubview('scripts');
-              setQuery('');
-            }}
-          >
-            <span>{t('plugins.tasks.tabs.scripts')}</span>
-            <span className={styles.segmentCount}>{scripts.length}</span>
-          </button>
-        </div>
+        <SegmentedTabs
+          value={subview}
+          ariaLabel={t('plugins.tasks.title')}
+          options={[
+            {
+              value: 'instances',
+              label: t('plugins.tasks.tabs.instances'),
+              count: tasks.length,
+            },
+            {
+              value: 'scripts',
+              label: t('plugins.tasks.tabs.scripts'),
+              count: scripts.length,
+            },
+          ]}
+          onChange={(nextSubview) => {
+            setSubview(nextSubview);
+            setQuery('');
+          }}
+        />
         <Input
           className={styles.searchInput}
           allowClear

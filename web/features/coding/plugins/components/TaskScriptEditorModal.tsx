@@ -5,7 +5,6 @@ import {
   Input,
   InputNumber,
   Modal,
-  Segmented,
   Select,
   Switch,
   Tooltip,
@@ -27,6 +26,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import InlineNotice, { type InlineNoticeType } from '@/components/common/InlineNotice';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
+import { SegmentedTabs, type SegmentedTabsOption } from '@/components/common/SegmentedTabs';
 import {
   parseTaskScript,
   previewTaskScript,
@@ -1217,8 +1217,9 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
             <div className={styles.formRow}>
               <span className={styles.formLabel}>{t('plugins.tasks.editor.basic.scheduleMode')}</span>
               <div className={styles.formControl}>
-                <Segmented
+                <SegmentedTabs<'cron' | 'interval'>
                   value={schedule.kind}
+                  ariaLabel={t('plugins.tasks.editor.basic.scheduleMode')}
                   options={[
                     { value: 'cron', label: t('plugins.tasks.editor.basic.modeCron') },
                     { value: 'interval', label: t('plugins.tasks.editor.basic.modeInterval') },
@@ -1523,7 +1524,7 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
     </div>
   );
 
-  const tabOptions = [
+  const tabOptions: SegmentedTabsOption<EditorTab>[] = [
     { value: 'ui', label: t('plugins.tasks.editor.tabs.ui') },
     { value: 'basic', label: t('plugins.tasks.editor.tabs.basic') },
     { value: 'code', label: t('plugins.tasks.editor.tabs.code') },
@@ -1586,11 +1587,14 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
       <div className={styles.editorShell}>
         <div className={styles.leftPane}>
           <div className={styles.tabRow}>
-            <Segmented
+            <SegmentedTabs<EditorTab>
               block
+              role="tablist"
+              className={styles.tabSegmented}
               value={tab}
+              ariaLabel={t('plugins.tasks.title')}
               options={tabOptions}
-              onChange={(value) => void handleTabChange(value as EditorTab)}
+              onChange={(value) => void handleTabChange(value)}
             />
             <span className={styles.tabIcon} aria-hidden="true">
               <FileCode2 size={15} />

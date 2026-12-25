@@ -1,6 +1,7 @@
 import React from 'react';
 import { Input, Modal, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   calculateImageSize,
   normalizeImageSize,
@@ -12,6 +13,7 @@ import styles from './SizePickerModal.module.less';
 const { Text } = Typography;
 
 const TIERS: SizeTier[] = ['1K', '2K', '4K'];
+const SIZE_MODES: SizeMode[] = ['auto', 'ratio', 'resolution'];
 const RATIOS = [
   { label: '1:1', value: '1:1' },
   { label: '3:2', value: '3:2' },
@@ -131,18 +133,16 @@ const SizePickerModal: React.FC<SizePickerModalProps> = ({
       destroyOnHidden
     >
       <div className={styles.content}>
-        <div className={styles.modeTabs}>
-          {(['auto', 'ratio', 'resolution'] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              className={`${styles.modeTab} ${mode === value ? styles.modeTabActive : ''}`}
-              onClick={() => setMode(value)}
-            >
-              {t(`image.sizePicker.modes.${value}`)}
-            </button>
-          ))}
-        </div>
+        <SegmentedTabs
+          value={mode}
+          options={SIZE_MODES.map((value) => ({
+            value,
+            label: t(`image.sizePicker.modes.${value}`),
+          }))}
+          onChange={setMode}
+          ariaLabel={t('image.sizePicker.title')}
+          className={styles.modeTabs}
+        />
 
         <section className={styles.sectionCard}>
           {mode === 'auto' && (

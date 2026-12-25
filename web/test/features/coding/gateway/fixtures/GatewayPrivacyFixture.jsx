@@ -150,7 +150,7 @@ window.privacyFixture = {
     const row = [...document.querySelectorAll('[data-privacy-kind]')].find(element => element.dataset.privacyKind === kind);
     if (!row) throw new Error('Missing action row: ' + kind);
     const label = i18n.t('gateway.privacy.actions.' + action);
-    const option = [...row.querySelectorAll('.ant-segmented-item')].find(element => element.textContent.trim() === label);
+    const option = [...row.querySelectorAll('[role="radio"]')].find(element => element.textContent.trim() === label);
     if (!option) throw new Error('Missing action option: ' + action);
     option.click(); await tick();
   },

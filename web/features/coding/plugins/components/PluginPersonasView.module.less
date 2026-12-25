@@ -236,62 +236,6 @@
   max-width: 100%;
 }
 
-.segmented {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pl-border);
-  border-radius: var(--pl-radius-control);
-  background: var(--pl-surface-raised);
-}
-
-.segmentButton {
-  display: inline-flex;
-  min-height: 28px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--pl-text-secondary);
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  transition:
-    color 150ms var(--pl-ease),
-    background-color 150ms var(--pl-ease),
-    border-color 150ms var(--pl-ease);
-
-  &:hover:not(:disabled) {
-    color: var(--pl-text-primary);
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--pl-accent-border);
-    outline-offset: 2px;
-  }
-}
-
-.segmentButtonActive {
-  border-color: var(--pl-accent-border);
-  background: var(--pl-surface);
-  color: var(--pl-accent-text);
-
-  &:hover:not(:disabled) {
-    color: var(--pl-accent-text);
-  }
-}
-
 .scopePill {
   display: inline-flex;
   min-height: 32px;
@@ -1101,7 +1045,6 @@
   .checkBox,
   .chevronIcon,
   .iconButton,
-  .segmentButton,
   .scopePill,
   .personaItem,
   .setActiveButton,

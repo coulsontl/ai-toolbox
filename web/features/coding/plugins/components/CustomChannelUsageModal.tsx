@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Modal, Segmented, Select, Switch, Tooltip } from 'antd';
+import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
 import { Check, Eraser, Gauge, Plus, Radar, RefreshCw, Trash2, Undo2 } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
@@ -17,6 +17,7 @@ import {
   type DetectUsageTemplateResult,
 } from '@/services';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   computeChannelKeyRef,
   formatChannelQuotaItemDisplay,
@@ -768,8 +769,9 @@ const CustomChannelUsageModal: React.FC<CustomChannelUsageModalProps> = ({
               {t('plugins.accounts.custom.usageModal.modeLabel')}
             </span>
             <div className={styles.formControl}>
-              <Segmented
+              <SegmentedTabs<UsageMode>
                 value={mode}
+                ariaLabel={t('plugins.accounts.custom.usageModal.modeLabel')}
                 options={[
                   {
                     value: 'builtin',

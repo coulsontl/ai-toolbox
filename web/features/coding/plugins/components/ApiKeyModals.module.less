@@ -221,55 +221,6 @@
   line-height: 1.4;
 }
 
-.scopeSegment {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pl-border);
-  border-radius: 999px;
-  background: var(--pl-surface-raised);
-}
-
-.scopeSegmentButton {
-  display: inline-flex;
-  min-height: 22px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 9px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--pl-text-secondary);
-  cursor: pointer;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  transition:
-    color 150ms var(--pl-ease),
-    background-color 150ms var(--pl-ease);
-
-  &:hover {
-    color: var(--pl-text-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--pl-accent-border);
-    outline-offset: 1px;
-  }
-}
-
-.scopeSegmentButtonActive {
-  background: var(--pl-accent-bg);
-  color: var(--pl-accent-text);
-
-  &:hover {
-    color: var(--pl-accent-text);
-  }
-}
-
 .scopeBody {
   display: flex;
   min-width: 0;
@@ -936,7 +887,6 @@
   .presetButton,
   .secretIconButton,
   .ipHeader,
-  .scopeSegmentButton,
   .toolQuickAction {
     transition: none;
   }

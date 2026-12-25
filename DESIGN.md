@@ -288,6 +288,15 @@ Gateway 辅助说明文字统一使用 `font-size: 10px` 和 `var(--color-text-t
 
 不要为常见工具操作手写 SVG。
 
+### 设置项与紧凑工具条控件尺寸（分段切换器 / 紧凑输入框 / 齐平工具按钮）
+
+设置行、卡片工具栏和列表过滤区统一使用下面这套紧凑尺寸，确保 `Segmented`、搜索框和次级按钮并排时视觉齐平：
+
+- **分段切换器（Segmented，用于设置行二选一/多选一、列表视图/分类切换）**：优先复用共享组件 `web/components/common/SegmentedTabs`（`ManagementSegmented` 为其向后兼容的薄包装；除 `GatewayPage` 顶栏大切换器外，全仓分段切换统一使用 `SegmentedTabs`），**不加外边框**，靠比页面/卡片底面深一阶的实感滑槽区分轮廓（亮色约 6% 墨色混合底，暗色约 7% 白色混合底）；外槽 `padding: 2px`、`border-radius: 7px`（外总高 `26px`），选项 `height: 22px`、`padding: 0 10px`、`border-radius: 5px`、`font-size: 12px`、`line-height: 20px`；选中滑块用纯白/暗色抬升底 + 轻阴影与 `0.5px` 柔边，避免套双层边框，不要在此类场景直接使用 32px / 14px 的默认大号 antd `<Segmented>`。
+- **紧凑搜索 / 筛选输入框（用于卡片工具栏、模型查找、列表过滤、设置行内短输入）**：参考 Magpie 紧凑规格，`height: 26px`（最大不超过 `28px`），`padding: 0 9px`，`border-radius: 7px`，`border: 1px solid var(--color-border-secondary)`（或等价柔边），`font-size: 12px`，聚焦时边框切换为主色；不要在紧凑工具条或小卡片内放置 32px/36px 大号输入框。
+- **紧凑工具条次级按钮**：与分段切换器或 26px 搜索框并排在同一工具条时，保持 `height: 26–28px`、`padding: 0 10px`、`border-radius: 6–7px`、`font-size: 12px`、`line-height: 20px` 视觉齐平；独立表单、弹窗底部主次按钮继续遵循 `30–32px` 基线。
+- **单行截断文字行高约束**：凡带 `overflow: hidden` / `text-overflow: ellipsis` 的单行文字（侧栏导航项、紧凑标签/徽章等），禁止使用 `line-height: 1`，13px 导航项行高至少 `20px`，10–12px 紧凑徽章行高至少 `16px`，防止裁切英文降部（`g/y/p/q/j`）。
+
 ## 可访问性
 
 亮色、暗色和 system theme 下都必须可读。重要状态不能只靠颜色表达。

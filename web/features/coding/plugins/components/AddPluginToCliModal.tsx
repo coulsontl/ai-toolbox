@@ -12,6 +12,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   addPluginProviderToCli,
   listPluginApiKeys,
@@ -441,26 +442,14 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
               <div className={styles.formFieldRow}>
                 <span className={styles.formLabel}>{t('plugins.addToCli.accountStrategy')}</span>
                 <div className={styles.formControl}>
-                  <div className={styles.segmented}>
-                    <button
-                      type="button"
-                      className={`${styles.segmentButton} ${
-                        accountStrategy === 'auto_rotate' ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => setAccountStrategy('auto_rotate')}
-                    >
-                      {t('plugins.addToCli.strategyAuto')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`${styles.segmentButton} ${
-                        accountStrategy === 'single' ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => setAccountStrategy('single')}
-                    >
-                      {t('plugins.addToCli.strategySingle')}
-                    </button>
-                  </div>
+                  <SegmentedTabs
+                    value={accountStrategy}
+                    options={[
+                      { value: 'auto_rotate', label: t('plugins.addToCli.strategyAuto') },
+                      { value: 'single', label: t('plugins.addToCli.strategySingle') },
+                    ]}
+                    onChange={setAccountStrategy}
+                  />
                   <span className={styles.sectionHint}>
                     {accountStrategy === 'auto_rotate'
                       ? t('plugins.addToCli.strategyAutoHint')

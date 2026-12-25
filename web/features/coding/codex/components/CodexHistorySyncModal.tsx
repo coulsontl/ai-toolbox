@@ -1,7 +1,8 @@
 import React from 'react';
-import { Button, Checkbox, Descriptions, Modal, Segmented, Space, Spin, Table, Tag, Typography, message } from 'antd';
+import { Button, Checkbox, Descriptions, Modal, Space, Spin, Table, Tag, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs, type SegmentedTabsOption } from '@/components/common/SegmentedTabs';
 import { DatabaseOutlined, FolderOpenOutlined, ReloadOutlined, SyncOutlined, UndoOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -145,7 +146,7 @@ const CodexHistorySyncModal: React.FC<CodexHistorySyncModalProps> = ({
   const wslSource = availableSources.find((item) => item.source === 'wsl');
   const showSourceSwitcher = availableSources.some((item) => item.source === 'local') && Boolean(wslSource);
   const activeSourceValue = status?.runtimeSource === 'wsl' ? 'wsl' : 'local';
-  const sourceOptions = React.useMemo(() => [
+  const sourceOptions: SegmentedTabsOption<string>[] = React.useMemo(() => [
     { label: t('codex.historySync.sourceLocal'), value: 'local' },
     {
       label: wslSource?.distro
@@ -380,9 +381,9 @@ const CodexHistorySyncModal: React.FC<CodexHistorySyncModalProps> = ({
         {showSourceSwitcher ? (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <Text type="secondary">{t('codex.historySync.source')}</Text>
-            <Segmented
-              size="small"
+            <SegmentedTabs<string>
               value={activeSourceValue}
+              ariaLabel={t('codex.historySync.source')}
               options={sourceOptions}
               disabled={loading || Boolean(actionLoading)}
               onChange={handleSourceChange}

@@ -4,13 +4,13 @@ import {
   Input,
   InputNumber,
   Popconfirm,
-  Segmented,
   Select,
   Switch,
 } from 'antd';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import type {
   PluginTaskActionDef,
   PluginTaskFieldDef,
@@ -224,9 +224,10 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
         );
       case 'segmented':
         return (
-          <Segmented
+          <SegmentedTabs<string>
             block
-            value={typeof value === 'string' ? value : undefined}
+            value={typeof value === 'string' ? value : ''}
+            ariaLabel={field.label}
             options={field.options ?? []}
             disabled={controlDisabled}
             onChange={(next) => onValueChange(field.key, next)}

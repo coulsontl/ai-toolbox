@@ -148,7 +148,7 @@ export async function verifyGatewayPrivacy({ send, evaluate, baseUrl, artifactRo
   check('reopening keeps the prefix match type', await evaluate('document.querySelector(".ant-tabs-tabpane-active .ant-select-content")?.textContent.trim()'), prefixLabel);
   await click('gateway.privacy.tabs.actions');
   const blockLabel = await action('t("gateway.privacy.actions.block")');
-  check('reopening keeps the configured action', await evaluate('(() => { const row = [...document.querySelectorAll("[data-privacy-kind]")].find(element => element.dataset.privacyKind === "API_KEY"); return row?.querySelector(".ant-segmented-item-selected")?.textContent.trim(); })()'), blockLabel);
+  check('reopening keeps the configured action', await evaluate('(() => { const row = [...document.querySelectorAll("[data-privacy-kind]")].find(element => element.dataset.privacyKind === "API_KEY"); return row?.querySelector("[role=\\"radio\\"][aria-checked=\\"true\\"]")?.textContent.trim(); })()'), blockLabel);
   await click('gateway.privacy.cancel');
 
   await open('model=' + encodeURIComponent('plugin:disabled:model'));

@@ -19,6 +19,7 @@ import {
   Store,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   getPluginMarketListings,
   installPlugin,
@@ -377,18 +378,14 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   return (
     <div className={styles.view}>
       <div className={styles.toolbar}>
-        <div className={styles.segmented}>
-          {(['all', 'provider', 'middleware', 'page', 'agent', 'extension'] as MarketKindFilter[]).map((key) => (
-            <button
-              key={key}
-              type="button"
-              className={`${styles.segmentButton} ${kindFilter === key ? styles.segmentButtonActive : ''}`}
-              onClick={() => setKindFilter(key)}
-            >
-              {kindLabels[key]}
-            </button>
-          ))}
-        </div>
+        <SegmentedTabs
+          value={kindFilter}
+          options={(['all', 'provider', 'middleware', 'page', 'agent', 'extension'] as MarketKindFilter[]).map((key) => ({
+            value: key,
+            label: kindLabels[key],
+          }))}
+          onChange={setKindFilter}
+        />
 
         <Select
           value={marketFilter}

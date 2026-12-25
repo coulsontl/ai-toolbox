@@ -638,6 +638,15 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
   assert.doesNotMatch(leftNavSidebarStylesSource, /\.navItem \{[^}]*?line-height: 1;/);
   assert.match(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?line-height: 20px;/);
   assert.doesNotMatch(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?line-height: 1;/);
+  // Primary text colour keeps sidebar labels as crisp as the top tabs in both
+  // the left navigation rail and the settings sidebar.
+  assert.match(leftNavSidebarStylesSource, /\.navItem \{[^}]*?color: var\(--color-text-primary\);/);
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.navItem \{[^}]*?color: var\(--color-text-secondary\);/);
+  assert.match(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?color: var\(--color-text-primary\);/);
+  assert.doesNotMatch(
+    settingsSplitLayoutStylesSource,
+    /\.navItem \{[^}]*?color: var\(--color-text-secondary\);/,
+  );
   // Light-theme active text uses the darker primary-active tone so the label
   // stays WCAG AA (4.63:1 on the selected pill); hover matches.
   assert.match(
@@ -692,7 +701,7 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
   // entries below; its arrow flips downward while expanded.
   assert.match(
     leftNavSidebarStylesSource,
-    /\.groupToggle \{\s*color: var\(--color-text-tertiary\);\s*\}/,
+    /\.groupToggle \{\s*color: var\(--color-text-secondary\);\s*\}/,
   );
   // Expanded header: wordmark first, then the right-aligned PanelLeft toggle.
   assert.match(
@@ -706,7 +715,20 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
     generalSettingsSource,
     /navLayout,\s*\n\s*setNavLayout,\s*\n\s*leftNavCollapsed,\s*\n\s*setLeftNavCollapsed,/,
   );
-  assert.match(generalSettingsSource, /<Segmented[\s\S]*?value=\{navLayout\}/);
+  assert.match(
+    generalSettingsSource,
+    /import \{ ManagementSegmented \} from '@\/features\/coding\/shared\/management';/,
+  );
+  assert.match(
+    generalSettingsSource,
+    /<ManagementSegmented<'top' \| 'left'>[\s\S]*?value=\{navLayout\}[\s\S]*?ariaLabel=\{t\('settings\.tabVisibility\.navLayout'\)\}/,
+  );
+  assert.match(
+    generalSettingsSource,
+    /<ManagementSegmented<'expanded' \| 'collapsed'>[\s\S]*?value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}[\s\S]*?ariaLabel=\{t\('settings\.tabVisibility\.leftNavDisplay'\)\}/,
+  );
+  assert.doesNotMatch(generalSettingsSource, /<Segmented\b/);
+  assert.doesNotMatch(generalSettingsSource, /\bSegmented,|\bSegmented\s*\}/);
   assert.match(generalSettingsSource, /setNavLayout\(value === 'left' \? 'left' : 'top'\)/);
   assert.match(generalSettingsSource, /value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}/);
   assert.match(generalSettingsSource, /setLeftNavCollapsed\(value === 'collapsed'\)/);

@@ -29,6 +29,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   clearPluginSearchCache,
   getPluginSearchConfig,
@@ -1391,36 +1392,18 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
             title={t('plugins.tools.search.drawer.title')}
           >
             <div className={styles.drawerBody}>
-              <div
-                className={styles.segmented}
+              <SegmentedTabs
+                value={testMode}
                 role="tablist"
-                aria-label={t('plugins.tools.search.test')}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={testMode === 'search'}
-                  disabled={testRunning}
-                  className={`${styles.segmentButton} ${
-                    testMode === 'search' ? styles.segmentButtonActive : ''
-                  }`}
-                  onClick={() => switchTestMode('search')}
-                >
-                  {t('plugins.tools.search.drawer.tabSearch')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={testMode === 'fetch'}
-                  disabled={testRunning}
-                  className={`${styles.segmentButton} ${
-                    testMode === 'fetch' ? styles.segmentButtonActive : ''
-                  }`}
-                  onClick={() => switchTestMode('fetch')}
-                >
-                  {t('plugins.tools.search.drawer.tabFetch')}
-                </button>
-              </div>
+                ariaLabel={t('plugins.tools.search.test')}
+                options={[
+                  { value: 'search', label: t('plugins.tools.search.drawer.tabSearch') },
+                  { value: 'fetch', label: t('plugins.tools.search.drawer.tabFetch') },
+                ]}
+                disabled={testRunning}
+                style={{ alignSelf: 'flex-start' }}
+                onChange={switchTestMode}
+              />
 
               {testMode === 'search' ? (
                 <>

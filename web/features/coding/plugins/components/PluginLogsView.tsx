@@ -8,6 +8,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import {
   clearPluginRuntimeLogs,
@@ -182,18 +183,14 @@ const PluginLogsView: React.FC<PluginLogsViewProps> = ({ active, refreshKey }) =
 
         <div className={styles.logsCard}>
           <div className={styles.logsToolbar}>
-            <div className={styles.segmented}>
-              {(['all', 'info', 'warn', 'error'] as LogFilter[]).map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={`${styles.segmentButton} ${logFilter === key ? styles.segmentButtonActive : ''}`}
-                  onClick={() => setLogFilter(key)}
-                >
-                  {logFilterLabels[key]}
-                </button>
-              ))}
-            </div>
+            <SegmentedTabs
+              value={logFilter}
+              options={(['all', 'info', 'warn', 'error'] as LogFilter[]).map((key) => ({
+                value: key,
+                label: logFilterLabels[key],
+              }))}
+              onChange={setLogFilter}
+            />
             <div className={styles.logsActions}>
               <Tooltip title={t('plugins.logs.refresh')}>
                 <button

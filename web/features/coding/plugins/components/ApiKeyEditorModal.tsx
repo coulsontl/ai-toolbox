@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   createPluginApiKey,
   revealPluginApiKey,
@@ -92,21 +93,12 @@ const ScopeSegmented: React.FC<{
   };
 
   return (
-    <div className={styles.scopeSegment} role="group" aria-label={ariaLabel}>
-      {SCOPE_OPTIONS.map((scope) => (
-        <button
-          key={scope}
-          type="button"
-          className={`${styles.scopeSegmentButton} ${
-            value === scope ? styles.scopeSegmentButtonActive : ''
-          }`}
-          aria-pressed={value === scope}
-          onClick={() => onChange(scope)}
-        >
-          {labelFor(scope)}
-        </button>
-      ))}
-    </div>
+    <SegmentedTabs<PluginApiKeyAccessScope>
+      value={value}
+      ariaLabel={ariaLabel}
+      options={SCOPE_OPTIONS.map((scope) => ({ value: scope, label: labelFor(scope) }))}
+      onChange={onChange}
+    />
   );
 };
 

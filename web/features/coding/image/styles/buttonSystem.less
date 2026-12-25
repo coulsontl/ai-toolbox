@@ -182,60 +182,6 @@
   padding: 0;
 }
 
-.segmentedContainer() {
-  display: inline-flex;
-  gap: 8px;
-  padding: 5px;
-  border: 1px solid color-mix(in srgb, var(--color-border) 88%, transparent);
-  border-radius: 999px;
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--color-bg-container) 92%, white 8%) 0%,
-      color-mix(in srgb, var(--color-bg-container) 98%, var(--color-border) 2%) 100%
-    );
-  box-shadow:
-    0 1px 0 color-mix(in srgb, white 32%, transparent) inset,
-    0 10px 22px color-mix(in srgb, var(--color-shadow) 8%, transparent);
-}
-
-.segmentedButton() {
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  padding: 7px 14px;
-  cursor: pointer;
-  white-space: nowrap;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  .buttonMotion();
-
-  &:hover:not(:disabled):not([disabled]) {
-    color: var(--color-text-primary);
-    background: color-mix(in srgb, var(--color-border-secondary) 18%, var(--color-bg-container));
-  }
-
-  &:focus-visible {
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-border-secondary) 30%, white 70%);
-  }
-}
-
-.segmentedButtonActive() {
-  border-color: color-mix(in srgb, var(--color-border-secondary) 38%, white 62%);
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, white 72%, var(--ant-color-primary) 10%) 0%,
-      color-mix(in srgb, var(--color-bg-container) 88%, var(--color-border-secondary) 12%) 100%
-    );
-  color: var(--color-text-primary);
-  box-shadow:
-    0 1px 0 color-mix(in srgb, white 38%, transparent) inset,
-    0 8px 16px color-mix(in srgb, var(--color-shadow) 8%, transparent);
-}
-
 .controlTrigger() {
   .buttonBase();
   .buttonSecondarySurface();

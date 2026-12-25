@@ -3,6 +3,7 @@ import { Input, Modal } from 'antd';
 import { FileCode2, FolderOpen } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { installPlugin, type InstalledPluginRecord } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
@@ -107,23 +108,19 @@ const PluginInstallModal: React.FC<PluginInstallModalProps> = ({
               {t('plugins.installModal.sourceType')}
             </span>
             <div className={styles.formControl}>
-              <div className={styles.segmented}>
-                {(['npm', 'github', 'local'] as PluginInstallSourceType[]).map((type) => (
-                  <button
-                    key={type}
-                    type="button"
-                    className={`${styles.segmentButton} ${sourceType === type ? styles.segmentButtonActive : ''}`}
-                    disabled={busy}
-                    onClick={() => {
-                      setSourceType(type);
-                      setSpec('');
-                      setError(null);
-                    }}
-                  >
-                    {sourceLabels[type]}
-                  </button>
-                ))}
-              </div>
+              <SegmentedTabs
+                value={sourceType}
+                options={(['npm', 'github', 'local'] as PluginInstallSourceType[]).map((type) => ({
+                  value: type,
+                  label: sourceLabels[type],
+                }))}
+                disabled={busy}
+                onChange={(type) => {
+                  setSourceType(type);
+                  setSpec('');
+                  setError(null);
+                }}
+              />
             </div>
           </div>
 

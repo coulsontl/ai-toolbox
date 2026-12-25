@@ -1,8 +1,9 @@
 import React from 'react';
-import { Input, Modal, Segmented } from 'antd';
+import { Input, Modal } from 'antd';
 import { FileCode2, Loader2, Upload, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   importTaskScript,
   parseTaskScript,
@@ -183,14 +184,15 @@ const TaskScriptImportModal: React.FC<TaskScriptImportModalProps> = ({
     >
       <div className={styles.content}>
         <p className={styles.description}>{t('plugins.tasks.import.description')}</p>
-        <Segmented
+        <SegmentedTabs<ImportMode>
           block
           value={mode}
+          ariaLabel={t('plugins.tasks.import.title')}
           options={[
             { value: 'file', label: t('plugins.tasks.import.modeFile') },
             { value: 'paste', label: t('plugins.tasks.import.modePaste') },
           ]}
-          onChange={(value) => setMode(value as ImportMode)}
+          onChange={setMode}
         />
 
         {mode === 'file' ? (

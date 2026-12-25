@@ -146,53 +146,6 @@
   }
 }
 
-.segmented {
-  display: inline-flex;
-  align-self: flex-start;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background: var(--color-bg-container);
-}
-
-.segmentButton {
-  display: inline-flex;
-  min-height: 28px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 560;
-  white-space: nowrap;
-  transition:
-    background 0.16s ease,
-    border-color 0.16s ease,
-    color 0.16s ease;
-
-  &:hover {
-    color: var(--color-text-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--color-border-secondary);
-    outline-offset: 2px;
-  }
-}
-
-.segmentButtonActive {
-  border-color: color-mix(in srgb, var(--color-primary) 22%, var(--color-border));
-  background: var(--color-bg-elevated);
-  color: var(--color-primary);
-}
-
 .methodList {
   display: flex;
   flex-direction: column;
@@ -979,7 +932,6 @@
 @media (prefers-reduced-motion: reduce) {
   .actionButton,
   .textButton,
-  .segmentButton,
   .methodRow,
   .iconButton,
   .targetOption,

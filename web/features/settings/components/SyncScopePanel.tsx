@@ -7,10 +7,11 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Checkbox, Input, Segmented, Select, Space, Spin, Tag, Typography } from 'antd';
+import { Button, Checkbox, Input, Select, Space, Spin, Tag, Typography } from 'antd';
 import { SearchOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { getManagedSkills, getSkillGroups } from '@/features/coding/skills/services/skillsApi';
 import { getMcpGroups, listMcpServers } from '@/features/coding/mcp/services/mcpApi';
 import type { SyncScopeMode } from '@/types/sshsync';
@@ -265,8 +266,9 @@ const SyncScopePanel: React.FC<SyncScopePanelProps> = ({
           gap: 8,
         }}
       >
-        <Segmented
+        <SegmentedTabs<SyncScopeMode>
           value={mode}
+          ariaLabel={t('settings.syncScope.customScopeSwitchLabel')}
           onChange={handleModeChange}
           disabled={disabled}
           options={[

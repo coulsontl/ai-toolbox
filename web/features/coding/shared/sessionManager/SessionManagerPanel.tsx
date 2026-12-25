@@ -28,6 +28,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { open } from '@tauri-apps/plugin-dialog';
 
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 
@@ -1395,23 +1396,14 @@ const SessionManagerPanel: React.FC<SessionManagerPanelProps> = ({
   );
 
   const sourceSwitcher = showSourceSwitcher ? (
-    <div className={styles.sourceSegmented} role="tablist" aria-label={t('sessionManager.title')}>
-      {sourceModeOptions.map((option) => {
-        const selected = sourceMode === option.value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            className={`${styles.sourceSegmentButton}${selected ? ` ${styles.sourceSegmentButtonActive}` : ''}`}
-            onClick={() => handleSourceModeChange(option.value)}
-          >
-            <span>{option.label}</span>
-          </button>
-        );
-      })}
-    </div>
+    <SegmentedTabs
+      value={sourceMode}
+      options={sourceModeOptions}
+      onChange={handleSourceModeChange}
+      role="tablist"
+      ariaLabel={t('sessionManager.title')}
+      className={styles.sourceSwitcher}
+    />
   ) : null;
 
   const metadataRefreshText = metadataRefreshReason

@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   deletePluginApiKey,
   listCustomChannels,
@@ -1140,45 +1141,28 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
           aria-label={t('plugins.apiKeys.searchPlaceholder')}
           className={styles.searchInput}
         />
-        <div
-          className={styles.segmented}
-          role="group"
-          aria-label={t('plugins.apiKeys.filter.label')}
-        >
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              statusFilter === 'all' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={statusFilter === 'all'}
-            onClick={() => setStatusFilter('all')}
-          >
-            <span>{t('plugins.apiKeys.filter.all')}</span>
-            <span className={styles.segmentCount}>{items.length}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              statusFilter === 'enabled' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={statusFilter === 'enabled'}
-            onClick={() => setStatusFilter('enabled')}
-          >
-            <span>{t('plugins.apiKeys.filter.enabled')}</span>
-            <span className={styles.segmentCount}>{enabledKeyCount}</span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${
-              statusFilter === 'disabled' ? styles.segmentButtonActive : ''
-            }`}
-            aria-pressed={statusFilter === 'disabled'}
-            onClick={() => setStatusFilter('disabled')}
-          >
-            <span>{t('plugins.apiKeys.filter.disabled')}</span>
-            <span className={styles.segmentCount}>{disabledKeyCount}</span>
-          </button>
-        </div>
+        <SegmentedTabs
+          value={statusFilter}
+          ariaLabel={t('plugins.apiKeys.filter.label')}
+          options={[
+            {
+              value: 'all',
+              label: t('plugins.apiKeys.filter.all'),
+              count: items.length,
+            },
+            {
+              value: 'enabled',
+              label: t('plugins.apiKeys.filter.enabled'),
+              count: enabledKeyCount,
+            },
+            {
+              value: 'disabled',
+              label: t('plugins.apiKeys.filter.disabled'),
+              count: disabledKeyCount,
+            },
+          ]}
+          onChange={setStatusFilter}
+        />
         {items.length > 0 ? (
           <div className={styles.filterActions}>
             <span className={styles.summaryText}>

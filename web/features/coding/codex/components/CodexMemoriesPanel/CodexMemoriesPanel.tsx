@@ -23,6 +23,7 @@ import {
   RollbackOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import MarkdownPreview from '@/components/common/MarkdownPreview';
 import MarkdownEditor from '@/components/common/MarkdownEditor';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
@@ -486,28 +487,25 @@ const CodexMemoriesPanel: React.FC<CodexMemoriesPanelProps> = ({ refreshToken })
           marginBottom: 12,
         }}
       >
-        <div className={styles.sourceSegmented} role="tablist" aria-label={t('codex.memories.title')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceMode === 'local'}
-            className={`${styles.sourceSegmentButton}${sourceMode === 'local' ? ` ${styles.sourceSegmentButtonActive}` : ''}`}
-            disabled={!hasLocalSource || loading}
-            onClick={() => handleSourceModeChange('local')}
-          >
-            <span>{t('sessionManager.sourceMode.local')}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceMode === 'wsl'}
-            className={`${styles.sourceSegmentButton}${sourceMode === 'wsl' ? ` ${styles.sourceSegmentButtonActive}` : ''}`}
-            disabled={!hasWslSource || loading}
-            onClick={() => handleSourceModeChange('wsl')}
-          >
-            <span>{t('sessionManager.sourceMode.wsl')}</span>
-          </button>
-        </div>
+        <SegmentedTabs<CodexMemoriesSourceMode>
+          value={sourceMode}
+          options={[
+            {
+              value: 'local',
+              label: t('sessionManager.sourceMode.local'),
+              disabled: !hasLocalSource || loading,
+            },
+            {
+              value: 'wsl',
+              label: t('sessionManager.sourceMode.wsl'),
+              disabled: !hasWslSource || loading,
+            },
+          ]}
+          onChange={handleSourceModeChange}
+          role="tablist"
+          ariaLabel={t('codex.memories.title')}
+          className={styles.sourceSwitcher}
+        />
         {listResult && !sourceUnavailable && (
           <Tooltip title={listResult.rootPath}>
             <Tag style={{ marginInlineEnd: 0 }}>

@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import styles from './ManagementControls.module.less';
 
 type ButtonVariant = 'default' | 'subtle' | 'ghost' | 'primary' | 'danger';
@@ -150,47 +151,8 @@ interface ManagementSegmentedProps<TValue extends string> {
   title?: string;
 }
 
-export function ManagementSegmented<TValue extends string>({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-  className,
-  disabled,
-  title,
-}: ManagementSegmentedProps<TValue>) {
-  return (
-    <div
-      className={[styles.segmented, className ?? ''].filter(Boolean).join(' ')}
-      role="radiogroup"
-      aria-label={ariaLabel}
-      aria-disabled={disabled || undefined}
-      title={title}
-    >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          role="radio"
-          aria-checked={value === option.value}
-          title={option.title}
-          disabled={disabled || option.disabled}
-          className={[
-            styles.segmentedButton,
-            value === option.value ? styles.segmentedButtonActive : '',
-          ].filter(Boolean).join(' ')}
-          onClick={() => {
-            if (value !== option.value) {
-              onChange(option.value);
-            }
-          }}
-        >
-          {option.icon}
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
+export function ManagementSegmented<TValue extends string>(props: ManagementSegmentedProps<TValue>) {
+  return <SegmentedTabs {...props} />;
 }
 
 type ManagementMenuItemKind = 'checkbox' | 'radio';

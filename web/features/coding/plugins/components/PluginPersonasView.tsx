@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import {
   deletePersona,
@@ -1094,51 +1095,31 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
           <span className={styles.activationLabel}>
             {t('plugins.personas.applyTarget.label')}
           </span>
-          <div
-            className={styles.segmented}
-            role="group"
-            aria-label={t('plugins.personas.applyTarget.label')}
-          >
-            {PERSONA_APPLY_TARGETS.map((target) => (
-              <button
-                key={target}
-                type="button"
-                className={`${styles.segmentButton} ${
-                  activeApplyTarget === target ? styles.segmentButtonActive : ''
-                }`}
-                aria-pressed={activeApplyTarget === target}
-                disabled={!settings || Boolean(busySettingKey)}
-                onClick={() => void handleApplyTargetChange(target)}
-              >
-                {personaApplyTargetLabel(target, t)}
-              </button>
-            ))}
-          </div>
+          <SegmentedTabs
+            value={activeApplyTarget}
+            ariaLabel={t('plugins.personas.applyTarget.label')}
+            options={PERSONA_APPLY_TARGETS.map((target) => ({
+              value: target,
+              label: personaApplyTargetLabel(target, t),
+            }))}
+            disabled={!settings || Boolean(busySettingKey)}
+            onChange={(target) => void handleApplyTargetChange(target)}
+          />
         </div>
         <div className={styles.activationField}>
           <span className={styles.activationLabel}>
             {t('plugins.personas.activationBar.modeLabel')}
           </span>
-          <div
-            className={styles.segmented}
-            role="group"
-            aria-label={t('plugins.personas.activationBar.modeLabel')}
-          >
-            {PERSONA_MODES.map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                className={`${styles.segmentButton} ${
-                  activeMode === mode ? styles.segmentButtonActive : ''
-                }`}
-                aria-pressed={activeMode === mode}
-                disabled={!settings || Boolean(busySettingKey)}
-                onClick={() => void handleModeChange(mode)}
-              >
-                {personaModeLabel(mode, t)}
-              </button>
-            ))}
-          </div>
+          <SegmentedTabs
+            value={activeMode}
+            ariaLabel={t('plugins.personas.activationBar.modeLabel')}
+            options={PERSONA_MODES.map((mode) => ({
+              value: mode,
+              label: personaModeLabel(mode, t),
+            }))}
+            disabled={!settings || Boolean(busySettingKey)}
+            onChange={(mode) => void handleModeChange(mode)}
+          />
         </div>
         <button
           type="button"

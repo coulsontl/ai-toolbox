@@ -59,6 +59,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import EnabledTag from '@/components/common/EnabledTag';
 import ProviderNameLink from '@/components/common/ProviderNameLink';
 import {
@@ -1068,30 +1069,28 @@ const ImagePage: React.FC = () => {
             <Text strong>{t('image.workbench.createTitle')}</Text>
             <span className={styles.sectionHint}>{t('image.workbench.createHint')}</span>
           </div>
-          <div className={styles.modeGroup}>
-            {MODE_KEYS.map((modeKey) => (
-              <button
-                key={modeKey}
-                type="button"
-                className={`${styles.modeButton} ${formState.mode === modeKey ? styles.modeButtonActive : ''}`}
-                onClick={() =>
-                  setFormState((currentFormState) => ({
-                    ...currentFormState,
-                    mode: modeKey,
-                    ...resolveWorkbenchSelection({
-                      mode: modeKey,
-                      modelId: currentFormState.modelId,
-                      channelId: '',
-                      modelOptions,
-                      preferFirstChannel: true,
-                    }),
-                  }))
-                }
-              >
-                {t(`image.modes.${modeKey}`)}
-              </button>
-            ))}
-          </div>
+          <SegmentedTabs
+            value={formState.mode}
+            options={MODE_KEYS.map((modeKey) => ({
+              value: modeKey,
+              label: t(`image.modes.${modeKey}`),
+            }))}
+            onChange={(modeKey) =>
+              setFormState((currentFormState) => ({
+                ...currentFormState,
+                mode: modeKey,
+                ...resolveWorkbenchSelection({
+                  mode: modeKey,
+                  modelId: currentFormState.modelId,
+                  channelId: '',
+                  modelOptions,
+                  preferFirstChannel: true,
+                }),
+              }))
+            }
+            ariaLabel={t('image.workbench.createTitle')}
+            className={styles.modeGroup}
+          />
         </div>
 
         <div className={styles.formGrid}>
@@ -1704,38 +1703,29 @@ const ImagePage: React.FC = () => {
           </div>
         </div>
 
-        <div className={styles.viewTabs}>
-          <button
-            type="button"
-            className={`${styles.viewTab} ${activeView === 'workbench' ? styles.viewTabActive : ''}`}
-            onClick={() => setActiveView('workbench')}
-          >
-            <Space size={6}>
-              <Palette size={14} />
-              <span>{t('image.views.workbench')}</span>
-            </Space>
-          </button>
-          <button
-            type="button"
-            className={`${styles.viewTab} ${activeView === 'history' ? styles.viewTabActive : ''}`}
-            onClick={() => setActiveView('history')}
-          >
-            <Space size={6}>
-              <History size={14} />
-              <span>{t('image.views.history')}</span>
-            </Space>
-          </button>
-          <button
-            type="button"
-            className={`${styles.viewTab} ${activeView === 'more' ? styles.viewTabActive : ''}`}
-            onClick={() => setActiveView('more')}
-          >
-            <Space size={6}>
-              <Route size={14} />
-              <span>{t('image.views.more')}</span>
-            </Space>
-          </button>
-        </div>
+        <SegmentedTabs
+          value={activeView}
+          options={[
+            {
+              value: 'workbench',
+              label: t('image.views.workbench'),
+              icon: <Palette size={14} />,
+            },
+            {
+              value: 'history',
+              label: t('image.views.history'),
+              icon: <History size={14} />,
+            },
+            {
+              value: 'more',
+              label: t('image.views.more'),
+              icon: <Route size={14} />,
+            },
+          ]}
+          onChange={setActiveView}
+          ariaLabel={t('image.title')}
+          className={styles.viewTabs}
+        />
       </div>
 
       {activeView === 'workbench' && workbenchView}

@@ -39,18 +39,7 @@
 }
 
 .modeTabs {
-  .segmentedContainer();
-  flex-wrap: nowrap;
-}
-
-.modeTab {
-  .segmentedButton();
-  white-space: nowrap;
   flex: 0 0 auto;
-}
-
-.modeTabActive {
-  .segmentedButtonActive();
 }
 
 .sectionCard {
@@ -162,10 +151,11 @@
 @media (max-width: 720px) {
   .modeTabs {
     width: 100%;
-  }
 
-  .modeTab {
-    flex: 1;
+    > * {
+      flex: 1 1 0;
+      min-width: 0;
+    }
   }
 
   .fieldRow {

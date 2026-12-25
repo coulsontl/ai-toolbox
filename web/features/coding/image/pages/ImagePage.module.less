@@ -84,15 +84,7 @@
 }
 
 .viewTabs {
-  .segmentedContainer();
-}
-
-.viewTab {
-  .segmentedButton();
-}
-
-.viewTabActive {
-  .segmentedButtonActive();
+  flex: 0 0 auto;
 }
 
 .contentGrid {
@@ -128,19 +120,7 @@
 }
 
 .modeGroup {
-  .segmentedContainer();
-  flex-wrap: nowrap;
-  align-items: center;
-}
-
-.modeButton {
-  .segmentedButton();
-  white-space: nowrap;
   flex: 0 0 auto;
-}
-
-.modeButtonActive {
-  .segmentedButtonActive();
 }
 
 .formGrid {
@@ -834,7 +814,11 @@
 
   .viewTabs {
     width: 100%;
-    justify-content: space-between;
+
+    > * {
+      flex: 1 1 0;
+      min-width: 0;
+    }
   }
 
   .paramField {

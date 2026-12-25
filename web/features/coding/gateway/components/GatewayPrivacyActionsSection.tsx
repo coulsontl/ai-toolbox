@@ -1,6 +1,7 @@
 import React from 'react';
-import { Segmented, Switch } from 'antd';
+import { Switch } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import type { GatewayPrivacyAction } from '@/services/gatewayPrivacyApi';
 import {
   availablePrivacyKinds,
@@ -48,16 +49,16 @@ const GatewayPrivacyActionsSection: React.FC<Props> = ({
               <span className={styles.actionKind}>{label}</span>
               {label !== kind && <span className={styles.actionCode}>{kind}</span>}
             </span>
-            <Segmented
+            <SegmentedTabs<GatewayPrivacyAction>
               className={styles.actionSegmented}
-              aria-label={t('gateway.privacy.actions.control', { kind: label })}
+              ariaLabel={t('gateway.privacy.actions.control', { kind: label })}
               value={draft.actions[kind] ?? 'mask'}
               disabled={disabled}
               options={actions.map((action) => ({
                 value: action,
                 label: privacyActionLabel(action, t),
               }))}
-              onChange={(value) => updateKind(kind, value as GatewayPrivacyAction)}
+              onChange={(value) => updateKind(kind, value)}
             />
           </div>
         );

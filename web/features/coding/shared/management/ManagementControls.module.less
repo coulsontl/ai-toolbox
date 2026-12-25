@@ -1,7 +1,6 @@
 .button,
 .iconButton,
 .menuTrigger,
-.segmentedButton,
 .searchClearButton,
 .checkbox {
   font: inherit;
@@ -10,7 +9,6 @@
 .button,
 .iconButton,
 .menuTrigger,
-.segmentedButton,
 .searchClearButton {
   border: 1px solid transparent;
   background: transparent;
@@ -176,39 +174,6 @@
   width: 26px;
   height: 26px;
   border-radius: 6px;
-}
-
-.segmented {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background: var(--color-bg-elevated);
-}
-
-.segmentedButton {
-  display: inline-flex;
-  min-height: 26px;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  white-space: nowrap;
-
-  &:hover:not(:disabled) {
-    color: var(--color-text-primary);
-  }
-}
-
-.segmentedButtonActive {
-  border-color: var(--color-border);
-  background: var(--color-bg-container);
-  color: var(--color-text-primary);
-  box-shadow: var(--shadow-card-sm);
 }
 
 .menuHost {
@@ -406,7 +371,6 @@
   .button,
   .iconButton,
   .menuTrigger,
-  .segmentedButton,
   .searchShell,
   .spinner {
     transition: none;

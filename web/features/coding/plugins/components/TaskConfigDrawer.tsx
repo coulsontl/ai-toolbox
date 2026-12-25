@@ -4,7 +4,6 @@ import {
   Drawer,
   Input,
   InputNumber,
-  Segmented,
   Select,
   Switch,
   TimePicker,
@@ -13,6 +12,7 @@ import dayjs from 'dayjs';
 import { Save, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   patchPluginTask,
   previewPluginTaskCron,
@@ -518,14 +518,15 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           <div className={styles.formRow}>
             <span className={styles.formLabel}>{t('plugins.tasks.config.scheduleMode')}</span>
             <div className={styles.formControlStack}>
-              <Segmented
+              <SegmentedTabs<ScheduleMode>
                 value={scheduleMode}
+                ariaLabel={t('plugins.tasks.config.scheduleMode')}
                 options={[
                   { value: 'daily', label: t('plugins.tasks.config.modeDaily') },
                   { value: 'interval', label: t('plugins.tasks.config.modeInterval') },
                   { value: 'cron', label: t('plugins.tasks.config.modeCron') },
                 ]}
-                onChange={(next) => setScheduleMode(next as ScheduleMode)}
+                onChange={(next) => setScheduleMode(next)}
               />
             </div>
           </div>

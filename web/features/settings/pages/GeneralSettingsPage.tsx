@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Typography, Button, Select, Segmented, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
+import { App, Typography, Button, Select, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
 import {
   BookOpen,
   Bot as AgentIcon,
@@ -55,6 +55,7 @@ import {
   usePluginPages,
 } from '@/features/coding/shared/plugins/usePluginPages';
 import { getPluginsCustomPagePath } from '@/features/coding/plugins';
+import { ManagementSegmented } from '@/features/coding/shared/management';
 import { useThemeStore, type ThemeMode } from '@/stores/themeStore';
 import { SYSTEM_LANGUAGE, languages, type LanguagePreference } from '@/i18n';
 import { BackupSettingsModal, ControlApiSettingsCard, NetworkProxySettings, PluginRestoreConflictModal, RemoteBackupRestoreModal, type RemoteBackupSelection } from '../components';
@@ -1643,8 +1644,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           <Text type="secondary" className={styles.navLayoutLabel}>
             {t('settings.tabVisibility.navLayout')}
           </Text>
-          <Segmented
+          <ManagementSegmented<'top' | 'left'>
             value={navLayout}
+            ariaLabel={t('settings.tabVisibility.navLayout')}
             options={[
               { value: 'top', label: t('settings.tabVisibility.navLayoutTop') },
               { value: 'left', label: t('settings.tabVisibility.navLayoutLeft') },
@@ -1661,8 +1663,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             <Text type="secondary" className={styles.navLayoutLabel}>
               {t('settings.tabVisibility.leftNavDisplay')}
             </Text>
-            <Segmented
+            <ManagementSegmented<'expanded' | 'collapsed'>
               value={leftNavCollapsed ? 'collapsed' : 'expanded'}
+              ariaLabel={t('settings.tabVisibility.leftNavDisplay')}
               options={[
                 { value: 'expanded', label: t('settings.tabVisibility.leftNavExpanded') },
                 { value: 'collapsed', label: t('settings.tabVisibility.leftNavCollapsed') },
