@@ -8,11 +8,24 @@
   gap: 10px;
   align-items: stretch;
 
+  // Each cell is stretched to the row height by `align-items: stretch`, but
+  // that height only reaches the card when the cell hands it down: making the
+  // cell a column flex container lets `.cardOuter` take the full height
+  // (`flex: 1; height: 100%`) so the compact card's own `height: 100%`
+  // resolves against the row. Without this chain a card shorter than its
+  // neighbours leaves its bottom edge above the row. `min-width: 0` keeps the
+  // title's ellipsis truncation working inside the flex cell.
+  > :global([data-provider-grid-cell]) {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
   // The gap is the grid's job here, so anything that spaces itself for the
   // *list* layout gives that spacing up. The selector matches any DESCENDANT
-  // carrying `data-provider-id` — the grid's direct children are Fragments, so
-  // the cards sit one level down (a plain descendant selector, which is what
-  // CSS Modules compiles this to, still reaches them). The list spacing is
+  // carrying `data-provider-id` — every card sits under the
+  // `[data-provider-grid-cell]` wrapper (a plain descendant selector, which is
+  // what CSS Modules compiles this to, still reaches it). The list spacing is
   // `CardShell`'s own inline `marginBottom: 12` (in the list the cards are
   // siblings with no gap, so each one owns its bottom spacing); on top of the
   // 10px gap the row under it read 22px while every other row read 10

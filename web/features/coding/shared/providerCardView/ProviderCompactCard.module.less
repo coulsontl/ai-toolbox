@@ -18,6 +18,13 @@
 .cardOuter {
   container-type: inline-size;
   container-name: providerCompactCard;
+  // The grid cell is a column flex container stretched to the row height, so
+  // the outer wrapper must pass that height down for `.card { height: 100% }`
+  // to keep every card in a row ending on the same line. `min-width: 0` lets
+  // the title keep truncating inside the cell.
+  flex: 1;
+  height: 100%;
+  min-width: 0;
 }
 
 .card {

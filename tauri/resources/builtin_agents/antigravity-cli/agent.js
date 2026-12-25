@@ -88,11 +88,6 @@ export const agent = {
   },
   probes: [
     {
-      id: "google_login",
-      kind: "file",
-      path: "~/.gemini/oauth_creds.json",
-    },
-    {
       id: "shared_desktop_config",
       kind: "file",
       path: "~/.gemini/config/config.json",
@@ -455,12 +450,12 @@ export function diagnose({ probes }) {
       level: "info",
       code: "gateway_mode_restart",
       title: {
-        zh: "网关模式与 Google 登录互斥",
-        en: "Gateway mode and Google sign-in are mutually exclusive",
+        zh: "修改网关配置后需要重启 agy",
+        en: "Restart agy after changing the gateway configuration",
       },
       message: {
-        zh: "Antigravity CLI 读取的网关配置与 Google 官方登录/官方模型不能同时使用。切换网关配置后请重新启动 agy。",
-        en: "Antigravity CLI cannot use the gateway configuration and Google sign-in/official models at the same time. Restart agy after changing the gateway settings.",
+        zh: "切换或修改 Antigravity CLI 的网关配置后，请重新启动 agy 以使配置生效。",
+        en: "After switching or modifying the Antigravity CLI gateway configuration, restart agy for the changes to take effect.",
       },
     },
   ];
@@ -475,20 +470,6 @@ export function diagnose({ probes }) {
       message: {
         zh: "本页应用或取消应用会同时改写 Antigravity 桌面版读取的 ~/.gemini/config/config.json；两端的供应商、官方账号与全局提示词始终一致。",
         en: "Applying or unapplying here also rewrites ~/.gemini/config/config.json for the Antigravity desktop app; providers, official accounts and global prompts stay identical on both sides.",
-      },
-    });
-  }
-  if (found.has("google_login")) {
-    notices.push({
-      level: "warning",
-      code: "google_login_conflict",
-      title: {
-        zh: "检测到 Google 登录凭据",
-        en: "Google sign-in credentials detected",
-      },
-      message: {
-        zh: "检测到 Google 登录状态。请退出 Google 账号后再使用网关模型。",
-        en: "Google sign-in was detected. Sign out of the Google account before using gateway models.",
       },
     });
   }

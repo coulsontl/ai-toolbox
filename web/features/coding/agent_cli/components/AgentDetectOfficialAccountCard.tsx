@@ -132,6 +132,9 @@ const AgentDetectOfficialAccountCard: React.FC<AgentDetectOfficialAccountCardPro
         }}
         namePrefix={<OfficialAccountHeadingIcon />}
         nameTags={<OfficialAccountCount count={rows.length} />}
+        // Even without an action row, use the `subtitle` action band so the card
+        // stays the same height as sibling provider cards in its grid row.
+        actionPlacement="subtitle"
         detail={{
           title: (
             <Space size={6}>

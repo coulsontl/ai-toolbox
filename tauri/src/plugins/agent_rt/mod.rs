@@ -3241,6 +3241,68 @@ mod tests {
                 );
             }
 
+            // `~/.gemini/oauth_creds.json` belongs to the Gemini CLI, not to
+            // Antigravity's own credential store, and applying a gateway
+            // provider never requires signing out of Google: neither package
+            // probes for it or reports `google_login_conflict` anymore.
+            assert!(
+                !agent.probes.iter().any(|probe| probe.id == "google_login"),
+                "{agent_id} must not declare the google_login probe"
+            );
+            let notices = sandbox::call_diagnose(
+                &agent.entry,
+                &json!({
+                    "probes": [
+                        { "id": "google_login", "kind": "file", "exists": true },
+                        { "id": "admin_settings_programdata", "kind": "file", "exists": true },
+                        { "id": "env_gateway", "kind": "env", "exists": true },
+                    ]
+                }),
+            )
+            .expect("diagnose runs")
+            .expect("diagnose returns notices");
+            let codes = notices
+                .as_array()
+                .expect("notice array")
+                .iter()
+                .filter_map(|notice| notice["code"].as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                !codes.contains(&"google_login_conflict"),
+                "{agent_id} must not report google_login_conflict: {codes:?}"
+            );
+            assert!(
+                codes.contains(&"gateway_mode_restart"),
+                "{agent_id} is missing gateway_mode_restart: {codes:?}"
+            );
+            // The restart notice must only describe the restart; the old Google
+            // login conflict wording was removed from both built-in packages.
+            let restart_notice = notices
+                .as_array()
+                .expect("notice array")
+                .iter()
+                .find(|notice| notice["code"] == "gateway_mode_restart")
+                .expect("gateway_mode_restart notice");
+            for field in ["title", "message"] {
+                for language in ["zh", "en"] {
+                    let text = restart_notice[field][language].as_str().unwrap_or_else(|| {
+                        panic!("{agent_id} gateway_mode_restart missing {field}.{language}")
+                    });
+                    assert!(
+                        !text.contains("Google") && !text.contains("互斥"),
+                        "{agent_id} gateway_mode_restart {field}.{language} still mentions the Google login conflict: {text}"
+                    );
+                }
+            }
+            assert!(
+                codes.contains(&"admin_settings_override"),
+                "{agent_id} is missing admin_settings_override: {codes:?}"
+            );
+            assert!(
+                codes.contains(&"env_override"),
+                "{agent_id} is missing env_override: {codes:?}"
+            );
+
             // Antigravity requires maxTokens >= maxOutputTokens * 2 and ignores
             // `supportsThinking` unless effort variants are routed.
             let formatted = sandbox::call_format_models(

@@ -569,9 +569,12 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
         actions={actions}
         nameTags={statusTags}
         subtitle={[{ label: t('agentCli.defaultModel'), value: provider.defaultModel || '—' }]}
-        // No provider-level apply exists in `multi_catalog`, so the row's
-        // action slot holds the one per-provider control there is.
-        actionPlacement={isMultiCatalog ? 'subtitle' : 'footer'}
+        // Plugin cells state only the default model and carry no `launchAction`;
+        // the action row stays on that line so every cell in the grid shares the
+        // same 68px compact shape as `AgentOfficialAccountCard` and the Codex /
+        // Kimi / Gemini CLI / Grok grids. In `multi_catalog` the slot also holds
+        // the one per-provider control there is (no provider-level apply).
+        actionPlacement="subtitle"
         cellControl={isMultiCatalog ? (
           <ProviderEnabledSwitch
             isDisabled={provider.isDisabled}

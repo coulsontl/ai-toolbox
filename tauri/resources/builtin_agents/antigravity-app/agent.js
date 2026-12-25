@@ -99,11 +99,6 @@ export const agent = {
     usageGroup: "antigravity",
   },
   probes: [
-    {
-      id: "google_login",
-      kind: "file",
-      path: "~/.gemini/oauth_creds.json",
-    },
     // Google's documented administrator override locations.
     {
       id: "admin_settings_programdata",
@@ -870,29 +865,15 @@ export function diagnose({ probes }) {
       level: "info",
       code: "gateway_mode_restart",
       title: {
-        zh: "网关模式与 Google 登录互斥",
-        en: "Gateway mode and Google sign-in are mutually exclusive",
+        zh: "修改网关配置后需要重启 Antigravity",
+        en: "Restart Antigravity after changing the gateway configuration",
       },
       message: {
-        zh: "Antigravity 的网关配置与 Google 官方登录/官方模型不能同时使用。切换网关配置后必须重启 Antigravity 才会生效。",
-        en: "Antigravity cannot use the gateway configuration and Google sign-in/official models at the same time. Restart Antigravity after changing the gateway settings.",
+        zh: "切换或修改 Antigravity 的网关配置后，必须重启 Antigravity 才会生效。",
+        en: "After switching or modifying the Antigravity gateway configuration, you must restart Antigravity for the changes to take effect.",
       },
     },
   ];
-  if (found.has("google_login")) {
-    notices.push({
-      level: "warning",
-      code: "google_login_conflict",
-      title: {
-        zh: "检测到 Google 登录凭据",
-        en: "Google sign-in credentials detected",
-      },
-      message: {
-        zh: "检测到 Google 登录状态。请在 Antigravity 中退出 Google 账号，再重启 Antigravity 使用网关模型。",
-        en: "Google sign-in was detected. Sign out of the Google account in Antigravity, then restart the app to use gateway models.",
-      },
-    });
-  }
   if (
     found.has("admin_settings_programdata")
     || found.has("admin_settings_macos")

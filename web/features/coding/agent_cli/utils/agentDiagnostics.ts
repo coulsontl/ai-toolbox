@@ -50,17 +50,21 @@ export interface AgentDiagnosticGroups {
 /**
  * Split diagnostics into the two page-level renderings.
  *
- * In `detect` mode the official-account card owns the Google login conflict
- * sentence; a second page-level line would state the same fact twice.
+ * `google_login_conflict` never renders at page level: in `detect` mode the
+ * official-account card's hint owns that sentence, and in `managed` mode the
+ * managed official-account card and the backend handle switching directly, so
+ * a second page-level line would only repeat the same fact.
  */
 export function groupAgentDiagnostics(
   diagnostics: AgentDiagnosticNotice[],
   officialAccountsMode: AgentOfficialAccountsMode,
 ): AgentDiagnosticGroups {
+  const officialAccountCardOwnsConflictNotice =
+    officialAccountsMode === 'detect' || officialAccountsMode === 'managed';
   return {
     warnings: diagnostics.filter(
       (notice) => notice.level === 'warning'
-        && !(notice.code === 'google_login_conflict' && officialAccountsMode === 'detect'),
+        && !(notice.code === 'google_login_conflict' && officialAccountCardOwnsConflictNotice),
     ),
     errors: diagnostics.filter((notice) => notice.level === 'error'),
   };
