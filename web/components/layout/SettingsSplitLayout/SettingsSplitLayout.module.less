@@ -140,7 +140,8 @@
   font: inherit;
   font-size: 13px;
   font-weight: 500;
-  line-height: 1;
+  /* Keep descenders (g/y/p/q) clear of .navLabel's overflow: hidden clipping. */
+  line-height: 20px;
   text-align: left;
   transition:
     background 0.16s ease,

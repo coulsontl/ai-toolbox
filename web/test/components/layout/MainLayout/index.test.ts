@@ -17,6 +17,9 @@ const leftNavSidebarSource = readSource(
 const leftNavSidebarStylesSource = readSource(
   '../../../../components/layout/MainLayout/LeftNavSidebar.module.less',
 );
+const settingsSplitLayoutStylesSource = readSource(
+  '../../../../components/layout/SettingsSplitLayout/SettingsSplitLayout.module.less',
+);
 const generalSettingsSource = readSource(
   '../../../../features/settings/pages/GeneralSettingsPage.tsx',
 );
@@ -629,6 +632,12 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
     leftNavSidebarStylesSource,
     /\.navItem \{[\s\S]*?padding: 0 12px;[\s\S]*?border: none;[\s\S]*?border-radius: 999px;[\s\S]*?background: transparent;/,
   );
+  // 13px labels inside overflow: hidden need a taller line box so descenders
+  // (g/y/p/q) are not clipped in the left sidebar and Settings sidebar.
+  assert.match(leftNavSidebarStylesSource, /\.navItem \{[^}]*?line-height: 20px;/);
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.navItem \{[^}]*?line-height: 1;/);
+  assert.match(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?line-height: 20px;/);
+  assert.doesNotMatch(settingsSplitLayoutStylesSource, /\.navItem \{[^}]*?line-height: 1;/);
   // Light-theme active text uses the darker primary-active tone so the label
   // stays WCAG AA (4.63:1 on the selected pill); hover matches.
   assert.match(
