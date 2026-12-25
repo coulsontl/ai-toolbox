@@ -7,6 +7,7 @@ import {
   setAutoLaunch,
   setKeepAwake,
   type AppSettings,
+  type NavLayout,
   type ProxyMode,
   type WebDAVConfig,
   type S3Config,
@@ -140,6 +141,12 @@ interface SettingsState extends KeepAwakeSettingsState {
   /** User-dragged right-side toolbar order; empty means the platform default. */
   rightToolbarOrder: string[];
 
+  // Navigation layout settings
+  /** Primary navigation layout: `top` = top tab bar, `left` = left sidebar. */
+  navLayout: NavLayout;
+  /** Whether the left navigation sidebar is collapsed to icon-only width. */
+  leftNavCollapsed: boolean;
+
   // Sidebar visibility settings
   sidebarHiddenByPage: SidebarHiddenByPage;
 
@@ -204,6 +211,8 @@ interface SettingsState extends KeepAwakeSettingsState {
   setVisibleTabs: (tabs: string[]) => Promise<void>;
   setCollapsedToolbarTabs: (tabs: string[]) => Promise<void>;
   setRightToolbarOrder: (order: string[]) => Promise<void>;
+  setNavLayout: (layout: NavLayout) => Promise<void>;
+  setLeftNavCollapsed: (collapsed: boolean) => Promise<void>;
   /**
    * Save visibility and collapsed entries in one settings write. Hiding a
    * right-side entry must also drop its collapsed mark; two concurrent full
@@ -315,6 +324,8 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   visibleTabs: defaultSettings.visible_tabs,
   collapsedToolbarTabs: defaultSettings.collapsed_toolbar_tabs,
   rightToolbarOrder: defaultSettings.right_toolbar_order,
+  navLayout: defaultSettings.nav_layout,
+  leftNavCollapsed: defaultSettings.left_nav_collapsed,
   sidebarHiddenByPage: normalizeSidebarHiddenByPage(),
   opencodeAllowClearAppliedOhMyConfig: false,
   opencodeUseLegacyOhMyConfig: false,
@@ -374,6 +385,8 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         ),
         collapsedToolbarTabs: settings.collapsed_toolbar_tabs ?? [],
         rightToolbarOrder: settings.right_toolbar_order ?? [],
+        navLayout: settings.nav_layout === 'left' ? 'left' : 'top',
+        leftNavCollapsed: settings.left_nav_collapsed ?? false,
         sidebarHiddenByPage: normalizeSidebarHiddenByPage(settings.sidebar_hidden_by_page),
         opencodeAllowClearAppliedOhMyConfig: settings.opencode_allow_clear_applied_oh_my_config ?? false,
         opencodeUseLegacyOhMyConfig: settings.opencode_use_legacy_oh_my_config ?? false,
@@ -638,6 +651,40 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
       right_toolbar_order: order,
     };
     await saveSettings(newSettings);
+  },
+
+  setNavLayout: async (layout) => {
+    const previousLayout = get().navLayout;
+    set({ navLayout: layout });
+
+    try {
+      const currentSettings = await getSettings();
+      const newSettings: AppSettings = {
+        ...currentSettings,
+        nav_layout: layout,
+      };
+      await saveSettings(newSettings);
+    } catch (error) {
+      set({ navLayout: previousLayout });
+      throw error;
+    }
+  },
+
+  setLeftNavCollapsed: async (collapsed) => {
+    const previousValue = get().leftNavCollapsed;
+    set({ leftNavCollapsed: collapsed });
+
+    try {
+      const currentSettings = await getSettings();
+      const newSettings: AppSettings = {
+        ...currentSettings,
+        left_nav_collapsed: collapsed,
+      };
+      await saveSettings(newSettings);
+    } catch (error) {
+      set({ leftNavCollapsed: previousValue });
+      throw error;
+    }
   },
 
   setToolbarTabVisibility: async (visibleTabs, collapsedToolbarTabs) => {

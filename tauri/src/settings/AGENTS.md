@@ -28,6 +28,7 @@
 - `visible_tabs` / `sidebar_hidden_by_page` 的历史默认兼容主体在 adapter 读取端做「一次性识别 + 全量替换」：判断依据是「当前列表逐项等于某个历史默认快照」。自定义顺序**原样保留**，也**不**给自定义列表强插新增 tab（否则用户手动关掉的 tab 会在每次重载时回来）。例外是 `plugins` / `skills` / `mcp` 这类页面对**非空自定义列表**的补入：由一次性的 DB 迁移 v39 / v41 完成（只跑一次，用户之后关闭仍然有效），见 `db/AGENTS.md`。
 - `collapsed_toolbar_tabs` 与 `visible_tabs` 同属 `AppSettings`：`visible_tabs` 决定模块是否显示，`collapsed_toolbar_tabs` 只记录顶栏右侧按钮被设为「默认收起」的模块 key（前端据此渲染一键展开）。adapter 读取时**缺键返回空数组**，不做 allowlist 过滤——未知模块 key 原样保留，前端可以先于后端支持新模块。
 - `right_toolbar_order` 记录顶栏右侧按钮的自定义从左到右顺序（模块 key 列表）。**空数组表示沿用内置默认顺序**，用于保护从未排序过的老用户：新增模块时不会因持久化了一份旧顺序而发生顺序跳变。读取同样不做 allowlist 过滤。
+- `nav_layout` 与 `left_nav_collapsed` 记录主导航布局与左侧栏收起状态：`nav_layout` 仅接受 `"top"`（默认，顶部 tab 栏）或 `"left"`（左侧导航栏），adapter 读写两端都做白名单归一化（缺键、空串、非法值回退 `"top"`）；`left_nav_collapsed` 默认 `false`（展开文字），`true` 时左侧栏仅显示图标。
 
 ## 关键流程
 

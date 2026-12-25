@@ -85,6 +85,9 @@ export type SidebarHiddenByPage = Record<SidebarPageKey, boolean>;
 
 export type ProxyMode = 'direct' | 'custom' | 'system';
 
+/** Primary application navigation layout: `top` = top tab bar, `left` = left sidebar. */
+export type NavLayout = 'top' | 'left';
+
 type LegacySidebarVisibilityValue = boolean | {
   hidden?: boolean;
 };
@@ -174,6 +177,10 @@ export interface AppSettings {
    * cross-platform keys from disappearing.
    */
   right_toolbar_order: string[];
+  /** Primary navigation layout: `top` = top tab bar, `left` = left sidebar. */
+  nav_layout: NavLayout;
+  /** Whether the left navigation sidebar is collapsed to icon-only width. */
+  left_nav_collapsed: boolean;
   sidebar_hidden_by_page: SidebarHiddenByPage;
   opencode_allow_clear_applied_oh_my_config: boolean;
   opencode_use_legacy_oh_my_config: boolean;
@@ -290,6 +297,8 @@ export const defaultSettings: AppSettings = {
   visible_tabs: ['opencode', 'claudecode', 'claudedesktop', 'codex', 'grok', 'geminicli', 'zcode', 'kimi', 'openclaw', 'pi', 'oh_my_pi', 'omo_native', 'hermes', 'dsh', 'workbuddy', 'codebuddy', 'skills', 'mcp', 'gateway', 'plugins', 'image', 'ssh', 'wsl'],
   collapsed_toolbar_tabs: [],
   right_toolbar_order: [],
+  nav_layout: 'top',
+  left_nav_collapsed: false,
   sidebar_hidden_by_page: createDefaultSidebarHiddenByPage(),
   opencode_allow_clear_applied_oh_my_config: false,
   opencode_use_legacy_oh_my_config: false,
@@ -344,6 +353,8 @@ export const getSettings = async (): Promise<AppSettings> => {
       codex_unified_session_history_enabled: settings.codex_unified_session_history_enabled ?? false,
       collapsed_toolbar_tabs: settings.collapsed_toolbar_tabs ?? [],
       right_toolbar_order: settings.right_toolbar_order ?? [],
+      nav_layout: settings.nav_layout === 'left' ? 'left' : 'top',
+      left_nav_collapsed: settings.left_nav_collapsed ?? false,
       sidebar_hidden_by_page: normalizeSidebarHiddenByPage(
         settings.sidebar_hidden_by_page ?? settings.sidebar_visibility_by_page
       ),

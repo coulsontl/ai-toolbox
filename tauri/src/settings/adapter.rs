@@ -1,9 +1,9 @@
 use super::types::{
-    default_backup_file_filter_rules, default_gateway_dashboard_layout,
+    default_backup_file_filter_rules, default_gateway_dashboard_layout, default_nav_layout,
     default_sidebar_hidden_by_page, normalize_gateway_dashboard_layout, AppSettings,
     BackupCustomEntry, BackupEncryptionConfig, BackupFileFilterRule, GatewayDashboardLayout,
     GatewayUsageRangeSelection, S3Config, SessionContentFilter, SessionDetailFilters,
-    SessionRoleFilter, WebDAVConfig,
+    SessionRoleFilter, WebDAVConfig, DEFAULT_NAV_LAYOUT,
 };
 /**
  * Settings Adapter Layer
@@ -84,6 +84,8 @@ pub fn from_db_value(value: Value) -> AppSettings {
         // module key the backend does not know yet still round-trips.
         right_toolbar_order: get_string_array(&value, "right_toolbar_order", &[]),
         sidebar_hidden_by_page: get_sidebar_hidden_by_page(&value),
+        nav_layout: get_nav_layout(&value),
+        left_nav_collapsed: get_bool(&value, "left_nav_collapsed", false),
         opencode_allow_clear_applied_oh_my_config: get_bool(
             &value,
             "opencode_allow_clear_applied_oh_my_config",
@@ -137,6 +139,11 @@ pub fn to_db_value(settings: &AppSettings) -> Value {
         .iter()
         .map(crate::settings::backup::utils::normalize_backup_custom_entry)
         .collect();
+    // Whitelist-normalize the navigation layout on write too, so a malformed
+    // value never reaches the database.
+    if !matches!(normalized_settings.nav_layout.as_str(), "top" | "left") {
+        normalized_settings.nav_layout = default_nav_layout();
+    }
 
     // Use serde to serialize the entire structure
     // This ensures all types are properly converted
@@ -206,6 +213,18 @@ fn get_proxy_mode(value: &Value) -> String {
         .and_then(|v| v.as_str())
         .filter(|mode| matches!(*mode, "direct" | "custom" | "system"))
         .unwrap_or("system")
+        .to_string()
+}
+
+/// Navigation layout, whitelisted: only `"top"` and `"left"` are accepted.
+/// A missing key, empty string, or unknown value falls back to `"top"` so an
+/// older database or hand-edited record can never break the navigation shell.
+fn get_nav_layout(value: &Value) -> String {
+    value
+        .get("nav_layout")
+        .and_then(|v| v.as_str())
+        .filter(|layout| matches!(*layout, "top" | "left"))
+        .unwrap_or(DEFAULT_NAV_LAYOUT)
         .to_string()
 }
 
@@ -746,7 +765,7 @@ mod tests {
     use super::{from_db_value, to_db_value};
     use crate::settings::{
         DEFAULT_ANTIGRAVITY_PROCESS_RESTART_MODE, DEFAULT_CODEX_DAEMON_RESTART_MODE,
-        DEFAULT_OPENCODE_RUNTIME_RESTART_MODE,
+        DEFAULT_NAV_LAYOUT, DEFAULT_OPENCODE_RUNTIME_RESTART_MODE,
     };
     use serde_json::json;
 
@@ -966,6 +985,47 @@ mod tests {
             round_tripped.right_toolbar_order,
             vec!["mcp".to_string(), "skills".to_string()]
         );
+    }
+
+    #[test]
+    fn nav_layout_and_left_nav_collapsed_default_when_missing() {
+        // Rows written before these fields existed must read as the top tab
+        // bar with the left rail expanded.
+        let settings = from_db_value(json!({}));
+
+        assert_eq!(settings.nav_layout, DEFAULT_NAV_LAYOUT);
+        assert!(!settings.left_nav_collapsed);
+    }
+
+    #[test]
+    fn nav_layout_left_and_left_nav_collapsed_round_trip() {
+        let settings = from_db_value(json!({
+            "nav_layout": "left",
+            "left_nav_collapsed": true,
+        }));
+        assert_eq!(settings.nav_layout, "left");
+        assert!(settings.left_nav_collapsed);
+
+        let round_tripped = from_db_value(to_db_value(&settings));
+        assert_eq!(round_tripped.nav_layout, "left");
+        assert!(round_tripped.left_nav_collapsed);
+    }
+
+    #[test]
+    fn nav_layout_invalid_values_fall_back_to_top() {
+        for invalid in [json!("right"), json!(""), json!(42), json!(null)] {
+            let settings = from_db_value(json!({ "nav_layout": invalid }));
+            assert_eq!(
+                settings.nav_layout, DEFAULT_NAV_LAYOUT,
+                "invalid nav_layout should fall back to top"
+            );
+        }
+
+        // to_db_value normalizes a malformed in-memory value before persisting.
+        let mut settings = super::AppSettings::default();
+        settings.nav_layout = "right".to_string();
+        let persisted = to_db_value(&settings);
+        assert_eq!(persisted["nav_layout"], DEFAULT_NAV_LAYOUT);
     }
 
     #[test]

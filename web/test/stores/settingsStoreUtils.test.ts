@@ -60,6 +60,8 @@ function createSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     visible_tabs: ['opencode', 'claudecode', 'codex', 'geminicli', 'openclaw', 'pi', 'oh_my_pi', 'gateway', 'image', 'ssh', 'wsl'],
     collapsed_toolbar_tabs: [],
     right_toolbar_order: [],
+    nav_layout: 'top',
+    left_nav_collapsed: false,
     sidebar_hidden_by_page: {
       opencode: false,
       claudecode: false,

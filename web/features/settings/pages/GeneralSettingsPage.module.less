@@ -72,6 +72,35 @@
   gap: 12px;
 }
 
+/* Compact navigation layout controls above the module chips; the divider
+   separates them from the visibility rows without extra vertical bulk. */
+.navLayoutConfig {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.navLayoutRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.navLayoutLabel {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.navLayoutHint {
+  font-size: 10px;
+  line-height: 16px;
+}
+
 .tabVisibilityRow {
   display: flex;
   align-items: flex-start;

@@ -8,6 +8,12 @@
   position: relative;
 }
 
+/* Left navigation layout: the sidebar and main content sit side by side and
+   the fixed top header is not rendered. */
+.layoutLeftNav {
+  flex-direction: row;
+}
+
 /* 顶部拖拽区域 - 仅 macOS，透明背景 */
 .dragBar {
   position: fixed;
@@ -317,6 +323,24 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding-top: var(--content-top-offset);
+}
+
+/* Left navigation layout: main takes the remaining width in normal flow and
+   keeps the same scroll container contract pages already rely on. */
+.mainLeftNav {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100vh;
+  box-sizing: border-box;
+  overflow-y: auto;
+  padding-top: var(--content-top-offset);
+}
+
+/* Dark mode: invert built-in static dark tab marks in both top and left nav,
+   without inverting plugin-supplied color ToolIcon images. */
+:global([data-theme="dark"]) .tabIcon {
+  filter: invert(1) hue-rotate(180deg);
 }
 
 /* Content area */

@@ -1,0 +1,345 @@
+/* Left navigation sidebar: clean, minimal 1Panel-style rail that mirrors the
+   SettingsSplitLayout / plugin-center sidebar tokens. Expanded 192px,
+   collapsed icon-only 56px. */
+.sidebar {
+  display: flex;
+  flex: 0 0 192px;
+  width: 192px;
+  height: 100vh;
+  min-height: 0;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-right: 1px solid var(--color-border);
+  background: var(--color-bg-container);
+  transition: flex-basis 0.16s ease, width 0.16s ease;
+}
+
+.sidebarCollapsed {
+  flex: 0 0 56px;
+  width: 56px;
+}
+
+/* Header: minimal wordmark on the left, hairline collapse toggle on the right
+   (expanded); centered toggle (collapsed). */
+.header {
+  display: flex;
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 10px 10px 14px;
+}
+
+.sidebarCollapsed .header {
+  justify-content: center;
+  padding: 12px 8px 10px;
+}
+
+.brandWordmark {
+  display: inline-flex;
+  align-items: center;
+  /* Header padding 14px + 5px puts the 18px mark centre on x=28px and the label
+     on x=46px, matching the .navItem icon column and label column below. */
+  gap: 9px;
+  padding-left: 5px;
+  color: var(--color-text-primary);
+  font-family: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  user-select: none;
+}
+
+/* App-icon AI glyph with the blue background stripped (web/assets/ai-mark.png),
+   optically centred on its ink centroid; the half-pixel lift aligns that
+   centroid with the text ink centre (caps centre sits above the line-box centre). */
+.brandMark {
+  display: block;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  object-fit: contain;
+  transform: translateY(-0.5px);
+}
+
+.navCollapse {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition:
+    background 0.16s ease,
+    color 0.16s ease;
+
+  &:hover {
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary, var(--color-primary));
+    outline-offset: 2px;
+  }
+}
+
+.sidebarCollapsed .navCollapse {
+  margin-left: 0;
+}
+
+/* Main module list: scrolls independently between the header and the bottom area. */
+.nav {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 8px 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebarCollapsed .nav {
+  align-items: center;
+}
+
+/* Bottom module group above the fixed settings entry. Its entry list scrolls
+   internally when it grows past 45% of the sidebar height so the main module
+   list keeps usable space and settings stays pinned. */
+.bottomArea {
+  display: flex;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 45%;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.bottomList {
+  display: flex;
+  flex: 0 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 8px 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebarCollapsed .bottomList {
+  align-items: center;
+  padding-top: 8px;
+}
+
+.settingsArea {
+  flex: 0 0 auto;
+  padding: 4px 8px 8px;
+}
+
+.sidebarCollapsed .settingsArea {
+  display: flex;
+  justify-content: center;
+}
+
+/* Minimal pill row: transparent at rest, no border or shadow; hover and
+   selected states are full-rounded soft fills without layout shift. */
+.navItem {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  text-align: left;
+  transition:
+    background 0.16s ease,
+    color 0.16s ease;
+
+  &:hover {
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary, var(--color-primary));
+    outline-offset: 2px;
+  }
+}
+
+/* Collapsed rail: centered 36px circular icon button. */
+.sidebarCollapsed .navItem {
+  width: 36px;
+  justify-content: center;
+  padding: 0;
+}
+
+/* Selected state: soft primary tint pill with primary text and icon. */
+.navItemActive {
+  background: var(--color-bg-selected);
+  color: var(--ant-color-primary, #1677ff);
+
+  &:hover {
+    background: var(--color-bg-selected);
+    color: var(--ant-color-primary, #1677ff);
+  }
+}
+
+.navItemActive .navIcon > * {
+  color: inherit;
+}
+
+:global([data-theme='dark']) .navItemActive {
+  background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 18%, transparent);
+  color: var(--ant-color-primary-hover, #3c9ae8);
+
+  &:hover {
+    background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 24%, transparent);
+    color: var(--ant-color-primary-hover, #3c9ae8);
+  }
+}
+
+.navIcon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+
+  svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  img {
+    width: 16px;
+    height: 16px;
+    display: block;
+    object-fit: contain;
+  }
+}
+
+.navLabel {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebarCollapsed .navLabel {
+  display: none;
+}
+
+.statusDot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  border-radius: 50%;
+  transition: background-color 0.3s ease;
+}
+
+.statusDotGray {
+  background-color: var(--color-text-tertiary);
+}
+
+.statusDotGreen {
+  background-color: var(--ant-color-success, #52c41a);
+}
+
+.statusDotOrange {
+  background-color: var(--ant-color-warning, #faad14);
+}
+
+.statusDotRed {
+  background-color: var(--ant-color-error, #ff4d4f);
+}
+
+/* Collapsed rail: the dot becomes a corner badge on the circular icon button. */
+.sidebarCollapsed .statusDot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  margin-left: 0;
+  box-shadow: 0 0 0 2px var(--color-bg-container);
+}
+
+/* Collapsed-group toggle reuses the .navItem row so it aligns with the entries
+   below; expanded it shows a short label, collapsed it becomes a 36px circular
+   icon button. ChevronsUp points up while collapsed and flips down when open. */
+.groupToggle {
+  color: var(--color-text-tertiary);
+}
+
+.groupToggleIcon {
+  display: block;
+  transition: transform 0.2s ease;
+}
+
+.groupToggleIconFlipped {
+  transform: rotate(180deg);
+}
+
+/* Collapsed group expands vertically in the bottom area. Hidden content stays
+   mounted for the transition but is marked aria-hidden + inert by the component. */
+.collapsedGroup {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 200ms ease,
+    opacity 160ms ease,
+    visibility 0s linear 200ms;
+}
+
+.collapsedGroupExpanded {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows 200ms ease,
+    opacity 160ms ease 40ms,
+    visibility 0s linear 0s;
+}
+
+.collapsedGroupInner {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 2px;
+  overflow: hidden;
+}
+
+.sidebarCollapsed .collapsedGroupInner {
+  align-items: center;
+}

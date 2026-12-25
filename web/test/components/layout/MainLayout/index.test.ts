@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+
+import { defaultSettings } from '../../../../services/settingsApi.ts';
 
 const readSource = (relativePath: string) =>
   readFileSync(new URL(relativePath, import.meta.url), 'utf8');
 
 const mainLayoutSource = readSource('../../../../components/layout/MainLayout/index.tsx');
+const mainLayoutStylesSource = readSource(
+  '../../../../components/layout/MainLayout/styles.module.less',
+);
+const leftNavSidebarSource = readSource(
+  '../../../../components/layout/MainLayout/LeftNavSidebar.tsx',
+);
+const leftNavSidebarStylesSource = readSource(
+  '../../../../components/layout/MainLayout/LeftNavSidebar.module.less',
+);
 const generalSettingsSource = readSource(
   '../../../../features/settings/pages/GeneralSettingsPage.tsx',
 );
+const generalSettingsStylesSource = readSource(
+  '../../../../features/settings/pages/GeneralSettingsPage.module.less',
+);
 const settingsApiSource = readSource('../../../../services/settingsApi.ts');
+const settingsStoreSource = readSource('../../../../stores/settingsStore.ts');
 const runtimeVisibleTabsSource = readSource('../../../../utils/runtimeVisibleTabs.ts');
 const toolbarCollapseSource = readSource('../../../../utils/toolbarCollapse.ts');
 const modulesSource = readSource('../../../../constants/modules.tsx');
@@ -46,6 +61,8 @@ interface LocaleFile {
   subModules: Record<string, string>;
   settings: {
     tabVisibility: Record<string, string>;
+    nav: Record<string, string>;
+    leftNav: Record<string, string>;
   };
   plugins: {
     pageHost: Record<string, string>;
@@ -419,4 +436,305 @@ test('Module Visibility exposes plugin shortcuts and pinned plugin pages on the 
   assert.doesNotMatch(pluginAccountsViewSource, /showInTopBar/);
   assert.doesNotMatch(pluginModelRoutesViewSource, /showInTopBar/);
   assert.doesNotMatch(pluginPersonasViewSource, /showInTopBar/);
+});
+
+test('navigation layout settings default to the top bar and normalize persisted values', () => {
+  assert.equal(defaultSettings.nav_layout, 'top');
+  assert.equal(defaultSettings.left_nav_collapsed, false);
+
+  assert.match(settingsApiSource, /export type NavLayout = 'top' \| 'left';/);
+  assert.match(settingsApiSource, /nav_layout: NavLayout;/);
+  assert.match(settingsApiSource, /left_nav_collapsed: boolean;/);
+  assert.match(settingsApiSource, /nav_layout: 'top',/);
+  assert.match(settingsApiSource, /left_nav_collapsed: false,/);
+  assert.match(settingsApiSource, /nav_layout: settings\.nav_layout === 'left' \? 'left' : 'top',/);
+  assert.match(settingsApiSource, /left_nav_collapsed: settings\.left_nav_collapsed \?\? false,/);
+
+  assert.match(settingsStoreSource, /navLayout: NavLayout;/);
+  assert.match(settingsStoreSource, /leftNavCollapsed: boolean;/);
+  assert.match(settingsStoreSource, /setNavLayout: \(layout: NavLayout\) => Promise<void>;/);
+  assert.match(settingsStoreSource, /setLeftNavCollapsed: \(collapsed: boolean\) => Promise<void>;/);
+  assert.match(settingsStoreSource, /navLayout: defaultSettings\.nav_layout,/);
+  assert.match(settingsStoreSource, /leftNavCollapsed: defaultSettings\.left_nav_collapsed,/);
+  assert.match(settingsStoreSource, /navLayout: settings\.nav_layout === 'left' \? 'left' : 'top',/);
+  assert.match(settingsStoreSource, /leftNavCollapsed: settings\.left_nav_collapsed \?\? false,/);
+  // Both setters save optimistically and roll back on failure.
+  assert.match(
+    settingsStoreSource,
+    /setNavLayout: async \(layout\) => \{[\s\S]*?const previousLayout = get\(\)\.navLayout;[\s\S]*?nav_layout: layout,[\s\S]*?set\(\{ navLayout: previousLayout \}\);[\s\S]*?throw error;/,
+  );
+  assert.match(
+    settingsStoreSource,
+    /setLeftNavCollapsed: async \(collapsed\) => \{[\s\S]*?const previousValue = get\(\)\.leftNavCollapsed;[\s\S]*?left_nav_collapsed: collapsed,[\s\S]*?set\(\{ leftNavCollapsed: previousValue \}\);[\s\S]*?throw error;/,
+  );
+});
+
+test('MainLayout renders the left sidebar and drops the top header height in left layout mode', () => {
+  assert.match(
+    mainLayoutSource,
+    /import LeftNavSidebar, \{ type LeftNavSidebarItem \} from '\.\/LeftNavSidebar';/,
+  );
+  assert.match(
+    mainLayoutSource,
+    /const \{ navLayout, leftNavCollapsed, setLeftNavCollapsed \} = useSettingsStore\(\);/,
+  );
+  assert.match(mainLayoutSource, /const useLeftNav = navLayout === 'left' && showAppHeader;/);
+  assert.match(
+    mainLayoutSource,
+    /const contentTopOffset = useLeftNav \? DRAG_BAR_HEIGHT : showAppHeader \? CONTENT_TOP_OFFSET : DRAG_BAR_HEIGHT;/,
+  );
+  assert.match(mainLayoutSource, /styles\.layoutLeftNav/);
+  assert.match(
+    mainLayoutSource,
+    /<LeftNavSidebar[\s\S]*?collapsed=\{leftNavCollapsed\}[\s\S]*?onToggleCollapsed=\{handleToggleLeftNavCollapsed\}/,
+  );
+  assert.match(mainLayoutSource, /setLeftNavCollapsed\(!leftNavCollapsed\)/);
+  assert.match(
+    mainLayoutSource,
+    /className=\{`\$\{styles\.main\} \$\{useLeftNav \? styles\.mainLeftNav : ''\}`\}/,
+  );
+
+  assert.match(mainLayoutStylesSource, /\.layoutLeftNav \{\s*flex-direction: row;\s*\}/);
+  assert.match(
+    mainLayoutStylesSource,
+    /\.mainLeftNav \{\s*position: relative;\s*flex: 1;\s*min-width: 0;\s*height: 100vh;\s*box-sizing: border-box;\s*overflow-y: auto;\s*padding-top: var\(--content-top-offset\);\s*\}/,
+  );
+});
+
+test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapsed group inert', () => {
+  // One shared icon renderer feeds both the top tab strip and the sidebar.
+  assert.match(mainLayoutSource, /const renderSubTabIcon = \(tab: SubTab\): React\.ReactNode => \{/);
+  assert.match(mainLayoutSource, /icon: renderSubTabIcon\(tab\),/);
+  assert.match(mainLayoutSource, /\{renderSubTabIcon\(tab\)\}/);
+
+  // Bottom entries mirror top-toolbar visibility, status rules and drag order.
+  for (const key of ['ssh', 'wsl', 'skills', 'mcp', 'miniBrowser', 'gateway', 'plugins', 'image']) {
+    assert.match(mainLayoutSource, new RegExp(`leftNavBottomItemByKey\\.set\\('${key}',`));
+  }
+  assert.match(
+    mainLayoutSource,
+    /partitionRightToolbarItems\(leftNavBottomItems, collapsedToolbarTabs\)/,
+  );
+  assert.match(mainLayoutSource, /leftNavSettingsItem/);
+  assert.match(mainLayoutSource, /new CustomEvent\('open-ssh-settings'\)/);
+  assert.match(mainLayoutSource, /new CustomEvent\('open-wsl-settings'\)/);
+  assert.match(mainLayoutSource, /settings\.ssh\.indicator\.tooltip/);
+  assert.match(mainLayoutSource, /settings\.wsl\.indicator\.tooltip/);
+  assert.match(mainLayoutSource, /navigate\(getLastGatewayPath\(\)\)/);
+  assert.match(mainLayoutSource, /navigate\(getLastPluginsPath\(\)\)/);
+
+  // Sidebar chrome: scheme A wordmark header, collapse toggle, right-side tooltips.
+  // The brand mark reuses the app-icon AI glyph without its blue background,
+  // paired with the "Toolbox" wordmark.
+  assert.doesNotMatch(leftNavSidebarSource, /icon\.png|tray-icon\.png/);
+  assert.doesNotMatch(leftNavSidebarSource, /styles\.brandIcon|styles\.brandTitle/);
+  assert.match(leftNavSidebarSource, /styles\.brandWordmark/);
+  assert.match(
+    leftNavSidebarSource,
+    /import AiMarkIcon from '@\/assets\/ai-mark\.png';/,
+  );
+  assert.match(
+    leftNavSidebarSource,
+    /<img\s+src=\{AiMarkIcon\}\s+alt=""\s+className=\{styles\.brandMark\}\s+aria-hidden="true"\s*\/>\s*<span>Toolbox<\/span>/,
+  );
+  assert.doesNotMatch(
+    leftNavSidebarSource,
+    /styles\.brandSpark|styles\.brandWordmarkDim|Sparkle|AIBOX|>BOX</,
+  );
+  assert.match(leftNavSidebarSource, /<PanelLeft size=\{16\} strokeWidth=\{1\.6\} \/>/);
+  assert.match(leftNavSidebarSource, /<PanelRight size=\{16\} strokeWidth=\{1\.6\} \/>/);
+  // The collapsed expand button mirrors the reference rail glyph: narrow
+  // column on the right, while the expanded header keeps the left-side glyph.
+  assert.match(
+    leftNavSidebarSource,
+    /collapsed \? \([\s\S]*?<PanelRight size=\{16\} strokeWidth=\{1\.6\} \/>/,
+  );
+  assert.doesNotMatch(leftNavSidebarSource, /PanelLeftClose|PanelLeftOpen|PanelRightClose|PanelRightOpen/);
+  assert.match(leftNavSidebarSource, /t\('settings\.nav\.collapse'\)/);
+  assert.match(leftNavSidebarSource, /t\('settings\.nav\.expand'\)/);
+  assert.match(leftNavSidebarSource, /placement="right"/);
+
+  // Bottom collapsed group is collapsed by default, expands above the arrow
+  // toggle and stays unreachable by keyboard while hidden (aria-hidden + inert).
+  assert.match(leftNavSidebarSource, /const collapsedGroupToggleLabel = collapsedGroupExpanded/);
+  assert.match(leftNavSidebarSource, /aria-expanded=\{collapsedGroupExpanded\}/);
+  assert.match(leftNavSidebarSource, /aria-hidden=\{!collapsedGroupExpanded\}/);
+  assert.match(leftNavSidebarSource, /inert=\{!collapsedGroupExpanded \? true : undefined\}/);
+  assert.match(leftNavSidebarSource, /settings\.leftNav\.expandGroup/);
+  assert.match(leftNavSidebarSource, /settings\.leftNav\.collapseGroup/);
+  assert.match(
+    leftNavSidebarSource,
+    /import \{ ChevronsUp, PanelLeft, PanelRight \} from 'lucide-react';/,
+  );
+  assert.doesNotMatch(leftNavSidebarSource, /Ellipsis|ChevronDown/);
+  assert.match(leftNavSidebarSource, /<ChevronsUp[\s\S]*?size=\{16\}/);
+  assert.match(
+    leftNavSidebarSource,
+    /aria-hidden=\{!collapsedGroupExpanded\}[\s\S]*?inert=\{!collapsedGroupExpanded \? true : undefined\}[\s\S]*?<Tooltip title=\{collapsedGroupToggleLabel\} placement="right">[\s\S]*?className=\{joinClassNames\(styles\.navItem, styles\.groupToggle\)\}[\s\S]*?<ChevronsUp/,
+  );
+  assert.match(leftNavSidebarSource, /styles\.groupToggleIconFlipped/);
+  assert.match(
+    leftNavSidebarSource,
+    /className=\{joinClassNames\(styles\.navItem, styles\.groupToggle\)\}/,
+  );
+  assert.match(leftNavSidebarSource, /t\('settings\.leftNav\.expand'\)/);
+  assert.match(leftNavSidebarSource, /t\('settings\.leftNav\.collapse'\)/);
+  assert.doesNotMatch(leftNavSidebarSource, /settings\.leftNav\.more/);
+  assert.doesNotMatch(leftNavSidebarSource, /styles\.groupLabel/);
+
+  assert.match(leftNavSidebarStylesSource, /\.sidebar \{[\s\S]*?flex: 0 0 192px;/);
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.sidebar \{[\s\S]*?border-right: 1px solid var\(--color-border\);[\s\S]*?background: var\(--color-bg-container\);/,
+  );
+  assert.match(leftNavSidebarStylesSource, /\.sidebarCollapsed \{[\s\S]*?flex: 0 0 56px;/);
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.sidebarCollapsed \.statusDot \{[\s\S]*?box-shadow: 0 0 0 2px var\(--color-bg-container\);/,
+  );
+  assert.match(leftNavSidebarStylesSource, /\.bottomArea \{[\s\S]*?max-height: 45%;/);
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.bottomArea \{[^}]*border-top/);
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.groupLabel/);
+  assert.match(leftNavSidebarStylesSource, /\.statusDotGreen \{[\s\S]*?var\(--ant-color-success/);
+  assert.match(leftNavSidebarStylesSource, /\.statusDotOrange \{[\s\S]*?var\(--ant-color-warning/);
+  assert.match(leftNavSidebarStylesSource, /\.statusDotRed \{[\s\S]*?var\(--ant-color-error/);
+
+  // Minimal pill styling: transparent rows, pill hover/selected fills and
+  // circular icon-only buttons when the rail is collapsed.
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.navItem \{[\s\S]*?padding: 0 12px;[\s\S]*?border: none;[\s\S]*?border-radius: 999px;[\s\S]*?background: transparent;/,
+  );
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.navItemActive \{[\s\S]*?background: var\(--color-bg-selected\);[\s\S]*?color: var\(--ant-color-primary, #1677ff\);/,
+  );
+  assert.match(
+    leftNavSidebarStylesSource,
+    /:global\(\[data-theme='dark'\]\) \.navItemActive \{[\s\S]*?color-mix\(in srgb, var\(--ant-color-primary, var\(--color-primary\)\) 18%, transparent\);/,
+  );
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.sidebarCollapsed \.navItem \{[\s\S]*?width: 36px;/,
+  );
+  assert.match(leftNavSidebarStylesSource, /\.groupToggleIconFlipped \{\s*transform: rotate\(180deg\);\s*\}/);
+
+  // Scheme A wordmark uses theme tokens; the old bitmap icon class is gone.
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.brandIcon\b/);
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.brandTitle\b/);
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.brandWordmark \{[\s\S]*?font-family: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, monospace;[\s\S]*?font-size: 13px;[\s\S]*?font-weight: 700;[\s\S]*?letter-spacing: 0\.08em;/,
+  );
+  // The brand row shares the nav-item columns: mark centre on x=28px
+  // (14px header padding + 5px + 18px/2) and label left on x=46px.
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.brandWordmark \{[\s\S]*?gap: 9px;[\s\S]*?padding-left: 5px;/,
+  );
+  assert.doesNotMatch(leftNavSidebarStylesSource, /\.brandSpark\b|\.brandWordmarkDim\b/);
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.brandMark \{[\s\S]*?display: block;[\s\S]*?width: 18px;[\s\S]*?height: 18px;[\s\S]*?flex: 0 0 auto;[\s\S]*?object-fit: contain;[\s\S]*?transform: translateY\(-0\.5px\);/,
+  );
+  assert.ok(existsSync(new URL('../../../../assets/ai-mark.png', import.meta.url)));
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.header \{[\s\S]*?justify-content: space-between;[\s\S]*?padding: 12px 10px 10px 14px;/,
+  );
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.navCollapse \{[\s\S]*?width: 28px;[\s\S]*?height: 28px;[\s\S]*?border-radius: 7px;[\s\S]*?color: var\(--color-text-tertiary\);/,
+  );
+  assert.match(leftNavSidebarStylesSource, /\.navCollapse \{[\s\S]*?margin-left: auto;/);
+  assert.doesNotMatch(leftNavSidebarSource, /settings\.tabVisibility\.bottomEntries/);
+
+  // Bottom toggle reuses the .navItem row so expanded labels align with the
+  // entries below; its arrow flips downward while expanded.
+  assert.match(
+    leftNavSidebarStylesSource,
+    /\.groupToggle \{\s*color: var\(--color-text-tertiary\);\s*\}/,
+  );
+  // Expanded header: wordmark first, then the right-aligned PanelLeft toggle.
+  assert.match(
+    leftNavSidebarSource,
+    /styles\.brandWordmark[\s\S]*?<Tooltip title=\{t\('settings\.nav\.collapse'\)\}[\s\S]*?<PanelLeft size=\{16\} strokeWidth=\{1\.6\} \/>/,
+  );
+});
+
+test('Module Visibility exposes navigation layout and left sidebar label settings', () => {
+  assert.match(
+    generalSettingsSource,
+    /navLayout,\s*\n\s*setNavLayout,\s*\n\s*leftNavCollapsed,\s*\n\s*setLeftNavCollapsed,/,
+  );
+  assert.match(generalSettingsSource, /<Segmented[\s\S]*?value=\{navLayout\}/);
+  assert.match(generalSettingsSource, /setNavLayout\(value === 'left' \? 'left' : 'top'\)/);
+  assert.match(generalSettingsSource, /value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}/);
+  assert.match(generalSettingsSource, /setLeftNavCollapsed\(value === 'collapsed'\)/);
+  assert.match(
+    generalSettingsSource,
+    /\{navLayout === 'left'\s*\n\s*\? t\('settings\.tabVisibility\.hintLeft'\)\s*\n\s*: t\('settings\.tabVisibility\.hint'\)\}/,
+  );
+  assert.match(generalSettingsSource, /settings\.tabVisibility\.mainNav/);
+  assert.match(generalSettingsSource, /settings\.tabVisibility\.bottomEntries/);
+  assert.match(generalSettingsSource, /settings\.tabVisibility\.collapsedEmptyLeft/);
+  assert.match(generalSettingsSource, /settings\.tabVisibility\.collapsedHintLeft/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayout'\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutTop'\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutLeft'\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavDisplay'\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavExpanded'\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavCollapsed'\)/);
+  assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutHint'\)/);
+  assert.match(generalSettingsStylesSource, /\.navLayoutConfig \{/);
+
+  // Existing top-layout copy stays available in both locales, and every new
+  // key exists symmetrically in Chinese and English.
+  const tabVisibilityKeys = [
+    'hint',
+    'hintLeft',
+    'codingTabs',
+    'mainNav',
+    'otherModules',
+    'bottomEntries',
+    'collapsedModules',
+    'collapsedEmpty',
+    'collapsedEmptyLeft',
+    'collapsedHint',
+    'collapsedHintLeft',
+    'navLayout',
+    'navLayoutTop',
+    'navLayoutLeft',
+    'leftNavDisplay',
+    'leftNavExpanded',
+    'leftNavCollapsed',
+    'navLayoutHint',
+  ];
+  for (const key of tabVisibilityKeys) {
+    assert.equal(
+      typeof zhLocale.settings.tabVisibility[key],
+      'string',
+      `zh-CN settings.tabVisibility.${key}`,
+    );
+    assert.equal(
+      typeof enLocale.settings.tabVisibility[key],
+      'string',
+      `en-US settings.tabVisibility.${key}`,
+    );
+  }
+  for (const key of ['ariaLabel', 'expand', 'collapse', 'expandGroup', 'collapseGroup']) {
+    assert.equal(typeof zhLocale.settings.leftNav[key], 'string', `zh-CN settings.leftNav.${key}`);
+    assert.equal(typeof enLocale.settings.leftNav[key], 'string', `en-US settings.leftNav.${key}`);
+  }
+  assert.equal(zhLocale.settings.leftNav.expand, '展开');
+  assert.equal(zhLocale.settings.leftNav.collapse, '收起');
+  assert.equal(enLocale.settings.leftNav.expand, 'Expand');
+  assert.equal(enLocale.settings.leftNav.collapse, 'Collapse');
+  assert.equal(zhLocale.settings.leftNav.more, undefined);
+  assert.equal(enLocale.settings.leftNav.more, undefined);
+  assert.doesNotMatch(zhLocale.settings.tabVisibility.collapsedHintLeft, /更多/);
+  assert.match(zhLocale.settings.tabVisibility.collapsedHintLeft, /点击展开图标一键展开/);
+  assert.match(enLocale.settings.tabVisibility.collapsedHintLeft, /arrow button/);
+  assert.equal(zhLocale.settings.nav.collapse, '收起导航');
+  assert.equal(enLocale.settings.nav.expand, 'Expand navigation');
 });

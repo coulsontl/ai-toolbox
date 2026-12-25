@@ -562,6 +562,16 @@ pub struct AppSettings {
     pub right_toolbar_order: Vec<String>,
     /// Sidebar hidden state by page
     pub sidebar_hidden_by_page: HashMap<String, bool>,
+    /// Primary navigation layout: `"top"` (tab bar, default) or `"left"`
+    /// (left navigation rail). The adapter whitelists these two values and
+    /// falls back to `"top"` for anything else.
+    #[serde(default = "default_nav_layout")]
+    pub nav_layout: String,
+    /// Whether the left navigation rail is collapsed to icons only
+    /// (default: false, i.e. labels shown). Only meaningful when
+    /// `nav_layout == "left"`.
+    #[serde(default)]
+    pub left_nav_collapsed: bool,
     /// Allow clearing OMO/OMOS applied runtime config from OpenCode page (default: false)
     pub opencode_allow_clear_applied_oh_my_config: bool,
     /// Write OMO config to the legacy flat file (~/.config/opencode/oh-my-openagent.jsonc)
@@ -717,6 +727,8 @@ impl Default for AppSettings {
             collapsed_toolbar_tabs: Vec::new(),
             right_toolbar_order: Vec::new(),
             sidebar_hidden_by_page: default_sidebar_hidden_by_page(),
+            nav_layout: default_nav_layout(),
+            left_nav_collapsed: false,
             opencode_allow_clear_applied_oh_my_config: false,
             opencode_use_legacy_oh_my_config: false,
             opencode_omo_upgrade_confirmed: false,
@@ -746,6 +758,14 @@ impl Default for AppSettings {
 /// Serde default for boolean flags that default to enabled.
 fn default_true() -> bool {
     true
+}
+
+/// Default navigation layout: keep the top tab bar until the user opts into
+/// the left navigation rail. Allowed values are `"top"` and `"left"`.
+pub const DEFAULT_NAV_LAYOUT: &str = "top";
+
+pub fn default_nav_layout() -> String {
+    DEFAULT_NAV_LAYOUT.to_string()
 }
 
 /// Default for `antigravity_process_restart_mode`: only report running

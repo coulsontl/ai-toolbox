@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Typography, Button, Select, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
+import { App, Typography, Button, Select, Segmented, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
 import {
   BookOpen,
   Bot as AgentIcon,
@@ -380,6 +380,10 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
     setUpdateGithubMirror,
     visibleTabs,
     setVisibleTabs,
+    navLayout,
+    setNavLayout,
+    leftNavCollapsed,
+    setLeftNavCollapsed,
     collapsedToolbarTabs,
     setCollapsedToolbarTabs,
     setToolbarTabVisibility,
@@ -1630,12 +1634,57 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
       }
     >
       <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 12 }}>
-        {t('settings.tabVisibility.hint')}
+        {navLayout === 'left'
+          ? t('settings.tabVisibility.hintLeft')
+          : t('settings.tabVisibility.hint')}
       </Text>
+      <div className={styles.navLayoutConfig}>
+        <div className={styles.navLayoutRow}>
+          <Text type="secondary" className={styles.navLayoutLabel}>
+            {t('settings.tabVisibility.navLayout')}
+          </Text>
+          <Segmented
+            value={navLayout}
+            options={[
+              { value: 'top', label: t('settings.tabVisibility.navLayoutTop') },
+              { value: 'left', label: t('settings.tabVisibility.navLayoutLeft') },
+            ]}
+            onChange={(value) => {
+              void setNavLayout(value === 'left' ? 'left' : 'top').catch((error) => {
+                console.error('Failed to update navigation layout:', error);
+              });
+            }}
+          />
+        </div>
+        {navLayout === 'left' ? (
+          <div className={styles.navLayoutRow}>
+            <Text type="secondary" className={styles.navLayoutLabel}>
+              {t('settings.tabVisibility.leftNavDisplay')}
+            </Text>
+            <Segmented
+              value={leftNavCollapsed ? 'collapsed' : 'expanded'}
+              options={[
+                { value: 'expanded', label: t('settings.tabVisibility.leftNavExpanded') },
+                { value: 'collapsed', label: t('settings.tabVisibility.leftNavCollapsed') },
+              ]}
+              onChange={(value) => {
+                void setLeftNavCollapsed(value === 'collapsed').catch((error) => {
+                  console.error('Failed to update left sidebar collapsed state:', error);
+                });
+              }}
+            />
+          </div>
+        ) : null}
+        <Text type="secondary" className={styles.navLayoutHint}>
+          {t('settings.tabVisibility.navLayoutHint')}
+        </Text>
+      </div>
       <div className={styles.tabVisibilityRows}>
         <div className={styles.tabVisibilityRow}>
           <Text type="secondary" className={styles.tabVisibilityRowLabel}>
-            {t('settings.tabVisibility.codingTabs')}
+            {navLayout === 'left'
+              ? t('settings.tabVisibility.mainNav')
+              : t('settings.tabVisibility.codingTabs')}
           </Text>
           <DndContext
             sensors={sensors}
@@ -1681,7 +1730,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
         </div>
         <div className={styles.tabVisibilityRow}>
           <Text type="secondary" className={styles.tabVisibilityRowLabel}>
-            {t('settings.tabVisibility.otherModules')}
+            {navLayout === 'left'
+              ? t('settings.tabVisibility.bottomEntries')
+              : t('settings.tabVisibility.otherModules')}
           </Text>
           <DndContext
             sensors={sensors}
@@ -1713,7 +1764,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           <div className={styles.tabVisibilityCollapsedContent}>
             {supportedVisibleRightTabs.length === 0 ? (
               <Text type="secondary" style={{ fontSize: 12 }}>
-                {t('settings.tabVisibility.collapsedEmpty')}
+                {navLayout === 'left'
+                  ? t('settings.tabVisibility.collapsedEmptyLeft')
+                  : t('settings.tabVisibility.collapsedEmpty')}
               </Text>
             ) : (
               <div className={styles.otherTabList}>
@@ -1731,7 +1784,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
               </div>
             )}
             <Text type="secondary" className={styles.tabVisibilityCollapsedHint}>
-              {t('settings.tabVisibility.collapsedHint')}
+              {navLayout === 'left'
+                ? t('settings.tabVisibility.collapsedHintLeft')
+                : t('settings.tabVisibility.collapsedHint')}
             </Text>
           </div>
         </div>

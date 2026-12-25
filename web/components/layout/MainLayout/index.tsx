@@ -4,7 +4,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { RobotOutlined, SettingOutlined } from '@ant-design/icons';
-import { BarChart3, ChevronsLeft, Clock, FileText, Route, UserCog, Users } from 'lucide-react';
+import { BarChart3, Blocks, ChevronsLeft, Clock, FileText, Globe, Image, Network, Route, Server, Sparkles, Terminal, UserCog, Users } from 'lucide-react';
 import { platform } from '@tauri-apps/plugin-os';
 import { takePendingTrayNavigation } from '@/services';
 import {
@@ -50,6 +50,7 @@ import KeepAliveOutlet from '@/components/layout/KeepAliveOutlet';
 import { PAGE_ROUTES } from '@/app/routeConfig';
 import { getRouteChrome, matchRouteEntry, resolveEmptyCodingTabsFallbackPath, resolveInitialTabPath, shouldShowRouteAppHeader } from '@/app/routeMatching';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
+import LeftNavSidebar, { type LeftNavSidebarItem } from './LeftNavSidebar';
 import styles from './styles.module.less';
 
 import OpencodeIcon from '@/assets/opencode.svg';
@@ -59,7 +60,7 @@ import PiIcon from '@/assets/pi.svg';
 import OmpIcon from '@/assets/omp.svg';
 import OmoNativeIcon from '@/assets/omo-native.svg';
 import WorkbuddyIcon from '@/assets/agent-icons/workbuddy.png';
-import { Gemini, Grok, HermesAgent, Kimi, OpenClaw as OpenClawIcon, DeepSeek, Zhipu } from '@lobehub/icons';
+import { Gemini, Grok, HermesAgent, Kimi, MCP, OpenClaw as OpenClawIcon, DeepSeek, Zhipu } from '@lobehub/icons';
 
 const TAB_ICONS: Record<string, string> = {
   opencode: OpencodeIcon,
@@ -102,6 +103,7 @@ const MainLayout: React.FC = () => {
   const location = useLocation();
   const { setCurrentModule, setCurrentSubTab, currentSubTab } = useAppStore();
   const { visibleTabs, collapsedToolbarTabs, rightToolbarOrder } = useSettingsStore();
+  const { navLayout, leftNavCollapsed, setLeftNavCollapsed } = useSettingsStore();
   const { capabilities } = useRuntimeStore();
   const { resolvedTheme } = useThemeStore();
   const { config, status, loadError } = useWSLSync();
@@ -204,7 +206,10 @@ const MainLayout: React.FC = () => {
   );
   const routeChrome = React.useMemo(() => getRouteChrome(currentRoute), [currentRoute]);
   const showAppHeader = shouldShowRouteAppHeader(routeChrome);
-  const contentTopOffset = showAppHeader ? CONTENT_TOP_OFFSET : DRAG_BAR_HEIGHT;
+  // Left navigation mode replaces the fixed top bar with the sidebar; secondary
+  // routes without an app header keep neither chrome.
+  const useLeftNav = navLayout === 'left' && showAppHeader;
+  const contentTopOffset = useLeftNav ? DRAG_BAR_HEIGHT : showAppHeader ? CONTENT_TOP_OFFSET : DRAG_BAR_HEIGHT;
   const isGatewayVisible = visibleTabs.includes('gateway');
   const isPluginsVisible = visibleTabs.includes('plugins');
   const isImageVisible = visibleTabs.includes('image');
@@ -621,9 +626,215 @@ const MainLayout: React.FC = () => {
     }
   };
 
+  // Shared tab icon renderer: the top Tabs strip and the left navigation
+  // sidebar must render the exact same icons for every coding/plugin/gateway tab.
+  const renderSubTabIcon = (tab: SubTab): React.ReactNode => {
+    if (tab.key === 'openclaw') {
+      return resolvedTheme === 'dark' ? (
+        <OpenClawIcon size={16} className={styles.tabIconColor} />
+      ) : (
+        <OpenClawIcon.Color size={16} className={styles.tabIconColor} />
+      );
+    }
+    if (tab.key === 'grok') {
+      return <Grok size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'kimi') {
+      return <Kimi size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'geminicli') {
+      return <Gemini.Color size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'hermes') {
+      return <HermesAgent size={16} className={styles.tabIconFixed} />;
+    }
+    if (tab.key === 'dsh') {
+      return <DeepSeek.Color size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'zcode') {
+      return <Zhipu.Color size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'pluginAccounts') {
+      return <Users size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'pluginRoutes') {
+      return <Route size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'pluginPersonas') {
+      return <UserCog size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'pluginTasks') {
+      return <Clock size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'gatewayStatistics') {
+      return <BarChart3 size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key === 'gatewayRequests') {
+      return <FileText size={16} className={styles.tabIconColor} />;
+    }
+    if (tab.key.startsWith('page:')) {
+      return tab.icon ?? null;
+    }
+    if (tab.key.startsWith('agent:')) {
+      return tab.icon ?? <RobotOutlined className={styles.tabIconColor} />;
+    }
+    if (tab.key.startsWith('tab:')) {
+      return tab.icon ?? null;
+    }
+    if (TAB_ICONS[tab.key]) {
+      return <img src={TAB_ICONS[tab.key]} className={styles.tabIcon} alt="" />;
+    }
+    return null;
+  };
+
+  const handleToggleLeftNavCollapsed = () => {
+    void setLeftNavCollapsed(!leftNavCollapsed).catch((error) => {
+      console.error('Failed to toggle left navigation sidebar:', error);
+    });
+  };
+
+  // Left sidebar main entries follow the exact visible tab order at full width.
+  const leftNavMainItems: LeftNavSidebarItem[] = showCodingTabs
+    ? subTabs.map((tab) => ({
+        key: tab.key,
+        label: tab.label ?? t(tab.labelKey),
+        icon: renderSubTabIcon(tab),
+        active: !isNonTabPage && tab.key === currentTabKey,
+        onClick: () => handleTabClick(tab.key),
+      }))
+    : [];
+
+  // Bottom sidebar entries reuse the top toolbar's visibility, status color
+  // rules and saved drag order, rendered as vertical sidebar rows instead.
+  const leftNavBottomItemByKey = new Map<string, LeftNavSidebarItem>();
+  if (visibleTabs.includes('ssh') && sshConfig && sshStatus) {
+    const sshSyncStatus =
+      sshStatus.lastSyncStatus === 'success'
+        ? 'success'
+        : sshStatus.lastSyncStatus === 'error'
+          ? 'error'
+          : 'idle';
+    leftNavBottomItemByKey.set('ssh', {
+      key: 'ssh',
+      label: 'SSH',
+      icon: <Terminal size={16} />,
+      tooltip: t('settings.ssh.indicator.tooltip'),
+      statusColor: !sshConfig.enabled
+        ? 'gray'
+        : sshSyncStatus === 'error'
+          ? 'red'
+          : sshSyncStatus === 'idle'
+            ? 'orange'
+            : 'green',
+      onClick: () => window.dispatchEvent(new CustomEvent('open-ssh-settings')),
+    });
+  }
+  if (visibleTabs.includes('wsl') && isWindows && capabilities.supportsWsl) {
+    const wslSyncStatus =
+      loadError || status?.lastSyncStatus === 'error'
+        ? 'error'
+        : status?.lastSyncStatus === 'success'
+          ? 'success'
+          : 'idle';
+    leftNavBottomItemByKey.set('wsl', {
+      key: 'wsl',
+      label: 'WSL',
+      icon: <Server size={16} />,
+      tooltip: t('settings.wsl.indicator.tooltip'),
+      statusColor: !(config?.enabled ?? false)
+        ? 'gray'
+        : wslSyncStatus === 'error'
+          ? 'red'
+          : 'green',
+      onClick: () => window.dispatchEvent(new CustomEvent('open-wsl-settings')),
+    });
+  }
+  if (isSkillsVisible) {
+    leftNavBottomItemByKey.set('skills', {
+      key: 'skills',
+      label: 'Skills',
+      icon: <Sparkles size={16} />,
+      active: isSkillsPage,
+      onClick: () => navigate('/skills'),
+    });
+  }
+  if (isMcpVisible) {
+    leftNavBottomItemByKey.set('mcp', {
+      key: 'mcp',
+      label: 'MCP',
+      icon: <MCP size={16} />,
+      active: isMcpPage,
+      onClick: () => navigate('/mcp'),
+    });
+  }
+  if (isMiniBrowserVisible) {
+    leftNavBottomItemByKey.set('miniBrowser', {
+      key: 'miniBrowser',
+      label: t('miniBrowser.button'),
+      icon: <Globe size={16} />,
+      active: isMiniBrowserPage,
+      onClick: () => navigate('/mini-browser'),
+    });
+  }
+  if (isGatewayVisible) {
+    leftNavBottomItemByKey.set('gateway', {
+      key: 'gateway',
+      label: t('gateway.navLabel'),
+      icon: <Network size={16} />,
+      active: isGatewayPage && !isGatewayPathInTopTabs,
+      onClick: () => {
+        if (isGatewayPage && !isGatewayPathInTopTabs) {
+          return;
+        }
+        navigate(getLastGatewayPath());
+      },
+    });
+  }
+  if (isPluginsVisible) {
+    leftNavBottomItemByKey.set('plugins', {
+      key: 'plugins',
+      label: t('plugins.navLabel'),
+      icon: <Blocks size={16} />,
+      active: isPluginsPage && !isPluginsPathInTopTabs,
+      onClick: () => {
+        if (isPluginsPage && !isPluginsPathInTopTabs) {
+          return;
+        }
+        navigate(getLastPluginsPath());
+      },
+    });
+  }
+  if (isImageVisible) {
+    leftNavBottomItemByKey.set('image', {
+      key: 'image',
+      label: t('image.navLabel'),
+      icon: <Image size={16} />,
+      active: isImagePage,
+      onClick: () => navigate('/images'),
+    });
+  }
+
+  const leftNavBottomItems: LeftNavSidebarItem[] = [];
+  for (const key of resolveRightToolbarOrder(isWindows, rightToolbarOrder)) {
+    const item = leftNavBottomItemByKey.get(key);
+    if (item) {
+      leftNavBottomItems.push(item);
+    }
+  }
+  const { collapsed: collapsedLeftNavItems, pinned: pinnedLeftNavItems } =
+    partitionRightToolbarItems(leftNavBottomItems, collapsedToolbarTabs);
+
+  const leftNavSettingsItem: LeftNavSidebarItem = {
+    key: 'settings',
+    label: t('modules.settings'),
+    icon: <SettingOutlined style={{ fontSize: 16 }} />,
+    active: isSettingsPage,
+    onClick: () => navigate('/settings'),
+  };
+
   return (
     <div
-      className={styles.layout}
+      className={`${styles.layout} ${useLeftNav ? styles.layoutLeftNav : ''}`}
       style={{ ['--content-top-offset' as any]: `${contentTopOffset}px` }}
     >
       {/* 全局拖拽区域（顶部 28px on macOS），避免上边框无法拖动 */}
@@ -642,7 +853,19 @@ const MainLayout: React.FC = () => {
         </div>
       )}
 
-      {showAppHeader ? (
+      {useLeftNav ? (
+        <LeftNavSidebar
+          collapsed={leftNavCollapsed}
+          onToggleCollapsed={handleToggleLeftNavCollapsed}
+          dragBarHeight={DRAG_BAR_HEIGHT}
+          mainItems={leftNavMainItems}
+          pinnedItems={pinnedLeftNavItems}
+          collapsedItems={collapsedLeftNavItems}
+          collapsedGroupExpanded={collapsedToolbarExpanded}
+          onToggleCollapsedGroup={() => setCollapsedToolbarExpanded((expanded) => !expanded)}
+          settingsItem={leftNavSettingsItem}
+        />
+      ) : showAppHeader ? (
         <header
           className={styles.header}
           data-tauri-drag-region
@@ -664,45 +887,7 @@ const MainLayout: React.FC = () => {
                       key: tab.key,
                       label: (
                         <span className={styles.tabLabel}>
-                          {tab.key === 'openclaw' ? (
-                            resolvedTheme === 'dark' ? (
-                              <OpenClawIcon size={16} className={styles.tabIconColor} />
-                            ) : (
-                              <OpenClawIcon.Color size={16} className={styles.tabIconColor} />
-                            )
-                          ) : tab.key === 'grok' ? (
-                            <Grok size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'kimi' ? (
-                            <Kimi size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'geminicli' ? (
-                            <Gemini.Color size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'hermes' ? (
-                            <HermesAgent size={16} className={styles.tabIconFixed} />
-                          ) : tab.key === 'dsh' ? (
-                            <DeepSeek.Color size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'zcode' ? (
-                            <Zhipu.Color size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'pluginAccounts' ? (
-                            <Users size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'pluginRoutes' ? (
-                            <Route size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'pluginPersonas' ? (
-                            <UserCog size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'pluginTasks' ? (
-                            <Clock size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'gatewayStatistics' ? (
-                            <BarChart3 size={16} className={styles.tabIconColor} />
-                          ) : tab.key === 'gatewayRequests' ? (
-                            <FileText size={16} className={styles.tabIconColor} />
-                          ) : tab.key.startsWith('page:') ? (
-                            tab.icon ?? null
-                          ) : tab.key.startsWith('agent:') ? (
-                            tab.icon ?? <RobotOutlined className={styles.tabIconColor} />
-                          ) : tab.key.startsWith('tab:') ? (
-                            tab.icon ?? null
-                          ) : TAB_ICONS[tab.key] ? (
-                            <img src={TAB_ICONS[tab.key]} className={styles.tabIcon} alt="" />
-                          ) : null}
+                          {renderSubTabIcon(tab)}
                           <span>{tab.label ?? t(tab.labelKey)}</span>
                         </span>
                       ),
@@ -767,7 +952,10 @@ const MainLayout: React.FC = () => {
       ) : null}
 
       {/* Main content */}
-      <main ref={mainRef} className={styles.main}>
+      <main
+        ref={mainRef}
+        className={`${styles.main} ${useLeftNav ? styles.mainLeftNav : ''}`}
+      >
         <div className={[
           styles.contentArea,
           routeChrome.contentPadding === 'compact' ? styles.contentAreaCompact : '',
