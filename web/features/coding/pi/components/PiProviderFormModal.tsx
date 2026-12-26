@@ -17,6 +17,7 @@ import {
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { PiRuntimeProviderView } from '@/types/pi';
 import { PI_API_OPTIONS } from '../utils/piApiOptions';
 import { asRecord, getStringField } from '../utils/providerModels';
@@ -152,7 +153,7 @@ const PiProviderFormModal: React.FC<PiProviderFormModalProps> = ({
         ? t('pi.provider.editSupplierTitle', { name: provider.displayName })
         : t('pi.provider.addSupplierTitle')}
       open={open}
-      width={860}
+      width={STANDARD_FORM_MODAL_WIDTH}
       confirmLoading={saving}
       onCancel={onCancel}
       onOk={() => void handleSubmit()}

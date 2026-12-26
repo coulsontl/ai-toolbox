@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal, Button, Checkbox, message, Form, Input, Space, Tooltip, Switch, Radio } from 'antd';
 import { ClearOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import type { McpServer, McpTool, StdioConfig, HttpConfig } from '../../types';
 import * as mcpApi from '../../services/mcpApi';
@@ -294,7 +295,7 @@ export const McpSettingsModal: React.FC<McpSettingsModalProps> = ({
       open={isOpen}
       onCancel={onClose}
       footer={null}
-      width={700}
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       {supportsTray && (
         <div className={styles.section}>

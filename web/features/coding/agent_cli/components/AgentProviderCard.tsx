@@ -17,6 +17,7 @@ import AppliedTag from '@/components/common/AppliedTag';
 import ProxyTag from '@/components/common/ProxyTag';
 import ProviderNameLink from '@/components/common/ProviderNameLink';
 import { isPluginRoutedProvider } from '@/features/coding/shared/gateway';
+import { normalizeGatewayApiFormat } from '@/features/coding/shared/gateway/providerProtocol';
 import type { ProviderBatchSelection } from '@/features/coding/shared/providerList';
 import type { ProviderViewMode } from '@/features/coding/shared/providerList/useProviderListViewPrefs';
 import {
@@ -44,7 +45,12 @@ import type {
   AgentProviderMode,
 } from '@/services/pluginAgentsApi';
 import { resolveAgentCardStyle } from '../utils/agentCardStyle';
-import { agentProviderNeedsGatewayProxy } from '../utils/agentGatewayProxyNeed';
+import {
+  agentProviderNeedsGatewayProxy,
+  hasNonV1VersionPathSegment,
+  isGatewayRequiredProfile,
+  isRawFullUrlProvider,
+} from '../utils/agentGatewayProxyNeed';
 
 const { Text } = Typography;
 
@@ -222,17 +228,29 @@ const AgentProviderCard: React.FC<AgentProviderCardProps> = ({
     !showRuntimeApplied &&
     !needsGatewayProxy;
 
+  // Channels the direct projection cannot serve even with a matching format
+  // (Copilot, raw full URLs, non-`/v1` version paths on chat agents).
+  const channelRequiresGatewayAdaptation =
+    isGatewayRequiredProfile(provider.meta)
+    || isRawFullUrlProvider(provider.baseUrl, provider.meta)
+    || (
+      normalizeGatewayApiFormat(gatewayProtocol) === 'openai_chat'
+      && hasNonV1VersionPathSegment(provider.baseUrl)
+    );
+
   /**
    * The restore-direct hint splits by the reason the provider cannot run
-   * direct. The protocol sentence names the CLI; the gateway-only and plugin
-   * sentences name the structural block instead.
+   * direct. The protocol sentence names the CLI; the gateway-only, plugin and
+   * channel-adaptation sentences name the structural block instead.
    */
   const restoreDirectUnavailableTitle = providerMode === 'gateway_only'
     ? t('gateway.proxy.restoreDirectUnavailableHintGatewayOnly')
     : (Boolean(provider.pluginProviderId)
         || isPluginRoutedProvider({ meta: provider.meta, baseUrl: provider.baseUrl }))
       ? t('gateway.proxy.restoreDirectUnavailableHintPlugin')
-      : t('gateway.proxy.restoreDirectUnavailableHintProtocol', { cli: localizedToolName });
+      : channelRequiresGatewayAdaptation
+        ? t('gateway.proxy.restoreDirectUnavailableHintChannel')
+        : t('gateway.proxy.restoreDirectUnavailableHintProtocol', { cli: localizedToolName });
 
   const applyWithProxyDisabled = provider.isDisabled || !gatewayRunning || actionsBlocked;
   const applyWithProxyTooltip = provider.isDisabled

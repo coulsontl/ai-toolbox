@@ -3,6 +3,10 @@ import { Empty, Modal, Tabs, Typography } from 'antd';
 import type { TabsProps } from 'antd';
 import { useTranslation } from 'react-i18next';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
+import {
+  CONFIG_PREVIEW_MODAL_WIDTH,
+  CONFIG_PREVIEW_TABS_EDITOR_HEIGHT,
+} from '@/components/common/configPreviewLayout';
 import type { DshRuntimeConfig } from '@/types/dsh';
 
 const { Text } = Typography;
@@ -26,7 +30,6 @@ const DshConfigPreviewModal: FC<DshConfigPreviewModalProps> = ({
   const credentialsValue = data?.credentialsContent ?? null;
   const promptValue = data?.promptContent ?? null;
   const cordisPatchValue = data?.cordisPatchContent ?? null;
-  const editorHeight = 'calc(75vh - 190px)';
 
   // `configContent` is whatever layer is live: the profile patch since dsh
   // 0.1.7, legacy settings.yaml before that. Label it truthfully.
@@ -45,7 +48,7 @@ const DshConfigPreviewModal: FC<DshConfigPreviewModalProps> = ({
       label: configLabel,
       children: (
         <div style={{ padding: '4px 0' }}>
-          <PlainTextEditor value={configValue} readOnly language="yaml" height={editorHeight} />
+          <PlainTextEditor value={configValue} readOnly language="yaml" height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT} />
         </div>
       ),
     });
@@ -57,7 +60,7 @@ const DshConfigPreviewModal: FC<DshConfigPreviewModalProps> = ({
       label: t('dsh.preview.credentialsYamlTitle', { defaultValue: '.credentials.yaml' }),
       children: (
         <div style={{ padding: '4px 0' }}>
-          <PlainTextEditor value={credentialsValue} readOnly language="yaml" height={editorHeight} />
+          <PlainTextEditor value={credentialsValue} readOnly language="yaml" height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT} />
         </div>
       ),
     });
@@ -69,7 +72,7 @@ const DshConfigPreviewModal: FC<DshConfigPreviewModalProps> = ({
       label: t('dsh.preview.agentsMdTitle', { defaultValue: 'AGENTS.md' }),
       children: (
         <div style={{ padding: '4px 0' }}>
-          <PlainTextEditor value={promptValue} readOnly language="markdown" height={editorHeight} />
+          <PlainTextEditor value={promptValue} readOnly language="markdown" height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT} />
         </div>
       ),
     });
@@ -83,7 +86,7 @@ const DshConfigPreviewModal: FC<DshConfigPreviewModalProps> = ({
       label: t('dsh.preview.cordisPatchTitle', { defaultValue: 'cordis.patch.yml' }),
       children: (
         <div style={{ padding: '4px 0' }}>
-          <PlainTextEditor value={cordisPatchValue} readOnly language="yaml" height={editorHeight} />
+          <PlainTextEditor value={cordisPatchValue} readOnly language="yaml" height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT} />
         </div>
       ),
     });
@@ -104,7 +107,8 @@ const DshConfigPreviewModal: FC<DshConfigPreviewModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={1000}
+      centered
+      width={CONFIG_PREVIEW_MODAL_WIDTH}
     >
       {!hasAny ? (
         <Empty description={t('common.noData')} />

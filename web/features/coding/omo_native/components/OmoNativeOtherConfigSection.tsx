@@ -201,7 +201,7 @@ const OtherConfigEditor: React.FC<OtherConfigEditorProps> = ({
 
   return (
     <Form.Item
-      help={
+      extra={
         <span>
           <Text type="secondary">{hint}，</Text>
           <span style={{ color: 'var(--ant-color-primary)' }}>{autoSaveHint}</span>

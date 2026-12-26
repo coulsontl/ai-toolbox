@@ -14,6 +14,7 @@ import { InfoCircleOutlined } from '@ant-design/icons';
 import { FileCode2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type {
   KimiProvider,
   KimiProviderFormData,
@@ -431,7 +432,7 @@ const KimiProviderFormModal: React.FC<KimiProviderFormModalProps> = ({
       onCancel={onCancel}
       onOk={handleSubmit}
       confirmLoading={loading}
-      width={720}
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <Form

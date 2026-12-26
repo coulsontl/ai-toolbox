@@ -5,6 +5,10 @@ import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
 import TomlEditor from '@/components/common/TomlEditor';
+import {
+  CONFIG_PREVIEW_MODAL_WIDTH,
+  CONFIG_PREVIEW_TABS_EDITOR_HEIGHT,
+} from '@/components/common/configPreviewLayout';
 import type { AgentConfigPreview } from '@/services/pluginAgentsApi';
 
 const { Text } = Typography;
@@ -48,7 +52,6 @@ const AgentConfigPreviewModal: FC<AgentConfigPreviewModalProps> = ({
   loading = false,
 }) => {
   const { t } = useTranslation();
-  const editorHeight = 'calc(75vh - 190px)';
 
   const renderFile = (file: AgentConfigPreview) => {
     if (!file.exists) {
@@ -66,7 +69,7 @@ const AgentConfigPreviewModal: FC<AgentConfigPreviewModalProps> = ({
         <TomlEditor
           value={file.content}
           readOnly
-          height={editorHeight}
+          height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
           resizable={false}
         />
       );
@@ -77,7 +80,7 @@ const AgentConfigPreviewModal: FC<AgentConfigPreviewModalProps> = ({
           value={file.content}
           readOnly
           language="yaml"
-          height={editorHeight}
+          height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
         />
       );
     }
@@ -86,7 +89,7 @@ const AgentConfigPreviewModal: FC<AgentConfigPreviewModalProps> = ({
         <PlainTextEditor
           value={file.content}
           readOnly
-          height={editorHeight}
+          height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
         />
       );
     }
@@ -95,7 +98,7 @@ const AgentConfigPreviewModal: FC<AgentConfigPreviewModalProps> = ({
         value={file.content}
         readOnly
         mode="text"
-        height={editorHeight}
+        height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
         resizable={false}
         showMainMenuBar={false}
         showStatusBar={false}
@@ -122,7 +125,8 @@ const AgentConfigPreviewModal: FC<AgentConfigPreviewModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={1000}
+      centered
+      width={CONFIG_PREVIEW_MODAL_WIDTH}
       destroyOnHidden
     >
       {loading ? (

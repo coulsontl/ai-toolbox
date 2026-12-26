@@ -108,17 +108,24 @@ export function useAgentProviderActions({
       : undefined;
     // With `models.management = "full"` the dialog does not own the model list:
     // preserve what the card section stored instead of sending a stale copy.
+    // A brand-new provider has no stored row yet, so it takes the preset models
+    // the dialog staged from the selected built-in channel.
     const ids = modelManagement ? [] : parseModelIds(values.modelIds);
+    const isCreate = !existing && !source;
     const input: AgentProviderInput = {
       name: values.name.trim(),
       baseUrl: values.baseUrl.trim(),
       apiKey: values.apiKey.trim(),
       apiFormat: values.apiFormat,
       defaultModel: modelManagement
-        ? latestProvider?.defaultModel ?? source?.defaultModel ?? ''
+        ? (isCreate
+            ? values.presetDefaultModel ?? ''
+            : latestProvider?.defaultModel ?? source?.defaultModel ?? '')
         : values.defaultModel ?? ids[0] ?? '',
       models: modelManagement
-        ? latestProvider?.models ?? source?.models ?? []
+        ? (isCreate
+            ? values.presetModels ?? []
+            : latestProvider?.models ?? source?.models ?? [])
         : ids.map<AgentModel>((id) => {
           // Reuse the stored metadata of an id the provider already had; a
           // newly typed id gets the same defaults the backend would apply.

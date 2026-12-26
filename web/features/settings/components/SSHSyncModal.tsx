@@ -9,6 +9,7 @@ import { Modal, Switch, Select, Button, List, Space, Typography, Spin, Tag, Moda
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, ApiOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useSSHSync } from '@/features/settings/hooks/useSSHSync';
 import { useSyncScopeFilter } from '@/features/settings/hooks/useSyncScopeFilter';
 import {
@@ -737,7 +738,7 @@ export const SSHSyncModal: React.FC<SSHSyncModalProps> = ({ open, onClose }) => 
         title={t('settings.ssh.title')}
         open={open}
         onCancel={onClose}
-        width={700}
+        width={STANDARD_FORM_MODAL_WIDTH}
         footer={null}
       >
         <Spin spinning={loading}>

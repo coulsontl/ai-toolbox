@@ -4,6 +4,10 @@ import type { TabsProps } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import TomlEditor from '@/components/common/TomlEditor';
+import {
+  CONFIG_PREVIEW_MODAL_WIDTH,
+  CONFIG_PREVIEW_TABS_EDITOR_HEIGHT,
+} from '@/components/common/configPreviewLayout';
 import type { GrokSettings } from '@/types/grok';
 
 const { Text } = Typography;
@@ -25,7 +29,6 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
 
   const authValue = data?.auth ?? null;
   const configValue = data?.config ?? null;
-  const editorHeight = 'calc(75vh - 190px)';
 
   const items: TabsProps['items'] = [];
 
@@ -38,7 +41,7 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
           <TomlEditor
             value={configValue ?? ''}
             readOnly
-            height={editorHeight}
+            height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
             resizable={false}
           />
         </div>
@@ -56,7 +59,7 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
             value={authValue}
             readOnly
             mode="text"
-            height={editorHeight}
+            height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
             resizable={false}
             showMainMenuBar={false}
             showStatusBar={false}
@@ -81,7 +84,8 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={1000}
+      centered
+      width={CONFIG_PREVIEW_MODAL_WIDTH}
     >
       {!hasAny ? (
         <Empty description={t('common.noData')} />

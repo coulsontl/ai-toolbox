@@ -2932,7 +2932,7 @@ const OpenCodePage: React.FC = () => {
                     children: (
                       <div>
                         <Form.Item
-                          help={
+                          extra={
                             <span>
                               <Text type="secondary">{t('opencode.otherConfig.hint')}，</Text>
                               <span style={{ color: '#1677ff' }}>

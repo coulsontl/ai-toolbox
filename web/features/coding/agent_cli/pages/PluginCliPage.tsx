@@ -519,6 +519,8 @@ const PluginCliPageBody: React.FC<PluginCliPageBodyProps> = ({ agentId }) => {
         isCopy={providerActions.providerModal?.isCopy === true}
         modelManagement={modelManagement}
         providerMode={providerMode}
+        gatewayProtocol={agent.gateway.protocol}
+        localizedToolName={localizedName}
         onCancel={providerActions.closeProviderModal}
         onSubmit={providerActions.handleSubmitProvider}
       />

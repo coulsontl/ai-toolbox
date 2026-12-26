@@ -250,11 +250,87 @@ fn api_format_matches_gateway_protocol(api_format: &str, protocol: &str) -> bool
     store::normalize_api_format(api_format).is_ok_and(|format| format == expected)
 }
 
+/// `meta.gatewayProfile.profileId` or `meta.providerType` names GitHub
+/// Copilot, whose token exchange and fingerprint headers only exist inside the
+/// gateway runtime.
+fn meta_declares_github_copilot(meta: &Value) -> bool {
+    let profile_id = meta
+        .get("gatewayProfile")
+        .or_else(|| meta.get("gateway_profile"))
+        .and_then(|reference| {
+            reference
+                .get("profileId")
+                .or_else(|| reference.get("profile_id"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let provider_type = meta
+        .get("providerType")
+        .or_else(|| meta.get("provider_type"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    [profile_id, provider_type]
+        .into_iter()
+        .flatten()
+        .any(|value| value.eq_ignore_ascii_case("github_copilot"))
+}
+
+/// `meta.isFullUrl` / `meta.is_full_url` opts into RawURL forwarding, which the
+/// direct projection cannot express.
+fn meta_declares_full_url(meta: &Value) -> bool {
+    ["isFullUrl", "is_full_url"]
+        .iter()
+        .any(|key| meta.get(*key).is_some_and(json_flag_truthy))
+}
+
+/// Same truthy coercion as the frontend `isGatewayConfigFlagEnabled`.
+fn json_flag_truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
+/// The final URL path segment is a version token (`v` + ASCII digits) other
+/// than `v1`.
+///
+/// The agent direct projection only strips `/v1`; any other suffix such as
+/// `/api/v3` would become `/api/v3/v1/chat/completions` once the client
+/// appends its protocol path. `v2ray` and a bare host (`http://v2`) are not
+/// version tokens.
+fn base_url_has_non_v1_version_segment(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let path = url.path().trim_end_matches('/');
+    let last_segment = path.rsplit('/').next().unwrap_or_default();
+    let Some(first) = last_segment.chars().next() else {
+        return false;
+    };
+    if !matches!(first, 'v' | 'V') {
+        return false;
+    }
+    let digits = &last_segment[1..];
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && !last_segment.eq_ignore_ascii_case("v1")
+}
+
 /// Whether applying `provider` must go through the local gateway instead of a
 /// direct `projectDirect()` write.
 ///
 /// - `gateway_only` packages only ever use the gateway.
 /// - Plugin-backed providers only exist inside the gateway bridge.
+/// - GitHub Copilot providers depend on gateway-only token exchange / headers.
+/// - RawURL (`##`) and `isFullUrl` providers require full-URL forwarding.
+/// - With a `chat` gateway protocol, a non-`v1` trailing version segment would
+///   be duplicated by the client's `/v1/...` append against a direct
+///   projection; the gateway's version dedup must handle it.
 /// - A direct projection cannot translate protocols, so the provider's API
 ///   format must equal the protocol the package writes.
 pub(crate) fn agent_provider_needs_gateway(
@@ -265,7 +341,8 @@ pub(crate) fn agent_provider_needs_gateway(
     if agent.providers.mode == "gateway_only" {
         return true;
     }
-    let meta_has_plugin = provider.meta.as_ref().is_some_and(|meta| {
+    let meta = provider.meta.as_ref();
+    let meta_has_plugin = meta.is_some_and(|meta| {
         ["pluginProvider", "plugin_provider"].iter().any(|key| {
             meta.get(*key)
                 .is_some_and(|value| !value.is_null())
@@ -277,6 +354,16 @@ pub(crate) fn agent_provider_needs_gateway(
             .as_deref()
             .is_some_and(|id| !id.trim().is_empty())
         || base_url_targets_plugin_route(&provider.base_url, gateway_addrs)
+    {
+        return true;
+    }
+    if meta.is_some_and(|meta| meta_declares_github_copilot(meta) || meta_declares_full_url(meta))
+        || provider.base_url.trim().ends_with("##")
+    {
+        return true;
+    }
+    if agent.gateway.protocol == "chat"
+        && base_url_has_non_v1_version_segment(&provider.base_url)
     {
         return true;
     }
@@ -1856,6 +1943,97 @@ mod tests {
             &provider_record("https://api.example.com/v1", "openai_chat"),
             &addrs,
         ));
+    }
+
+    #[test]
+    fn provider_gateway_requirement_covers_copilot_raw_url_and_non_v1_version_segments() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let manager = crate::plugins::PluginManager::new(db, temp.path().join("app-data"));
+        let antigravity = find_agent(&manager, "antigravity_app").unwrap();
+        assert_eq!(antigravity.providers.mode, "single_active");
+        assert_eq!(antigravity.gateway.protocol, "chat");
+        let addrs: Vec<SocketAddr> = vec!["127.0.0.1:37123".parse().unwrap()];
+
+        // GitHub Copilot depends on gateway-only token exchange and headers,
+        // whether selected through a profile reference or a legacy provider type.
+        for meta in [
+            serde_json::json!({
+                "gatewayProfile": {
+                    "tool": "codex",
+                    "profileId": "github_copilot",
+                    "endpointId": "openai_chat"
+                }
+            }),
+            serde_json::json!({
+                "gateway_profile": {
+                    "tool": "codex",
+                    "profile_id": " GitHub_Copilot ",
+                    "endpoint_id": "openai_chat"
+                }
+            }),
+            serde_json::json!({ "providerType": "GitHub_Copilot" }),
+            serde_json::json!({ "provider_type": " github_copilot " }),
+        ] {
+            let record = AgentProviderRecord {
+                meta: Some(meta),
+                ..provider_record("https://api.githubcopilot.com", "openai_chat")
+            };
+            assert!(
+                agent_provider_needs_gateway(&antigravity, &record, &addrs),
+                "github_copilot must route through the gateway"
+            );
+        }
+
+        // Non-v1 version segments would be duplicated by the client's `/v1`
+        // append against a direct projection.
+        for base_url in [
+            "https://open.bigmodel.cn/api/coding/paas/v4",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "https://example.com/V2",
+        ] {
+            let record = provider_record(base_url, "openai_chat");
+            assert!(
+                agent_provider_needs_gateway(&antigravity, &record, &addrs),
+                "{base_url} must route through the gateway"
+            );
+        }
+
+        // `/v1` stays direct; `/v2ray` and a bare host are not version tokens.
+        for base_url in [
+            "https://api.example.com/v1",
+            "https://api.example.com/v1/",
+            "https://api.example.com/v2ray",
+            "http://v2",
+        ] {
+            let record = provider_record(base_url, "openai_chat");
+            assert!(
+                !agent_provider_needs_gateway(&antigravity, &record, &addrs),
+                "{base_url} must stay direct"
+            );
+        }
+
+        // Full-URL providers cannot be expressed by the direct projection.
+        for (base_url, meta) in [
+            ("https://example.com/v1/chat/completions##", None),
+            (
+                "https://example.com/v1/chat/completions",
+                Some(serde_json::json!({ "isFullUrl": true })),
+            ),
+            (
+                "https://example.com/v1/chat/completions",
+                Some(serde_json::json!({ "is_full_url": true })),
+            ),
+        ] {
+            let record = AgentProviderRecord {
+                meta,
+                ..provider_record(base_url, "openai_chat")
+            };
+            assert!(
+                agent_provider_needs_gateway(&antigravity, &record, &addrs),
+                "{base_url} must route through the gateway"
+            );
+        }
     }
 
     #[test]

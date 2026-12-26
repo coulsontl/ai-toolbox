@@ -406,6 +406,11 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
           primaryShadow: 'none',
           defaultShadow: isDark ? 'none' : '0 1px 1px rgba(0, 0, 0, 0.04)',
         },
+        Form: {
+          // Compact baseline shared by every antd Form (antd default is 24px).
+          // Feature modules must not re-declare `.ant-form-item` row spacing.
+          itemMarginBottom: 14,
+        },
         Input: {
           controlHeight: 28,
           controlHeightSM: 26,

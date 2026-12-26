@@ -44,12 +44,13 @@
 - `providerType` 来自 profile。
 - `apiFormat` 来自 endpoint，决定 `UpstreamProvider.target_protocol`。
 - `apiKeyField`、`reasoningField`、`defaultMaxTokens`、图片策略字段优先 endpoint，再 fallback profile。
-- profile 中的 `codexChatReasoning` 只在 `gatewayProfile.tool == "codex"` 时解析；Claude/Grok/Gemini 不从 profile 解析这个 Codex-only 字段，但后续 fallback inference 仍可由明确 effective `providerType/apiFormat` 触发。
-- `gatewayProfile.tool` 必须匹配当前 CLI；不匹配时忽略引用，继续使用 legacy meta。
+- profile 中的 `codexChatReasoning` 只在原生 CLI 路由且 `gatewayProfile.tool == "codex"` 时解析；Claude/Grok/Gemini 不从 profile 解析这个 Codex-only 字段，插件 Agent provider（`/agent/<id>/*`）即使声明 `tool: "codex"` 也不注入该字段（保持 `None`）；后续 fallback inference 仍可由明确 effective `providerType/apiFormat` 触发。
+- 原生 CLI 路由：`gatewayProfile.tool` 必须匹配当前 CLI（`gateway_profile_tool_for_cli`；Kimi 无 tool，不解析）；不匹配时忽略引用，继续使用 legacy meta。
+- 插件 Agent provider（`/agent/<id>/*`，记录位于 `cli_provider` 的 `agent:<id>` scope）：入站借用的 `GatewayCliKey` 只选择协议管线，`runtime/providers.rs::load_agent_candidate_providers()` 通过 `provider_meta_from_record_inner(..., allow_reference_tool=true)` 按记录声明的 `gatewayProfile.tool`（trim + 小写）解析，且该 tool 必须通过 `provider_profiles::is_supported_profile_tool()` 的 `SUPPORTED_PROFILE_TOOLS`（`claude` / `codex` / `grok` / `gemini`）白名单校验；空值、`kimi`、`unknown` 或未列入白名单的 `claude_desktop` 一律忽略引用并保留 legacy meta。解析复用上面的 `providerType/apiFormat/apiKeyField/reasoningField/defaultMaxTokens/图片策略` 字段规则，但不注入 `codexChatReasoning`；`UpstreamProvider.target_protocol` 仍由 `AgentProviderRecord.api_format` 决定。effective meta 与记录覆盖项还要与原生 CLI 同样透传：`metadata.api_key_field` 传给 `auth_strategy_for_target_protocol()`，Anthropic target 按 `anthropic_platform_uses_bearer_auth(&metadata)`（如 LongCat）切到 Bearer；`metadata.is_full_url` 传给 `normalize_provider_base_url(record.base_url, metadata.is_full_url)`；`metadata.model_rewrites` 进入 `model_mapping.rewrite_rules`。
 - profile/endpoint 缺失或解析失败时保留 legacy meta；如果最终 `providerType` 仍为空，fallback 到 provider record 的 `category`。
 - `profileId`、`tool`、`endpointId` 是 reference-only provider 的持久化稳定 ID。远端 catalog 激活前必须保留上一份有效 catalog 中已有的 profile、受支持 tool 和 endpoint ID；允许新增 ID 和修改非 ID 元数据，删除/rename 会拒绝激活并保留上一份有效 catalog。不兼容 cache 回退 bundled defaults；breaking rename 必须先提供 alias 或 migration。
 
-源码入口：`runtime/providers.rs::apply_gateway_profile_reference()`、`provider_profiles.rs::validate_gateway_provider_profile_compatibility()`。
+源码入口：`runtime/providers.rs::apply_gateway_profile_reference_with_mode()`（原生 CLI 走 `apply_gateway_profile_reference()`，Agent provider 走 `load_agent_candidate_providers()`）、`provider_profiles.rs::is_supported_profile_tool()` 与 `validate_gateway_provider_profile_compatibility()`。回归：`agent_provider_resolves_gateway_profile_reference_across_borrowed_cli_key`、`agent_provider_resolves_profile_endpoint_compat_fields`、`agent_provider_ignores_unsupported_gateway_profile_tool`、`agent_provider_longcat_anthropic_profile_uses_bearer_auth`、`agent_provider_applies_api_key_field_is_full_url_and_model_rewrites`、`supported_profile_tool_whitelist_matches_verified_catalog_tools`。
 
 ### 1.4 target protocol 推导
 
@@ -219,7 +220,7 @@ Gemini 的通用工具语义见架构文档 §8.5：同批结果归为一个 use
 - `imageCapableModels` 优先保留。
 - `textOnlyModels` -> 替换。
 - model catalog 里的 `supportsImage=false`、`vision=false`、`attachment=false`、`modalities.input` 不含 `image` 等会触发替换。
-- Agent provider（`/agent/<id>/...`，记录位于 `cli_provider` 的 `agent:<id>` scope）把模型能力放在 `models[]` 而不是 `settings_config.modelCatalog`。`runtime/providers.rs::load_agent_candidate_providers()` 只把显式 `supports_images == true` 的模型投影为 `settings_config.modelCatalog.models[].supportsImage = true` 后交给同一个 `provider_meta_from_record()`，进入 `image_capable_models`；默认 `false`（未知/旧记录）省略该字段，不强行加入 `text_only_models`，避免对未勾选视觉能力的模型静默剥离图片。回归 `agent_provider_models_reach_the_predictive_image_policy`。
+- Agent provider（`/agent/<id>/...`，记录位于 `cli_provider` 的 `agent:<id>` scope）把模型能力放在 `models[]` 而不是 `settings_config.modelCatalog`。`runtime/providers.rs::load_agent_candidate_providers()` 只把显式 `supports_images == true` 的模型投影为 `settings_config.modelCatalog.models[].supportsImage = true` 后交给 `provider_meta_from_record_inner(..., allow_reference_tool=true)`，进入 `image_capable_models`；默认 `false`（未知/旧记录）省略该字段，不强行加入 `text_only_models`，避免对未勾选视觉能力的模型静默剥离图片。同一路径还按记录声明的白名单 `gatewayProfile.tool` 解析内置渠道的 `providerType`/`reasoningField` 等 effective meta，且不注入 Codex-only `codex_chat_reasoning`（详见 §1.3）；`metadata.api_key_field`、`metadata.is_full_url`、`metadata.model_rewrites` 也按原生 CLI 口径进入 `auth_strategy`（含 `anthropic_platform_uses_bearer_auth`）、`is_full_url` 与 `model_mapping.rewrite_rules`。回归 `agent_provider_models_reach_the_predictive_image_policy`、`agent_provider_resolves_gateway_profile_reference_across_borrowed_cli_key`、`agent_provider_longcat_anthropic_profile_uses_bearer_auth`、`agent_provider_applies_api_key_field_is_full_url_and_model_rewrites`。
 - `allowTextOnlyModelHeuristic=true` 才启用模型名启发式；默认不猜。
 - 启发式 exact tails 包含 `glm-5.1`、`glm-5.2`（以及 `GLM-5.2[1M]` / `vendor/GLM-5.2` 归一化后的 tail）；不能用 `glm-5.2` 前缀，避免误伤多模态 `glm-5.2v`。
 

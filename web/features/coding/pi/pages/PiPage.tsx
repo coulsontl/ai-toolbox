@@ -2110,7 +2110,7 @@ const PiPage: React.FC = () => {
                   ),
                   children: (
                     <Form.Item
-                      help={
+                      extra={
                         <span>
                           <Text type="secondary">{t('pi.otherConfig.hint')}，</Text>
                           <span style={{ color: 'var(--ant-color-primary)' }}>

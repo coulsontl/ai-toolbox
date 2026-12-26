@@ -3,6 +3,7 @@ import { App, Form, Input, Modal, Select } from 'antd';
 import { Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
 import { saveOmoNativeProvider } from '@/services/omoNativeApi';
 import type { OmoNativeProvider } from '@/types/omoNative';
@@ -128,7 +129,7 @@ const OmoNativeProviderFormModal: React.FC<OmoNativeProviderFormModalProps> = ({
           : t('omoNative.providers.addSupplierTitle')
       }
       open={open}
-      width={720}
+      width={STANDARD_FORM_MODAL_WIDTH}
       confirmLoading={saving}
       okText={t('common.save')}
       cancelText={t('common.cancel')}

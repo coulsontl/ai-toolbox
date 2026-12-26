@@ -3,6 +3,7 @@ import { Modal, Form, Input, Select, Space, Button, message, Typography } from '
 import InlineNotice from '@/components/common/InlineNotice';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import ImeSafeInput from '@/components/common/ImeSafeInput';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   CloudDownloadOutlined,
   EyeInvisibleOutlined,
@@ -1132,7 +1133,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
       <Form.Item
         label={t('grok.provider.providerProfile')}
         required
-        help={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.providerProfileHelp')}</Text>}
+        extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.providerProfileHelp')}</Text>}
       >
         <div className={isOfficialMode ? undefined : styles.providerProfileRow}>
           <Form.Item
@@ -1206,7 +1207,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
             name="baseUrl"
             label={t('grok.provider.baseUrl')}
             rules={[{ required: true, message: t('common.error') }]}
-            help={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.baseUrlHelp')}</Text>}
+            extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('grok.provider.baseUrlHelp')}</Text>}
           >
             <ImeSafeInput
               placeholder="https://api.x.ai/v1"
@@ -1219,7 +1220,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
       {/* Model + effort: create prefills grok-4.5/high (editable); edit custom picks from card catalog. */}
       <Form.Item
         label={t('grok.provider.modelName')}
-        help={(
+        extra={(
           <Text type="secondary" style={{ fontSize: 12 }}>
             {isOfficialMode
               ? t('grok.provider.modelNameOfficialHint')
@@ -1509,7 +1510,7 @@ const GrokProviderFormModal: React.FC<GrokProviderFormModalProps> = ({
       onCancel={onCancel}
       onOk={handleSubmit}
       confirmLoading={loading}
-      width={800}
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >

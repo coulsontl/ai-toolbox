@@ -1,6 +1,7 @@
 import React from 'react';
 import { Form, Input, Modal, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { WorkbuddyFamilyProviderView } from '@/types/workbuddyFamily';
 
 const { Text } = Typography;
@@ -98,7 +99,7 @@ const ModelsJsonProviderFormModal: React.FC<Props> = ({
       // `loading` on okButtonProps also locks cancel; the caller keeps its own
       // spinner while saving.
       okButtonProps={{ disabled: saving }}
-      width={720}
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>

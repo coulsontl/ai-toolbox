@@ -51,18 +51,6 @@ import type React from 'react';
 export const MODEL_FORM_LAYOUT = 'vertical' as const;
 
 /**
- * Gap under each label, matching antd's own vertical default.
- *
- * Stated explicitly because a `labelCol` anywhere in the tree wins over
- * `layout="vertical"`: a caller that passes one gets a hybrid where the label
- * sits above but is still indented by the column. The guard treats a
- * `labelCol` on a governed file as a violation for that reason.
- */
-export const MODEL_FORM_ITEM_STYLE: React.CSSProperties = {
-  marginBottom: 20,
-};
-
-/**
  * The label's *inline* style — colour only.
  *
  * The colon is drawn by `.label::after` in the `.less` module, because a

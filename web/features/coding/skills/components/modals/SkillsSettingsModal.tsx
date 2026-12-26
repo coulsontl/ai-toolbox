@@ -6,6 +6,7 @@ import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { ToolInfo, CustomTool, SkillViewMode, CentralRepoPathPreview, CentralRepoScan } from '../../types';
 import * as api from '../../services/skillsApi';
 import { useSkillsStore } from '../../stores/skillsStore';
@@ -497,7 +498,7 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
       open={isOpen}
       onCancel={onClose}
       footer={null}
-      width={700}
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <div className={styles.section}>
         <div className={styles.labelArea}>

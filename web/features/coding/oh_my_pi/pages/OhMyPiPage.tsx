@@ -2188,7 +2188,7 @@ const OhMyPiPage: React.FC = () => {
                   ),
                   children: (
                     <Form.Item
-                      help={
+                      extra={
                         <span>
                           <Text type="secondary">{t('ohMyPi.otherConfig.hint')}，</Text>
                           <span style={{ color: 'var(--ant-color-primary)' }}>

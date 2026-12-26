@@ -15,6 +15,19 @@ pub const GATEWAY_PROVIDER_PROFILES_REMOTE_URL: &str =
 pub const GATEWAY_PROVIDER_PROFILES_MIRROR_URL: &str =
     "https://cdn.jsdelivr.net/gh/coulsontl/ai-toolbox@main/tauri/resources/gateway_provider_profiles.json";
 const SUPPORTED_PROFILE_TOOLS: [&str; 4] = ["claude", "codex", "grok", "gemini"];
+
+/// Whether `tool` is one of the verified built-in gateway profile tools.
+///
+/// Native CLI routes bind to their own catalog tool; plugin agent providers
+/// (`/agent/<id>/*`) instead resolve `meta.gatewayProfile` with the tool their
+/// record declares, restricted to this whitelist.
+pub(crate) fn is_supported_profile_tool(tool: &str) -> bool {
+    let normalized = tool.trim().to_ascii_lowercase();
+    SUPPORTED_PROFILE_TOOLS
+        .iter()
+        .any(|supported| *supported == normalized.as_str())
+}
+
 struct CompatRuleRegistration {
     name: &'static str,
     runtime_owner: &'static str,
@@ -754,6 +767,16 @@ mod tests {
     fn bundled_gateway_provider_profiles_are_valid() {
         let bundled = get_bundled_gateway_provider_profiles();
         assert!(bundled.is_some());
+    }
+
+    #[test]
+    fn supported_profile_tool_whitelist_matches_verified_catalog_tools() {
+        for tool in ["claude", "codex", "grok", "gemini", " Codex "] {
+            assert!(is_supported_profile_tool(tool), "{tool:?} must be supported");
+        }
+        for tool in ["", "  ", "kimi", "claude_desktop", "unknown"] {
+            assert!(!is_supported_profile_tool(tool), "{tool:?} must be rejected");
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ import { DownOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { DshBuiltinProvider, DshRuntimeProviderView } from '@/types/dsh';
 import { DSH_API_OPTIONS } from '../utils/apiOptions';
 import { asRecord, getStringField } from '../utils/providerModels';
@@ -190,7 +191,7 @@ const DshProviderFormModal: React.FC<DshProviderFormModalProps> = ({
         ? t('dsh.provider.editSupplierTitle', { defaultValue: '编辑供应商', name: provider.displayName })
         : t('dsh.provider.addSupplierTitle', { defaultValue: '新增供应商' })}
       open={open}
-      width={860}
+      width={STANDARD_FORM_MODAL_WIDTH}
       confirmLoading={saving}
       onCancel={onCancel}
       onOk={() => void handleSubmit()}

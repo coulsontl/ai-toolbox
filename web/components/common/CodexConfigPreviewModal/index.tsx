@@ -4,6 +4,11 @@ import type { TabsProps } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import TomlEditor from '@/components/common/TomlEditor';
+import {
+  CONFIG_PREVIEW_MODAL_WIDTH,
+  CONFIG_PREVIEW_TABS_EDITOR_HEIGHT,
+  CONFIG_PREVIEW_TABS_HINT_EDITOR_HEIGHT,
+} from '@/components/common/configPreviewLayout';
 import type { CodexSettings } from '@/types/codex';
 
 const { Text } = Typography;
@@ -28,8 +33,6 @@ const CodexConfigPreviewModal: FC<CodexConfigPreviewModalProps> = ({
   const modelCatalogValue = data?.modelCatalog ?? null;
   const modelCatalogActive = data?.modelCatalogActive ?? null;
   const showModelCatalogTab = modelCatalogValue !== null || modelCatalogActive === true;
-  const editorHeight = 'calc(75vh - 190px)';
-  const editorHeightWithHint = 'calc(75vh - 212px)';
 
   const items: TabsProps['items'] = [];
 
@@ -42,7 +45,7 @@ const CodexConfigPreviewModal: FC<CodexConfigPreviewModalProps> = ({
           <TomlEditor
             value={configValue ?? ''}
             readOnly
-            height={editorHeight}
+            height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
             resizable={false}
           />
         </div>
@@ -60,7 +63,7 @@ const CodexConfigPreviewModal: FC<CodexConfigPreviewModalProps> = ({
             value={authValue}
             readOnly
             mode="text"
-            height={editorHeight}
+            height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
             resizable={false}
             showMainMenuBar={false}
             showStatusBar={false}
@@ -90,7 +93,7 @@ const CodexConfigPreviewModal: FC<CodexConfigPreviewModalProps> = ({
                 value={modelCatalogValue}
                 readOnly
                 mode="text"
-                height={modelCatalogActive === false ? editorHeightWithHint : editorHeight}
+                height={modelCatalogActive === false ? CONFIG_PREVIEW_TABS_HINT_EDITOR_HEIGHT : CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
                 resizable={false}
                 showMainMenuBar={false}
                 showStatusBar={false}
@@ -122,7 +125,8 @@ const CodexConfigPreviewModal: FC<CodexConfigPreviewModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={1000}
+      centered
+      width={CONFIG_PREVIEW_MODAL_WIDTH}
     >
       {!hasAny ? (
         <Empty description={t('common.noData')} />

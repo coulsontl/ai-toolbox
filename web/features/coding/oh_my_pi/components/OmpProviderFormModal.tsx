@@ -13,6 +13,7 @@ import {
 import { DownOutlined, QuestionCircleOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { OmpRuntimeProviderView } from '@/types/ohMyPi';
 import {
   OMP_API_DESCRIPTION_I18N_KEYS,
@@ -140,7 +141,7 @@ const OmpProviderFormModal: React.FC<OmpProviderFormModalProps> = ({
         ? t('ohMyPi.provider.editSupplierTitle', { name: provider.displayName })
         : t('ohMyPi.provider.addSupplierTitle')}
       open={open}
-      width={860}
+      width={STANDARD_FORM_MODAL_WIDTH}
       confirmLoading={saving}
       onCancel={onCancel}
       onOk={() => void handleSubmit()}

@@ -12,7 +12,8 @@ use crate::coding::proxy_gateway::{
     cli_proxy::manifest::CliProxyManifest,
     paths::ProxyGatewayPaths,
     provider_profiles::{
-        find_gateway_profile_endpoint, load_gateway_provider_profiles_for_runtime,
+        find_gateway_profile_endpoint, is_supported_profile_tool,
+        load_gateway_provider_profiles_for_runtime,
     },
     provider_protocol::gateway_profile_tool_for_cli,
     transformer::AiProtocol,
@@ -237,18 +238,23 @@ pub(crate) async fn load_agent_candidate_providers(
         if record.is_applied {
             applied_provider_ids.insert(record.id.clone());
         }
-        let (base_url, mut is_full_url) = normalize_provider_base_url(record.base_url, false);
         // Agent providers may carry the same gateway metadata as native CLI
         // providers (`customHeaders`, `modelRewrites`, `costMultiplier`, …).
         // Reuse the one parser so both record shapes cannot drift. The record's
         // `models[]` is projected into the `settings_config.modelCatalog`
         // shape so per-model image capability reaches `meta` exactly like a
         // native provider (the parser reads that shape, not `models[]`).
-        let metadata = provider_meta_from_record(
+        // `allow_reference_tool = true`: the borrowed `cli_key` only selects
+        // the wire pipeline, so `meta.gatewayProfile` resolves against the
+        // whitelisted tool the record declares instead of the CLI binding.
+        let metadata = provider_meta_from_record_inner(
             cli_key,
             &agent_provider_meta_record(record.meta.as_ref(), &record.models),
             settings,
+            true,
         );
+        let (base_url, mut is_full_url) =
+            normalize_provider_base_url(record.base_url, metadata.is_full_url);
         // A provider added from the plugin center carries its plugin link on
         // the record itself; trust it even if the gateway port changed later.
         // Only records without any plugin link fall back to matching this
@@ -294,12 +300,22 @@ pub(crate) async fn load_agent_candidate_providers(
             AiProtocol::GeminiNative => gemini_auth_strategy(&record.api_key),
             AiProtocol::OpenAiChat | AiProtocol::OpenAiResponses => ProviderAuthStrategy::Bearer,
         };
-        let auth_strategy =
-            auth_strategy_for_target_protocol(target_protocol, None, &record.api_key, default_auth);
+        let mut auth_strategy = auth_strategy_for_target_protocol(
+            target_protocol,
+            metadata.api_key_field.as_deref(),
+            &record.api_key,
+            default_auth,
+        );
+        if target_protocol == AiProtocol::AnthropicMessages
+            && anthropic_platform_uses_bearer_auth(&metadata)
+        {
+            auth_strategy = ProviderAuthStrategy::Bearer;
+        }
         let default_model = record
             .default_model
             .trim()
             .to_string();
+        let rewrite_rules = model_rewrite_rules_from_meta(&metadata);
         providers.push(UpstreamProvider {
             cli_key,
             id: record.id,
@@ -314,6 +330,7 @@ pub(crate) async fn load_agent_candidate_providers(
             meta: metadata,
             model_mapping: UpstreamModelMapping {
                 default_model: (!default_model.is_empty()).then_some(default_model),
+                rewrite_rules,
                 ..UpstreamModelMapping::default()
             },
             custom_path: None,
@@ -1365,6 +1382,22 @@ fn provider_meta_from_record(
     record: &Value,
     settings: Option<&ProxyGatewaySettings>,
 ) -> ProviderGatewayMeta {
+    provider_meta_from_record_inner(cli_key, record, settings, false)
+}
+
+/// Parse provider `meta` into the gateway view.
+///
+/// `allow_reference_tool` is `false` for native CLI routes, which keep the
+/// strict per-CLI `gatewayProfile.tool` binding. Plugin agent providers
+/// (`/agent/<id>/*`) pass `true`: their borrowed `cli_key` only selects the
+/// wire pipeline, so the reference resolves against the tool declared by the
+/// record, restricted to the verified `SUPPORTED_PROFILE_TOOLS` whitelist.
+fn provider_meta_from_record_inner(
+    cli_key: GatewayCliKey,
+    record: &Value,
+    settings: Option<&ProxyGatewaySettings>,
+    allow_reference_tool: bool,
+) -> ProviderGatewayMeta {
     let meta_value = record.get("meta").unwrap_or(&Value::Null);
     let default_cost_multiplier = settings
         .map(|settings| settings.default_cost_multiplier_for(cli_key))
@@ -1442,7 +1475,11 @@ fn provider_meta_from_record(
             .unwrap_or(false),
         proxy: None,
     };
-    apply_gateway_profile_reference(cli_key, &mut meta);
+    if allow_reference_tool {
+        apply_gateway_profile_reference_with_mode(cli_key, &mut meta, true);
+    } else {
+        apply_gateway_profile_reference(cli_key, &mut meta);
+    }
     if meta.provider_type.is_none() {
         meta.provider_type = record
             .get("category")
@@ -1506,21 +1543,30 @@ fn gateway_profile_reference_from_meta(value: &Value) -> Option<GatewayProviderP
 }
 
 fn apply_gateway_profile_reference(cli_key: GatewayCliKey, meta: &mut ProviderGatewayMeta) {
+    apply_gateway_profile_reference_with_mode(cli_key, meta, false);
+}
+
+/// Apply `meta.gatewayProfile` using either the strict native CLI binding
+/// (`allow_reference_tool == false`) or the declared-tool whitelist used by
+/// plugin agent providers (`allow_reference_tool == true`).
+fn apply_gateway_profile_reference_with_mode(
+    cli_key: GatewayCliKey,
+    meta: &mut ProviderGatewayMeta,
+    allow_reference_tool: bool,
+) {
     let Some(reference) = meta.gateway_profile.clone() else {
         return;
     };
-    let Some(tool) = gateway_profile_tool_for_cli(cli_key) else {
+    let Some(tool) = gateway_profile_resolution_tool(cli_key, &reference, allow_reference_tool)
+    else {
         return;
     };
-    if !gateway_profile_reference_matches_tool(&reference, tool) {
-        return;
-    }
     let Some(catalog) = load_gateway_provider_profiles_for_runtime() else {
         return;
     };
     let Some((profile, endpoint)) = find_gateway_profile_endpoint(
         &catalog,
-        tool,
+        &tool,
         reference.profile_id.trim(),
         reference.endpoint_id.trim(),
     ) else {
@@ -1568,7 +1614,11 @@ fn apply_gateway_profile_reference(cli_key: GatewayCliKey, meta: &mut ProviderGa
         )
     })
     .unwrap_or(false);
-    meta.codex_chat_reasoning = if tool == "codex" {
+    // `codexChatReasoning` is Codex-only. Native Codex routes may take it from
+    // the profile; plugin agent routes only borrow a CLI pipeline and must not
+    // inject it (generic inference from provider_type/api_format still runs
+    // later).
+    meta.codex_chat_reasoning = if !allow_reference_tool && tool == "codex" {
         codex_chat_reasoning_from_profile_value(endpoint)
             .or_else(|| codex_chat_reasoning_from_profile_value(profile))
     } else {
@@ -1577,6 +1627,36 @@ fn apply_gateway_profile_reference(cli_key: GatewayCliKey, meta: &mut ProviderGa
     // A profile endpoint owns its own reasoning dialect; a user opt-in left on
     // the record must not override the profile's `codexChatReasoning`.
     meta.preserve_reasoning_effort = None;
+}
+
+/// The profile tool key that resolves `meta.gatewayProfile`.
+///
+/// Native CLI routes must match the reference against their own catalog tool
+/// (`Kimi` has none). Plugin agent routes borrow a CLI pipeline only for wire
+/// conversion, so they use the record's declared tool after trim + lowercase,
+/// and only when it passes the verified `SUPPORTED_PROFILE_TOOLS` whitelist.
+fn gateway_profile_resolution_tool(
+    cli_key: GatewayCliKey,
+    reference: &GatewayProviderProfileReference,
+    allow_reference_tool: bool,
+) -> Option<String> {
+    if allow_reference_tool {
+        let tool = reference
+            .tool
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if tool.is_empty() || !is_supported_profile_tool(&tool) {
+            return None;
+        }
+        return Some(tool);
+    }
+    let expected_tool = gateway_profile_tool_for_cli(cli_key)?;
+    if !gateway_profile_reference_matches_tool(reference, expected_tool) {
+        return None;
+    }
+    Some(expected_tool.to_string())
 }
 
 /// Resolve the providerConfigs entry a gateway candidate should mirror.
@@ -4198,6 +4278,270 @@ base_url = "https://api.anthropic.com"
         assert_eq!(rewrites[0].from, "old-model");
         assert_eq!(rewrites[0].to, "new-model");
         assert_eq!(meta.cost_multiplier, "1.5");
+    }
+
+    /// Plugin agent routes borrow a CLI pipeline (for example Kimi for OpenAI
+    /// Chat), but keep the built-in preset reference the user picked in the
+    /// form. `meta.gatewayProfile` must resolve against the declared tool from
+    /// the bundled catalog whitelist even when the borrowed CLI has no profile
+    /// tool of its own, while never injecting Codex-only reasoning metadata.
+    #[tokio::test]
+    async fn agent_provider_resolves_gateway_profile_reference_across_borrowed_cli_key() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = AgentProviderInput {
+            name: "Antigravity preset".to_string(),
+            base_url: "https://api.deepseek.com".to_string(),
+            api_key: "k".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: "deepseek-v4-flash".to_string(),
+            models: vec![AgentModelDto {
+                id: "deepseek-v4-flash".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "gatewayProfile": {
+                    "tool": "codex",
+                    "profileId": "deepseek",
+                    "endpointId": "openai_chat"
+                },
+                "costMultiplier": "1.75",
+                "customHeaders": [{ "op": "set", "name": "X-Test", "value": "1" }],
+                "skipPrivacy": true
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input).unwrap();
+
+        // `/agent/antigravity_cli/v1/chat/completions` borrows `GatewayCliKey::Kimi`.
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true, None)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let meta = &candidates[0].meta;
+        assert_eq!(meta.provider_type.as_deref(), Some("deepseek"));
+        assert_eq!(meta.api_format.as_deref(), Some("openai_chat"));
+        // The deepseek codex openai_chat endpoint declares `codexChatReasoning`,
+        // but an agent route borrowing the pipeline must not adopt that
+        // Codex-only metadata from the profile.
+        assert!(meta.codex_chat_reasoning.is_none());
+        // User-owned overrides survive the profile resolution.
+        assert_eq!(meta.cost_multiplier, "1.75");
+        assert!(meta.skip_privacy);
+        let headers = meta.custom_headers.as_ref().expect("custom headers");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].name, "X-Test");
+        assert_eq!(headers[0].value, "1");
+    }
+
+    /// Agent provider profile fields beyond `providerType` flow into the
+    /// effective meta exactly like native CLI routes.
+    #[tokio::test]
+    async fn agent_provider_resolves_profile_endpoint_compat_fields() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = |name: &str, profile_id: &str, endpoint_id: &str| AgentProviderInput {
+            name: name.to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: "k".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: "m".to_string(),
+            models: vec![AgentModelDto {
+                id: "m".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "gatewayProfile": {
+                    "tool": "codex",
+                    "profileId": profile_id,
+                    "endpointId": endpoint_id
+                }
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input("OpenRouter", "openrouter", "openai_chat"))
+            .unwrap();
+        store::create_agent_provider(
+            &db,
+            "demo",
+            &input("Copilot", "github_copilot", "openai_chat"),
+        )
+        .unwrap();
+
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true, None)
+                .await
+                .unwrap();
+        let openrouter = candidates
+            .iter()
+            .find(|candidate| candidate.name == "OpenRouter")
+            .expect("openrouter candidate");
+        assert_eq!(openrouter.meta.provider_type.as_deref(), Some("openrouter"));
+        assert_eq!(
+            openrouter.meta.reasoning_field.as_deref(),
+            Some("reasoning")
+        );
+        assert!(openrouter.meta.codex_chat_reasoning.is_none());
+
+        let copilot = candidates
+            .iter()
+            .find(|candidate| candidate.name == "Copilot")
+            .expect("copilot candidate");
+        assert_eq!(
+            copilot.meta.provider_type.as_deref(),
+            Some("github_copilot")
+        );
+        assert_eq!(
+            copilot.meta.api_key_field.as_deref(),
+            Some("github_access_token")
+        );
+    }
+
+    /// An agent provider's `gatewayProfile.tool` is resolved against the
+    /// verified `SUPPORTED_PROFILE_TOOLS` whitelist. Unsupported tools —
+    /// whether absent from the catalog (`kimi`, `unknown`) or present but not
+    /// whitelisted (`claude_desktop`) — must leave the reference unresolved.
+    #[tokio::test]
+    async fn agent_provider_ignores_unsupported_gateway_profile_tool() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = |name: &str, tool: &str, endpoint_id: &str| AgentProviderInput {
+            name: name.to_string(),
+            base_url: "https://api.deepseek.com".to_string(),
+            api_key: "k".to_string(),
+            api_format: "openai_chat".to_string(),
+            default_model: "deepseek-v4-flash".to_string(),
+            models: vec![AgentModelDto {
+                id: "deepseek-v4-flash".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "gatewayProfile": {
+                    "tool": tool,
+                    "profileId": "deepseek",
+                    "endpointId": endpoint_id
+                }
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input("Kimi tool", "kimi", "openai_chat"))
+            .unwrap();
+        store::create_agent_provider(&db, "demo", &input("Unknown tool", "unknown", "openai_chat"))
+            .unwrap();
+        // `tools.claude_desktop` exists in the bundled catalog but is not one
+        // of `SUPPORTED_PROFILE_TOOLS`, so the whitelist must still reject it.
+        store::create_agent_provider(
+            &db,
+            "demo",
+            &input("Desktop tool", "claude_desktop", "anthropic"),
+        )
+        .unwrap();
+
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Kimi, None, true, None)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 3);
+        for candidate in &candidates {
+            assert_eq!(
+                candidate.meta.provider_type, None,
+                "unsupported gatewayProfile tool must not resolve for '{}'",
+                candidate.name
+            );
+            assert_eq!(candidate.meta.api_format, None);
+            assert!(candidate.meta.codex_chat_reasoning.is_none());
+        }
+    }
+
+    /// A profile provider type that requires Bearer auth on Anthropic targets
+    /// (LongCat) must override the Anthropic `x-api-key` default for agent
+    /// providers too.
+    #[tokio::test]
+    async fn agent_provider_longcat_anthropic_profile_uses_bearer_auth() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = AgentProviderInput {
+            name: "LongCat".to_string(),
+            base_url: "https://api.longcat.chat/anthropic".to_string(),
+            api_key: "k".to_string(),
+            api_format: "anthropic".to_string(),
+            default_model: "LongCat-Flash-Chat".to_string(),
+            models: vec![AgentModelDto {
+                id: "LongCat-Flash-Chat".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "gatewayProfile": {
+                    "tool": "codex",
+                    "profileId": "longcat",
+                    "endpointId": "anthropic_messages"
+                }
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input).unwrap();
+
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Claude, None, true, None)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].target_protocol, AiProtocol::AnthropicMessages);
+        assert_eq!(candidates[0].meta.provider_type.as_deref(), Some("longcat"));
+        assert_eq!(candidates[0].auth_strategy, ProviderAuthStrategy::Bearer);
+    }
+
+    /// Agent providers pass through the same gateway metadata hooks as native
+    /// CLI providers: `apiKeyField` overrides the auth strategy, `isFullUrl`
+    /// reaches `UpstreamProvider.is_full_url`, and `modelRewrites` reach
+    /// `UpstreamModelMapping.rewrite_rules`.
+    #[tokio::test]
+    async fn agent_provider_applies_api_key_field_is_full_url_and_model_rewrites() {
+        use crate::plugins::agent_rt::store::{self, AgentModelDto, AgentProviderInput};
+
+        let db = SqliteDbState::in_memory_for_test().unwrap();
+        let input = AgentProviderInput {
+            name: "Anthropic override".to_string(),
+            base_url: "https://example.com/v1/messages".to_string(),
+            api_key: "k".to_string(),
+            api_format: "anthropic".to_string(),
+            default_model: "m".to_string(),
+            models: vec![AgentModelDto {
+                id: "m".to_string(),
+                ..AgentModelDto::default()
+            }],
+            notes: None,
+            meta: Some(serde_json::json!({
+                "apiKeyField": "authorization",
+                "isFullUrl": true,
+                "modelRewrites": [{ "from": "old-model", "to": "new-model" }]
+            })),
+        };
+        store::create_agent_provider(&db, "demo", &input).unwrap();
+
+        let candidates =
+            load_agent_candidate_providers(&db, "agent:demo", GatewayCliKey::Claude, None, true, None)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.target_protocol, AiProtocol::AnthropicMessages);
+        // `apiKeyField: "authorization"` overrides the Anthropic x-api-key default.
+        assert_eq!(candidate.auth_strategy, ProviderAuthStrategy::Bearer);
+        assert!(candidate.is_full_url);
+        assert_eq!(candidate.base_url, "https://example.com/v1/messages");
+        assert_eq!(
+            candidate.model_mapping.rewrite_rules,
+            vec![ModelRewriteRule {
+                from: "old-model".to_string(),
+                to: "new-model".to_string(),
+            }]
+        );
     }
 
     /// Agent provider records declare positive vision capability on `models[]`.

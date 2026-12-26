@@ -18,6 +18,7 @@ import { DownOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import HeadersEditor from '@/components/common/HeadersEditor';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { PROVIDER_TYPES } from '@/constants/providerTypes';
 import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
 
@@ -217,7 +218,7 @@ const OpenCodeProviderFormModal: React.FC<OpenCodeProviderFormModalProps> = ({
           {t('common.save')}
         </Button>,
       ]}
-      width="min(960px, 92vw)"
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <Form
         form={form}

@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal, Form, Input, Select, Button, Switch } from 'antd';
 import { EyeOutlined, EyeInvisibleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useAppStore } from '@/stores';
 import type { OpenClawProviderConfig } from '@/types/openclaw';
 import { hasOpenClawUserAgent } from '../utils/providerHeaders';
@@ -97,7 +98,7 @@ const OpenClawProviderFormModal: React.FC<Props> = ({
           {t('common.save')}
         </Button>,
       ]}
-      width={800}
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <Form

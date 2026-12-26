@@ -9,6 +9,7 @@ import { Modal, Form, Switch, Select, Button, List, Space, Typography, Spin, Tag
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, CodeOutlined, FolderOpenOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useWSLSync } from '@/features/settings/hooks/useWSLSync';
 import { useSyncScopeFilter } from '@/features/settings/hooks/useSyncScopeFilter';
 import { useSettingsStore } from '@/stores';
@@ -616,7 +617,7 @@ export const WSLSyncModal: React.FC<WSLSyncModalProps> = ({ open, onClose }) => 
         title={t('settings.wsl.title')}
         open={open}
         onCancel={onClose}
-        width={700}
+        width={STANDARD_FORM_MODAL_WIDTH}
         footer={null}
       >
         <Spin spinning={loading}>

@@ -28,6 +28,14 @@
  * Scope is deliberately narrow: only files named `*ProviderFormModal.tsx` and
  * `*ModelFormModal.tsx`, plus the shared `ModelFormModal` itself. Elsewhere in
  * the app — single-field config modals, settings forms — any layout is fine.
+ *
+ * Two related conventions are guarded on the same governed files:
+ *
+ * - Static `<Form.Item>` helper text uses `extra=`, never an unvalidated
+ *   `help=` (antd's `help` collapses the row gap and hides `rules` errors).
+ * - Every `*ProviderFormModal.tsx` / `*ProviderModal.tsx` passes
+ *   `width={STANDARD_FORM_MODAL_WIDTH}` from `components/common/modalLayout.ts`
+ *   instead of a per-file pixel width.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -89,10 +97,12 @@ const files = [
  * counted as a second layout and the file failed with "states more than one
  * layout". The interesting part is the constant actually being passed.
  */
+const stripComments = (source) => source
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/(^|[^:])\/\/.*$/gm, '$1');
+
 const layoutOf = (source, relativePath) => {
-  const code = source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  const code = stripComments(source);
   const layouts = new Set();
   for (const match of code.matchAll(/layout=["'{](horizontal|vertical)/g)) {
     layouts.add(match[1]);
@@ -186,6 +196,57 @@ function codeIndexOf(source, needle) {
 }
 
 /**
+ * Every `<Form.Item ...>` opening tag in `code` (comments already stripped).
+ *
+ * Braces and quoted strings are skipped while scanning for the tag's closing
+ * `>`, so a JSX prop such as `extra={<Text>…</Text>}` or an object expression
+ * does not end the tag early.
+ */
+function formItemOpenTags(code) {
+  const tags = [];
+  const startPattern = /<Form\.Item\b/g;
+  let match;
+  while ((match = startPattern.exec(code)) !== null) {
+    let braceDepth = 0;
+    let quote = null;
+    let escaped = false;
+    for (let index = match.index + match[0].length; index < code.length; index += 1) {
+      const char = code[index];
+      if (quote) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === '\\') {
+          escaped = true;
+        } else if (char === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (char === '"' || char === "'" || char === '`') {
+        quote = char;
+        continue;
+      }
+      if (char === '{') {
+        braceDepth += 1;
+        continue;
+      }
+      if (char === '}') {
+        if (braceDepth > 0) braceDepth -= 1;
+        continue;
+      }
+      if (char === '>' && braceDepth === 0) {
+        tags.push({
+          text: code.slice(match.index, index + 1),
+          index: match.index,
+        });
+        break;
+      }
+    }
+  }
+  return tags;
+}
+
+/**
  * Files whose name matches the scan but which do not own a `<Form>`.
  *
  * Each entry must say why. A forwarder that renders another dialog has no
@@ -198,8 +259,26 @@ const EXEMPT_FILES = new Map([
   ],
 ]);
 
+/** Provider dialogs whose main `<Modal>` must use the shared standard width. */
+const WIDTH_GUARDED_FILE = /(?:ProviderFormModal|ProviderModal)\.tsx$/;
+
+/**
+ * Provider-named files that do not own an add/edit provider form.
+ *
+ * `ImportPluginProviderModal` is the lightweight "pick an already signed-in
+ * provider" importer rendered by `ProviderListSection`, not a provider form;
+ * its 640px picker width is intentional.
+ */
+const WIDTH_GUARD_EXEMPT_FILES = new Map([
+  [
+    'features/coding/plugins/components/ImportPluginProviderModal.tsx',
+    'Provider import picker, not an add/edit provider form; its 640px width is deliberate.',
+  ],
+]);
+
 const violations = [];
 const perFileLayout = new Map();
+let widthGuardedCount = 0;
 
 for (const file of files) {
   const source = await readFile(file, 'utf8');
@@ -209,6 +288,7 @@ for (const file of files) {
   if (EXEMPT_FILES.has(relative)) {
     continue;
   }
+  const code = stripComments(source);
   const layouts = layoutOf(source, relative);
 
   if (layouts.size === 0) {
@@ -274,6 +354,31 @@ for (const file of files) {
         file: relative,
         line: source.slice(0, lastAt).split('\n').length,
         problem: `\`${left}\` and \`${right}\` are one fact in two halves but are not inside a \`MODEL_FORM_PAIR_STYLE\` grid`,
+      });
+    }
+  }
+
+  // Static helper text must use `extra=`, never an unvalidated `help=`.
+  // antd's `help` injects a negative-margin `with-help` state that hugs the
+  // next row, and passing `help` hides `rules` validation errors.
+  for (const tag of formItemOpenTags(code)) {
+    if (/\bhelp\s*=/.test(tag.text) && !/\bvalidateStatus\s*=/.test(tag.text)) {
+      violations.push({
+        file: relative,
+        line: code.slice(0, tag.index).split('\n').length,
+        problem: '<Form.Item> passes static `help=` without `validateStatus` — use `extra=` instead (`help` collapses the row gap and hides validation errors)',
+      });
+    }
+  }
+
+  // Every provider form modal takes its width from the shared constant.
+  if (WIDTH_GUARDED_FILE.test(relative) && !WIDTH_GUARD_EXEMPT_FILES.has(relative)) {
+    if (/width=\{STANDARD_FORM_MODAL_WIDTH\}/.test(code)) {
+      widthGuardedCount += 1;
+    } else {
+      violations.push({
+        file: relative,
+        problem: 'does not pass `width={STANDARD_FORM_MODAL_WIDTH}` to its provider <Modal> — import it from `@/components/common/modalLayout`',
       });
     }
   }
@@ -350,5 +455,5 @@ if (violations.length > 0) {
 
 console.log(
   `Form modal layout check passed (${files.length} files, all `
-  + `${[...distinctLayouts].join('/')}).`,
+  + `${[...distinctLayouts].join('/')}; ${widthGuardedCount} provider modals use STANDARD_FORM_MODAL_WIDTH).`,
 );

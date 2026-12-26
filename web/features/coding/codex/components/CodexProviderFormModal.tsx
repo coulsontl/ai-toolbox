@@ -16,6 +16,7 @@ import { readCurrentOpenCodeProviders } from '@/services/opencodeApi';
 import type { FetchedModel, FetchModelsResponse } from '@/components/common/FetchModelsModal/types';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import ImeSafeInput from '@/components/common/ImeSafeInput';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
 import ProviderFormSections from '@/features/coding/shared/providerConfig/ProviderFormSections';
 import { useGatewaySupportedCliKeys } from '@/features/coding/shared/gateway/useGatewaySupportedCliKeys';
@@ -1303,7 +1304,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
       <Form.Item
         label={t('codex.provider.providerProfile')}
         required
-        help={
+        extra={
           <>
             <Text type="secondary" style={{ fontSize: 12 }}>
               {t('codex.provider.providerProfileHelp')}
@@ -1394,7 +1395,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
           <Form.Item
             name="requiresOpenaiAuthMode"
             label={t('codex.provider.requiresOpenaiAuth')}
-            help={
+            extra={
               <Text
                 type={preserveOfficialAuthOnSwitch ? 'warning' : 'secondary'}
                 style={{ fontSize: 12 }}
@@ -1417,7 +1418,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
             name="baseUrl"
             label={t('codex.provider.baseUrl')}
             rules={[{ required: true, message: t('common.error') }]}
-            help={<Text type="secondary" style={{ fontSize: 12 }}>{t('codex.provider.baseUrlHelp')}</Text>}
+            extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('codex.provider.baseUrlHelp')}</Text>}
           >
             {/* Guarded: `onValuesChange` sanitizes this field into hook state and
                 an effect writes it straight back, which would otherwise rewrite
@@ -1471,7 +1472,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
 
       <Form.Item
         label={t('codex.provider.modelName')}
-        help={<Text type="secondary" style={{ fontSize: 12 }}>{t('codex.provider.modelNameHelp')}</Text>}
+        extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('codex.provider.modelNameHelp')}</Text>}
       >
         <div className={styles.modelFieldRow}>
           <div className={styles.modelInput}>
@@ -1838,7 +1839,7 @@ const CodexProviderFormModal: React.FC<CodexProviderFormModalProps> = ({
       }}
       onOk={handleSubmit}
       confirmLoading={loading}
-      width="min(960px, 92vw)"
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >

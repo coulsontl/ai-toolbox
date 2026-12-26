@@ -385,6 +385,27 @@ kbd {
   overflow-y: auto;
 }
 
+/* Compact form baselines shared by every antd Form. Keep these selectors at
+   low specificity so feature modules (e.g. BackupSettingsModal) can still
+   override spacing locally. */
+.ant-form-item-extra {
+  margin-top: 4px;
+  min-height: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ant-form-item-explain-error {
+  padding-top: 2px;
+  padding-bottom: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ant-modal .ant-form > .ant-form-item:last-child {
+  margin-bottom: 0;
+}
+
 /* Fix Modal in dark mode */
 [data-theme='dark'] .ant-modal-content {
   background-color: var(--color-bg-container);

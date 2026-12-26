@@ -2178,7 +2178,7 @@ const DshPage: React.FC = () => {
                     />
                   ) : (
                     <Form.Item
-                      help={
+                      extra={
                         <span>
                           <Text type="secondary">{t('dsh.otherConfig.hint', { defaultValue: '以 JSON 维护 dsh 的其他配置项，失焦自动保存' })}，</Text>
                           <span style={{ color: 'var(--ant-color-primary)' }}>

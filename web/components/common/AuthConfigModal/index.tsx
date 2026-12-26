@@ -142,7 +142,7 @@ const AuthConfigModal: React.FC<AuthConfigModalProps> = ({
     >
       <Form layout="vertical">
         <Form.Item
-          help={(
+          extra={(
             <span style={{ fontSize: 12 }}>
               {t(readOnly ? 'common.authConfig.viewHint' : 'common.authConfig.hint')}
             </span>

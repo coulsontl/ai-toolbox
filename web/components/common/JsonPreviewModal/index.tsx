@@ -2,6 +2,10 @@ import React from 'react';
 import { Modal, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import {
+  CONFIG_PREVIEW_EDITOR_HEIGHT,
+  CONFIG_PREVIEW_MODAL_WIDTH,
+} from '@/components/common/configPreviewLayout';
 
 const { Text } = Typography;
 
@@ -33,13 +37,14 @@ const JsonPreviewModal: React.FC<JsonPreviewModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={1000}
+      centered
+      width={CONFIG_PREVIEW_MODAL_WIDTH}
     >
       <JsonEditor
         value={data}
         readOnly={true}
         mode="text"
-        height="calc(80vh - 120px)"
+        height={CONFIG_PREVIEW_EDITOR_HEIGHT}
         resizable={false}
         showMainMenuBar={false}
         showStatusBar={false}

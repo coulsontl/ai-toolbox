@@ -368,7 +368,7 @@ const CodexModelFormModal: React.FC<CodexModelFormModalProps> = ({
             />
           </Form.Item>
         </div>
-        <Form.Item style={{ marginTop: -12, marginBottom: 0 }}>
+        <Form.Item style={{ marginBottom: 0 }}>
           <Text type="secondary" style={{ fontSize: 12 }}>{t('codex.model.capabilitiesHint')}</Text>
         </Form.Item>
 

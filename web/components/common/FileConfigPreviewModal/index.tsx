@@ -4,6 +4,10 @@ import type { TabsProps } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
+import {
+  CONFIG_PREVIEW_MODAL_WIDTH,
+  CONFIG_PREVIEW_TABS_EDITOR_HEIGHT,
+} from '@/components/common/configPreviewLayout';
 
 const { Text } = Typography;
 
@@ -30,7 +34,6 @@ const FileConfigPreviewModal: FC<FileConfigPreviewModalProps> = ({
   files,
 }) => {
   const { t } = useTranslation();
-  const editorHeight = 'calc(75vh - 190px)';
 
   const items: TabsProps['items'] = [];
 
@@ -49,14 +52,14 @@ const FileConfigPreviewModal: FC<FileConfigPreviewModalProps> = ({
               value={file.content}
               readOnly
               language={file.language || 'plaintext'}
-              height={editorHeight}
+              height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
             />
           ) : (
             <JsonEditor
               value={file.content}
               readOnly
               mode="text"
-              height={editorHeight}
+              height={CONFIG_PREVIEW_TABS_EDITOR_HEIGHT}
               resizable={false}
               showMainMenuBar={false}
               showStatusBar={false}
@@ -80,7 +83,8 @@ const FileConfigPreviewModal: FC<FileConfigPreviewModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={1000}
+      centered
+      width={CONFIG_PREVIEW_MODAL_WIDTH}
     >
       {items.length === 0 ? (
         <Empty description={t('common.noData')} />

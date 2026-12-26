@@ -1,6 +1,7 @@
 import React from 'react';
 import { Modal, Form, Input, Button, Checkbox, Space, Dropdown, Select, message, Tooltip } from 'antd';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   EyeInvisibleOutlined,
   EyeOutlined,
@@ -789,7 +790,7 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
       onCancel={onCancel}
       onOk={handleSubmit}
       confirmLoading={loading}
-      width={800}
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >
@@ -804,7 +805,7 @@ const ClaudeDesktopProviderFormModal: React.FC<ClaudeDesktopProviderFormModalPro
           required
           // In official mode the select holds the row's fixed identity, not a
           // choice, so it explains nothing about channels.
-          help={isOfficialMode ? undefined : (
+          extra={isOfficialMode ? undefined : (
             <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
               {t('claudecode.provider.providerProfileHelp')}
             </span>

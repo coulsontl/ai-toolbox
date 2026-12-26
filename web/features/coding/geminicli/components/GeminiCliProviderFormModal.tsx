@@ -6,6 +6,7 @@ import { CloudDownloadOutlined, EyeInvisibleOutlined, EyeOutlined } from '@ant-d
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { FetchedModel, FetchModelsResponse } from '@/components/common/FetchModelsModal/types';
 import BillingConfigCollapse from '@/features/coding/shared/providerBilling/BillingConfigCollapse';
 import CustomHeadersCollapse from '@/features/coding/shared/providerHeaders/CustomHeadersCollapse';
@@ -841,7 +842,7 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
       }}
       confirmLoading={loading}
       okButtonProps={{ disabled: !settingsConfigValid || !isFormReady }}
-      width={820}
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
     >
@@ -850,7 +851,7 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
           <Form.Item
             label={t('geminicli.provider.providerProfile')}
             required
-            help={<Text type="secondary" style={{ fontSize: 12 }}>{t('geminicli.provider.providerProfileHelp')}</Text>}
+            extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('geminicli.provider.providerProfileHelp')}</Text>}
           >
             <div className={isOfficialMode ? undefined : styles.providerProfileRow}>
               <Form.Item
@@ -889,7 +890,7 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
               <Form.Item
                 name="baseUrl"
                 label={t('geminicli.provider.baseUrl')}
-                help={<Text type="secondary" style={{ fontSize: 12 }}>{t('geminicli.provider.baseUrlHelp')}</Text>}
+                extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('geminicli.provider.baseUrlHelp')}</Text>}
               >
                 <Input
                   placeholder={t('geminicli.provider.baseUrlPlaceholder')}
@@ -922,7 +923,7 @@ const GeminiCliProviderFormModal: React.FC<GeminiCliProviderFormModalProps> = ({
 
           <Form.Item
             label={t('geminicli.provider.modelName')}
-            help={<Text type="secondary" style={{ fontSize: 12 }}>{t('geminicli.provider.modelNameHelp')}</Text>}
+            extra={<Text type="secondary" style={{ fontSize: 12 }}>{t('geminicli.provider.modelNameHelp')}</Text>}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
               <div style={{ flex: 1, minWidth: 0 }}>

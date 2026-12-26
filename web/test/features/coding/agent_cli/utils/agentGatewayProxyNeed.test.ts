@@ -3,7 +3,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { agentProviderNeedsGatewayProxy } from '../../../../../features/coding/agent_cli/utils/agentGatewayProxyNeed.ts';
+import {
+  agentProviderNeedsGatewayProxy,
+  hasNonV1VersionPathSegment,
+  isGatewayRequiredProfile,
+  isRawFullUrlProvider,
+} from '../../../../../features/coding/agent_cli/utils/agentGatewayProxyNeed.ts';
 import type { AgentProvider } from '../../../../../services/pluginAgentsApi.ts';
 
 /**
@@ -170,5 +175,182 @@ test('an unknown gateway protocol fails safe to the gateway', () => {
       'not-a-protocol',
     ),
     true,
+  );
+});
+
+test('isGatewayRequiredProfile reads explicit references and legacy provider types', () => {
+  assert.equal(isGatewayRequiredProfile(undefined), false);
+  assert.equal(isGatewayRequiredProfile(null), false);
+  assert.equal(isGatewayRequiredProfile({}), false);
+  assert.equal(
+    isGatewayRequiredProfile({ gatewayProfile: { profileId: 'github_copilot' } }),
+    true,
+  );
+  assert.equal(
+    isGatewayRequiredProfile({ gatewayProfile: { profileId: ' GitHub_Copilot ' } }),
+    true,
+  );
+  assert.equal(
+    isGatewayRequiredProfile({ gateway_profile: { profile_id: 'github_copilot' } }),
+    true,
+  );
+  assert.equal(isGatewayRequiredProfile({ gatewayProfile: { profileId: 'deepseek' } }), false);
+  assert.equal(isGatewayRequiredProfile({ providerType: 'github_copilot' }), true);
+  assert.equal(isGatewayRequiredProfile({ provider_type: ' GitHub_Copilot ' }), true);
+  assert.equal(isGatewayRequiredProfile({ providerType: 'openai' }), false);
+});
+
+test('hasNonV1VersionPathSegment detects non-v1 version path tails only', () => {
+  assert.equal(hasNonV1VersionPathSegment('https://open.bigmodel.cn/api/coding/paas/v4'), true);
+  assert.equal(hasNonV1VersionPathSegment('https://open.bigmodel.cn/api/coding/paas/v4/'), true);
+  assert.equal(hasNonV1VersionPathSegment('https://api.example.com/v2?x=1#hash'), true);
+  assert.equal(hasNonV1VersionPathSegment('https://api.example.com/v10'), true);
+  assert.equal(hasNonV1VersionPathSegment('https://api.example.com/v1'), false);
+  assert.equal(hasNonV1VersionPathSegment('https://api.example.com/v1/'), false);
+  assert.equal(hasNonV1VersionPathSegment('https://api.example.com/v2ray'), false);
+  assert.equal(hasNonV1VersionPathSegment('https://api.example.com'), false);
+  assert.equal(hasNonV1VersionPathSegment('https://v2ray.example.com/v1'), false);
+  assert.equal(hasNonV1VersionPathSegment(''), false);
+  assert.equal(hasNonV1VersionPathSegment(undefined), false);
+});
+
+test('isRawFullUrlProvider detects ## suffixes and full-url meta flags', () => {
+  assert.equal(isRawFullUrlProvider('https://api.example.com/v1/chat/completions##'), true);
+  assert.equal(isRawFullUrlProvider(' https://api.example.com/v1## '), true);
+  assert.equal(isRawFullUrlProvider('https://api.example.com/v1', { isFullUrl: true }), true);
+  assert.equal(isRawFullUrlProvider('https://api.example.com/v1', { is_full_url: true }), true);
+  assert.equal(isRawFullUrlProvider('https://api.example.com/v1', { isFullUrl: false }), false);
+  assert.equal(isRawFullUrlProvider('https://api.example.com/v1', undefined), false);
+});
+
+test('single_active still requires the gateway for channel-specific adaptations', () => {
+  // GitHub Copilot: token exchange and header injection live in the gateway.
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'openai_chat',
+        baseUrl: 'https://api.githubcopilot.com',
+        meta: {
+          gatewayProfile: {
+            tool: 'codex',
+            profileId: 'github_copilot',
+            endpointId: 'openai_chat',
+          },
+        },
+      }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'openai_chat',
+        baseUrl: 'https://api.githubcopilot.com',
+        meta: { providerType: 'github_copilot' },
+      }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'anthropic',
+        baseUrl: 'https://api.githubcopilot.com',
+        meta: { gatewayProfile: { profileId: 'github_copilot' } },
+      }),
+      'single_active',
+      'anthropic',
+    ),
+    true,
+  );
+
+  // Non-/v1 version path on a chat agent: the direct projection only strips /v1.
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'openai_chat',
+        baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+      }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+
+  // Raw full URLs cannot be direct-projected.
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'openai_chat',
+        baseUrl: 'https://api.example.com/v1/chat/completions##',
+      }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'openai_chat',
+        baseUrl: 'https://api.example.com/v1',
+        meta: { isFullUrl: true },
+      }),
+      'single_active',
+      'chat',
+    ),
+    true,
+  );
+});
+
+test('single_active direct mode accepts /v1 and non-version path tails', () => {
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({ apiFormat: 'openai_chat', baseUrl: 'https://api.example.com/v1' }),
+      'single_active',
+      'chat',
+    ),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({ apiFormat: 'openai_chat', baseUrl: 'https://api.example.com/v2ray' }),
+      'single_active',
+      'chat',
+    ),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({ apiFormat: 'openai_chat', baseUrl: 'https://v2ray.example.com/v1' }),
+      'single_active',
+      'chat',
+    ),
+    false,
+  );
+  // The non-/v1 version rule only applies to chat-native agents.
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({ apiFormat: 'anthropic', baseUrl: 'https://api.example.com/v4' }),
+      'single_active',
+      'anthropic',
+    ),
+    false,
+  );
+  assert.equal(
+    agentProviderNeedsGatewayProxy(
+      buildProvider({
+        apiFormat: 'anthropic',
+        baseUrl: 'https://api.example.com/anthropic',
+        meta: { gatewayProfile: { profileId: 'deepseek' } },
+      }),
+      'single_active',
+      'anthropic',
+    ),
+    false,
   );
 });

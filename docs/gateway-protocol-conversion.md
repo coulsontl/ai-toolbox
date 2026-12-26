@@ -849,7 +849,7 @@ session key 来源（转换前从原始客户端入站请求提取，`gateway_se
 
 Claude / Codex / Grok / Gemini CLI 渠道表单里的内置供应商 profile 使用同一份 Gateway profile catalog。仓库内的 bundled 默认数据是 `tauri/resources/gateway_provider_profiles.json`，后端 `provider_profiles.rs` 会优先读取 app data 下缓存的 `gateway_provider_profiles.json`，缓存无效或不存在时再 fallback 到 bundled 默认数据；`web/app/providers.tsx` 启动时先 `loadCachedGatewayProviderProfiles()`，再后台 `fetchRemoteGatewayProviderProfiles()` 刷新前端共享 store。
 
-后端 `SUPPORTED_PROFILE_TOOLS`（`provider_profiles.rs`）固定为已验证内置 endpoint 的 `claude | codex | grok | gemini` 四个 tool，承担 catalog 校验与远端 diff 的工具集合不变式。`gateway_provider_profiles.json` 的 `tools.<tool>` 节点分别描述各 CLI 表单可选的 endpoint：bundled catalog 当前覆盖 claude / claude_desktop / codex / grok / gemini（Claude Desktop 复用同一 catalog 的 `tools.claude_desktop` 节点）。前端共享类型 `GatewayProviderToolKey` 额外接受 `kimi`，但 bundled catalog 没有 `tools.kimi` 节点——Kimi 暂无已验证内置 endpoint，runtime 的 `gateway_profile_tool_for_cli` 对 Kimi 返回 `None`，已保存的 `gatewayProfile` 引用不会解析；后续为 Kimi 提供内置 endpoint 时，必须同时补 `SUPPORTED_PROFILE_TOOLS`、catalog `tools.kimi` 节点和该函数，不能只改一端。渠道下拉本身就是关联内置渠道的入口，不需要额外“关联内置渠道”按钮。
+后端 `SUPPORTED_PROFILE_TOOLS`（`provider_profiles.rs`）固定为已验证内置 endpoint 的 `claude | codex | grok | gemini` 四个 tool，承担 catalog 校验与远端 diff 的工具集合不变式。`gateway_provider_profiles.json` 的 `tools.<tool>` 节点分别描述各 CLI 表单可选的 endpoint：bundled catalog 当前覆盖 claude / claude_desktop / codex / grok / gemini（Claude Desktop 复用同一 catalog 的 `tools.claude_desktop` 节点）。前端共享类型 `GatewayProviderToolKey` 额外接受 `kimi`，但 bundled catalog 没有 `tools.kimi` 节点——Kimi 暂无已验证内置 endpoint，runtime 的 `gateway_profile_tool_for_cli` 对 Kimi 返回 `None`，原生 Kimi 路由上已保存的 `gatewayProfile` 引用不会解析（插件 Agent 路由 `/agent/<id>/*` 按记录声明的白名单 tool 解析，见下文）；后续为 Kimi 提供内置 endpoint 时，必须同时补 `SUPPORTED_PROFILE_TOOLS`、catalog `tools.kimi` 节点和该函数，不能只改一端。渠道下拉本身就是关联内置渠道的入口，不需要额外“关联内置渠道”按钮。
 
 用户选择某个 Claude / Codex / Grok / Gemini profile endpoint 并保存 provider 时，provider `data.meta` 不再固化 endpoint/profile 上的派生兼容快照，而是保存稳定引用：
 
@@ -873,12 +873,14 @@ Base URL 是用户可编辑连接地址，仍保存在各 CLI 自己的 `setting
 - `apiFormat`：来自 `endpoint.apiFormat`，例如 `openai_chat`、`openai_responses`、`anthropic_messages`、`gemini_native`，以及 `ollama/chat` 这类 runtime wire adapter 信号。它决定 `UpstreamProvider.target_protocol`，不表示入站 CLI 协议。
 - `apiKeyField`：优先 `endpoint.apiKeyField`，再 fallback `profile.apiKeyField`。
 - `reasoningField`：优先 `endpoint.reasoningField`，再 fallback `profile.reasoningField`。
-- `codexChatReasoning`：只在 `gatewayProfile.tool === "codex"` 时从 endpoint/profile 解析；Gemini CLI 即使复用 Codex 同 target endpoint，也不能从 profile 应用或持久化这个 Codex-only 配置。后续 fallback inference 仍可由明确 effective `providerType/apiFormat` 触发。
+- `codexChatReasoning`：只在原生 CLI 路由且 `gatewayProfile.tool === "codex"` 时从 endpoint/profile 解析；Gemini CLI 即使复用 Codex 同 target endpoint，也不能从 profile 应用或持久化这个 Codex-only 配置；插件 Agent provider 路由即使声明 `tool: "codex"` 也不从 profile 注入该字段（保持 `None`）。后续 fallback inference 仍可由明确 effective `providerType/apiFormat` 触发。
 - `defaultMaxTokens`：优先 endpoint，再 fallback profile，由 runtime middleware 在最终目标协议 body 上补齐或截断对应 token 字段。
 - `imageInputPolicy`、`textOnlyModels`、`imageCapableModels`、`allowTextOnlyModelHeuristic`：优先 endpoint，再 fallback profile，驱动发送前预测式图片兼容策略。
 - `isFullUrl`、`promptCacheKey`、`costMultiplier`、`pricingModelSource`：继续作为 provider 自身的用户/运行态覆盖项保存在 `data.meta`，不会被 profile 覆盖。
 
 如果 `gatewayProfile` 缺失、tool 不匹配或 catalog 解析失败，runtime 保留 legacy `data.meta.providerType` / `apiFormat` / `reasoningField` / `codexChatReasoning` 等旧字段，保证存量数据继续可用；但新保存的内置渠道不应再写这些派生快照。正常 catalog 更新不能再造成 profile/endpoint 消失，因为不兼容更新会在激活前被拒绝。
+
+插件 CLI Agent provider（`/agent/<id>/*`，记录位于 `cli_provider` 的 `agent:<id>` scope）同样可以保存 `meta.gatewayProfile`。入站路由借用的 `GatewayCliKey` 只决定协议管线（例如 `/agent/antigravity_cli/v1/chat/completions` 借 Kimi、`/v1/responses` 借 Grok），`runtime/providers.rs::load_agent_candidate_providers()` 通过 `provider_meta_from_record_inner(..., allow_reference_tool=true)` 按记录自身声明的 `gatewayProfile.tool` 解析：要求 `tool` 非空且经 trim + 小写后通过 `provider_profiles::is_supported_profile_tool()`（`SUPPORTED_PROFILE_TOOLS`：`claude` / `codex` / `grok` / `gemini`）白名单校验，再用该 `tool` + `profileId` + `endpointId` 调用 `find_gateway_profile_endpoint()`，按同一套规则填充 `providerType`、`apiFormat`、`apiKeyField`、`reasoningField`、`defaultMaxTokens`、`imageInputPolicy`、`textOnlyModels`、`imageCapableModels`、`allowTextOnlyModelHeuristic`。该路径不注入 Codex-only `codexChatReasoning`（始终为 `None`），`kimi`、`unknown` 或未列入白名单的 `claude_desktop` 会被忽略并保留 legacy meta。解析后的 effective meta 与记录覆盖项会像原生 CLI 一样进入 `UpstreamProvider`：`metadata.api_key_field` 传给 `auth_strategy_for_target_protocol()`，Anthropic target 还会按 `anthropic_platform_uses_bearer_auth(&metadata)` 切到 Bearer；`metadata.is_full_url` 传给 `normalize_provider_base_url(record.base_url, metadata.is_full_url)`；`metadata.model_rewrites` 进入 `model_mapping.rewrite_rules`；`UpstreamProvider.target_protocol` 仍由 `AgentProviderRecord.api_format` 决定。原生 CLI 路由仍走 `allow_reference_tool=false` 的 `apply_gateway_profile_reference()`（`gatewayProfile.tool` 必须匹配 `gateway_profile_tool_for_cli(cli_key)`，行为不变）。回归：`agent_provider_resolves_gateway_profile_reference_across_borrowed_cli_key`、`agent_provider_resolves_profile_endpoint_compat_fields`、`agent_provider_ignores_unsupported_gateway_profile_tool`、`agent_provider_longcat_anthropic_profile_uses_bearer_auth`、`agent_provider_applies_api_key_field_is_full_url_and_model_rewrites`、`provider_profiles::tests::supported_profile_tool_whitelist_matches_verified_catalog_tools`。
 
 前端合并点：
 
@@ -886,6 +888,7 @@ Base URL 是用户可编辑连接地址，仍保存在各 CLI 自己的 `setting
 - `web/features/coding/codex/components/CodexProviderFormModal.tsx::mergeGatewayMetaIntoProviderMeta()`
 - `web/features/coding/grok/components/GrokProviderFormModal.tsx::mergeGatewayMetaIntoProviderMeta()`
 - `web/features/coding/geminicli/components/GeminiCliProviderFormModal.tsx::mergeGatewayMetaIntoProviderMeta()`
+- `web/features/coding/agent_cli/components/AgentProviderFormModal.tsx::handleOk()`（调用 `mergeGatewayProfileReferenceIntoMeta()`）
 
 后端读取点是 `runtime/providers.rs::provider_meta_from_record()`，它同时兼容 snake_case 和 camelCase 字段，把 JSONB 中的 `data.meta` 解析成 `ProviderGatewayMeta`。如果 effective `providerType` 为空，当前代码会 fallback 到 provider record 的 `category`；这个 fallback 只用于 legacy 兼容，自定义渠道不要靠模型名或 base URL 伪造供应商身份。
 

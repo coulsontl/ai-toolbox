@@ -2,6 +2,7 @@ import React from 'react';
 import { Button, Form, Input, Modal, Select, Typography, message } from 'antd';
 import { EyeInvisibleOutlined, EyeOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   createZcodeProvider,
   listZcodeProviderTemplates,
@@ -210,7 +211,7 @@ const ZcodeProviderFormModal: React.FC<ZcodeProviderFormModalProps> = ({
           ? t('zcode.form.editTitle')
           : t('zcode.form.addTitle')
       }
-      width={720}
+      width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
       onOk={() => void handleSubmit()}
       confirmLoading={saving}

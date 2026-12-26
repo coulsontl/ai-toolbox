@@ -175,6 +175,9 @@ antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-
 
 普通弹窗只做必要 body padding 调整。高弹窗依赖 `web/App.css` 中的全局 viewport-safe modal 规则，不要重新添加一次性的 `top` 偏移或 max-height hack。
 
+- 标准供应商表单与主要设置弹窗的宽度统一引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`（`min(920px, 92vw)`），禁止在各弹窗里散落硬编码像素宽度；`scripts/verify-form-modal-layout.mjs` 守护供应商弹窗必须引用该常量。
+- 只读配置预览弹窗统一引用 `web/components/common/configPreviewLayout.ts` 的宽度与高度常量，并在 `<Modal>` 上开启 `centered`，不要各自写 `calc(75vh - …)` 之类的局部尺寸。
+
 弹窗内普通分区使用 section card：
 
 ```less
@@ -207,6 +210,9 @@ antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-
 ```
 
 窄视口可以堆叠为单列。只有单字段快速输入、超长 label 或非常窄的容器才优先使用垂直布局。
+
+- 全站表单间距已有统一基线：全局 `ConfigProvider` 配置了 `Form.itemMarginBottom = 14`，`web/App.css` 统一了 `.ant-form-item-extra`（`margin-top: 4px; min-height: 0`）与弹窗表单末项清零。业务弹窗不要再各自重复定义 `.ant-form-item` 基础行距；确有局部差异时才在模块样式里覆写。
+- `<Form.Item>` 的静态辅助说明一律使用 `extra`，禁止使用不带 `validateStatus` 的 `help`：antd 的 `help` 会动态注入负边距抵消底距导致贴死下一行，并且会屏蔽 `rules` 必填校验报错。本规则由 `scripts/verify-form-modal-layout.mjs`（`pnpm run test:form-modal-layout`）机械守护。
 
 保存 optional 字段时，UI 不应因为视觉简化把“用户清空字段”和“字段缺失”混为一谈；具体数据语义继续遵守 `AGENTS.md` 和模块文档。
 

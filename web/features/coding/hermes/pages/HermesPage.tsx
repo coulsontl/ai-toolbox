@@ -47,6 +47,7 @@ import { restrictToVerticalAxis, restrictToWindowEdges } from '@dnd-kit/modifier
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import FileConfigPreviewModal from '@/components/common/FileConfigPreviewModal';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type {
   ProviderConnectivityStatusItem,
 } from '@/components/common/ProviderCard/types';
@@ -1755,7 +1756,7 @@ const HermesPage: React.FC = () => {
                   ),
                   children: (
                     <Form.Item
-                      help={
+                      extra={
                         <span>
                           <Text type="secondary">
                             {t('hermes.otherConfig.hint', {
@@ -1810,7 +1811,7 @@ const HermesPage: React.FC = () => {
             ? t('hermes.provider.editSupplierTitle', { defaultValue: '编辑供应商', name: providerModal.provider.displayName })
             : t('hermes.provider.addSupplierTitle', { defaultValue: '添加供应商' })}
           open={!!providerModal}
-          width={720}
+          width={STANDARD_FORM_MODAL_WIDTH}
           confirmLoading={saving}
           onCancel={() => setProviderModal(null)}
           onOk={handleSaveProviderModal}
