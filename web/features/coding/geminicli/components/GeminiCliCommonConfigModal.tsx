@@ -4,6 +4,10 @@ import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
+import {
   extractGeminiCliCommonConfigFromCurrentFile,
   getGeminiCliCommonConfig,
   saveGeminiCliCommonConfig,
@@ -130,7 +134,8 @@ const GeminiCliCommonConfigModal: React.FC<GeminiCliCommonConfigModalProps> = ({
         void handleSave();
       }}
       confirmLoading={loading}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       okButtonProps={{ disabled: !configValid }}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
@@ -160,7 +165,8 @@ const GeminiCliCommonConfigModal: React.FC<GeminiCliCommonConfigModalProps> = ({
           setConfigValue(value);
           setConfigValid(isValid);
         }}
-        height={400}
+        height={COMMON_CONFIG_EDITOR_HEIGHT}
+        resizable={false}
       />
 
       <InlineNotice

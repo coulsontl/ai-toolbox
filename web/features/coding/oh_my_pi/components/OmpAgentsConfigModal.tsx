@@ -20,6 +20,7 @@ import {
 import { useTranslation } from 'react-i18next';
 
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type {
   OmpAgentConfig,
   OmpModelRoleConfig,
@@ -413,7 +414,8 @@ const OmpAgentsConfigModal: React.FC<OmpAgentsConfigModalProps> = ({
     <Modal
       title={isEdit ? t('ohMyPi.subagents.editConfig') : t('ohMyPi.subagents.addConfig')}
       open={open}
-      width={860}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
       onOk={() => void handleSubmit()}
       okText={t('common.save')}

@@ -177,6 +177,7 @@ antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-
 
 - 标准供应商表单与主要设置弹窗的宽度统一引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`（`min(920px, 92vw)`），禁止在各弹窗里散落硬编码像素宽度；`scripts/verify-form-modal-layout.mjs` 守护供应商弹窗必须引用该常量。
 - 只读配置预览弹窗统一引用 `web/components/common/configPreviewLayout.ts` 的宽度与高度常量，并在 `<Modal>` 上开启 `centered`，不要各自写 `calc(75vh - …)` 之类的局部尺寸。
+- 提示词与通用配置等编辑器类弹窗统一开启 `centered`，宽度引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`，编辑器高度引用同一文件的 `PROMPT_EDITOR_MODAL_HEIGHT` / `PROMPT_EDITOR_MODAL_MULTI_TARGET_HEIGHT` / `COMMON_CONFIG_EDITOR_HEIGHT` / `COMMON_CONFIG_FORM_EDITOR_HEIGHT`，并给编辑器传 `resizable={false}` 让 CSS 视口高度生效；不要在弹窗里写死 320 / 400px 固定像素高度。
 
 弹窗内普通分区使用 section card：
 

@@ -11,6 +11,10 @@ import {
 import TomlEditor from '@/components/common/TomlEditor';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
+  COMMON_CONFIG_FORM_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
+import {
   canToggleCodexRemoteCompaction,
   getCodexIgnoredCommonConfigKeys,
   isCodexGoalModeEnabled,
@@ -187,7 +191,8 @@ const CodexCommonConfigModal: React.FC<CodexCommonConfigModalProps> = ({
       onCancel={onCancel}
       onOk={handleSave}
       confirmLoading={loading}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
       footer={[
@@ -234,7 +239,8 @@ const CodexCommonConfigModal: React.FC<CodexCommonConfigModalProps> = ({
           <TomlEditor
             value={configValue}
             onChange={handleEditorChange}
-            height={400}
+            height={COMMON_CONFIG_FORM_EDITOR_HEIGHT}
+            resizable={false}
           />
           {ignoredCommonConfigKeys.length > 0 && (
             <InlineNotice

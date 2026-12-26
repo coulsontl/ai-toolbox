@@ -3,6 +3,10 @@ import { App, Button, Modal, Spin } from 'antd';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import { isJsonObject } from '@/utils/json';
 import { getAgentCommonConfig, saveAgentCommonConfig } from '@/services/pluginAgentsApi';
 
@@ -79,7 +83,8 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
       open={open}
       title={t('agentCli.commonConfigTitle')}
       onCancel={onClose}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
       footer={[
         <Button key="cancel" onClick={onClose}>
@@ -115,10 +120,8 @@ const AgentCommonConfigModal: React.FC<AgentCommonConfigModalProps> = ({
               value={configValue}
               onChange={(value) => setConfigValue(value)}
               mode="text"
-              height={420}
-              minHeight={240}
-              maxHeight={720}
-              resizable
+              height={COMMON_CONFIG_EDITOR_HEIGHT}
+              resizable={false}
             />
           </Spin>
           {/* Non-blocking explanation belongs below what it explains; above

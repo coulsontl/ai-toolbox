@@ -4,6 +4,10 @@ import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 
 import JsonEditor from '@/components/common/JsonEditor';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import type { OpenCodeAgentConfig } from '@/types/opencode';
 import { isJsonObject } from '@/utils/json';
 
@@ -73,7 +77,8 @@ const OpenCodeAgentAdvancedModal: React.FC<OpenCodeAgentAdvancedModalProps> = ({
     <Modal
       title={t('opencode.agentSettings.advancedTitle', { name: agentName })}
       open={open}
-      width={760}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
       footer={[
         <Button key="cancel" onClick={onCancel}>
@@ -102,10 +107,8 @@ const OpenCodeAgentAdvancedModal: React.FC<OpenCodeAgentAdvancedModalProps> = ({
             setJsonValid(isValid);
             if (isValid) setValidationKey(undefined);
           }}
-          height={420}
-          minHeight={260}
-          maxHeight={620}
-          resizable
+          height={COMMON_CONFIG_EDITOR_HEIGHT}
+          resizable={false}
           mode="text"
           placeholder={`{
   "model": "anthropic/claude-sonnet-5",

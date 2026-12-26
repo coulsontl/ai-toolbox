@@ -3,6 +3,7 @@ import { Modal, Checkbox, Button, Empty, Spin, Typography, Tag, Popconfirm, mess
 import { DeleteOutlined, ApiOutlined, CloudServerOutlined, AppstoreOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { listFavoriteProviders, deleteFavoriteProvider, type OpenCodeFavoriteProvider } from '@/services/opencodeApi';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { ImportProviderModalProps } from './types';
 import styles from './index.module.less';
 
@@ -162,7 +163,8 @@ const ImportProviderModal: React.FC<ImportProviderModalProps> = ({
       title={title || t('common.provider.importModalTitle', { tool: toolName ?? '' })}
       open={open}
       onCancel={onClose}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       className={styles.modal}
       footer={[
         <Button key="cancel" onClick={onClose}>

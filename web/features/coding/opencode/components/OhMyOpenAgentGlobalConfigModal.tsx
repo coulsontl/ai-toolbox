@@ -4,6 +4,7 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { OH_MY_OPENAGENT_AGENTS } from '@/types/ohMyOpenAgent';
 import { getOpenAgentDisplayName } from '@/services/ohMyOpenAgentApi';
 import styles from './OhMyOpenAgentGlobalConfigModal.module.less';
@@ -187,7 +188,8 @@ const OhMyOpenAgentGlobalConfigModal: React.FC<OhMyOpenAgentGlobalConfigModalPro
           {t('common.save')}
         </Button>,
       ]}
-      width={900}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <div className={styles.content}>
         {isLocal && (

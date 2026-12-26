@@ -3,6 +3,10 @@ import { Button, Modal } from 'antd';
 import { useTranslation } from 'react-i18next';
 
 import MarkdownEditor from '@/components/common/MarkdownEditor';
+import {
+  PROMPT_EDITOR_MODAL_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 
 import styles from './OpenCodeAgentPromptModal.module.less';
 
@@ -46,7 +50,8 @@ const OpenCodeAgentPromptModal: React.FC<OpenCodeAgentPromptModalProps> = ({
     <Modal
       title={t('opencode.agentSettings.promptEditorTitle', { name: agentName })}
       open={open}
-      width={920}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
       footer={[
         <Button key="cancel" onClick={onCancel}>
@@ -64,10 +69,8 @@ const OpenCodeAgentPromptModal: React.FC<OpenCodeAgentPromptModalProps> = ({
         <MarkdownEditor
           value={draft}
           onChange={(value) => setDraft(value)}
-          height={320}
-          minHeight={220}
-          maxHeight={520}
-          resizable
+          height={PROMPT_EDITOR_MODAL_HEIGHT}
+          resizable={false}
           placeholder={t('opencode.agentSettings.promptPlaceholder')}
         />
       </div>

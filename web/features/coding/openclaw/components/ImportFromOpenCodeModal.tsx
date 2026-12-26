@@ -7,6 +7,7 @@ import { findPresetModelById } from '@/constants/presetModels';
 import type { OpenCodeProvider } from '@/types/opencode';
 import type { OpenClawProviderConfig, OpenClawModel } from '@/types/openclaw';
 import { buildOpenClawModelFromPreset } from '../utils/openClawFetchedModels';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import styles from './ImportFromOpenCodeModal.module.less';
 
 const { Text } = Typography;
@@ -185,7 +186,8 @@ const ImportFromOpenCodeModal: React.FC<Props> = ({
       title={t('openclaw.providers.importFromOpenCode')}
       open={open}
       onCancel={onCancel}
-      width={640}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       className={styles.modal}
       destroyOnHidden
       footer={[

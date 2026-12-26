@@ -1,6 +1,7 @@
 import React from 'react';
 import { Modal, Select, Switch } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { STANDARD_FORM_MODAL_WIDTH } from './modalLayout';
 import styles from './SidebarSettingsModal.module.less';
 
 export interface SettingsToggleRowProps {
@@ -83,7 +84,7 @@ interface SidebarSettingsModalProps {
   onClose: () => void;
   sidebarVisible: boolean;
   onSidebarVisibleChange: (visible: boolean) => void | Promise<void>;
-  width?: number;
+  width?: number | string;
   /** Additional flat rows (typically SettingsToggleRow). Rendered after the sidebar switch. */
   children?: React.ReactNode;
 }
@@ -93,9 +94,10 @@ const SidebarSettingsModal: React.FC<SidebarSettingsModalProps> = ({
   onClose,
   sidebarVisible,
   onSidebarVisibleChange,
-  // 720 clears the two-column row comfortably: hint text wraps to 2-3 lines
-  // instead of 4-5, and a `SettingsSelectRow` label fits beside its hint.
-  width = 720,
+  // Shares the standard form-modal width (`min(920px, 92vw)`): clears the
+  // two-column row comfortably so hint text wraps to 2-3 lines and a
+  // `SettingsSelectRow` label fits beside its hint.
+  width = STANDARD_FORM_MODAL_WIDTH,
   children,
 }) => {
   const { t } = useTranslation();
@@ -106,6 +108,7 @@ const SidebarSettingsModal: React.FC<SidebarSettingsModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
+      centered
       width={width}
       destroyOnHidden
     >

@@ -11,6 +11,10 @@ import {
 import TomlEditor from '@/components/common/TomlEditor';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
+  COMMON_CONFIG_FORM_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
+import {
   getGrokIgnoredCommonConfigKeys,
   isGrokPrivacyProtectionEnabled,
   setGrokPrivacyProtection,
@@ -170,7 +174,8 @@ const GrokCommonConfigModal: React.FC<GrokCommonConfigModalProps> = ({
       onCancel={onCancel}
       onOk={handleSave}
       confirmLoading={loading}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
       footer={[
@@ -210,7 +215,8 @@ const GrokCommonConfigModal: React.FC<GrokCommonConfigModalProps> = ({
           <TomlEditor
             value={configValue}
             onChange={handleEditorChange}
-            height={400}
+            height={COMMON_CONFIG_FORM_EDITOR_HEIGHT}
+            resizable={false}
           />
           {ignoredCommonConfigKeys.length > 0 && (
             <InlineNotice

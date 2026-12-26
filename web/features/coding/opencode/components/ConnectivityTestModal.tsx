@@ -4,6 +4,7 @@ import { CaretRightOutlined, SettingOutlined, InfoCircleOutlined, DeleteOutlined
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   testProviderModelConnectivity,
   type ConnectivityTestRequest,
@@ -616,7 +617,8 @@ const ConnectivityTestModal: React.FC<ConnectivityTestModalProps> = ({
           </Button>
         </Tooltip>
       ].filter(Boolean)}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       styles={{ body: { paddingBottom: 16 } }}
     >
       <div className={styles.content}>
@@ -877,7 +879,8 @@ const ConnectivityTestModal: React.FC<ConnectivityTestModalProps> = ({
             {t('common.close')}
           </Button>
         ]}
-        width={800}
+        centered
+        width={STANDARD_FORM_MODAL_WIDTH}
       >
         {selectedResult && (
           <div className={styles.detailsContent}>

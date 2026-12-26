@@ -11,6 +11,7 @@ import {
   type SlimAgentType,
 } from '@/types/ohMyOpenCodeSlim';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   applyBatchReplaceModel,
   collectBatchReplaceSourceUsage,
@@ -1077,7 +1078,8 @@ const OhMyOpenCodeSlimConfigModal: React.FC<OhMyOpenCodeSlimConfigModalProps> = 
           {t('common.save')}
         </Button>,
       ]}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <div className={styles.content}>
         <Form

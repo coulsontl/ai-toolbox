@@ -2,6 +2,10 @@ import React from 'react';
 import { App, Modal } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import { setPluginOptions, type InstalledPluginRecord } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
 import styles from './PluginModals.module.less';
@@ -65,7 +69,8 @@ const PluginOptionsModal: React.FC<PluginOptionsModalProps> = ({
       title={t('plugins.optionsModal.title', {
         name: plugin?.displayName || plugin?.packageName || '',
       })}
-      width={720}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
       confirmLoading={busy}
@@ -84,9 +89,8 @@ const PluginOptionsModal: React.FC<PluginOptionsModalProps> = ({
               setValue(nextValue);
               setValid(isValid);
             }}
-            height={340}
-            minHeight={220}
-            maxHeight={520}
+            height={COMMON_CONFIG_EDITOR_HEIGHT}
+            resizable={false}
           />
           {error ? <div className={styles.formError}>{error}</div> : null}
         </div>

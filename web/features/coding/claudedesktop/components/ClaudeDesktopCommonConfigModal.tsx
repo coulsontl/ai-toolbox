@@ -7,6 +7,10 @@ import {
 } from '@/services/claudeDesktopApi';
 import JsonEditor from '@/components/common/JsonEditor';
 import InlineNotice from '@/components/common/InlineNotice';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import { isJsonObject } from '@/utils/json';
 import styles from '../../claudecode/components/CommonConfigModal.module.less';
 
@@ -120,7 +124,8 @@ const ClaudeDesktopCommonConfigModal: React.FC<ClaudeDesktopCommonConfigModalPro
           {t('common.save')}
         </Button>,
       ]}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <div className={styles.content}>
         <div className={styles.editorSection}>
@@ -128,10 +133,8 @@ const ClaudeDesktopCommonConfigModal: React.FC<ClaudeDesktopCommonConfigModalPro
             value={configValue}
             onChange={handleEditorChange}
             mode="text"
-            height={400}
-            minHeight={200}
-            maxHeight={600}
-            resizable
+            height={COMMON_CONFIG_EDITOR_HEIGHT}
+            resizable={false}
             placeholder={`{\n  "mcpServers": {}\n}`}
           />
         </div>

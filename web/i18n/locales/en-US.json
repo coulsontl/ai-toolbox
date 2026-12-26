@@ -2750,7 +2750,7 @@
       "localConfigHint": "Loaded from the local {{file}}; edits are saved to the database",
       "namePlaceholder": "e.g. Default {{tool}} assistant",
       "sectionHint": "Use \"Add Global Prompt\" in the top right to prepare multiple {{tool}} prompt presets, then switch between them via \"Apply\" or the system tray.",
-      "contentPlaceholder": "# Enter prompt content\\\\n\\\\nMarkdown is supported. Applying writes it to {{file}}.",
+      "contentPlaceholder": "# Enter prompt content\n\nMarkdown is supported. Applying writes it to {{file}}.",
       "sectionWarning": "Configs are stored in the app database. Do not edit the local `{{file}}` file by hand; the next \"Apply\" overwrites it with the selected config."
     },
     "authConfig": {

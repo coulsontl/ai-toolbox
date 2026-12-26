@@ -30,6 +30,7 @@ import { Brain } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import JsoncEditor from '@/components/common/JsoncEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   createMagicContextConfig,
   readMagicContextConfig,
@@ -604,7 +605,8 @@ const MagicContextSettings: React.FC<MagicContextSettingsProps> = ({ harness }) 
       <Modal
         title={editing ? t('magicContext.editTitle') : undefined}
         open={!!editing}
-        width={920}
+        centered
+        width={STANDARD_FORM_MODAL_WIDTH}
         okText={t('common.save')}
         okButtonProps={{ loading: saving, disabled: editing ? !editing.isValid : true }}
         cancelText={t('common.cancel')}

@@ -40,6 +40,7 @@ import {
   type BackupRepositoryConfigFE,
 } from '@/services';
 import { ManagementSegmented } from '@/features/coding/shared/management';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   findRustRegexIncompatibility,
   type RustRegexIssue,
@@ -593,7 +594,8 @@ const BackupSettingsModal: React.FC<BackupSettingsModalProps> = ({
       open={isOpen}
       onOk={handleSave}
       onCancel={onClose}
-      width={680}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
       confirmLoading={saving}

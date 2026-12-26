@@ -3,6 +3,10 @@ import { Modal, Button, Typography, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
+import {
   parseImportedConfigText,
   type ImportedConfigData,
 } from './importJsonConfigUtils';
@@ -99,7 +103,8 @@ const ImportJsonConfigModal: React.FC<ImportJsonConfigModalProps> = ({
       title={t('opencode.ohMyOpenCode.importFromJsonTitle')}
       open={open}
       onCancel={onCancel}
-      width={700}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={
         parsed ? (
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -151,10 +156,8 @@ const ImportJsonConfigModal: React.FC<ImportJsonConfigModalProps> = ({
           // Reset parsed state when content changes
           if (parsed) setParsed(null);
         }}
-        height={350}
-        minHeight={200}
-        maxHeight={500}
-        resizable
+        height={COMMON_CONFIG_EDITOR_HEIGHT}
+        resizable={false}
         mode="text"
         placeholder={jsonPlaceholder}
       />

@@ -4,6 +4,10 @@ import type { editor } from 'monaco-editor';
 import MonacoEditor from 'react-monaco-editor';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 
 import { useThemeStore } from '@/stores/themeStore';
 
@@ -55,7 +59,8 @@ const OpenCodeAgentMarkdownAdvancedModal: React.FC<OpenCodeAgentMarkdownAdvanced
     <Modal
       title={t('opencode.agentSettings.markdownAdvancedTitle', { name: agentName })}
       open={open}
-      width={760}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
       footer={[
         <Button key="cancel" onClick={onCancel}>{t('common.cancel')}</Button>,
@@ -75,7 +80,7 @@ const OpenCodeAgentMarkdownAdvancedModal: React.FC<OpenCodeAgentMarkdownAdvanced
           value={draft}
           language={editFullFile ? 'markdown' : 'yaml'}
           theme={resolvedTheme === 'dark' ? 'vs-dark' : 'vs'}
-          height="420px"
+          height={COMMON_CONFIG_EDITOR_HEIGHT}
           onChange={(value) => setDraft(value)}
           options={{
             automaticLayout: true,

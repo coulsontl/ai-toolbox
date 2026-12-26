@@ -3,6 +3,10 @@ import { Form, Modal, Select, Switch, Tabs, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import TomlEditor from '@/components/common/TomlEditor';
+import {
+  COMMON_CONFIG_FORM_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import type { KimiCommonConfig, KimiCommonConfigInput } from '@/types/kimi';
 import { buildKimiCommonConfigSubmitValues } from '../utils/commonConfigForm';
 import {
@@ -93,7 +97,8 @@ const KimiCommonConfigModal: React.FC<KimiCommonConfigModalProps> = ({
     <TomlEditor
       value={toml}
       onChange={setToml}
-      height={300}
+      height={COMMON_CONFIG_FORM_EDITOR_HEIGHT}
+      resizable={false}
       placeholder={t('kimi.commonConfig.description')}
     />
   );
@@ -168,7 +173,8 @@ const KimiCommonConfigModal: React.FC<KimiCommonConfigModalProps> = ({
       onOk={() => void handleOk()}
       onCancel={onCancel}
       confirmLoading={submitting}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <Tabs

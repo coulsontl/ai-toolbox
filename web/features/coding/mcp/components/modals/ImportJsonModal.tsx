@@ -8,6 +8,10 @@ import * as mcpApi from '../../services/mcpApi';
 import type { CreateMcpServerInput, McpServer, StdioConfig, HttpConfig } from '../../types';
 import { parseMcpServersFromJsonValue } from '../../utils/mcpJsonImport';
 import JsonEditor from '@/components/common/JsonEditor';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import styles from './ImportMcpModal.module.less';
 import addMcpStyles from './AddMcpModal.module.less';
 
@@ -267,7 +271,8 @@ export const ImportJsonModal: React.FC<ImportJsonModalProps> = ({
           setJsonValid(isValid);
           if (parseError) setParseError(null);
         }}
-        height={350}
+        height={COMMON_CONFIG_EDITOR_HEIGHT}
+        resizable={false}
         placeholder={t('mcp.importJson.placeholder')}
       />
       {parseError && (
@@ -398,7 +403,8 @@ export const ImportJsonModal: React.FC<ImportJsonModalProps> = ({
       open={open}
       onCancel={handleClose}
       footer={null}
-      width={700}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       {step === 'input' ? renderInputStep() : renderConfirmStep()}
     </Modal>

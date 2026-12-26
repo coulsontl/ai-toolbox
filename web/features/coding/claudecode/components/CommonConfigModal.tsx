@@ -9,6 +9,10 @@ import {
 } from '@/services/claudeCodeApi';
 import JsonEditor from '@/components/common/JsonEditor';
 import InlineNotice from '@/components/common/InlineNotice';
+import {
+  COMMON_CONFIG_FORM_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import { isJsonObject } from '@/utils/json';
 import {
   COMMON_CONFIG_EXTRACT_TIMEOUT_MS,
@@ -185,7 +189,8 @@ const CommonConfigModal: React.FC<CommonConfigModalProps> = ({
       onCancel={onCancel}
       onOk={handleSave}
       confirmLoading={loading}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
       footer={[
@@ -253,10 +258,8 @@ const CommonConfigModal: React.FC<CommonConfigModalProps> = ({
             value={configValue}
             onChange={handleEditorChange}
             mode="text"
-            height={400}
-            minHeight={200}
-            maxHeight={600}
-            resizable
+            height={COMMON_CONFIG_FORM_EDITOR_HEIGHT}
+            resizable={false}
             placeholder={`{
     "skipWebFetchPreflight": true
 }`}

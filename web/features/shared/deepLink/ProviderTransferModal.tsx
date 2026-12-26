@@ -3,6 +3,7 @@ import { App, Button, Input, Modal, Select } from 'antd';
 import { Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { previewDeepLinkImport, type DeepLinkImportPreview, type DeepLinkImportRequest, type ImportConflictPolicy } from '@/services/deeplinkApi';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import { buildProviderShareUrl } from './providerShareUrl';
@@ -109,7 +110,7 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
 
   return (
     <Modal open={request !== null} title={t(mode === 'share' ? 'common.deepLink.shareTitle' : 'common.deepLink.title')}
-      width={640} centered style={{ maxWidth: '100%' }} onCancel={onClose} footer={null} closable={!importing} mask={{ closable: !importing }} keyboard={!importing}>
+      width={STANDARD_FORM_MODAL_WIDTH} centered onCancel={onClose} footer={null} closable={!importing} mask={{ closable: !importing }} keyboard={!importing}>
       <p className={styles.description}>{t('common.deepLink.transferDescription')}</p>
       {draft && <>
         <div className={styles.form}>
@@ -179,7 +180,7 @@ const ProviderTransferModal: React.FC<Props> = ({ request, mode, credentialUnava
           {error && <InlineNotice type="error" title={error} />}
         </div>
         {mode === 'share' && <div className={styles.shareLink}>
-          <Input.TextArea aria-label={t('common.deepLink.shareLink')} value={shareUrl} readOnly rows={3} />
+          <Input.TextArea aria-label={t('common.deepLink.shareLink')} value={shareUrl} readOnly autoSize={{ minRows: 4, maxRows: 8 }} />
           <p className={styles.hint}>{t('common.deepLink.shareWarning')}</p>
           {linkTooLong && <InlineNotice type="warning" title={t('common.deepLink.linkTooLong')} />}
         </div>}

@@ -186,10 +186,15 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     background: 'var(--color-bg-container)',
   };
 
+  // When resizable, use currentHeight (number). Otherwise, use height prop
+  // directly (supports CSS strings like "calc(...)" / "max(...)"), matching
+  // JsonEditor and TomlEditor.
+  const actualHeight = resizable ? currentHeight : height;
+
   const previewStyle: React.CSSProperties = {
     ...(fillHeight
       ? { flex: '1 1 auto', minHeight: 0 }
-      : { minHeight: currentHeight, maxHeight: currentHeight }),
+      : { minHeight: actualHeight, maxHeight: actualHeight }),
     overflowY: 'auto',
     padding: '8px 12px',
     background: 'var(--color-bg-container)',
@@ -224,7 +229,7 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const editorNode = (
     <MonacoEditor
       width="100%"
-      height={fillHeight ? '100%' : currentHeight}
+      height={fillHeight ? '100%' : actualHeight}
       language="markdown"
       theme={resolvedTheme === 'dark' ? 'vs-dark' : 'vs'}
       value={editorContent}

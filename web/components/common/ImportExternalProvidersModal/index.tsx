@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal, Checkbox, Button, Empty, Spin, Typography, Tag, Input } from 'antd';
 import { ApiOutlined, CloudServerOutlined, AppstoreOutlined } from '@ant-design/icons';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type {
   ExternalProviderDisplayItem,
   ImportExternalProvidersModalProps,
@@ -273,7 +274,8 @@ function ImportExternalProvidersModal<TConfig>({
       title={title}
       open={open}
       onCancel={onCancel}
-      width={760}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       className={styles.modal}
       destroyOnHidden
       footer={[

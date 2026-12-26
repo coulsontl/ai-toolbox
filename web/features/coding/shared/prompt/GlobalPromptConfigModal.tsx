@@ -4,6 +4,11 @@ import { useTranslation } from 'react-i18next';
 import { LOCAL_CONFIG_ID } from '../localConfig';
 import InlineNotice from '@/components/common/InlineNotice';
 import MarkdownEditor from '@/components/common/MarkdownEditor';
+import {
+  PROMPT_EDITOR_MODAL_HEIGHT,
+  PROMPT_EDITOR_MODAL_MULTI_TARGET_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 import type {
   GlobalPromptConfig,
   GlobalPromptTargetFileOption,
@@ -103,7 +108,8 @@ const GlobalPromptConfigModal: React.FC<GlobalPromptConfigModalProps> = ({
       title={initialValues?.id ? t('common.prompt.editConfig') : t('common.prompt.addConfig')}
       open={open}
       onCancel={onCancel}
-      width={920}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={[
         <Button key="cancel" onClick={onCancel}>
           {t('common.cancel')}
@@ -167,10 +173,12 @@ const GlobalPromptConfigModal: React.FC<GlobalPromptConfigModalProps> = ({
             rules={[{ required: true, message: t('common.prompt.contentRequired') }]}
           >
             <MarkdownEditor
-              height={320}
-              minHeight={220}
-              maxHeight={520}
-              resizable
+              height={
+                hasTargetFileOptions
+                  ? PROMPT_EDITOR_MODAL_MULTI_TARGET_HEIGHT
+                  : PROMPT_EDITOR_MODAL_HEIGHT
+              }
+              resizable={false}
               placeholder={t('common.prompt.contentPlaceholder', { file: effectiveTargetFile })}
             />
           </Form.Item>

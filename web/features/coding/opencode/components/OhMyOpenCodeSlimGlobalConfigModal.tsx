@@ -3,6 +3,7 @@ import { Button, Collapse, Form, Modal, Select, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { SLIM_AGENT_TYPES, type OhMyOpenCodeSlimGlobalConfig, type OhMyOpenCodeSlimGlobalConfigInput } from '@/types/ohMyOpenCodeSlim';
 import OhMyOpenCodeSlimCouncilForm, {
   buildSlimCouncilConfig,
@@ -192,7 +193,8 @@ const OhMyOpenCodeSlimGlobalConfigModal: React.FC<OhMyOpenCodeSlimGlobalConfigMo
       title={t('opencode.ohMyOpenCode.globalConfigTitle')}
       open={open}
       onCancel={onCancel}
-      width={960}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={[
         <Button key="cancel" onClick={onCancel}>
           {t('common.cancel')}

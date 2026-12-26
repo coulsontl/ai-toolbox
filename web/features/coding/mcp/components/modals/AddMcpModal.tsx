@@ -22,6 +22,7 @@ import { restrictToVerticalAxis, restrictToParentElement } from '@dnd-kit/modifi
 import { CSS } from '@dnd-kit/utilities';
 import * as mcpApi from '../../services/mcpApi';
 import { copyTextToClipboard } from '@/services/clipboardApi';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { CreateMcpServerInput, UpdateMcpServerInput, McpTool, McpServer, StdioConfig, HttpConfig } from '../../types';
 import { MCP_SERVER_NAME_PATTERN } from '../../utils/mcpServerName';
 import {
@@ -626,7 +627,8 @@ export const AddMcpModal: React.FC<AddMcpModalProps> = ({
           {t('common.save')}
         </Button>,
       ]}
-      width={700}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <Form
         form={form}

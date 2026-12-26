@@ -27,6 +27,8 @@ import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import MarkdownPreview from '@/components/common/MarkdownPreview';
 import MarkdownEditor from '@/components/common/MarkdownEditor';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
+import { CONFIG_PREVIEW_MODAL_WIDTH } from '@/components/common/configPreviewLayout';
+import { PROMPT_EDITOR_MODAL_HEIGHT } from '@/components/common/modalLayout';
 import {
   clearCodexMemories,
   deleteCodexMemoryEntries,
@@ -605,7 +607,8 @@ const CodexMemoriesPanel: React.FC<CodexMemoriesPanelProps> = ({ refreshToken })
       <Modal
         open={Boolean(selectedFilePath)}
         onCancel={() => setSelectedFilePath(null)}
-        width="80%"
+        centered
+        width={CONFIG_PREVIEW_MODAL_WIDTH}
         destroyOnHidden
         title={
           <div className={styles.modalTitleBlock}>
@@ -667,7 +670,7 @@ const CodexMemoriesPanel: React.FC<CodexMemoriesPanelProps> = ({ refreshToken })
             <MarkdownEditor
               value={editValue}
               onChange={setEditValue}
-              height={560}
+              height={PROMPT_EDITOR_MODAL_HEIGHT}
               resizable={false}
             />
           ) : isSelectedFileMarkdown ? (

@@ -10,6 +10,7 @@ import {
 } from '@/types/ohMyOpenAgent';
 import { getOpenAgentDisplayName, getOpenAgentDescription, getOpenAgentRecommendedModel, getOpenAgentCategoryDescription, getOpenAgentCategoryDisplayName, getOpenAgentCategoryRecommendedModel } from '@/services/ohMyOpenAgentApi';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   applyBatchReplaceModel,
   collectBatchReplaceSourceUsage,
@@ -1705,7 +1706,8 @@ const OhMyOpenAgentConfigModal: React.FC<OhMyOpenAgentConfigModalProps> = ({
           {t('common.save')}
         </Button>,
       ]}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <div className={styles.content}>
       <Form

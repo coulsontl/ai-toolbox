@@ -1,6 +1,7 @@
 import React from 'react';
 import { Tabs, Input, Button, Checkbox, Space, message, Spin, Dropdown, Tag, Modal } from 'antd';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { FolderOutlined, GithubOutlined, PlusOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
@@ -559,7 +560,8 @@ export const AddSkillModal: React.FC<AddSkillModalProps> = ({
         open={isOpen}
         onCancel={handleClose}
         footer={null}
-        width={700}
+        centered
+        width={STANDARD_FORM_MODAL_WIDTH}
       >
         <Spin spinning={loading}>
           <Tabs

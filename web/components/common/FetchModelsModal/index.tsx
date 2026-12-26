@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal, Table, Radio, Button, Space, Typography, message, Input, Tooltip, Checkbox, Tag } from 'antd';
 import { CloudDownloadOutlined, ReloadOutlined, SearchOutlined, UndoOutlined } from '@ant-design/icons';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import type { FetchModelsModalProps, FetchedModel, ApiType, FetchModelsResponse } from './types';
@@ -232,7 +233,8 @@ const FetchModelsModal: React.FC<FetchModelsModalProps> = ({
       }
       open={open}
       onCancel={onCancel}
-      width={820}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={[
         <Button key="cancel" onClick={onCancel}>
           {t('common.cancel')}

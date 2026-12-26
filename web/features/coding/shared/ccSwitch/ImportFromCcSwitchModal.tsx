@@ -6,6 +6,7 @@ import {
   listCcSwitchProviders,
   type CcSwitchProviderCandidate,
 } from '@/services/ccSwitchApi';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import styles from './ImportFromCcSwitchModal.module.less';
 
 const { Text } = Typography;
@@ -180,7 +181,8 @@ const ImportFromCcSwitchModal: React.FC<ImportFromCcSwitchModalProps> = ({
       title={t('common.ccSwitch.modalTitle')}
       open={open}
       onCancel={onClose}
-      width={800}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       className={styles.modal}
       footer={[
         <Button key="cancel" onClick={onClose}>

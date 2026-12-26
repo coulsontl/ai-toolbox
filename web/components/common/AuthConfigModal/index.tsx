@@ -2,6 +2,10 @@ import React from 'react';
 import { App, Button, Form, Modal, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import {
+  COMMON_CONFIG_EDITOR_HEIGHT,
+  STANDARD_FORM_MODAL_WIDTH,
+} from '@/components/common/modalLayout';
 
 const { Text } = Typography;
 
@@ -129,7 +133,8 @@ const AuthConfigModal: React.FC<AuthConfigModalProps> = ({
     <Modal
       title={t(readOnly ? 'common.authConfig.viewTitle' : 'common.authConfig.title')}
       open={open}
-      width={720}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       onCancel={onCancel}
       confirmLoading={saving}
       okText={t('common.save')}
@@ -151,7 +156,8 @@ const AuthConfigModal: React.FC<AuthConfigModalProps> = ({
         >
           <JsonEditor
             value={value && Object.keys(value).length > 0 ? value : undefined}
-            height={320}
+            height={COMMON_CONFIG_EDITOR_HEIGHT}
+            resizable={false}
             readOnly={readOnly}
             onChange={(next, isValid) => {
               setValue(

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useSkillsStore } from '../../stores/skillsStore';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import * as api from '../../services/skillsApi';
@@ -251,7 +252,8 @@ export const SkillsAutoSyncModal: React.FC<SkillsAutoSyncModalProps> = ({
       title={t('skills.autoSync.title')}
       open={isOpen}
       onCancel={onClose}
-      width={680}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={
         <div className={styles.footer}>
           <span className={styles.footerHint}>{t('skills.autoSync.footerHint')}</span>

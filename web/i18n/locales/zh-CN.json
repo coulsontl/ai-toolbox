@@ -2750,7 +2750,7 @@
       "localConfigHint": "来自本地 {{file}}，编辑后保存到数据库",
       "namePlaceholder": "如：默认{{tool}}助手",
       "sectionHint": "可通过右上角「添加全局提示词」预设多套 {{tool}} 全局提示词方案，并通过「应用」或系统托盘快捷切换。",
-      "contentPlaceholder": "# 请输入提示词内容\\\\n\\\\n支持 Markdown，应用后会写入 {{file}}。",
+      "contentPlaceholder": "# 请输入提示词内容\n\n支持 Markdown，应用后会写入 {{file}}。",
       "sectionWarning": "配置存储在应用数据库中，请勿手动修改本地 `{{file}}` 文件；下次执行「应用」时，文件内容会按当前所选配置重新覆盖。"
     },
     "authConfig": {

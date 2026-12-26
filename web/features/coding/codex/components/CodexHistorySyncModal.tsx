@@ -3,6 +3,7 @@ import { Button, Checkbox, Descriptions, Modal, Space, Spin, Table, Tag, Typogra
 import type { ColumnsType } from 'antd/es/table';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs, type SegmentedTabsOption } from '@/components/common/SegmentedTabs';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { DatabaseOutlined, FolderOpenOutlined, ReloadOutlined, SyncOutlined, UndoOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -443,7 +444,8 @@ const CodexHistorySyncModal: React.FC<CodexHistorySyncModalProps> = ({
       title={<Space><DatabaseOutlined />{t('codex.historySync.title')}</Space>}
       open={open}
       onCancel={onCancel}
-      width={840}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={[
         <Button key="close" onClick={onCancel}>{t('common.close')}</Button>,
         <Button key="refresh" icon={<ReloadOutlined />} loading={loading} onClick={() => void loadStatus(true, selectedSourceMode)}>
