@@ -1,5 +1,5 @@
 import React from 'react';
-import { Drawer } from 'antd';
+import { Drawer } from '@/ui';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { TFunction } from 'i18next';
 

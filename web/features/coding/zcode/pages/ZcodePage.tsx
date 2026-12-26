@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button, Modal, Space, Spin, Typography, message } from 'antd';
+import { Alert, Button, Modal, Space, Spin, Typography, message } from '@/ui';
 import {
   DatabaseOutlined,
   FileTextOutlined,

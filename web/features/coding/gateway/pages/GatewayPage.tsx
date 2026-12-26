@@ -1,7 +1,7 @@
 import React from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { Dropdown } from 'antd';
-import type { MenuProps } from 'antd';
+import { Dropdown } from '@/ui';
+import type { MenuProps } from '@/ui';
 import {
   Activity,
   BarChart3,

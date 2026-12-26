@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal } from 'antd';
+import { Input, Modal } from '@/ui';
 import { FileCode2, Loader2, Upload, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

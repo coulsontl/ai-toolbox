@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Typography } from 'antd';
+import { Alert, Typography } from '@/ui';
 import { InfoCircleOutlined, WarningOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';

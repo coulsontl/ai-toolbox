@@ -10,7 +10,7 @@ import {
   Tag,
   Tooltip,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   DeleteOutlined,
   InfoCircleOutlined,

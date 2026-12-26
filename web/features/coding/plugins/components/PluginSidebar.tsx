@@ -1,5 +1,5 @@
 import React from 'react';
-import { Dropdown, Tooltip, type MenuProps } from 'antd';
+import { Dropdown, Tooltip, type MenuProps } from '@/ui';
 import {
   ArrowDownAZ,
   ArrowUpAZ,

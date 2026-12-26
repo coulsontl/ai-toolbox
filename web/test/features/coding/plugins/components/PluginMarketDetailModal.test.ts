@@ -27,8 +27,8 @@ const blockFor = (source: string, selector: string): string => {
 };
 
 test('install command copy uses App message context, shared clipboard helper and common toast keys', () => {
-  assert.match(modalSource, /import \{[^}]*\bApp\b[^}]*\} from 'antd';/);
-  assert.doesNotMatch(modalSource, /import \{[^}]*\bmessage\b[^}]*\} from 'antd';/);
+  assert.match(modalSource, /import \{[^}]*\bApp\b[^}]*\} from '@\/ui';/);
+  assert.doesNotMatch(modalSource, /import \{[^}]*\bmessage\b[^}]*\} from '@\/ui';/);
   assert.match(modalSource, /import \{[^}]*\bCopy\b[^}]*\} from 'lucide-react';/);
   assert.match(modalSource, /import \{ copyTextToClipboard \} from '@\/services\/clipboardApi';/);
 

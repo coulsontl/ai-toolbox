@@ -14,7 +14,7 @@ import {
   Select,
   Popconfirm,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   DeleteOutlined,
   EditOutlined,

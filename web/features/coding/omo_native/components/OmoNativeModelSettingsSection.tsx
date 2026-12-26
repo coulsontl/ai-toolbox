@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Empty, Select, Typography } from 'antd';
+import { App, Empty, Select, Typography } from '@/ui';
 import { RobotOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { saveOmoNativeModelSettings } from '@/services/omoNativeApi';

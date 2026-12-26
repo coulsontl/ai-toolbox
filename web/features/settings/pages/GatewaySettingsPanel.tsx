@@ -1,5 +1,5 @@
 import React from 'react';
-import { AutoComplete } from 'antd';
+import { AutoComplete } from '@/ui';
 import { platform } from '@tauri-apps/plugin-os';
 import {
   AlertCircle,

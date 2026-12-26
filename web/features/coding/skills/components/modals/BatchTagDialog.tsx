@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal } from 'antd';
+import { Modal } from '@/ui';
 import { Plus, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { hashTagColorIndex, normalizeTagList } from '../../utils/skillTags';

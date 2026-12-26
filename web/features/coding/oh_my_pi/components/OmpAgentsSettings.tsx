@@ -14,7 +14,7 @@ import {
   Switch,
   Tag,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   AppstoreOutlined,
   CheckOutlined,

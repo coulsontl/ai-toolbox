@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Form, Input, Select, Tag, Typography, message } from 'antd';
+import { Button, Form, Input, Select, Tag, Typography, message } from '@/ui';
 import { PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { setOpenClawTools } from '@/services/openclawApi';

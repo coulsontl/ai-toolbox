@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Button, Switch } from 'antd';
+import { Modal, Form, Input, Select, Button, Switch } from '@/ui';
 import { EyeOutlined, EyeInvisibleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';

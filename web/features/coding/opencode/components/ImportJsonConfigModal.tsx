@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Typography, message } from 'antd';
+import { Modal, Button, Typography, message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import {

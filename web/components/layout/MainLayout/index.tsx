@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tabs, Tooltip } from 'antd';
+import { Tabs, Tooltip } from '@/ui';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';

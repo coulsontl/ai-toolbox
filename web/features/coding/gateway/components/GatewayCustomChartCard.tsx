@@ -1,5 +1,5 @@
 import React from 'react';
-import { Empty, Select } from 'antd';
+import { Empty, Select } from '@/ui';
 import { BarChart3, ChartLine, ChartPie, Layers, TrendingUp } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

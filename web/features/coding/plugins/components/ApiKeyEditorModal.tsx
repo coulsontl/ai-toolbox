@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, Modal, Select, Tooltip } from 'antd';
+import { App, Input, Modal, Select, Tooltip } from '@/ui';
 import {
   Ban,
   CheckCircle2,

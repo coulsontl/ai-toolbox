@@ -1,5 +1,5 @@
 import React from 'react';
-import { Checkbox, Input, Spin, Tooltip } from 'antd';
+import { Checkbox, Input, Spin, Tooltip } from '@/ui';
 import {
   ChevronLeft,
   CircleAlert,

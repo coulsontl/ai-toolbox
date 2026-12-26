@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Dropdown, Space } from 'antd';
+import { Button, Dropdown, Space } from '@/ui';
 import { LinkOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { CardShell } from '@/features/coding/shared/providerCardVariants';

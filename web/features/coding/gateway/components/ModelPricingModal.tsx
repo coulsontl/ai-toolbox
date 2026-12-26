@@ -1,6 +1,6 @@
 import React from 'react';
-import { Button, Input, Modal, Select, Spin, Table, Tooltip, message } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button, Input, Modal, Select, Spin, Table, Tooltip, message } from '@/ui';
+import type { ColumnsType } from '@/ui';
 import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

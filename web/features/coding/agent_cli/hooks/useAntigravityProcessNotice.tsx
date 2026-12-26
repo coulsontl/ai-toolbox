@@ -13,7 +13,7 @@
  */
 
 import { useCallback } from 'react';
-import { App, Button, Space } from 'antd';
+import { App, Button, Space } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import {
   getAntigravityProcessStatus,

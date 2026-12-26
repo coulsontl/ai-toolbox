@@ -5,7 +5,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Modal, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, Divider, theme, message } from 'antd';
+import { Modal, Switch, Select, Button, List, Space, Typography, Spin, Tag, Modal as AntdModal, Tabs, Tooltip, Progress, Divider, theme, message } from '@/ui';
 import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ClearOutlined, ApiOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

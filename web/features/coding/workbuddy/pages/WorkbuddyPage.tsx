@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Form, Modal, Spin } from 'antd';
+import { App, Form, Modal, Spin } from '@/ui';
 import { DatabaseOutlined, MessageOutlined } from '@ant-design/icons';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';

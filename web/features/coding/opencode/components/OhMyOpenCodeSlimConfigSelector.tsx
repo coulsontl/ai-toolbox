@@ -1,5 +1,5 @@
 import React from 'react';
-import { Select, Spin, Empty, Button, Space, message } from 'antd';
+import { Select, Spin, Empty, Button, Space, message } from '@/ui';
 import { SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { OhMyOpenCodeSlimConfig } from '@/types/ohMyOpenCodeSlim';

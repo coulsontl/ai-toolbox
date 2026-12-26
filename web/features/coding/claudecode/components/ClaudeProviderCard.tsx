@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Space, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Space, Tag, Tooltip, Typography, message } from '@/ui';
 import { ApiOutlined, CheckOutlined, CodeOutlined, CopyOutlined, DeleteOutlined, EditOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';

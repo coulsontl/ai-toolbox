@@ -7,7 +7,7 @@ import {
   Spin,
   Tooltip,
   type MenuProps,
-} from 'antd';
+} from '@/ui';
 import {
   ArrowDown,
   ArrowDownAZ,

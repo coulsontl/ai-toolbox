@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button } from 'antd';
+import { Button } from '@/ui';
 import { Copy } from 'lucide-react';
 import type { TFunction } from 'i18next';
 

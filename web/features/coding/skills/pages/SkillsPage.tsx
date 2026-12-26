@@ -5,7 +5,7 @@ import {
   message,
   Popover,
   Progress,
-} from 'antd';
+} from '@/ui';
 import {
   ChevronsDown,
   ChevronsUp,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Modal } from 'antd';
+import { App, Modal } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { copyTextToClipboard } from '@/services/clipboardApi';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';

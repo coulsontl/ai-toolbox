@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal } from 'antd';
+import { Input, Modal } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { AppButton } from '@/components/common/AppButton';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';

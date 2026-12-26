@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Drawer, Empty, Popconfirm, Switch, Tooltip } from 'antd';
+import { Button, Drawer, Empty, Popconfirm, Switch, Tooltip } from '@/ui';
 import { GripVertical, Pencil, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

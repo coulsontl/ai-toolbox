@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input } from 'antd';
+import { Input } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import styles from './GatewayPrivacySettings.module.less';
 

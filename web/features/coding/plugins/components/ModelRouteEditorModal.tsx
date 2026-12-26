@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Input, InputNumber, Modal, Select, Tooltip } from 'antd';
+import { App, Checkbox, Input, InputNumber, Modal, Select, Tooltip } from '@/ui';
 import { Save, Sparkles, Undo2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';

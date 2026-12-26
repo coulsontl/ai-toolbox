@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Modal, Form, Input, Select, Button, Space, Checkbox, Dropdown, Tag, message, InputNumber } from 'antd';
-import type { FormListFieldData } from 'antd';
+import { Modal, Form, Input, Select, Button, Space, Checkbox, Dropdown, Tag, message, InputNumber } from '@/ui';
+import type { FormListFieldData } from '@/ui';
 import { PlusOutlined, MinusCircleOutlined, ExportOutlined, HolderOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import {

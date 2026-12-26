@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Modal, Select, Tooltip } from 'antd';
+import { App, Input, InputNumber, Modal, Select, Tooltip } from '@/ui';
 import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';

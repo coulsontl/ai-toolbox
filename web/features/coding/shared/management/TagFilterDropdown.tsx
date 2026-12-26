@@ -1,5 +1,5 @@
 import React from 'react';
-import { Popover } from 'antd';
+import { Popover } from '@/ui';
 import { Check, PlusCircle } from 'lucide-react';
 import { AppSearchInput } from '@/components/common/AppInput';
 import styles from './TagFilterDropdown.module.less';

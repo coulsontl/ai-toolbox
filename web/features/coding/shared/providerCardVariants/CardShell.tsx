@@ -1,5 +1,5 @@
 import React from 'react';
-import { Card, Tooltip } from 'antd';
+import { Card, Tooltip } from '@/ui';
 import { HolderOutlined } from '@ant-design/icons';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Space, Tag } from 'antd';
+import { Button, Space, Tag } from '@/ui';
 import { DeleteOutlined, EditOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import OpenCodeStyleCard from '@/features/coding/shared/providerCardVariants/OpenCodeStyleCard';

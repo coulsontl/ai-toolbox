@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Tag, Typography } from 'antd';
+import { Modal, Button, Tag, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import type { PluginConflictItem, PluginConflictPolicy } from '@/services';

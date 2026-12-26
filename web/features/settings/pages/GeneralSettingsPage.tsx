@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Typography, Button, Select, Space, message, Modal, Table, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
+import { App, Typography, Button, Select, Space, message, Modal, Table, Input, Card, Divider, Checkbox, Tooltip } from '@/ui';
 import {
   BookOpen,
   Bot as AgentIcon,

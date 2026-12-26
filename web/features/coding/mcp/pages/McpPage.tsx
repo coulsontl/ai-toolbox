@@ -1,5 +1,5 @@
 import React, { useState, useCallback } from 'react';
-import { Drawer, Modal, Popover, message } from 'antd';
+import { Drawer, Modal, Popover, message } from '@/ui';
 import {
   ChevronRight,
   ChevronsDown,

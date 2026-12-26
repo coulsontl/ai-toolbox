@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal, Tooltip } from 'antd';
+import { Input, Modal, Tooltip } from '@/ui';
 import { ChevronRight, Plus, Search, Store } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { CustomChannelView, PluginProviderRow } from '@/services';

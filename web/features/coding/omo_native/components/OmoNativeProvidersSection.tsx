@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Button, Space, Typography } from 'antd';
+import { App, Button, Space, Typography } from '@/ui';
 import { ImportOutlined } from '@ant-design/icons';
 import { DndContext, closestCenter, type DragEndEvent } from '@dnd-kit/core';
 import { restrictToVerticalAxis, restrictToWindowEdges } from '@dnd-kit/modifiers';

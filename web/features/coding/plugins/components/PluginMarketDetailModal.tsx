@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Modal, Tooltip } from 'antd';
+import { App, Modal, Tooltip } from '@/ui';
 import { Check, Copy, Download, ExternalLink, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl } from '@/services';

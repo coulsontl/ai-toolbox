@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Select } from 'antd';
+import { App, Input, InputNumber, Select } from '@/ui';
 import {
   Activity,
   ArrowDown,

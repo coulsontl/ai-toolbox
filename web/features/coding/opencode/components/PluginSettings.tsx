@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tag, Input, Space, Empty, Typography, Collapse, message, Tooltip, Popconfirm } from 'antd';
+import { Tag, Input, Space, Empty, Typography, Collapse, message, Tooltip, Popconfirm } from '@/ui';
 import { PlusOutlined, CloseOutlined, DownOutlined, RightOutlined, ApiOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { OpenCodePluginEntry } from '@/types/opencode';

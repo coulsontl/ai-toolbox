@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Form, Input, Modal, Spin } from 'antd';
+import { App, Form, Input, Modal, Spin } from '@/ui';
 import {
   CheckCircle2,
   CircleAlert,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, App, Spin, Typography } from 'antd';
+import { Alert, App, Spin, Typography } from '@/ui';
 import { DatabaseOutlined, FileTextOutlined, MessageOutlined } from '@ant-design/icons';
 import { useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';

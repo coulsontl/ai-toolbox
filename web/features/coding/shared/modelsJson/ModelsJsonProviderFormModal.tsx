@@ -1,5 +1,5 @@
 import React from 'react';
-import { Form, Input, Modal, Typography } from 'antd';
+import { Form, Input, Modal, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type { WorkbuddyFamilyProviderView } from '@/types/workbuddyFamily';

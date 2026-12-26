@@ -1,5 +1,5 @@
 import React from 'react';
-import { Select, Tooltip } from 'antd';
+import { Select, Tooltip } from '@/ui';
 import {
   ChevronLeft,
   ChevronRight,

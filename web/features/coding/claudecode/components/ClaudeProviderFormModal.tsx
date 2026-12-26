@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Space, Button, message, Checkbox, Dropdown, Tooltip } from 'antd';
+import { Modal, Form, Input, Select, Space, Button, message, Checkbox, Dropdown, Tooltip } from '@/ui';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import InlineNotice from '@/components/common/InlineNotice';
 import { EyeInvisibleOutlined, EyeOutlined, CloudDownloadOutlined, DownOutlined, ThunderboltOutlined } from '@ant-design/icons';

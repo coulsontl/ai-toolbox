@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Input, Modal } from 'antd';
+import { App, Checkbox, Input, Modal } from '@/ui';
 import {
   CalendarClock,
   Clock,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button } from 'antd';
+import { Button } from '@/ui';
 import { Copy, Upload } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import styles from './GatewayPrivacySettings.module.less';

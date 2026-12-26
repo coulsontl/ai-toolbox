@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Button, Checkbox, Space, message, Spin, Dropdown, Tag, Modal } from 'antd';
+import { Input, Button, Checkbox, Space, message, Spin, Dropdown, Tag, Modal } from '@/ui';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Collapse, Empty, Space, Tooltip, Typography } from 'antd';
+import { Button, Collapse, Empty, Space, Tooltip, Typography } from '@/ui';
 import {
   CloudDownloadOutlined,
   DeleteOutlined,

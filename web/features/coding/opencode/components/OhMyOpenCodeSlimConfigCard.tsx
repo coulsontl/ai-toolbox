@@ -1,6 +1,6 @@
-import { Card, Typography, Space, Button, Tag, Switch, Dropdown, message, Tooltip } from 'antd';
+import { Card, Typography, Space, Button, Tag, Switch, Dropdown, message, Tooltip } from '@/ui';
 import { EditOutlined, CopyOutlined, DeleteOutlined, CheckOutlined, MoreOutlined, HolderOutlined } from '@ant-design/icons';
-import type { MenuProps } from 'antd';
+import type { MenuProps } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';

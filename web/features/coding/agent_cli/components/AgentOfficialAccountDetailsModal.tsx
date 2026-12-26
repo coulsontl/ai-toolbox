@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Descriptions, Input, Modal, Typography } from 'antd';
+import { Button, Descriptions, Input, Modal, Typography } from '@/ui';
 import { CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';

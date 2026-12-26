@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Button, Collapse, Empty, Space, Spin, Tooltip, Typography } from 'antd';
+import { App, Button, Collapse, Empty, Space, Spin, Tooltip, Typography } from '@/ui';
 import {
   AimOutlined,
   AppstoreOutlined,

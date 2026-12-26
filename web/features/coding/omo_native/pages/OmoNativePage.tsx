@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Spin } from 'antd';
+import { Alert, Spin } from '@/ui';
 import {
   ApiOutlined,
   AppstoreAddOutlined,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tooltip } from 'antd';
+import { Tooltip } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { ChevronsUp, PanelLeft, PanelRight } from 'lucide-react';
 import AiMarkIcon from '@/assets/ai-mark.png';

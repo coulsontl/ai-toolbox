@@ -1,5 +1,5 @@
 import React from 'react';
-import { Checkbox, Input, InputNumber, Modal, Select } from 'antd';
+import { Checkbox, Input, InputNumber, Modal, Select } from '@/ui';
 import { CheckCircle2, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

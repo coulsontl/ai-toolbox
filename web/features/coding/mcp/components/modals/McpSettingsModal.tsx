@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Checkbox, message, Form, Input, Space, Tooltip, Radio } from 'antd';
+import { Modal, Button, Checkbox, message, Form, Input, Space, Tooltip, Radio } from '@/ui';
 import { ClearOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';

@@ -1,8 +1,8 @@
 import React from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { Checkbox, DatePicker, Drawer, Dropdown, Empty, Input, Modal, Pagination, Select, Table } from 'antd';
-import type { MenuProps } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Checkbox, DatePicker, Drawer, Dropdown, Empty, Input, Modal, Pagination, Select, Table } from '@/ui';
+import type { MenuProps } from '@/ui';
+import type { ColumnsType } from '@/ui';
 import { save } from '@tauri-apps/plugin-dialog';
 import {
   AlertCircle,

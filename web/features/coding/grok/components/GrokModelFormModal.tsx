@@ -9,7 +9,7 @@ import {
   Typography,
   Tag,
   Divider,
-} from 'antd';
+} from '@/ui';
 import { useTranslation } from 'react-i18next';
 import {
   PRESET_MODELS,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Form, Input, message, Modal } from 'antd';
+import { Form, Input, message, Modal } from '@/ui';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { FileTextOutlined, TagsOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Empty, Tooltip } from 'antd';
+import { Empty, Tooltip } from '@/ui';
 import { RefreshCw, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

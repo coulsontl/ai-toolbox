@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Checkbox, Button, Empty } from 'antd';
+import { Modal, Checkbox, Button, Empty } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import type { GitSkillCandidate } from '../../types';
 import { flattenDescription } from '../../utils/skillDescription';

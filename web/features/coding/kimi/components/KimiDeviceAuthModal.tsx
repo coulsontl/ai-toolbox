@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Modal, Space, Typography, message } from 'antd';
+import { Button, Modal, Space, Typography, message } from '@/ui';
 import { CopyOutlined, LinkOutlined } from '@ant-design/icons';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';

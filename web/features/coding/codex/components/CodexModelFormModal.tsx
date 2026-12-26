@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, InputNumber, Select, Tag, Divider, Typography } from 'antd';
+import { Modal, Form, Input, InputNumber, Select, Tag, Divider, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import {
   PRESET_MODELS,

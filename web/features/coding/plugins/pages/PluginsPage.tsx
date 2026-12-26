@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Spin } from 'antd';
+import { App, Spin } from '@/ui';
 import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';

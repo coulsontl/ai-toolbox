@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Checkbox, Button, Empty, message, Spin, Tooltip, Dropdown } from 'antd';
+import { Modal, Checkbox, Button, Empty, message, Spin, Tooltip, Dropdown } from '@/ui';
 import { WarningOutlined, FolderOpenOutlined, PlusOutlined } from '@ant-design/icons';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';

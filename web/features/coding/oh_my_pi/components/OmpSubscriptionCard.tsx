@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button, Modal, Space, Typography, message } from 'antd';
+import { Alert, Button, Modal, Space, Typography, message } from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import { CopyOutlined, ReloadOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';

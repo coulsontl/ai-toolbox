@@ -1,5 +1,5 @@
 import React from 'react';
-import { Drawer, Input, InputNumber, Tooltip } from 'antd';
+import { Drawer, Input, InputNumber, Tooltip } from '@/ui';
 import {
   Check,
   ChevronRight,

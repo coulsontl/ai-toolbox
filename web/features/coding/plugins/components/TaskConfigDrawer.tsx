@@ -6,7 +6,7 @@ import {
   InputNumber,
   Select,
   TimePicker,
-} from 'antd';
+} from '@/ui';
 import dayjs from 'dayjs';
 import { Save, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';

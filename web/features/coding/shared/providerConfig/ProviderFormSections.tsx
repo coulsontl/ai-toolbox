@@ -1,5 +1,5 @@
 import React from 'react';
-import { Form } from 'antd';
+import { Form } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import BillingConfigCollapse from '@/features/coding/shared/providerBilling/BillingConfigCollapse';
 import type { BillingConfigState } from '@/features/coding/shared/providerBilling/billingConfigUtils';

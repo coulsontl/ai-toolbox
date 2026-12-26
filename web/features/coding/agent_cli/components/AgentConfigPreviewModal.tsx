@@ -1,5 +1,5 @@
 import { useState, type FC, type ReactNode } from 'react';
-import { Empty, Modal, Spin, Typography } from 'antd';
+import { Empty, Modal, Spin, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';

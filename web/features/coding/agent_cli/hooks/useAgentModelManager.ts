@@ -1,5 +1,5 @@
 import React from 'react';
-import { App } from 'antd';
+import { App } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import type { FetchModelsApplyResult } from '@/components/common/FetchModelsModal/types';
 import type { ModelFormValues } from '@/components/common/ModelFormModal';

@@ -1,7 +1,7 @@
 import React from 'react';
 import { useProviderSharing } from '@/features/coding/shared/providerShare';
 import AllApiHubIcon from '@/components/common/AllApiHubIcon';
-import { Typography, Button, Space, message, Modal } from 'antd';
+import { Typography, Button, Space, message, Modal } from '@/ui';
 import {
   DatabaseOutlined,
   ExclamationCircleOutlined,

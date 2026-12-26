@@ -23,7 +23,7 @@ import {
   Tooltip,
   Typography,
   message,
-} from 'antd';
+} from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { open } from '@tauri-apps/plugin-dialog';

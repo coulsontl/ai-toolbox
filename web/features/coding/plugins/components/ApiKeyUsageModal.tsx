@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Spin } from 'antd';
+import { Modal, Spin } from '@/ui';
 import { BarChart3 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

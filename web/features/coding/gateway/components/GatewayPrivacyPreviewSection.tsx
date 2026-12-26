@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Input } from 'antd';
+import { Button, Input } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import type { GatewayPrivacyPreview } from '@/services/gatewayPrivacyApi';
 import { privacyActionLabel, privacyKindLabel } from '../utils/gatewayPrivacyLabels';

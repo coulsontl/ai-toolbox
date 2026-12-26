@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Input, Popconfirm, Typography, message } from 'antd';
+import { Button, Input, Popconfirm, Typography, message } from '@/ui';
 import { Globe, Plus, RefreshCw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';

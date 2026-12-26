@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button, Space, Spin, Tag, Tooltip } from 'antd';
+import { Alert, Button, Space, Spin, Tag, Tooltip } from '@/ui';
 import { CheckOutlined, LinkOutlined, SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import AppliedTag from '@/components/common/AppliedTag';

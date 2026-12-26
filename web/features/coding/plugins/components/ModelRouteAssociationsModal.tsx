@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
+import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from '@/ui';
 import { Filter, Plus, Save, Search, Trash2, TriangleAlert, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import FieldHelp from '@/components/common/FieldHelp';

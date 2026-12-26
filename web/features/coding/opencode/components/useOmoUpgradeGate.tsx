@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Modal, Typography, message } from 'antd';
+import { Button, Modal, Typography, message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { useSettingsStore } from '@/stores';
 

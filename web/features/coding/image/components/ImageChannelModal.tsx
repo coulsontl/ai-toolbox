@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Modal, Select, Switch } from 'antd';
+import { App, Input, InputNumber, Modal, Select, Switch } from '@/ui';
 import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { AppButton } from '@/components/common/AppButton';

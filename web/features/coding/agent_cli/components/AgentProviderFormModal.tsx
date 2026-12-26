@@ -1,5 +1,5 @@
 import React from 'react';
-import { Form, Input, Modal, Select, Spin, Typography } from 'antd';
+import { Form, Input, Modal, Select, Spin, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { useAppStore } from '@/stores';

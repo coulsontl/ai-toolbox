@@ -1,5 +1,5 @@
 import React from 'react';
-import { Typography, Card } from 'antd';
+import { Typography, Card } from '@/ui';
 import { FileTextOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 

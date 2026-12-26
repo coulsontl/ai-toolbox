@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Space, Tag, Tooltip } from 'antd';
+import { Button, Space, Tag, Tooltip } from '@/ui';
 import {
   CopyOutlined,
   DeleteOutlined,

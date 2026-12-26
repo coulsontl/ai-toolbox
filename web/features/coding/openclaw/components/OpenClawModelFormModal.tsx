@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Button, InputNumber, Tag, Divider, Row, Col, Typography, Checkbox } from 'antd';
+import { Modal, Form, Input, Button, InputNumber, Tag, Divider, Row, Col, Typography, Checkbox } from '@/ui';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { RightOutlined, DownOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';

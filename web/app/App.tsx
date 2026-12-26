@@ -1,5 +1,5 @@
 import React from 'react';
-import { Spin } from 'antd';
+import { Spin } from '@/ui';
 import { RouterProvider } from 'react-router-dom';
 import { emit } from '@tauri-apps/api/event';
 import { router } from './routes';

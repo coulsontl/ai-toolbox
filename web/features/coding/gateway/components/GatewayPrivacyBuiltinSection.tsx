@@ -1,5 +1,5 @@
 import React from 'react';
-import { Switch } from 'antd';
+import { Switch } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import styles from './GatewayPrivacySettings.module.less';
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Empty } from 'antd';
+import { Empty } from '@/ui';
 import { BarChart3 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

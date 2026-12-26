@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, Modal, Select, Spin } from 'antd';
+import { App, Input, Modal, Select, Spin } from '@/ui';
 import {
   ChevronRight,
   ExternalLink,

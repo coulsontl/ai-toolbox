@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Dropdown, Space, Tag, Tooltip, Typography } from 'antd';
+import { Button, Dropdown, Space, Tag, Tooltip, Typography } from '@/ui';
 import { ApiOutlined, MoreOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import ProviderNameLink from '@/components/common/ProviderNameLink';

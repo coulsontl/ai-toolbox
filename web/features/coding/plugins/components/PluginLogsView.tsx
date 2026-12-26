@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Tooltip } from 'antd';
+import { App, Tooltip } from '@/ui';
 import {
   Activity,
   Copy,

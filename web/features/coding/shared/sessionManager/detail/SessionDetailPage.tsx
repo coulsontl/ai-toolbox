@@ -6,7 +6,7 @@ import {
   Modal,
   Radio,
   message,
-} from 'antd';
+} from '@/ui';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';

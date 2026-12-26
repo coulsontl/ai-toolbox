@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from 'antd';
+import { App, Input, InputNumber, Modal, Select, Switch, Tooltip } from '@/ui';
 import { Check, Eraser, Gauge, Plus, Radar, RefreshCw, Trash2, Undo2 } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';

@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Modal, Button, Tag, Checkbox, message, Dropdown } from 'antd';
+import { Modal, Button, Tag, Checkbox, message, Dropdown } from '@/ui';
 import { PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useMcpTools } from '../../hooks/useMcpTools';

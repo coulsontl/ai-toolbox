@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Collapse, Input, Space, Switch, Typography, message } from 'antd';
+import { Button, Collapse, Input, Space, Switch, Typography, message } from '@/ui';
 import { FileTextOutlined, SaveOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { HermesMemoryKind, HermesMemoryLimits } from '@/types/hermes';

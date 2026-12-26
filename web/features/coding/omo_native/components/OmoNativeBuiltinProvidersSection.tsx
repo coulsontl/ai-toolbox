@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Collapse, Empty, Space, Spin, Tooltip, Typography } from 'antd';
+import { Button, Collapse, Empty, Space, Spin, Tooltip, Typography } from '@/ui';
 import { FileOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import OfficialProviderCard from '@/components/common/OfficialProviderCard';

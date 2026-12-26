@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Drawer, Radio, Select, Spin, Switch } from 'antd';
+import { App, Checkbox, Drawer, Radio, Select, Spin, Switch } from '@/ui';
 import { Save, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';

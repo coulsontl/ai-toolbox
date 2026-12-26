@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button, Space, Spin } from 'antd';
+import { Alert, Button, Space, Spin } from '@/ui';
 import { SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { CardShell } from '@/features/coding/shared/providerCardVariants';

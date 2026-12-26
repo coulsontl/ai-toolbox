@@ -1,5 +1,5 @@
 import React from 'react';
-import { Checkbox, Typography } from 'antd';
+import { Checkbox, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 
 import type { CodexCleanupOptions } from './types';

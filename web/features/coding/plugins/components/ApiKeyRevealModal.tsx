@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Modal, Spin } from 'antd';
+import { App, Modal, Spin } from '@/ui';
 import { Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';

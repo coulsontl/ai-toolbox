@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Dropdown, Modal, Spin, Tooltip } from 'antd';
+import { App, Checkbox, Dropdown, Modal, Spin, Tooltip } from '@/ui';
 import {
   ArrowDownAZ,
   ArrowUpAZ,

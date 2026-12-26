@@ -13,7 +13,7 @@ import {
   Space,
   Switch,
   Typography,
-} from 'antd';
+} from '@/ui';
 import { DownOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import HeadersEditor from '@/components/common/HeadersEditor';

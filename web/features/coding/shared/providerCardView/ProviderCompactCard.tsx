@@ -1,5 +1,5 @@
 import React from 'react';
-import { Drawer, Dropdown, Modal, Tooltip } from 'antd';
+import { Drawer, Dropdown, Modal, Tooltip } from '@/ui';
 import { HolderOutlined, MoreOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';

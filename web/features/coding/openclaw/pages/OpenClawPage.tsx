@@ -7,7 +7,7 @@ import {
   Collapse,
   Alert,
   Modal,
-} from 'antd';
+} from '@/ui';
 import {
   EditOutlined,
   DatabaseOutlined,

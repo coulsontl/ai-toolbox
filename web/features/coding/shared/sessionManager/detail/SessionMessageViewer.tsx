@@ -1,5 +1,5 @@
 import React from 'react';
-import { Empty } from 'antd';
+import { Empty } from '@/ui';
 import type { TFunction } from 'i18next';
 
 import type { SessionMessage } from '../types';

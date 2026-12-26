@@ -6,7 +6,7 @@ import {
   Modal,
   Select,
   Typography,
-} from 'antd';
+} from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import { DownOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';

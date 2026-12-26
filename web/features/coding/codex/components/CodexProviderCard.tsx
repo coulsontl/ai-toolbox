@@ -6,7 +6,7 @@ import {
   Typography,
   Tooltip,
   message,
-} from 'antd';
+} from '@/ui';
 import {
   ApiOutlined,
   CheckOutlined,

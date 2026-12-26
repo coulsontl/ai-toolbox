@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Modal, Spin } from 'antd';
+import { App, Checkbox, Modal, Spin } from '@/ui';
 import { Check, Send, TriangleAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

@@ -9,7 +9,7 @@ import {
   Tag,
   Typography,
   type FormInstance,
-} from 'antd';
+} from '@/ui';
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';

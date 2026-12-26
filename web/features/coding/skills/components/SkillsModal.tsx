@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Space, Dropdown, MenuProps } from 'antd';
+import { Modal, Button, Space, Dropdown, MenuProps } from '@/ui';
 import {
   FileTextOutlined,
   PlusOutlined,

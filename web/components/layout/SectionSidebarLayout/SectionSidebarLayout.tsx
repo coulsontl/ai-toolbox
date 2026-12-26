@@ -1,8 +1,8 @@
 import React from 'react';
-import { Menu, Tooltip, Typography } from 'antd';
+import { Menu, Tooltip, Typography } from '@/ui';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { MenuProps } from 'antd';
+import type { MenuProps } from '@/ui';
 import styles from './SectionSidebarLayout.module.less';
 
 export type SidebarSectionMarker = {

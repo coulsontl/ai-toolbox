@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Empty, Space, Tag, Tooltip, Typography } from 'antd';
+import { Button, Empty, Space, Tag, Tooltip, Typography } from '@/ui';
 import {
   CheckOutlined,
   DeleteOutlined,

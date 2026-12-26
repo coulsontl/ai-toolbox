@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button, Space, Typography } from 'antd';
+import { Alert, Button, Space, Typography } from '@/ui';
 import { ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { OpenClawHealthWarning } from '@/types/openclaw';

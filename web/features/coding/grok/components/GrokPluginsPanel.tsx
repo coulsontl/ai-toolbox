@@ -10,7 +10,7 @@ import {
   Tag,
   Typography,
   message,
-} from 'antd';
+} from '@/ui';
 import {
   CheckCircleOutlined,
   CloudDownloadOutlined,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Form, Input, Modal, Space, Typography, message } from 'antd';
+import { Button, Form, Input, Modal, Space, Typography, message } from '@/ui';
 import { ExclamationCircleOutlined, FolderOpenOutlined, InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 

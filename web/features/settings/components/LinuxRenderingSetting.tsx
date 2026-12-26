@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Select, Typography } from 'antd';
+import { Button, Select, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import {
   getLinuxWebviewRendering,

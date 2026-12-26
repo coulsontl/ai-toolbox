@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Button, Typography, Select, Collapse, Space, message, Divider } from 'antd';
+import { Modal, Form, Input, Button, Typography, Select, Collapse, Space, message, Divider } from '@/ui';
 import { MoreOutlined, PlusOutlined, DeleteOutlined, SwapOutlined, ImportOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import {

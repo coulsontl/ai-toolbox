@@ -11,7 +11,7 @@ import {
   Space,
   Tag,
   Typography,
-} from 'antd';
+} from '@/ui';
 import { labelWithHelp } from '@/components/common/FieldHelp';
 import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
 import { useTranslation } from 'react-i18next';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Collapse, Form, Space, Typography } from 'antd';
+import { App, Collapse, Form, Space, Typography } from '@/ui';
 import { SettingOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import JsoncEditor from '@/components/common/JsoncEditor';

@@ -9,7 +9,7 @@ import {
   Switch,
   Tag,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   ApiOutlined,
   CheckCircleOutlined,

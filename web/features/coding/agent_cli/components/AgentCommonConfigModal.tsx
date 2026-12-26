@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Button, Modal, Spin } from 'antd';
+import { App, Button, Modal, Spin } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';

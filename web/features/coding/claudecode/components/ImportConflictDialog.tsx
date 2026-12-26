@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Radio, Space, Typography } from 'antd';
+import { Modal, Radio, Space, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import type { ImportConflictInfo, ImportConflictAction } from '@/types/claudecode';

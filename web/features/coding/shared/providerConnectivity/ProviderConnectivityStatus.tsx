@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tooltip, theme } from 'antd';
+import { Tooltip, theme } from '@/ui';
 import { LoadingOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { ProviderConnectivityStatusItem } from '@/components/common/ProviderCard/types';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Input, Button, type InputRef } from 'antd';
+import { Modal, Input, Button, type InputRef } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import {
   suggestSkillAlias,

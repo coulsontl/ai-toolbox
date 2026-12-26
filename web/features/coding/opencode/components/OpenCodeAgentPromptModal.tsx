@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Modal } from 'antd';
+import { Button, Modal } from '@/ui';
 import { useTranslation } from 'react-i18next';
 
 import MarkdownEditor from '@/components/common/MarkdownEditor';

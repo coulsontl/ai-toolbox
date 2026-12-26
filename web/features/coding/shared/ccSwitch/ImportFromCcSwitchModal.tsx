@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Checkbox, Button, Empty, Spin, Typography, Tag, Input, message } from 'antd';
+import { Modal, Checkbox, Button, Empty, Spin, Typography, Tag, Input, message } from '@/ui';
 import { ApiOutlined, CloudServerOutlined, AppstoreOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import {

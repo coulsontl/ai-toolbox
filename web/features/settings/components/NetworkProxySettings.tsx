@@ -1,6 +1,6 @@
 import React from 'react';
-import { App, Button, Input, Select, Spin, Table, Tooltip } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { App, Button, Input, Select, Spin, Table, Tooltip } from '@/ui';
+import type { ColumnsType } from '@/ui';
 import {
   Activity,
   Loader2,

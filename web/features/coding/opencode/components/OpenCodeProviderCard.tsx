@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Modal, Space, Tag, Tooltip } from 'antd';
+import { Button, Modal, Space, Tag, Tooltip } from '@/ui';
 import { CopyOutlined, DeleteOutlined, EditOutlined } from '@ant-design/icons';
 import { Share2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';

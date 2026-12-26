@@ -12,7 +12,7 @@ import {
   Tag,
   Tooltip,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   AppstoreAddOutlined,
   DeleteOutlined,

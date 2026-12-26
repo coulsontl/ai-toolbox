@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, InputNumber, Button, Checkbox, message, Form, Input, Space, Tooltip, Radio } from 'antd';
+import { Modal, InputNumber, Button, Checkbox, message, Form, Input, Space, Tooltip, Radio } from '@/ui';
 import { FolderOpenOutlined, DeleteOutlined, PlusOutlined, ClearOutlined, ReloadOutlined, SwapOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';

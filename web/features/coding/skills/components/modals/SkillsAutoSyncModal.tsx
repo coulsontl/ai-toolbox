@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Checkbox, Modal, Tooltip, message } from 'antd';
+import { Button, Checkbox, Modal, Tooltip, message } from '@/ui';
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';

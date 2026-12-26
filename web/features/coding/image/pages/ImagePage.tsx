@@ -33,7 +33,7 @@ import {
   Tag,
   Typography,
   Upload,
-} from 'antd';
+} from '@/ui';
 import { ExclamationCircleOutlined } from '@ant-design/icons';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';

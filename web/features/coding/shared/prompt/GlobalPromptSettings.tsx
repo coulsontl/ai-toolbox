@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Collapse, Empty, Modal, Space, Spin, Typography, message } from 'antd';
+import { Button, Collapse, Empty, Modal, Space, Spin, Typography, message } from '@/ui';
 import { FileTextOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { LOCAL_CONFIG_ID } from '../localConfig';

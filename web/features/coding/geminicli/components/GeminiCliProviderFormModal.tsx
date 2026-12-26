@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Form, Input, message, Modal, Select, Typography } from 'antd';
+import { Button, Form, Input, message, Modal, Select, Typography } from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { CloudDownloadOutlined, EyeInvisibleOutlined, EyeOutlined } from '@ant-design/icons';

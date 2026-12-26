@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Button, Collapse, Space, Typography, message } from 'antd';
+import { App, Button, Collapse, Space, Typography, message } from '@/ui';
 import {
   DndContext,
   KeyboardSensor,

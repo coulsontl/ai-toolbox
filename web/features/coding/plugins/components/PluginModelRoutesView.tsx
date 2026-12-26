@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Spin, Tooltip } from 'antd';
+import { App, Checkbox, Spin, Tooltip } from '@/ui';
 import {
   Boxes,
   ChevronDown,

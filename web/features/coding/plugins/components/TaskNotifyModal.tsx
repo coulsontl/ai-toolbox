@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Dropdown, Input, Modal, Switch, Tooltip } from 'antd';
+import { App, Dropdown, Input, Modal, Switch, Tooltip } from '@/ui';
 import {
   ChevronDown,
   ChevronUp,

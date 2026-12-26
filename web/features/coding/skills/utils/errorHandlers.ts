@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, message } from 'antd';
+import { Modal, message } from '@/ui';
 import type { TFunction } from 'i18next';
 import { formatGitError, isGitError } from './gitErrorParser';
 import type { ToolOption } from '../types';

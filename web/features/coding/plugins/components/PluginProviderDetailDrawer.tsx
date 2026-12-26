@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Drawer, Dropdown, Input, Popover, Select, Spin, Switch, Tooltip } from 'antd';
+import { App, Drawer, Dropdown, Input, Popover, Select, Spin, Switch, Tooltip } from '@/ui';
 import {
   Brain,
   CalendarCheck,

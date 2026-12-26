@@ -1,6 +1,6 @@
 import React from 'react';
 import { Globe, Plus, Trash2 } from 'lucide-react';
-import { Dropdown, type MenuProps } from 'antd';
+import { Dropdown, type MenuProps } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import ProviderConfigCollapse from '@/features/coding/shared/providerConfig/ProviderConfigCollapse';
 import {

@@ -1,9 +1,9 @@
 import React from 'react';
-import { DatePicker, Empty, Select, Switch, Table, Tooltip } from 'antd';
+import { DatePicker, Empty, Select, Switch, Table, Tooltip } from '@/ui';
 import { listen } from '@tauri-apps/api/event';
 import { platform } from '@tauri-apps/plugin-os';
 import dayjs from 'dayjs';
-import type { ColumnsType } from 'antd/es/table';
+import type { ColumnsType } from '@/ui';
 import {
   AlertCircle,
   ArrowLeftRight,

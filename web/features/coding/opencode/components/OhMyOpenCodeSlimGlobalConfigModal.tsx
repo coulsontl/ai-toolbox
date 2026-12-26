@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Collapse, Form, Modal, Select, message } from 'antd';
+import { Button, Collapse, Form, Modal, Select, message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import JsonEditor from '@/components/common/JsonEditor';

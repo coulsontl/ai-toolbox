@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Modal, Spin } from 'antd';
+import { App, Modal, Spin } from '@/ui';
 import { Check, FolderLock, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Input, Modal, Switch, Tooltip } from 'antd';
+import { App, Checkbox, Input, Modal, Switch, Tooltip } from '@/ui';
 import {
   Copy,
   Eraser,

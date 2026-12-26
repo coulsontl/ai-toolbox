@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal } from 'antd';
+import { Modal } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { reconcileProviderSelection } from './providerBatchOperations';
 

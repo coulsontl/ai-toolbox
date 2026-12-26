@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Button, Select, Collapse, Input } from 'antd';
+import { Modal, Form, Button, Select, Collapse, Input } from '@/ui';
 import { ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Space, Button, message, Typography, Switch } from 'antd';
+import { Modal, Form, Input, Select, Space, Button, message, Typography, Switch } from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
   CloudDownloadOutlined,

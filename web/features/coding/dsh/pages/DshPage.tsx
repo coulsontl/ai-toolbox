@@ -12,7 +12,7 @@ import {
   Spin,
   Typography,
   message,
-} from 'antd';
+} from '@/ui';
 import {
   CloudSyncOutlined,
   DatabaseOutlined,

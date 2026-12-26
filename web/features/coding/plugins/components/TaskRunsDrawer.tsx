@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Drawer } from 'antd';
+import { App, Drawer } from '@/ui';
 import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

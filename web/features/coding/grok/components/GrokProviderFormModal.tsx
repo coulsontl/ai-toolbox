@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Select, Space, Button, message, Typography } from 'antd';
+import { Modal, Form, Input, Select, Space, Button, message, Typography } from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import ImeSafeInput from '@/components/common/ImeSafeInput';

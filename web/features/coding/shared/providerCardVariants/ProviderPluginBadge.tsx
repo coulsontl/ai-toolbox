@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tooltip } from 'antd';
+import { Tooltip } from '@/ui';
 import type { ProviderCardState } from './types';
 
 type PluginBadge = NonNullable<ProviderCardState['pluginBadge']>;

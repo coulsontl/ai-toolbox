@@ -5,7 +5,7 @@ import {
   Spin,
   Tooltip,
   type MenuProps,
-} from 'antd';
+} from '@/ui';
 import {
   BarChart3,
   Copy,

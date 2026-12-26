@@ -1,5 +1,5 @@
 import React from 'react';
-import { message } from 'antd';
+import { message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { platform } from '@tauri-apps/plugin-os';
 import SidebarSettingsModal, {

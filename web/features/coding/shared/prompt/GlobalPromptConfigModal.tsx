@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Form, Input, Modal, Select, Typography } from 'antd';
+import { Button, Form, Input, Modal, Select, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { LOCAL_CONFIG_ID } from '../localConfig';
 import InlineNotice from '@/components/common/InlineNotice';

@@ -9,7 +9,7 @@ import {
   Switch,
   Tooltip,
   Typography,
-} from 'antd';
+} from '@/ui';
 import { DownOutlined, QuestionCircleOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';

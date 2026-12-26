@@ -1,5 +1,5 @@
 import React from 'react';
-import { Select } from 'antd';
+import { Select } from '@/ui';
 import { normalizeChannelTags } from '../utils/customChannelHelpers';
 
 interface ChannelTagsInputProps {

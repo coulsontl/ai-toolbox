@@ -1,5 +1,5 @@
-import { Typography } from 'antd';
-import type { MenuProps } from 'antd';
+import { Typography } from '@/ui';
+import type { MenuProps } from '@/ui';
 import {
   CopyOutlined,
   DeleteOutlined,

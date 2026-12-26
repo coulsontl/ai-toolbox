@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button } from 'antd';
+import { Alert, Button } from '@/ui';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import {

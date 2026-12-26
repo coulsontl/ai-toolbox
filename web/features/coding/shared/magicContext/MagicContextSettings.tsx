@@ -13,7 +13,7 @@ import {
   Switch,
   Tag,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   BugOutlined,
   EditOutlined,

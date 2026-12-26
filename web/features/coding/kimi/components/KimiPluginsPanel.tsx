@@ -1,5 +1,5 @@
 import React from 'react';
-import { Empty, Table, Tag, Typography } from 'antd';
+import { Empty, Table, Tag, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import type { KimiPlugin } from '@/types/kimi';
 import styles from './KimiPluginsPanel.module.less';

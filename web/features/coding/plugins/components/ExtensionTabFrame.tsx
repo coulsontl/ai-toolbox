@@ -1,5 +1,5 @@
 import React from 'react';
-import { Checkbox, Modal, Spin } from 'antd';
+import { Checkbox, Modal, Spin } from '@/ui';
 import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';

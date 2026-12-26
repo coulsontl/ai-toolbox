@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Dropdown, Select, Spin, Tooltip, type MenuProps } from 'antd';
+import { App, Dropdown, Select, Spin, Tooltip, type MenuProps } from '@/ui';
 import {
   Bot,
   Check,

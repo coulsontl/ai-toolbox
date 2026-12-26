@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Input, Switch, Tag } from 'antd';
+import { Button, Input, Switch, Tag } from '@/ui';
 import { Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

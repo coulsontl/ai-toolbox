@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Space, Typography, message } from 'antd';
+import { Button, Space, Typography, message } from '@/ui';
 import { CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { middleEllipsis } from '@/utils/middleEllipsis';

@@ -1,6 +1,6 @@
 import React from 'react';
 import { ClockCircleOutlined, CopyOutlined, DeleteOutlined, FolderOpenOutlined } from '@ant-design/icons';
-import { Button, Checkbox, Tag } from 'antd';
+import { Button, Checkbox, Tag } from '@/ui';
 import { useTranslation } from 'react-i18next';
 
 import { VirtualGrid } from '@/features/coding/shared/management';

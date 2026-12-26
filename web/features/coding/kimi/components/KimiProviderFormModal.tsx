@@ -8,7 +8,7 @@ import {
   Tooltip,
   Typography,
   message,
-} from 'antd';
+} from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import { InfoCircleOutlined } from '@ant-design/icons';
 import { FileCode2 } from 'lucide-react';

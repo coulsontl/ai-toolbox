@@ -1,5 +1,5 @@
 import React from 'react';
-import { Checkbox, Input, Modal, Tooltip } from 'antd';
+import { Checkbox, Input, Modal, Tooltip } from '@/ui';
 import { Play, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

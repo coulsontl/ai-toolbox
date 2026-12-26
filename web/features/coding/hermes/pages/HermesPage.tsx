@@ -13,7 +13,7 @@ import {
   Tooltip,
   Typography,
   message,
-} from 'antd';
+} from '@/ui';
 import {
   DatabaseOutlined,
   DownOutlined,

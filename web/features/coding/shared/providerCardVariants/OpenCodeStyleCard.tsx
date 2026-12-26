@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Dropdown, Popconfirm, Space, Tooltip, Typography } from 'antd';
+import { Button, Dropdown, Popconfirm, Space, Tooltip, Typography } from '@/ui';
 import {
   CopyOutlined,
   DeleteOutlined,

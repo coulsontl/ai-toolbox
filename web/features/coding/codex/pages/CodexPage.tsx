@@ -1,5 +1,5 @@
 import React from 'react';
-import { Typography, Button, Space, message, Modal, Collapse, Descriptions, Checkbox, Drawer, Input, Badge, Tooltip } from 'antd';
+import { Typography, Button, Space, message, Modal, Collapse, Descriptions, Checkbox, Drawer, Input, Badge, Tooltip } from '@/ui';
 import { AppstoreOutlined, SyncOutlined, ClearOutlined, ExclamationCircleOutlined, LinkOutlined, DatabaseOutlined, ImportOutlined, FileTextOutlined, CopyOutlined, MessageOutlined, BulbOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';

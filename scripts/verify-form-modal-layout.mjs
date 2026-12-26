@@ -50,8 +50,9 @@
  *   `help=` (antd's `help` collapses the row gap and hides `rules` errors).
  * - Every `*ProviderFormModal.tsx` / `*ProviderModal.tsx` passes
  *   `width={STANDARD_FORM_MODAL_WIDTH}` from `components/common/modalLayout.ts`
- *   instead of a per-file pixel width (`ImportPluginProviderModal.tsx` is
- *   exempt).
+ *   (or `preset="form"` on the `@/ui` `Modal`, which applies the same standard
+ *   width and centered default) instead of a per-file pixel width
+ *   (`ImportPluginProviderModal.tsx` is exempt).
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -408,14 +409,17 @@ for (const file of files) {
     }
   }
 
-  // Every provider form modal takes its width from the shared constant.
+  // Every provider form modal takes its width from the shared standard,
+  // either via the constant or via `@/ui`'s `preset="form"`.
   if (WIDTH_GUARDED_FILE.test(relative) && !WIDTH_GUARD_EXEMPT_FILES.has(relative)) {
-    if (/width=\{STANDARD_FORM_MODAL_WIDTH\}/.test(code)) {
+    const usesStandardWidth = /width=\{STANDARD_FORM_MODAL_WIDTH\}/.test(code);
+    const usesFormPreset = /\bpreset\s*=\s*(?:"form"|'form'|\{\s*["']form["']\s*\})/.test(code);
+    if (usesStandardWidth || usesFormPreset) {
       widthGuardedCount += 1;
     } else {
       violations.push({
         file: relative,
-        problem: 'does not pass `width={STANDARD_FORM_MODAL_WIDTH}` to its provider <Modal> — import it from `@/components/common/modalLayout`',
+        problem: 'does not pass `width={STANDARD_FORM_MODAL_WIDTH}` or `preset="form"` to its provider <Modal> — use `@/ui` Modal preset or import the constant from `@/components/common/modalLayout`',
       });
     }
   }
@@ -499,7 +503,7 @@ if (violations.length > 0) {
       console.error(
         'Fix (provider dialogs): use `layout="horizontal"` (with `labelCol` / `wrapperCol`);\n'
           + 'do not pass `MODEL_FORM_LAYOUT` here. Provider dialogs must also pass\n'
-          + '`width={STANDARD_FORM_MODAL_WIDTH}` from `@/components/common/modalLayout`.\n'
+          + '`width={STANDARD_FORM_MODAL_WIDTH}` or `preset="form"` on the provider `<Modal>`.\n'
           + 'See docs/new-cli-onboarding-sop.md §4.0.2-A.',
       );
     }

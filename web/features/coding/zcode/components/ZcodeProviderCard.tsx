@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Space, Tag, Typography } from 'antd';
+import { Button, Space, Tag, Typography } from '@/ui';
 import { CopyOutlined, DeleteOutlined, EditOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import AppliedTag from '@/components/common/AppliedTag';

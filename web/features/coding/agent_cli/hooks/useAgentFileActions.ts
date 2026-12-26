@@ -1,5 +1,5 @@
 import React from 'react';
-import { App } from 'antd';
+import { App } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import {

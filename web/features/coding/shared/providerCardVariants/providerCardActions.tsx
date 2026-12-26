@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Tooltip } from 'antd';
+import { Button, Tooltip } from '@/ui';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { useTranslation } from 'react-i18next';
 import type { ProviderCardActions } from './types';

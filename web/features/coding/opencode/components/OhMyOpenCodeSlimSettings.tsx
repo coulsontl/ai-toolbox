@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Typography, Collapse, Empty, Spin, Space, message, Modal, Alert, Tag } from 'antd';
+import { Button, Typography, Collapse, Empty, Spin, Space, message, Modal, Alert, Tag } from '@/ui';
 import { PlusOutlined, LinkOutlined, WarningOutlined, AppstoreOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import {

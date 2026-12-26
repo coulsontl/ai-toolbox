@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Form, Input, Button, Checkbox, Space, Dropdown, Select, message, Tooltip } from 'antd';
+import { Modal, Form, Input, Button, Checkbox, Space, Dropdown, Select, message, Tooltip } from '@/ui';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {

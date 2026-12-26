@@ -4,7 +4,7 @@ import styles from './AppSwitch.module.less';
 export type AppSwitchSize = 'md' | 'sm';
 
 export interface AppSwitchProps {
-  checked: boolean;
+  checked?: boolean;
   onChange?: (checked: boolean, event: React.MouseEvent<HTMLButtonElement>) => void;
   /** `md` is the 32×19 default; `sm` is the 28×16 compact scale. */
   size?: AppSwitchSize;
@@ -30,7 +30,7 @@ const joinClassNames = (...classNames: Array<string | false | null | undefined>)
  * relies on theme CSS variables so light and dark modes stay balanced.
  */
 export function AppSwitch({
-  checked,
+  checked = false,
   onChange,
   size = 'md',
   disabled = false,

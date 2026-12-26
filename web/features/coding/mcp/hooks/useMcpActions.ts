@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { message } from 'antd';
+import { message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { useMcpStore } from '../stores/mcpStore';
 import * as mcpApi from '../services/mcpApi';

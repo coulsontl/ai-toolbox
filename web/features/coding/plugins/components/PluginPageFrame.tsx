@@ -1,5 +1,5 @@
 import React from 'react';
-import { Spin, Tooltip } from 'antd';
+import { Spin, Tooltip } from '@/ui';
 import { RefreshCw, Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

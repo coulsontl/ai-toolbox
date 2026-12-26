@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Select, Spin, Tooltip } from 'antd';
+import { App, Checkbox, Select, Spin, Tooltip } from '@/ui';
 import { listen } from '@tauri-apps/api/event';
 import {
   Check,

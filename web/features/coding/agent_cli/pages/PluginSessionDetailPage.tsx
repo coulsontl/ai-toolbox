@@ -1,5 +1,5 @@
 import React from 'react';
-import { Empty, Spin } from 'antd';
+import { Empty, Spin } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router-dom';
 

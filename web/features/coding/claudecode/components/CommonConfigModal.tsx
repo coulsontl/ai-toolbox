@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Checkbox, message } from 'antd';
+import { Modal, Button, Checkbox, message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import {
   extractClaudeCommonConfigFromCurrentFile,

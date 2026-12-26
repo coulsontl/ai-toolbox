@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Card, Dropdown, Space, Tag, Typography, theme } from 'antd';
+import { Button, Card, Dropdown, Space, Tag, Typography, theme } from '@/ui';
 import {
   CheckOutlined,
   DeleteOutlined,
@@ -10,7 +10,7 @@ import {
   StopOutlined,
   UpOutlined,
 } from '@ant-design/icons';
-import type { MenuProps } from 'antd';
+import type { MenuProps } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { LOCAL_CONFIG_ID } from '../localConfig';
 import { useSortable } from '@dnd-kit/sortable';

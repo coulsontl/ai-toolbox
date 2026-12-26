@@ -1,6 +1,6 @@
 import React from 'react';
-import { Button, Empty, Input, InputNumber, Modal, Select, Switch, Table } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button, Empty, Input, InputNumber, Modal, Select, Switch, Table } from '@/ui';
+import type { ColumnsType } from '@/ui';
 import { Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

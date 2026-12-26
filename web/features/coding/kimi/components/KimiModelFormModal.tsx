@@ -1,5 +1,5 @@
 import React from 'react';
-import { Checkbox, Form, Input, Modal, Select, Tooltip, Typography } from 'antd';
+import { Checkbox, Form, Input, Modal, Select, Tooltip, Typography } from '@/ui';
 import { InfoCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { KimiCatalogModel } from '@/types/kimi';

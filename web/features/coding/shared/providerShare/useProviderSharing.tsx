@@ -1,5 +1,5 @@
 import React from 'react';
-import { App } from 'antd';
+import { App } from '@/ui';
 import { DEEP_LINK_IMPORT_COMPLETED } from '@/constants/configEvents';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import { getProviderShareDefaults } from '@/services/deeplinkApi';

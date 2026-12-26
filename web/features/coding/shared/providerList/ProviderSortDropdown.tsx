@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Dropdown, Tooltip } from 'antd';
+import { Button, Dropdown, Tooltip } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { SortAscendingOutlined } from '@ant-design/icons';
 import type { ProviderSortMode } from './sortProviders';

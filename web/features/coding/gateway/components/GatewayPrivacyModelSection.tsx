@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Progress, Select, Slider, Switch, Tag, Typography } from 'antd';
+import { Button, Progress, Select, Slider, Switch, Tag, Typography } from '@/ui';
 import { Download, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

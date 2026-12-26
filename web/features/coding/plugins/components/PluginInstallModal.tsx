@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal } from 'antd';
+import { Input, Modal } from '@/ui';
 import { FileCode2, FolderOpen } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';

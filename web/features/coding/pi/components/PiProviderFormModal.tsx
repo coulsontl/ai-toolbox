@@ -9,7 +9,7 @@ import {
   Switch,
   Tooltip,
   Typography,
-} from 'antd';
+} from '@/ui';
 import {
   DownOutlined,
   QuestionCircleOutlined,

@@ -11,7 +11,7 @@ import {
   Space,
   Tag,
   Tooltip,
-} from 'antd';
+} from '@/ui';
 import {
   DeleteOutlined,
   EllipsisOutlined,

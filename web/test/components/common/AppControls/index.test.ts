@@ -14,7 +14,7 @@ const appInputStyles = readRepoFile('web/components/common/AppInput/AppInput.mod
 
 test('AppSwitch exposes accessible switch semantics and controlled interaction', () => {
   assert.match(appSwitchSource, /export interface AppSwitchProps/);
-  assert.match(appSwitchSource, /checked: boolean;/);
+  assert.match(appSwitchSource, /checked\?: boolean;/);
   assert.match(
     appSwitchSource,
     /onChange\?: \(checked: boolean, event: React\.MouseEvent<HTMLButtonElement>\) => void;/,

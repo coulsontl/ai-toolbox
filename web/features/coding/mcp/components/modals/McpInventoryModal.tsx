@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Space, message, Modal } from 'antd';
+import { Button, Space, message, Modal } from '@/ui';
 import { CheckOutlined, DownloadOutlined, FileSearchOutlined, FolderOpenOutlined, RobotOutlined } from '@ant-design/icons';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';

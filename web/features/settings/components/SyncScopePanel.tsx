@@ -7,7 +7,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Checkbox, Input, Select, Space, Spin, Tag, Typography } from 'antd';
+import { Button, Checkbox, Input, Select, Space, Spin, Tag, Typography } from '@/ui';
 import { SearchOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

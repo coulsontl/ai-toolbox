@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Modal, Tooltip } from 'antd';
+import { App, Checkbox, Modal, Tooltip } from '@/ui';
 import { ArrowRight, Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { updateCustomChannel, type CustomChannelView } from '@/services';

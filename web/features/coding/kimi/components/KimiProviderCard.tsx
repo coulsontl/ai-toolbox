@@ -1,5 +1,5 @@
 import React from 'react';
-import { message } from 'antd';
+import { message } from '@/ui';
 import {
   BarChart2,
 } from 'lucide-react';
@@ -13,7 +13,7 @@ import {
   EditOutlined,
   ShareAltOutlined,
 } from '@ant-design/icons';
-import { Button, Space, Tag, Tooltip, Typography } from 'antd';
+import { Button, Space, Tag, Tooltip, Typography } from '@/ui';
 import { KimiProvider, KIMI_LOCAL_PROVIDER_ID } from '@/types/kimi';
 import type { KimiCatalogModel, KimiOfficialAccount } from '@/types/kimi';
 import {

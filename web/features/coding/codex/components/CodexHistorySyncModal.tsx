@@ -1,6 +1,6 @@
 import React from 'react';
-import { Button, Checkbox, Descriptions, Modal, Space, Spin, Table, Tag, Typography, message } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button, Checkbox, Descriptions, Modal, Space, Spin, Table, Tag, Typography, message } from '@/ui';
+import type { ColumnsType } from '@/ui';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs, type SegmentedTabsOption } from '@/components/common/SegmentedTabs';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';

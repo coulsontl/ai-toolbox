@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal, Select, Spin } from 'antd';
+import { Input, Modal, Select, Spin } from '@/ui';
 import { RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

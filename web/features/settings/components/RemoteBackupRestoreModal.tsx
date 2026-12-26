@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, List, Empty, Spin, message, Button, Popconfirm, Tag, Typography } from 'antd';
+import { Modal, List, Empty, Spin, message, Button, Popconfirm, Tag, Typography } from '@/ui';
 import { FileZipOutlined, DeleteOutlined, LockOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { BackupFileInfo } from '@/services';

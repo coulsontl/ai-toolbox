@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Button, Space, Typography, Modal } from 'antd';
+import { Alert, Button, Space, Typography, Modal } from '@/ui';
 import { DeleteOutlined, FolderOpenOutlined, ExclamationCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';

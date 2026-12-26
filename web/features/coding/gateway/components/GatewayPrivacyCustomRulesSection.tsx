@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Input, InputNumber, Select, Switch, Tooltip } from 'antd';
+import { Button, Input, InputNumber, Select, Switch, Tooltip } from '@/ui';
 import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { GatewayPrivacyCustomRule } from '@/services/gatewayPrivacyApi';

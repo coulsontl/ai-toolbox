@@ -8,7 +8,7 @@ import {
   Select,
   Spin,
   Tooltip,
-} from 'antd';
+} from '@/ui';
 import {
   ArrowDown,
   ArrowUp,

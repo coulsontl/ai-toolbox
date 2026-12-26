@@ -52,9 +52,9 @@ function stripComments(source) {
     .replace(/\/\/[^\n]*/g, '');
 }
 
-/** Whether the file imports `Alert` from `antd`. */
+/** Whether the file imports `Alert` from `antd` or the `@/ui` gateway. */
 function importsAntdAlert(cleanedSource) {
-  const importRegex = /import\s*\{([^}]+)\}\s*from\s*['"]antd['"]/g;
+  const importRegex = /import\s*\{([^}]+)\}\s*from\s*['"](?:antd|@\/ui)['"]/g;
   let match;
   while ((match = importRegex.exec(cleanedSource)) !== null) {
     const specifiers = match[1].split(',').map((item) => item.trim());

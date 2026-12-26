@@ -6,7 +6,7 @@ import {
   Spin,
   Tooltip,
   type MenuProps,
-} from 'antd';
+} from '@/ui';
 import { listen } from '@tauri-apps/api/event';
 import { save as saveFileDialog } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';

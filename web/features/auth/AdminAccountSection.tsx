@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Input, Typography } from 'antd';
+import { Button, Input, Typography } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { LogOut, KeyRound, UserRound } from 'lucide-react';
 import InlineNotice from '@/components/common/InlineNotice';

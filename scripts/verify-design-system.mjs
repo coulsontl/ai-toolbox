@@ -16,14 +16,22 @@
  * 4. No undefined CSS variables (`--color-text`, `--font-family-mono`) in
  *    .ts/.tsx/.less/.css, and no removed antd v5 selectors
  *    (`.ant-collapse-content*`, `.ant-select-selector`) in .less/.css.
- * 5. No deprecated/hand-written base controls: `<Input.Search>`, antd
- *    `Segmented` imports, hand-written `.segmented*` classes in feature styles,
- *    and no new standalone antd `<Switch>` (ratchet baseline may only shrink).
+ * 5. No deprecated/hand-written base controls: `<Input.Search>`, `Segmented`
+ *    imports from `antd` or `@/ui`, hand-written `.segmented*` classes in
+ *    feature styles, and no new standalone `<Switch>` imported from `antd` or
+ *    `@/ui` (ratchet baseline may only shrink).
  * 6. Common-config / prompt modals use `STANDARD_FORM_MODAL_WIDTH` from
- *    `@/components/common/modalLayout` plus `centered`; config-preview modals
- *    use `CONFIG_PREVIEW_MODAL_WIDTH` from
- *    `@/components/common/configPreviewLayout` plus `centered`.
- * 7. In-memory positive/negative self-test for rules 1-6 runs on every run.
+ *    `@/components/common/modalLayout` plus `centered` (or `preset="form"`);
+ *    config-preview modals use `CONFIG_PREVIEW_MODAL_WIDTH` from
+ *    `@/components/common/configPreviewLayout` plus `centered` (or
+ *    `preset="preview"`). Explicit `centered={false}` is rejected.
+ * 7. In-memory positive/negative self-test for rules 1-8 runs on every run.
+ * 8. Business code must import UI through `@/ui`. Direct `antd` / `antd/*`
+ *    imports are permanently allowed only in `web/ui/**`,
+ *    `web/styles/themeTokens.ts`, `web/app/providers.tsx`,
+ *    `web/app/RecoveryApp.tsx`, `web/features/auth/PanelAuthGate.tsx` and
+ *    `web/components/common/**`. All other direct-import files are recorded in
+ *    `scripts/legacy-antd-imports-baseline.json`, which may only shrink.
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -128,14 +136,39 @@ const MODAL_SIZE_RULES = [
     matches: (baseName) => /ConfigPreviewModal\.tsx$/.test(baseName),
     constant: 'CONFIG_PREVIEW_MODAL_WIDTH',
     modulePath: '@/components/common/configPreviewLayout',
+    preset: 'preview',
   },
   {
     matches: (baseName) =>
       /CommonConfigModal\.tsx$/.test(baseName) || /PromptModal\.tsx$/.test(baseName),
     constant: 'STANDARD_FORM_MODAL_WIDTH',
     modulePath: '@/components/common/modalLayout',
+    preset: 'form',
   },
 ];
+
+const ANTD_IMPORT_BASELINE_PATH = path.join(
+  repoRoot,
+  'scripts',
+  'legacy-antd-imports-baseline.json',
+);
+
+const PERMANENT_ANTD_BOUNDARY_FILES = new Set([
+  'web/styles/themeTokens.ts',
+  'web/app/providers.tsx',
+  'web/app/RecoveryApp.tsx',
+  'web/features/auth/PanelAuthGate.tsx',
+]);
+
+const PERMANENT_ANTD_BOUNDARY_PREFIXES = [
+  'web/ui/',
+  'web/components/common/',
+];
+
+function isPermanentAntdBoundary(relativePath) {
+  return PERMANENT_ANTD_BOUNDARY_FILES.has(relativePath)
+    || PERMANENT_ANTD_BOUNDARY_PREFIXES.some((prefix) => relativePath.startsWith(prefix));
+}
 
 function lineNumberAt(source, index) {
   let line = 1;
@@ -384,10 +417,11 @@ function checkUndefinedVarsAndDeadSelectors(relativePath, strippedSource) {
   return violations;
 }
 
-/** Line numbers of `import { ... name ... } from 'antd'` statements. */
-function findAntdNamedImportLines(source, importedName) {
+/** Line numbers of `import { ... name ... } from 'antd' | '@/ui'` statements. */
+function findUiNamedImportLines(source, importedName) {
   const lines = [];
-  const namedImportPattern = /import\s+(?:type\s+)?\{([^}]*)\}\s+from\s*['"]antd['"]/g;
+  const namedImportPattern =
+    /import\s+(?:type\s+)?\{([^}]*)\}\s+from\s*['"](?:antd|@\/ui)['"]/g;
   for (const match of source.matchAll(namedImportPattern)) {
     const specifiers = match[1]
       .split(',')
@@ -403,7 +437,7 @@ function findAntdNamedImportLines(source, importedName) {
   }
 
   const defaultImportPattern = new RegExp(
-    `import\\s+${importedName}\\b[^;\\n]*from\\s*['"]antd['"]`,
+    `import\\s+${importedName}\\b[^;\\n]*from\\s*['"](?:antd|@/ui)['"]`,
     'g',
   );
   for (const match of source.matchAll(defaultImportPattern)) {
@@ -435,13 +469,13 @@ function checkDeprecatedControls(relativePath, strippedSource) {
   }
 
   if (isScript) {
-    for (const line of findAntdNamedImportLines(strippedSource, 'Segmented')) {
+    for (const line of findUiNamedImportLines(strippedSource, 'Segmented')) {
       violations.push(
         violation(
           relativePath,
           line,
-          "禁止从 'antd' 导入 Segmented",
-          "改用 SegmentedTabs：import { SegmentedTabs } from '@/components/common/SegmentedTabs'",
+          "禁止从 'antd' 或 '@/ui' 导入 Segmented",
+          "改用 SegmentedTabs：import { SegmentedTabs } from '@/ui'",
           'DESIGN.md「设置项与紧凑工具条控件尺寸」「新增/修改 UI 必选组件决策表」',
         ),
       );
@@ -472,7 +506,7 @@ function checkStandaloneSwitchRatchet(scriptEntries, baselineFiles = LEGACY_STAN
     if (!relativePath.startsWith('web/features/') || !relativePath.endsWith('.tsx')) {
       continue;
     }
-    const importLines = findAntdNamedImportLines(strippedSource, 'Switch');
+    const importLines = findUiNamedImportLines(strippedSource, 'Switch');
     if (importLines.length === 0) {
       continue;
     }
@@ -491,8 +525,8 @@ function checkStandaloneSwitchRatchet(scriptEntries, baselineFiles = LEGACY_STAN
       violation(
         file,
         line,
-        '独立受控 antd <Switch> 禁止新增（导入了 antd Switch 且未使用 <Form.Item>）',
-        "改用 AppSwitch：import { AppSwitch } from '@/components/common/AppSwitch'（表单项托管开关请放入 <Form.Item> 内继续使用 antd <Switch>）",
+        '独立受控 <Switch> 禁止新增（从 antd 或 @/ui 导入 Switch 且未使用 <Form.Item>）',
+        "改用 AppSwitch：import { AppSwitch } from '@/ui'（表单项托管开关请放入 <Form.Item> 内继续使用 <Switch>）",
         'DESIGN.md「新增/修改 UI 必选组件决策表」「共享基础控件 → AppSwitch」',
       ),
     );
@@ -506,6 +540,13 @@ function checkStandaloneSwitchRatchet(scriptEntries, baselineFiles = LEGACY_STAN
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesModalPreset(strippedSource, preset) {
+  const presetPattern = new RegExp(
+    `\\bpreset\\s*=\\s*(?:"${preset}"|'${preset}'|\\{\\s*["']${preset}["']\\s*\\})`,
+  );
+  return presetPattern.test(strippedSource);
 }
 
 function checkModalSizes(scriptEntries) {
@@ -522,6 +563,23 @@ function checkModalSizes(scriptEntries) {
 
     const modalIndex = strippedSource.indexOf('<Modal');
     const modalLine = modalIndex === -1 ? 1 : lineNumberAt(strippedSource, modalIndex);
+    const hasExplicitCenteredFalse = /\bcentered\s*=\s*\{\s*false\s*\}/.test(strippedSource);
+
+    if (matchesModalPreset(strippedSource, rule.preset)) {
+      if (hasExplicitCenteredFalse) {
+        violations.push(
+          violation(
+            relativePath,
+            modalLine,
+            `${baseName} 使用 preset="${rule.preset}" 时禁止显式 centered={false}`,
+            `移除 centered={false}；preset="${rule.preset}" 已默认居中`,
+            'DESIGN.md「弹窗」',
+          ),
+        );
+      }
+      continue;
+    }
+
     const importPattern = new RegExp(
       `import\\s*\\{[^}]*\\b${rule.constant}\\b[^}]*\\}\\s*from\\s*['"]${escapeRegExp(rule.modulePath)}['"]`,
     );
@@ -533,7 +591,7 @@ function checkModalSizes(scriptEntries) {
           relativePath,
           modalLine,
           `${baseName} 未从 ${rule.modulePath} 导入 ${rule.constant}`,
-          `import { ${rule.constant} } from '${rule.modulePath}'`,
+          `import { ${rule.constant} } from '${rule.modulePath}'，或在 <Modal> 上使用 preset="${rule.preset}"`,
           'DESIGN.md「弹窗」',
         ),
       );
@@ -543,7 +601,7 @@ function checkModalSizes(scriptEntries) {
           relativePath,
           modalLine,
           `${baseName} 未把 <Modal> 宽度设置为 ${rule.constant}`,
-          `在 <Modal> 上设置 width={${rule.constant}}（来自 '${rule.modulePath}'）`,
+          `在 <Modal> 上设置 width={${rule.constant}}（来自 '${rule.modulePath}'），或使用 preset="${rule.preset}"`,
           'DESIGN.md「弹窗」',
         ),
       );
@@ -555,13 +613,100 @@ function checkModalSizes(scriptEntries) {
           relativePath,
           modalLine,
           `${baseName} 的 <Modal> 缺少 centered`,
-          '在 <Modal> 上添加 centered 属性',
+          `在 <Modal> 上添加 centered 属性，或改用 preset="${rule.preset}"`,
+          'DESIGN.md「弹窗」',
+        ),
+      );
+    } else if (hasExplicitCenteredFalse) {
+      violations.push(
+        violation(
+          relativePath,
+          modalLine,
+          `${baseName} 的 <Modal> 禁止显式 centered={false}`,
+          '移除 centered={false}',
           'DESIGN.md「弹窗」',
         ),
       );
     }
   }
   return violations;
+}
+
+const DIRECT_ANTD_MODULE_PATTERN = `antd(?:\\/[^'"]*)?`;
+const DIRECT_ANTD_IMPORT_PATTERNS = [
+  new RegExp(
+    `\\bimport\\s+(?:type\\s+)?(?:[^'";]*?\\s+from\\s*)?['"](${DIRECT_ANTD_MODULE_PATTERN})['"]`,
+    'g',
+  ),
+  new RegExp(
+    `\\bexport\\s+(?:type\\s+)?(?:\\*|\\{[^}]*\\})\\s+from\\s*['"](${DIRECT_ANTD_MODULE_PATTERN})['"]`,
+    'g',
+  ),
+  new RegExp(
+    `\\bimport\\s*\\(\\s*['"](${DIRECT_ANTD_MODULE_PATTERN})['"]\\s*\\)`,
+    'g',
+  ),
+];
+
+/** Direct `antd` / `antd/*` import statement lines in a comment-stripped source. */
+function findDirectAntdImportLines(source) {
+  const hits = new Map();
+  for (const pattern of DIRECT_ANTD_IMPORT_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (const match of source.matchAll(pattern)) {
+      const line = lineNumberAt(source, match.index);
+      if (!hits.has(line)) {
+        hits.set(line, match[1]);
+      }
+    }
+  }
+  return [...hits.entries()]
+    .sort(([leftLine], [rightLine]) => leftLine - rightLine)
+    .map(([line, sourceModule]) => ({ line, source: sourceModule }));
+}
+
+function checkAntdImportBoundary(scriptEntries, baselineFiles) {
+  const baseline = baselineFiles instanceof Set ? baselineFiles : new Set(baselineFiles);
+  const hitFiles = new Set();
+  const violations = [];
+
+  for (const { relativePath, strippedSource } of scriptEntries) {
+    if (!/\.(?:ts|tsx)$/.test(relativePath) || isPermanentAntdBoundary(relativePath)) {
+      continue;
+    }
+    const directImports = findDirectAntdImportLines(strippedSource);
+    if (directImports.length === 0) {
+      continue;
+    }
+    hitFiles.add(relativePath);
+    if (baseline.has(relativePath)) {
+      continue;
+    }
+    violations.push(
+      violation(
+        relativePath,
+        directImports[0].line,
+        `业务代码禁止直接导入 \`${directImports[0].source}\`（发现于第 ${directImports[0].line} 行）`,
+        "请统一改为 from '@/ui'；若缺少能力请在 web/ui/ 内扩展",
+        'AGENTS.md Hard Rule 19 / web/ui/AGENTS.md',
+      ),
+    );
+  }
+
+  const staleBaselineFiles = [...baseline]
+    .filter((file) => !hitFiles.has(file))
+    .sort();
+  return { violations, staleBaselineFiles };
+}
+
+function loadAntdImportBaseline() {
+  const parsed = JSON.parse(readFileSync(ANTD_IMPORT_BASELINE_PATH, 'utf8'));
+  if (!Array.isArray(parsed) || parsed.some((entry) => typeof entry !== 'string')) {
+    throw new Error(
+      'scripts/legacy-antd-imports-baseline.json must be a JSON array of POSIX relative paths',
+    );
+  }
+  return new Set(parsed.map((entry) => entry.replace(/\\/g, '/')));
 }
 
 function assertSelfTest(condition, message) {
@@ -690,6 +835,13 @@ function runSelfTests() {
   assertSelfTest(
     checkDeprecatedControls(
       'web/features/demo/Demo.tsx',
+      stripComments("import { Segmented } from '@/ui';"),
+    ).length === 1,
+    'rule 5 should flag Segmented imported from @/ui',
+  );
+  assertSelfTest(
+    checkDeprecatedControls(
+      'web/features/demo/Demo.tsx',
       stripComments(
         "import { SegmentedTabs } from '@/components/common/SegmentedTabs'; const view = <AppSearchInput />;",
       ),
@@ -711,9 +863,18 @@ function runSelfTests() {
         strippedSource: "import { Switch } from 'antd';\nconst x = <Switch />;",
       },
       {
+        relativePath: 'web/features/demo/NewUi.tsx',
+        strippedSource: "import { Switch } from '@/ui';\nconst x = <Switch />;",
+      },
+      {
         relativePath: 'web/features/demo/FormManaged.tsx',
         strippedSource:
           "import { Form, Switch } from 'antd';\nconst x = <Form.Item><Switch /></Form.Item>;",
+      },
+      {
+        relativePath: 'web/features/demo/FormManagedUi.tsx',
+        strippedSource:
+          "import { Form, Switch } from '@/ui';\nconst x = <Form.Item><Switch /></Form.Item>;",
       },
       {
         relativePath: 'web/features/demo/Legacy.tsx',
@@ -723,10 +884,11 @@ function runSelfTests() {
     switchTestBaseline,
   );
   assertSelfTest(
-    switchNew.violations.length === 1
-      && switchNew.violations[0].file === 'web/features/demo/New.tsx'
+    switchNew.violations.length === 2
+      && switchNew.violations.some((item) => item.file === 'web/features/demo/New.tsx')
+      && switchNew.violations.some((item) => item.file === 'web/features/demo/NewUi.tsx')
       && switchNew.staleBaselineFiles.length === 0,
-    'rule 5 should flag a new standalone antd Switch and allow Form.Item-managed or baselined files',
+    'rule 5 should flag new standalone antd/@/ui Switch and allow Form.Item-managed or baselined files',
   );
   const switchStale = checkStandaloneSwitchRatchet(
     [
@@ -742,9 +904,9 @@ function runSelfTests() {
       && switchStale.staleBaselineFiles[0] === 'web/features/demo/Legacy.tsx',
     'rule 5 should report stale baseline entries',
   );
-  caseCount += 5;
+  caseCount += 6;
 
-  // Rule 6: modal width constants and centered.
+  // Rule 6: modal width constants, presets and centered.
   const commonModalBad = checkModalSizes([
     {
       relativePath: 'web/features/demo/DemoCommonConfigModal.tsx',
@@ -795,6 +957,149 @@ function runSelfTests() {
   assertSelfTest(
     previewModalGood.length === 0,
     'rule 6 should allow a config preview modal with the shared width and centered',
+  );
+  const formPresetGood = checkModalSizes([
+    {
+      relativePath: 'web/features/demo/DemoCommonConfigModal.tsx',
+      strippedSource: "import { Modal } from '@/ui';\n<Modal preset=\"form\" />",
+    },
+    {
+      relativePath: 'web/features/demo/DemoPromptModal.tsx',
+      strippedSource: "import { Modal } from '@/ui';\n<Modal preset=\"form\" />",
+    },
+  ]);
+  assertSelfTest(
+    formPresetGood.length === 0,
+    'rule 6 should allow preset="form" on common-config and prompt modals',
+  );
+  const formPresetCenteredFalse = checkModalSizes([
+    {
+      relativePath: 'web/features/demo/DemoCommonConfigModal.tsx',
+      strippedSource:
+        "import { Modal } from '@/ui';\n<Modal preset=\"form\" centered={false} />",
+    },
+  ]);
+  assertSelfTest(
+    formPresetCenteredFalse.length === 1,
+    'rule 6 should reject centered={false} alongside preset="form"',
+  );
+  const previewPresetGood = checkModalSizes([
+    {
+      relativePath: 'web/features/demo/DemoConfigPreviewModal.tsx',
+      strippedSource: "import { Modal } from '@/ui';\n<Modal preset=\"preview\" />",
+    },
+  ]);
+  assertSelfTest(
+    previewPresetGood.length === 0,
+    'rule 6 should allow preset="preview" on config preview modals',
+  );
+  const previewPresetCenteredFalse = checkModalSizes([
+    {
+      relativePath: 'web/features/demo/DemoConfigPreviewModal.tsx',
+      strippedSource:
+        "import { Modal } from '@/ui';\n<Modal preset=\"preview\" centered={false} />",
+    },
+  ]);
+  assertSelfTest(
+    previewPresetCenteredFalse.length === 1,
+    'rule 6 should reject centered={false} alongside preset="preview"',
+  );
+  caseCount += 9;
+
+  // Rule 8: @/ui single gateway and legacy direct-antd baseline.
+  const newDirectAntd = checkAntdImportBoundary(
+    [
+      {
+        relativePath: 'web/features/demo/New.tsx',
+        strippedSource: "import { Button } from 'antd';",
+      },
+    ],
+    new Set(),
+  );
+  assertSelfTest(
+    newDirectAntd.violations.length === 1
+      && newDirectAntd.violations[0].file === 'web/features/demo/New.tsx'
+      && newDirectAntd.violations[0].reason.includes('禁止直接导入'),
+    'rule 8 should reject a new direct antd import outside the boundary',
+  );
+  const newSubpathAntd = checkAntdImportBoundary(
+    [
+      {
+        relativePath: 'web/features/demo/TableTypes.ts',
+        strippedSource: "import type { ColumnsType } from 'antd/es/table';",
+      },
+    ],
+    new Set(),
+  );
+  assertSelfTest(
+    newSubpathAntd.violations.length === 1,
+    'rule 8 should reject direct antd subpath imports too',
+  );
+  const boundaryAllowed = checkAntdImportBoundary(
+    [
+      {
+        relativePath: 'web/ui/index.ts',
+        strippedSource: "export { Button } from 'antd';",
+      },
+      {
+        relativePath: 'web/components/common/AppButton/index.tsx',
+        strippedSource: "import { Button } from 'antd';",
+      },
+      {
+        relativePath: 'web/styles/themeTokens.ts',
+        strippedSource: "import type { ThemeConfig } from 'antd';",
+      },
+      {
+        relativePath: 'web/app/providers.tsx',
+        strippedSource: "import { App } from 'antd';",
+      },
+      {
+        relativePath: 'web/app/RecoveryApp.tsx',
+        strippedSource: "import { Button } from 'antd';",
+      },
+      {
+        relativePath: 'web/features/auth/PanelAuthGate.tsx',
+        strippedSource: "import { Button } from 'antd';",
+      },
+    ],
+    new Set(),
+  );
+  assertSelfTest(
+    boundaryAllowed.violations.length === 0,
+    'rule 8 should allow direct antd imports in permanent boundary files',
+  );
+  const baselineAllowed = checkAntdImportBoundary(
+    [
+      {
+        relativePath: 'web/features/demo/Legacy.tsx',
+        strippedSource: "import { Modal } from 'antd';",
+      },
+      {
+        relativePath: 'web/features/demo/Migrated.tsx',
+        strippedSource: "import { Button } from '@/ui';",
+      },
+    ],
+    new Set(['web/features/demo/Legacy.tsx']),
+  );
+  assertSelfTest(
+    baselineAllowed.violations.length === 0
+      && baselineAllowed.staleBaselineFiles.length === 0,
+    'rule 8 should allow baselined direct imports and @/ui imports',
+  );
+  const staleAntdBaseline = checkAntdImportBoundary(
+    [
+      {
+        relativePath: 'web/features/demo/Migrated.tsx',
+        strippedSource: "import { Button } from '@/ui';",
+      },
+    ],
+    new Set(['web/features/demo/Legacy.tsx']),
+  );
+  assertSelfTest(
+    staleAntdBaseline.violations.length === 0
+      && staleAntdBaseline.staleBaselineFiles.length === 1
+      && staleAntdBaseline.staleBaselineFiles[0] === 'web/features/demo/Legacy.tsx',
+    'rule 8 should report stale baseline entries after a file migrates to @/ui',
   );
   caseCount += 5;
 
@@ -855,9 +1160,7 @@ function main() {
       scriptFileCount += 1;
       violations.push(...checkUndefinedVarsAndDeadSelectors(relativePath, strippedSource));
       violations.push(...checkDeprecatedControls(relativePath, strippedSource));
-      if (relativePath.endsWith('.tsx')) {
-        scriptEntries.push({ relativePath, strippedSource });
-      }
+      scriptEntries.push({ relativePath, strippedSource });
     }
   }
 
@@ -865,7 +1168,15 @@ function main() {
   violations.push(...switchRatchet.violations);
   violations.push(...checkModalSizes(scriptEntries));
 
-  if (violations.length > 0 || switchRatchet.staleBaselineFiles.length > 0) {
+  const antdImportBaseline = loadAntdImportBaseline();
+  const antdBoundary = checkAntdImportBoundary(scriptEntries, antdImportBaseline);
+  violations.push(...antdBoundary.violations);
+
+  if (
+    violations.length > 0
+    || switchRatchet.staleBaselineFiles.length > 0
+    || antdBoundary.staleBaselineFiles.length > 0
+  ) {
     console.error('Design system check failed (see DESIGN.md and web/styles/themeTokens.ts):\n');
     for (const item of violations) {
       console.error(`  ${item.file}:${item.line} — ${item.reason}`);
@@ -881,14 +1192,23 @@ function main() {
       }
       console.error('');
     }
+    if (antdBoundary.staleBaselineFiles.length > 0) {
+      console.error(
+        'scripts/legacy-antd-imports-baseline.json lists files that no longer import antd directly — remove these entries from the baseline:',
+      );
+      for (const file of antdBoundary.staleBaselineFiles) {
+        console.error(`  - ${file}`);
+      }
+      console.error('');
+    }
     process.exit(1);
   }
 
   const elapsedMs = performance.now() - startedAt;
   console.log(
     `Design system check passed (${styleFileCount} style files, ${scriptFileCount} script files scanned, ` +
-      `${violations.length} violations, ${elapsedMs.toFixed(0)}ms; ` +
-      `self-test ${selfTest.caseCount} cases in ${selfTest.elapsedMs.toFixed(1)}ms).`,
+      `${antdImportBaseline.size} legacy antd import files baselined, ${violations.length} violations, ` +
+      `${elapsedMs.toFixed(0)}ms; self-test ${selfTest.caseCount} cases in ${selfTest.elapsedMs.toFixed(1)}ms).`,
   );
 }
 

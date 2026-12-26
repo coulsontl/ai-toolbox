@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Form, Modal, Select, Typography, message } from 'antd';
+import { Alert, Form, Modal, Select, Typography, message } from '@/ui';
 import { useTranslation } from 'react-i18next';
 import { setOpenClawAgentsDefaults } from '@/services/openclawApi';
 import JsonEditor from '@/components/common/JsonEditor';

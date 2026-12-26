@@ -6,7 +6,7 @@ import {
   Popconfirm,
   Select,
   Switch,
-} from 'antd';
+} from '@/ui';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';

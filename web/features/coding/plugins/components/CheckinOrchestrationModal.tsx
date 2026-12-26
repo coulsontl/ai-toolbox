@@ -8,7 +8,7 @@ import {
   Spin,
   Switch,
   Tooltip,
-} from 'antd';
+} from '@/ui';
 import {
   CalendarCheck,
   ChevronDown,

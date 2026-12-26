@@ -1,5 +1,5 @@
 import React from 'react';
-import { Input, Modal, Select } from 'antd';
+import { Input, Modal, Select } from '@/ui';
 import { Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {

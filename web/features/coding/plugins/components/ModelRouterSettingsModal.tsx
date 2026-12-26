@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, InputNumber, Modal, Select, Spin } from 'antd';
+import { App, InputNumber, Modal, Select, Spin } from '@/ui';
 import { ArrowRight, Copy, Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
