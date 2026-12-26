@@ -193,11 +193,13 @@ kbd {
   overflow: clip;
 }
 
-/* Light preview: page-level white cards drop their hairline outline and sit on
-   the canvas by surface contrast alone. Scoped to `main` so modal and drawer
+/* Light preview: page-level white collapses drop their hairline outline and sit
+   on the canvas by surface contrast alone. Collapses nested inside another white
+   surface (provider cards, another collapse's panel) keep their frame so blocks
+   inside a white surface stay delineated. Scoped to `main` so modal and drawer
    collapses keep their frame, and to light mode so dark (where
    `--shadow-surface` is `none`) keeps its only card edge. */
-[data-theme='light'] main .ant-collapse {
+[data-theme='light'] main .ant-collapse:not(.ant-collapse .ant-collapse, .ant-card .ant-collapse) {
   border: none;
 }
 

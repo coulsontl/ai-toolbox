@@ -1,0 +1,15 @@
+/* Light preview: the borderless white collapse panel still frames its embedded
+   plugins table with a hairline outline so the list reads as one grouped surface. */
+.tableFrame {
+  :global([data-theme='light']) & {
+    overflow: hidden;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+
+    /* antd keeps a bottom rule on the last row; the frame border replaces it
+       so the table ends with a single 1px edge. */
+    :global(.ant-table-tbody > tr:last-child > td) {
+      border-bottom: none;
+    }
+  }
+}

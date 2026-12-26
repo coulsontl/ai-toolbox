@@ -2,6 +2,7 @@ import React from 'react';
 import { Empty, Table, Tag, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import type { KimiPlugin } from '@/types/kimi';
+import styles from './KimiPluginsPanel.module.less';
 
 const { Text } = Typography;
 
@@ -63,22 +64,24 @@ export const KimiPluginsPanel: React.FC<KimiPluginsPanelProps> = ({
       >
         {t('kimi.plugins.globalHint')}
       </div>
-      <Table
-        dataSource={plugins}
-        columns={columns}
-        rowKey="name"
-        loading={loading}
-        pagination={false}
-        size="small"
-        locale={{
-          emptyText: (
-            <Empty
-              image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description={t('kimi.plugins.empty')}
-            />
-          ),
-        }}
-      />
+      <div className={styles.tableFrame}>
+        <Table
+          dataSource={plugins}
+          columns={columns}
+          rowKey="name"
+          loading={loading}
+          pagination={false}
+          size="small"
+          locale={{
+            emptyText: (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={t('kimi.plugins.empty')}
+              />
+            ),
+          }}
+        />
+      </div>
     </div>
   );
 };

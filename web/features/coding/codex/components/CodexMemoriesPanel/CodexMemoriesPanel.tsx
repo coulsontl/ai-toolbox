@@ -584,24 +584,26 @@ const CodexMemoriesPanel: React.FC<CodexMemoriesPanelProps> = ({ refreshToken })
       </div>
 
       <Spin spinning={loading}>
-        <Table<CodexMemoriesEntry>
-          size="small"
-          rowKey="relativePath"
-          columns={columns}
-          dataSource={entries}
-          locale={{ emptyText: listEmpty }}
-          pagination={false}
-          scroll={{ y: 420 }}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys) => setSelectedRowKeys(keys),
-            getCheckboxProps: () => ({ disabled: loading }),
-          }}
-          onRow={(entry) => ({
-            onClick: () => handleEntryClick(entry),
-            style: { cursor: 'pointer' },
-          })}
-        />
+        <div className={styles.tableFrame}>
+          <Table<CodexMemoriesEntry>
+            size="small"
+            rowKey="relativePath"
+            columns={columns}
+            dataSource={entries}
+            locale={{ emptyText: listEmpty }}
+            pagination={false}
+            scroll={{ y: 420 }}
+            rowSelection={{
+              selectedRowKeys,
+              onChange: (keys) => setSelectedRowKeys(keys),
+              getCheckboxProps: () => ({ disabled: loading }),
+            }}
+            onRow={(entry) => ({
+              onClick: () => handleEntryClick(entry),
+              style: { cursor: 'pointer' },
+            })}
+          />
+        </div>
       </Spin>
 
       <Modal
