@@ -16,6 +16,16 @@ export const GITHUB_DISCOVER_MARKET_ID = 'magpie-github-discover';
 /** Listings rendered per batch before the market page shows “load more”. */
 export const MARKET_PAGE_SIZE = 100;
 
+/** Market page category tabs; mirrors the backend `kind` filter values. */
+export type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'extension';
+
+/** Local filter options mirroring the `plugins_market_listings` arguments. */
+export interface MarketListingFilterOptions {
+  kind?: MarketKindFilter;
+  marketId?: string;
+  search?: string;
+}
+
 /** External link target shown by the market detail modal. */
 export interface MarketExternalLink {
   kind: 'github' | 'npm';
@@ -79,6 +89,108 @@ export const isBuiltinMarketListing = (
   trimmed(listing.package).startsWith('builtin:')
   || trimmed(listing.installSpec).startsWith('builtin:')
   || Boolean(listing.builtinAgentId);
+
+type MarketListingKind =
+  | 'provider'
+  | 'middleware'
+  | 'both'
+  | 'page'
+  | 'agent'
+  | 'extension'
+  | 'unknown';
+
+/** Same mapping as Rust `PluginKind::from_listing_kind`. */
+const resolveMarketListingKind = (kind: string | null | undefined): MarketListingKind => {
+  switch ((kind ?? '').trim().toLowerCase()) {
+    case '':
+    case 'provider':
+    case 'tools':
+      return 'provider';
+    case 'middleware':
+    case 'hooks':
+      return 'middleware';
+    case 'both':
+      return 'both';
+    case 'page':
+      return 'page';
+    case 'agent':
+      return 'agent';
+    case 'extension':
+    case 'privacy':
+      return 'extension';
+    default:
+      return 'unknown';
+  }
+};
+
+const matchesMarketKind = (kind: MarketListingKind, filter: MarketKindFilter): boolean => {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'provider':
+      return kind === 'provider' || kind === 'both';
+    case 'middleware':
+      return kind === 'middleware' || kind === 'both';
+    case 'page':
+      return kind === 'page';
+    case 'agent':
+      return kind === 'agent';
+    case 'extension':
+      return kind === 'extension';
+    default:
+      return false;
+  }
+};
+
+const listingMatchesSearch = (listing: MarketPluginListing, needle: string): boolean => {
+  const haystack = [
+    listing.package,
+    listing.name,
+    listing.description,
+    listing.kind,
+    listing.owner ?? '',
+    listing.installSpec ?? '',
+    listing.repository ?? '',
+    ...Object.values(listing.summary ?? {}),
+    ...(listing.providers ?? []),
+  ].join(' ').toLowerCase();
+  return haystack.includes(needle);
+};
+
+/**
+ * Filter the full market listing locally, mirroring the backend
+ * `filter_market_listings` and single-market rules (an explicit market source
+ * hides built-in entries but keeps npm online-search hits, whose `marketIds`
+ * are empty). Keeps tab, market and search changes free of IPC round trips.
+ */
+export const filterMarketListings = (
+  listings: MarketPluginListing[],
+  options: MarketListingFilterOptions = {},
+): MarketPluginListing[] => {
+  const needle = (options.search ?? '').trim().toLowerCase();
+  const kindFilter = options.kind ?? 'all';
+  const selectedMarketId = (options.marketId ?? '').trim();
+  const marketFilterActive = selectedMarketId !== '' && selectedMarketId !== 'all';
+
+  return listings.filter((listing) => {
+    if (marketFilterActive) {
+      if (isBuiltinMarketListing(listing)) {
+        return false;
+      }
+      const inSelectedMarket = listing.marketIds.includes(selectedMarketId);
+      // npm online-search hits belong to no market source; the backend keeps
+      // them even when a single market filter is selected.
+      const isNpmSearchHit = listing.marketIds.length === 0;
+      if (!inSelectedMarket && !isNpmSearchHit) {
+        return false;
+      }
+    }
+    if (needle && !listingMatchesSearch(listing, needle)) {
+      return false;
+    }
+    return matchesMarketKind(resolveMarketListingKind(listing.kind), kindFilter);
+  });
+};
 
 /**
  * Compact popularity number: 999, 1.2k, 12.3k, 104k, 1.2M.

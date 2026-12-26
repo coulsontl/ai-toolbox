@@ -38,19 +38,24 @@ import {
   isChinaMirrorRegistry,
 } from '../utils/pluginFormatters';
 import {
+  filterMarketListings,
   formatCompactCount,
   getMarketInstallSpec,
   getMarketListingKey,
   GITHUB_DISCOVER_MARKET_ID,
   isBuiltinMarketListing,
   MARKET_PAGE_SIZE,
+  type MarketKindFilter,
 } from '../utils/marketHelpers';
+import {
+  getCachedPluginMarketListings,
+  invalidatePluginMarketListingsCache,
+  loadPluginMarketListingsShared,
+} from '../utils/marketCache';
 import PluginIcon from './PluginIcon';
 import PluginMarketDetailModal from './PluginMarketDetailModal';
 import MarketRegistryModal from './MarketRegistryModal';
 import styles from './PluginMarketView.module.less';
-
-type MarketKindFilter = 'all' | 'provider' | 'middleware' | 'page' | 'agent' | 'extension';
 
 interface PluginMarketViewProps {
   refreshKey: number;
@@ -78,8 +83,12 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   const { t, i18n } = useTranslation();
   const { message } = App.useApp();
   const [markets, setMarkets] = React.useState<MarketSourceRecord[]>([]);
-  const [listings, setListings] = React.useState<MarketPluginListing[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const [allListings, setAllListings] = React.useState<MarketPluginListing[]>(
+    () => getCachedPluginMarketListings() ?? [],
+  );
+  const [loading, setLoading] = React.useState(
+    () => getCachedPluginMarketListings() === null,
+  );
   const [refreshing, setRefreshing] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [kindFilter, setKindFilter] = React.useState<MarketKindFilter>('all');
@@ -87,14 +96,19 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
   const [searchInput, setSearchInput] = React.useState('');
   const [appliedSearch, setAppliedSearch] = React.useState('');
   const [includeNpmSearch, setIncludeNpmSearch] = React.useState(false);
+  const [npmSearchListings, setNpmSearchListings] = React.useState<MarketPluginListing[]>([]);
+  const [npmSearchQuery, setNpmSearchQuery] = React.useState('');
+  const [npmSearching, setNpmSearching] = React.useState(false);
   const [installingPackage, setInstallingPackage] = React.useState<string | null>(null);
   const [registryOpen, setRegistryOpen] = React.useState(false);
   const [detailPackage, setDetailPackage] = React.useState<string | null>(null);
   const [visibleCount, setVisibleCount] = React.useState(MARKET_PAGE_SIZE);
-  // Bumped when the empty state resets every filter; state updates are batched,
-  // so requesting from the click handler would still read the old filters.
+  // Bumped when the empty state resets every filter and the full listing is
+  // empty; state updates are batched, so requesting from the click handler
+  // would still read the old filters.
   const [reloadToken, setReloadToken] = React.useState(0);
-  const requestIdRef = React.useRef(0);
+  const allListingsRequestIdRef = React.useRef(0);
+  const npmSearchRequestIdRef = React.useRef(0);
 
   const loadMarkets = React.useCallback(async () => {
     try {
@@ -122,54 +136,140 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     }
   }, [marketFilter, markets]);
 
-  const loadListings = React.useCallback(async (): Promise<boolean> => {
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-    setLoading(true);
+  const loadAllListings = React.useCallback(async (force = false): Promise<boolean> => {
+    const requestId = allListingsRequestIdRef.current + 1;
+    allListingsRequestIdRef.current = requestId;
+    // A cache hit resolves without a request; keep the current content visible
+    // instead of flashing a loading overlay on mount or keep-alive reloads.
+    if (force || getCachedPluginMarketListings() === null) {
+      setLoading(true);
+    }
     try {
-      const nextListings = await getPluginMarketListings({
-        search: appliedSearch || null,
-        kind: kindFilter === 'all' ? null : kindFilter,
-        marketId: marketFilter === 'all' ? null : marketFilter,
-        includeNpmSearch,
-      });
-      if (requestIdRef.current !== requestId) return true;
-      setListings(nextListings);
+      const nextListings = await loadPluginMarketListingsShared(force);
+      if (allListingsRequestIdRef.current !== requestId) return true;
+      setAllListings(nextListings);
       setError(null);
-      onListingCountChange(nextListings.length);
       return true;
     } catch (listingError) {
-      if (requestIdRef.current !== requestId) return false;
+      if (allListingsRequestIdRef.current !== requestId) return false;
       setError(
         t('plugins.market.loadFailed', { error: formatPluginError(listingError) }),
       );
       return false;
     } finally {
-      if (requestIdRef.current === requestId) {
+      if (allListingsRequestIdRef.current === requestId) {
         setLoading(false);
       }
     }
-  }, [appliedSearch, includeNpmSearch, kindFilter, marketFilter, onListingCountChange, t]);
+  }, [t]);
 
   React.useEffect(() => {
-    void loadListings();
-  }, [loadListings, refreshKey, reloadToken, marketRefreshKey]);
+    void loadAllListings();
+  }, [loadAllListings, refreshKey, reloadToken, marketRefreshKey]);
+
+  // npm online search is opt-in and debounced; the market listing itself is
+  // already in `allListings`, so only this explicit path hits IPC.
+  React.useEffect(() => {
+    if (!includeNpmSearch || !appliedSearch) {
+      npmSearchRequestIdRef.current += 1;
+      setNpmSearchListings([]);
+      setNpmSearchQuery('');
+      setNpmSearching(false);
+      return undefined;
+    }
+    const requestId = npmSearchRequestIdRef.current + 1;
+    npmSearchRequestIdRef.current = requestId;
+    setNpmSearching(true);
+    void (async () => {
+      try {
+        const nextListings = await getPluginMarketListings({
+          search: appliedSearch,
+          kind: null,
+          marketId: null,
+          includeNpmSearch: true,
+        });
+        if (npmSearchRequestIdRef.current !== requestId) {
+          return;
+        }
+        setNpmSearchListings(nextListings);
+        setNpmSearchQuery(appliedSearch);
+        setNpmSearching(false);
+        setError(null);
+      } catch (npmError) {
+        if (npmSearchRequestIdRef.current !== requestId) {
+          return;
+        }
+        setNpmSearching(false);
+        setError(
+          t('plugins.market.loadFailed', { error: formatPluginError(npmError) }),
+        );
+      }
+    })();
+    return () => {
+      if (npmSearchRequestIdRef.current === requestId) {
+        npmSearchRequestIdRef.current += 1;
+      }
+    };
+  }, [appliedSearch, includeNpmSearch, marketRefreshKey, refreshKey, t]);
+
+  const trimmedSearch = searchInput.trim();
+  // Once the completed npm search matches the current input, its merged
+  // listing already applied the text search (including npm hits), so only the
+  // kind and market filters remain local.
+  const useNpmSearchResults = includeNpmSearch
+    && appliedSearch.length > 0
+    && npmSearchQuery === trimmedSearch;
+  const activeBaseListings = useNpmSearchResults ? npmSearchListings : allListings;
+
+  const filteredListings = React.useMemo(
+    () => (useNpmSearchResults
+      ? filterMarketListings(npmSearchListings, {
+        kind: kindFilter,
+        marketId: marketFilter,
+      })
+      : filterMarketListings(allListings, {
+        kind: kindFilter,
+        marketId: marketFilter,
+        search: searchInput,
+      })),
+    [
+      allListings,
+      kindFilter,
+      marketFilter,
+      npmSearchListings,
+      searchInput,
+      useNpmSearchResults,
+    ],
+  );
 
   // Every new result set (filter change, search, refresh) starts at the first
   // batch so a large market never renders hundreds of cards at once.
   React.useEffect(() => {
     setVisibleCount(MARKET_PAGE_SIZE);
-  }, [appliedSearch, includeNpmSearch, kindFilter, listings, marketFilter]);
+  }, [filteredListings]);
+
+  // The sidebar badge always reflects the full listing size so switching kind
+  // tabs or market sources never makes it jump. Skip while the cold load is
+  // still in flight or failed before any listing loaded.
+  React.useEffect(() => {
+    if (loading || (error !== null && allListings.length === 0)) {
+      return;
+    }
+    onListingCountChange(allListings.length);
+  }, [allListings.length, error, loading, onListingCountChange]);
 
   const handleMarketChanged = async () => {
-    await Promise.all([loadMarkets(), loadListings()]);
+    invalidatePluginMarketListingsCache();
+    await Promise.all([loadMarkets(), loadAllListings(true)]);
+    onMarketsRefreshed?.();
   };
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await refreshPluginMarkets();
-      await Promise.all([loadMarkets(), loadListings()]);
+      invalidatePluginMarketListingsCache();
+      await Promise.all([loadMarkets(), loadAllListings(true)]);
       onMarketsRefreshed?.();
       message.success(t('plugins.market.refreshed'));
     } catch (refreshError) {
@@ -198,8 +298,10 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
           name: listing.name || getMarketInstallSpec(listing),
         }),
       );
+      // `onDataChanged` bumps refreshKey, which reloads the shared listing
+      // fresh (including installed flags); skip a duplicate explicit load.
+      invalidatePluginMarketListingsCache();
       await onDataChanged();
-      await loadListings();
     } catch (installError) {
       setError(
         t('plugins.market.installFailed', { error: formatPluginError(installError) }),
@@ -369,11 +471,19 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
     }
   };
 
-  const detailListing = detailPackage
-    ? listings.find((listing) => getMarketListingKey(listing) === detailPackage) ?? null
-    : null;
-  const visibleListings = listings.slice(0, visibleCount);
-  const hasMoreListings = visibleCount < listings.length;
+  const detailListing = React.useMemo(() => {
+    if (!detailPackage) {
+      return null;
+    }
+    const findListing = (candidates: MarketPluginListing[]) =>
+      candidates.find((listing) => getMarketListingKey(listing) === detailPackage) ?? null;
+    // Prefer the list currently backing the page so filter changes or a late
+    // background refresh never close an open detail modal.
+    return findListing(activeBaseListings) ?? findListing(allListings);
+  }, [activeBaseListings, allListings, detailPackage]);
+  const isBusy = loading || refreshing || npmSearching;
+  const visibleListings = filteredListings.slice(0, visibleCount);
+  const hasMoreListings = visibleCount < filteredListings.length;
 
   return (
     <div className={styles.view}>
@@ -419,12 +529,12 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
             type="button"
             className={`${styles.iconButton} ${styles.refreshButton}`}
             aria-label={t('plugins.market.refresh')}
-            disabled={refreshing}
+            disabled={loading || refreshing}
             onClick={() => void handleRefresh()}
           >
             <RefreshCw
               size={15}
-              className={refreshing ? styles.spin : undefined}
+              className={loading || refreshing ? styles.spin : undefined}
               aria-hidden="true"
             />
           </button>
@@ -453,7 +563,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
         </Tooltip>
 
         <span className={styles.totalLabel}>
-          {t('plugins.market.count', { count: listings.length })}
+          {t('plugins.market.count', { count: filteredListings.length })}
         </span>
       </div>
 
@@ -463,177 +573,188 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
         </div>
       ) : null}
 
-      {loading && listings.length === 0 ? (
+      {loading && allListings.length === 0 ? (
         <div className={styles.loading}>
           <Spin size="small" />
           <span>{t('common.loading')}</span>
         </div>
-      ) : listings.length === 0 ? (
-        <div className={styles.empty}>
-          <span className={styles.emptyIcon}>
-            <Store size={20} aria-hidden="true" />
-          </span>
-          <div className={styles.emptyTitle}>{t('plugins.market.emptyTitle')}</div>
-          <p className={styles.emptyDesc}>{t('plugins.market.emptyDesc')}</p>
-          <div className={styles.emptyActions}>
-            <button
-              type="button"
-              className={styles.actionButton}
-              onClick={() => {
-                setSearchInput('');
-                setAppliedSearch('');
-                setKindFilter('all');
-                setMarketFilter('all');
-                setIncludeNpmSearch(false);
-                setReloadToken((current) => current + 1);
-              }}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-              <span>{t('common.refresh')}</span>
-            </button>
-          </div>
-        </div>
       ) : (
-        <>
-          <div className={styles.grid}>
-            {visibleListings.map((listing) => {
-              const listingKey = getMarketListingKey(listing);
-              const summary = getPluginSummary(listing.summary, i18n.language)
-                || listing.description;
-              const marketName = marketNameFor(listing);
-              const kind = kindBadge(listing.kind);
-              return (
-                <article
-                  key={listingKey}
-                  className={styles.card}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={listing.name || listingKey}
-                  onClick={() => setDetailPackage(listingKey)}
-                  onKeyDown={(event) => {
-                    if (event.target !== event.currentTarget) {
-                      return;
-                    }
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault();
-                      setDetailPackage(listingKey);
-                    }
-                  }}
-                >
-                  <header className={styles.cardTop}>
-                    <span className={styles.cardIcon}>
-                      <PluginIcon
-                        icon={listing.icon}
-                        name={listing.name || listingKey}
-                      />
-                    </span>
-                    <div className={styles.cardHeading}>
-                      <span className={styles.name} title={listing.name || listingKey}>
-                        {listing.name || listingKey}
-                      </span>
-                      <span className={styles.sourceRow}>
-                        {isBuiltinMarketListing(listing) ? (
-                          <span className={styles.builtinTag}>
-                            {t('plugins.source.builtin')}
-                          </span>
-                        ) : listing.community ? (
-                          <>
-                            <ShieldCheck
-                              size={12}
-                              className={styles.communityIcon}
-                              aria-hidden="true"
+        <Spin spinning={isBusy}>
+          <div className={styles.results}>
+            {filteredListings.length === 0 ? (
+              <div className={styles.empty}>
+                <span className={styles.emptyIcon}>
+                  <Store size={20} aria-hidden="true" />
+                </span>
+                <div className={styles.emptyTitle}>{t('plugins.market.emptyTitle')}</div>
+                <p className={styles.emptyDesc}>{t('plugins.market.emptyDesc')}</p>
+                <div className={styles.emptyActions}>
+                  <button
+                    type="button"
+                    className={styles.actionButton}
+                    onClick={() => {
+                      setSearchInput('');
+                      setAppliedSearch('');
+                      setKindFilter('all');
+                      setMarketFilter('all');
+                      setIncludeNpmSearch(false);
+                      // With the full listing already cached, resetting filters
+                      // restores it locally; only an empty full listing refetches.
+                      if (allListings.length === 0) {
+                        invalidatePluginMarketListingsCache();
+                        setReloadToken((current) => current + 1);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>{t('common.refresh')}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className={styles.grid}>
+                  {visibleListings.map((listing) => {
+                    const listingKey = getMarketListingKey(listing);
+                    const summary = getPluginSummary(listing.summary, i18n.language)
+                      || listing.description;
+                    const marketName = marketNameFor(listing);
+                    const kind = kindBadge(listing.kind);
+                    return (
+                      <article
+                        key={listingKey}
+                        className={styles.card}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={listing.name || listingKey}
+                        onClick={() => setDetailPackage(listingKey)}
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) {
+                            return;
+                          }
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            setDetailPackage(listingKey);
+                          }
+                        }}
+                      >
+                        <header className={styles.cardTop}>
+                          <span className={styles.cardIcon}>
+                            <PluginIcon
+                              icon={listing.icon}
+                              name={listing.name || listingKey}
                             />
-                            <span className={styles.communityText}>
-                              {t('plugins.market.communitySource')}
+                          </span>
+                          <div className={styles.cardHeading}>
+                            <span className={styles.name} title={listing.name || listingKey}>
+                              {listing.name || listingKey}
                             </span>
-                          </>
-                        ) : listing.unverified ? (
-                          <>
-                            <span className={styles.sourceText}>
-                              {listing.owner || t('plugins.market.githubDiscoverSource')}
+                            <span className={styles.sourceRow}>
+                              {isBuiltinMarketListing(listing) ? (
+                                <span className={styles.builtinTag}>
+                                  {t('plugins.source.builtin')}
+                                </span>
+                              ) : listing.community ? (
+                                <>
+                                  <ShieldCheck
+                                    size={12}
+                                    className={styles.communityIcon}
+                                    aria-hidden="true"
+                                  />
+                                  <span className={styles.communityText}>
+                                    {t('plugins.market.communitySource')}
+                                  </span>
+                                </>
+                              ) : listing.unverified ? (
+                                <>
+                                  <span className={styles.sourceText}>
+                                    {listing.owner || t('plugins.market.githubDiscoverSource')}
+                                  </span>
+                                  <Tooltip title={t('plugins.market.unverifiedTooltip')}>
+                                    <span className={styles.unverifiedTag}>
+                                      {t('plugins.market.unverifiedTag')}
+                                    </span>
+                                  </Tooltip>
+                                </>
+                              ) : (
+                                <span className={styles.sourceText}>{marketName}</span>
+                              )}
                             </span>
-                            <Tooltip title={t('plugins.market.unverifiedTooltip')}>
-                              <span className={styles.unverifiedTag}>
-                                {t('plugins.market.unverifiedTag')}
-                              </span>
-                            </Tooltip>
-                          </>
-                        ) : (
-                          <span className={styles.sourceText}>{marketName}</span>
-                        )}
-                      </span>
-                    </div>
-                    <div
-                      className={styles.cardAction}
-                      onClick={(event) => event.stopPropagation()}
+                          </div>
+                          <div
+                            className={styles.cardAction}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            {renderInstallControl(listing)}
+                          </div>
+                        </header>
+
+                        <p className={styles.summary}>
+                          {summary || listingKey}
+                        </p>
+
+                        <footer className={styles.cardFooter}>
+                          <span className={styles.kindLine}>
+                            {kindIcon(kind.category)}
+                            <span>{kind.text}</span>
+                          </span>
+                          <span className={styles.footerMeta}>
+                            {typeof listing.stars === 'number' ? (
+                              <Tooltip
+                                title={t('plugins.market.starsCount', {
+                                  // This key is plain interpolation; i18next types reserve
+                                  // `count` for plural numbers.
+                                  count: listing.stars.toLocaleString() as unknown as number,
+                                })}
+                              >
+                                <span className={styles.metric}>
+                                  <Star size={12} aria-hidden="true" />
+                                  <span>{formatCompactCount(listing.stars)}</span>
+                                </span>
+                              </Tooltip>
+                            ) : typeof listing.weeklyDownloads === 'number'
+                              && listing.weeklyDownloads > 0 ? (
+                              <Tooltip
+                                title={t('plugins.market.weeklyDownloads', {
+                                  value: listing.weeklyDownloads.toLocaleString(),
+                                })}
+                              >
+                                <span className={styles.metric}>
+                                  <Download size={12} aria-hidden="true" />
+                                  <span>{formatCompactCount(listing.weeklyDownloads)}</span>
+                                </span>
+                              </Tooltip>
+                            ) : null}
+                            {listing.latestVersion ? (
+                              <span className={styles.version}>v{listing.latestVersion}</span>
+                            ) : null}
+                          </span>
+                        </footer>
+                      </article>
+                    );
+                  })}
+                </div>
+                {hasMoreListings ? (
+                  <div className={styles.loadMoreBar}>
+                    <span className={styles.showingCount}>
+                      {t('plugins.market.showingCount', {
+                        shown: Math.min(visibleCount, filteredListings.length),
+                        total: filteredListings.length,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      className={styles.actionButton}
+                      onClick={() => setVisibleCount((count) => count + MARKET_PAGE_SIZE)}
                     >
-                      {renderInstallControl(listing)}
-                    </div>
-                  </header>
-
-                  <p className={styles.summary}>
-                    {summary || listingKey}
-                  </p>
-
-                  <footer className={styles.cardFooter}>
-                    <span className={styles.kindLine}>
-                      {kindIcon(kind.category)}
-                      <span>{kind.text}</span>
-                    </span>
-                    <span className={styles.footerMeta}>
-                      {typeof listing.stars === 'number' ? (
-                        <Tooltip
-                          title={t('plugins.market.starsCount', {
-                            // This key is plain interpolation; i18next types reserve
-                            // `count` for plural numbers.
-                            count: listing.stars.toLocaleString() as unknown as number,
-                          })}
-                        >
-                          <span className={styles.metric}>
-                            <Star size={12} aria-hidden="true" />
-                            <span>{formatCompactCount(listing.stars)}</span>
-                          </span>
-                        </Tooltip>
-                      ) : typeof listing.weeklyDownloads === 'number'
-                        && listing.weeklyDownloads > 0 ? (
-                        <Tooltip
-                          title={t('plugins.market.weeklyDownloads', {
-                            value: listing.weeklyDownloads.toLocaleString(),
-                          })}
-                        >
-                          <span className={styles.metric}>
-                            <Download size={12} aria-hidden="true" />
-                            <span>{formatCompactCount(listing.weeklyDownloads)}</span>
-                          </span>
-                        </Tooltip>
-                      ) : null}
-                      {listing.latestVersion ? (
-                        <span className={styles.version}>v{listing.latestVersion}</span>
-                      ) : null}
-                    </span>
-                  </footer>
-                </article>
-              );
-            })}
+                      {t('plugins.market.loadMore')}
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            )}
           </div>
-          {hasMoreListings ? (
-            <div className={styles.loadMoreBar}>
-              <span className={styles.showingCount}>
-                {t('plugins.market.showingCount', {
-                  shown: Math.min(visibleCount, listings.length),
-                  total: listings.length,
-                })}
-              </span>
-              <button
-                type="button"
-                className={styles.actionButton}
-                onClick={() => setVisibleCount((count) => count + MARKET_PAGE_SIZE)}
-              >
-                {t('plugins.market.loadMore')}
-              </button>
-            </div>
-          ) : null}
-        </>
+        </Spin>
       )}
 
       <MarketRegistryModal

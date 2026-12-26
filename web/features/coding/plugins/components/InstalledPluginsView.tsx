@@ -32,7 +32,6 @@ import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { applyPublicUrl } from '@/utils/publicUrl';
 import {
-  getPluginMarketListings,
   listPluginMarkets,
   listPluginTools,
   reloadPlugin,
@@ -76,6 +75,7 @@ import {
   resolveInstalledPluginName,
 } from '../utils/installedPluginMarket';
 import { GITHUB_DISCOVER_MARKET_ID, isBuiltinMarketListing } from '../utils/marketHelpers';
+import { loadPluginMarketListingsShared } from '../utils/marketCache';
 import ChannelFacetedFilter, {
   type FacetedFilterOption,
 } from './ChannelFacetedFilter';
@@ -182,7 +182,7 @@ const InstalledPluginsView: React.FC<InstalledPluginsViewProps> = ({
     let cancelled = false;
     void (async () => {
       const [listingsResult, marketsResult] = await Promise.allSettled([
-        getPluginMarketListings(),
+        loadPluginMarketListingsShared(),
         listPluginMarkets(),
       ]);
       if (cancelled) {

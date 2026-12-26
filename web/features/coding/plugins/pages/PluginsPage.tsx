@@ -64,6 +64,7 @@ import {
   NPM_REGISTRY_OFFICIAL,
 } from '../utils/pluginFormatters';
 import { invalidatePluginProvidersCache, loadPluginProvidersShared } from '../utils/providerCache';
+import { invalidatePluginMarketListingsCache } from '../utils/marketCache';
 import {
   countFallbackPluginAccountsFromInstalled,
   createCoalescedAsyncRunner,
@@ -438,6 +439,9 @@ const PluginsPage: React.FC = () => {
       // Keep-alive views reload from this counter when they become visible.
       // Without it a provider installed or enabled elsewhere stays missing
       // from the channel and model-route tabs until a manual refresh.
+      // Plugin/settings changes also stale the shared market listing cache;
+      // refreshKey consumers refetch the full listing once and share it.
+      invalidatePluginMarketListingsCache();
       setRefreshKey((current) => current + 1);
     }
     if (options.prefetchProviders && nextInstalledPlugins) {
@@ -1014,6 +1018,7 @@ const PluginsPage: React.FC = () => {
     // views need to re-read their caches. Skip the shared refresh so installed
     // plugins are not re-probed (Bun host included).
     subscribe(listen('plugin-markets-updated', () => {
+      invalidatePluginMarketListingsCache();
       setMarketRefreshKey((current) => current + 1);
       setMarketEventRefreshKey((current) => current + 1);
     }));

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import type { MarketPluginListing } from '../../../../../services/pluginsApi.ts';
 
 import {
+  filterMarketListings,
   formatCompactCount,
   getMarketInstallSpec,
   getMarketListingKey,
@@ -14,6 +15,7 @@ import {
   MARKET_PAGE_SIZE,
   resolveMarketExternalLink,
   resolveMarketInstallCommand,
+  type MarketKindFilter,
 } from '../../../../../features/coding/plugins/utils/marketHelpers.ts';
 
 const listing = (
@@ -432,5 +434,160 @@ test('resolveMarketInstallCommand points monorepo and non-GitHub git specs at th
       listing({ package: '', installSpec: 'https://git.example.com/owner/repo.git' }),
     ),
     'aitoolbox plugin install https://git.example.com/owner/repo.git',
+  );
+});
+
+test('filterMarketListings returns every listing for the all kind and empty options', () => {
+  const listings = [
+    listing({ package: 'pkg-provider', kind: 'provider' }),
+    listing({ package: 'pkg-middleware', kind: 'middleware' }),
+    listing({ package: 'pkg-page', kind: 'page' }),
+    listing({ package: 'pkg-agent', kind: 'agent' }),
+    listing({ package: 'pkg-extension', kind: 'extension' }),
+  ];
+  assert.deepEqual(filterMarketListings(listings), listings);
+  assert.deepEqual(filterMarketListings(listings, { kind: 'all' }), listings);
+});
+
+test('filterMarketListings matches provider and middleware listings inclusively', () => {
+  const listings = [
+    listing({ package: 'provider', kind: 'provider' }),
+    listing({ package: 'both', kind: 'both' }),
+    listing({ package: 'middleware', kind: 'middleware' }),
+    listing({ package: 'page', kind: 'page' }),
+    listing({ package: 'agent', kind: 'agent' }),
+    listing({ package: 'extension', kind: 'extension' }),
+  ];
+  const packagesFor = (kind: MarketKindFilter) =>
+    filterMarketListings(listings, { kind }).map((item) => item.package);
+
+  assert.deepEqual(packagesFor('provider'), ['provider', 'both']);
+  assert.deepEqual(packagesFor('middleware'), ['both', 'middleware']);
+  assert.deepEqual(packagesFor('page'), ['page']);
+  assert.deepEqual(packagesFor('agent'), ['agent']);
+  assert.deepEqual(packagesFor('extension'), ['extension']);
+});
+
+test('filterMarketListings resolves listing kind aliases like the Rust enum', () => {
+  const matches = (kind: string, filter: MarketKindFilter) =>
+    filterMarketListings([listing({ package: 'candidate', kind })], { kind: filter }).length === 1;
+
+  assert.equal(matches('', 'provider'), true);
+  assert.equal(matches('tools', 'provider'), true);
+  assert.equal(matches(' TOOLS ', 'provider'), true);
+  assert.equal(matches('hooks', 'middleware'), true);
+  assert.equal(matches(' Hooks ', 'middleware'), true);
+  assert.equal(matches('hooks', 'provider'), false);
+  assert.equal(matches('privacy', 'extension'), true);
+  assert.equal(matches('privacy', 'provider'), false);
+  assert.equal(matches('both', 'provider'), true);
+  assert.equal(matches('both', 'middleware'), true);
+  assert.equal(matches('both', 'page'), false);
+  assert.equal(matches('mystery', 'all'), true);
+  for (const filter of ['provider', 'middleware', 'page', 'agent', 'extension'] as const) {
+    assert.equal(matches('mystery', filter), false);
+    assert.equal(matches('unknown', filter), false);
+  }
+});
+
+test('filterMarketListings scopes to one market, drops built-ins and keeps npm hits', () => {
+  const listings = [
+    listing({ package: 'in-market', marketIds: ['market-a'] }),
+    listing({ package: 'other-market', marketIds: ['market-b'] }),
+    listing({ package: 'multi-market', marketIds: ['market-b', 'market-a'] }),
+    listing({ package: 'npm-hit', marketIds: [] }),
+    listing({
+      package: 'builtin:search-x',
+      installSpec: 'builtin:search-x',
+      marketIds: [],
+    }),
+    listing({
+      package: 'builtin:agent',
+      builtinAgentId: 'agent',
+      marketIds: ['market-a'],
+    }),
+  ];
+  const packagesFor = (marketId: string) =>
+    filterMarketListings(listings, { marketId }).map((item) => item.package);
+
+  assert.deepEqual(packagesFor('market-a'), ['in-market', 'multi-market', 'npm-hit']);
+  assert.deepEqual(packagesFor(' market-a '), ['in-market', 'multi-market', 'npm-hit']);
+  // Blank and `all` values leave the market filter inactive.
+  assert.deepEqual(packagesFor('   '), listings.map((item) => item.package));
+  assert.deepEqual(packagesFor('all'), listings.map((item) => item.package));
+});
+
+test('filterMarketListings searches every listing text field case-insensitively', () => {
+  const listings = [
+    listing({
+      package: 'pkg-alpha',
+      name: 'Alpha',
+      description: 'desc-one',
+      kind: 'provider',
+      providers: ['provA'],
+    }),
+    listing({
+      package: 'pkg-beta',
+      name: 'Beta',
+      description: 'desc-two',
+      kind: 'middleware',
+      owner: 'OwnerMatch',
+      providers: [],
+    }),
+    listing({
+      package: 'pkg-gamma',
+      name: 'Gamma',
+      description: 'desc-three',
+      kind: 'page',
+      installSpec: 'github:SpecMatch/repo',
+      repository: 'https://example.com/RepoMatch',
+      summary: { zh: '中文摘要', en: 'SummaryMatch' },
+      providers: [],
+    }),
+  ];
+  const packagesFor = (search: string) =>
+    filterMarketListings(listings, { search }).map((item) => item.package);
+
+  assert.deepEqual(packagesFor('PKG-ALPHA'), ['pkg-alpha']);
+  assert.deepEqual(packagesFor('alpha'), ['pkg-alpha']);
+  assert.deepEqual(packagesFor('desc-two'), ['pkg-beta']);
+  assert.deepEqual(packagesFor('middleware'), ['pkg-beta']);
+  assert.deepEqual(packagesFor('ownermatch'), ['pkg-beta']);
+  assert.deepEqual(packagesFor('specmatch'), ['pkg-gamma']);
+  assert.deepEqual(packagesFor('repomatch'), ['pkg-gamma']);
+  assert.deepEqual(packagesFor('中文摘要'), ['pkg-gamma']);
+  assert.deepEqual(packagesFor('summarymatch'), ['pkg-gamma']);
+  assert.deepEqual(packagesFor('prova'), ['pkg-alpha']);
+  assert.deepEqual(packagesFor('   '), ['pkg-alpha', 'pkg-beta', 'pkg-gamma']);
+});
+
+test('filterMarketListings combines kind, market and search filters', () => {
+  const listings = [
+    listing({
+      package: 'market-provider',
+      name: 'Qoder Auth',
+      kind: 'provider',
+      marketIds: ['market-a'],
+    }),
+    listing({
+      package: 'market-middleware',
+      name: 'Qoder Middleware',
+      kind: 'middleware',
+      marketIds: ['market-a'],
+    }),
+    listing({
+      package: 'other-provider',
+      name: 'Qoder Other',
+      kind: 'provider',
+      marketIds: ['market-b'],
+    }),
+  ];
+  assert.deepEqual(
+    filterMarketListings(listings, {
+      kind: 'provider',
+      marketId: 'market-a',
+      search: 'qoder',
+    }).map((item) => item.package),
+    ['market-provider'],
   );
 });
