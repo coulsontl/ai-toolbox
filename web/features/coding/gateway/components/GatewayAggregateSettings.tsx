@@ -1,7 +1,7 @@
 import React from 'react';
-import { Switch } from 'antd';
 import { Loader2, Route } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   DEFAULT_AGGREGATE_SEPARATOR,
   engageProxyGatewayAggregate,
@@ -1090,8 +1090,8 @@ const GatewayAggregateSettings: React.FC<GatewayAggregateSettingsProps> = ({
           <span className={styles.state} role="status">
             {engaged ? t('gateway.aggregate.enabledLabel') : t('gateway.aggregate.disabledLabel')}
           </span>
-          <Switch
-            size="small"
+          <AppSwitch
+            size="sm"
             checked={engaged}
             disabled={
               busy ||
@@ -1101,7 +1101,7 @@ const GatewayAggregateSettings: React.FC<GatewayAggregateSettingsProps> = ({
             }
             loading={busy}
             title={restoreDirectBlocked ? restoreDirectBlockedHint : undefined}
-            aria-label={
+            ariaLabel={
               engaged ? t('gateway.aggregate.disable') : t('gateway.aggregate.enable')
             }
             onChange={(checked) => {
@@ -1222,11 +1222,11 @@ const GatewayAggregateSettings: React.FC<GatewayAggregateSettingsProps> = ({
           <span className={styles.fieldHelp}>{t('gateway.aggregate.crossSiteFailoverHint')}</span>
         </div>
         <div className={styles.fieldControl}>
-          <Switch
-            size="small"
+          <AppSwitch
+            size="sm"
             checked={crossSiteFailover}
             disabled={busy}
-            aria-label={t('gateway.aggregate.crossSiteFailover')}
+            ariaLabel={t('gateway.aggregate.crossSiteFailover')}
             onChange={(checked) => handleToggleCrossSiteFailover(checked)}
           />
         </div>

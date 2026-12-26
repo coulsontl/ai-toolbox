@@ -444,6 +444,7 @@ const AddPluginToCliModal: React.FC<AddPluginToCliModalProps> = ({
                 <div className={styles.formControl}>
                   <SegmentedTabs
                     value={accountStrategy}
+                    ariaLabel={t('plugins.addToCli.accountStrategy')}
                     options={[
                       { value: 'auto_rotate', label: t('plugins.addToCli.strategyAuto') },
                       { value: 'single', label: t('plugins.addToCli.strategySingle') },

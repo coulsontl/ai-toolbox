@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Typography, Button, Select, Space, message, Modal, Table, Switch, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
+import { App, Typography, Button, Select, Space, message, Modal, Table, Input, Card, Divider, Checkbox, Tooltip } from 'antd';
 import {
   BookOpen,
   Bot as AgentIcon,
@@ -49,6 +49,7 @@ import { useAppStore, useSettingsStore } from '@/stores';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { AdminAccountSection } from '@/features/auth';
 import InlineNotice from '@/components/common/InlineNotice';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { usePluginCustomTabs } from '@/features/coding/shared/plugins/usePluginCustomTabs';
 import {
   getPluginPageTabKey,
@@ -1542,16 +1543,18 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text>{t('settings.window.launchOnStartup')}</Text>
-                  <Switch
+                  <AppSwitch
                     checked={launchOnStartup}
+                    ariaLabel={t('settings.window.launchOnStartup')}
                     onChange={setLaunchOnStartup}
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text>{t('settings.window.startMinimized')}</Text>
-                  <Switch
+                  <AppSwitch
                     checked={startMinimized}
                     disabled={!launchOnStartup}
+                    ariaLabel={t('settings.window.startMinimized')}
                     onChange={setStartMinimized}
                   />
                 </div>
@@ -1561,23 +1564,26 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text>{t('settings.window.startLightweight')}</Text>
-                  <Switch
+                  <AppSwitch
                     checked={startLightweight}
+                    ariaLabel={t('settings.window.startLightweight')}
                     onChange={setStartLightweight}
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text>{t('settings.window.minimizeToTrayOnClose')}</Text>
-                  <Switch
+                  <AppSwitch
                     checked={minimizeToTrayOnClose}
+                    ariaLabel={t('settings.window.minimizeToTrayOnClose')}
                     onChange={setMinimizeToTrayOnClose}
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text>{t('settings.window.lightweightOnClose')}</Text>
-                  <Switch
+                  <AppSwitch
                     checked={lightweightOnClose}
                     disabled={!minimizeToTrayOnClose}
+                    ariaLabel={t('settings.window.lightweightOnClose')}
                     onChange={setLightweightOnClose}
                   />
                 </div>
@@ -1596,12 +1602,12 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
                     </Text>
                   )}
                 </div>
-                <Switch
+                <AppSwitch
                   checked={keepComputerAwake}
                   loading={keepComputerAwakeUpdating}
                   disabled={keepComputerAwakeUpdating}
-                  aria-label={t('settings.window.keepComputerAwake')}
-                  aria-describedby={keepComputerAwakeError ? 'keep-awake-error' : undefined}
+                  ariaLabel={t('settings.window.keepComputerAwake')}
+                  ariaDescribedBy={keepComputerAwakeError ? 'keep-awake-error' : undefined}
                   onChange={handleKeepComputerAwakeChange}
                 />
               </div>
@@ -1987,8 +1993,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
           <>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <Text>{t('settings.about.autoCheckUpdate')}</Text>
-          <Switch
+          <AppSwitch
             checked={autoCheckUpdate}
+            ariaLabel={t('settings.about.autoCheckUpdate')}
             onChange={setAutoCheckUpdate}
           />
         </div>
@@ -1997,8 +2004,9 @@ const GeneralSettingsPage: React.FC<GeneralSettingsPageProps> = ({
             <Text>{t('settings.about.receiveBetaUpdates')}</Text>
             <FieldHelp text={t('settings.about.receiveBetaUpdatesHelp')} />
           </Space>
-          <Switch
+          <AppSwitch
             checked={receiveBetaUpdates}
+            ariaLabel={t('settings.about.receiveBetaUpdates')}
             onChange={setReceiveBetaUpdates}
           />
         </div>

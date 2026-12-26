@@ -34,6 +34,14 @@
   }
 }
 
+/* Ant Design's small Button stays 24px while the compact search Input and
+   the shared compact controls sit at 26px. Bring the toolbar's buttons onto
+   the same 26px baseline so the header row stays one height and does not
+   jump when the search input expands. */
+.toolbar :global(.ant-btn) {
+  height: 26px;
+}
+
 /* Reduced motion keeps the "this one, here" answer but drops the pulse: a
    static ring for the same lifetime instead of an animation. */
 @media (prefers-reduced-motion: reduce) {

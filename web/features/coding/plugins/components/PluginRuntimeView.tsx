@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Input, InputNumber, Select, Switch } from 'antd';
+import { App, Input, InputNumber, Select } from 'antd';
 import {
   Activity,
   ArrowDown,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   ensurePluginBun,
   getPluginBunStatus,
@@ -1078,12 +1079,12 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
               </span>
             </div>
             <div className={styles.settingControl}>
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={isChinaMirrorRegistry(draft.npmRegistry)}
                 loading={chinaMirrorBusy}
                 disabled={chinaMirrorBusy || !pluginSettings}
-                aria-label={t('plugins.runtime.chinaMirror')}
+                ariaLabel={t('plugins.runtime.chinaMirror')}
                 onChange={onToggleChinaMirror}
               />
             </div>
@@ -1112,10 +1113,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
               <span className={styles.settingDesc}>{t('plugins.runtime.autoUpdateHint')}</span>
             </div>
             <div className={styles.settingControl}>
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={draft.autoUpdateEnabled ?? false}
-                aria-label={t('plugins.runtime.autoUpdate')}
+                ariaLabel={t('plugins.runtime.autoUpdate')}
                 onChange={(checked) => updateDraft({ autoUpdateEnabled: checked })}
               />
             </div>
@@ -1345,9 +1346,10 @@ const PluginRuntimeView: React.FC<PluginRuntimeViewProps> = ({
               </span>
             </div>
             <div className={styles.settingControl}>
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={draft.followAppProxy}
+                ariaLabel={t('plugins.runtime.followAppProxy')}
                 onChange={(checked) => updateDraft({ followAppProxy: checked })}
               />
             </div>

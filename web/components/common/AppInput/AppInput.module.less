@@ -1,0 +1,121 @@
+/* Compact input: 26px sm / 28px md, 7px radius and a brand-primary focus ring. */
+.field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: 7px;
+  background: var(--color-bg-container);
+  color: var(--color-text-primary);
+  font: inherit;
+  line-height: 20px;
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    background 0.16s ease,
+    opacity 0.16s ease;
+
+  &:focus-within {
+    border-color: var(--ant-color-primary, var(--color-primary));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 16%, transparent);
+  }
+}
+
+.sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.md {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.block {
+  display: flex;
+  width: 100%;
+}
+
+.disabled {
+  background: var(--color-bg-elevated);
+  cursor: not-allowed;
+  opacity: 0.64;
+}
+
+.invalid {
+  border-color: var(--color-status-error);
+
+  &:focus-within {
+    border-color: var(--color-status-error);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-error) 16%, transparent);
+  }
+}
+
+.affix {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-tertiary);
+  line-height: 1;
+}
+
+.input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  line-height: 20px;
+
+  &::placeholder {
+    color: var(--color-text-tertiary);
+    opacity: 1;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.clearButton {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition:
+    background 0.16s ease,
+    color 0.16s ease;
+
+  &:hover {
+    background: var(--color-bg-hover);
+    color: var(--color-text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary, var(--color-primary));
+    outline-offset: 1px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .field,
+  .clearButton {
+    transition: none;
+  }
+}

@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Input, Select, Spin, Switch, Tooltip } from 'antd';
+import { App, Checkbox, Select, Spin, Tooltip } from 'antd';
 import { listen } from '@tauri-apps/api/event';
 import {
   Check,
@@ -7,13 +7,14 @@ import {
   CircleAlert,
   Plus,
   RefreshCw,
-  Search,
   SlidersHorizontal,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSearchInput } from '@/components/common/AppInput';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import {
@@ -1007,12 +1008,12 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
         <div className={styles.headerActions}>
           <div className={styles.headerSwitch}>
             <span className={styles.switchLabel}>{t('plugins.personas.enable.label')}</span>
-            <Switch
-              size="small"
+            <AppSwitch
+              size="sm"
               checked={Boolean(settings?.enabled)}
               loading={busySettingKey === 'enabled'}
               disabled={!settings || Boolean(busySettingKey)}
-              aria-label={t('plugins.personas.enable.label')}
+              ariaLabel={t('plugins.personas.enable.label')}
               onChange={(checked) => void handleToggleEnabled(checked)}
             />
           </div>
@@ -1025,12 +1026,12 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
                 : t('plugins.personas.tray.tooltip')}
             >
               <span className={styles.switchWrap}>
-                <Switch
-                  size="small"
+                <AppSwitch
+                  size="sm"
                   checked={Boolean(settings?.enabled && (settings?.showInTray ?? true))}
                   loading={busySettingKey === 'tray'}
                   disabled={!settings || !settings.enabled || Boolean(busySettingKey)}
-                  aria-label={t('plugins.personas.tray.label')}
+                  ariaLabel={t('plugins.personas.tray.label')}
                   onChange={(checked) => void handleToggleTray(checked)}
                 />
               </span>
@@ -1161,13 +1162,12 @@ const PluginPersonasView: React.FC<PluginPersonasViewProps> = ({
         <div className={styles.workspace}>
           <div className={styles.listPanel}>
             <div className={styles.listToolbar}>
-              <Input
-                allowClear
+              <AppSearchInput
                 value={searchInput}
-                onChange={(event) => setSearchInput(event.target.value)}
-                prefix={<Search size={14} aria-hidden="true" />}
+                onChange={setSearchInput}
                 placeholder={t('plugins.personas.list.searchPlaceholder')}
-                aria-label={t('plugins.personas.list.searchPlaceholder')}
+                ariaLabel={t('plugins.personas.list.searchPlaceholder')}
+                clearLabel={t('common.clearSearch')}
                 className={styles.searchInput}
               />
               <Tooltip

@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Button, Input, Select, Spin, Switch, Table, Tooltip } from 'antd';
+import { App, Button, Input, Select, Spin, Table, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   Activity,
@@ -7,11 +7,12 @@ import {
   Lock,
   Pencil,
   Plus,
-  Search,
   Trash2,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { AppSearchInput } from '@/components/common/AppInput';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   deleteProxyProfile,
   getProxyProfileReferences,
@@ -716,12 +717,12 @@ const NetworkProxySettings: React.FC = () => {
       key: 'enabled',
       width: 84,
       render: (_value, profile) => (
-        <Switch
-          size="small"
+        <AppSwitch
+          size="sm"
           checked={profile.enabled}
           loading={togglingIds.has(profile.id)}
           onChange={(checked) => void handleToggleProfile(profile, checked)}
-          aria-label={t('settings.network.actions.toggle')}
+          ariaLabel={t('settings.network.actions.toggle')}
         />
       ),
     },
@@ -971,13 +972,12 @@ const NetworkProxySettings: React.FC = () => {
           </div>
 
           <div className={styles.listToolbar}>
-            <Input
-              allowClear
-              prefix={<Search size={14} aria-hidden="true" />}
+            <AppSearchInput
               value={searchInput}
-              onChange={(event) => setSearchInput(event.target.value)}
+              onChange={setSearchInput}
               placeholder={t('settings.network.list.searchPlaceholder')}
-              aria-label={t('settings.network.list.searchPlaceholder')}
+              clearLabel={t('common.clearSearch')}
+              ariaLabel={t('settings.network.list.searchPlaceholder')}
               className={styles.searchInput}
             />
             <Select<'all' | ProxyProtocol>

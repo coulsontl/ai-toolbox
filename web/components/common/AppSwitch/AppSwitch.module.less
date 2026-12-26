@@ -1,0 +1,121 @@
+/* Compact Magpie-scale switch with AI Toolbox brand-primary active track. */
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: var(--color-border-secondary);
+  cursor: pointer;
+  vertical-align: middle;
+  transition:
+    background 0.16s ease,
+    opacity 0.16s ease;
+
+  &:focus-visible {
+    outline: 2px solid var(--ant-color-primary, var(--color-primary));
+    outline-offset: 2px;
+  }
+}
+
+.md {
+  width: 32px;
+  height: 19px;
+  border-radius: 10px;
+}
+
+.sm {
+  width: 28px;
+  height: 16px;
+  border-radius: 9px;
+}
+
+.thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  transition: transform 0.16s ease;
+}
+
+.md .thumb {
+  width: 15px;
+  height: 15px;
+}
+
+.sm .thumb {
+  width: 12px;
+  height: 12px;
+}
+
+.checked {
+  background: var(--ant-color-primary, var(--color-primary));
+}
+
+.switch:not(.checked):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-border-secondary) 74%, var(--color-text-primary));
+}
+
+.checked:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 86%, #ffffff);
+}
+
+.md.checked .thumb {
+  transform: translateX(13px);
+}
+
+.sm.checked .thumb {
+  transform: translateX(12px);
+}
+
+:global([data-theme='dark']) .switch:not(.checked) {
+  background: color-mix(in srgb, #ffffff 18%, var(--color-bg-container));
+}
+
+.loading {
+  cursor: progress;
+  opacity: 0.72;
+}
+
+.disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+.spinner {
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid rgba(28, 28, 33, 0.22);
+  border-top-color: rgba(28, 28, 33, 0.72);
+  border-radius: 50%;
+  animation: appSwitchSpin 0.7s linear infinite;
+}
+
+.sm .spinner {
+  width: 6px;
+  height: 6px;
+  border-width: 1px;
+}
+
+@keyframes appSwitchSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .switch,
+  .thumb {
+    transition: none;
+  }
+
+  .spinner {
+    animation: none;
+  }
+}

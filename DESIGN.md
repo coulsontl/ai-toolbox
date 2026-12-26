@@ -14,7 +14,7 @@ typography:
   pageTitle:
     fontSize: "20px"
     fontWeight: 600
-    usage: "工作台页面标题和紧凑页面头部。"
+    usage: "工作台页面标题和紧凑页面头部（18–20px）。"
   sectionTitle:
     fontSize: "14px"
     fontWeight: 600
@@ -22,11 +22,19 @@ typography:
   body:
     fontSize: "13px"
     fontWeight: 400
-    usage: "默认高密度应用正文。"
-  helper:
-    fontSize: "10px"
+    usage: "默认高密度应用正文与导航项。"
+  formInput:
+    fontSize: "12.5px"
     fontWeight: 400
-    usage: "提示、诊断、元数据和低强调辅助文字。"
+    usage: "紧凑表单输入框内容。"
+  control:
+    fontSize: "12px"
+    fontWeight: 500
+    usage: "按钮、分段切换器与紧凑搜索框文字。"
+  micro:
+    fontSize: "11px"
+    fontWeight: 400
+    usage: "微标签、分组标题、计数徽标、提示与元数据辅助文字。"
 spacing:
   base: "8px"
   compactGap: "6px"
@@ -82,6 +90,9 @@ AI Toolbox 是面向长期使用的桌面端配置工作台。界面应当安静
 
 - 运行时主题颜色来自 `web/App.css` 中的 CSS 变量和 `web/app/providers.tsx` 中的 Ant Design token。
 - 亮色、暗色和 system theme 都由现有主题系统处理；新 UI 默认复用这些变量。
+- AI Toolbox 的唯一默认主题是「精致冷灰画布 + 纯白卡片 + 细线边框」，亮色与暗色两套 token 定义在 `web/App.css` 与 `web/app/providers.tsx`。
+- 组件颜色、边框、阴影和表面都必须继续通过 `web/App.css` 的语义 CSS 变量与 Ant Design token 表达，不要在业务组件里硬编码单一亮色或暗色。
+- 字体通过 `--font-sans` / `--font-mono` 平台字体栈变量统一提供，业务样式优先使用 `var(--font-sans, ...)` / `var(--font-mono, ...)` 或继承正文，不要声明局部字体家族。
 - frontmatter 只保留可被 `@google/design.md` lint 识别的核心颜色快照和组件 token；业务实现仍必须使用对应 CSS 变量和 Ant Design token，不要把这些快照硬编码进组件。
 - `AGENTS.md` 负责工程规则、模块边界、数据语义和验证要求；本文件负责视觉调性、设计 token、组件形态和界面密度。
 - 如果本文件与更近作用域的模块级 `AGENTS.md` 冲突，模块级文档的行为语义优先；颜色、密度、圆角、层级和组件视觉默认继续遵循本文件。
@@ -123,16 +134,21 @@ AI Toolbox 是面向长期使用的桌面端配置工作台。界面应当安静
 
 ## 字体与文字层级
 
-工作台界面使用紧凑文字层级。页面标题通常接近 Ant Design `Typography.Title level={4}` 的大小。
+工作台界面使用紧凑、统一的文字层级，并共享 `web/App.css` 中的平台字体栈：
 
-推荐层级：
+- `--font-sans`：`-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif`，用于界面标题、正文和控件。
+- `--font-mono`：`'Cascadia Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Microsoft YaHei UI', 'Microsoft YaHei', monospace`，用于配置、代码、模型 ID 和路径等需要对齐的文本。
 
-- 页面标题：`20px / 600`
+统一字号标尺：
+
+- 页面标题：`18–20px / 600`（Ant Design `Typography.Title level={4}` 级别；常规工作台页使用 20px，紧凑页头可使用 18px）
 - 分区标题：`14px / 600`
-- 正文：`13px / 400`
-- 辅助文字：`10px / 400`
+- 正文与导航项：`13px / 400`
+- 表单输入框：`12.5px / 400`
+- 按钮、分段切换器与紧凑搜索框：`12px / 400–500`
+- 微标签、分组标题、计数徽标、提示与元数据：`11px / 400–600`；计数徽标在非选中态也必须保持足够对比度，不得退化到低对比的三级文字色
 
-不要在仪表盘、卡片、弹窗、侧栏、表格和设置面板里使用 hero 级字号。长标签优先换行或压缩布局，不要让文字覆盖邻近内容。
+不要在仪表盘、卡片、弹窗、侧栏、表格和设置面板里使用 hero 级字号。长标签优先换行或压缩布局，不要让文字覆盖邻近内容。单行截断文字的行高约束见「图标与操作」。
 
 ## 布局
 
@@ -235,7 +251,7 @@ Gateway 是运维型工作台，不是装饰性报表。
 
 使用紧凑 Tab、状态 badge、高密度表格和明确的错误/健康文案。failover、usage-log-recorded 等后台事件只应静默刷新数据，不应弹全局 notification 打断用户。
 
-Gateway 辅助说明文字统一使用 `font-size: 10px` 和 `var(--color-text-tertiary)`。
+Gateway 辅助说明文字统一使用 `font-size: 11px` 和 `var(--color-text-secondary)`。
 
 ## 会话详情
 
@@ -296,6 +312,16 @@ Gateway 辅助说明文字统一使用 `font-size: 10px` 和 `var(--color-text-t
 - **紧凑搜索 / 筛选输入框（用于卡片工具栏、模型查找、列表过滤、设置行内短输入）**：参考 Magpie 紧凑规格，`height: 26px`（最大不超过 `28px`），`padding: 0 9px`，`border-radius: 7px`，`border: 1px solid var(--color-border-secondary)`（或等价柔边），`font-size: 12px`，聚焦时边框切换为主色；不要在紧凑工具条或小卡片内放置 32px/36px 大号输入框。
 - **紧凑工具条次级按钮**：与分段切换器或 26px 搜索框并排在同一工具条时，保持 `height: 26–28px`、`padding: 0 10px`、`border-radius: 6–7px`、`font-size: 12px`、`line-height: 20px` 视觉齐平；独立表单、弹窗底部主次按钮继续遵循 `30–32px` 基线。
 - **单行截断文字行高约束**：凡带 `overflow: hidden` / `text-overflow: ellipsis` 的单行文字（侧栏导航项、紧凑标签/徽章等），禁止使用 `line-height: 1`，13px 导航项行高至少 `20px`，10–12px 紧凑徽章行高至少 `16px`，防止裁切英文降部（`g/y/p/q/j`）。
+
+### 共享基础控件（`web/components/common/`）
+
+跨页面复用的紧凑控件统一从 `web/components/common/` 引入，不要在 feature 里重新实现一套尺寸、圆角或状态样式。控件尺寸参考 Magpie 的精致紧凑基线，激活色与焦点色必须继续使用 AI Toolbox 品牌蓝 `var(--ant-color-primary, var(--color-primary))`，不得硬编码单一亮/暗色。
+
+- **`SegmentedTabs`**：全仓紧凑分段切换器的唯一实现（`ManagementSegmented` 只是薄包装，`GatewayPage` 顶栏大切换器除外）。外槽 `26px` 高、选项 `22px` 高、`12px / 20px` 文字；支持 `ArrowLeft` / `ArrowRight` 循环切换、`Home` / `End` 跳到首尾未禁用项，并配合 roving `tabIndex` 移动焦点；非选中计数徽标使用 `var(--color-text-secondary)` 保证小字号可读。
+- **`AppSwitch`**：设置项开关，语义为 `role="switch"` + `aria-checked`。尺寸分 `md`（`32×19px`，滑块 `15px`）与 `sm`（`28×16px`，滑块 `12px`）；关闭轨道使用 `var(--color-border-secondary)`（暗色为 `color-mix(in srgb, #ffffff 18%, var(--color-bg-container))`），开启轨道与焦点态使用品牌蓝；支持 `disabled`（`opacity: 0.48`）与 `loading`（滑块内微旋点并阻止点击）。
+- **`AppButton` / `AppIconButton`**：紧凑工具条、设置行和卡片操作按钮。`AppButton` 支持 `default` / `primary` / `subtle` / `ghost` / `danger` 五种 variant，以及 `sm`（`26px`）/ `md`（`28px`）/ `lg`（`30px`）三档高度；统一 `12px / 20px`、`500` 字重、`white-space: nowrap`，默认带极轻的 `default` 表面与细边框，按下时 `scale(0.98)`。`AppIconButton` 保持 `26×26px` / `28×28px` 稳定命中区域，支持 `ghost` / `default`、`danger` 与 `loading`，未传 `aria-label` 时自动回退到 `title`。独立表单和弹窗底部主次按钮继续可使用 `30px` 的 antd 基线或 `AppButton size="lg"`。
+- **`AppInput` / `AppSearchInput`**：紧凑输入框与工具条搜索框，统一 `7px` 圆角、`1px` 细边框，聚焦时边框切换为品牌蓝并叠加 `0 0 0 2px color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 16%, transparent)`。`AppInput` 支持 `sm`（`26px` / `12px`）与 `md`（`28px` / `12.5px`）、`prefix` / `suffix`、`allowClear` 与 `invalid`；`AppSearchInput` 默认 `sm`，自带 `14px` `Search` 图标、有值时的 `X` 清除按钮以及轻量 IME composition 守卫（组合期间不向外部上报 preedit，`compositionend` 时提交一次）。
+- **`InlineNotice`**：弹窗及其直接挂载子组件内的唯一紧凑提示条，取代 antd `<Alert>`；尺寸与语义颜色见「弹窗」。
 
 ## 可访问性
 

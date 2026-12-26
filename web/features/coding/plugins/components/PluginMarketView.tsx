@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Dropdown, Input, Select, Spin, Tooltip, type MenuProps } from 'antd';
+import { App, Dropdown, Select, Spin, Tooltip, type MenuProps } from 'antd';
 import {
   Bot,
   Check,
@@ -12,13 +12,13 @@ import {
   PlugZap,
   Puzzle,
   RefreshCw,
-  Search,
   Settings2,
   ShieldCheck,
   Star,
   Store,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSearchInput } from '@/components/common/AppInput';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   getPluginMarketListings,
@@ -380,6 +380,7 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
       <div className={styles.toolbar}>
         <SegmentedTabs
           value={kindFilter}
+          ariaLabel={t('plugins.market.detail.type')}
           options={(['all', 'provider', 'middleware', 'page', 'agent', 'extension'] as MarketKindFilter[]).map((key) => ({
             value: key,
             label: kindLabels[key],
@@ -404,12 +405,12 @@ const PluginMarketView: React.FC<PluginMarketViewProps> = ({
           ]}
         />
 
-        <Input
-          allowClear
+        <AppSearchInput
           value={searchInput}
-          onChange={(event) => setSearchInput(event.target.value)}
-          prefix={<Search size={14} aria-hidden="true" />}
+          onChange={setSearchInput}
           placeholder={t('plugins.market.searchPlaceholder')}
+          ariaLabel={t('plugins.market.searchPlaceholder')}
+          clearLabel={t('common.clearSearch')}
           className={styles.searchInput}
         />
 

@@ -5,7 +5,6 @@ import {
   Checkbox,
   Dropdown,
   Spin,
-  Switch,
   Tooltip,
   type MenuProps,
 } from 'antd';
@@ -58,6 +57,7 @@ import {
 import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
 import { CSS } from '@dnd-kit/utilities';
 import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   formatProxyAddress,
   formatProxySelectionBadge,
@@ -2698,11 +2698,11 @@ const PluginAccountsView: React.FC<PluginAccountsViewProps> = ({
         {columnVisibility.status ? (
           <div className={styles.statusCell}>
             {customChannel ? (
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={customChannel.enabled}
                 loading={togglingChannelId === customChannel.id}
-                aria-label={t('plugins.accounts.custom.enabledToggle', {
+                ariaLabel={t('plugins.accounts.custom.enabledToggle', {
                   name: customChannel.name,
                 })}
                 onChange={(checked) => void handleToggleCustomChannel(customChannel, checked)}

@@ -4,12 +4,12 @@ import {
   Check,
   Circle,
   CircleDot,
-  Search,
   Square,
   SquareCheck,
-  X,
 } from 'lucide-react';
 import { useKeepAlive } from '@/components/layout/KeepAliveOutlet';
+import { AppButton, AppIconButton } from '@/components/common/AppButton';
+import { AppSearchInput } from '@/components/common/AppInput';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import styles from './ManagementControls.module.less';
 
@@ -29,14 +29,6 @@ interface ManagementButtonProps extends React.ButtonHTMLAttributes<HTMLButtonEle
   controlSize?: ControlSize;
 }
 
-const buttonVariantClass: Record<ButtonVariant, string> = {
-  default: styles.buttonDefault,
-  subtle: styles.buttonSubtle,
-  ghost: styles.buttonGhost,
-  primary: styles.buttonPrimary,
-  danger: styles.buttonDanger,
-};
-
 export const ManagementButton: React.FC<ManagementButtonProps> = ({
   icon,
   variant = 'default',
@@ -45,19 +37,15 @@ export const ManagementButton: React.FC<ManagementButtonProps> = ({
   children,
   ...buttonProps
 }) => (
-  <button
+  <AppButton
     {...buttonProps}
-    type={buttonProps.type ?? 'button'}
-    className={[
-      styles.button,
-      buttonVariantClass[variant],
-      controlSize === 'compact' ? styles.buttonCompact : '',
-      className ?? '',
-    ].filter(Boolean).join(' ')}
+    variant={variant}
+    size={controlSize === 'compact' ? 'sm' : 'md'}
+    icon={icon}
+    className={className}
   >
-    {icon}
     {children}
-  </button>
+  </AppButton>
 );
 
 interface ManagementIconButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -73,19 +61,14 @@ export const ManagementIconButton: React.FC<ManagementIconButtonProps> = ({
   className,
   ...buttonProps
 }) => (
-  <button
+  <AppIconButton
     {...buttonProps}
-    type={buttonProps.type ?? 'button'}
+    icon={icon}
+    size={controlSize === 'compact' ? 'sm' : 'md'}
+    danger={danger}
+    className={className}
     aria-label={buttonProps['aria-label'] || buttonProps.title}
-    className={[
-      styles.iconButton,
-      controlSize === 'compact' ? styles.iconButtonCompact : '',
-      danger ? styles.iconButtonDanger : '',
-      className ?? '',
-    ].filter(Boolean).join(' ')}
-  >
-    {icon}
-  </button>
+  />
 );
 
 interface ManagementSearchInputProps {
@@ -105,32 +88,14 @@ export const ManagementSearchInput: React.FC<ManagementSearchInputProps> = ({
   className,
   ariaLabel,
 }) => (
-  <label
-    className={[
-      styles.searchShell,
-      value ? styles.searchShellWithClear : '',
-      className ?? '',
-    ].filter(Boolean).join(' ')}
-  >
-    <Search size={15} aria-hidden="true" />
-    <input
-      className={styles.searchInput}
-      value={value}
-      placeholder={placeholder}
-      aria-label={ariaLabel ?? placeholder}
-      onChange={(event) => onChange(event.target.value)}
-    />
-    {value ? (
-      <button
-        type="button"
-        className={styles.searchClearButton}
-        aria-label={clearLabel}
-        onClick={() => onChange('')}
-      >
-        <X size={14} aria-hidden="true" />
-      </button>
-    ) : null}
-  </label>
+  <AppSearchInput
+    value={value}
+    placeholder={placeholder}
+    clearLabel={clearLabel}
+    onChange={onChange}
+    ariaLabel={ariaLabel ?? placeholder}
+    className={[styles.searchControl, className ?? ''].filter(Boolean).join(' ')}
+  />
 );
 
 export interface ManagementSegmentedOption<TValue extends string> {

@@ -1,7 +1,8 @@
 import React from 'react';
-import { Button, Switch } from 'antd';
+import { Button } from 'antd';
 import { ChevronRight, SlidersHorizontal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   getGatewayPrivacySettings,
   updateGatewayPrivacySettings,
@@ -76,7 +77,7 @@ const GatewayPrivacySettings: React.FC<Props> = ({ running }) => {
               ? running ? t('gateway.privacy.active') : t('gateway.privacy.waiting')
               : t('gateway.privacy.disabled')}
           </span>
-          <Switch size="small" aria-labelledby="gateway-privacy-toggle-label" checked={settings?.enabled ?? false}
+          <AppSwitch size="sm" ariaLabelledBy="gateway-privacy-toggle-label" checked={settings?.enabled ?? false}
             disabled={loading || !settings || editing} loading={saving} onChange={(enabled) => { void toggle(enabled); }} />
         </div>
       </div>

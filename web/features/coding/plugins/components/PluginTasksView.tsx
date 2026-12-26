@@ -2,10 +2,8 @@ import React from 'react';
 import {
   App,
   Dropdown,
-  Input,
   Select,
   Spin,
-  Switch,
   Tooltip,
   type MenuProps,
 } from 'antd';
@@ -25,13 +23,14 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Search,
   Settings2,
   Square,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSearchInput } from '@/components/common/AppInput';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   deletePluginTask,
@@ -592,9 +591,11 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           )}
         </div>
         <div className={styles.enableCell}>
-          <Switch
+          <AppSwitch
+            size="md"
             checked={task.enabled}
             disabled={busy}
+            ariaLabel={t('plugins.tasks.table.enabled')}
             onChange={(checked) => void handleToggleTask(task, checked)}
           />
         </div>
@@ -695,9 +696,11 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           <span className={styles.cellMeta}>{t('plugins.tasks.scripts.instancesUnit')}</span>
         </div>
         <div className={styles.enableCell}>
-          <Switch
+          <AppSwitch
+            size="md"
             checked={script.enabled !== false}
             disabled={busy}
+            ariaLabel={t('plugins.tasks.table.enabled')}
             onChange={(checked) => void handleToggleScript(script, { enabled: checked })}
           />
         </div>
@@ -707,9 +710,11 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
             : undefined}
           >
             <span>
-              <Switch
+              <AppSwitch
+                size="md"
                 checked={Boolean(script.notifyAllowed)}
                 disabled={busy || !script.declaresNotify}
+                ariaLabel={t('plugins.tasks.table.notify')}
                 onChange={(checked) => void handleToggleScript(script, { notifyAllowed: checked })}
               />
             </span>
@@ -800,6 +805,9 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
   };
 
   const firstFailure = loading ? null : loadError;
+  const searchPlaceholder = subview === 'instances'
+    ? t('plugins.tasks.filters.taskSearchPlaceholder')
+    : t('plugins.tasks.filters.scriptSearchPlaceholder');
 
   return (
     <div className={styles.view}>
@@ -865,15 +873,13 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
             setQuery('');
           }}
         />
-        <Input
+        <AppSearchInput
           className={styles.searchInput}
-          allowClear
-          prefix={<Search size={14} aria-hidden="true" />}
-          placeholder={subview === 'instances'
-            ? t('plugins.tasks.filters.taskSearchPlaceholder')
-            : t('plugins.tasks.filters.scriptSearchPlaceholder')}
+          placeholder={searchPlaceholder}
+          ariaLabel={searchPlaceholder}
+          clearLabel={t('common.clearSearch')}
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={setQuery}
         />
         {subview === 'instances' ? (
           <>

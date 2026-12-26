@@ -7,7 +7,6 @@ import {
   InputNumber,
   Select,
   Spin,
-  Switch,
   Tooltip,
 } from 'antd';
 import {
@@ -29,6 +28,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import InlineNotice from '@/components/common/InlineNotice';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   clearPluginSearchCache,
@@ -1070,9 +1070,10 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                         )}
                         {sourceCanSearchFlag ? (
                           <div className={styles.switchCell}>
-                            <Switch
+                            <AppSwitch
+                              size="md"
                               checked={row.config.fallbackOnly}
-                              aria-label={t('plugins.tools.search.columnFallbackOnly')}
+                              ariaLabel={t('plugins.tools.search.columnFallbackOnly')}
                               onChange={(checked) =>
                                 updateSourceConfig(row.key, { fallbackOnly: checked })}
                             />
@@ -1125,9 +1126,10 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                           />
                         </div>
                         <div className={styles.switchCell}>
-                          <Switch
+                          <AppSwitch
+                            size="md"
                             checked={row.config.enabled}
-                            aria-label={t('plugins.tools.search.columnEnabled')}
+                            ariaLabel={t('plugins.tools.search.columnEnabled')}
                             onChange={(checked) =>
                               updateSourceConfig(row.key, { enabled: checked })}
                           />
@@ -1229,8 +1231,9 @@ const PluginSearchToolsTab: React.FC<PluginSearchToolsTabProps> = ({
                       {t('plugins.tools.search.cacheEnabled')}
                     </span>
                     <div className={styles.fieldControl}>
-                      <Switch
-                        aria-label={t('plugins.tools.search.cacheEnabled')}
+                      <AppSwitch
+                        size="md"
+                        ariaLabel={t('plugins.tools.search.cacheEnabled')}
                         checked={draft.cacheEnabled}
                         onChange={(checked) => patchDraft({ cacheEnabled: checked })}
                       />

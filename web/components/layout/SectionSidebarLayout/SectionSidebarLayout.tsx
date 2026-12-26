@@ -245,7 +245,9 @@ const SectionSidebarLayout: React.FC<SectionSidebarLayoutProps> = ({
         <aside className={`${styles.sidebar} ${internalSidebarCollapsed ? styles.sidebarCollapsed : ''}`}>
           <div className="sidebarHeaderWrapper">
             <div className={styles.sidebarHeader}>
-              {!internalSidebarCollapsed ? <Text strong>{sidebarTitle}</Text> : <span />}
+              {!internalSidebarCollapsed ? (
+                <Text strong className={styles.sidebarTitle}>{sidebarTitle}</Text>
+              ) : <span />}
               <Tooltip
                 title={internalSidebarCollapsed ? t('settings.nav.expand') : t('settings.nav.collapse')}
                 placement="right"
@@ -267,6 +269,7 @@ const SectionSidebarLayout: React.FC<SectionSidebarLayoutProps> = ({
 
           <Menu
             mode="inline"
+            inlineIndent={10}
             inlineCollapsed={internalSidebarCollapsed}
             selectedKeys={activeSectionId ? [activeSectionId] : []}
             items={menuItems}

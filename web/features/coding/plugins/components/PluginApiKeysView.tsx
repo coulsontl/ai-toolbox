@@ -2,9 +2,7 @@ import React from 'react';
 import {
   App,
   Dropdown,
-  Input,
   Spin,
-  Switch,
   Tooltip,
   type MenuProps,
 } from 'antd';
@@ -18,7 +16,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Server,
   Shield,
   Trash2,
@@ -26,6 +23,8 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSearchInput } from '@/components/common/AppInput';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
@@ -925,12 +924,12 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
                   {t('plugins.apiKeys.inactive')}
                 </span>
               ) : null}
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={item.enabled}
                 disabled={!authEnabled}
                 loading={togglingId === item.id}
-                aria-label={item.enabled
+                ariaLabel={item.enabled
                   ? t('plugins.apiKeys.enabled')
                   : t('plugins.apiKeys.disabled')}
                 onChange={(checked) => void handleToggleKey(item, checked)}
@@ -998,11 +997,11 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
         <div className={styles.headerActions}>
           <div className={styles.authSwitchGroup}>
             <span className={styles.authSwitchLabel}>{t('plugins.apiKeys.auth.label')}</span>
-            <Switch
-              size="small"
+            <AppSwitch
+              size="sm"
               checked={authEnabled}
               loading={authBusy}
-              aria-label={t('plugins.apiKeys.auth.label')}
+              ariaLabel={t('plugins.apiKeys.auth.label')}
               onChange={(checked) => void handleToggleAuth(checked)}
             />
             <span
@@ -1022,12 +1021,12 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
               <span className={styles.authSwitchLabel}>
                 {t('plugins.apiKeys.network.label')}
               </span>
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={allowRemote}
                 disabled={!authEnabled}
                 loading={networkBusy}
-                aria-label={t('plugins.apiKeys.network.label')}
+                ariaLabel={t('plugins.apiKeys.network.label')}
                 onChange={(checked) => void handleToggleNetworkAccess(checked)}
               />
               <span
@@ -1132,13 +1131,12 @@ const PluginApiKeysView: React.FC<PluginApiKeysViewProps> = ({
       ) : null}
 
       <div className={styles.filterBar}>
-        <Input
-          allowClear
+        <AppSearchInput
           value={searchInput}
-          onChange={(event) => setSearchInput(event.target.value)}
-          prefix={<Search size={14} aria-hidden="true" />}
+          onChange={setSearchInput}
           placeholder={t('plugins.apiKeys.searchPlaceholder')}
-          aria-label={t('plugins.apiKeys.searchPlaceholder')}
+          ariaLabel={t('plugins.apiKeys.searchPlaceholder')}
+          clearLabel={t('common.clearSearch')}
           className={styles.searchInput}
         />
         <SegmentedTabs

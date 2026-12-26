@@ -49,6 +49,66 @@ export function SegmentedTabs<TValue extends string | number = string>({
   title,
 }: SegmentedTabsProps<TValue>) {
   const isTabList = role === 'tablist';
+  const buttonRefs = React.useRef<Array<HTMLButtonElement | null>>([]);
+  const enabledOptionIndexes = options.reduce<number[]>((indexes, option, index) => {
+    if (!disabled && !option.disabled) {
+      indexes.push(index);
+    }
+    return indexes;
+  }, []);
+  const activeOptionIndex = options.findIndex((option) => option.value === value);
+  const isActiveOptionFocusable =
+    activeOptionIndex >= 0 && !disabled && !options[activeOptionIndex].disabled;
+  const tabbableOptionIndex = isActiveOptionFocusable
+    ? activeOptionIndex
+    : (enabledOptionIndexes[0] ?? -1);
+
+  const handleKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    currentIndex: number,
+  ) => {
+    if (disabled) {
+      return;
+    }
+
+    const currentEnabledIndex = enabledOptionIndexes.indexOf(currentIndex);
+    if (currentEnabledIndex === -1) {
+      return;
+    }
+
+    let nextEnabledIndex: number | undefined;
+    switch (event.key) {
+      case 'ArrowLeft':
+        nextEnabledIndex =
+          enabledOptionIndexes[
+            (currentEnabledIndex - 1 + enabledOptionIndexes.length) % enabledOptionIndexes.length
+          ];
+        break;
+      case 'ArrowRight':
+        nextEnabledIndex =
+          enabledOptionIndexes[(currentEnabledIndex + 1) % enabledOptionIndexes.length];
+        break;
+      case 'Home':
+        nextEnabledIndex = enabledOptionIndexes[0];
+        break;
+      case 'End':
+        nextEnabledIndex = enabledOptionIndexes[enabledOptionIndexes.length - 1];
+        break;
+      default:
+        return;
+    }
+
+    if (nextEnabledIndex === undefined) {
+      return;
+    }
+
+    event.preventDefault();
+    const nextOption = options[nextEnabledIndex];
+    buttonRefs.current[nextEnabledIndex]?.focus();
+    if (value !== nextOption.value) {
+      onChange(nextOption.value);
+    }
+  };
 
   return (
     <div
@@ -59,18 +119,23 @@ export function SegmentedTabs<TValue extends string | number = string>({
       title={title}
       style={style}
     >
-      {options.map((option) => {
+      {options.map((option, index) => {
         const isActive = value === option.value;
         return (
           <button
             key={option.value}
+            ref={(node) => {
+              buttonRefs.current[index] = node;
+            }}
             type="button"
             role={isTabList ? 'tab' : 'radio'}
             aria-selected={isTabList ? isActive : undefined}
             aria-checked={isTabList ? undefined : isActive}
             title={option.title}
+            tabIndex={index === tabbableOptionIndex ? 0 : -1}
             disabled={disabled || option.disabled}
             className={joinClassNames(styles.item, isActive && styles.itemActive)}
+            onKeyDown={(event) => handleKeyDown(event, index)}
             onClick={() => {
               if (value !== option.value) {
                 onChange(option.value);

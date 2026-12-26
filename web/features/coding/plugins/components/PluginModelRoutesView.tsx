@@ -1,5 +1,5 @@
 import React from 'react';
-import { App, Checkbox, Spin, Switch, Tooltip } from 'antd';
+import { App, Checkbox, Spin, Tooltip } from 'antd';
 import {
   Boxes,
   ChevronDown,
@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   deletePluginModelRoute,
   getPluginModelRouterSettings,
@@ -1281,11 +1282,11 @@ const PluginModelRoutesView: React.FC<PluginModelRoutesViewProps> = ({
           ) : null}
           {columnVisibility.enabled ? (
             <div className={styles.enabledCell}>
-              <Switch
-                size="small"
+              <AppSwitch
+                size="sm"
                 checked={route.enabled}
                 loading={togglingId === route.id}
-                aria-label={route.enabled ? t('plugins.routes.enabled') : t('plugins.routes.disabled')}
+                ariaLabel={route.enabled ? t('plugins.routes.enabled') : t('plugins.routes.disabled')}
                 onChange={(checked) => void handleToggleEnabled(route, checked)}
               />
             </div>

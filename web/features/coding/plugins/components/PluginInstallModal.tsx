@@ -110,6 +110,7 @@ const PluginInstallModal: React.FC<PluginInstallModalProps> = ({
             <div className={styles.formControl}>
               <SegmentedTabs
                 value={sourceType}
+                ariaLabel={t('plugins.installModal.sourceType')}
                 options={(['npm', 'github', 'local'] as PluginInstallSourceType[]).map((type) => ({
                   value: type,
                   label: sourceLabels[type],

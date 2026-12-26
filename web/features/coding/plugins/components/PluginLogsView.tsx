@@ -185,6 +185,7 @@ const PluginLogsView: React.FC<PluginLogsViewProps> = ({ active, refreshKey }) =
           <div className={styles.logsToolbar}>
             <SegmentedTabs
               value={logFilter}
+              ariaLabel={t('plugins.logs.title')}
               options={(['all', 'info', 'warn', 'error'] as LogFilter[]).map((key) => ({
                 value: key,
                 label: logFilterLabels[key],

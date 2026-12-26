@@ -130,6 +130,47 @@ test('SegmentedTabs styles keep the borderless Magpie track and raised active th
   assert.doesNotMatch(segmentedTabsStyles, /:global\(\.ant-segmented/);
 });
 
+test('SegmentedTabs supports keyboard navigation and roving tabIndex', () => {
+  assert.match(
+    segmentedTabsSource,
+    /const buttonRefs = React\.useRef<Array<HTMLButtonElement \| null>>\(\[\]\);/,
+  );
+  assert.match(segmentedTabsSource, /const enabledOptionIndexes = options\.reduce<number\[\]>/);
+  assert.match(segmentedTabsSource, /case 'ArrowLeft':/);
+  assert.match(segmentedTabsSource, /case 'ArrowRight':/);
+  assert.match(segmentedTabsSource, /case 'Home':/);
+  assert.match(segmentedTabsSource, /case 'End':/);
+  assert.match(segmentedTabsSource, /% enabledOptionIndexes\.length/);
+  assert.match(segmentedTabsSource, /event\.preventDefault\(\);/);
+  assert.match(segmentedTabsSource, /buttonRefs\.current\[nextEnabledIndex\]\?\.focus\(\);/);
+  assert.match(
+    segmentedTabsSource,
+    /if \(value !== nextOption\.value\) \{\s*onChange\(nextOption\.value\);\s*\}/,
+  );
+  assert.match(
+    segmentedTabsSource,
+    /const tabbableOptionIndex = isActiveOptionFocusable\s*\?\s*activeOptionIndex\s*:\s*\(enabledOptionIndexes\[0\] \?\? -1\);/,
+  );
+  assert.match(
+    segmentedTabsSource,
+    /tabIndex=\{index === tabbableOptionIndex \? 0 : -1\}/,
+  );
+  assert.match(
+    segmentedTabsSource,
+    /onKeyDown=\{\(event\) => handleKeyDown\(event, index\)\}/,
+  );
+  assert.match(
+    segmentedTabsSource,
+    /ref=\{\(node\) => \{\s*buttonRefs\.current\[index\] = node;\s*\}\}/,
+  );
+});
+
+test('SegmentedTabs count keeps readable contrast in inactive options', () => {
+  const countBlock = extractCssBlock(segmentedTabsStyles, '.count');
+  assert.match(countBlock, /color:\s*var\(--color-text-secondary\);/);
+  assert.doesNotMatch(countBlock, /color:\s*var\(--color-text-tertiary\);/);
+});
+
 test('ManagementSegmented delegates to SegmentedTabs', () => {
   assert.match(
     managementControlsSource,

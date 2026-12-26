@@ -443,7 +443,7 @@ const ProviderListSection: React.FC<ProviderListSectionProps> = ({
               </Space>
             ),
             extra: (
-              <Space size={4} wrap>
+              <Space size={4} wrap className={styles.toolbar}>
                 <Button
                   type="link"
                   size="small"
