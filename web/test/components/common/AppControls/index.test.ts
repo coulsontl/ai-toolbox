@@ -115,7 +115,7 @@ test('AppButton styles match the compact Magpie scale and five variants', () => 
 
   const defaultBlock = extractCssBlock(appButtonStyles, '.default');
   assert.match(defaultBlock, /background:\s*var\(--color-bg-container\);/);
-  assert.match(defaultBlock, /border-color:\s*var\(--color-border\);/);
+  assert.match(defaultBlock, /border-color:\s*var\(--color-border-control\);/);
   assert.match(defaultBlock, /box-shadow:\s*0 1px 1px rgba\(0, 0, 0, 0\.04\);/);
   assert.match(
     appButtonStyles,
@@ -186,7 +186,7 @@ test('AppInput exposes controlled/uncontrolled input with clear and invalid stat
 
 test('AppInput styles use compact heights, focus ring and invalid state', () => {
   const fieldBlock = extractCssBlock(appInputStyles, '.field');
-  assert.match(fieldBlock, /border:\s*1px solid var\(--color-border-secondary\);/);
+  assert.match(fieldBlock, /border:\s*1px solid var\(--color-border-control\);/);
   assert.match(fieldBlock, /border-radius:\s*7px;/);
   assert.match(
     fieldBlock,

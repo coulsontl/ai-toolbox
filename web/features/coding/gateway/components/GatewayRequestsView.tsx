@@ -2056,27 +2056,29 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
             </Checkbox>
           </div>
         </div>
-        <Table<GatewayRequestTableRow>
-          rowKey="trace_id"
-          size="small"
-          tableLayout="fixed"
-          columns={columns}
-          dataSource={tableRows}
-          loading={loading}
-          pagination={false}
-          scroll={{ x: 960 }}
-          locale={{
-            emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('gateway.page.requests.empty')} />,
-          }}
-          onRow={(record) => record.kind === 'live'
-            ? {
-                className: styles.liveRow,
-                title: t('gateway.page.requests.liveRowDetailUnavailable'),
-              }
-            : {
-                onClick: () => void loadDetail(record.trace_id),
-              }}
-        />
+        <div className={styles.tableFrame}>
+          <Table<GatewayRequestTableRow>
+            rowKey="trace_id"
+            size="small"
+            tableLayout="fixed"
+            columns={columns}
+            dataSource={tableRows}
+            loading={loading}
+            pagination={false}
+            scroll={{ x: 960 }}
+            locale={{
+              emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('gateway.page.requests.empty')} />,
+            }}
+            onRow={(record) => record.kind === 'live'
+              ? {
+                  className: styles.liveRow,
+                  title: t('gateway.page.requests.liveRowDetailUnavailable'),
+                }
+              : {
+                  onClick: () => void loadDetail(record.trace_id),
+                }}
+          />
+        </div>
         <div className={styles.paginationBar}>
           <Pagination
             size="small"

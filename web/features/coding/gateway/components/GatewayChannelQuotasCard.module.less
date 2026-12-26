@@ -3,8 +3,12 @@
   border: 1px solid var(--color-border-card);
   border-radius: 16px;
   background: var(--color-bg-container);
-  box-shadow: var(--shadow-card-sm);
+  box-shadow: var(--shadow-surface);
   overflow: hidden;
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .panelHeader {

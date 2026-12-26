@@ -1007,16 +1007,18 @@ const NetworkProxySettings: React.FC = () => {
             </Button>
           </div>
 
-          <Table<ProxyProfile>
-            columns={columns}
-            dataSource={filteredProfiles}
-            rowKey="id"
-            size="small"
-            pagination={false}
-            scroll={{ x: 760 }}
-            locale={{ emptyText: emptyStateNode }}
-            rowClassName={(profile) => (profile.enabled ? '' : styles.profileRowDisabled)}
-          />
+          <div className={styles.proxyTableWrap}>
+            <Table<ProxyProfile>
+              columns={columns}
+              dataSource={filteredProfiles}
+              rowKey="id"
+              size="small"
+              pagination={false}
+              scroll={{ x: 760 }}
+              locale={{ emptyText: emptyStateNode }}
+              rowClassName={(profile) => (profile.enabled ? '' : styles.profileRowDisabled)}
+            />
+          </div>
         </>
       )}
 

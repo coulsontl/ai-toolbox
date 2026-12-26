@@ -93,6 +93,8 @@ AI Toolbox 是面向长期使用的桌面端配置工作台。界面应当安静
 - 亮色、暗色和 system theme 都由现有主题系统处理；新 UI 默认复用这些变量。
 - AI Toolbox 的唯一默认主题是「精致冷灰画布（`--color-bg-layout`）+ 纯白卡片（`--color-bg-container`）+ 细线边框」，亮色与暗色两套 token 定义在 `web/App.css` 与 `web/styles/themeTokens.ts`。
 - 组件颜色、边框、阴影和表面都必须继续通过 `web/App.css` 的语义 CSS 变量与 Ant Design token 表达，不要在业务组件里硬编码单一亮色或暗色。
+- 极淡静止阴影统一使用 `--shadow-surface`（亮色 `0 1px 2px rgba(15, 23, 42, 0.04)`，暗色 `none`），页面区块、卡片与侧边栏共用这一 token；`--shadow-card` / `--shadow-card-sm` / `--shadow-container` 是它的兼容别名。
+- 按钮、输入框、下拉与筛选触发器等控件的静止边框统一使用 `--color-border-control`（亮色 `#e3e3e8`，暗色 `#333339`），输入框默认边框不要再用更深的 `--color-border-secondary`。
 - 字体通过 `--font-sans` / `--font-mono` 平台字体栈变量统一提供（`themeTokens.ts` 中的字体栈常量与 `web/App.css` 逐字一致），业务样式优先使用 `var(--font-sans, ...)` / `var(--font-mono, ...)` 或继承正文，不要声明局部字体家族。
 - frontmatter 只保留可被 `@google/design.md` lint 识别的核心颜色快照和组件 token；业务实现仍必须使用对应 CSS 变量和 Ant Design token，不要把这些快照硬编码进组件。快照中 `primary` 是全局品牌主色 `#1890ff`（`colorPrimary`，用于选中态、焦点环与开关轨道）；主按钮底色单独记为 `primaryButton: #096dd9`（对应 `Button.colorPrimary` 亮色值），因为白字在 `#1890ff` 上对比度仅 3.24:1，低于 `@google/design.md` lint 要求的 WCAG AA 4.5:1。
 - `AGENTS.md` 负责工程规则、模块边界、数据语义和验证要求；本文件负责视觉调性、设计 token、组件形态和界面密度。
@@ -228,7 +230,7 @@ Provider、配置、Skills、MCP 和管理卡片应保持一致结构：
 - 标题在前。
 - metadata 紧跟标题，不要被推到最右侧形成大空隙。
 - 状态和主操作容易扫读。
-- 重复卡片默认使用 `var(--color-border-card)` 和 `var(--shadow-card-sm)`。
+- 重复卡片默认使用 `var(--color-border-card)` 和 `var(--shadow-surface)`。
 - 列表卡片（antd `Card` / `.ant-collapse` 卡片）圆角为 `12px`（`Card.borderRadiusLG: 12`）；紧凑卡片网格（`ProviderCompactCard`）为 `10px`（Skills 口径）。不要再按旧的 `8px` 卡片圆角实现或验收。
 
 选中或已应用状态可以使用 `var(--ant-color-primary)` 强调边框。Gateway 主供应商或 failover 状态可以使用语义状态色，但必须代表真实状态。
@@ -238,6 +240,8 @@ Provider、配置、Skills、MCP 和管理卡片应保持一致结构：
 ## 表格与日志
 
 请求、统计、定价、历史和诊断列表应保持高密度表格或类表格布局。
+
+亮色预览下白底区块去掉外框后，区块内嵌的表格仍保留 1px 外边框与 8px 圆角（`var(--color-border)`），让表格与白底区块保持清晰边界；本身就是独立白底表格区块的表格不额外加边框。
 
 列表只展示摘要。大块 request body、response body、headers、完整 JSON、attempt 明细和 trace 详情应放在详情弹窗或详情面板中。
 

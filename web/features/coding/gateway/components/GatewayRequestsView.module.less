@@ -181,10 +181,31 @@
   border-radius: 8px;
   background: var(--color-bg-container);
   border: 1px solid var(--color-border-card);
-  box-shadow: var(--shadow-card-sm);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 
   :global(.ant-table-thead > tr > th) {
     background: transparent !important;
+  }
+}
+
+/* Light preview: the borderless data panel still frames its embedded request
+   table with a hairline outline so the record grid stays bounded. */
+.tableFrame {
+  :global([data-theme='light']) & {
+    margin: 10px 12px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    overflow: hidden;
+
+    /* antd keeps a bottom rule on the last row; the frame border replaces it
+       so the table ends with a single 1px edge. */
+    :global(.ant-table-tbody > tr:last-child > td) {
+      border-bottom: none;
+    }
   }
 }
 

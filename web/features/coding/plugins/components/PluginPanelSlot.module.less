@@ -13,7 +13,13 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  /* Page panels drop the outline in light mode; drawer panels (portaled
+     outside `main`) keep their frame alongside the drawer's other blocks. */
+  :global([data-theme='light']) main & {
+    border-color: transparent;
+  }
 }
 
 .panelHeader {

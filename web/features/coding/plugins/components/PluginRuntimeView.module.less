@@ -35,7 +35,11 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .runtimeTop {
@@ -207,7 +211,11 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .settingsHeader {
@@ -418,9 +426,13 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
   color: var(--pl-text-muted);
   font-size: 12px;
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .tableCard {
@@ -429,7 +441,11 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .statsTable {

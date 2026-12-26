@@ -490,7 +490,11 @@
   border: 1px solid var(--color-border-card, var(--pl-border-strong));
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--shadow-card-sm, var(--pl-shadow-card));
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .routeTableHeader,

@@ -428,8 +428,12 @@
   border: 1px solid var(--color-border-card, var(--pl-border-strong));
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--shadow-card-sm, var(--pl-shadow-card));
+  box-shadow: var(--shadow-surface);
   transition: filter 180ms var(--pl-ease);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 /* Auth is off: keys are inert. Desaturate the card and lower text contrast

@@ -7,11 +7,17 @@
   border: 1px solid var(--color-border-card);
   border-radius: 10px;
   background: var(--color-bg-container);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .frameStandalone {
   border: 0;
   border-radius: 0;
+  box-shadow: none;
 }
 
 .topbar {

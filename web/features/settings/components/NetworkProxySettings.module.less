@@ -149,11 +149,13 @@
 .profileNameCell {
   display: flex;
   min-width: 0;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
 }
 
 .profileName {
+  min-width: 0;
   overflow: hidden;
   color: var(--color-text-primary);
   font-size: 13px;
@@ -165,6 +167,7 @@
 
 .profileTags {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
@@ -343,6 +346,22 @@
 .profileRowDisabled {
   :global(.ant-table-cell) {
     opacity: 0.62;
+  }
+}
+
+/* Light preview: the borderless settings card still frames its embedded proxy
+   table with a hairline outline so the list reads as one grouped surface. */
+.proxyTableWrap {
+  :global([data-theme='light']) & {
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    overflow: hidden;
+
+    /* antd keeps a bottom rule on the last row; the wrapper border replaces it
+       so the framed table ends with a single 1px edge. */
+    :global(.ant-table-tbody > tr:last-child > td) {
+      border-bottom: none;
+    }
   }
 }
 

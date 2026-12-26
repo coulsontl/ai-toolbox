@@ -16,7 +16,7 @@
   border-radius: 10px;
   border: 1px solid var(--color-border-card);
   background: var(--color-bg-container);
-  box-shadow: var(--shadow-card-sm);
+  box-shadow: var(--shadow-surface);
   cursor: pointer;
   transition:
     border-color 0.16s ease,
@@ -38,16 +38,36 @@
   &:focus-within {
     border-color: var(--color-border);
   }
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+
+    &:hover {
+      border-color: transparent;
+    }
+  }
 }
 
 .cardSelected {
   border-color: var(--color-primary);
   background: color-mix(in srgb, var(--color-primary) 4%, var(--color-bg-container));
+
+  :global([data-theme='light']) & {
+    border-color: var(--color-primary);
+
+    &:hover {
+      border-color: var(--color-primary);
+    }
+  }
 }
 
 .disabledCard {
   border-color: color-mix(in srgb, var(--color-border) 62%, var(--color-bg-layout)) !important;
   background: color-mix(in srgb, var(--color-bg-layout) 72%, var(--color-bg-container)) !important;
+
+  :global([data-theme='light']) & {
+    border-color: transparent !important;
+  }
 
   .name,
   .skillDescription,

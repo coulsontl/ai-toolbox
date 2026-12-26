@@ -29,6 +29,8 @@ export const THEME_PALETTE = {
     textTertiary: '#68686f',
     border: '#e3e3e8',
     borderSecondary: '#d4d4dc',
+    // Resting border shared by buttons, inputs, selects and filter triggers.
+    borderControl: '#e3e3e8',
     primary: '#1890ff',
     primaryBtn: '#096dd9',
     primaryBtnHover: '#0958d9',
@@ -47,6 +49,8 @@ export const THEME_PALETTE = {
     textTertiary: '#94949f',
     border: '#333339',
     borderSecondary: '#42424b',
+    // Resting border shared by buttons, inputs, selects and filter triggers.
+    borderControl: '#333339',
     primary: '#177ddc',
     primaryBtn: '#1668dc',
     primaryBtnHover: '#1554ad',

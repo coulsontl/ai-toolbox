@@ -28,7 +28,14 @@
   box-sizing: border-box;
   padding: 12px 10px;
   background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-surface);
   transition: flex-basis 0.16s ease, width 0.16s ease;
+
+  /* Light preview: the rail matches the white page surfaces; dark keeps its
+     elevated rail against the darker canvas. */
+  :global([data-theme='light']) & {
+    background: var(--color-bg-container);
+  }
 }
 
 .embedded .sidebar {

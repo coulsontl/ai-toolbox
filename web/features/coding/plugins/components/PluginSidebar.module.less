@@ -10,8 +10,12 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
   transition: width 180ms var(--pl-ease);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .sidebarCollapsed {

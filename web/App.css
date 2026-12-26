@@ -18,6 +18,8 @@
   --color-border-secondary: #d4d4dc;
   --color-border-card: #e3e3e8;
   --color-border-card-subtle: #ececf0;
+  /* Resting border for buttons, inputs, selects and filter triggers */
+  --color-border-control: #e3e3e8;
 
   /* Brand primary, aligned with the antd colorPrimary token in providers.tsx */
   --color-primary: #1890ff;
@@ -45,13 +47,14 @@
   --color-shadow-hover: rgba(15, 23, 42, 0.09);
   --color-shadow-secondary: rgba(15, 23, 42, 0.03);
   /* Composed shadows for different elevations */
-  /* Small cards in dense lists (provider cards, MCP/Skills items) */
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  /* Faint resting elevation shared by every card, panel and sidebar */
+  --shadow-surface: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-card-hover: 0 3px 10px rgba(15, 23, 42, 0.07);
-  --shadow-card-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-card-sm-hover: 0 3px 10px rgba(15, 23, 42, 0.07);
-  /* Large containers (Collapse panels, modals) */
-  --shadow-container: 0 1px 2px rgba(15, 23, 42, 0.04);
+  /* Legacy aliases kept so existing consumers share --shadow-surface */
+  --shadow-card: var(--shadow-surface);
+  --shadow-card-sm: var(--shadow-surface);
+  --shadow-container: var(--shadow-surface);
   --color-scrollbar: rgba(0, 0, 0, 0.2);
 
   /* Typography stacks (shared with the Ant Design theme in providers.tsx) */
@@ -79,6 +82,8 @@
   --color-border-secondary: #42424b;
   --color-border-card: #333339;
   --color-border-card-subtle: #2c2c32;
+  /* Resting border for buttons, inputs, selects and filter triggers */
+  --color-border-control: #333339;
 
   /* Brand primary, aligned with the antd darkAlgorithm colorPrimary token in providers.tsx */
   --color-primary: #177ddc;
@@ -106,11 +111,13 @@
   --color-shadow-hover: rgba(0, 0, 0, 0.45);
   --color-shadow-secondary: rgba(0, 0, 0, 0.25);
   /* Composed shadows for different elevations */
-  --shadow-card: none;
+  --shadow-surface: none;
   --shadow-card-hover: 0 2px 8px rgba(0, 0, 0, 0.32);
-  --shadow-card-sm: none;
   --shadow-card-sm-hover: 0 2px 8px rgba(0, 0, 0, 0.32);
-  --shadow-container: none;
+  /* Legacy aliases kept so existing consumers share --shadow-surface */
+  --shadow-card: var(--shadow-surface);
+  --shadow-card-sm: var(--shadow-surface);
+  --shadow-container: var(--shadow-surface);
   --color-scrollbar: rgba(255, 255, 255, 0.2);
 }
 
@@ -181,9 +188,17 @@ kbd {
   background: var(--color-bg-container);
   border: 1px solid var(--color-border);
   border-radius: 12px;
-  box-shadow: var(--shadow-container);
+  box-shadow: var(--shadow-surface);
   overflow: visible;
   overflow: clip;
+}
+
+/* Light preview: page-level white cards drop their hairline outline and sit on
+   the canvas by surface contrast alone. Scoped to `main` so modal and drawer
+   collapses keep their frame, and to light mode so dark (where
+   `--shadow-surface` is `none`) keeps its only card edge. */
+[data-theme='light'] main .ant-collapse {
+  border: none;
 }
 
 .ant-card {

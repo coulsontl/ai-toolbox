@@ -18,10 +18,14 @@
   border-radius: 12px;
   background: var(--color-bg-container);
   border: 1px solid var(--color-border-card);
-  box-shadow: var(--shadow-container);
+  box-shadow: var(--shadow-surface);
   box-sizing: border-box;
   z-index: 1;
   align-self: flex-start;
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 
   /* ant-menu light inline/vertical will render a divider on the right via border-inline-end */
   :global(.ant-menu-root) {

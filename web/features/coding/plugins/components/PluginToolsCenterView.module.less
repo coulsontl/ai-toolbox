@@ -66,7 +66,11 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .statusMain {
@@ -252,7 +256,11 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .sectionHeader {
@@ -326,6 +334,14 @@
 
 .tableScroll {
   overflow-x: auto;
+
+  /* Light preview: tables inside the borderless section card keep their own
+     hairline frame, inset from the card edge. */
+  :global([data-theme='light']) & {
+    margin: 10px 12px 12px;
+    border: 1px solid var(--pl-border);
+    border-radius: var(--pl-radius-control);
+  }
 }
 
 .tableGrid {

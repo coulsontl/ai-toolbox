@@ -69,7 +69,11 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .logsToolbar {
@@ -139,6 +143,10 @@
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.6;
+
+  :global([data-theme='light']) & {
+    background: var(--pl-surface);
+  }
 }
 
 .logRow {

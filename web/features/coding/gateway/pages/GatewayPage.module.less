@@ -43,7 +43,7 @@
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-border-control);
   border-radius: 8px;
   background: var(--color-bg-elevated);
   color: var(--color-text-secondary);
@@ -79,7 +79,7 @@
   justify-content: center;
   gap: 6px;
   padding: 0 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-border-control);
   border-radius: 8px;
   background: var(--color-bg-container);
   color: var(--color-text-primary);
@@ -162,14 +162,16 @@
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-border-control);
   border-radius: 8px;
   background: var(--color-bg-elevated);
 }
 
 .tabButton {
   display: inline-flex;
-  min-height: 34px;
+  /* With .tabList's 2px padding and 1px border per side, the outer switcher
+     lands at the 34px height of the header action buttons. */
+  min-height: 28px;
   align-items: center;
   justify-content: center;
   gap: 6px;

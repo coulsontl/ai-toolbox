@@ -142,7 +142,7 @@
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
+  box-shadow: var(--shadow-surface);
   cursor: pointer;
   transition:
     border-color 150ms var(--pl-ease),
@@ -157,6 +157,14 @@
   &:focus-visible {
     outline: 2px solid var(--pl-accent-border);
     outline-offset: 2px;
+  }
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+
+    &:hover {
+      border-color: transparent;
+    }
   }
 }
 
