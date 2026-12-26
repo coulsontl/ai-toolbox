@@ -22,6 +22,10 @@ export const THEME_PALETTE = {
     bgContainer: '#ffffff',
     bgLayout: '#f4f4f6',
     bgElevated: '#f9f9fb',
+    // Modal/Drawer container surface: pure white in light so inner elevated
+    // section cards and tonal headers read against it; dark keeps the elevated
+    // surface so dialogs lift off the darker canvas.
+    bgDialog: '#ffffff',
     bgHover: '#f1f1f4',
     bgSelected: '#eef5ff',
     textPrimary: '#1c1c21',
@@ -42,6 +46,7 @@ export const THEME_PALETTE = {
     bgContainer: '#232327',
     bgLayout: '#1a1a1e',
     bgElevated: '#2a2a30',
+    bgDialog: '#2a2a30',
     bgHover: '#323238',
     bgSelected: '#142235',
     textPrimary: '#ededf1',
@@ -172,6 +177,21 @@ export function buildAntdTheme(resolvedTheme: 'light' | 'dark'): ThemeConfig {
         // App.css) through antd tokens so both themes share the palette.
         optionActiveBg: palette.bgHover,
         optionSelectedBg: palette.bgSelected,
+        // Select/AutoComplete option lists float on the dialog surface so
+        // light-mode option lists are pure white instead of #f9f9fb.
+        colorBgElevated: palette.bgDialog,
+      },
+      Dropdown: {
+        // Dropdown menus are option lists too: keep them on the dialog surface.
+        colorBgElevated: palette.bgDialog,
+      },
+      Popover: {
+        // Popovers host filter/option panels; share the white floating surface.
+        colorBgElevated: palette.bgDialog,
+      },
+      DatePicker: {
+        // Date/Time picker panels are floating option pickers as well.
+        colorBgElevated: palette.bgDialog,
       },
       Switch: {
         ...THEME_SWITCH_TOKENS,
@@ -197,6 +217,14 @@ export function buildAntdTheme(resolvedTheme: 'light' | 'dark'): ThemeConfig {
       Modal: {
         borderRadiusLG: THEME_RADIUS.modal,
         titleFontSize: 15,
+        // Modal defaults contentBg to colorBgElevated; point it at the dialog
+        // surface so light modals are white while elevated stays #f9f9fb.
+        contentBg: palette.bgDialog,
+      },
+      Drawer: {
+        // Drawer styles read the alias token directly, so override it per
+        // component to share the Modal dialog surface.
+        colorBgElevated: palette.bgDialog,
       },
     },
   };

@@ -10,6 +10,14 @@
  *   (`vertical`, from `shared/modelFormLayout.ts`). That shape is what gives a
  *   JSON editor or a capability-chip row the dialog's full width; a fixed label
  *   column squeezed every control into the same narrow right-hand strip.
+ *   The shared WorkBuddy / CodeBuddy `ModelsJsonModelModal` is the documented
+ *   exception: it uses a horizontal label-left / control-right form inside the
+ *   standard 920px modal (user-directed 2026-12-26). The shared
+ *   `components/common/ModelFormModal/index.tsx` stays vertical by default and
+ *   supports an explicit `horizontal` opt-in used by the DSH model dialog
+ *   (same user-directed left-label / right-control shape and standard 920px
+ *   width). Both still have to pass the paired-field grid and helper-text
+ *   checks below.
  *
  * ## What the check is really about
  *
@@ -112,12 +120,18 @@ const stripComments = (source) => source
 const layoutOf = (source, relativePath) => {
   const code = stripComments(source);
   const layouts = new Set();
-  for (const match of code.matchAll(/layout=["'{](horizontal|vertical)/g)) {
-    layouts.add(match[1]);
+  // Match string literals and braced string literals only — a braced
+  // expression such as `{horizontal ? 'horizontal' : ...}` must not be read
+  // as an unconditional `horizontal` layout.
+  for (const match of code.matchAll(
+    /layout\s*=\s*(?:"(horizontal|vertical)"|'(horizontal|vertical)'|\{\s*['"](horizontal|vertical)['"]\s*\})/g,
+  )) {
+    layouts.add(match[1] ?? match[2] ?? match[3]);
   }
-  // The shared constant also counts: a file can only be judged by what it
-  // renders, and `layout={MODEL_FORM_LAYOUT}` renders `vertical`.
-  if (/layout=\{MODEL_FORM_LAYOUT\}/.test(code)) {
+  // A constant or conditional whose default branch is `MODEL_FORM_LAYOUT`
+  // still renders `vertical` by default (`ModelFormModal`'s explicit
+  // `horizontal` opt-in keeps the file judged by its default vertical shape).
+  if (/layout=\{[^}]*\bMODEL_FORM_LAYOUT\b[^}]*\}/.test(code)) {
     layouts.add('via-constant');
   }
   void relativePath;
@@ -264,6 +278,21 @@ const EXEMPT_FILES = new Map([
   [
     'features/coding/shared/providerShare/ShareProviderModal.tsx',
     'Thin forwarder: builds a request and renders `ProviderTransferModal` (features/shared/deepLink). It declares no Form, so there is no layout here to be inconsistent about.',
+  ],
+]);
+
+/**
+ * Files excluded from the per-family layout-uniformity comparison only.
+ *
+ * `ModelsJsonModelModal` intentionally uses a horizontal label-left /
+ * control-right form (user-directed 2026-12-26: 「左侧标题右侧内容，不是让你内容分成2栏」).
+ * Its fields still stay in one column and keep the paired-field / triple grids,
+ * so only the family vote is skipped.
+ */
+const FAMILY_UNIFORMITY_EXEMPT_FILES = new Map([
+  [
+    'features/coding/shared/modelsJson/ModelsJsonModelModal.tsx',
+    'WorkBuddy/CodeBuddy model dialog uses horizontal layout (label-left, control-right) by explicit user request.',
   ],
 ]);
 
@@ -415,6 +444,9 @@ const familyOf = (relative) => (
 
 const layoutsByFamily = new Map();
 for (const [file, layout] of perFileLayout) {
+  if (FAMILY_UNIFORMITY_EXEMPT_FILES.has(file)) {
+    continue;
+  }
   const family = familyOf(file);
   const existing = layoutsByFamily.get(family) ?? new Set();
   existing.add(layout);
@@ -428,7 +460,7 @@ for (const [family, layouts] of layoutsByFamily) {
   }
   const byLayout = new Map();
   for (const [file, layout] of perFileLayout) {
-    if (familyOf(file) !== family) {
+    if (FAMILY_UNIFORMITY_EXEMPT_FILES.has(file) || familyOf(file) !== family) {
       continue;
     }
     byLayout.set(layout, [...(byLayout.get(layout) ?? []), file]);

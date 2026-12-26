@@ -199,7 +199,7 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
 
         {!loading && !loadError && detail && !isEmpty ? (
           <>
-            <div className={modalStyles.sectionCard}>
+            <section className={styles.usageSection}>
               <h3 className={modalStyles.sectionTitle}>
                 {t('plugins.apiKeys.usage.summaryTitle')}
               </h3>
@@ -214,9 +214,9 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
                   </div>
                 ))}
               </div>
-            </div>
+            </section>
 
-            <div className={modalStyles.sectionCard}>
+            <section className={styles.usageSection}>
               <h3 className={modalStyles.sectionTitle}>
                 {t('plugins.apiKeys.usage.byModel')}
               </h3>
@@ -271,9 +271,9 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
                   ))}
                 </div>
               )}
-            </div>
+            </section>
 
-            <div className={modalStyles.sectionCard}>
+            <section className={styles.usageSection}>
               <h3 className={modalStyles.sectionTitle}>
                 {t('plugins.apiKeys.usage.byChannel')}
               </h3>
@@ -312,7 +312,7 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
                   ))}
                 </div>
               )}
-            </div>
+            </section>
           </>
         ) : null}
 

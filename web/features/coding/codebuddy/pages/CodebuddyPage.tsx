@@ -1,6 +1,6 @@
 import React from 'react';
 import { App, Collapse, Form, Modal, Space, Spin, Typography } from 'antd';
-import { DatabaseOutlined, FileTextOutlined, HistoryOutlined, SettingOutlined } from '@ant-design/icons';
+import { DatabaseOutlined, FileTextOutlined, MessageOutlined, SettingOutlined } from '@ant-design/icons';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 
@@ -55,7 +55,7 @@ const SIDEBAR_ICON_BY_SECTION_ID: Record<string, React.ReactNode> = {
   'codebuddy-providers': <DatabaseOutlined />,
   'codebuddy-global-prompt': <FileTextOutlined />,
   'codebuddy-other-configuration': <SettingOutlined />,
-  'codebuddy-session-manager': <HistoryOutlined />,
+  'codebuddy-session-manager': <MessageOutlined />,
 };
 
 /**

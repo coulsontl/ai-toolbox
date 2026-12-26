@@ -21,6 +21,7 @@ import {
   FileTextOutlined,
   GlobalOutlined,
   ImportOutlined,
+  MessageOutlined,
   QuestionCircleOutlined,
   RightOutlined,
   RobotOutlined,
@@ -181,6 +182,7 @@ const SIDEBAR_ICON_BY_SECTION_ID: Record<string, React.ReactNode> = {
   'hermes-global-prompt': <FileTextOutlined />,
   'hermes-memory': <EditOutlined />,
   'hermes-other-configuration': <ToolOutlined />,
+  'hermes-session-manager': <MessageOutlined />,
 };
 
 const HERMES_API_MODE_OPTIONS = [

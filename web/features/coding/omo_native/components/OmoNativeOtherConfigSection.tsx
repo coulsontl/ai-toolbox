@@ -1,8 +1,9 @@
 import React from 'react';
-import { App, Collapse, Form, Space, Tabs, Typography } from 'antd';
+import { App, Collapse, Form, Space, Typography } from 'antd';
 import { SettingOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import JsoncEditor from '@/components/common/JsoncEditor';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   saveOmoNativeOtherConfig,
   saveOmoNativeOtherSettings,
@@ -54,6 +55,16 @@ const OmoNativeOtherConfigSection: React.FC<OmoNativeOtherConfigSectionProps> = 
 }) => {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = React.useState(true);
+  const [activeTab, setActiveTab] = React.useState<'config' | 'settings'>('config');
+  const [visitedTabs, setVisitedTabs] = React.useState<Set<'config' | 'settings'>>(
+    () => new Set(['config']),
+  );
+  const handleTabChange = (nextTab: 'config' | 'settings') => {
+    setActiveTab(nextTab);
+    setVisitedTabs((current) => (
+      current.has(nextTab) ? current : new Set(current).add(nextTab)
+    ));
+  };
 
   const saveSharedBase = React.useCallback(
     async (payload: Record<string, unknown>) => {
@@ -93,35 +104,38 @@ const OmoNativeOtherConfigSection: React.FC<OmoNativeOtherConfigSectionProps> = 
               </Space>
             ),
             children: (
-              <Tabs
-                defaultActiveKey="config"
-                items={[
-                  {
-                    key: 'config',
-                    label: 'omo.jsonc',
-                    children: (
-                      <OtherConfigEditor
-                        value={sharedBase}
-                        hint={t('omoNative.otherConfig.hint')}
-                        autoSaveHint={t('omoNative.otherConfig.autoSaveHint')}
-                        onSave={saveSharedBase}
-                      />
-                    ),
-                  },
-                  {
-                    key: 'settings',
-                    label: 'settings.json',
-                    children: (
-                      <OtherConfigEditor
-                        value={otherSettings}
-                        hint={t('omoNative.otherConfig.settingsHint')}
-                        autoSaveHint={t('omoNative.otherConfig.autoSaveHint')}
-                        onSave={saveOtherSettings}
-                      />
-                    ),
-                  },
-                ]}
-              />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <SegmentedTabs<'config' | 'settings'>
+                  role="tablist"
+                  ariaLabel={t('omoNative.otherConfig.title')}
+                  value={activeTab}
+                  options={[
+                    { value: 'config', label: 'omo.jsonc' },
+                    { value: 'settings', label: 'settings.json' },
+                  ]}
+                  onChange={handleTabChange}
+                />
+                {visitedTabs.has('config') ? (
+                  <div hidden={activeTab !== 'config'}>
+                    <OtherConfigEditor
+                      value={sharedBase}
+                      hint={t('omoNative.otherConfig.hint')}
+                      autoSaveHint={t('omoNative.otherConfig.autoSaveHint')}
+                      onSave={saveSharedBase}
+                    />
+                  </div>
+                ) : null}
+                {visitedTabs.has('settings') ? (
+                  <div hidden={activeTab !== 'settings'}>
+                    <OtherConfigEditor
+                      value={otherSettings}
+                      hint={t('omoNative.otherConfig.settingsHint')}
+                      autoSaveHint={t('omoNative.otherConfig.autoSaveHint')}
+                      onSave={saveOtherSettings}
+                    />
+                  </div>
+                ) : null}
+              </div>
             ),
           },
         ]}

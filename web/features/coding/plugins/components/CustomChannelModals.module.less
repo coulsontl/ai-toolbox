@@ -175,7 +175,9 @@
   gap: 8px;
   padding: 10px 0 2px;
   border-top: 1px solid var(--pl-divider);
-  background: var(--pl-surface);
+  /* Match the modal container surface (white in light, elevated in dark) so
+     the sticky footer blends with the modal instead of forming a band. */
+  background: var(--color-bg-dialog);
 }
 
 .actionButton {

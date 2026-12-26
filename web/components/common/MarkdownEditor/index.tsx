@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Space } from 'antd';
 import MonacoEditor from 'react-monaco-editor';
 import type { editor } from 'monaco-editor';
+import 'monaco-editor/esm/vs/basic-languages/markdown/markdown.contribution';
 import { useTranslation } from 'react-i18next';
 import { useThemeStore } from '@/stores/themeStore';
 import MarkdownPreview from '@/components/common/MarkdownPreview';

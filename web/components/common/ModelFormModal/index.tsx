@@ -33,6 +33,13 @@ import { normalizeVariantsForProviderNpm } from '@/utils/openCodeVariantCompat';
 
 const { Text } = Typography;
 
+/** Label column width for the opt-in horizontal layout (DSH model dialog). */
+const HORIZONTAL_LABEL_WIDTH = 120;
+const HORIZONTAL_FORM_COL_PROPS = {
+  labelCol: { flex: `${HORIZONTAL_LABEL_WIDTH}px` },
+  wrapperCol: { flex: 'auto' },
+};
+
 /**
  * Labels this form pulls from `common.model.*`. Tools whose wording genuinely
  * differs pass a `messageOverrides` entry for the key; everything else shares
@@ -185,8 +192,17 @@ interface ModelFormModalProps {
 
   /** NPM SDK type for preset models dropdown */
   npmType?: string;
-  /** Modal width override */
-  width?: number;
+  /** Modal width override (`number` px or a CSS width such as `STANDARD_FORM_MODAL_WIDTH`). */
+  width?: number | string;
+  /**
+   * Opt into horizontal label-left / control-right rows for this dialog.
+   *
+   * The shared dialog defaults to vertical rows for every tool; DSH's model
+   * dialog opts in (user-directed 2026-12-26: 「左侧标题右侧内容」). Only the
+   * row layout changes — fields stay in a single column and paired grids stay
+   * side by side.
+   */
+  horizontal?: boolean;
 
   /** Callbacks */
   onCancel: () => void;
@@ -244,6 +260,7 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
   nameRequired = true,
   npmType,
   width,
+  horizontal: useHorizontalLayout = false,
   onCancel,
   onSuccess,
   onDuplicateId,
@@ -1105,7 +1122,8 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
     >
       <Form
         form={form}
-        layout={MODEL_FORM_LAYOUT}
+        layout={useHorizontalLayout ? 'horizontal' : MODEL_FORM_LAYOUT}
+        {...(useHorizontalLayout ? HORIZONTAL_FORM_COL_PROPS : {})}
         // Labels were the same size and weight as the values inside the inputs,
         // so nothing separated "what this field is" from "what is in it".
         classNames={{ label: modelFormStyles.label }}
@@ -1149,7 +1167,12 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
         </Form.Item>
 
         {presetsExpanded && presetModels.length > 0 && (
-          <Form.Item style={{ marginTop: -8 }}>
+          <Form.Item
+            style={{
+              marginTop: -8,
+              marginLeft: useHorizontalLayout ? HORIZONTAL_LABEL_WIDTH : undefined,
+            }}
+          >
             <ModelPresetSearchPanel preferredNpm={npmType} onSelect={handlePresetSelect}>
               {/* Capped and scrollable: the catalogue is over 100 entries, and
                   letting it run the full height pushed every other field below the
@@ -1281,7 +1304,12 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
 
         {(showOptions || showVariants || showModalities || showThinkingLevelMap || showThinkingLevel || showOmpThinking || showCompat || showExtraParams || showApi || showCost) && (
           <>
-            <div style={{ marginBottom: advancedExpanded ? 16 : 0 }}>
+            <div
+              style={{
+                marginLeft: useHorizontalLayout ? HORIZONTAL_LABEL_WIDTH : undefined,
+                marginBottom: advancedExpanded ? 16 : 0,
+              }}
+            >
               <Button
                 type="link"
                 onClick={() => setAdvancedExpanded(!advancedExpanded)}
@@ -1336,7 +1364,12 @@ const ModelFormModal: React.FC<ModelFormModalProps> = ({
                         />
                       </Form.Item>
                     </div>
-                    <Form.Item style={{ marginTop: -12 }}>
+                    <Form.Item
+                      style={{
+                        marginTop: -12,
+                        marginLeft: useHorizontalLayout ? HORIZONTAL_LABEL_WIDTH : undefined,
+                      }}
+                    >
                       <Text type="secondary" style={{ fontSize: 12 }}>{t('common.model.modalitiesHint')}</Text>
                     </Form.Item>
                     <Form.Item

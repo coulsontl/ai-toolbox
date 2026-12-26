@@ -216,170 +216,167 @@ const ModelRouterSettingsModal: React.FC<ModelRouterSettingsModalProps> = ({
     <Modal
       open={open}
       title={t('plugins.routes.settings.title')}
-      width={620}
+      width={760}
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
       rootClassName={styles.modalRoot}
     >
       <div className={modalStyles.content}>
-        <div className={modalStyles.sectionCard}>
-          {loading ? (
-            <div className={modalStyles.pickerLoading}>
-              <Spin size="small" />
-              <span>{t('common.loading')}</span>
-            </div>
-          ) : null}
+        {loading ? (
+          <div className={modalStyles.pickerLoading}>
+            <Spin size="small" />
+            <span>{t('common.loading')}</span>
+          </div>
+        ) : null}
 
-          {loadError ? (
-            <div className={modalStyles.pickerError}>
-              {t('plugins.routes.settings.loadFailed', { error: loadError })}
-            </div>
-          ) : null}
+        {loadError ? (
+          <div className={modalStyles.pickerError}>
+            {t('plugins.routes.settings.loadFailed', { error: loadError })}
+          </div>
+        ) : null}
 
-          <div className={styles.endpointBlock}>
-            <div className={styles.endpointBlockHeader}>
-              <span className={modalStyles.formLabel}>
-                {t('plugins.routes.settings.endpoints')}
-              </span>
-              <span
-                className={`${styles.gatewayBadge} ${
-                  gatewayRunning ? styles.gatewayRunning : styles.gatewayStopped
-                }`}
-              >
-                {!current
-                  ? t('plugins.routes.gatewayUnknown')
-                  : gatewayRunning
-                    ? t('plugins.routes.gatewayRunning')
-                    : t('plugins.routes.gatewayStopped')}
-              </span>
+        <div className={styles.endpointBlock}>
+          <div className={styles.endpointBlockHeader}>
+            <span className={modalStyles.formLabel}>
+              {t('plugins.routes.settings.endpoints')}
+            </span>
+            <span
+              className={`${styles.gatewayBadge} ${
+                gatewayRunning ? styles.gatewayRunning : styles.gatewayStopped
+              }`}
+            >
+              {!current
+                ? t('plugins.routes.gatewayUnknown')
+                : gatewayRunning
+                  ? t('plugins.routes.gatewayRunning')
+                  : t('plugins.routes.gatewayStopped')}
+            </span>
+          </div>
+          {endpoints ? (
+            <div className={styles.endpointList}>
+              {renderEndpointRow(
+                t('plugins.routes.settings.endpointOpenAi'),
+                endpoints.openai,
+              )}
+              {renderEndpointRow(
+                t('plugins.routes.settings.endpointAnthropic'),
+                endpoints.anthropic,
+              )}
+              {renderEndpointRow(
+                t('plugins.routes.settings.endpointGemini'),
+                endpoints.gemini,
+              )}
             </div>
-            {endpoints ? (
-              <div className={styles.endpointList}>
-                {renderEndpointRow(
-                  t('plugins.routes.settings.endpointOpenAi'),
-                  endpoints.openai,
-                )}
-                {renderEndpointRow(
-                  t('plugins.routes.settings.endpointAnthropic'),
-                  endpoints.anthropic,
-                )}
-                {renderEndpointRow(
-                  t('plugins.routes.settings.endpointGemini'),
-                  endpoints.gemini,
-                )}
-              </div>
-            ) : (
-              <code className={styles.endpointValue}>
-                {t('plugins.routes.endpointUnavailable')}
-              </code>
-            )}
+          ) : (
+            <code className={styles.endpointValue}>
+              {t('plugins.routes.endpointUnavailable')}
+            </code>
+          )}
+          <span className={modalStyles.sectionHint}>
+            {t('plugins.routes.settings.endpointHint')}
+          </span>
+        </div>
+
+        <div className={styles.formFieldRow}>
+          <span className={modalStyles.formLabel}>
+            {t('plugins.routes.settings.strategy')}
+            <FieldHelp text={t('plugins.routes.settings.strategyHelp')} />
+          </span>
+          <div className={modalStyles.formControl}>
+            <Select<ModelRouterDefaultLoadBalancerStrategy>
+              className={styles.selectWide}
+              value={strategy}
+              options={strategyOptions}
+              onChange={setStrategy}
+            />
+          </div>
+        </div>
+
+        <div className={styles.formFieldRow}>
+          <span className={modalStyles.formLabel}>
+            {t('plugins.routes.settings.sticky')}
+            <FieldHelp text={t('plugins.routes.settings.stickyHelp')} />
+          </span>
+          <div className={modalStyles.formControl}>
+            <Select<ModelRouterDefaultStickyMode>
+              className={styles.selectWide}
+              popupMatchSelectWidth={false}
+              value={stickyMode}
+              options={stickyOptions}
+              onChange={setStickyMode}
+            />
+          </div>
+        </div>
+
+        <div className={styles.formFieldRow}>
+          <span className={modalStyles.formLabel}>
+            {t('plugins.routes.settings.ttl')}
+            <FieldHelp text={t('plugins.routes.settings.ttlHelp')} />
+          </span>
+          <div className={modalStyles.formControl}>
+            <InputNumber
+              min={60}
+              max={86400}
+              step={60}
+              precision={0}
+              value={stickyTtlSecs}
+              aria-label={t('plugins.routes.settings.ttl')}
+              onChange={(value) => setStickyTtlSecs(
+                typeof value === 'number' ? value : 60,
+              )}
+              style={{ width: 132 }}
+            />
             <span className={modalStyles.sectionHint}>
-              {t('plugins.routes.settings.endpointHint')}
+              {t('plugins.routes.settings.ttlUnit')}
             </span>
-          </div>
-
-          <div className={styles.formFieldRow}>
-            <span className={modalStyles.formLabel}>
-              {t('plugins.routes.settings.strategy')}
-              <FieldHelp text={t('plugins.routes.settings.strategyHelp')} />
-            </span>
-            <div className={modalStyles.formControl}>
-              <Select<ModelRouterDefaultLoadBalancerStrategy>
-                className={styles.selectWide}
-                value={strategy}
-                options={strategyOptions}
-                onChange={setStrategy}
-              />
-            </div>
-          </div>
-
-          <div className={styles.formFieldRow}>
-            <span className={modalStyles.formLabel}>
-              {t('plugins.routes.settings.sticky')}
-              <FieldHelp text={t('plugins.routes.settings.stickyHelp')} />
-            </span>
-            <div className={modalStyles.formControl}>
-              <Select<ModelRouterDefaultStickyMode>
-                className={styles.selectWide}
-                popupMatchSelectWidth={false}
-                value={stickyMode}
-                options={stickyOptions}
-                onChange={setStickyMode}
-              />
-            </div>
-          </div>
-
-          <div className={styles.formFieldRow}>
-            <span className={modalStyles.formLabel}>
-              {t('plugins.routes.settings.ttl')}
-              <FieldHelp text={t('plugins.routes.settings.ttlHelp')} />
-            </span>
-            <div className={modalStyles.formControl}>
-              <InputNumber
-                min={60}
-                max={86400}
-                step={60}
-                precision={0}
-                value={stickyTtlSecs}
-                aria-label={t('plugins.routes.settings.ttl')}
-                onChange={(value) => setStickyTtlSecs(
-                  typeof value === 'number' ? value : 60,
-                )}
-                style={{ width: 132 }}
-              />
-              <span className={modalStyles.sectionHint}>
-                {t('plugins.routes.settings.ttlUnit')}
-              </span>
-              <div className={styles.quickTtl}>
-                {TTL_QUICK_VALUES.map((value) => (
-                  <button
-                    key={value}
-                    type="button"
-                    className={modalStyles.textButton}
-                    onClick={() => setStickyTtlSecs(value)}
-                  >
-                    {value === 900
-                      ? t('plugins.routes.settings.quick15')
-                      : value === 1800
-                        ? t('plugins.routes.settings.quick30')
-                        : t('plugins.routes.settings.quick60')}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className={`${styles.formFieldRow} ${styles.formFieldRowTop}`}>
-            <span className={modalStyles.formLabel}>
-              {t('plugins.routes.settings.retryPolicy')}
-              <FieldHelp text={t('plugins.routes.settings.retryPolicyHelp')} />
-            </span>
-            <div className={modalStyles.formControl}>
-              <div className={styles.retryReference}>
-                <span className={styles.retrySummary}>
-                  {gatewaySettings
-                    ? formatModelRouterRetrySummary(gatewaySettings, t)
-                    : t('plugins.routes.settings.retryFallback')}
-                </span>
+            <div className={styles.quickTtl}>
+              {TTL_QUICK_VALUES.map((value) => (
                 <button
+                  key={value}
                   type="button"
                   className={modalStyles.textButton}
-                  onClick={() => {
-                    onClose();
-                    navigate('/gateway/settings');
-                  }}
+                  onClick={() => setStickyTtlSecs(value)}
                 >
-                  <span>{t('plugins.routes.settings.openGatewaySettings')}</span>
-                  <ArrowRight size={13} aria-hidden="true" />
+                  {value === 900
+                    ? t('plugins.routes.settings.quick15')
+                    : value === 1800
+                      ? t('plugins.routes.settings.quick30')
+                      : t('plugins.routes.settings.quick60')}
                 </button>
-              </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className={`${styles.formFieldRow} ${styles.formFieldRowTop}`}>
+          <span className={modalStyles.formLabel}>
+            {t('plugins.routes.settings.retryPolicy')}
+            <FieldHelp text={t('plugins.routes.settings.retryPolicyHelp')} />
+          </span>
+          <div className={modalStyles.formControl}>
+            <div className={styles.retryReference}>
+              <span className={styles.retrySummary}>
+                {gatewaySettings
+                  ? formatModelRouterRetrySummary(gatewaySettings, t)
+                  : t('plugins.routes.settings.retryFallback')}
+              </span>
+              <button
+                type="button"
+                className={`${modalStyles.actionButton} ${modalStyles.actionButtonPrimary}`}
+                onClick={() => {
+                  onClose();
+                  navigate('/gateway/settings');
+                }}
+              >
+                <span>{t('plugins.routes.settings.openGatewaySettings')}</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
             </div>
           </div>
         </div>
 
         {formError ? <div className={modalStyles.formError}>{formError}</div> : null}
-
         <div className={modalStyles.footerActions}>
           <button
             type="button"

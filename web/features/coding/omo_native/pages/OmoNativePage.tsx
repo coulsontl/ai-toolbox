@@ -4,7 +4,7 @@ import {
   ApiOutlined,
   AppstoreAddOutlined,
   FileTextOutlined,
-  FolderOpenOutlined,
+  MessageOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
@@ -56,7 +56,7 @@ const SIDEBAR_ICON_BY_SECTION_ID: Record<string, React.ReactNode> = {
   'omo-native-extensions': <AppstoreAddOutlined />,
   'omo-native-global-prompt': <FileTextOutlined />,
   'omo-native-other-configuration': <SettingOutlined />,
-  'omo-native-session-manager': <FolderOpenOutlined />,
+  'omo-native-session-manager': <MessageOutlined />,
 };
 
 /**

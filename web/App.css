@@ -5,6 +5,8 @@
   --color-bg-container: #ffffff;
   --color-bg-layout: #f4f4f6;
   --color-bg-elevated: #f9f9fb;
+  /* Modal and side-drawer container surface (white in light, elevated in dark) */
+  --color-bg-dialog: #ffffff;
   --color-bg-hover: #f1f1f4;
   --color-bg-selected: #eef5ff;
 
@@ -69,6 +71,7 @@
   --color-bg-container: #232327;
   --color-bg-layout: #1a1a1e;
   --color-bg-elevated: #2a2a30;
+  --color-bg-dialog: #2a2a30;
   --color-bg-hover: #323238;
   --color-bg-selected: #142235;
 

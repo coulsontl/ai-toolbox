@@ -8,7 +8,6 @@ import {
   Modal,
   Popconfirm,
   Spin,
-  Tabs,
   Tag,
   Typography,
   message,
@@ -28,6 +27,7 @@ import { useTranslation } from 'react-i18next';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import EnabledTag from '@/components/common/EnabledTag';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   addCodexPluginWorkspaceRoot,
   disableCodexPlugin,
@@ -756,12 +756,23 @@ const CodexPluginsPanel: React.FC<CodexPluginsPanelProps> = ({ refreshToken = 0 
         ) : null}
 
         <section className={styles.tabsCard}>
-          <Tabs
-            activeKey={activeTabKey}
-            destroyOnHidden={false}
-            onChange={setActiveTabKey}
-            tabBarExtraContent={{
-              right: (
+          <div className={styles.tabsHeader}>
+            <SegmentedTabs<string>
+              role="tablist"
+              ariaLabel={t('codex.plugins.title')}
+              value={activeTabKey}
+              options={[
+                {
+                  value: 'installed',
+                  label: `${t('codex.plugins.installed.title')} (${installedPlugins.length})`,
+                },
+                {
+                  value: 'marketplaces',
+                  label: `${t('codex.plugins.marketplaces.title')} (${marketplaces.length})`,
+                },
+              ]}
+              onChange={setActiveTabKey}
+            />
                 <div className={styles.tabExtra}>
                   <Button
                     type="text"
@@ -826,21 +837,9 @@ const CodexPluginsPanel: React.FC<CodexPluginsPanelProps> = ({ refreshToken = 0 
                     {t('codex.plugins.viewDocs')}
                   </Button>
                 </div>
-              ),
-            }}
-            items={[
-              {
-                key: 'installed',
-                label: `${t('codex.plugins.installed.title')} (${installedPlugins.length})`,
-                children: installedItems,
-              },
-              {
-                key: 'marketplaces',
-                label: `${t('codex.plugins.marketplaces.title')} (${marketplaces.length})`,
-                children: marketplaceItems,
-              },
-            ]}
-          />
+          </div>
+          <div hidden={activeTabKey !== 'installed'}>{installedItems}</div>
+          <div hidden={activeTabKey !== 'marketplaces'}>{marketplaceItems}</div>
         </section>
       </div>
     </Spin>

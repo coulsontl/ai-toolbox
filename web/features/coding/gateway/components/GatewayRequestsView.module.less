@@ -472,36 +472,9 @@
   text-align: center;
 }
 
-.detailTabList {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
+.detailTabs {
+  align-self: flex-start;
   margin: 10px 12px 0;
-  padding: 2px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background: var(--color-bg-elevated);
-}
-
-.detailTabButton {
-  display: inline-flex;
-  min-height: 24px;
-  align-items: center;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 560;
-}
-
-.detailTabButtonActive {
-  border-color: var(--color-border);
-  background: var(--color-bg-container);
-  color: var(--color-text-primary);
 }
 
 .detailStack {
@@ -587,50 +560,67 @@
 .attemptTimeline {
   display: grid;
   min-width: 0;
-  gap: 6px;
+  gap: 4px;
 }
 
 .attemptTimelineItem {
   display: grid;
   min-width: 0;
   gap: 2px;
-  padding: 6px 8px;
+  padding: 4px 8px;
   border: 1px solid var(--color-border);
   border-radius: 6px;
   background: var(--color-bg-container);
-
-  small {
-    min-width: 0;
-    overflow: hidden;
-    color: var(--color-text-tertiary);
-    font-size: 11px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .attemptErrorMessage {
-    color: var(--color-status-error);
-  }
-
-  .attemptModel {
-    color: var(--color-text-secondary);
-    font-family: var(--font-mono);
-    font-size: 10px;
-  }
 }
 
-.attemptTimelineHeader {
+.attemptRow {
   display: flex;
   min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 10px;
+  line-height: 1.4;
+}
 
-  strong {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+.attemptProvider {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attemptDetail,
+.attemptTiming {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attemptModel {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attemptErrorMessage {
+  color: var(--color-status-error);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .attemptStickyBadge {
@@ -651,56 +641,26 @@
   padding: 10px;
 }
 
-.detailModalBackdrop {
-  position: fixed;
-  z-index: 1000;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 5vh 5vw;
-  background: color-mix(in srgb, var(--color-bg-base) 62%, transparent);
-}
-
-.detailModal {
-  display: flex;
-  width: 80vw;
-  max-width: 1180px;
-  height: 80vh;
-  min-width: 0;
-  min-height: 0;
-  flex-direction: column;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background: var(--color-bg-container);
-  box-shadow: 0 18px 48px var(--color-shadow);
-}
-
-.detailModalHeader {
-  display: flex;
-  min-height: 44px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg-elevated);
-  color: var(--color-text-primary);
-  font-size: 13px;
-
-  span {
-    display: inline-flex;
-    min-width: 0;
-    align-items: center;
-    gap: 7px;
+.detailDrawer {
+  :global(.ant-drawer-header) {
+    border-bottom: 1px solid var(--color-border);
   }
 }
 
-.detailHeaderActions {
+.detailDrawerTitle {
   display: inline-flex;
-  flex: 0 0 auto;
   align-items: center;
-  gap: 4px;
+  gap: 7px;
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.detailDrawerBody {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding-bottom: 12px;
 }
 
 .iconButton {
@@ -739,13 +699,6 @@
     outline: 2px solid var(--color-border-secondary);
     outline-offset: 2px;
   }
-}
-
-.detailModalBody {
-  min-height: 0;
-  flex: 1;
-  overflow: auto;
-  padding-bottom: 12px;
 }
 
 .detailSubtitle {
@@ -848,26 +801,10 @@
   }
 }
 
-@media (max-width: 1180px) {
-  .detailModal {
-    width: 88vw;
-    height: 82vh;
-  }
-}
-
 @media (max-width: 720px) {
   .detailGrid {
     grid-template-columns: 1fr;
     gap: 4px;
-  }
-
-  .detailModalBackdrop {
-    padding: 12px;
-  }
-
-  .detailModal {
-    width: 100%;
-    height: 86vh;
   }
 }
 

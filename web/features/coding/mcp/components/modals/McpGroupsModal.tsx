@@ -99,7 +99,6 @@ export const McpGroupsModal: React.FC<McpGroupsModalProps> = ({
       footer={null}
       width={980}
       destroyOnHidden
-      className={styles.modal}
     >
       <div className={styles.content}>
         <section className={styles.sectionCard}>

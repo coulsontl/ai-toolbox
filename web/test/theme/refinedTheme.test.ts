@@ -79,6 +79,7 @@ test('themeTokens exposes the refined runtime palette, typography, radius and co
   assert.equal(THEME_PALETTE.light.bgLayout, '#f4f4f6');
   assert.equal(THEME_PALETTE.light.bgContainer, '#ffffff');
   assert.equal(THEME_PALETTE.light.bgElevated, '#f9f9fb');
+  assert.equal(THEME_PALETTE.light.bgDialog, '#ffffff');
   assert.equal(THEME_PALETTE.light.textPrimary, '#1c1c21');
   assert.equal(THEME_PALETTE.light.textSecondary, '#4b4b53');
   assert.equal(THEME_PALETTE.light.textTertiary, '#68686f');
@@ -90,6 +91,7 @@ test('themeTokens exposes the refined runtime palette, typography, radius and co
   assert.equal(THEME_PALETTE.dark.bgLayout, '#1a1a1e');
   assert.equal(THEME_PALETTE.dark.bgContainer, '#232327');
   assert.equal(THEME_PALETTE.dark.bgElevated, '#2a2a30');
+  assert.equal(THEME_PALETTE.dark.bgDialog, '#2a2a30');
   assert.equal(THEME_PALETTE.dark.textPrimary, '#ededf1');
   assert.equal(THEME_PALETTE.dark.textSecondary, '#b9b9c1');
   assert.equal(THEME_PALETTE.dark.textTertiary, '#94949f');
@@ -185,6 +187,10 @@ test('buildAntdTheme maps the refined tokens for light and dark themes', () => {
     assert.equal(components.Select?.optionFontSize, 12.5);
     assert.equal(components.Select?.optionActiveBg, palette.bgHover);
     assert.equal(components.Select?.optionSelectedBg, palette.bgSelected);
+    assert.equal(components.Select?.colorBgElevated, palette.bgDialog);
+    assert.equal(components.Dropdown?.colorBgElevated, palette.bgDialog);
+    assert.equal(components.Popover?.colorBgElevated, palette.bgDialog);
+    assert.equal(components.DatePicker?.colorBgElevated, palette.bgDialog);
 
     assert.equal(components.Card?.borderRadiusLG, THEME_RADIUS.card);
     assert.equal(components.Card?.headerFontSize, 14);
@@ -194,6 +200,8 @@ test('buildAntdTheme maps the refined tokens for light and dark themes', () => {
     assert.equal(components.Tag?.borderRadiusSM, THEME_RADIUS.sm);
     assert.equal(components.Modal?.borderRadiusLG, THEME_RADIUS.modal);
     assert.equal(components.Modal?.titleFontSize, 15);
+    assert.equal(components.Modal?.contentBg, palette.bgDialog);
+    assert.equal(components.Drawer?.colorBgElevated, palette.bgDialog);
   }
 });
 
@@ -240,6 +248,7 @@ test('App.css :root and dark theme variables match themeTokens exactly', () => {
     '--color-bg-container': THEME_PALETTE.light.bgContainer,
     '--color-bg-layout': THEME_PALETTE.light.bgLayout,
     '--color-bg-elevated': THEME_PALETTE.light.bgElevated,
+    '--color-bg-dialog': THEME_PALETTE.light.bgDialog,
     '--color-bg-hover': THEME_PALETTE.light.bgHover,
     '--color-bg-selected': THEME_PALETTE.light.bgSelected,
     '--color-text-primary': THEME_PALETTE.light.textPrimary,
@@ -269,6 +278,7 @@ test('App.css :root and dark theme variables match themeTokens exactly', () => {
     '--color-bg-container': THEME_PALETTE.dark.bgContainer,
     '--color-bg-layout': THEME_PALETTE.dark.bgLayout,
     '--color-bg-elevated': THEME_PALETTE.dark.bgElevated,
+    '--color-bg-dialog': THEME_PALETTE.dark.bgDialog,
     '--color-bg-hover': THEME_PALETTE.dark.bgHover,
     '--color-bg-selected': THEME_PALETTE.dark.bgSelected,
     '--color-text-primary': THEME_PALETTE.dark.textPrimary,

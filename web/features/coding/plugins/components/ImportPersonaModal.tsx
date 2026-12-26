@@ -1,8 +1,9 @@
 import React from 'react';
-import { Checkbox, Input, Modal, Spin, Tabs } from 'antd';
+import { Checkbox, Input, Modal, Spin } from 'antd';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { Download, FileText, FolderOpen, GitBranch, Upload } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   DEFAULT_PERSONA_GITHUB_REPO,
   detectAgentPurgePersonas,
@@ -539,22 +540,22 @@ const ImportPersonaModal: React.FC<ImportPersonaModalProps> = ({
       rootClassName={styles.modalRoot}
     >
       <div className={styles.content}>
-        <Tabs
-          activeKey={activeTab}
-          onChange={(key) => {
-            setActiveTab(key as ImportTab);
+        <SegmentedTabs<ImportTab>
+          role="tablist"
+          ariaLabel={t('plugins.personas.import.title')}
+          value={activeTab}
+          options={[
+            { value: 'github', label: t('plugins.personas.import.tabs.github') },
+            { value: 'local', label: t('plugins.personas.import.tabs.local') },
+            { value: 'markdown', label: t('plugins.personas.import.tabs.markdown') },
+          ]}
+          onChange={(nextTab) => {
+            setActiveTab(nextTab);
             setError(null);
           }}
-          items={[
-            { key: 'github', label: t('plugins.personas.import.tabs.github'), children: githubTab },
-            { key: 'local', label: t('plugins.personas.import.tabs.local'), children: localTab },
-            {
-              key: 'markdown',
-              label: t('plugins.personas.import.tabs.markdown'),
-              children: markdownTab,
-            },
-          ]}
         />
+
+        {activeTab === 'github' ? githubTab : activeTab === 'local' ? localTab : markdownTab}
 
         {error ? <div className={styles.formError}>{error}</div> : null}
         {renderResult()}

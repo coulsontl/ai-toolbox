@@ -1078,6 +1078,7 @@ const SkillsPage: React.FC = () => {
                   <div className={styles.toolbarOptionRow}>
                     <span className={styles.toolbarOptionLabel}>{t('skills.enabledFilter.label')}</span>
                     <ManagementSegmented<SkillEnabledFilter>
+                      block
                       value={enabledFilter}
                       ariaLabel={t('skills.enabledFilter.label')}
                       onChange={setEnabledFilter}
@@ -1093,6 +1094,7 @@ const SkillsPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('skills.toolbar.arrange')}</span>
                         <ManagementSegmented<'browse' | 'reorder'>
+                          block
                           value={reorderMode ? 'reorder' : 'browse'}
                           ariaLabel={t('skills.reorder')}
                           title={isSearchActive ? t('skills.reorderDisabledWhileSearching') : t('skills.reorderHint')}
@@ -1125,6 +1127,7 @@ const SkillsPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('skills.groupControls.selectionModeLabel')}</span>
                         <ManagementSegmented<'browse' | 'select'>
+                          block
                           value={selectionMode ? 'select' : 'browse'}
                           ariaLabel={t('skills.groupControls.selectionModeLabel')}
                           onChange={(nextMode) => {
@@ -1155,6 +1158,7 @@ const SkillsPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('skills.groupControls.groupingLabel')}</span>
                         <ManagementSegmented<SkillGroupingMode>
+                          block
                           value={groupMode}
                           ariaLabel={t('skills.groupControls.groupingLabel')}
                           onChange={handleGroupModeChange}
@@ -1175,6 +1179,7 @@ const SkillsPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('skills.groupControls.selectionModeLabel')}</span>
                         <ManagementSegmented<'browse' | 'select'>
+                          block
                           value={selectionMode ? 'select' : 'browse'}
                           ariaLabel={t('skills.groupControls.selectionModeLabel')}
                           onChange={(nextMode) => {
@@ -1196,6 +1201,7 @@ const SkillsPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('skills.groupControls.groupToolsLabel')}</span>
                         <ManagementSegmented<'card' | 'group'>
+                          block
                           value={groupToolMode ? 'group' : 'card'}
                           ariaLabel={t('skills.groupControls.groupToolsLabel')}
                           title={groupToolControlTitle}

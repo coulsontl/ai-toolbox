@@ -10,6 +10,7 @@
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+  margin-left: 12px;
 }
 
 .toolbarRight {
@@ -38,28 +39,36 @@
 }
 
 .card {
-  border: 1px solid var(--ant-color-border-secondary);
+  border: 1px solid var(--color-border);
   border-radius: 8px;
   padding: 10px 12px;
+  background: var(--color-bg-elevated);
   cursor: pointer;
   transition: border-color 0.15s ease, background 0.15s ease;
 
   &:hover {
-    border-color: var(--ant-color-primary-border-hover);
+    border-color: var(--color-border-secondary);
+    background: var(--color-bg-hover);
   }
 }
 
 .selected {
-  border-color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
+  border-color: var(--color-primary);
+  background: var(--color-bg-selected);
+
+  &:hover {
+    background: var(--color-bg-selected);
+  }
 }
 
 .existing {
   opacity: 0.65;
   cursor: not-allowed;
+  background: var(--color-bg-elevated);
 
   &:hover {
-    border-color: var(--ant-color-border-secondary);
+    border-color: var(--color-border);
+    background: var(--color-bg-elevated);
   }
 }
 

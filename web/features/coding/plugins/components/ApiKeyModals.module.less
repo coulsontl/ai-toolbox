@@ -660,6 +660,13 @@
   word-break: break-word;
 }
 
+.usageSection {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .summaryGrid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -674,7 +681,7 @@
   padding: 10px;
   border: 1px solid var(--pl-divider);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--pl-surface-raised) 60%, var(--pl-surface));
+  background: var(--pl-surface);
 }
 
 .summaryLabel {

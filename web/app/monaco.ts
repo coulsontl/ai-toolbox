@@ -14,9 +14,10 @@ interface MonacoEnvironmentConfig {
 // Only editor + json workers are registered: every editor in the app uses
 // one of `plaintext`, `markdown`, `yaml`, `toml`, `javascript`, or `json` —
 // the first five run their Monarch tokenizers on the main thread (the
-// `javascript` one is registered by `PlainTextEditor` via
-// `basic-languages/javascript/javascript.contribution`), and only `json` has
-// a dedicated worker. The css/html/ts workers were previously imported and
+// `javascript`, `yaml`, and `markdown` ones are registered by `PlainTextEditor`,
+// `MarkdownEditor`, and the OpenCode agent modal via
+// `basic-languages/*.contribution`), and only `json` has a dedicated worker.
+// The css/html/ts workers were previously imported and
 // bundled (~8.7 MB combined) but never loaded — no editor sets `language` to
 // css/html/typescript — so they only inflated the webview's resident JS heap.
 // Removing them keeps the bundle lean without changing any editor's behaviour.

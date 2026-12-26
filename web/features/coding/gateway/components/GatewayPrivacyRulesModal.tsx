@@ -1,7 +1,8 @@
 import React from 'react';
-import { App, Modal, Tabs } from 'antd';
+import { App, Modal } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { copyTextToClipboard } from '@/services/clipboardApi';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   previewGatewayPrivacySettings,
   updateGatewayPrivacySettings,
@@ -45,6 +46,10 @@ const GatewayPrivacyRulesModal: React.FC<Props> = ({ settings, onClose, onSaved 
   const [saving, setSaving] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [activeTab, setActiveTab] = React.useState('builtins');
+  const [visitedTabs, setVisitedTabs] = React.useState<Set<string>>(
+    () => new Set(['builtins']),
+  );
   const revision = React.useRef(0);
   const busy = React.useRef(false);
   React.useEffect(() => () => { revision.current += 1; }, []);
@@ -126,6 +131,135 @@ const GatewayPrivacyRulesModal: React.FC<Props> = ({ settings, onClose, onSaved 
     change({ ...draft, rules: { ...draft.rules, allowlist: values } });
   };
 
+  const handleTabChange = (nextTab: string) => {
+    setActiveTab(nextTab);
+    setVisitedTabs((current) => (
+      current.has(nextTab) ? current : new Set(current).add(nextTab)
+    ));
+  };
+
+  const tabItems = [
+    {
+      key: 'builtins',
+      label: t('gateway.privacy.tabs.builtins'),
+      content: (
+        <GatewayPrivacyBuiltinSection
+          builtins={draft.rules.builtins}
+          keepKeyShape={draft.keep_key_shape}
+          disabled={saving}
+          onChange={(builtins) => change({
+            ...draft,
+            rules: { ...draft.rules, builtins },
+          })}
+          onKeepKeyShapeChange={(keep_key_shape) => change({ ...draft, keep_key_shape })}
+        />
+      ),
+    },
+    {
+      key: 'model',
+      label: t('gateway.privacy.tabs.model'),
+      content: (
+        <GatewayPrivacyModelSection
+          model={draft.model}
+          modelScores={draft.model_scores}
+          disabled={saving}
+          onToggle={(enabled) => change({ ...draft, model: { ...draft.model, enabled } })}
+          onSelect={(modelId) => change(withPrivacyModelSelected(draft, modelId))}
+          onScoreChange={(modelId, score) => change(
+            withPrivacyModelScore(draft, modelId, score),
+          )}
+        />
+      ),
+    },
+    {
+      key: 'rulePacks',
+      label: t('gateway.privacy.tabs.rulePacks'),
+      content: (
+        <GatewayPrivacyRulePacksSection
+          switches={draft.plugin_rule_categories ?? {}}
+          disabled={saving}
+          onChange={(plugin_rule_categories) => change({ ...draft, plugin_rule_categories })}
+        />
+      ),
+    },
+    {
+      key: 'actions',
+      label: t('gateway.privacy.tabs.actions'),
+      content: (
+        <div className={styles.list}>
+          <GatewayPrivacyActionsSection
+            draft={draft}
+            disabled={saving}
+            onChangeActions={(actions) => change({ ...draft, actions })}
+            onChangeNotify={(notify_masked) => change({ ...draft, notify_masked })}
+          />
+          <GatewayPrivacyRouteToSection
+            routeTo={draft.route_to}
+            disabled={saving}
+            onChange={(route_to) => change({ ...draft, route_to })}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'words',
+      label: t('gateway.privacy.tabs.words'),
+      content: (
+        <GatewayPrivacyWordsSection
+          words={draft.words}
+          anyCase={draft.words_any_case}
+          whole={draft.words_whole}
+          disabled={saving}
+          onCopyText={copyText}
+          onChange={(patch) => change({ ...draft, ...patch })}
+        />
+      ),
+    },
+    {
+      key: 'custom',
+      label: t('gateway.privacy.tabs.custom'),
+      content: (
+        <GatewayPrivacyCustomRulesSection
+          rules={draft.rules.custom}
+          disabled={saving}
+          onCopyText={copyText}
+          onChange={(custom) => change({
+            ...draft,
+            rules: { ...draft.rules, custom },
+          })}
+        />
+      ),
+    },
+    {
+      key: 'allowlist',
+      label: t('gateway.privacy.tabs.allowlist'),
+      content: (
+        <GatewayPrivacyAllowlistSection
+          text={allowlistText}
+          values={draft.rules.allowlist}
+          disabled={saving}
+          onCopyText={copyText}
+          onTextChange={handleAllowlistTextChange}
+          onReplaceValues={handleAllowlistReplace}
+        />
+      ),
+    },
+    {
+      key: 'test',
+      label: t('gateway.privacy.tabs.test'),
+      content: (
+        <GatewayPrivacyPreviewSection
+          text={text}
+          preview={preview}
+          testing={testing}
+          disabled={saving}
+          onTextChange={handleTestTextChange}
+          onRun={() => { void test(); }}
+        />
+      ),
+    },
+  ];
+
   return (
     <Modal
       open
@@ -143,127 +277,23 @@ const GatewayPrivacyRulesModal: React.FC<Props> = ({ settings, onClose, onSaved 
       cancelButtonProps={{ disabled: saving }}
     >
       <p className={styles.helper}>{t('gateway.privacy.scopeHint')}</p>
-      <Tabs items={[
-        {
-          key: 'builtins',
-          label: t('gateway.privacy.tabs.builtins'),
-          children: (
-            <GatewayPrivacyBuiltinSection
-              builtins={draft.rules.builtins}
-              keepKeyShape={draft.keep_key_shape}
-              disabled={saving}
-              onChange={(builtins) => change({
-                ...draft,
-                rules: { ...draft.rules, builtins },
-              })}
-              onKeepKeyShapeChange={(keep_key_shape) => change({ ...draft, keep_key_shape })}
-            />
-          ),
-        },
-        {
-          key: 'model',
-          label: t('gateway.privacy.tabs.model'),
-          children: (
-            <GatewayPrivacyModelSection
-              model={draft.model}
-              modelScores={draft.model_scores}
-              disabled={saving}
-              onToggle={(enabled) => change({ ...draft, model: { ...draft.model, enabled } })}
-              onSelect={(modelId) => change(withPrivacyModelSelected(draft, modelId))}
-              onScoreChange={(modelId, score) => change(
-                withPrivacyModelScore(draft, modelId, score),
-              )}
-            />
-          ),
-        },
-        {
-          key: 'rulePacks',
-          label: t('gateway.privacy.tabs.rulePacks'),
-          children: (
-            <GatewayPrivacyRulePacksSection
-              switches={draft.plugin_rule_categories ?? {}}
-              disabled={saving}
-              onChange={(plugin_rule_categories) => change({ ...draft, plugin_rule_categories })}
-            />
-          ),
-        },
-        {
-          key: 'actions',
-          label: t('gateway.privacy.tabs.actions'),
-          children: (
-            <div className={styles.list}>
-              <GatewayPrivacyActionsSection
-                draft={draft}
-                disabled={saving}
-                onChangeActions={(actions) => change({ ...draft, actions })}
-                onChangeNotify={(notify_masked) => change({ ...draft, notify_masked })}
-              />
-              <GatewayPrivacyRouteToSection
-                routeTo={draft.route_to}
-                disabled={saving}
-                onChange={(route_to) => change({ ...draft, route_to })}
-              />
+      <SegmentedTabs<string>
+        role="tablist"
+        ariaLabel={t('gateway.privacy.manage')}
+        value={activeTab}
+        options={tabItems.map((item) => ({ value: item.key, label: item.label }))}
+        onChange={handleTabChange}
+        style={{ marginTop: 12 }}
+      />
+      <div style={{ marginTop: 12 }}>
+        {tabItems.map((item) => (
+          visitedTabs.has(item.key) ? (
+            <div key={item.key} hidden={activeTab !== item.key}>
+              {item.content}
             </div>
-          ),
-        },
-        {
-          key: 'words',
-          label: t('gateway.privacy.tabs.words'),
-          children: (
-            <GatewayPrivacyWordsSection
-              words={draft.words}
-              anyCase={draft.words_any_case}
-              whole={draft.words_whole}
-              disabled={saving}
-              onCopyText={copyText}
-              onChange={(patch) => change({ ...draft, ...patch })}
-            />
-          ),
-        },
-        {
-          key: 'custom',
-          label: t('gateway.privacy.tabs.custom'),
-          children: (
-            <GatewayPrivacyCustomRulesSection
-              rules={draft.rules.custom}
-              disabled={saving}
-              onCopyText={copyText}
-              onChange={(custom) => change({
-                ...draft,
-                rules: { ...draft.rules, custom },
-              })}
-            />
-          ),
-        },
-        {
-          key: 'allowlist',
-          label: t('gateway.privacy.tabs.allowlist'),
-          children: (
-            <GatewayPrivacyAllowlistSection
-              text={allowlistText}
-              values={draft.rules.allowlist}
-              disabled={saving}
-              onCopyText={copyText}
-              onTextChange={handleAllowlistTextChange}
-              onReplaceValues={handleAllowlistReplace}
-            />
-          ),
-        },
-        {
-          key: 'test',
-          label: t('gateway.privacy.tabs.test'),
-          children: (
-            <GatewayPrivacyPreviewSection
-              text={text}
-              preview={preview}
-              testing={testing}
-              disabled={saving}
-              onTextChange={handleTestTextChange}
-              onRun={() => { void test(); }}
-            />
-          ),
-        },
-      ]} />
+          ) : null
+        ))}
+      </div>
       {error && (
         <p className={styles.error} role="alert">
           {t('gateway.privacy.validationFailed', { error })}

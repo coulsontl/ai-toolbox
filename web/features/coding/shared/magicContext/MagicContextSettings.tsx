@@ -11,7 +11,6 @@ import {
   Modal,
   Space,
   Switch,
-  Tabs,
   Tag,
   Typography,
 } from 'antd';
@@ -31,6 +30,7 @@ import { useTranslation } from 'react-i18next';
 
 import JsoncEditor from '@/components/common/JsoncEditor';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   createMagicContextConfig,
   readMagicContextConfig,
@@ -625,15 +625,18 @@ const MagicContextSettings: React.FC<MagicContextSettingsProps> = ({ harness }) 
               </Text>
               <Text code className={styles.pathText}>{editing.config.path}</Text>
             </div>
-            <Tabs
-              activeKey={activeEditorTab}
-              onChange={(key) => void handleEditorTabChange(key)}
-              items={[
-                {
-                  key: 'common',
-                  label: t('magicContext.commonConfig'),
-                  children: (
-                    <Form form={form} component={false}>
+            <SegmentedTabs<EditorTabKey>
+              role="tablist"
+              ariaLabel={t('magicContext.editTitle')}
+              value={activeEditorTab}
+              options={[
+                { value: 'common', label: t('magicContext.commonConfig') },
+                { value: 'jsonc', label: t('magicContext.fullJsonc') },
+              ]}
+              onChange={(nextTab) => void handleEditorTabChange(nextTab)}
+            />
+            <div hidden={activeEditorTab !== 'common'}>
+              <Form form={form} component={false}>
                       <div className={styles.settingsForm}>
                         {renderSettingSection(t('magicContext.sections.basic'), (
                           <>
@@ -731,26 +734,19 @@ const MagicContextSettings: React.FC<MagicContextSettingsProps> = ({ harness }) 
                           </>
                         ), { agents: true })}
                       </div>
-                    </Form>
-                  ),
-                },
-                {
-                  key: 'jsonc',
-                  label: t('magicContext.fullJsonc'),
-                  children: (
-                    <JsoncEditor
-                      value={editing.content}
-                      height={420}
-                      minHeight={260}
-                      placeholder={DEFAULT_CONFIG_TEXT}
-                      onChange={(content, isValid) => {
-                        setEditing((current) => current ? { ...current, content, isValid } : current);
-                      }}
-                    />
-                  ),
-                },
-              ]}
-            />
+              </Form>
+            </div>
+            {activeEditorTab === 'jsonc' ? (
+              <JsoncEditor
+                value={editing.content}
+                height={420}
+                minHeight={260}
+                placeholder={DEFAULT_CONFIG_TEXT}
+                onChange={(content, isValid) => {
+                  setEditing((current) => current ? { ...current, content, isValid } : current);
+                }}
+              />
+            ) : null}
           </div>
         )}
       </Modal>

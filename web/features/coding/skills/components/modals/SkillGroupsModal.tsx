@@ -95,7 +95,6 @@ export const SkillGroupsModal: React.FC<SkillGroupsModalProps> = ({
       footer={null}
       width={980}
       destroyOnHidden
-      className={styles.modal}
     >
       <div className={styles.content}>
         <section className={styles.sectionCard}>

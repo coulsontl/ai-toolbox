@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Form, Modal, Select, Switch, Tabs, message } from 'antd';
+import { Form, Modal, Select, Switch, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import TomlEditor from '@/components/common/TomlEditor';
 import {
   COMMON_CONFIG_FORM_EDITOR_HEIGHT,
@@ -177,14 +178,17 @@ const KimiCommonConfigModal: React.FC<KimiCommonConfigModalProps> = ({
       width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
-      <Tabs
-        activeKey={activeTab}
-        onChange={setActiveTab}
-        items={[
-          { key: 'general', label: t('kimi.commonConfig.tabGeneral'), children: generalTab },
-          { key: 'swarm', label: t('kimi.commonConfig.tabSwarm'), children: swarmTab },
+      <SegmentedTabs<string>
+        role="tablist"
+        ariaLabel={t('kimi.commonConfig.title')}
+        value={activeTab}
+        options={[
+          { value: 'general', label: t('kimi.commonConfig.tabGeneral') },
+          { value: 'swarm', label: t('kimi.commonConfig.tabSwarm') },
         ]}
+        onChange={setActiveTab}
       />
+      <div style={{ marginTop: 12 }}>{activeTab === 'general' ? generalTab : swarmTab}</div>
     </Modal>
   );
 };

@@ -1,6 +1,6 @@
 import React from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { Checkbox, DatePicker, Dropdown, Empty, Input, Modal, Pagination, Select, Table } from 'antd';
+import { Checkbox, DatePicker, Drawer, Dropdown, Empty, Input, Modal, Pagination, Select, Table } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { save } from '@tauri-apps/plugin-dialog';
@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   exportProxyGatewayRequestLogDetail,
   getProxyGatewayLiveRequests,
@@ -1181,6 +1182,13 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                           })
                       : null;
                   const attemptErrorMessage = !attempt.success ? attempt.error_message : null;
+                  const attemptDetailText = t('gateway.page.requests.attemptDetail', {
+                    index: index + 1,
+                    status: attempt.status_code ?? '-',
+                    current: itemAttemptCounts.current,
+                    total: itemAttemptCounts.total,
+                    error: attempt.error_category ?? '-',
+                  });
                   const attemptUpstreamModelId = attempt.upstream_model_id?.trim() ?? '';
                   const attemptUpstreamModelName = attempt.upstream_model_name?.trim() ?? '';
                   const attemptUpstreamModelLabel = attemptUpstreamModelName || attemptUpstreamModelId;
@@ -1196,36 +1204,35 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
                       key={`${attempt.provider_id ?? 'unknown'}-${index}`}
                       className={styles.attemptTimelineItem}
                     >
-                      <div className={styles.attemptTimelineHeader}>
-                        <strong title={providerDisplayTitle(attemptProviderName, attempt.provider_id)}>{attemptProviderName}</strong>
+                      <div className={styles.attemptRow}>
+                        <strong
+                          className={styles.attemptProvider}
+                          title={providerDisplayTitle(attemptProviderName, attempt.provider_id)}
+                        >
+                          {attemptProviderName}
+                        </strong>
                         {attempt.sticky_hit === true && (
                           <span className={styles.attemptStickyBadge}>
                             {t('gateway.page.requests.attemptStickyHit')}
                           </span>
                         )}
+                        <span className={styles.attemptDetail}>{attemptDetailText}</span>
+                        {attemptUpstreamModelLabel ? (
+                          <span
+                            className={styles.attemptModel}
+                            title={attemptUpstreamModelId || undefined}
+                          >
+                            {t('gateway.page.requests.attemptModel', { model: attemptUpstreamModelLabel })}
+                          </span>
+                        ) : null}
+                        {attemptTimingText && (
+                          <span className={styles.attemptTiming}>{attemptTimingText}</span>
+                        )}
                       </div>
-                      <small>
-                        {t('gateway.page.requests.attemptDetail', {
-                          index: index + 1,
-                          status: attempt.status_code ?? '-',
-                          current: itemAttemptCounts.current,
-                          total: itemAttemptCounts.total,
-                          error: attempt.error_category ?? '-',
-                        })}
-                      </small>
-                      {attemptUpstreamModelLabel ? (
-                        <small
-                          className={styles.attemptModel}
-                          title={attemptUpstreamModelId || undefined}
-                        >
-                          {t('gateway.page.requests.attemptModel', { model: attemptUpstreamModelLabel })}
-                        </small>
-                      ) : null}
-                      {attemptTimingText && <small>{attemptTimingText}</small>}
                       {attemptErrorMessage?.trim() && (
-                        <small className={styles.attemptErrorMessage} title={attemptErrorMessage}>
+                        <div className={styles.attemptErrorMessage} title={attemptErrorMessage}>
                           {attemptErrorMessage}
-                        </small>
+                        </div>
                       )}
                     </div>
                   );
@@ -2091,65 +2098,54 @@ const GatewayRequestsView: React.FC<GatewayRequestsViewProps> = ({ refreshKey = 
         </div>
       </section>
 
-      {selectedTraceId ? (
-        <div className={styles.detailModalBackdrop} role="presentation" onMouseDown={closeDetail}>
-          <div
-            className={styles.detailModal}
-            role="dialog"
-            aria-modal="true"
-            aria-label={t('gateway.page.requests.detail')}
-            onMouseDown={(event) => event.stopPropagation()}
+      <Drawer
+        open={selectedTraceId !== null}
+        onClose={closeDetail}
+        placement="right"
+        size="min(1040px, 92vw)"
+        destroyOnHidden
+        rootClassName={styles.detailDrawer}
+        styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
+        title={(
+          <span className={styles.detailDrawerTitle}>
+            <FileText size={15} aria-hidden="true" />
+            {t('gateway.page.requests.detail')}
+          </span>
+        )}
+        extra={(
+          <button
+            type="button"
+            className={styles.iconButton}
+            disabled={!detail || detailLoading || exportingDetail}
+            aria-label={t('gateway.page.requests.exportDetail')}
+            title={t('gateway.page.requests.exportDetail')}
+            onClick={() => void handleExportDetail()}
           >
-            <div className={styles.detailModalHeader}>
-              <span>
-                <FileText size={15} aria-hidden="true" />
-                {t('gateway.page.requests.detail')}
-              </span>
-              <div className={styles.detailHeaderActions}>
-                <button
-                  type="button"
-                  className={styles.iconButton}
-                  disabled={!detail || detailLoading || exportingDetail}
-                  aria-label={t('gateway.page.requests.exportDetail')}
-                  title={t('gateway.page.requests.exportDetail')}
-                  onClick={() => void handleExportDetail()}
-                >
-                  {exportingDetail ? (
-                    <Loader2 size={15} className={styles.spin} aria-hidden="true" />
-                  ) : (
-                    <Download size={15} aria-hidden="true" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className={styles.iconButton}
-                  aria-label={t('common.close')}
-                  title={t('common.close')}
-                  onClick={closeDetail}
-                >
-                  <X size={15} aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-            <div className={styles.detailTabList}>
-              {REQUEST_DETAIL_TABS.map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  className={joinClassNames(
-                    styles.detailTabButton,
-                    activeDetailTab === tab && styles.detailTabButtonActive,
-                  )}
-                  onClick={() => setActiveDetailTab(tab)}
-                >
-                  {t(`gateway.page.requests.detailTabs.${tab}`)}
-                </button>
-              ))}
-            </div>
-            <div className={styles.detailModalBody}>{renderDetailContent()}</div>
-          </div>
-        </div>
-      ) : null}
+            {exportingDetail ? (
+              <Loader2 size={15} className={styles.spin} aria-hidden="true" />
+            ) : (
+              <Download size={15} aria-hidden="true" />
+            )}
+          </button>
+        )}
+      >
+        {selectedTraceId !== null ? (
+          <>
+            <SegmentedTabs<RequestDetailTabKey>
+              className={styles.detailTabs}
+              role="tablist"
+              ariaLabel={t('gateway.page.requests.detail')}
+              value={activeDetailTab}
+              options={REQUEST_DETAIL_TABS.map((tab) => ({
+                value: tab,
+                label: t(`gateway.page.requests.detailTabs.${tab}`),
+              }))}
+              onChange={setActiveDetailTab}
+            />
+            <div className={styles.detailDrawerBody}>{renderDetailContent()}</div>
+          </>
+        ) : null}
+      </Drawer>
     </div>
   );
 };

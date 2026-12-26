@@ -9,7 +9,6 @@ import {
   Popconfirm,
   Spin,
   Switch,
-  Tabs,
   Tag,
   Typography,
   message,
@@ -30,6 +29,7 @@ import { useTranslation } from 'react-i18next';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import JsonPreviewModal from '@/components/common/JsonPreviewModal';
 import EnabledTag from '@/components/common/EnabledTag';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   addClaudeMarketplace,
   disableClaudePluginUserScope,
@@ -685,12 +685,23 @@ const ClaudePluginsPanel: React.FC<ClaudePluginsPanelProps> = ({ refreshToken = 
           ) : null}
 
           <section className={styles.tabsCard}>
-            <Tabs
-              activeKey={activeTabKey}
-              destroyOnHidden={false}
-              onChange={setActiveTabKey}
-              tabBarExtraContent={{
-                right: (
+            <div className={styles.tabsHeader}>
+              <SegmentedTabs<string>
+                role="tablist"
+                ariaLabel={t('claudecode.plugins.title')}
+                value={activeTabKey}
+                options={[
+                  {
+                    value: 'installed',
+                    label: `${t('claudecode.plugins.installed.title')} (${installedPlugins.length})`,
+                  },
+                  {
+                    value: 'marketplaces',
+                    label: `${t('claudecode.plugins.marketplaces.title')} (${knownMarketplaces.length})`,
+                  },
+                ]}
+                onChange={setActiveTabKey}
+              />
                   <div className={styles.tabExtra}>
                     <Button
                       type="text"
@@ -754,21 +765,9 @@ const ClaudePluginsPanel: React.FC<ClaudePluginsPanelProps> = ({ refreshToken = 
                       {t('claudecode.plugins.viewDocs')}
                     </Button>
                   </div>
-                ),
-              }}
-              items={[
-                {
-                  key: 'installed',
-                  label: `${t('claudecode.plugins.installed.title')} (${installedPlugins.length})`,
-                  children: installedItems,
-                },
-                {
-                  key: 'marketplaces',
-                  label: `${t('claudecode.plugins.marketplaces.title')} (${knownMarketplaces.length})`,
-                  children: marketplaceItems,
-                },
-              ]}
-            />
+            </div>
+            <div hidden={activeTabKey !== 'installed'}>{installedItems}</div>
+            <div hidden={activeTabKey !== 'marketplaces'}>{marketplaceItems}</div>
           </section>
         </div>
       </Spin>

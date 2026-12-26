@@ -1,9 +1,9 @@
-import type { FC } from 'react';
-import { Empty, Modal, Tabs, Typography } from 'antd';
-import type { TabsProps } from 'antd';
+import { useState, type FC, type ReactNode } from 'react';
+import { Empty, Modal, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import PlainTextEditor from '@/components/common/PlainTextEditor';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   CONFIG_PREVIEW_MODAL_WIDTH,
   CONFIG_PREVIEW_TABS_EDITOR_HEIGHT,
@@ -34,8 +34,9 @@ const FileConfigPreviewModal: FC<FileConfigPreviewModalProps> = ({
   files,
 }) => {
   const { t } = useTranslation();
+  const [activeKey, setActiveKey] = useState('');
 
-  const items: TabsProps['items'] = [];
+  const items: Array<{ key: string; label: ReactNode; children: ReactNode }> = [];
 
   for (const file of files) {
     if (file.content === undefined || file.content === null) {
@@ -70,6 +71,8 @@ const FileConfigPreviewModal: FC<FileConfigPreviewModalProps> = ({
     });
   }
 
+  const activeItem = items.find((item) => item.key === activeKey) ?? items[0];
+
   return (
     <Modal
       title={
@@ -89,11 +92,17 @@ const FileConfigPreviewModal: FC<FileConfigPreviewModalProps> = ({
       {items.length === 0 ? (
         <Empty description={t('common.noData')} />
       ) : (
-        <Tabs
-          items={items}
-          defaultActiveKey={items[0]?.key}
-          destroyOnHidden
-        />
+        <>
+          <SegmentedTabs<string>
+            role="tablist"
+            ariaLabel={t('common.previewConfig')}
+            value={activeItem?.key ?? ''}
+            options={items.map((item) => ({ value: item.key, label: item.label }))}
+            onChange={setActiveKey}
+            style={{ marginBottom: 12 }}
+          />
+          {activeItem?.children}
+        </>
       )}
     </Modal>
   );

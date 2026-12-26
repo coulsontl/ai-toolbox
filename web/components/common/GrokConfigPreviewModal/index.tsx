@@ -1,8 +1,8 @@
-import type { FC } from 'react';
-import { Empty, Modal, Tabs, Typography } from 'antd';
-import type { TabsProps } from 'antd';
+import { useState, type FC, type ReactNode } from 'react';
+import { Empty, Modal, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import TomlEditor from '@/components/common/TomlEditor';
 import {
   CONFIG_PREVIEW_MODAL_WIDTH,
@@ -26,11 +26,12 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
   data,
 }) => {
   const { t } = useTranslation();
+  const [activeKey, setActiveKey] = useState('');
 
   const authValue = data?.auth ?? null;
   const configValue = data?.config ?? null;
 
-  const items: TabsProps['items'] = [];
+  const items: Array<{ key: string; label: ReactNode; children: ReactNode }> = [];
 
   if (configValue !== null) {
     items.push({
@@ -70,6 +71,7 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
   }
 
   const hasAny = items.length > 0;
+  const activeItem = items.find((item) => item.key === activeKey) ?? items[0];
 
   return (
     <Modal
@@ -90,11 +92,17 @@ const GrokConfigPreviewModal: FC<GrokConfigPreviewModalProps> = ({
       {!hasAny ? (
         <Empty description={t('common.noData')} />
       ) : (
-        <Tabs
-          items={items}
-          defaultActiveKey={items[0]?.key}
-          destroyOnHidden
-        />
+        <>
+          <SegmentedTabs<string>
+            role="tablist"
+            ariaLabel={t('common.previewConfig')}
+            value={activeItem?.key ?? ''}
+            options={items.map((item) => ({ value: item.key, label: item.label }))}
+            onChange={setActiveKey}
+            style={{ marginBottom: 12 }}
+          />
+          {activeItem?.children}
+        </>
       )}
     </Modal>
   );

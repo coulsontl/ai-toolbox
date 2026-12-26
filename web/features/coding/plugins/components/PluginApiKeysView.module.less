@@ -437,35 +437,11 @@
 }
 
 /* Auth is off: keys are inert. Desaturate the card and lower text contrast
-   while keeping delete/copy/usage controls readable and clickable. */
+   while keeping the white table surface and delete/copy/usage controls
+   readable and clickable. */
 .tableCardInactive {
   filter: saturate(0.35);
   border-color: var(--pl-divider);
-  background: color-mix(in srgb, var(--pl-surface) 72%, var(--pl-bg));
-
-  .tableHeader {
-    background: color-mix(in srgb, var(--pl-surface-raised) 60%, var(--pl-bg));
-  }
-
-  .tableHeaderActions {
-    background: color-mix(in srgb, var(--pl-surface-raised) 60%, var(--pl-bg));
-  }
-
-  .tableRow {
-    background: transparent;
-
-    &:hover {
-      background: color-mix(in srgb, var(--pl-surface-raised) 35%, var(--pl-surface));
-    }
-  }
-
-  .actionsCell {
-    background: color-mix(in srgb, var(--pl-surface) 72%, var(--pl-bg));
-  }
-
-  .tableRow:hover .actionsCell {
-    background: color-mix(in srgb, var(--pl-surface-raised) 35%, var(--pl-surface));
-  }
 
   .nameText {
     color: var(--pl-text-secondary);

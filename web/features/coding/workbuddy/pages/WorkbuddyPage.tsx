@@ -1,6 +1,6 @@
 import React from 'react';
 import { App, Form, Modal, Spin } from 'antd';
-import { DatabaseOutlined, HistoryOutlined } from '@ant-design/icons';
+import { DatabaseOutlined, MessageOutlined } from '@ant-design/icons';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 
@@ -47,7 +47,7 @@ import styles from './WorkbuddyPage.module.less';
 
 const SIDEBAR_ICON_BY_SECTION_ID: Record<string, React.ReactNode> = {
   'workbuddy-providers': <DatabaseOutlined />,
-  'workbuddy-session-manager': <HistoryOutlined />,
+  'workbuddy-session-manager': <MessageOutlined />,
 };
 
 /**

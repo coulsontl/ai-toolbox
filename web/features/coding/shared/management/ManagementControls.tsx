@@ -114,6 +114,7 @@ interface ManagementSegmentedProps<TValue extends string> {
   className?: string;
   disabled?: boolean;
   title?: string;
+  block?: boolean;
 }
 
 export function ManagementSegmented<TValue extends string>(props: ManagementSegmentedProps<TValue>) {

@@ -433,7 +433,9 @@
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--color-bg-container);
+  /* Matches the modal container surface (white in light, elevated in dark) so
+     the sticky header blends with it instead of forming a band. */
+  background: var(--color-bg-dialog);
   color: var(--color-text-tertiary);
   font-size: 10px;
 }

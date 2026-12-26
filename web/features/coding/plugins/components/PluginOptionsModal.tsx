@@ -79,21 +79,19 @@ const PluginOptionsModal: React.FC<PluginOptionsModalProps> = ({
       onOk={() => void handleSave()}
       onCancel={onClose}
     >
-      <div className={styles.content}>
-        <div className={styles.sectionCard}>
-          <p className={styles.sectionHint}>{t('plugins.optionsModal.hint')}</p>
-          <JsonEditor
-            key={plugin?.id ?? 'empty'}
-            value={value}
-            onChange={(nextValue, isValid) => {
-              setValue(nextValue);
-              setValid(isValid);
-            }}
-            height={COMMON_CONFIG_EDITOR_HEIGHT}
-            resizable={false}
-          />
-          {error ? <div className={styles.formError}>{error}</div> : null}
-        </div>
+      <div className={`${styles.content} ${styles.optionsContent}`}>
+        <p className={styles.sectionHint}>{t('plugins.optionsModal.hint')}</p>
+        <JsonEditor
+          key={plugin?.id ?? 'empty'}
+          value={value}
+          onChange={(nextValue, isValid) => {
+            setValue(nextValue);
+            setValid(isValid);
+          }}
+          height={COMMON_CONFIG_EDITOR_HEIGHT}
+          resizable={false}
+        />
+        {error ? <div className={styles.formError}>{error}</div> : null}
       </div>
     </Modal>
   );

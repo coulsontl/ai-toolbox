@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   createPluginApiKey,
@@ -608,7 +609,7 @@ const ApiKeyEditorModal: React.FC<ApiKeyEditorModalProps> = ({
       title={apiKey
         ? t('plugins.apiKeys.editor.editTitle')
         : t('plugins.apiKeys.editor.createTitle')}
-      width="min(760px, 92vw)"
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}

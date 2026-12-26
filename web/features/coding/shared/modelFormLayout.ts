@@ -12,7 +12,10 @@ import type React from 'react';
  */
 
 /**
- * The shape every model dialog in this app uses.
+ * The shape every model dialog in this app uses, except the documented
+ * horizontal exceptions `ModelsJsonModelModal` and the shared `ModelFormModal`
+ * opt-in `horizontal` mode used by DSH (both user-directed 2026-12-26:
+ * label-left / control-right rows inside the standard 920px modal).
  *
  * ## Why labels sit above the field
  *
@@ -32,9 +35,12 @@ import type React from 'react';
  *
  * It is not "vertical is fine now". The rule the guard enforces is
  * **uniformity**: every model/provider form dialog in `features/coding` uses
- * this shape. The original ZCode bug was one dialog using vertical while the
- * other five used horizontal — two products' worth of chrome on one page. A
- * single dialog switching back to horizontal recreates exactly that.
+ * this shape, except the shared WorkBuddy/CodeBuddy `ModelsJsonModelModal`,
+ * which intentionally keeps horizontal label-left / control-right rows
+ * (user-directed 2026-12-26) inside the standard 920px modal. The original
+ * ZCode bug was one dialog using vertical while the other five used horizontal
+ * — two products' worth of chrome on one page. A single dialog switching back
+ * to horizontal recreates exactly that.
  *
  * Exported from one place so the spans cannot drift between the shared
  * `ModelFormModal` and the module-local ones (codex / grok / kimi / zcode /
@@ -64,11 +70,13 @@ export const MODEL_FORM_LABEL_STYLE: React.CSSProperties = {
 };
 
 /**
- * Width every model dialog shares.
+ * Default width for the shared vertical `ModelFormModal`.
  *
  * Wider than the old 640: the fields now span the dialog, and a JSON editor at
  * 640px is a scroll box rather than a document. 720 fits the longest line of
  * the largest placeholder (the variants map) without wrapping.
+ * Callers that opt into horizontal rows (DSH) or use `ModelsJsonModelModal`
+ * pass `STANDARD_FORM_MODAL_WIDTH` instead.
  */
 export const MODEL_FORM_MODAL_WIDTH = 720;
 

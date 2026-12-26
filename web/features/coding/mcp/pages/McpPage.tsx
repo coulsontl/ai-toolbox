@@ -1101,6 +1101,7 @@ const McpPage: React.FC = () => {
                   <div className={styles.toolbarOptionRow}>
                     <span className={styles.toolbarOptionLabel}>{t('mcp.enabledFilter.label')}</span>
                     <ManagementSegmented<'all' | 'enabled' | 'disabled'>
+                      block
                       value={enabledFilter}
                       ariaLabel={t('mcp.enabledFilter.label')}
                       onChange={setEnabledFilter}
@@ -1115,6 +1116,7 @@ const McpPage: React.FC = () => {
                     <div className={styles.toolbarOptionRow}>
                       <span className={styles.toolbarOptionLabel}>{t('mcp.toolbar.arrange')}</span>
                       <ManagementSegmented<'browse' | 'reorder'>
+                        block
                         value={reorderMode ? 'reorder' : 'browse'}
                         ariaLabel={t('mcp.reorder')}
                         title={isSearchActive ? t('mcp.reorderDisabledWhileSearching') : t('mcp.reorderHint')}
@@ -1140,6 +1142,7 @@ const McpPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('mcp.toolbar.selectionMode')}</span>
                         <ManagementSegmented<'browse' | 'select'>
+                          block
                           value={selectionMode ? 'select' : 'browse'}
                           ariaLabel={t('mcp.toolbar.selectionMode')}
                           onChange={(nextMode) => {
@@ -1161,6 +1164,7 @@ const McpPage: React.FC = () => {
                       <div className={styles.toolbarOptionRow}>
                         <span className={styles.toolbarOptionLabel}>{t('mcp.toolbar.groupTools')}</span>
                         <ManagementSegmented<'independent' | 'aggregated'>
+                          block
                           value={groupToolMode ? 'aggregated' : 'independent'}
                           ariaLabel={t('mcp.toolbar.groupTools')}
                           title={

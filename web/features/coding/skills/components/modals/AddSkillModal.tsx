@@ -1,5 +1,6 @@
 import React from 'react';
-import { Tabs, Input, Button, Checkbox, Space, message, Spin, Dropdown, Tag, Modal } from 'antd';
+import { Input, Button, Checkbox, Space, message, Spin, Dropdown, Tag, Modal } from 'antd';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { FolderOutlined, GithubOutlined, PlusOutlined } from '@ant-design/icons';
@@ -564,121 +565,109 @@ export const AddSkillModal: React.FC<AddSkillModalProps> = ({
         width={STANDARD_FORM_MODAL_WIDTH}
       >
         <Spin spinning={loading}>
-          <Tabs
-            activeKey={activeTab}
-            onChange={(key) => setActiveTab(key as 'local' | 'git')}
-            items={[
-              {
-                key: 'local',
-                label: (
-                  <span>
-                    <FolderOutlined /> {t('skills.localTab')}
-                  </span>
-                ),
-                children: (
-                  <div className={styles.tabContent}>
-                    <div className={styles.field}>
-                      <label>{t('skills.addLocal.pathLabel')}</label>
-                      <div className={styles.fieldInput}>
-                        <Space.Compact style={{ width: '100%' }}>
-                          <Input
-                            value={localPath}
-                            onChange={(e) => setLocalPath(e.target.value)}
-                            placeholder={t('skills.addLocal.pathPlaceholder')}
-                          />
-                          <Button onClick={handleBrowse}>{t('common.browse')}</Button>
-                        </Space.Compact>
-                        <div className={styles.fieldHint}>{t('skills.addLocal.pathHint')}</div>
-                      </div>
-                    </div>
-                  </div>
-                ),
-              },
-              {
-                key: 'git',
-                label: (
-                  <span>
-                    <GithubOutlined /> {t('skills.gitTab')}
-                  </span>
-                ),
-                children: (
-                  <div className={styles.tabContent}>
-                    <div className={styles.field}>
-                      <label>{t('skills.addGit.urlLabel')}</label>
-                      <div className={styles.fieldInput}>
-                        <div className={styles.urlRow}>
-                          <Input
-                            value={gitUrl}
-                            onChange={(e) => setGitUrl(e.target.value)}
-                            placeholder={t('skills.addGit.urlPlaceholder')}
-                          />
-                          {repos.length > 0 && (
-                            <a
-                              className={styles.repoToggle}
-                              onClick={() => setRepoExpanded(!repoExpanded)}
-                            >
-                              {t('skills.addGit.repoLabel')}
-                              {repoExpanded ? ' ▴' : ' ▾'}
-                            </a>
-                          )}
-                        </div>
-                        {repoExpanded && repos.length > 0 && (
-                          <div className={styles.repoTagsList}>
-                            {repos.map((repo) => {
-                              const key = `${repo.owner}/${repo.name}`;
-                              return (
-                                <Tag
-                                  key={key}
-                                  closable
-                                  className={styles.repoTag}
-                                  onClick={() => {
-                                    handleRepoSelect(key);
-                                    setRepoExpanded(false);
-                                  }}
-                                  onClose={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    Modal.confirm({
-                                      title: t('skills.addGit.removeRepoTitle'),
-                                      content: t('skills.addGit.removeRepoConfirm', { repo: key }),
-                                      okText: t('common.confirm'),
-                                      cancelText: t('common.cancel'),
-                                      onOk: () => handleRemoveRepo(repo.owner, repo.name),
-                                    });
-                                  }}
-                                >
-                                  {key}
-                                </Tag>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <div className={styles.field}>
-                      <label>{t('skills.addGit.branchLabel')}</label>
-                      <div className={styles.fieldInput}>
-                        <ImeSafeAutoComplete
-                          value={gitBranch}
-                          onChange={setGitBranch}
-                          options={branchOptions}
-                          placeholder={t('skills.addGit.branchPlaceholder')}
-                          style={{ width: '100%' }}
-                        />
-                      </div>
-                    </div>
-                    <div className={styles.gitHints}>
-                      <ul>
-                        <li>{t('skills.addGit.hintAutoSave')}</li>
-                        <li>{t('skills.addGit.hintMultiSkill')}</li>
-                        <li>{t('skills.addGit.hintBranch')}</li>
-                      </ul>
-                    </div>
-                  </div>
-                ),
-              },
+          <SegmentedTabs<'local' | 'git'>
+            role="tablist"
+            ariaLabel={t('skills.addSkill')}
+            value={activeTab}
+            options={[
+              { value: 'local', label: t('skills.localTab'), icon: <FolderOutlined /> },
+              { value: 'git', label: t('skills.gitTab'), icon: <GithubOutlined /> },
             ]}
+            onChange={setActiveTab}
           />
+
+          {activeTab === 'local' ? (
+            <div className={styles.tabContent}>
+              <div className={styles.field}>
+                <label>{t('skills.addLocal.pathLabel')}</label>
+                <div className={styles.fieldInput}>
+                  <Space.Compact style={{ width: '100%' }}>
+                    <Input
+                      value={localPath}
+                      onChange={(e) => setLocalPath(e.target.value)}
+                      placeholder={t('skills.addLocal.pathPlaceholder')}
+                    />
+                    <Button onClick={handleBrowse}>{t('common.browse')}</Button>
+                  </Space.Compact>
+                  <div className={styles.fieldHint}>{t('skills.addLocal.pathHint')}</div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className={styles.tabContent}>
+              <div className={styles.field}>
+                <label>{t('skills.addGit.urlLabel')}</label>
+                <div className={styles.fieldInput}>
+                  <div className={styles.urlRow}>
+                    <Input
+                      value={gitUrl}
+                      onChange={(e) => setGitUrl(e.target.value)}
+                      placeholder={t('skills.addGit.urlPlaceholder')}
+                    />
+                    {repos.length > 0 && (
+                      <a
+                        className={styles.repoToggle}
+                        onClick={() => setRepoExpanded(!repoExpanded)}
+                      >
+                        {t('skills.addGit.repoLabel')}
+                        {repoExpanded ? ' ▴' : ' ▾'}
+                      </a>
+                    )}
+                  </div>
+                  {repoExpanded && repos.length > 0 && (
+                    <div className={styles.repoTagsList}>
+                      {repos.map((repo) => {
+                        const key = `${repo.owner}/${repo.name}`;
+                        return (
+                          <Tag
+                            key={key}
+                            closable
+                            className={styles.repoTag}
+                            onClick={() => {
+                              handleRepoSelect(key);
+                              setRepoExpanded(false);
+                            }}
+                            onClose={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              Modal.confirm({
+                                title: t('skills.addGit.removeRepoTitle'),
+                                content: t('skills.addGit.removeRepoConfirm', { repo: key }),
+                                okText: t('common.confirm'),
+                                cancelText: t('common.cancel'),
+                                onOk: () => handleRemoveRepo(repo.owner, repo.name),
+                              });
+                            }}
+                          >
+                            {key}
+                          </Tag>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className={styles.field}>
+                <label>{t('skills.addGit.branchLabel')}</label>
+                <div className={styles.fieldInput}>
+                  <ImeSafeAutoComplete
+                    value={gitBranch}
+                    onChange={setGitBranch}
+                    options={branchOptions}
+                    placeholder={t('skills.addGit.branchPlaceholder')}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+              </div>
+              <div className={styles.gitHints}>
+                <ul>
+                  <li>{t('skills.addGit.hintAutoSave')}</li>
+                  <li>{t('skills.addGit.hintMultiSkill')}</li>
+                  <li>{t('skills.addGit.hintBranch')}</li>
+                </ul>
+              </div>
+            </div>
+          )}
 
           <div className={styles.toolsSection}>
             <div className={styles.toolsLabel}>{t('skills.installToTools')}</div>

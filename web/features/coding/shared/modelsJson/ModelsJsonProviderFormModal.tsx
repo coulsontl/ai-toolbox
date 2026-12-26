@@ -6,8 +6,8 @@ import type { WorkbuddyFamilyProviderView } from '@/types/workbuddyFamily';
 
 const { Text } = Typography;
 
-const LABEL_COL = { span: 6 };
-const WRAPPER_COL = { span: 18 };
+const LABEL_COL = { flex: '108px' };
+const WRAPPER_COL = { flex: 'auto' };
 
 export interface ModelsJsonProviderFormValues {
   /** Shown as the channel's title; written onto the first model entry. */

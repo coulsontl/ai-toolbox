@@ -1,7 +1,8 @@
 import React from 'react';
-import { App, Input, InputNumber, Modal, Select, Tabs, Tooltip } from 'antd';
+import { App, Input, InputNumber, Modal, Select, Tooltip } from 'antd';
 import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   updateCustomChannel,
   type CustomBodyOverride,
@@ -574,22 +575,26 @@ const CustomChannelOverrideModal: React.FC<CustomChannelOverrideModalProps> = ({
       rootClassName={styles.modalRoot}
     >
       <div className={styles.content}>
-        <Tabs
-          activeKey={tab}
-          onChange={(key) => setTab(key as OverrideTab)}
-          items={[
+        <SegmentedTabs<OverrideTab>
+          role="tablist"
+          ariaLabel={t('plugins.accounts.custom.overridesModal.title', {
+            name: channel?.name ?? '',
+          })}
+          value={tab}
+          options={[
             {
-              key: 'headers',
+              value: 'headers',
               label: t('plugins.accounts.custom.overridesModal.tabHeaders'),
-              children: renderHeaderTab(),
             },
             {
-              key: 'body',
+              value: 'body',
               label: t('plugins.accounts.custom.overridesModal.tabBody'),
-              children: renderBodyTab(),
             },
           ]}
+          onChange={setTab}
         />
+
+        {tab === 'headers' ? renderHeaderTab() : renderBodyTab()}
 
         {formError ? <div className={styles.formError}>{formError}</div> : null}
 

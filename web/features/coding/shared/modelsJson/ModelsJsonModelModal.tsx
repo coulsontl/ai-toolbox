@@ -13,6 +13,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import ImeSafeAutoComplete from '@/components/common/ImeSafeAutoComplete';
 import ModelPresetSearchPanel from '@/components/common/ModelPresetSearchPanel';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   PRESET_MODELS,
   getPresetModelsVersion,
@@ -34,15 +35,16 @@ import {
   MODEL_FORM_CHIP_ROW_STYLE,
   MODEL_FORM_EXTRA_STYLE,
   MODEL_FORM_GROUP_LABEL_STYLE,
-  MODEL_FORM_LAYOUT,
   MODEL_FORM_TRIPLE_STYLE,
 } from '@/features/coding/shared/modelFormLayout';
-import modelFormStyles from '../modelFormLayout.module.less';
 import {
   CONTEXT_LIMIT_PRESETS,
   OUTPUT_LIMIT_PRESETS,
 } from '@/features/coding/shared/modelLimitPresets';
 const { Text } = Typography;
+
+const MODEL_FORM_LABEL_COL = { flex: '120px' };
+const MODEL_FORM_WRAPPER_COL = { flex: 'auto' };
 
 interface Props {
   open: boolean;
@@ -188,13 +190,14 @@ const ModelsJsonModelModal: React.FC<Props> = ({
       // The cancel button must stay clickable while saving: antd's `loading`
       // on okButtonProps also locks cancel, so the spinner lives in the body.
       okButtonProps={{ disabled: saving }}
-      width={720}
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <Form
         form={form}
-        layout={MODEL_FORM_LAYOUT}
-        classNames={{ label: modelFormStyles.label }}
+        layout="horizontal"
+        labelCol={MODEL_FORM_LABEL_COL}
+        wrapperCol={MODEL_FORM_WRAPPER_COL}
         styles={{ extra: MODEL_FORM_EXTRA_STYLE }}
       >
         {/*
@@ -423,11 +426,14 @@ const ModelsJsonModelModal: React.FC<Props> = ({
                   placeholder={t('workbuddy.model.defaultEffortPlaceholder')}
                 />
               </Form.Item>
+              {/* Own row rather than beside the default-effort select: the
+                  label and checkbox caption otherwise compete with that select
+                  in the same half-width column. */}
               <Form.Item
                 name="canDisableThinking"
                 valuePropName="checked"
                 label={t('workbuddy.model.canDisableThinking')}
-                style={{ marginBottom: 0 }}
+                style={{ gridColumn: '1 / -1', marginBottom: 0 }}
               >
                 <Checkbox styles={MODEL_FORM_CHECKBOX_STYLES}>
                   {t('workbuddy.model.canDisableThinkingHint')}

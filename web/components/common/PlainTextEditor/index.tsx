@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import MonacoEditor from 'react-monaco-editor';
 import type { editor } from 'monaco-editor';
-// Register the bare `javascript` Monarch tokenizer so `language="javascript"`
-// gets syntax highlighting. `basic-languages` only registers the language and
-// lazily loads its tokenizer (a few KB, runs on the main thread, no worker).
-// Never import `monaco-editor` itself here: the `editor.main` entry pulls in
+// Register the Monarch tokenizers used by text previews and script editing.
+// `basic-languages/*.contribution` registers the language and lazily loads its
+// tokenizer (a few KB, runs on the main thread, no worker). Never import
+// `monaco-editor` itself here: the `editor.main` entry pulls in
 // css/html/typescript and the ~8.7 MB `ts.worker` bundle.
 import 'monaco-editor/esm/vs/basic-languages/javascript/javascript.contribution';
+import 'monaco-editor/esm/vs/basic-languages/markdown/markdown.contribution';
+import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution';
+import MarkdownPreview from '@/components/common/MarkdownPreview';
 import { useThemeStore } from '@/stores/themeStore';
 
 export interface PlainTextEditorProps {
@@ -166,6 +169,25 @@ const PlainTextEditor: React.FC<PlainTextEditorProps> = ({
     borderRadius: 6,
     overflow: 'hidden',
   };
+
+  // Markdown previews are read-only reference content: render the formatted
+  // document instead of raw Markdown source.
+  if (readOnly && language === 'markdown') {
+    return (
+      <div className={className} style={wrapperStyle}>
+        <div
+          style={{
+            ...containerStyle,
+            height: '100%',
+            overflowY: 'auto',
+            padding: '8px 12px',
+          }}
+        >
+          <MarkdownPreview content={value} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={className} style={wrapperStyle}>

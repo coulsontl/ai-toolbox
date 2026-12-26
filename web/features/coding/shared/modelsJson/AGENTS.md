@@ -13,7 +13,7 @@
 
 - **为什么共享而不是各写一份**：两个产品是同一引擎的两张皮，`models.json` 契约完全相同（见 `tauri/src/coding/workbuddy_family/AGENTS.md`）。分叉实现会让「改一个不知道另一个也在用」。
 - **列表布局用 `OpenCodeStyleCard`，卡片布局用 `ProviderCompactCard`**：扁平模型列表、多渠道路由、没有单一 active provider → 无主操作、无「设为默认」（选型依据见根 `AGENTS.md` Hard Rule 14 与 SOP §4.2.1）。**两种布局是密度差异，不是能力差异**——格子只陈述「端点 + 模型数」，模型管理进侧栏（`ProviderModelSection appearance="detail"`，常开），列表卡片照旧折叠。把列表卡片塞进网格格是错误形态：它的工具栏有五个文字按钮，350px 的格放不下，「模型列表」会竖排成单字一行、添加模型被挤出头部（2026-10-31 用户报障）。
-- **模型弹窗用 `layout={MODEL_FORM_LAYOUT}`（纵排，标签在字段上方）**：常量在 `shared/modelFormLayout.ts`，与共享 `ModelFormModal` 及 codex / grok / kimi / zcode / openclaw 的自建弹窗同一形态。**不要再传 `labelCol` / `wrapperCol`**——列配置会压过 `layout`，得到「标签在上但仍被缩进」的混合形态，守卫会报错。`okButtonProps={{ disabled: saving }}` 而非 `loading`，因为 antd 的 `loading` 会把「取消」一起锁死（SOP §4.0.2 A）。
+- **模型弹窗用 `layout="horizontal"`（左侧标签、右侧字段，单列排布）**：宽度使用通用 `STANDARD_FORM_MODAL_WIDTH`（`min(920px, 92vw)`），`labelCol={{ flex: '120px' }}` / `wrapperCol={{ flex: 'auto' }}`。用户 2026-12-26 明确指定「左侧标题右侧内容，不要内容分成 2 栏」；守卫 `verify-form-modal-layout.mjs` 将本文件列为模型家族纵排规则的显式例外，其余模型弹窗继续使用 `MODEL_FORM_LAYOUT`。`okButtonProps={{ disabled: saving }}` 而非 `loading`，因为 antd 的 `loading` 会把「取消」一起锁死（SOP §4.0.2 A）。
 - **预设展开区要限高**（`maxHeight` + `overflowY: auto`）：目录有 100+ 条，不限高时它会占满整个弹窗，其余字段全被挤到滚动条以下——弹窗看起来像预设浏览器挂了个表单。
 - **数值字段三合一、布尔字段合成一行**：`maxInputTokens` / `maxOutputTokens` / `temperature` 用 `MODEL_FORM_TRIPLE_STYLE` 并排；五个能力开关用一个标题 + 一行 `Checkbox`（`MODEL_FORM_CHIP_ROW_STYLE`，每个 `Form.Item` 用 `noStyle`）。纵排时每个开关占「标签行 + 控件行」两行，五个开关吃掉十行——布尔是最密的字段，一个 bit 不该占两行。回归断言：`the capability switches share one inline row`（按 `getBoundingClientRect().top` 的行数判断，折行回竖排会红）。
 - **字号三层，全部来自共享常量，不要逐字段写 `fontSize`**：标题 14px（antd 默认）+ `classNames={{ label: modelFormStyles.label }}` 补颜色与冒号；勾选框文字 13px（`<Checkbox styles={MODEL_FORM_CHECKBOX_STYLES}>`）；`extra` 说明 12px（`<Form styles={{ extra: MODEL_FORM_EXTRA_STYLE }}>`，一处生效全局）。**必须走 antd 语义 `styles`（内联）而不是 CSS 类**：antd 自己给 `-extra` 与 `.ant-checkbox-wrapper` 写了 `font-size`，同权重类规则谁赢取决于样式表产出顺序。2026-11-01 用户两次指出（「标题和下面的内容字体都是一样大」→「下面内容的这些字体比标题小一点」）。
@@ -60,6 +60,6 @@ sequenceDiagram
 ## 最小验证
 
 - `pnpm run test:provider-card-layout`（本目录的映射层必须是 `providerCardVariants` 的薄映射层）
-- `pnpm run test:form-modal-layout`（守护受管弹窗的布局一致性：供应商弹窗横向、模型弹窗纵排 `MODEL_FORM_LAYOUT`；`ModelsJsonProviderFormModal` 靠 `ProviderFormModal` 后缀被扫描并要求引用 `STANDARD_FORM_MODAL_WIDTH`，`ModelsJsonModelModal` 靠 `ModelModal.tsx` 后缀被扫描并按 model 家族校验纵排）
+- `pnpm run test:form-modal-layout`（守护受管弹窗的布局一致性：供应商弹窗横向、其余模型弹窗纵排 `MODEL_FORM_LAYOUT`；`ModelsJsonProviderFormModal` 靠 `ProviderFormModal` 后缀被扫描并要求引用 `STANDARD_FORM_MODAL_WIDTH`，`ModelsJsonModelModal` 靠 `ModelModal.tsx` 后缀被扫描，按显式例外校验横向左标签右内容布局）
 - `pnpm run test:web` / `pnpm test`：覆盖 `modelModalPreviousId.test.mjs`、`modelsJsonPresetFields.test.mjs` 等 Node 回归；原真浏览器夹具 `test:workbuddy-page` / `test:codebuddy-page` 已随 `6d41c854` 移除，以下场景改为真实应用手工验收：「添加供应商」打开的是供应商表单且不含任何 `.ant-switch`、**模型弹窗有「选择预设模型」且展开后有条目**、**卡片视图渲染的是紧凑格、格子里没有「模型列表」、模型管理在侧栏里**（切到卡片视图 → 检查 `[data-provider-grid-cell]` → 点开格子 → 断言 `[data-provider-detail-panel]` 含模型列表）。真实应用启动时会经 `load_cached_preset_models` / `fetch_remote_preset_models` 填充预设目录，手工验收时若预设列表为空，先确认预设缓存已加载。
 - 手工：在 WorkBuddy 加一条模型 → 在 CodeBuddy 打开另一个配置根，确认两边的布局偏好互不影响；切换列表/卡片视图后重启仍保持。

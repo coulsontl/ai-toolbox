@@ -1,9 +1,10 @@
 import React from 'react';
-import { Modal, List, Empty, Spin, message, Button, Popconfirm, Tabs, Tag, Typography } from 'antd';
+import { Modal, List, Empty, Spin, message, Button, Popconfirm, Tag, Typography } from 'antd';
 import { FileZipOutlined, DeleteOutlined, LockOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { BackupFileInfo } from '@/services';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import { describeBackupFilename } from '../utils/backupFilename';
 import ScrollFadeHint from './ScrollFadeHint';
 
@@ -281,37 +282,44 @@ const RemoteBackupRestoreModal: React.FC<RemoteBackupRestoreModalProps> = ({
         ) : parsedBackups.length === 0 ? (
           <Empty description={t('settings.backupSettings.noBackupsFound')} />
         ) : showHostTabs ? (
-          <Tabs
-            activeKey={activeTabKey}
-            onChange={(key) => setActiveTabKey(key as 'current' | 'other' | 'all')}
-            items={[
-              {
-                key: 'current',
-                label: t('settings.backupSettings.currentHostBackups'),
-                children: renderList(
-                  currentHostBackups,
-                  t('settings.backupSettings.currentHostEmpty', {
-                    hostLabel: normalizedCurrentHostLabel,
-                  }),
-                ),
-              },
-              {
-                key: 'other',
-                label: t('settings.backupSettings.otherHostBackups'),
-                children: (
-                  <>
-                    <Text type="warning" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-                      {t('settings.backupSettings.otherHostRestoreHint')}
-                    </Text>
-                    {renderList(
-                      otherHostBackups,
-                      t('settings.backupSettings.otherHostEmpty'),
-                    )}
-                  </>
-                ),
-              },
-            ]}
-          />
+          <>
+            <div style={{ marginBottom: 12 }}>
+              <SegmentedTabs<'current' | 'other'>
+                role="tablist"
+                ariaLabel={t('settings.backupSettings.selectBackupFile')}
+                value={activeTabKey === 'other' ? 'other' : 'current'}
+                options={[
+                  {
+                    value: 'current',
+                    label: t('settings.backupSettings.currentHostBackups'),
+                  },
+                  {
+                    value: 'other',
+                    label: t('settings.backupSettings.otherHostBackups'),
+                  },
+                ]}
+                onChange={(key) => setActiveTabKey(key)}
+              />
+            </div>
+            {activeTabKey === 'other' ? (
+              <>
+                <Text type="warning" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+                  {t('settings.backupSettings.otherHostRestoreHint')}
+                </Text>
+                {renderList(
+                  otherHostBackups,
+                  t('settings.backupSettings.otherHostEmpty'),
+                )}
+              </>
+            ) : (
+              renderList(
+                currentHostBackups,
+                t('settings.backupSettings.currentHostEmpty', {
+                  hostLabel: normalizedCurrentHostLabel,
+                }),
+              )
+            )}
+          </>
         ) : (
           renderList(parsedBackups, t('settings.backupSettings.noBackupsFound'))
         )}

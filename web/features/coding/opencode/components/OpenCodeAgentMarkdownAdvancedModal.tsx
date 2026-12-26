@@ -2,6 +2,8 @@ import React from 'react';
 import { Button, Modal } from 'antd';
 import type { editor } from 'monaco-editor';
 import MonacoEditor from 'react-monaco-editor';
+import 'monaco-editor/esm/vs/basic-languages/markdown/markdown.contribution';
+import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import {
