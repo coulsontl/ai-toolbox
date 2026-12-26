@@ -92,8 +92,8 @@ AI Toolbox 是面向长期使用的桌面端配置工作台。界面应当安静
 - 运行时主题常量有两个共同事实源：`web/App.css` 中的亮/暗两套语义 CSS 变量，以及 `web/styles/themeTokens.ts` 中的 Ant Design 主题常量（基础 token、亮/暗表面色、字体栈、圆角与控件高度，以及 `Button / Form / Input / InputNumber / Select / Switch / Card / Descriptions / Table / Tag / Modal / Drawer` 组件 token）；`web/app/providers.tsx` 消费 `themeTokens.ts` 生成全局 `ConfigProvider` 主题。
 - 亮色、暗色和 system theme 都由现有主题系统处理；新 UI 默认复用这些变量。
 - AI Toolbox 的唯一默认主题是「精致冷灰画布（`--color-bg-layout`）+ 纯白卡片（`--color-bg-container`）+ 细线边框」，亮色与暗色两套 token 定义在 `web/App.css` 与 `web/styles/themeTokens.ts`。
-- 弹窗与侧边栏抽屉的默认表面使用 `--color-bg-dialog`（亮色 `#ffffff`，暗色 `#2a2a30`）：Ant Design `Modal.contentBg` 与 `Drawer.colorBgElevated` 都映射到该 token。亮色下弹窗/抽屉是白底，内部的 section card、表头等继续使用 `--color-bg-elevated`（亮色 `#f9f9fb`）形成轻微层次；不要再用 `colorBgElevated` 作为 Modal/Drawer 的容器底色。需要与弹窗/抽屉容器同色的粘性头尾条使用 `--color-bg-dialog`，不要用 `--color-bg-container` 或 `--color-bg-elevated`。
-- 浮层选项列表同样使用 `--color-bg-dialog`：Ant Design `Select`（含 `AutoComplete`）、`Dropdown`、`Popover`、`DatePicker` 的 `colorBgElevated` 均映射到该 token，自绘下拉/菜单（如 `ManagementControls` 菜单、Image 参数下拉）也必须用 `var(--color-bg-dialog)` 作为面板底色，亮色下所有选项列表都是纯白背景。
+- 弹窗与侧边栏抽屉的默认表面使用 `--color-bg-dialog`（亮色 `#ffffff`，暗色 `#2a2a30`）：Ant Design `Modal.contentBg` 与 `Drawer.colorBgElevated` 都映射到该 token。亮色下弹窗/抽屉是白底，内部的 section card 使用 `--color-bg-container` 白底（亮色 `#ffffff`，暗色 `#232327`），靠 1px 边框区分区块；不要再用 `colorBgElevated` 作为 Modal/Drawer 的容器底色。需要与弹窗/抽屉容器同色的粘性头尾条使用 `--color-bg-dialog`，不要用 `--color-bg-container` 或 `--color-bg-elevated`。
+- 浮层选项列表同样使用 `--color-bg-dialog`：Ant Design `Select`（含 `AutoComplete`）、`Dropdown`、`Popover`、`DatePicker` 的 `colorBgElevated` 均映射到该 token，自绘下拉/菜单（如 `ManagementControls` 菜单）也必须用 `var(--color-bg-dialog)` 作为面板底色，亮色下所有选项列表都是纯白背景。
 - 组件颜色、边框、阴影和表面都必须继续通过 `web/App.css` 的语义 CSS 变量与 Ant Design token 表达，不要在业务组件里硬编码单一亮色或暗色。
 - 极淡静止阴影统一使用 `--shadow-surface`（亮色 `0 1px 2px rgba(15, 23, 42, 0.04)`，暗色 `none`），页面区块、卡片与侧边栏共用这一 token；`--shadow-card` / `--shadow-card-sm` / `--shadow-container` 是它的兼容别名。
 - 按钮、输入框、下拉与筛选触发器等控件的静止边框统一使用 `--color-border-control`（亮色 `#e3e3e8`，暗色 `#333339`），输入框默认边框不要再用更深的 `--color-border-secondary`。
@@ -186,13 +186,13 @@ antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-
 - 只读配置预览弹窗统一引用 `web/components/common/configPreviewLayout.ts` 的宽度与高度常量，并在 `<Modal>` 上开启 `centered`，不要各自写 `calc(75vh - …)` 之类的局部尺寸。
 - 提示词与通用配置等编辑器类弹窗统一开启 `centered`，宽度引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`，编辑器高度引用同一文件的 `PROMPT_EDITOR_MODAL_HEIGHT` / `PROMPT_EDITOR_MODAL_MULTI_TARGET_HEIGHT` / `COMMON_CONFIG_EDITOR_HEIGHT` / `COMMON_CONFIG_FORM_EDITOR_HEIGHT`，并给编辑器传 `resizable={false}` 让 CSS 视口高度生效；不要在弹窗里写死 320 / 400px 固定像素高度。
 
-弹窗内普通分区使用 section card（亮色下弹窗/抽屉容器为 `--color-bg-dialog` 纯白，section card 的 `--color-bg-elevated` 淡灰底色让分区与容器区分开）：
+弹窗内普通分区使用 section card（使用 `--color-bg-container` 白底：亮色 `#ffffff`、暗色 `#232327`，靠 1px 边框区分区块；粘性头尾条仍使用 `--color-bg-dialog`）：
 
 ```less
 .sectionCard {
   border: 1px solid var(--color-border);
   border-radius: 16px;
-  background: var(--color-bg-elevated);
+  background: var(--color-bg-container);
   padding: 18px;
   box-shadow: none;
 }

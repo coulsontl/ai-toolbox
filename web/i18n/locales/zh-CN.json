@@ -13,7 +13,7 @@
     "antigravity": "Antigravity CLI",
     "miniBrowser": "浏览器",
     "gateway": "网关",
-    "image": "Image",
+    "image": "生图",
     "ssh": "SSH",
     "wsl": "WSL",
     "pi": "Pi",
@@ -1097,8 +1097,8 @@
     }
   },
   "image": {
-    "title": "Image",
-    "navLabel": "Image",
+    "title": "图片生成",
+    "navLabel": "生图",
     "tooltip": "打开图片生成工作台",
     "pageHint": "内置图片工作台，支持多渠道图片生成与改图。",
     "views": {
@@ -1139,7 +1139,7 @@
     },
     "sizePicker": {
       "title": "设置图像尺寸",
-      "current": "当前尺寸",
+      "current": "当前尺寸：{{size}}",
       "preview": "将使用",
       "invalid": "尺寸无效",
       "tier": "基准分辨率",

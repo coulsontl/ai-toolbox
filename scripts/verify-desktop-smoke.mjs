@@ -1019,7 +1019,7 @@ async function main() {
         ['MCP', /MCP/i],
         ['Gateway/网关', /Gateway|网关/i],
         ['Plugins/插件', /Plugins|插件/i],
-        ['Image', /Image/i],
+        ['Image/生图', /Image|生图/i],
       ]) {
         assert(
           hasItem(pattern),

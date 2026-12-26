@@ -1,11 +1,3 @@
-@import '../styles/buttonSystem.less';
-
-.modal {
-  :global(.ant-modal-body) {
-    padding: 18px 22px 20px;
-  }
-}
-
 .content {
   display: flex;
   flex-direction: column;
@@ -15,8 +7,8 @@
 .sectionCard {
   border: 1px solid var(--color-border);
   border-radius: 16px;
-  background: var(--color-bg-elevated);
-  padding: 16px;
+  background: var(--color-bg-container);
+  padding: 18px;
 }
 
 .sectionHeader {
@@ -24,20 +16,27 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
+}
+
+.sectionTitleGroup {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .sectionTitle {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 16px;
+  color: var(--color-text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
 }
 
 .sectionHint {
   color: var(--color-text-secondary);
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .formGrid {
@@ -58,78 +57,30 @@
   font-size: 13px;
 }
 
-.providerTrigger {
-  .controlTrigger();
-  width: 220px;
-  text-align: left;
-}
-
-.providerTriggerValue {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.providerTriggerIcon {
-  flex: 0 0 auto;
-  color: var(--color-text-secondary);
-}
-
-.providerDropdownOverlay {
-  :global(.ant-dropdown-menu) {
-    padding: 6px;
-    border: 1px solid var(--color-border);
-    border-radius: 12px;
-    background: var(--color-bg-dialog);
-    box-shadow: 0 10px 30px color-mix(in srgb, var(--color-shadow) 24%, transparent);
-  }
-
-  :global(.ant-dropdown-menu-item) {
-    min-height: 30px;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    color: var(--color-text-primary);
-  }
-}
-
-.primaryActionButton:global(.ant-btn) {
-  .buttonBase();
-  .buttonPrimarySurface();
-}
-
-.secondaryActionButton:global(.ant-btn) {
-  .buttonBase();
-  .buttonSecondarySurface();
-}
-
-.secondaryActionButtonCompact:global(.ant-btn) {
-  .buttonBase();
-  .buttonSecondarySurface();
-  .buttonCompact();
-}
-
-.dangerActionButtonCompact:global(.ant-btn) {
-  .buttonBase();
-  .buttonDangerSurface();
-  .buttonCompact();
+.timeoutInput {
+  width: 120px;
 }
 
 .modelList {
   display: flex;
   flex-direction: column;
-  gap: 12px;
 }
 
-.modelCard {
-  border: 1px solid var(--color-border);
-  border-radius: 14px;
-  background: var(--color-bg-container);
-  padding: 14px;
+.modelItem {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--color-border);
+
+  &:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  &:last-child {
+    padding-bottom: 0;
+  }
 }
 
 .modelGrid {
@@ -150,7 +101,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;
-  min-height: 30px;
+  min-height: 28px;
   width: fit-content;
 }
 
@@ -180,10 +131,6 @@
   .fieldRow {
     grid-template-columns: 1fr;
     align-items: start;
-  }
-
-  .providerTrigger {
-    width: 100%;
   }
 
   .modelGrid {

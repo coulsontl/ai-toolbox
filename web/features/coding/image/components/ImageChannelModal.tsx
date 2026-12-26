@@ -1,20 +1,18 @@
 import React from 'react';
-import { App, Button, Dropdown, Input, InputNumber, Modal, Switch, Typography } from 'antd';
-import type { MenuProps } from 'antd';
-import { Plus, Trash2, ChevronDown } from 'lucide-react';
+import { App, Input, InputNumber, Modal, Select, Switch } from 'antd';
+import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppButton } from '@/components/common/AppButton';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import type {
   ImageChannelModel,
   ImageProviderKind,
-  UpsertImageChannelInput,
 } from '../services/imageApi';
 import {
   getImageProviderProfile,
   IMAGE_PROVIDER_KIND_OPTIONS,
 } from '../utils/providerProfile';
 import styles from './ImageChannelModal.module.less';
-
-const { Text } = Typography;
 
 interface ChannelDraft {
   id?: string | null;
@@ -46,15 +44,6 @@ const createEmptyModel = (): ImageChannelModel => ({
   enabled: true,
 });
 
-const buildDropdownItems = (
-  options: Array<{ value: string; label: string }>
-): MenuProps['items'] => options.map((option) => ({ key: option.value, label: option.label }));
-
-const findOptionLabel = (
-  options: Array<{ value: string; label: string }>,
-  value: string
-): string => options.find((option) => option.value === value)?.label ?? value;
-
 const toErrorMessage = (error: unknown, fallbackMessage: string): string => {
   if (error instanceof Error && error.message) {
     return error.message;
@@ -81,13 +70,6 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
   const { t } = useTranslation();
   const { message } = App.useApp();
 
-  const renderProviderTrigger = (label: string) => (
-    <button type="button" className={styles.providerTrigger}>
-      <span className={styles.providerTriggerValue}>{label}</span>
-      <ChevronDown size={14} className={styles.providerTriggerIcon} />
-    </button>
-  );
-
   const updateModel = React.useCallback(
     (modelIndex: number, updater: (currentModel: ImageChannelModel) => ImageChannelModel) => {
       if (!draft) return;
@@ -111,21 +93,20 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
           message.error(toErrorMessage(error, t('common.error')));
         });
       }}
-      okButtonProps={{ className: styles.primaryActionButton }}
-      cancelButtonProps={{ className: styles.secondaryActionButton }}
       okText={t('common.save')}
       cancelText={t('common.cancel')}
       confirmLoading={saving}
       title={draft.id ? t('image.more.editChannel') : t('image.more.addChannel')}
-      className={styles.modal}
-      width={980}
+      width={STANDARD_FORM_MODAL_WIDTH}
       destroyOnHidden
     >
       <div className={styles.content}>
         <section className={styles.sectionCard}>
-          <div className={styles.sectionTitle}>
-            <Text strong>{t('image.more.connectionTitle')}</Text>
-            <span className={styles.sectionHint}>{t('image.more.connectionHint')}</span>
+          <div className={styles.sectionHeader}>
+            <div className={styles.sectionTitleGroup}>
+              <div className={styles.sectionTitle}>{t('image.more.connectionTitle')}</div>
+              <span className={styles.sectionHint}>{t('image.more.connectionHint')}</span>
+            </div>
           </div>
 
           <div className={styles.formGrid}>
@@ -139,24 +120,16 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
 
             <div className={styles.fieldRow}>
               <div className={styles.fieldLabel}>{t('image.more.fields.provider')}</div>
-              <Dropdown
-                trigger={['click']}
-                classNames={{ root: styles.providerDropdownOverlay }}
-                menu={{
-                  items: buildDropdownItems(IMAGE_PROVIDER_KIND_OPTIONS),
-                  selectable: true,
-                  selectedKeys: [draft.provider_kind],
-                  onClick: ({ key }) =>
-                    onChange({
-                      ...draft,
-                      provider_kind: key as UpsertImageChannelInput['provider_kind'],
-                    }),
-                }}
-              >
-                {renderProviderTrigger(
-                  findOptionLabel(IMAGE_PROVIDER_KIND_OPTIONS, draft.provider_kind)
-                )}
-              </Dropdown>
+              <Select<ImageProviderKind>
+                value={draft.provider_kind}
+                options={IMAGE_PROVIDER_KIND_OPTIONS}
+                onChange={(providerKind) =>
+                  onChange({
+                    ...draft,
+                    provider_kind: providerKind,
+                  })
+                }
+              />
             </div>
 
             <div className={styles.fieldRow}>
@@ -189,6 +162,7 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
             <div className={styles.fieldRow}>
               <div className={styles.fieldLabel}>{t('image.more.fields.timeoutSeconds')}</div>
               <InputNumber
+                className={styles.timeoutInput}
                 min={1}
                 max={1800}
                 controls={false}
@@ -228,23 +202,23 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
 
         <section className={styles.sectionCard}>
           <div className={styles.sectionHeader}>
-            <div className={styles.sectionTitle}>
-              <Text strong>{t('image.more.fields.models')}</Text>
+            <div className={styles.sectionTitleGroup}>
+              <div className={styles.sectionTitle}>{t('image.more.fields.models')}</div>
               <span className={styles.sectionHint}>{t('image.more.modelsHint')}</span>
             </div>
-            <Button
-              size="small"
-              className={styles.secondaryActionButtonCompact}
-              icon={<Plus size={12} />}
+            <AppButton
+              variant="default"
+              size="sm"
+              icon={<Plus size={14} />}
               onClick={() => onChange({ ...draft, models: [...draft.models, createEmptyModel()] })}
             >
               {t('image.more.actions.addModel')}
-            </Button>
+            </AppButton>
           </div>
 
           <div className={styles.modelList}>
             {draft.models.map((model, index) => (
-              <div key={`${draft.id ?? 'draft'}-model-${index}`} className={styles.modelCard}>
+              <div key={`${draft.id ?? 'draft'}-model-${index}`} className={styles.modelItem}>
                 <div className={styles.modelGrid}>
                   <div className={styles.modelField}>
                     <span className={styles.modelFieldLabel}>{t('image.more.fields.modelId')}</span>
@@ -322,11 +296,10 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
                 </div>
 
                 <div className={styles.modelActions}>
-                  <Button
-                    size="small"
-                    className={styles.dangerActionButtonCompact}
-                    danger
-                    icon={<Trash2 size={12} />}
+                  <AppButton
+                    variant="danger"
+                    size="sm"
+                    icon={<Trash2 size={14} />}
                     onClick={() =>
                       onChange({
                         ...draft,
@@ -335,7 +308,7 @@ const ImageChannelModal: React.FC<ImageChannelModalProps> = ({
                     }
                   >
                     {t('common.delete')}
-                  </Button>
+                  </AppButton>
                 </div>
               </div>
             ))}

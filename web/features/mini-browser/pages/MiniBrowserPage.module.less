@@ -57,6 +57,7 @@
   justify-content: center;
   border: 1px solid color-mix(in srgb, var(--ant-color-primary) 18%, var(--color-border));
   border-radius: 8px;
+  background: var(--color-bg-container);
   color: var(--ant-color-primary);
 }
 
@@ -159,6 +160,11 @@
   border: 1px solid var(--color-border-card);
   border-radius: 10px;
   background: var(--color-bg-container);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .tabStrip {
@@ -365,7 +371,12 @@
   padding: 10px 12px;
   border: 1px solid var(--color-border-card);
   border-radius: 8px;
-  background: var(--color-bg-elevated);
+  background: var(--color-bg-container);
+  box-shadow: var(--shadow-surface);
+
+  :global([data-theme='light']) & {
+    border-color: transparent;
+  }
 }
 
 .siteHeader {

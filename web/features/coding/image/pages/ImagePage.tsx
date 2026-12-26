@@ -21,27 +21,25 @@ import {
   App,
   Button,
   Checkbox,
-  Dropdown,
   Empty,
   Image,
   Input,
   InputNumber,
   Modal,
   Popconfirm,
+  Select,
   Space,
   Spin,
   Tag,
   Typography,
   Upload,
 } from 'antd';
-import type { MenuProps } from 'antd';
 import { ExclamationCircleOutlined } from '@ant-design/icons';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
   Copy,
-  ChevronDown,
   Download,
   FileJson,
   GripVertical,
@@ -58,7 +56,9 @@ import {
   Upload as UploadIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppButton, AppIconButton } from '@/components/common/AppButton';
 import JsonEditor from '@/components/common/JsonEditor';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import EnabledTag from '@/components/common/EnabledTag';
 import ProviderNameLink from '@/components/common/ProviderNameLink';
@@ -93,7 +93,7 @@ import {
 } from '../utils/workbenchSelection';
 import styles from './ImagePage.module.less';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 interface LocalReferenceImage {
   id: string;
@@ -209,15 +209,6 @@ const createEmptyChannelDraft = (): ChannelDraft => ({
   models: [],
 });
 
-const buildDropdownItems = (
-  options: Array<{ value: string; label: string }>
-): MenuProps['items'] => (
-  options.map((option) => ({
-    key: option.value,
-    label: option.label,
-  }))
-);
-
 const findOptionLabel = (
   options: Array<{ value: string; label: string }>,
   value: string
@@ -319,19 +310,19 @@ const SortableChannelCard: React.FC<SortableChannelCardProps> = ({
           </div>
 
           <div className={styles.channelListActions}>
-            <Button
-              size="small"
-              className={styles.toolActionIconButton}
+            <AppIconButton
+              size="sm"
               icon={<Pencil size={14} />}
+              title={t('common.edit')}
               onClick={(event) => {
                 event.stopPropagation();
                 onEdit(channel);
               }}
             />
-            <Button
-              size="small"
-              className={styles.toolActionIconButton}
+            <AppIconButton
+              size="sm"
               icon={<Copy size={14} />}
+              title={t('common.copy')}
               onClick={(event) => {
                 event.stopPropagation();
                 onCopy(channel);
@@ -341,11 +332,11 @@ const SortableChannelCard: React.FC<SortableChannelCardProps> = ({
               title={t('image.more.confirmDelete')}
               onConfirm={() => onDelete(channel.id)}
             >
-              <Button
-                size="small"
-                className={styles.dangerToolIconButton}
+              <AppIconButton
+                size="sm"
                 danger
                 icon={<Trash2 size={14} />}
+                title={t('common.delete')}
                 onClick={(event) => event.stopPropagation()}
               />
             </Popconfirm>
@@ -707,20 +698,6 @@ const ImagePage: React.FC = () => {
       return { raw: trimmedValue };
     }
   }, []);
-
-  const renderParamDropdownTrigger = React.useCallback(
-    (valueLabel: string, className: string, style?: React.CSSProperties) => (
-      <button
-        type="button"
-        className={`${styles.sizeTrigger} ${styles.paramSelectTrigger} ${className}`}
-        style={style}
-      >
-        <span className={styles.paramSelectValue}>{valueLabel}</span>
-        <ChevronDown size={14} className={styles.paramSelectIcon} />
-      </button>
-    ),
-    []
-  );
 
   const formatHistoryJobParams = React.useCallback((
     jobParamsJson: string,
@@ -1101,34 +1078,25 @@ const ImagePage: React.FC = () => {
                 <div className={styles.paramField}>
                   <span className={styles.paramLabel}>{t('image.fields.model')}</span>
                   {hasAvailableModels ? (
-                    <Dropdown
-                      trigger={['click']}
-                      classNames={{ root: styles.paramDropdownOverlay }}
-                      menu={{
-                        items: buildDropdownItems(
-                          availableModelOptions.map((item) => ({ value: item.id, label: item.label }))
-                        ),
-                        selectable: true,
-                        selectedKeys: formState.modelId ? [formState.modelId] : [],
-                        onClick: ({ key }) =>
-                          setFormState((currentFormState) => ({
-                            ...currentFormState,
-                            ...resolveWorkbenchSelection({
-                              mode: currentFormState.mode,
-                              modelId: key,
-                              channelId: '',
-                              modelOptions,
-                              preferFirstChannel: true,
-                            }),
-                          })),
-                      }}
-                    >
-                      {renderParamDropdownTrigger(
-                        selectedModelOption?.label || t('image.workbench.selectModel'),
-                        styles.paramControl,
-                        { width: modelTriggerWidth }
-                      )}
-                    </Dropdown>
+                    <Select
+                      className={styles.paramControl}
+                      style={{ width: modelTriggerWidth }}
+                      value={formState.modelId || undefined}
+                      placeholder={t('image.workbench.selectModel')}
+                      options={availableModelOptions.map((item) => ({ value: item.id, label: item.label }))}
+                      onChange={(modelId) =>
+                        setFormState((currentFormState) => ({
+                          ...currentFormState,
+                          ...resolveWorkbenchSelection({
+                            mode: currentFormState.mode,
+                            modelId,
+                            channelId: '',
+                            modelOptions,
+                            preferFirstChannel: true,
+                          }),
+                        }))
+                      }
+                    />
                   ) : (
                     <div className={styles.inlineEmptyText}>{t('image.workbench.noModelAvailable')}</div>
                   )}
@@ -1137,33 +1105,18 @@ const ImagePage: React.FC = () => {
                 <div className={styles.paramField}>
                   <span className={styles.paramLabel}>{t('image.fields.channel')}</span>
                   {hasAvailableChannels ? (
-                    availableChannelOptions.length > 1 ? (
-                      <Dropdown
-                        trigger={['click']}
-                        classNames={{ root: styles.paramDropdownOverlay }}
-                        menu={{
-                          items: buildDropdownItems(
-                            availableChannelOptions.map((item) => ({ value: item.id, label: item.name }))
-                          ),
-                          selectable: true,
-                          selectedKeys: formState.channelId ? [formState.channelId] : [],
-                          onClick: ({ key }) =>
-                            setFormState((currentFormState) => ({
-                              ...currentFormState,
-                              channelId: key,
-                            })),
-                        }}
-                      >
-                        {renderParamDropdownTrigger(
-                          selectedChannelOption?.name || t('image.workbench.selectChannel'),
-                          `${styles.paramControl} ${styles.paramControlWide}`
-                        )}
-                      </Dropdown>
-                    ) : (
-                      <button type="button" className={`${styles.sizeTrigger} ${styles.paramSizeButton}`} disabled>
-                        {availableChannelOptions[0]?.name || '-'}
-                      </button>
-                    )
+                    <Select
+                      className={`${styles.paramControl} ${styles.paramControlWide}`}
+                      value={formState.channelId || availableChannelOptions[0]?.id}
+                      options={availableChannelOptions.map((item) => ({ value: item.id, label: item.name }))}
+                      disabled={availableChannelOptions.length <= 1}
+                      onChange={(channelId) =>
+                        setFormState((currentFormState) => ({
+                          ...currentFormState,
+                          channelId,
+                        }))
+                      }
+                    />
                   ) : (
                     <div className={styles.inlineEmptyText}>{t('image.workbench.noChannelAvailable')}</div>
                   )}
@@ -1171,88 +1124,63 @@ const ImagePage: React.FC = () => {
 
                 <div className={styles.paramField}>
                   <span className={styles.paramLabel}>{t('image.fields.size')}</span>
-                  <button
-                    type="button"
-                    className={`${styles.sizeTrigger} ${styles.paramSizeButton}`}
+                  <Button
+                    className={styles.paramSizeButton}
                     onClick={() => setSizePickerOpen(true)}
                   >
                     {normalizeImageSize(formState.size) || 'auto'}
-                  </button>
+                  </Button>
                 </div>
 
                 {selectedParameterVisibility.quality && (
                   <div className={styles.paramField}>
                     <span className={styles.paramLabel}>{t('image.fields.quality')}</span>
-                    <Dropdown
-                      trigger={['click']}
-                      classNames={{ root: styles.paramDropdownOverlay }}
-                      menu={{
-                        items: buildDropdownItems(QUALITY_OPTIONS),
-                        selectable: true,
-                        selectedKeys: [formState.quality],
-                        onClick: ({ key }) =>
-                          setFormState((currentFormState) => ({
-                            ...currentFormState,
-                            quality: key,
-                          })),
-                      }}
-                    >
-                      {renderParamDropdownTrigger(
-                        findOptionLabel(QUALITY_OPTIONS, formState.quality),
-                        `${styles.paramControl} ${styles.paramControlWide}`
-                      )}
-                    </Dropdown>
+                    <Select
+                      className={`${styles.paramControl} ${styles.paramControlWide}`}
+                      value={formState.quality}
+                      options={QUALITY_OPTIONS}
+                      onChange={(quality) =>
+                        setFormState((currentFormState) => ({
+                          ...currentFormState,
+                          quality,
+                        }))
+                      }
+                    />
                   </div>
                 )}
 
                 {selectedParameterVisibility.outputFormat && (
                   <div className={styles.paramField}>
                     <span className={styles.paramLabel}>{t('image.fields.outputFormat')}</span>
-                    <Dropdown
-                      trigger={['click']}
-                      classNames={{ root: styles.paramDropdownOverlay }}
-                      menu={{
-                        items: buildDropdownItems(FORMAT_OPTIONS),
-                        selectable: true,
-                        selectedKeys: [formState.outputFormat],
-                        onClick: ({ key }) =>
-                          setFormState((currentFormState) => ({
-                            ...currentFormState,
-                            outputFormat: key,
-                            outputCompression: key === 'png' ? null : currentFormState.outputCompression,
-                          })),
-                      }}
-                    >
-                      {renderParamDropdownTrigger(
-                        findOptionLabel(FORMAT_OPTIONS, formState.outputFormat),
-                        `${styles.paramControl} ${styles.paramControlWide}`
-                      )}
-                    </Dropdown>
+                    <Select
+                      className={`${styles.paramControl} ${styles.paramControlWide}`}
+                      value={formState.outputFormat}
+                      options={FORMAT_OPTIONS}
+                      onChange={(outputFormat) =>
+                        setFormState((currentFormState) => ({
+                          ...currentFormState,
+                          outputFormat,
+                          outputCompression: outputFormat === 'png' ? null : currentFormState.outputCompression,
+                        }))
+                      }
+                    />
                   </div>
                 )}
 
                 {selectedParameterVisibility.moderation && (
                   <div className={styles.paramField}>
                     <span className={styles.paramLabel}>{t('image.fields.moderation')}</span>
-                    <Dropdown
-                      trigger={['click']}
-                      classNames={{ root: styles.paramDropdownOverlay }}
-                      menu={{
-                        items: buildDropdownItems(MODERATION_OPTIONS),
-                        selectable: true,
-                        selectedKeys: [formState.moderation],
-                        onClick: ({ key }) =>
-                          setFormState((currentFormState) => ({
-                            ...currentFormState,
-                            moderation: key,
-                          })),
-                      }}
-                    >
-                      {renderParamDropdownTrigger(
-                        findOptionLabel(MODERATION_OPTIONS, formState.moderation),
-                        `${styles.paramControl} ${styles.paramControlMedium}`
-                      )}
-                    </Dropdown>
+                    <Select
+                      className={`${styles.paramControl} ${styles.paramControlMedium}`}
+                      value={formState.moderation}
+                      options={MODERATION_OPTIONS}
+                      onChange={(moderation) =>
+                        setFormState((currentFormState) => ({
+                          ...currentFormState,
+                          moderation,
+                        }))
+                      }
+                    />
                   </div>
                 )}
 
@@ -1260,8 +1188,7 @@ const ImagePage: React.FC = () => {
                   <div className={styles.paramField}>
                     <span className={styles.paramLabel}>{t('image.fields.outputCompression')}</span>
                     <InputNumber
-                      className={`${styles.paramControl} ${styles.paramNumberControl} ${styles.paramControlNarrow}`}
-                      size="small"
+                      className={`${styles.paramControl} ${styles.paramControlNarrow}`}
                       min={0}
                       max={100}
                       controls={false}
@@ -1345,13 +1272,13 @@ const ImagePage: React.FC = () => {
                             }}
                             preview={{ mask: t('common.preview') }}
                           />
-                          <Button
-                            size="small"
-                            className={`${styles.dangerToolIconButton} ${styles.referenceDeleteButton}`}
+                          <AppIconButton
+                            size="sm"
+                            variant="default"
                             danger
-                            icon={<Trash2 size={12} />}
+                            icon={<Trash2 size={13} />}
                             title={t('common.delete')}
-                            aria-label={t('common.delete')}
+                            className={styles.referenceDeleteButton}
                             onClick={() =>
                               setReferences((currentReferences) =>
                                 currentReferences.filter((item) => item.id !== reference.id)
@@ -1374,7 +1301,6 @@ const ImagePage: React.FC = () => {
             <Space wrap>
               <Button
                 type="primary"
-                className={styles.primaryActionButton}
                 icon={<Sparkles size={14} />}
                 onClick={() => void handleGenerate()}
                 loading={submitting}
@@ -1383,7 +1309,6 @@ const ImagePage: React.FC = () => {
                 {t('image.actions.generate')}
               </Button>
               <Button
-                className={styles.secondaryActionButton}
                 icon={<RefreshCcw size={14} />}
                 onClick={handleReset}
               >
@@ -1441,9 +1366,9 @@ const ImagePage: React.FC = () => {
                 </div>
                 <div className={styles.resultMeta}>
                   <Space size={4}>
-                    <Button
-                      size="small"
-                      className={styles.secondaryActionButtonCompact}
+                    <AppButton
+                      size="sm"
+                      variant="default"
                       onClick={async () => {
                         try {
                           const reference = await assetToLocalReferenceImage(asset, asset.previewUrl);
@@ -1464,14 +1389,14 @@ const ImagePage: React.FC = () => {
                       }}
                     >
                       {t('image.actions.reuse')}
-                    </Button>
-                    <Button
-                      size="small"
-                      className={styles.secondaryActionButtonCompact}
+                    </AppButton>
+                    <AppButton
+                      size="sm"
+                      variant="default"
                       onClick={() => void handleDownloadAsset(asset)}
                     >
                       {t('image.actions.download')}
-                    </Button>
+                    </AppButton>
                   </Space>
                 </div>
               </div>
@@ -1495,7 +1420,6 @@ const ImagePage: React.FC = () => {
         </div>
         <Button
           type="primary"
-          className={styles.primaryActionButton}
           icon={<Plus size={14} />}
           onClick={() => void handleCreateChannel()}
           loading={channelSaving}
@@ -1569,7 +1493,6 @@ const ImagePage: React.FC = () => {
         </div>
         <Space>
           <Button
-            className={styles.secondaryActionButton}
             icon={<RefreshCcw size={14} />}
             onClick={() => void refreshJobs()}
             loading={loading}
@@ -1578,7 +1501,6 @@ const ImagePage: React.FC = () => {
           </Button>
           <Button
             type="primary"
-            className={styles.primaryActionButton}
             icon={<Palette size={14} />}
             onClick={() => setActiveView('workbench')}
           >
@@ -1635,32 +1557,28 @@ const ImagePage: React.FC = () => {
                     {t(`image.status.${job.status}`)}
                   </Tag>
                   <div className={styles.historyHeadActions}>
-                    <Button
-                      size="small"
-                      className={styles.toolActionIconButton}
+                    <AppIconButton
+                      size="sm"
                       icon={<FileJson size={14} />}
                       title={t('image.actions.viewDetail')}
                       onClick={() => setRequestDetailJobId(job.id)}
                     />
-                    <Button
-                      size="small"
-                      className={styles.toolActionIconButton}
+                    <AppIconButton
+                      size="sm"
                       icon={<RotateCcw size={14} />}
                       title={t('image.actions.reuse')}
                       onClick={() => void handleSelectHistoryJob(job.id)}
                     />
                     {job.output_assets[0] && (
-                      <Button
-                        size="small"
-                        className={styles.toolActionIconButton}
+                      <AppIconButton
+                        size="sm"
                         icon={<Download size={14} />}
                         title={t('image.actions.download')}
                         onClick={() => void handleDownloadAsset(job.output_assets[0])}
                       />
                     )}
-                    <Button
-                      size="small"
-                      className={styles.dangerToolIconButton}
+                    <AppIconButton
+                      size="sm"
                       danger
                       icon={<Trash2 size={14} />}
                       title={t('common.delete')}
@@ -1682,24 +1600,29 @@ const ImagePage: React.FC = () => {
     <div className={styles.imagePage}>
       <div className={styles.pageHeader}>
         <div className={styles.headerMeta}>
-          <div className={styles.headerTitleRow}>
-            <ImageIcon className={styles.headerIcon} />
-            <Title level={4} style={{ margin: 0 }}>
-              {t('image.title')}
-            </Title>
-            {selectedModelOption && <Tag color="blue">{selectedModelOption.label}</Tag>}
-          </div>
-          <div className={styles.headerHintRow}>
-            <div className={styles.headerHint}>{t('image.pageHint')}</div>
-            <Button
-              className={`${styles.toolActionButton} ${styles.headerRefreshButton}`}
-              size="small"
-              icon={<RefreshCcw size={14} />}
-              onClick={() => void loadWorkspace()}
-              loading={loading}
-            >
-              {t('common.refresh')}
-            </Button>
+          <span className={styles.headerIcon}>
+            <ImageIcon size={18} aria-hidden="true" />
+          </span>
+          <div className={styles.headerTitleText}>
+            <div className={styles.headerTitleRow}>
+              <h1 className={styles.headerTitle}>
+                {t('image.title')}
+              </h1>
+              {selectedModelOption && <Tag color="blue">{selectedModelOption.label}</Tag>}
+            </div>
+            <div className={styles.headerHintRow}>
+              <div className={styles.headerHint}>{t('image.pageHint')}</div>
+              <Button
+                type="text"
+                size="small"
+                className={styles.headerRefreshButton}
+                icon={<RefreshCcw size={14} />}
+                onClick={() => void loadWorkspace()}
+                loading={loading}
+              >
+                {t('common.refresh')}
+              </Button>
+            </div>
           </div>
         </div>
 
@@ -1737,8 +1660,7 @@ const ImagePage: React.FC = () => {
         title={t('image.history.requestDetailTitle')}
         onCancel={() => setRequestDetailJobId(null)}
         footer={null}
-        width={860}
-        className={styles.requestDetailModal}
+        width={STANDARD_FORM_MODAL_WIDTH}
         destroyOnHidden
       >
         {requestDetailJob && (

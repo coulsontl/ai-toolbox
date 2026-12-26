@@ -1139,7 +1139,7 @@
     },
     "sizePicker": {
       "title": "Set image size",
-      "current": "Current size",
+      "current": "Current size: {{size}}",
       "preview": "Will use",
       "invalid": "Invalid size",
       "tier": "Base resolution",
