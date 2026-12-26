@@ -34,7 +34,7 @@
     "test:modal-alert": "node ./scripts/verify-modal-alert.mjs",
     "test:official-accounts-shared": "node ./scripts/verify-official-accounts-shared.mjs",
     "test:provider-card-layout": "node ./scripts/verify-provider-card-layout.mjs",
-    "test:scripts": "node --test scripts/check-versions.test.mjs scripts/sync-tauri-version.test.mjs"
+    "test:scripts": "node --test scripts/check-versions.test.mjs scripts/sync-tauri-version.test.mjs scripts/search-x-plugin.test.mjs"
   },
   "dependencies": {
     "@ant-design/icons": "6.2.5",

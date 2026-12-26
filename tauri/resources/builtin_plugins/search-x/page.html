@@ -1513,18 +1513,20 @@
     firecrawl: "https://api.firecrawl.dev",
     tinyfishSearch: "https://api.search.tinyfish.ai",
     tinyfishFetch: "https://api.fetch.tinyfish.ai",
+    keenable: "https://api.keenable.ai",
     searxng: "http://127.0.0.1:8080",
   };
   const DEFAULT_MODEL = "grok-4.20-fast";
   const MAX_IMPORT_FILE_BYTES = 1024 * 1024;
   const STRATEGIES = ["round_robin", "random", "failover"];
-  const KEY_CHANNELS = new Set(["exa", "tavily", "firecrawl", "tinyfish", "grok"]);
+  const KEY_CHANNELS = new Set(["exa", "tavily", "firecrawl", "tinyfish", "keenable", "grok"]);
 
   const ICONS = {
     exa: '<circle cx="10.5" cy="11.5" r="6.5"/><path d="m20 21-4.6-4.6"/><path d="M18.5 2.5v4M16.5 4.5h4"/>',
     tavily: '<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>',
     firecrawl: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
     tinyfish: '<path d="M20 12c-2.2-3.4-5.6-5.5-9.6-5.5C6.4 6.5 3.4 9 2 12c1.4 3 4.4 5.5 8.4 5.5 4 0 7.4-2.1 9.6-5.5Z"/><path d="M20 12l2.5-2.8M20 12l2.5 2.8"/><circle cx="7.2" cy="10.8" r="1" fill="currentColor" stroke="none"/>',
+    keenable: '<path d="M6 4v16"/><path d="m18 4-9 8 9 8"/>',
     searxng: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
     grok: '<path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8Z"/>',
     github: '<path d="M6 3v12.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M18 8.5a9.5 9.5 0 0 1-9.5 9.5"/>',
@@ -1763,7 +1765,7 @@
   };
 
   const GROUPS = [
-    { id: "core", titleKey: "groupCore", titleEn: "Search & Fetch", channels: ["exa", "tavily", "firecrawl", "tinyfish"] },
+    { id: "core", titleKey: "groupCore", titleEn: "Search & Fetch", channels: ["exa", "tavily", "firecrawl", "tinyfish", "keenable"] },
     { id: "free", titleKey: "groupFree", titleEn: "Free & Fallback", channels: ["searxng", "grok"] },
     { id: "special", titleKey: "groupSpecial", titleEn: "Specialized Fetch", channels: ["github"] },
   ];
@@ -1861,6 +1863,24 @@
       endpoints: [
         { key: "searchUrl", labelKey: "searchUrl", placeholder: DEFAULT_URLS.tinyfishSearch, defaultUrl: DEFAULT_URLS.tinyfishSearch },
         { key: "fetchUrl", labelKey: "fetchUrl", placeholder: DEFAULT_URLS.tinyfishFetch, defaultUrl: DEFAULT_URLS.tinyfishFetch },
+      ],
+    },
+    {
+      id: "keenable",
+      name: "Keenable",
+      icon: "keenable",
+      badges: ["search", "fetch"],
+      desc: {
+        zh: "Keenable /v1/search 搜索与 /v1/fetch 网页正文提取；抓取 403 不会停用 Key。",
+        en: "Keenable /v1/search search and /v1/fetch page text extraction; a fetch 403 never disables a key.",
+      },
+      note: {
+        zh: "默认参与 search 与 fetch 聚合；402 余额耗尽冷却 1 小时并自动切换，抓取 403 不停用密钥。",
+        en: "Included in search and fetch aggregation; HTTP 402 cools a key down for an hour and rotates automatically, and a fetch 403 never disables a key.",
+      },
+      endpointTitleKey: "sectionEndpoint",
+      endpoints: [
+        { key: "baseUrl", labelKey: "baseUrl", placeholder: DEFAULT_URLS.keenable, defaultUrl: DEFAULT_URLS.keenable },
       ],
     },
     {
@@ -2090,6 +2110,7 @@
     const tavily = pick("tavily");
     const firecrawl = pick("firecrawl");
     const tinyfish = pick("tinyfish");
+    const keenable = pick("keenable");
     const searxng = pick("searxng");
     const grok = pick("grok");
     const github = pick("github");
@@ -2121,6 +2142,12 @@
         fetchUrl: text(tinyfish.fetchUrl),
         keys: keysList(tinyfish.keys),
         strategy: strategy(tinyfish.strategy),
+      },
+      keenable: {
+        enabled: bool(keenable.enabled, false),
+        baseUrl: text(keenable.baseUrl),
+        keys: keysList(keenable.keys),
+        strategy: strategy(keenable.strategy),
       },
       searxng: {
         enabled: bool(searxng.enabled, false),
@@ -2183,6 +2210,12 @@
           fetchUrl: url(ch.tinyfish.fetchUrl, DEFAULT_URLS.tinyfishFetch),
           keys: keys(ch.tinyfish.keys),
           strategy: ch.tinyfish.strategy,
+        },
+        keenable: {
+          enabled: Boolean(ch.keenable.enabled),
+          baseUrl: url(ch.keenable.baseUrl, DEFAULT_URLS.keenable),
+          keys: keys(ch.keenable.keys),
+          strategy: ch.keenable.strategy,
         },
         searxng: {
           enabled: Boolean(ch.searxng.enabled),

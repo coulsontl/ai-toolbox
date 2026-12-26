@@ -74,8 +74,8 @@ static BUILTIN_PLUGINS: &[BuiltinPluginDef] = &[BuiltinPluginDef {
     display_name: "SearchX",
     version: "1.0.0",
     kind: "provider",
-    summary_zh: "内置多渠道聚合搜索与网页抓取插件（Exa / Tavily / Firecrawl / TinyFish / SearXNG / Grok / GitHub）",
-    summary_en: "Built-in multi-channel web search & page fetch plugin (Exa / Tavily / Firecrawl / TinyFish / SearXNG / Grok / GitHub)",
+    summary_zh: "内置多渠道聚合搜索与网页抓取插件（Exa / Tavily / Firecrawl / TinyFish / Keenable / SearXNG / Grok / GitHub）",
+    summary_en: "Built-in multi-channel web search & page fetch plugin (Exa / Tavily / Firecrawl / TinyFish / Keenable / SearXNG / Grok / GitHub)",
     files: SEARCH_X_FILES,
 }];
 
@@ -232,6 +232,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("GitHub"));
+        assert!(package["magpie"]["summary"]["zh"]
+            .as_str()
+            .unwrap()
+            .contains("Keenable"));
+        assert!(def.summary_zh.contains("Keenable"));
+        assert!(def.summary_en.contains("Keenable"));
         let index = std::str::from_utf8(def.file("index.mjs").unwrap()).unwrap();
         assert!(!index.to_lowercase().contains("workbuddy"));
     }

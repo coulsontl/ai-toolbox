@@ -1,9 +1,10 @@
 // SearchX — built-in multi-channel web search & page fetch plugin.
 //
 // Zero third-party dependencies: plain ESM calling the host's global fetch.
-// Seven channels only: Exa, Tavily, Firecrawl, TinyFish, SearXNG, Grok and a
-// GitHub issue/PR/release reader. API keys, base URLs and channel switches
-// live in the plugin's own options (`options.channels`), written by page.html.
+// Eight channels only: Exa, Tavily, Firecrawl, TinyFish, Keenable, SearXNG,
+// Grok and a GitHub issue/PR/release reader. API keys, base URLs and channel
+// switches live in the plugin's own options (`options.channels`), written by
+// page.html.
 
 const VERSION = "1.0.0";
 const GITHUB_API = "https://api.github.com";
@@ -51,6 +52,12 @@ function defaultChannelOptions() {
       enabled: false,
       searchUrl: "https://api.search.tinyfish.ai",
       fetchUrl: "https://api.fetch.tinyfish.ai",
+      keys: [],
+      strategy: "round_robin",
+    },
+    keenable: {
+      enabled: false,
+      baseUrl: "https://api.keenable.ai",
       keys: [],
       strategy: "round_robin",
     },
@@ -120,6 +127,7 @@ export function normalizeOptions(raw) {
   const tavily = pick("tavily");
   const firecrawl = pick("firecrawl");
   const tinyfish = pick("tinyfish");
+  const keenable = pick("keenable");
   const searxng = pick("searxng");
   const grok = pick("grok");
   const github = pick("github");
@@ -159,6 +167,12 @@ export function normalizeOptions(raw) {
         keys: normalizeKeys(tinyfish.keys),
         strategy: normalizeStrategy(tinyfish.strategy),
       },
+      keenable: {
+        enabled: normalizeBoolean(keenable.enabled, base("keenable").enabled),
+        baseUrl: normalizeBaseUrl(keenable.baseUrl, base("keenable").baseUrl),
+        keys: normalizeKeys(keenable.keys),
+        strategy: normalizeStrategy(keenable.strategy),
+      },
       searxng: {
         enabled: normalizeBoolean(searxng.enabled, base("searxng").enabled),
         baseUrl: normalizeBaseUrl(searxng.baseUrl, base("searxng").baseUrl),
@@ -181,7 +195,7 @@ export function normalizeOptions(raw) {
 // ---- key pool (ported from search-x keypool.rs) ------------------------------
 
 // KeyPool keeps per-key health across calls: 401/403 disable a key, 429 cools
-// down for 60s, 432 (quota exhausted) for an hour, and five consecutive
+// down for 60s, 402/432 (quota exhausted) for an hour, and five consecutive
 // transport/5xx failures cool down for five minutes. A success clears the
 // failure counter and cooldown. Works with or without `new`.
 export function KeyPool(keys, strategy, now = Date.now) {
@@ -250,7 +264,7 @@ export function KeyPool(keys, strategy, now = Date.now) {
         state.disabled = true;
       } else if (status === 429) {
         state.cooldownUntil = clock() + 60_000;
-      } else if (status === 432) {
+      } else if (status === 402 || status === 432) {
         state.cooldownUntil = clock() + 3_600_000;
       } else {
         state.failures += 1;
@@ -288,7 +302,7 @@ function upstreamError(channel, status, body) {
   const code =
     status === 401 || status === 403
       ? "unauthorized"
-      : status === 429 || status === 432
+      : status === 429 || status === 402 || status === 432
         ? "rate_limited"
         : "upstream";
   const snippet = typeof body === "string" ? body.slice(0, 200) : "";
@@ -300,6 +314,7 @@ function isRetryableStatus(status) {
     status === 401
     || status === 403
     || status === 429
+    || status === 402
     || status === 432
     || (status >= 500 && status <= 599)
   );
@@ -599,6 +614,76 @@ async function tinyfishRead(runtime, { url }, ctx) {
     };
   }
   return { url, title: "", text: "" };
+}
+
+// ---- Keenable ----------------------------------------------------------------
+
+async function keenableSearch(runtime, { query, count }, ctx) {
+  const channel = "keenable";
+  const { options, pool } = runtime;
+  const limit = normalizeLimit(count, 50, 10);
+  const body = {
+    query: String(query ?? ""),
+    max_results: limit,
+    mode: "pro",
+    snippet_max_length: 3000,
+    disable_cards: true,
+  };
+  const value = await withKeyPool(channel, pool, ctx, (key, signal) =>
+    fetch(`${options.baseUrl}/v1/search`, {
+      ...jsonRequest("POST", { "X-API-Key": key }, body),
+      signal,
+    }),
+  );
+  const results = [];
+  for (const row of recordRows(value, "results")) {
+    const url = stringField(row, "url");
+    if (!url) continue;
+    results.push({
+      title: stringField(row, "title") || url,
+      url,
+      text: stringField(row, "snippet"),
+      age: stringField(row, "published_at"),
+    });
+  }
+  return results;
+}
+
+async function keenableRead(runtime, { url }, ctx) {
+  const channel = "keenable";
+  const { options, pool } = runtime;
+  // Target sites behind anti-bot protection return 403 target_blocked, which
+  // is a page-level failure rather than a bad key: never disable the key.
+  const value = await withKeyPool(
+    channel,
+    pool,
+    ctx,
+    (key, signal) =>
+      fetch(`${options.baseUrl}/v1/fetch`, {
+        ...jsonRequest("POST", { "X-API-Key": key }, { urls: [url] }),
+        signal,
+      }),
+    { ignore403: true },
+  );
+  const row = recordRows(value, "results")[0];
+  if (row && !row.error && (!row.status || row.status === "ok")) {
+    const content = stringField(row, "content");
+    if (content.trim() !== "") {
+      return {
+        url: stringField(row, "url") || url,
+        title: stringField(row, "title"),
+        text: content,
+      };
+    }
+  }
+  const errObj = isPlainObject(row?.error) ? row.error : null;
+  const code = stringField(errObj, "code") || stringField(row, "status") || "fetch_failed";
+  const message =
+    stringField(errObj, "message") ||
+    stringField(errObj, "error") ||
+    `Keenable fetch failed (${code})`;
+  // Page-level failure: no numeric status, so host.js won't treat it as a key rejection.
+  throw channelError(channel, code, message);
 }
 
 // ---- SearXNG -----------------------------------------------------------------
@@ -1084,6 +1169,14 @@ export function createSearchHandlers(rawOptions) {
       name: "TinyFish",
       execute: (input, ctx) => tinyfishSearch(runtime, input || {}, ctx),
       read: (input, ctx) => tinyfishRead(runtime, input || {}, ctx),
+    };
+  }
+  if (channels.keenable.enabled && channels.keenable.keys.length > 0) {
+    const runtime = pooled("keenable");
+    search.keenable = {
+      name: "Keenable",
+      execute: (input, ctx) => keenableSearch(runtime, input || {}, ctx),
+      read: (input, ctx) => keenableRead(runtime, input || {}, ctx),
     };
   }
   if (channels.searxng.enabled && channels.searxng.baseUrl) {
