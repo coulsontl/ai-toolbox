@@ -6,6 +6,7 @@ import { useMcpStore } from '../../stores/mcpStore';
 import { useMcpTools } from '../../hooks/useMcpTools';
 import type { McpServer, McpDiscoveredServer, StdioConfig, HttpConfig } from '../../types';
 import * as mcpApi from '../../services/mcpApi';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import styles from './ImportMcpModal.module.less';
 import addMcpStyles from './AddMcpModal.module.less';
 
@@ -378,7 +379,8 @@ export const ImportMcpModal: React.FC<ImportMcpModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={600}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
     >
       <Spin spinning={loading || scanning}>
         <p className={styles.hint}>{t('mcp.importSummary')}</p>

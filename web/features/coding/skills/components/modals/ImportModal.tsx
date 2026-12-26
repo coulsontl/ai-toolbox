@@ -14,6 +14,7 @@ import {
 } from '../../utils/errorHandlers';
 import { syncSkillToTools } from '../../utils/syncHelpers';
 import { refreshTrayMenu } from '@/services/appApi';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import styles from './ImportModal.module.less';
 import addSkillStyles from './AddSkillModal.module.less';
 
@@ -294,7 +295,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         open={open}
         onCancel={onClose}
         footer={null}
-        width={600}
+        centered
+        width={STANDARD_FORM_MODAL_WIDTH}
       >
       <Spin spinning={loading}>
         <p className={styles.hint}>{t('skills.importSummary')}</p>

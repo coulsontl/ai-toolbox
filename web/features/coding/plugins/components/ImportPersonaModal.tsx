@@ -13,6 +13,7 @@ import {
   type PersonaSettings,
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   parsePersonaFrontmatter,
   sanitizePersonaId,
@@ -530,7 +531,8 @@ const ImportPersonaModal: React.FC<ImportPersonaModalProps> = ({
     <Modal
       open={open}
       title={t('plugins.personas.import.title')}
-      width={680}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={null}
       onCancel={importing ? undefined : onClose}
       mask={{ closable: !importing }}

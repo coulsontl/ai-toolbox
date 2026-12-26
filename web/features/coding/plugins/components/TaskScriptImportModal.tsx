@@ -3,6 +3,7 @@ import { Input, Modal } from 'antd';
 import { FileCode2, Loader2, Upload, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   importTaskScript,
@@ -145,7 +146,8 @@ const TaskScriptImportModal: React.FC<TaskScriptImportModalProps> = ({
   return (
     <Modal
       open={open}
-      width={640}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       title={t('plugins.tasks.import.title')}
       onCancel={handleClose}
       rootClassName={styles.modalRoot}

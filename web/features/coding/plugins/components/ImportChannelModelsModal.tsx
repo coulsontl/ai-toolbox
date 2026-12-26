@@ -9,6 +9,7 @@ import {
   type PluginProviderRow,
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { inferImportedModelDeveloper } from '../utils/modelRouteHelpers';
 import { normalizeChannelTags } from '../utils/customChannelHelpers';
 import PluginIcon from './PluginIcon';
@@ -203,7 +204,8 @@ const ImportChannelModelsModal: React.FC<ImportChannelModelsModalProps> = ({
     <Modal
       open={open}
       title={t('plugins.routes.import.title')}
-      width={640}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={null}
       onCancel={busy ? undefined : onClose}
       mask={{ closable: !busy }}

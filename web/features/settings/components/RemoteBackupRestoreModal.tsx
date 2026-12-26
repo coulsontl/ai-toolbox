@@ -3,6 +3,7 @@ import { Modal, List, Empty, Spin, message, Button, Popconfirm, Tabs, Tag, Typog
 import { FileZipOutlined, DeleteOutlined, LockOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { BackupFileInfo } from '@/services';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import { describeBackupFilename } from '../utils/backupFilename';
 import ScrollFadeHint from './ScrollFadeHint';
 
@@ -257,7 +258,8 @@ const RemoteBackupRestoreModal: React.FC<RemoteBackupRestoreModalProps> = ({
       open={open}
       onCancel={onClose}
       footer={null}
-      width={500}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       afterOpenChange={(opened) => {
         if (opened && listBodyRef.current) {
           setScrollContainer(

@@ -3,6 +3,7 @@ import { Button, Input, Modal, Select } from 'antd';
 import { Activity } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
 import {
   saveProxyProfile,
   testProxyDraft,
@@ -241,7 +242,8 @@ const ProxyProfileEditorModal: React.FC<ProxyProfileEditorModalProps> = ({
       title={profile
         ? t('settings.network.editor.editTitle')
         : t('settings.network.editor.createTitle')}
-      width={560}
+      centered
+      width={STANDARD_FORM_MODAL_WIDTH}
       footer={null}
       onCancel={saving ? undefined : onClose}
       mask={{ closable: !saving }}
