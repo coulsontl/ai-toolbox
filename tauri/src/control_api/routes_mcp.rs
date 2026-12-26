@@ -18,7 +18,7 @@ use super::redact::{
     contains_redacted, is_secret_header_name, merge_patch_preserving_secrets, redact_value,
     REDACTED,
 };
-use super::routes::approve_write;
+use super::routes::{approve_write, reject_unknown_fields};
 use super::settings::ControlApiSettings;
 use super::ServerContext;
 use crate::coding::mcp::commands as mcp_commands;
@@ -622,21 +622,6 @@ fn normalize_server_type(raw: &str) -> ApiResult<String> {
             "Unsupported MCP server type '{raw}'; expected stdio, http or sse"
         )))
     }
-}
-
-fn reject_unknown_fields(
-    map: &Map<String, Value>,
-    allowed: &[&str],
-    what: &str,
-) -> ApiResult<()> {
-    for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown {what} field '{key}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn alias_value<'a>(

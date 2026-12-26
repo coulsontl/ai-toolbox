@@ -1451,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "requires downloading real ONNX model"]
     fn real_astrlink_guard_finds_personal_data() {
         let root = std::env::temp_dir().join("aitb-astrlink-guard-test");
         let store = PrivacyModelStore::new(&root);

@@ -15,6 +15,13 @@
   overflow: auto;
 }
 
+/* The editor sizes itself to the viewport (PROMPT_EDITOR_MODAL_HEIGHT), so
+   this wrapper only guards against horizontal blowout; the modal body keeps
+   its own vertical scroll fallback on very short windows. */
+.modalEditorBody {
+  min-width: 0;
+}
+
 .detailName {
   font-size: 13px;
   font-weight: 600;

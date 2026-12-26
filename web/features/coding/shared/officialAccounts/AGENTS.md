@@ -67,10 +67,10 @@
 - **没有做成具名动作**（如 `onRefreshToken`）：那会把一个 CLI 的语义塞进共享类型，而共享类型按「行级动作的语义」定义，Grok 的 token 续签不属于任何一条公认语义。插槽返回节点，按钮的形态（图标、字号、`paddingInline`）与 loading 都由调用方自带——区块不知道也不该知道某个 CLI 有没有这个能力。
 - 调用方按行 id 回查原始账号记录；返回 `null` 即这一行不渲染。Grok 只用它渲染非 `__local__` 的行。新增消费方时保持「插槽是自由的、语义留在调用方」这条边界。
 
-守卫：`pnpm run test:official-accounts-shared`（源码棘轮，禁止再手写行级按钮）、
-`pnpm run test:codex-official-accounts`、`pnpm run test:official-account-card`（Kimi）与
-`pnpm run test:zcode-official-account`（真浏览器：几何 + 标题形状 + 折叠真点击 +
-**说明句的 `getComputedStyle` 颜色/字号**——三端各一份，接线各测各的）。
+守卫：`pnpm run test:official-accounts-shared`（源码棘轮，禁止再手写行级按钮）。
+原 `test:codex-official-accounts`、`test:official-account-card`（Kimi）与
+`test:zcode-official-account` 浏览器夹具已随 `6d41c854` 移除，改为真实应用手工核对
+（几何 + 标题形状 + 折叠真点击 + **说明句的 `getComputedStyle` 颜色/字号**——三端各一份，接线各测各的）。
 
 ## 何时更新本文件
 

@@ -72,17 +72,35 @@ fn clear_readonly_recursive(path: &Path) {
     if metadata.file_type().is_symlink() {
         return;
     }
-    if metadata.file_type().is_dir() {
+    let is_dir = metadata.file_type().is_dir();
+
+    // Lift the current entry's permissions before descending: on Unix a
+    // read-only directory (e.g. 0555 or 0444) must be writable to unlink its
+    // children, and `read_dir` itself needs read/execute permission on it.
+    #[cfg(windows)]
+    {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = metadata.permissions();
+        let mode = permissions.mode() | 0o700;
+        if mode != permissions.mode() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+
+    if is_dir {
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
                 clear_readonly_recursive(&entry.path());
             }
         }
-    }
-    let mut permissions = metadata.permissions();
-    if permissions.readonly() {
-        permissions.set_readonly(false);
-        let _ = std::fs::set_permissions(path, permissions);
     }
 }
 
@@ -573,7 +591,7 @@ pub async fn install_git_skill(
                 if dir_name == ".git" {
                     continue;
                 }
-                scan_skills_recursive_paths(&path, &repo_dir, &mut candidates);
+                scan_skills_recursive_paths(&path, &mut candidates);
             }
         }
 
@@ -1455,7 +1473,7 @@ fn read_skill_name_from_dir(dir: &Path) -> Option<String> {
 
 /// Recursively scan a directory for SKILL.md files and collect their paths.
 /// When a SKILL.md is found, the directory path is added and its subdirectories are not scanned further.
-fn scan_skills_recursive_paths(current_dir: &Path, base_dir: &Path, out: &mut Vec<PathBuf>) {
+fn scan_skills_recursive_paths(current_dir: &Path, out: &mut Vec<PathBuf>) {
     let skill_md = current_dir.join("SKILL.md");
 
     if skill_md.exists() {
@@ -1474,7 +1492,7 @@ fn scan_skills_recursive_paths(current_dir: &Path, base_dir: &Path, out: &mut Ve
                 if dir_name == ".git" {
                     continue;
                 }
-                scan_skills_recursive_paths(&path, base_dir, out);
+                scan_skills_recursive_paths(&path, out);
             }
         }
     }
@@ -1946,6 +1964,29 @@ mod tests {
         std::fs::set_permissions(&readonly_file, permissions).expect("mark readonly");
 
         assert_eq!(cleanup_stale_update_staging_dirs(&central_dir), 1);
+        assert!(!staging_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_all_with_retry_removes_readonly_directory_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let staging_dir = temp.path().join("readonly-staging");
+        let nested_dir = staging_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("create staging dir");
+        let readonly_file = nested_dir.join("readonly.txt");
+        std::fs::write(&readonly_file, "readonly").expect("write readonly file");
+        std::fs::set_permissions(&readonly_file, std::fs::Permissions::from_mode(0o444))
+            .expect("mark readonly file");
+        std::fs::set_permissions(&nested_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("mark readonly nested dir");
+        std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("mark readonly staging dir");
+
+        remove_dir_all_with_retry(&staging_dir).expect("remove readonly directory");
+
         assert!(!staging_dir.exists());
     }
 

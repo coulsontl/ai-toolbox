@@ -30,7 +30,7 @@
 .trigger {
   display: inline-flex;
   max-width: 100%;
-  height: 28px;
+  height: 26px;
   flex: 0 0 auto;
   align-items: center;
   gap: 4px;
@@ -120,56 +120,13 @@
 
 .searchRow {
   display: flex;
-  height: 36px;
-  align-items: center;
-  gap: 6px;
-  padding: 0 10px;
+  padding: 6px;
   border-bottom: 1px solid var(--pl-divider);
-  color: var(--pl-text-muted);
-}
-
-.searchIcon {
-  flex: 0 0 auto;
 }
 
 .searchInput {
+  width: 100%;
   min-width: 0;
-  flex: 1;
-  border: none;
-  background: transparent;
-  color: var(--pl-text-primary);
-  font: inherit;
-  font-size: 12px;
-  outline: none;
-
-  &::placeholder {
-    color: var(--pl-text-muted);
-  }
-}
-
-.searchClear {
-  display: inline-flex;
-  width: 20px;
-  height: 20px;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--pl-text-muted);
-  cursor: pointer;
-
-  &:hover {
-    background: var(--pl-surface-hover);
-    color: var(--pl-text-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--pl-accent-border);
-    outline-offset: 1px;
-  }
 }
 
 .optionList {
@@ -235,7 +192,7 @@
 }
 
 .optionLabelMono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
 }
 
@@ -243,7 +200,7 @@
   flex: 0 0 auto;
   margin-left: auto;
   color: var(--pl-text-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   text-align: right;
@@ -307,7 +264,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .trigger,
-  .searchClear,
   .optionButton,
   .footerButton {
     transition: none;

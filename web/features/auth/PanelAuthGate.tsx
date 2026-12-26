@@ -1,10 +1,11 @@
 import React from 'react';
-import { Button, ConfigProvider, Spin, theme as antdTheme } from 'antd';
+import { Button, ConfigProvider, Spin } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import enUS from 'antd/locale/en_US';
 import { useTranslation } from 'react-i18next';
 import { ShieldAlert } from 'lucide-react';
 import InlineNotice from '@/components/common/InlineNotice';
+import { buildAntdTheme } from '@/styles/themeTokens';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import { isWebRuntime } from '@/platform/runtimeCapabilities';
 import PanelLoginPage from './PanelLoginPage';
@@ -75,10 +76,7 @@ const PanelAuthGate: React.FC<PanelAuthGateProps> = ({ children }) => {
 
   const language = i18nInstance.language === 'zh-CN' ? 'zh-CN' : 'en-US';
   const antdLocale = antdLocales[language];
-  const antdThemeConfig = {
-    algorithm: systemTheme === 'dark' ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
-    token: { colorPrimary: '#1890ff' },
-  };
+  const antdThemeConfig = buildAntdTheme(systemTheme);
 
   let content: React.ReactNode;
   if (!statusLoaded && !statusError) {

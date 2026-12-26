@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import JsonEditor from '@/components/common/JsonEditor';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   testProviderModelConnectivity,
   type ConnectivityTestRequest,
@@ -692,7 +693,11 @@ const ConnectivityTestModal: React.FC<ConnectivityTestModalProps> = ({
                     {t('opencode.connectivity.visionProbe')}
                   </div>
                   <div className={styles.fieldContent}>
-                    <Switch checked={visionProbe} onChange={setVisionProbe} />
+                    <AppSwitch
+                      checked={visionProbe}
+                      onChange={setVisionProbe}
+                      ariaLabel={t('opencode.connectivity.visionProbe')}
+                    />
                     <Typography.Text className={styles.defaultModelHelp}>
                       {t('opencode.connectivity.visionProbeHint')}
                     </Typography.Text>

@@ -16,6 +16,7 @@ use super::settings_merge::KNOWN_ENV_FIELDS;
 use super::types::*;
 use crate::coding::all_api_hub;
 use crate::coding::db_id::db_new_id;
+use crate::coding::env_home_dir;
 use crate::coding::prompt_file::{read_prompt_content_file, write_prompt_content_file};
 use crate::coding::proxy_gateway::{
     cli_proxy, paths::ProxyGatewayPaths, provider_protocol, self_loop, types::GatewayCliKey,
@@ -69,15 +70,8 @@ fn ensure_claude_provider_native_for_direct<R: crate::host::Runtime>(
     Ok(())
 }
 
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
-}
-
 pub fn get_claude_default_root_dir() -> Result<PathBuf, String> {
-    Ok(get_home_dir()?.join(".claude"))
+    Ok(env_home_dir()?.join(".claude"))
 }
 
 /// Claude Code's root directory when no database is available.

@@ -119,16 +119,6 @@ pub async fn get_kimi_root_path_info(
 }
 
 #[ai_toolbox_rpc_macros::command]
-pub async fn get_kimi_config_dir_path(
-    state: crate::host::State<'_, SqliteDbState>,
-) -> Result<String, String> {
-    Ok(get_kimi_root_dir_from_db_async(state.db())
-        .await?
-        .to_string_lossy()
-        .to_string())
-}
-
-#[ai_toolbox_rpc_macros::command]
 pub async fn get_kimi_config_file_path(
     state: crate::host::State<'_, SqliteDbState>,
 ) -> Result<String, String> {
@@ -1139,6 +1129,7 @@ pub async fn apply_kimi_prompt_config_internal<R: crate::host::Runtime>(
 
 /// Tray-initiated prompt switches must emit the `tray` payload so the main
 /// window reloads, matching `select_kimi_model_internal`.
+#[cfg(feature = "desktop")]
 pub(super) async fn apply_kimi_prompt_config_internal_from_tray<R: crate::host::Runtime>(
     state: &SqliteDbState,
     app: &crate::host::AppHandle<R>,

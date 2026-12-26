@@ -17,6 +17,7 @@ use super::types::{
     GeminiCliOfficialAccountTokenCopyInput,
 };
 use crate::coding::db_id::db_new_id;
+use crate::coding::mask_token_preview;
 use crate::coding::runtime_location;
 use crate::db::helpers::{
     db_delete, db_get, db_list, db_patch_fields, db_put, db_query_by_field,
@@ -863,27 +864,6 @@ fn build_virtual_local_account(auth: &Value) -> GeminiCliOfficialAccount {
         created_at: now.clone(),
         updated_at: now,
     }
-}
-
-fn mask_token_preview(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let char_count = trimmed.chars().count();
-    if char_count <= 12 {
-        return Some(trimmed.to_string());
-    }
-    let head: String = trimmed.chars().take(6).collect();
-    let tail: String = trimmed
-        .chars()
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    Some(format!("{head}...{tail}"))
 }
 
 fn official_account_identity_matches_auth(

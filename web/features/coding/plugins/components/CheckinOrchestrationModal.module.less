@@ -41,51 +41,6 @@
   border-bottom: 1px solid var(--pl-divider);
 }
 
-.tabSwitcher {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pl-border);
-  border-radius: 10px;
-  background: var(--pl-surface-raised);
-}
-
-.tabButton {
-  height: 28px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--pl-text-secondary);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color 0.18s var(--pl-ease), background-color 0.18s var(--pl-ease);
-
-  &:hover {
-    color: var(--pl-text-primary);
-    background: var(--pl-surface-hover);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--pl-accent);
-    outline-offset: 1px;
-  }
-}
-
-.tabButtonActive {
-  color: var(--pl-accent-text);
-  background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
-
-  &:hover {
-    color: var(--pl-accent-text);
-    background: var(--pl-surface);
-  }
-}
-
 .topActions {
   display: flex;
   min-width: 0;
@@ -214,7 +169,7 @@
   font: inherit;
   font-size: 12px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 20px;
   white-space: nowrap;
   cursor: pointer;
   transition: color 0.18s var(--pl-ease), background-color 0.18s var(--pl-ease),
@@ -896,49 +851,6 @@
   margin-left: auto;
 }
 
-.rangeGroup {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pl-border);
-  border-radius: 9px;
-  background: var(--pl-surface-raised);
-}
-
-.rangeButton {
-  height: 26px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--pl-text-secondary);
-  font: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color 0.18s var(--pl-ease), background-color 0.18s var(--pl-ease);
-
-  &:hover {
-    color: var(--pl-text-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--pl-accent);
-    outline-offset: 1px;
-  }
-}
-
-.rangeButtonActive {
-  color: var(--pl-accent-text);
-  background: var(--pl-surface);
-  box-shadow: var(--pl-shadow-card);
-
-  &:hover {
-    color: var(--pl-accent-text);
-  }
-}
-
 .filterSelect {
   width: 132px;
   min-width: 0;
@@ -1190,12 +1102,10 @@
     animation: none;
   }
 
-  .tabButton,
   .iconButton,
   .actionButton,
   .planActionButton,
-  .smallButton,
-  .rangeButton {
+  .smallButton {
     transition: none;
   }
 }

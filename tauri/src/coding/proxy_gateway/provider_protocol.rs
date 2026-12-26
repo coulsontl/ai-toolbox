@@ -390,7 +390,11 @@ fn is_chat_completions_url(url: &str) -> bool {
     normalized.ends_with("/chat/completions") || normalized.contains("/chat/completions?")
 }
 
-fn json_string_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option<String> {
+pub(crate) fn json_string_compat(
+    value: &Value,
+    snake_key: &str,
+    camel_key: &str,
+) -> Option<String> {
     value
         .get(snake_key)
         .or_else(|| value.get(camel_key))
@@ -400,7 +404,7 @@ fn json_string_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option
         .map(str::to_string)
 }
 
-fn json_value_string(value: &Value, key: &str) -> Option<String> {
+pub(crate) fn json_value_string(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -409,7 +413,7 @@ fn json_value_string(value: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn json_bool_value(value: &Value) -> Option<bool> {
+pub(crate) fn json_bool_value(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(value) => Some(*value),
         Value::Number(value) => value.as_i64().map(|value| value != 0),

@@ -1,15 +1,16 @@
 ---
 name: AI Toolbox Design System
-version: 0.1
-status: agent-readable-draft
+version: 0.2
+status: source-of-truth
 colors:
-  primary: "#0958d9"
+  primary: "#1890ff"
   onPrimary: "#ffffff"
-  background: "#ffffff"
-  surface: "#fafafa"
-  text: "rgba(0, 0, 0, 0.88)"
-  textSecondary: "rgba(0, 0, 0, 0.65)"
-  textTertiary: "rgba(0, 0, 0, 0.45)"
+  primaryButton: "#096dd9"
+  background: "#f4f4f6"
+  surface: "#ffffff"
+  text: "#1c1c21"
+  textSecondary: "#4b4b53"
+  textTertiary: "#68686f"
 typography:
   pageTitle:
     fontSize: "20px"
@@ -42,33 +43,33 @@ spacing:
   sectionGap: "16px"
   modalPadding: "20px 24px 22px"
 rounded:
-  control: "6px"
-  card: "8px"
+  control: "7px"
+  card: "12px"
   section: "16px"
   modalSection: "16px"
 components:
   primaryButton:
-    backgroundColor: "{colors.primary}"
+    backgroundColor: "{colors.primaryButton}"
     textColor: "{colors.onPrimary}"
     rounded: "{rounded.control}"
     padding: "{spacing.fieldGap}"
   card:
-    backgroundColor: "{colors.background}"
+    backgroundColor: "{colors.surface}"
     textColor: "{colors.text}"
     rounded: "{rounded.card}"
     padding: "{spacing.sectionGap}"
   modalSection:
-    backgroundColor: "{colors.surface}"
+    backgroundColor: "{colors.background}"
     textColor: "{colors.text}"
     rounded: "{rounded.modalSection}"
     padding: "{spacing.modalPadding}"
   helperText:
-    backgroundColor: "{colors.background}"
+    backgroundColor: "{colors.surface}"
     textColor: "{colors.textTertiary}"
     rounded: "{rounded.control}"
     padding: "{spacing.compactGap}"
   secondaryText:
-    backgroundColor: "{colors.background}"
+    backgroundColor: "{colors.surface}"
     textColor: "{colors.textSecondary}"
     rounded: "{rounded.control}"
     padding: "{spacing.compactGap}"
@@ -88,12 +89,12 @@ AI Toolbox 是面向长期使用的桌面端配置工作台。界面应当安静
 
 ## Source of Truth
 
-- 运行时主题颜色来自 `web/App.css` 中的 CSS 变量和 `web/app/providers.tsx` 中的 Ant Design token。
+- 运行时主题常量有两个共同事实源：`web/App.css` 中的亮/暗两套语义 CSS 变量，以及 `web/styles/themeTokens.ts` 中的 Ant Design 主题常量（基础 token、亮/暗表面色、字体栈、圆角与控件高度，以及 `Button / Form / Input / InputNumber / Select / Switch / Card / Descriptions / Table / Tag / Modal` 组件 token）；`web/app/providers.tsx` 消费 `themeTokens.ts` 生成全局 `ConfigProvider` 主题。
 - 亮色、暗色和 system theme 都由现有主题系统处理；新 UI 默认复用这些变量。
-- AI Toolbox 的唯一默认主题是「精致冷灰画布 + 纯白卡片 + 细线边框」，亮色与暗色两套 token 定义在 `web/App.css` 与 `web/app/providers.tsx`。
+- AI Toolbox 的唯一默认主题是「精致冷灰画布（`--color-bg-layout`）+ 纯白卡片（`--color-bg-container`）+ 细线边框」，亮色与暗色两套 token 定义在 `web/App.css` 与 `web/styles/themeTokens.ts`。
 - 组件颜色、边框、阴影和表面都必须继续通过 `web/App.css` 的语义 CSS 变量与 Ant Design token 表达，不要在业务组件里硬编码单一亮色或暗色。
-- 字体通过 `--font-sans` / `--font-mono` 平台字体栈变量统一提供，业务样式优先使用 `var(--font-sans, ...)` / `var(--font-mono, ...)` 或继承正文，不要声明局部字体家族。
-- frontmatter 只保留可被 `@google/design.md` lint 识别的核心颜色快照和组件 token；业务实现仍必须使用对应 CSS 变量和 Ant Design token，不要把这些快照硬编码进组件。
+- 字体通过 `--font-sans` / `--font-mono` 平台字体栈变量统一提供（`themeTokens.ts` 中的字体栈常量与 `web/App.css` 逐字一致），业务样式优先使用 `var(--font-sans, ...)` / `var(--font-mono, ...)` 或继承正文，不要声明局部字体家族。
+- frontmatter 只保留可被 `@google/design.md` lint 识别的核心颜色快照和组件 token；业务实现仍必须使用对应 CSS 变量和 Ant Design token，不要把这些快照硬编码进组件。快照中 `primary` 是全局品牌主色 `#1890ff`（`colorPrimary`，用于选中态、焦点环与开关轨道）；主按钮底色单独记为 `primaryButton: #096dd9`（对应 `Button.colorPrimary` 亮色值），因为白字在 `#1890ff` 上对比度仅 3.24:1，低于 `@google/design.md` lint 要求的 WCAG AA 4.5:1。
 - `AGENTS.md` 负责工程规则、模块边界、数据语义和验证要求；本文件负责视觉调性、设计 token、组件形态和界面密度。
 - 如果本文件与更近作用域的模块级 `AGENTS.md` 冲突，模块级文档的行为语义优先；颜色、密度、圆角、层级和组件视觉默认继续遵循本文件。
 
@@ -169,11 +170,13 @@ AI Toolbox 的核心页面应当像工作台，而不是内容网站。
 
 ## 弹窗
 
-默认使用 Ant Design Modal 原生 chrome。不要重度覆盖 `.ant-modal-content`、`.ant-modal-header`、`.ant-modal-footer` 或 `.ant-modal-close`。
+默认使用 Ant Design Modal 原生 chrome。不要重度覆盖 `.ant-modal-container`（Ant Design 6 的弹窗内容容器）、历史版本使用的 `.ant-modal-content`、`.ant-modal-header`、`.ant-modal-footer` 或 `.ant-modal-close`。
 
-antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-modal-content` 的 `contentPadding` 承担，`.ant-modal-body` 默认无额外 padding）。不要在 `styles.body` / `.ant-modal-body` 上再叠加一层 padding，也不要给弹窗内容外层容器重复加 padding——否则会形成双重内边距，让预览编辑器、表格等内容间距过大。同理，自身已带 padding 的容器（如 Card、编辑器、section card）内部不要再套一层带 padding 的包装。需要微调内容间距时，优先使用内容自身或子元素的 margin。
+antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-modal-container` / 历史 `.ant-modal-content` 的 `contentPadding` 承担，`.ant-modal-body` 默认无额外 padding）。不要在 `styles.body` / `.ant-modal-body` 上再叠加一层 padding，也不要给弹窗内容外层容器重复加 padding——否则会形成双重内边距，让预览编辑器、表格等内容间距过大。同理，自身已带 padding 的容器（如 Card、编辑器、section card）内部不要再套一层带 padding 的包装。需要微调内容间距时，优先使用内容自身或子元素的 margin。
 
-普通弹窗只做必要 body padding 调整。高弹窗依赖 `web/App.css` 中的全局 viewport-safe modal 规则，不要重新添加一次性的 `top` 偏移或 max-height hack。
+全站圆角层级固定为：Card / Modal `12px`（`Card.borderRadiusLG: 12`、`Modal.borderRadiusLG: 12`，页面级 `.ant-collapse` 卡片同为 `12px`）、Table / Descriptions `8px`（`Table.headerBorderRadius: 8`、`Descriptions.borderRadiusLG: 8`）、控件 `6–7px`（Input / Select / Button / SegmentedTabs 等 `borderRadius: 7`、`borderRadiusSM: 6`）、弹窗内 section card `16px`。不要新增其它圆角档位。
+
+普通弹窗只做必要 body padding 调整。高弹窗依赖 `web/App.css` 中的全局 viewport-safe modal 规则（Ant Design 6 的 `.ant-modal-container`；历史版本为 `.ant-modal-content`），不要重新添加一次性的 `top` 偏移或 max-height hack。
 
 - 标准供应商表单与主要设置弹窗的宽度统一引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`（`min(920px, 92vw)`），禁止在各弹窗里散落硬编码像素宽度；`scripts/verify-form-modal-layout.mjs` 守护供应商弹窗必须引用该常量。
 - 只读配置预览弹窗统一引用 `web/components/common/configPreviewLayout.ts` 的宽度与高度常量，并在 `<Modal>` 上开启 `centered`，不要各自写 `calc(75vh - …)` 之类的局部尺寸。
@@ -197,7 +200,7 @@ antd Modal 内容区本身已自带内边距（非 wireframe 模式下由 `.ant-
 
 ## 表单
 
-弹窗表单默认优先横向布局：左侧 label，右侧输入或值。
+弹窗表单默认优先横向布局：左侧 label，右侧输入或值。**例外：模型表单 / 模型弹窗统一使用 `MODEL_FORM_LAYOUT`（`vertical`，常量在 `web/features/coding/shared/modelFormLayout.ts`）纵排**，让 JSON 编辑器、能力开关行与成对数值字段占满弹窗宽度；供应商表单仍默认横向。
 
 紧凑字段行推荐：
 
@@ -226,6 +229,7 @@ Provider、配置、Skills、MCP 和管理卡片应保持一致结构：
 - metadata 紧跟标题，不要被推到最右侧形成大空隙。
 - 状态和主操作容易扫读。
 - 重复卡片默认使用 `var(--color-border-card)` 和 `var(--shadow-card-sm)`。
+- 列表卡片（antd `Card` / `.ant-collapse` 卡片）圆角为 `12px`（`Card.borderRadiusLG: 12`）；紧凑卡片网格（`ProviderCompactCard`）为 `10px`（Skills 口径）。不要再按旧的 `8px` 卡片圆角实现或验收。
 
 选中或已应用状态可以使用 `var(--ant-color-primary)` 强调边框。Gateway 主供应商或 failover 状态可以使用语义状态色，但必须代表真实状态。
 
@@ -258,7 +262,7 @@ Gateway 是运维型工作台，不是装饰性报表。
 
 使用紧凑 Tab、状态 badge、高密度表格和明确的错误/健康文案。failover、usage-log-recorded 等后台事件只应静默刷新数据，不应弹全局 notification 打断用户。
 
-Gateway 辅助说明文字统一使用 `font-size: 11px` 和 `var(--color-text-secondary)`。
+Gateway 辅助说明文字统一使用 `font-size: 11px` 和 `var(--color-text-secondary)`（不要再使用 `10px` / `var(--color-text-tertiary)` 的旧口径）。
 
 ## 会话详情
 
@@ -272,30 +276,15 @@ Gateway 辅助说明文字统一使用 `font-size: 11px` 和 `var(--color-text-s
 
 ### 按钮密度与文字留白
 
-高信息密度不等于把按钮压扁。普通文字操作默认使用 30–32px 高度，文字 12–13px，行高 18–20px；上下保留约 5px 的可见留白，左右内边距 10–12px，图标与文字间距 6px。优先使用 Ant Design 默认尺寸，再按页面密度微调字体；不要把 `size="small"` 当作所有业务操作的默认值。
+高信息密度不等于把按钮压扁。按钮高度以共享控件基线为准：
 
-- `size="small"` 仅用于确实受表格行高或密集工具栏约束的操作。若 24px 按钮承载 14px 文字、导致字形接近上下边框，应增高按钮或缩小字体，不能只把文字塞进既有高度。
+- **紧凑工具条 / 卡片操作**：`26–28px` 高，`padding: 0 10px`，`border-radius: 6–7px`，文字 `12px / 20px`（`500` 字重），图标与文字间距 `6px`。统一使用 `AppButton`（`sm 26px` / `md 28px` / `lg 30px`）与 `AppIconButton`（`26×26px` / `28×28px`），不要在 feature 样式里手写重复的 `.actionButton` / `.iconButton`。
+- **常规表单 / 弹窗按钮**：高度 `28px`（Ant Design 全局 `controlHeight: 28`，`Button.controlHeight: 28`，`contentFontSize: 12`）。弹窗底部主次按钮使用 antd 默认 `28px` `<Button>`，或 `AppButton size="lg"`（`30px`）；不要再写 `30–32px` 旧基线。
+- `size="small"` 只用于确实受表格行高或密集工具栏约束的操作；任何尺寸下都不要把过大的文字塞进过矮的按钮，若字形贴近上下边框应增大按钮或减小字号（按钮文字统一 `12px`）。
 - “添加规则”“添加条目”等次级操作默认按内容宽度展示、靠近所属列表；不要因为父容器是纵向 flex 就拉伸为整行细长边框按钮。只有真正需要整行点击的选择项、移动端主操作等场景才使用全宽按钮。
 - “管理规则”“查看详情”等分区入口优先使用小图标配文字的轻量按钮，保留 hover、键盘 focus 和 disabled 状态；不必全部包成普通灰边框按钮。
-- 删除、更多等图标操作保持 28–32px 的稳定命中区域。hover 不改变宽高、padding 或字重，避免布局跳动。
+- 删除、更多等图标操作使用 `AppIconButton` 保持 `26×26px` / `28×28px` 的稳定命中区域。hover 不改变宽高、padding 或字重，避免布局跳动。
 - 圆角、颜色、边框和交互状态继续复用现有主题 token，不增加装饰性渐变或阴影。不要为单个页面覆盖整站 Ant Design 按钮样式。
-
-局部普通操作按钮可使用以下尺寸基线，按钮颜色和状态继续交给现有主题：
-
-```less
-.actionButton {
-  display: inline-flex;
-  align-self: flex-start;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 5px 12px;
-  border-radius: 6px;
-  font-size: 12px;
-  line-height: 20px;
-}
-```
 
 固定选项的下拉框必须容纳最长选项文字、箭头和内边距，例如“正则表达式”不能显示成“正则表…”。优先给控件足够的最小宽度，窄窗口再换行排列；省略号只用于长度不可预测的数据值，并提供完整内容的查看方式。
 
@@ -315,18 +304,35 @@ Gateway 辅助说明文字统一使用 `font-size: 11px` 和 `var(--color-text-s
 
 设置行、卡片工具栏和列表过滤区统一使用下面这套紧凑尺寸，确保 `Segmented`、搜索框和次级按钮并排时视觉齐平：
 
-- **分段切换器（Segmented，用于设置行二选一/多选一、列表视图/分类切换）**：优先复用共享组件 `web/components/common/SegmentedTabs`（`ManagementSegmented` 为其向后兼容的薄包装；除 `GatewayPage` 顶栏大切换器外，全仓分段切换统一使用 `SegmentedTabs`），**不加外边框**，靠比页面/卡片底面深一阶的实感滑槽区分轮廓（亮色约 6% 墨色混合底，暗色约 7% 白色混合底）；外槽 `padding: 2px`、`border-radius: 7px`（外总高 `26px`），选项 `height: 22px`、`padding: 0 10px`、`border-radius: 5px`、`font-size: 12px`、`line-height: 20px`；选中滑块用纯白/暗色抬升底 + 轻阴影与 `0.5px` 柔边，避免套双层边框，不要在此类场景直接使用 32px / 14px 的默认大号 antd `<Segmented>`。
+- **分段切换器（Segmented，用于设置行二选一/多选一、列表视图/分类切换）**：统一使用共享组件 `web/components/common/SegmentedTabs`（`ManagementSegmented` 为其向后兼容的薄包装，仅用于管理页旧调用点；新代码直接使用 `SegmentedTabs`），**全仓禁止新增 antd `<Segmented>`**。`GatewayPage` 顶栏右上角的视图切换器是自绘的 `34px` `.tabButton`（`GatewayPage.module.less`），不属于 antd `<Segmented>`，不要把它当作使用 antd `<Segmented>` 的例外。分段切换器**不加外边框**，靠比页面/卡片底面深一阶的实感滑槽区分轮廓（亮色约 6% 墨色混合底，暗色约 7% 白色混合底）；外槽 `padding: 2px`、`border-radius: 7px`（外总高 `26px`），选项 `height: 22px`、`padding: 0 10px`、`border-radius: 5px`、`font-size: 12px`、`line-height: 20px`；选中滑块用纯白/暗色抬升底 + 轻阴影与 `0.5px` 柔边，避免套双层边框。
 - **紧凑搜索 / 筛选输入框（用于卡片工具栏、模型查找、列表过滤、设置行内短输入）**：参考 Magpie 紧凑规格，`height: 26px`（最大不超过 `28px`），`padding: 0 9px`，`border-radius: 7px`，`border: 1px solid var(--color-border-secondary)`（或等价柔边），`font-size: 12px`，聚焦时边框切换为主色；不要在紧凑工具条或小卡片内放置 32px/36px 大号输入框。
-- **紧凑工具条次级按钮**：与分段切换器或 26px 搜索框并排在同一工具条时，保持 `height: 26–28px`、`padding: 0 10px`、`border-radius: 6–7px`、`font-size: 12px`、`line-height: 20px` 视觉齐平；独立表单、弹窗底部主次按钮继续遵循 `30–32px` 基线。
+- **紧凑工具条次级按钮**：与分段切换器或 26px 搜索框并排在同一工具条时，保持 `height: 26–28px`、`padding: 0 10px`、`border-radius: 6–7px`、`font-size: 12px`、`line-height: 20px` 视觉齐平；独立表单、弹窗底部主次按钮使用 antd 默认 `28px` 或 `AppButton size="lg"`（`30px`）。
 - **单行截断文字行高约束**：凡带 `overflow: hidden` / `text-overflow: ellipsis` 的单行文字（侧栏导航项、紧凑标签/徽章等），禁止使用 `line-height: 1`，13px 导航项行高至少 `20px`，10–12px 紧凑徽章行高至少 `16px`，防止裁切英文降部（`g/y/p/q/j`）。
+
+### 新增/修改 UI 必选组件决策表
+
+新增或修改任何可见 UI 前先按本表选型，不得在 feature 里另起一套控件或样式：
+
+| 场景 | 必选实现 | 约束 / 备注 |
+|---|---|---|
+| 紧凑工具条 / 卡片操作按钮 | `AppButton` / `AppIconButton`（`web/components/common/AppButton`） | 禁止手写重复的 `.actionButton` / `.iconButton`；`AppButton` 三档 `sm 26px` / `md 28px` / `lg 30px`，`AppIconButton` `26×26px` / `28×28px` |
+| 独立表单 / 弹窗底部按钮 | AntD `<Button>`（默认 `28px`）或 `AppButton size="lg"`（`30px`） | 不要写 `30–32px` 旧基线，也不要为单个页面覆盖全局按钮样式 |
+| 独立受控设置项开关 | `AppSwitch`（`md 32×19` / `sm 28×16`，品牌蓝） | 用于设置行、工具栏等非 `Form.Item` 场景，语义为 `role="switch"` |
+| `Form.Item` 托管开关 | AntD `<Switch>` | 已由全局 token 统一尺寸为 `32×19` / `28×16` |
+| 工具条 / 列表过滤 / 弹层搜索框 | `AppSearchInput`（`26px`） | 自带 IME 守卫与 `Esc` 清空；不要在紧凑工具条里放 32px/36px 输入框 |
+| 外部会 `form.setFieldsValue` 回写的表单字段 | `ImeSafeInput` / `ImeSafeAutoComplete` | 只给会被外部回写的字段使用，避免 WKWebView 打断 IME 组合 |
+| 普通弹窗表单输入框 | AntD `<Input>`（已统一 `28px / 12.5px`）或 `AppInput` | 普通表单字段不要无脑替换成 `ImeSafeInput` |
+| 分段切换（二选一 / 多选一 / 筛选 Tab） | `SegmentedTabs`（`web/components/common/SegmentedTabs`） | 禁止导入 antd `<Segmented>`；`ManagementSegmented` 仅作管理页兼容薄包装，新代码优先 `SegmentedTabs` |
+| 弹窗内提示条 | `InlineNotice`（`web/components/common/InlineNotice`） | 禁止 antd `<Alert>`（`scripts/verify-modal-alert.mjs` 机械守护） |
+| 字体 / 颜色 / 圆角 | `var(--font-sans)` / `var(--font-mono)` / `var(--color-*)` / `var(--ant-*)` | 禁止硬编码亮暗色和未定义变量（如 `--color-text`、`--font-family-mono`） |
 
 ### 共享基础控件（`web/components/common/`）
 
 跨页面复用的紧凑控件统一从 `web/components/common/` 引入，不要在 feature 里重新实现一套尺寸、圆角或状态样式。控件尺寸参考 Magpie 的精致紧凑基线，激活色与焦点色必须继续使用 AI Toolbox 品牌蓝 `var(--ant-color-primary, var(--color-primary))`，不得硬编码单一亮/暗色。
 
-- **`SegmentedTabs`**：全仓紧凑分段切换器的唯一实现（`ManagementSegmented` 只是薄包装，`GatewayPage` 顶栏大切换器除外）。外槽 `26px` 高、选项 `22px` 高、`12px / 20px` 文字；支持 `ArrowLeft` / `ArrowRight` 循环切换、`Home` / `End` 跳到首尾未禁用项，并配合 roving `tabIndex` 移动焦点；非选中计数徽标使用 `var(--color-text-secondary)` 保证小字号可读。
+- **`SegmentedTabs`**：全仓紧凑分段切换器的唯一实现（`ManagementSegmented` 只是管理页兼容薄包装；全仓禁止新增 antd `<Segmented>`）。外槽 `26px` 高、选项 `22px` 高、`12px / 20px` 文字；支持 `ArrowLeft` / `ArrowRight` 循环切换、`Home` / `End` 跳到首尾未禁用项，并配合 roving `tabIndex` 移动焦点；非选中计数徽标使用 `var(--color-text-secondary)` 保证小字号可读。
 - **`AppSwitch`**：设置项开关，语义为 `role="switch"` + `aria-checked`。尺寸分 `md`（`32×19px`，滑块 `15px`）与 `sm`（`28×16px`，滑块 `12px`）；关闭轨道使用 `var(--color-border-secondary)`（暗色为 `color-mix(in srgb, #ffffff 18%, var(--color-bg-container))`），开启轨道与焦点态使用品牌蓝；支持 `disabled`（`opacity: 0.48`）与 `loading`（滑块内微旋点并阻止点击）。
-- **`AppButton` / `AppIconButton`**：紧凑工具条、设置行和卡片操作按钮。`AppButton` 支持 `default` / `primary` / `subtle` / `ghost` / `danger` 五种 variant，以及 `sm`（`26px`）/ `md`（`28px`）/ `lg`（`30px`）三档高度；统一 `12px / 20px`、`500` 字重、`white-space: nowrap`，默认带极轻的 `default` 表面与细边框，按下时 `scale(0.98)`。`AppIconButton` 保持 `26×26px` / `28×28px` 稳定命中区域，支持 `ghost` / `default`、`danger` 与 `loading`，未传 `aria-label` 时自动回退到 `title`。独立表单和弹窗底部主次按钮继续可使用 `30px` 的 antd 基线或 `AppButton size="lg"`。
+- **`AppButton` / `AppIconButton`**：紧凑工具条、设置行和卡片操作按钮。`AppButton` 支持 `default` / `primary` / `subtle` / `ghost` / `danger` 五种 variant，以及 `sm`（`26px`）/ `md`（`28px`）/ `lg`（`30px`）三档高度；统一 `12px / 20px`、`500` 字重、`white-space: nowrap`，默认带极轻的 `default` 表面与细边框，按下时 `scale(0.98)`。`AppIconButton` 保持 `26×26px` / `28×28px` 稳定命中区域，支持 `ghost` / `default`、`danger` 与 `loading`，未传 `aria-label` 时自动回退到 `title`。独立表单和弹窗底部主次按钮使用 antd 默认 `28px` `<Button>` 或 `AppButton size="lg"`（`30px`）。
 - **`AppInput` / `AppSearchInput`**：紧凑输入框与工具条搜索框，统一 `7px` 圆角、`1px` 细边框，聚焦时边框切换为品牌蓝并叠加 `0 0 0 2px color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 16%, transparent)`。`AppInput` 支持 `sm`（`26px` / `12px`）与 `md`（`28px` / `12.5px`）、`prefix` / `suffix`、`allowClear` 与 `invalid`；`AppSearchInput` 默认 `sm`，自带 `14px` `Search` 图标、有值时的 `X` 清除按钮以及轻量 IME composition 守卫（组合期间不向外部上报 preedit，`compositionend` 时提交一次）。
 - **`InlineNotice`**：弹窗及其直接挂载子组件内的唯一紧凑提示条，取代 antd `<Alert>`；尺寸与语义颜色见「弹窗」。
 
@@ -346,7 +352,8 @@ Gateway 辅助说明文字统一使用 `font-size: 11px` 和 `var(--color-text-s
 - 使用 CSS Modules + Less。
 - 使用紧凑、稳定、可扫读的布局。
 - 让 metadata 靠近标题。
-- 弹窗表单默认横向布局。
+- 弹窗表单默认横向布局；模型表单统一纵排（`MODEL_FORM_LAYOUT`）。
+- 分段切换只用 `SegmentedTabs`，弹窗内提示只用 `InlineNotice`。
 - 同时检查亮色和暗色主题。
 - 用真实空态表达无数据。
 - UI 文案保持短、准、操作性强。

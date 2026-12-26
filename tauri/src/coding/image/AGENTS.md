@@ -6,7 +6,7 @@
 
 ## Source of Truth
 
-- 图片工作台的主数据分两层：SQLite JSONB 里的 `image_entity`（`kind=channel` / `job` / `asset`）元数据，以及 app data 下 `image-studio/assets/` 的真实图片文件；两者缺一不可。不再双写旧库；旧 SurrealDB 仅用于启动时一次性导入，备份默认包含资产文件，但用户可通过备份设置关闭 `backup_image_assets_enabled` 来减少备份体积。
+- 图片工作台的主数据分两层：SQLite JSONB 里的 `image_entity`（`kind=channel` / `job` / `asset`）元数据，以及 app data 下 `image-studio/assets/` 的真实图片文件；两者缺一不可。不再双写旧库，备份默认包含资产文件，但用户可通过备份设置关闭 `backup_image_assets_enabled` 来减少备份体积。
 - 前端表单、预览 data URL 和临时引用顺序都不是业务事实源；真正的任务记录由 `image_create_job` 写库后形成。
 - 下载、历史、备份恢复消费的是落盘后的图片资产文件，不是接口响应的临时 base64。
 

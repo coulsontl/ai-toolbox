@@ -3703,8 +3703,6 @@ trait NamedProviderTrayItem {
 trait NamedProviderTrayData {
     type Item: NamedProviderTrayItem;
 
-    #[allow(dead_code)]
-    fn title(&self) -> &str;
     fn current_display(&self) -> &str;
     fn items(&self) -> &[Self::Item];
 }
@@ -4059,9 +4057,6 @@ impl NamedProviderTrayItem for claude_tray::TrayProviderItem {
 
 impl NamedProviderTrayData for claude_tray::TrayProviderData {
     type Item = claude_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }
@@ -4087,9 +4082,6 @@ impl NamedProviderTrayItem for codex_tray::TrayProviderItem {
 
 impl NamedProviderTrayData for codex_tray::TrayProviderData {
     type Item = codex_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }
@@ -4115,9 +4107,6 @@ impl NamedProviderTrayItem for grok_tray::TrayProviderItem {
 
 impl NamedProviderTrayData for grok_tray::TrayProviderData {
     type Item = grok_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }
@@ -4158,9 +4147,6 @@ impl NamedProviderTrayItem for zcode_tray::TrayProviderItem {
 
 impl NamedProviderTrayData for zcode_tray::TrayProviderData {
     type Item = zcode_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }
@@ -4171,9 +4157,6 @@ impl NamedProviderTrayData for zcode_tray::TrayProviderData {
 
 impl NamedProviderTrayData for kimi_tray::TrayProviderData {
     type Item = kimi_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }
@@ -4199,9 +4182,6 @@ impl NamedProviderTrayItem for gemini_cli_tray::TrayProviderItem {
 
 impl NamedProviderTrayData for gemini_cli_tray::TrayProviderData {
     type Item = gemini_cli_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }
@@ -4227,9 +4207,6 @@ impl NamedProviderTrayItem for claude_desktop_tray::TrayProviderItem {
 
 impl NamedProviderTrayData for claude_desktop_tray::TrayProviderData {
     type Item = claude_desktop_tray::TrayProviderItem;
-    fn title(&self) -> &str {
-        &self.title
-    }
     fn current_display(&self) -> &str {
         &self.current_display
     }

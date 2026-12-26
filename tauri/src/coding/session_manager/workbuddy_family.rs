@@ -894,7 +894,7 @@ mod tests {
     /// `session-meta`/`ai-title` placement, subagent directories, and the
     /// actual scale of a used profile.
     #[test]
-    #[ignore]
+    #[ignore = "smoke test; requires WORKBUDDY_SMOKE_PROJECTS pointing at a real WorkBuddy profile"]
     fn workbuddy_family_real_projects_smoke() {
         let Ok(raw) = std::env::var("WORKBUDDY_SMOKE_PROJECTS") else {
             eprintln!("WORKBUDDY_SMOKE_PROJECTS is unset; nothing to smoke");

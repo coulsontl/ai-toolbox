@@ -356,8 +356,8 @@ const TomlEditor: FC<TomlEditorProps> = ({
 
   // Monaco theme based on app theme (or explicit theme prop)
   const monacoTheme = theme || (resolvedTheme === 'dark' ? 'vs-dark' : 'vs');
-  const borderColor = resolvedTheme === 'dark' ? 'var(--color-border-secondary)' : '#d9d9d9';
-  const placeholderColor = resolvedTheme === 'dark' ? 'rgba(255, 255, 255, 0.45)' : '#999';
+  const borderColor = 'var(--color-border-secondary)';
+  const placeholderColor = 'var(--color-text-tertiary)';
 
   // 可调整大小的高度状态
   const initialHeight = typeof height === 'number' ? height : parseInt(height, 10) || 300;

@@ -1,8 +1,9 @@
 import React from 'react';
-import { Modal, Button, Checkbox, message, Form, Input, Space, Tooltip, Switch, Radio } from 'antd';
+import { Modal, Button, Checkbox, message, Form, Input, Space, Tooltip, Radio } from 'antd';
 import { ClearOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import type { McpServer, McpTool, StdioConfig, HttpConfig } from '../../types';
 import * as mcpApi from '../../services/mcpApi';
@@ -303,7 +304,11 @@ export const McpSettingsModal: React.FC<McpSettingsModalProps> = ({
             <label className={styles.label}>{t('mcp.showInTray')}</label>
           </div>
           <div className={styles.inputArea}>
-            <Switch checked={showInTray} onChange={handleShowInTrayChange} />
+            <AppSwitch
+              checked={showInTray}
+              onChange={handleShowInTrayChange}
+              ariaLabel={t('mcp.showInTray')}
+            />
             <p className={styles.hint}>{t('mcp.showInTrayHint')}</p>
           </div>
         </div>
@@ -339,7 +344,11 @@ export const McpSettingsModal: React.FC<McpSettingsModalProps> = ({
           </div>
           <div className={styles.inputArea}>
             <Space>
-              <Switch checked={syncDisabledToOpencode} onChange={handleSyncDisabledToOpencodeChange} />
+              <AppSwitch
+                checked={syncDisabledToOpencode}
+                onChange={handleSyncDisabledToOpencodeChange}
+                ariaLabel={t('mcp.syncDisabledToOpencode')}
+              />
               <span className={styles.hint} style={{ margin: 0, fontStyle: 'italic' }}>{t('mcp.syncDisabledToOpencodeScope')}</span>
             </Space>
             <p className={styles.hint}>{t('mcp.syncDisabledToOpencodeHint')}</p>
@@ -398,9 +407,10 @@ export const McpSettingsModal: React.FC<McpSettingsModalProps> = ({
           </div>
           <p className={styles.hint}>{t('mcp.preferredToolsHint')}</p>
           <div className={styles.inlineOption}>
-            <Switch
+            <AppSwitch
               checked={limitAddMoreToPreferredTools}
               onChange={setLimitAddMoreToPreferredTools}
+              ariaLabel={t('mcp.limitAddMoreToPreferredTools')}
             />
             <span className={styles.optionLabel}>{t('mcp.limitAddMoreToPreferredTools')}</span>
           </div>

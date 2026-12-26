@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use futures_util::future::join_all;
 use serde_json::Value;
 use crate::host::Emitter;
 use tokio::process::Command;
@@ -12,18 +11,34 @@ use super::types::{
     OmpExtensionActionInput, OmpExtensionCommandResult, OmpExtensionInstallInput, OmpExtensionKind,
     OmpExtensionListResult, OmpExtensionScope, OmpExtensionSummary, OmpExtensionUpdateInput,
 };
+use crate::coding::cli_extensions::{self as shared, CliExtensionSpec};
 use crate::coding::cli_resolver::{
     apply_create_no_window_tokio, build_local_tokio_command, local_cli_missing_hint,
     resolve_local_omp_program,
 };
 use crate::coding::runtime_location::{self, RuntimeLocationInfo, RuntimeLocationMode};
-use crate::coding::url_utils::encode_url_path_segment;
 use crate::db::SqliteDbState;
-use crate::http_client;
 
-const NPM_REGISTRY_BASE_URL: &str = "https://registry.npmjs.org";
-const NPM_LATEST_LOOKUP_TIMEOUT_SECS: u64 = 8;
-const NPM_LATEST_LOOKUP_CONCURRENCY: usize = 6;
+/// OMP 与共享实现之间用到的差异（命令构造仍由 OMP 自己的 `omp plugin`
+/// runner 负责，这里只提供共享 helper 需要的身份与内置扩展前缀）。
+pub const OMP_EXTENSION_SPEC: CliExtensionSpec = CliExtensionSpec {
+    cli_name: "omp",
+    env_key: OMP_ENV_KEY,
+    offline_env_key: "PI_OFFLINE",
+    extensions_dir: OMP_EXTENSIONS_DIR,
+    protected_prefixes: &["omp-deck-", "ai-toolbox-"],
+    resource_type_keys: &[],
+    scan_timeout: std::time::Duration::from_secs(20),
+    wsl_sync_event: "wsl-sync-request-omp",
+};
+
+fn from_omp_kind(kind: OmpExtensionKind) -> shared::CliExtensionKind {
+    match kind {
+        OmpExtensionKind::Package => shared::CliExtensionKind::Package,
+        OmpExtensionKind::LocalFile => shared::CliExtensionKind::LocalFile,
+        OmpExtensionKind::LocalDirectory => shared::CliExtensionKind::LocalDirectory,
+    }
+}
 
 const WSL_OMP_COMMAND_SCRIPT: &str = r#"path_prefix=$1
 omp_root=$2
@@ -58,25 +73,6 @@ pub async fn get_omp_extensions_path_async(db: &SqliteDbState) -> Result<PathBuf
             .await?
             .host_path,
     ))
-}
-
-fn omp_wsl_path_prefix(linux_user_root: Option<&str>) -> String {
-    let Some(linux_user_root) = linux_user_root.filter(|root| !root.trim().is_empty()) else {
-        return String::new();
-    };
-    let linux_user_root = linux_user_root.trim_end_matches('/');
-    [
-        format!("{linux_user_root}/.local/share/mise/shims"),
-        format!("{linux_user_root}/.asdf/shims"),
-        format!("{linux_user_root}/.local/bin"),
-        format!("{linux_user_root}/.bun/bin"),
-        format!("{linux_user_root}/.volta/bin"),
-        format!("{linux_user_root}/.local/share/fnm/aliases/default/bin"),
-        format!("{linux_user_root}/.fnm/aliases/default/bin"),
-        format!("{linux_user_root}/.fnm/current/bin"),
-        format!("{linux_user_root}/.npm-global/bin"),
-    ]
-    .join(":")
 }
 
 /// Pins every `omp` invocation to the root this app selected.
@@ -127,7 +123,7 @@ async fn build_omp_command(
                 "-c",
                 WSL_OMP_COMMAND_SCRIPT,
                 "ai-toolbox-omp",
-                &omp_wsl_path_prefix(wsl.linux_user_root.as_deref()),
+                &shared::wsl_path_prefix(wsl.linux_user_root.as_deref()),
                 &wsl.linux_path,
                 "env",
             ]);
@@ -155,20 +151,6 @@ fn resolve_omp_cli_display_path(runtime_location: &RuntimeLocationInfo) -> Optio
     }
 }
 
-/// Append resolved CLI path so multi-`omp` PATH installs are diagnosable from UI errors.
-fn annotate_omp_command_error(message: String, local_program_label: Option<&str>) -> String {
-    let Some(label) = local_program_label
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return message;
-    };
-    if message.contains(label) {
-        return message;
-    }
-    format!("{message}\nomp_cli={label}")
-}
-
 fn build_omp_spawn_error(error: &std::io::Error, local_program_label: Option<&str>) -> String {
     let base_message = format!("Failed to run OMP plugin command: {error}");
     let manual_hint = crate::coding::cli_resolver::manual_cli_config_hint("omp");
@@ -191,7 +173,7 @@ fn build_omp_spawn_error(error: &std::io::Error, local_program_label: Option<&st
     } else {
         base_message
     };
-    annotate_omp_command_error(with_hint, local_program_label)
+    shared::annotate_cli_command_error(&OMP_EXTENSION_SPEC, with_hint, local_program_label)
 }
 
 fn posix_quote(value: &str) -> String {
@@ -244,7 +226,7 @@ pub(super) fn omp_login_command(location: &RuntimeLocationInfo) -> Option<String
                 "-c".to_string(),
                 WSL_OMP_COMMAND_SCRIPT.to_string(),
                 "ai-toolbox-omp".to_string(),
-                omp_wsl_path_prefix(wsl.linux_user_root.as_deref()),
+                shared::wsl_path_prefix(wsl.linux_user_root.as_deref()),
                 wsl.linux_path.clone(),
                 "env".to_string(),
                 "omp".to_string(),
@@ -303,7 +285,8 @@ pub(super) async fn run_omp_command(
     } else {
         "Unknown OMP plugin command failure".to_string()
     };
-    Err(annotate_omp_command_error(
+    Err(shared::annotate_cli_command_error(
+        &OMP_EXTENSION_SPEC,
         failure_message,
         local_program_label.as_deref(),
     ))
@@ -319,11 +302,6 @@ async fn probe_omp_cli_version(runtime_location: &RuntimeLocationInfo) -> Option
     } else {
         Some(trimmed.to_string())
     }
-}
-
-fn is_protected_local_extension_source(source: &str) -> bool {
-    let source = source.trim();
-    source.starts_with("omp-deck-") || source.starts_with("ai-toolbox-")
 }
 
 /// 解析 `omp plugin list --json` 输出:`{ "npm": [...], "marketplace": [...] }`。
@@ -453,7 +431,7 @@ fn scan_local_extensions(extensions_path: &Path) -> Result<Vec<OmpExtensionSumma
 
         result.push(OmpExtensionSummary {
             id: format!("local:{source}"),
-            built_in: is_protected_local_extension_source(&source),
+            built_in: shared::is_protected_local_extension_source(&OMP_EXTENSION_SPEC, &source),
             source,
             scope: OmpExtensionScope::User,
             kind,
@@ -468,108 +446,10 @@ fn scan_local_extensions(extensions_path: &Path) -> Result<Vec<OmpExtensionSumma
     Ok(result)
 }
 
-/// Parse `npm:name` / `npm:@scope/name` and optional trailing `@version` pin.
-/// Returns `(package_name, pinned_version)` when the source is an npm package.
-fn parse_npm_package_source(source: &str) -> Option<(String, Option<String>)> {
-    let trimmed = source.trim();
-    let without_prefix = trimmed.strip_prefix("npm:")?;
-    if without_prefix.is_empty() {
-        return None;
-    }
-
-    if let Some(rest) = without_prefix.strip_prefix('@') {
-        let (name_part, version_part) = match rest.rsplit_once('@') {
-            Some((name, version)) if name.contains('/') => (name, Some(version)),
-            _ => (rest, None),
-        };
-        if name_part.is_empty() || !name_part.contains('/') {
-            return None;
-        }
-        let package_name = format!("@{name_part}");
-        let pinned = version_part
-            .map(str::trim)
-            .filter(|version| !version.is_empty())
-            .map(str::to_string);
-        return Some((package_name, pinned));
-    }
-
-    let (name_part, version_part) = match without_prefix.rsplit_once('@') {
-        Some((name, version)) if !name.is_empty() => (name, Some(version)),
-        _ => (without_prefix, None),
-    };
-    if name_part.is_empty() || name_part.contains('/') {
-        return None;
-    }
-    let pinned = version_part
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
-        .map(str::to_string);
-    Some((name_part.to_string(), pinned))
-}
-
-fn is_version_newer(latest: &str, current: &str) -> bool {
-    let parse = |value: &str| -> Vec<u64> {
-        value
-            .trim()
-            .trim_start_matches('v')
-            .split(|ch: char| !ch.is_ascii_digit())
-            .filter(|part| !part.is_empty())
-            .filter_map(|part| part.parse::<u64>().ok())
-            .collect()
-    };
-    let latest_parts = parse(latest);
-    let current_parts = parse(current);
-    if latest_parts.is_empty() || current_parts.is_empty() {
-        return latest.trim() != current.trim() && !latest.trim().is_empty();
-    }
-
-    let max_len = latest_parts.len().max(current_parts.len());
-    for index in 0..max_len {
-        let left = latest_parts.get(index).copied().unwrap_or(0);
-        let right = current_parts.get(index).copied().unwrap_or(0);
-        if left > right {
-            return true;
-        }
-        if left < right {
-            return false;
-        }
-    }
-    false
-}
-
-async fn fetch_npm_latest_version(client: &reqwest::Client, package_name: &str) -> Option<String> {
-    let package_url = format!(
-        "{}/{}",
-        NPM_REGISTRY_BASE_URL,
-        encode_url_path_segment(package_name)
-    );
-    let response = client
-        .get(&package_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::USER_AGENT, "AI-Toolbox")
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let metadata = response.json::<Value>().await.ok()?;
-    metadata
-        .get("dist-tags")
-        .and_then(|dist_tags| dist_tags.get("latest"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
 async fn enrich_npm_update_availability(
     db: &SqliteDbState,
     extensions: Vec<OmpExtensionSummary>,
 ) -> Vec<OmpExtensionSummary> {
-    let client = match http_client::client_with_timeout(db, NPM_LATEST_LOOKUP_TIMEOUT_SECS).await {
-        Ok(client) => client,
-        Err(_) => return extensions,
-    };
-
     let mut package_names = Vec::new();
     let mut seen_names = HashSet::new();
     for extension in &extensions {
@@ -581,7 +461,9 @@ async fn enrich_npm_update_availability(
         // `parse_npm_package_source` requires the `npm:` prefix, so only npm
         // entries (whose id is `npm:...`) resolve — marketplace entries are
         // skipped here.
-        let Some((package_name, pinned_version)) = parse_npm_package_source(&extension.id) else {
+        let Some((package_name, pinned_version)) =
+            shared::parse_npm_package_source(&extension.id)
+        else {
             continue;
         };
         if pinned_version.is_some() {
@@ -600,22 +482,7 @@ async fn enrich_npm_update_availability(
         return extensions;
     }
 
-    let mut latest_by_package = HashMap::new();
-    for chunk in package_names.chunks(NPM_LATEST_LOOKUP_CONCURRENCY) {
-        let lookups = chunk.iter().map(|package_name| {
-            let client = client.clone();
-            let package_name = package_name.clone();
-            async move {
-                let latest = fetch_npm_latest_version(&client, &package_name).await;
-                (package_name, latest)
-            }
-        });
-        for (package_name, latest) in join_all(lookups).await {
-            if let Some(version) = latest {
-                latest_by_package.insert(package_name.to_ascii_lowercase(), version);
-            }
-        }
-    }
+    let latest_by_package = shared::fetch_latest_npm_versions(db, package_names).await;
 
     extensions
         .into_iter()
@@ -623,7 +490,8 @@ async fn enrich_npm_update_availability(
             if extension.kind != OmpExtensionKind::Package {
                 return extension;
             }
-            let Some((package_name, pinned_version)) = parse_npm_package_source(&extension.id)
+            let Some((package_name, pinned_version)) =
+                shared::parse_npm_package_source(&extension.id)
             else {
                 return extension;
             };
@@ -639,96 +507,13 @@ async fn enrich_npm_update_availability(
             let update_available = extension
                 .current_version
                 .as_deref()
-                .map(|current| is_version_newer(&latest_version, current))
+                .map(|current| shared::is_version_newer(&latest_version, current))
                 .unwrap_or(false);
             extension.latest_version = Some(latest_version);
             extension.update_available = update_available;
             extension
         })
         .collect()
-}
-
-fn merge_extensions(
-    omp_extensions: Vec<OmpExtensionSummary>,
-    local_extensions: Vec<OmpExtensionSummary>,
-) -> Vec<OmpExtensionSummary> {
-    let mut seen = HashSet::new();
-    let mut merged = Vec::new();
-
-    for extension in omp_extensions {
-        seen.insert(extension_identity(&extension));
-        merged.push(extension);
-    }
-    for extension in local_extensions {
-        let identity = extension_identity(&extension);
-        if seen.insert(identity) {
-            merged.push(extension);
-        }
-    }
-
-    merged
-}
-
-fn extension_identity(extension: &OmpExtensionSummary) -> String {
-    extension
-        .path
-        .as_deref()
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or(&extension.source)
-        .to_string()
-}
-
-fn delete_local_extension(
-    extensions_path: &Path,
-    input: &OmpExtensionActionInput,
-) -> Result<(), String> {
-    let source = input.source.trim();
-    if source.is_empty() {
-        return Err("OMP extension source cannot be empty".to_string());
-    }
-    if is_protected_local_extension_source(source) {
-        return Err("Built-in OMP extension cannot be deleted".to_string());
-    }
-
-    let target_path = input
-        .path
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| extensions_path.join(source));
-    let canonical_extensions_path = fs::canonicalize(extensions_path).map_err(|error| {
-        format!(
-            "Failed to resolve OMP extensions directory {}: {error}",
-            extensions_path.display()
-        )
-    })?;
-    let canonical_target_path = fs::canonicalize(&target_path).map_err(|error| {
-        format!(
-            "Failed to resolve OMP extension path {}: {error}",
-            target_path.display()
-        )
-    })?;
-    if !canonical_target_path.starts_with(&canonical_extensions_path) {
-        return Err(format!(
-            "OMP extension path is outside extensions directory: {}",
-            canonical_target_path.display()
-        ));
-    }
-
-    if canonical_target_path.is_dir() {
-        fs::remove_dir_all(&canonical_target_path).map_err(|error| {
-            format!(
-                "Failed to delete OMP extension directory {}: {error}",
-                canonical_target_path.display()
-            )
-        })
-    } else {
-        fs::remove_file(&canonical_target_path).map_err(|error| {
-            format!(
-                "Failed to delete OMP extension file {}: {error}",
-                canonical_target_path.display()
-            )
-        })
-    }
 }
 
 fn emit_extensions_changed(app: &crate::host::AppHandle, payload: &str) {
@@ -746,7 +531,14 @@ pub async fn list_omp_extensions(
     let raw = run_omp_command(&runtime_location, &["plugin", "list", "--json"]).await?;
     let omp_extensions = parse_plugin_list_json(&raw);
     let local_extensions = scan_local_extensions(&extensions_path)?;
-    let merged = merge_extensions(omp_extensions, local_extensions);
+    let merged = shared::merge_extension_lists(omp_extensions, local_extensions, |extension| {
+        extension
+            .path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or(&extension.source)
+            .to_string()
+    });
     let extensions = enrich_npm_update_availability(&db, merged).await;
     let cli_path = resolve_omp_cli_display_path(&runtime_location);
     let cli_version = probe_omp_cli_version(&runtime_location).await;
@@ -801,7 +593,18 @@ pub async fn uninstall_omp_extension(
     let kind = input.kind.unwrap_or(OmpExtensionKind::Package);
 
     if kind != OmpExtensionKind::Package {
-        delete_local_extension(&extensions_path, &input)?;
+        let action = shared::CliExtensionActionInput {
+            source: input.source.clone(),
+            scope: None,
+            kind: Some(from_omp_kind(kind)),
+            path: input.path.clone(),
+        };
+        shared::delete_local_extension_with_label(
+            &OMP_EXTENSION_SPEC,
+            &extensions_path,
+            &action,
+            "OMP ",
+        )?;
         emit_extensions_changed(&app, "omp-extensions");
         return Ok(OmpExtensionCommandResult {
             command: format!("delete {}", source),
@@ -920,21 +723,46 @@ mod tests {
     }
 
     #[test]
-    fn parses_npm_package_source_with_optional_pin() {
-        assert_eq!(
-            parse_npm_package_source("npm:context-mode"),
-            Some(("context-mode".to_string(), None))
-        );
-        assert_eq!(
-            parse_npm_package_source("npm:context-mode@1.2.3"),
-            Some(("context-mode".to_string(), Some("1.2.3".to_string())))
-        );
-        assert_eq!(
-            parse_npm_package_source("npm:@scope/name@0.1.0"),
-            Some(("@scope/name".to_string(), Some("0.1.0".to_string())))
-        );
-        assert_eq!(parse_npm_package_source("github:owner/repo"), None);
-        assert_eq!(parse_npm_package_source("file:./local"), None);
+    fn scan_local_extensions_filters_sorts_and_reports_core_fields() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let extensions_path = temp.path().join("extensions");
+        std::fs::create_dir_all(extensions_path.join("alpha")).expect("create alpha dir");
+        std::fs::write(extensions_path.join("alpha").join("index.ts"), "export {};")
+            .expect("write alpha index.ts");
+        std::fs::create_dir_all(extensions_path.join("empty-dir")).expect("create empty dir");
+        std::fs::create_dir_all(extensions_path.join("node_modules"))
+            .expect("create node_modules");
+        std::fs::write(extensions_path.join("beta.ts"), "export {};").expect("write beta.ts");
+        std::fs::write(extensions_path.join("notes.txt"), "ignored").expect("write notes.txt");
+        std::fs::write(extensions_path.join("types.d.ts"), "export {};").expect("write d.ts");
+        std::fs::write(extensions_path.join(".hidden.ts"), "export {};").expect("write hidden");
+        std::fs::write(extensions_path.join("omp-deck-builtin.ts"), "export {};")
+            .expect("write protected extension");
+        let alpha_path = extensions_path.join("alpha").to_string_lossy().to_string();
+
+        let extensions = scan_local_extensions(&extensions_path).expect("scan local extensions");
+
+        let sources: Vec<&str> = extensions.iter().map(|item| item.source.as_str()).collect();
+        assert_eq!(sources, vec!["alpha", "beta.ts", "omp-deck-builtin.ts"]);
+        assert_eq!(extensions[0].id, "local:alpha");
+        assert_eq!(extensions[0].kind, OmpExtensionKind::LocalDirectory);
+        assert_eq!(extensions[0].scope, OmpExtensionScope::User);
+        assert_eq!(extensions[0].path.as_deref(), Some(alpha_path.as_str()));
+        assert!(!extensions[0].built_in);
+        assert_eq!(extensions[1].id, "local:beta.ts");
+        assert_eq!(extensions[1].kind, OmpExtensionKind::LocalFile);
+        assert!(!extensions[1].built_in);
+        assert_eq!(extensions[2].kind, OmpExtensionKind::LocalFile);
+        assert!(extensions[2].built_in);
+        for extension in &extensions {
+            assert_eq!(extension.scope, OmpExtensionScope::User);
+            assert!(extension.current_version.is_none());
+            assert!(extension.latest_version.is_none());
+            assert!(!extension.update_available);
+        }
+
+        let missing = scan_local_extensions(&temp.path().join("missing")).expect("missing dir");
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -964,51 +792,10 @@ mod tests {
         assert_eq!(extensions[0].id, "npm:context-mode");
         assert_eq!(extensions[1].id, "npm:exa");
         for extension in &extensions {
-            let (package_name, _pinned) =
-                parse_npm_package_source(&extension.id).expect("npm id must parse");
+            let (package_name, _pinned) = shared::parse_npm_package_source(&extension.id)
+                .expect("npm id must parse");
             assert_eq!(package_name, extension.source);
         }
-    }
-
-    #[test]
-    fn compares_semverish_versions_for_update_detection() {
-        assert!(is_version_newer("1.2.4", "1.2.3"));
-        assert!(is_version_newer("2.0.0", "1.9.9"));
-        assert!(!is_version_newer("1.2.3", "1.2.3"));
-        assert!(!is_version_newer("1.2.3", "1.2.4"));
-        assert!(is_version_newer("v1.3.0", "1.2.9"));
-    }
-
-    #[test]
-    fn scans_local_file_and_directory_extensions() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let extensions_path = temp_dir.path();
-        fs::write(
-            extensions_path.join("single.ts"),
-            "export default () => {};",
-        )
-        .expect("write file extension");
-        fs::write(extensions_path.join("types.d.ts"), "").expect("write dts");
-        fs::create_dir(extensions_path.join("directory")).expect("mkdir directory");
-        fs::write(
-            extensions_path.join("directory").join("index.ts"),
-            "export default () => {};",
-        )
-        .expect("write directory extension");
-
-        let extensions = scan_local_extensions(extensions_path).expect("scan");
-        let sources: Vec<_> = extensions
-            .iter()
-            .map(|extension| (extension.source.as_str(), extension.kind))
-            .collect();
-
-        assert_eq!(
-            sources,
-            vec![
-                ("directory", OmpExtensionKind::LocalDirectory),
-                ("single.ts", OmpExtensionKind::LocalFile),
-            ]
-        );
     }
 
     #[test]

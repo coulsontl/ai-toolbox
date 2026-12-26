@@ -5,70 +5,14 @@ use super::types::{
 use crate::coding::db_id::db_extract_id;
 use serde_json::{json, Map, Value};
 
+pub(crate) use crate::coding::oh_my_openagent::adapter::{
+    clean_empty_values, deep_merge_json, get_bool_compat, get_opt_str_compat, get_str_compat,
+    safe_to_string_array,
+};
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-/// Helper function to get string value with backward compatibility (camelCase and snake_case)
-fn get_str_compat(value: &Value, snake_key: &str, camel_key: &str, default: &str) -> String {
-    value
-        .get(snake_key)
-        .or_else(|| value.get(camel_key))
-        .and_then(|v| v.as_str())
-        .unwrap_or(default)
-        .to_string()
-}
-
-/// Helper function to get optional string with backward compatibility
-fn get_opt_str_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option<String> {
-    value
-        .get(snake_key)
-        .or_else(|| value.get(camel_key))
-        .and_then(|v| v.as_str())
-        .map(String::from)
-}
-
-/// Helper function to get bool with backward compatibility
-pub fn get_bool_compat(value: &Value, snake_key: &str, camel_key: &str, default: bool) -> bool {
-    value
-        .get(snake_key)
-        .or_else(|| value.get(camel_key))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(default)
-}
-
-/// Deep merge two JSON Values recursively
-/// Overlay values will overwrite base values for the same keys
-pub fn deep_merge_json(base: &mut Value, overlay: &Value) {
-    if let (Some(base_obj), Some(overlay_obj)) = (base.as_object_mut(), overlay.as_object()) {
-        for (key, value) in overlay_obj {
-            if let Some(base_value) = base_obj.get_mut(key) {
-                if base_value.is_object() && value.is_object() {
-                    deep_merge_json(base_value, value);
-                } else {
-                    *base_value = value.clone();
-                }
-            } else {
-                base_obj.insert(key.clone(), value.clone());
-            }
-        }
-    }
-}
-
-/// Recursively remove empty objects and null values from a JSON value
-/// This is useful for cleaning up config files before writing
-pub fn clean_empty_values(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.retain(|_key, v| {
-                clean_empty_values(v);
-                // 删除空对象和 null 值，保留空数组
-                !(v.is_object() && v.as_object().unwrap().is_empty()) && !v.is_null()
-            });
-        }
-        _ => {}
-    }
-}
 
 fn get_u64_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option<u64> {
     value
@@ -584,39 +528,6 @@ pub fn to_db_value(content: &OhMyOpenCodeSlimConfigContent) -> Value {
         );
         json!({})
     })
-}
-
-/// Helper function to safely convert Value to Option<Vec<String>>, handling SurrealDB types
-fn safe_to_string_array(value: &Value) -> Option<Vec<String>> {
-    match value {
-        // Already an array of strings
-        Value::Array(arr) => {
-            let mut result = Vec::new();
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    result.push(s.to_string());
-                } else {
-                    // Non-string item, try to convert
-                    if let Ok(s) = serde_json::from_value(item.clone()) {
-                        result.push(s);
-                    } else {
-                        return None;
-                    }
-                }
-            }
-            Some(result)
-        }
-        // SurrealDB enum - try to parse
-        Value::String(s) if s.starts_with("enum(") => {
-            // Try to extract the value from enum format
-            let inner = s.trim_start_matches("enum(").trim_end_matches(')');
-            Some(vec![inner.to_string()])
-        }
-        _ => {
-            // Try generic conversion
-            serde_json::from_value(value.clone()).ok()
-        }
-    }
 }
 
 /// Convert database Value to OhMyOpenCodeSlimGlobalConfig with fault tolerance

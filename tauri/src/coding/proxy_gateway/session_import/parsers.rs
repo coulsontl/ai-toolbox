@@ -367,19 +367,7 @@ pub(super) fn parse_file(
     parse_generic_file(cli_key, path, fallback_timestamp)
 }
 
-/// [`parse_file`] with a label catalog the caller already resolved once for
-/// this job. Qoder's parser must not reopen `dynamic-texts.json` per file.
-#[allow(dead_code)]
-pub(super) fn parse_file_with_dynamic_labels(
-    cli_key: GatewayUsageTool,
-    path: &Path,
-    dynamic_labels: Option<&HashMap<String, String>>,
-    fallback_timestamp: i64,
-) -> Result<ParsedSession, String> {
-    parse_file_with_qoder_context(cli_key, path, dynamic_labels, None, fallback_timestamp)
-}
-
-/// [`parse_file_with_dynamic_labels`] with optional preloaded Qoder Desktop
+/// [`parse_file`] with optional dynamic labels and preloaded Qoder Desktop
 /// metadata context (`main.sqlite` + legacy `local.db`).
 pub(super) fn parse_file_with_qoder_context(
     cli_key: GatewayUsageTool,
@@ -432,24 +420,6 @@ pub(super) fn parse_file_with_qoder_context(
 /// reader-backed. Codex needs its companion lineage files and the dedicated
 /// adapters read extra side files, so they fail explicitly: an active plugin
 /// reader must never silently fall back to a host-process read.
-#[allow(dead_code)]
-pub(super) fn parse_file_from_reader(
-    cli_key: GatewayUsageTool,
-    path: &Path,
-    reader: Box<dyn BufRead>,
-    dynamic_labels: Option<&HashMap<String, String>>,
-    fallback_timestamp: i64,
-) -> Result<ParsedSession, String> {
-    parse_file_from_reader_with_qoder_context(
-        cli_key,
-        path,
-        reader,
-        dynamic_labels,
-        None,
-        fallback_timestamp,
-    )
-}
-
 pub(super) fn parse_file_from_reader_with_qoder_context(
     cli_key: GatewayUsageTool,
     path: &Path,

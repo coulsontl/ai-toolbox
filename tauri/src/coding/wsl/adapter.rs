@@ -178,7 +178,7 @@ fn directory_excludes_from_db_value(
 
 /// Convert database Value to FileMapping
 pub fn mapping_from_db_value(value: Value) -> FileMapping {
-    // Use db_extract_id to clean the SurrealDB record ID
+    // Use db_extract_id to extract the record ID and strip any legacy table prefix
     let id = db_id::db_extract_id(&value);
     let windows_path = value
         .get("windows_path")

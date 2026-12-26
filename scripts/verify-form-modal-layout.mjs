@@ -1,22 +1,26 @@
 /**
- * Guards that every coding provider / model form dialog uses ONE layout.
+ * Guards that coding provider / model form dialogs keep one layout per family.
  *
  * ## The rule
  *
- * Every one of these dialogs puts labels above their fields
- * (`layout="vertical"`, from `shared/modelFormLayout.ts`). That shape is what
- * gives a JSON editor or a capability-chip row the dialog's full width; a fixed
- * label column squeezed every control into the same narrow right-hand strip.
+ * - Provider family (`*ProviderFormModal.tsx` / `*ProviderModal.tsx`):
+ *   `layout="horizontal"` with `labelCol` / `wrapperCol`.
+ * - Model family (`*ModelFormModal.tsx` / `*ModelModal.tsx`, plus the shared
+ *   `web/components/common/ModelFormModal/index.tsx`): `layout={MODEL_FORM_LAYOUT}`
+ *   (`vertical`, from `shared/modelFormLayout.ts`). That shape is what gives a
+ *   JSON editor or a capability-chip row the dialog's full width; a fixed label
+ *   column squeezed every control into the same narrow right-hand strip.
  *
  * ## What the check is really about
  *
- * **Uniformity, not the direction.** The original bug was one dialog using
- * vertical while five used horizontal — the ZCode page read as two products'
- * chrome. A single dialog switching *back* to horizontal recreates exactly
- * that, so this script does not care which layout the files use as a group; it
- * cares that they cannot disagree, and that none of them smuggles a `labelCol`
- * in alongside `layout="vertical"` (a column wins over the layout, producing a
- * label that sits above the field *and* is indented by a phantom column).
+ * **Uniformity within each family, not one global direction.** The original bug
+ * was one dialog using vertical while five used horizontal — the ZCode page
+ * read as two products' chrome. A single dialog switching away from its
+ * family's layout recreates exactly that, so this script compares files only
+ * within their own family (provider vs model), and rejects a `labelCol` /
+ * `wrapperCol` smuggled in alongside a non-horizontal layout (a column wins
+ * over the layout, producing a label that sits above the field *and* is
+ * indented by a phantom column).
  *
  * ## Why this is a source scan
  *
@@ -25,9 +29,12 @@
  * made twice (the provider form, then the model form), each time discovered
  * only by looking at the screen.
  *
- * Scope is deliberately narrow: only files named `*ProviderFormModal.tsx` and
- * `*ModelFormModal.tsx`, plus the shared `ModelFormModal` itself. Elsewhere in
- * the app — single-field config modals, settings forms — any layout is fine.
+ * Scope is deliberately narrow: only files under `web/features/coding/**` named
+ * `*ProviderFormModal.tsx`, `*ProviderModal.tsx`, `*ModelFormModal.tsx` or
+ * `*ModelModal.tsx`, plus the shared `ModelFormModal` itself (skipping
+ * `node_modules` / `__tests__` / `fixtures`; `ShareProviderModal.tsx` is
+ * exempt). Elsewhere in the app — single-field config modals, settings forms,
+ * pricing / backup / privacy modals — any layout is fine and is NOT scanned.
  *
  * Two related conventions are guarded on the same governed files:
  *
@@ -35,7 +42,8 @@
  *   `help=` (antd's `help` collapses the row gap and hides `rules` errors).
  * - Every `*ProviderFormModal.tsx` / `*ProviderModal.tsx` passes
  *   `width={STANDARD_FORM_MODAL_WIDTH}` from `components/common/modalLayout.ts`
- *   instead of a per-file pixel width.
+ *   instead of a per-file pixel width (`ImportPluginProviderModal.tsx` is
+ *   exempt).
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -440,16 +448,30 @@ if (files.length === 0) {
 }
 
 if (violations.length > 0) {
-  console.error('Every coding provider/model dialog must use the same form layout.\n');
+  console.error('Coding provider/model dialogs must keep one form layout per family.\n');
   for (const violation of violations) {
     console.error(`  ${violation.file}${violation.line ? `:${violation.line}` : ''}`);
     console.error(`    ${violation.problem}\n`);
   }
-  console.error(
-    'Fix: import MODEL_FORM_LAYOUT from `features/coding/shared/modelFormLayout` and pass\n'
-      + '`layout={MODEL_FORM_LAYOUT}`. Never combine it with `labelCol` / `wrapperCol`.\n'
-      + 'See docs/new-cli-onboarding-sop.md §4.0.2-A.',
+  const familiesWithViolations = new Set(
+    violations.map((violation) => familyOf(String(violation.file).split(', ')[0])),
   );
+  for (const family of familiesWithViolations) {
+    if (family === 'model') {
+      console.error(
+        'Fix (model dialogs): import MODEL_FORM_LAYOUT from `features/coding/shared/modelFormLayout`\n'
+          + 'and pass `layout={MODEL_FORM_LAYOUT}`. Never combine it with `labelCol` / `wrapperCol`.\n'
+          + 'See docs/new-cli-onboarding-sop.md §4.0.2-A.',
+      );
+    } else {
+      console.error(
+        'Fix (provider dialogs): use `layout="horizontal"` (with `labelCol` / `wrapperCol`);\n'
+          + 'do not pass `MODEL_FORM_LAYOUT` here. Provider dialogs must also pass\n'
+          + '`width={STANDARD_FORM_MODAL_WIDTH}` from `@/components/common/modalLayout`.\n'
+          + 'See docs/new-cli-onboarding-sop.md §4.0.2-A.',
+      );
+    }
+  }
   process.exit(1);
 }
 

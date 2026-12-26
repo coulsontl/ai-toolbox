@@ -43,11 +43,6 @@ pub(super) struct GatewaySideStores {
 }
 
 impl GatewaySideStores {
-    #[allow(dead_code)]
-    pub(super) fn enrich_codex_request(&self, body: &mut serde_json::Value) -> usize {
-        self.codex_history.enrich_request(body)
-    }
-
     pub(super) fn enrich_codex_request_scoped(
         &self,
         session_scope: Option<&str>,

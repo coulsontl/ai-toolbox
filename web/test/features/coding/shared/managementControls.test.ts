@@ -1,47 +1,20 @@
 /// <reference types="node" />
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-const readSource = (relativePath: string) =>
-  readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+import {
+  extractCssBlock,
+  readRepoFile,
+  sliceBetween,
+} from '../../../helpers/sourceText.ts';
 
-const managementControlsSource = readSource(
-  '../../../../features/coding/shared/management/ManagementControls.tsx',
+const managementControlsSource = readRepoFile(
+  'web/features/coding/shared/management/ManagementControls.tsx',
 );
-const managementControlsStyles = readSource(
-  '../../../../features/coding/shared/management/ManagementControls.module.less',
+const managementControlsStyles = readRepoFile(
+  'web/features/coding/shared/management/ManagementControls.module.less',
 );
-
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-function extractCssBlock(source: string, selector: string): string {
-  const match = new RegExp(`^${escapeRegExp(selector)}\\s*\\{`, 'm').exec(source);
-  assert.ok(match, `Missing CSS block: ${selector}`);
-  const blockStart = match.index;
-  const braceStart = source.indexOf('{', blockStart);
-  let depth = 0;
-  for (let index = braceStart; index < source.length; index += 1) {
-    if (source[index] === '{') {
-      depth += 1;
-    } else if (source[index] === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(blockStart, index + 1);
-      }
-    }
-  }
-  throw new Error(`Unclosed CSS block: ${selector}`);
-}
-
-function sliceBetween(source: string, startMarker: string, endMarker: string): string {
-  const startIndex = source.indexOf(startMarker);
-  assert.notEqual(startIndex, -1, `Missing source marker: ${startMarker}`);
-  const endIndex = source.indexOf(endMarker, startIndex + startMarker.length);
-  assert.notEqual(endIndex, -1, `Missing source marker: ${endMarker}`);
-  return source.slice(startIndex, endIndex);
-}
 
 const managementButtonSource = sliceBetween(
   managementControlsSource,
@@ -110,10 +83,7 @@ test('ManagementSearchInput delegates to AppSearchInput with default width and a
   assert.match(managementSearchInputSource, /onChange=\{onChange\}/);
   assert.match(managementSearchInputSource, /ariaLabel=\{ariaLabel \?\? placeholder\}/);
   assert.match(managementSearchInputSource, /styles\.searchControl/);
-  assert.match(
-    managementSearchInputSource,
-    /className=\{\[styles\.searchControl, className \?\? ''\]\.filter\(Boolean\)\.join\(' '\)\}/,
-  );
+  assert.match(managementSearchInputSource, /className=\{[^}]*styles\.searchControl/);
 
   const searchControlBlock = extractCssBlock(managementControlsStyles, '.searchControl');
   assert.match(searchControlBlock, /width:\s*min\(280px, 100%\);/);

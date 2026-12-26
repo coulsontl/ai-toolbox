@@ -259,9 +259,7 @@ fn resolve_legacy_cross_platform_user_path(raw_path: &str) -> Option<PathBuf> {
             None
         };
         (Some(3), appdata_start)
-    } else if parts.len() >= 3 && parts[0] == "Users" {
-        (Some(2), None)
-    } else if parts.len() >= 3 && parts[0] == "home" {
+    } else if parts.len() >= 3 && (parts[0] == "Users" || parts[0] == "home") {
         (Some(2), None)
     } else {
         (None, None)

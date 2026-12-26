@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use crate::coding::open_code::shell_env;
 use crate::coding::{
-    claude_code, codebuddy, codex, dsh, gemini_cli, grok, hermes, kimi, oh_my_pi, omo_native,
-    open_claw, open_code, pi, workbuddy, zcode,
+    claude_code, codebuddy, codex, dsh, env_home_dir, gemini_cli, grok, hermes, kimi, oh_my_pi,
+    omo_native, open_claw, open_code, pi, workbuddy, zcode,
 };
 use crate::db::helpers::{db_get, db_patch_fields};
 use crate::db::schema::{Cli, CliConfigKind, DbTable};
@@ -564,7 +564,7 @@ async fn get_unified_omo_config_path_async(
 }
 
 fn resolve_unified_omo_config_path() -> Result<PathBuf, String> {
-    let home = get_home_dir()?;
+    let home = env_home_dir()?;
     let dir = home.join(OMO_UNIFIED_DIR);
     let jsonc = dir.join(format!("{OMO_UNIFIED_BASENAME}.jsonc"));
     let json = dir.join(format!("{OMO_UNIFIED_BASENAME}.json"));
@@ -824,7 +824,7 @@ fn get_claude_mcp_config_path_from_location(
             &format!("{}/.claude.json", linux_config_root.trim_end_matches('/')),
         ))
     } else if location.source == "default" {
-        Ok(get_home_dir()?.join(".claude.json"))
+        Ok(env_home_dir()?.join(".claude.json"))
     } else {
         Ok(location.host_path.join(".claude.json"))
     }
@@ -844,13 +844,6 @@ fn resolve_claude_plugins_dir_uncached(location: &RuntimeLocationInfo) -> PathBu
     }
 
     location.host_path.join("plugins")
-}
-
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
 }
 
 pub fn get_claude_wsl_target_path(db: &crate::db::SqliteDbState, file_name: &str) -> String {
@@ -1564,7 +1557,7 @@ fn resolve_omo_native_path_without_db() -> (PathBuf, String) {
         }
     }
 
-    let home = get_home_dir().unwrap_or_else(|_| PathBuf::from("~"));
+    let home = env_home_dir().unwrap_or_else(|_| PathBuf::from("~"));
     let branded = home.join(omo_constants::OMO_NATIVE_CONFIG_DIR);
     let canonical = branded.join("agent");
     if canonical

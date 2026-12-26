@@ -14,7 +14,7 @@ use std::path::Path;
 use crate::host::Emitter;
 
 use super::constants;
-use super::types::{OmoNativeMcpServer, OmoNativeProvider, OmoNativeProviderInput, OmoNativeSkill};
+use super::types::{OmoNativeMcpServer, OmoNativeProvider, OmoNativeProviderInput};
 use crate::db::SqliteDbState;
 
 // ============================================================================
@@ -599,60 +599,8 @@ pub async fn delete_omo_native_mcp_server(
 }
 
 // ============================================================================
-// Skills
+// Tests
 // ============================================================================
-
-/// 列出 `<agentDir>/skills/` 下的 skill 目录。
-#[ai_toolbox_rpc_macros::command]
-pub async fn list_omo_native_skills(
-    state: crate::host::State<'_, SqliteDbState>,
-) -> Result<Vec<OmoNativeSkill>, String> {
-    let db = state.db();
-    let dir = agent_dir(&db).await?.join(constants::OMO_NATIVE_SKILLS_DIR);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-
-    let entries =
-        fs::read_dir(&dir).map_err(|e| format!("Failed to read skills directory: {}", e))?;
-    let mut skills: Vec<OmoNativeSkill> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        skills.push(OmoNativeSkill {
-            description: read_skill_description(&path),
-            name,
-            path: path.to_string_lossy().to_string(),
-        });
-    }
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(skills)
-}
-
-/// 从 `SKILL.md` 的 YAML frontmatter 读 description（失败返回 None，不影响列表）。
-fn read_skill_description(skill_dir: &Path) -> Option<String> {
-    let content = fs::read_to_string(skill_dir.join("SKILL.md")).ok()?;
-    let mut lines = content.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    for line in lines {
-        let line = line.trim();
-        if line == "---" {
-            break;
-        }
-        if let Some(value) = line.strip_prefix("description:") {
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {

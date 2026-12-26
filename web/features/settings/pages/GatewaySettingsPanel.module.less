@@ -304,7 +304,7 @@
 
   :global(.ant-select-content),
   :global(.ant-select-input) {
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    font-family: var(--font-mono);
     font-size: 11px;
   }
 
@@ -500,13 +500,13 @@
      even though the field itself is this narrow. */
   width: 84px;
 
-  :global(.ant-select-selector) {
+  &:global(.ant-select) {
     font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
 
   :global(.ant-select-selection-item),
-  :global(.ant-select-selection-search-input) {
+  :global(.ant-select-input) {
     font-variant-numeric: tabular-nums;
   }
 }
@@ -527,7 +527,7 @@
   background: var(--color-bg-base);
   color: var(--color-text-primary);
   font: inherit;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-family: var(--font-mono);
   font-size: 11px;
   text-align: left;
   outline: none;
@@ -699,18 +699,18 @@
 }
 
 .cliTag_green {
-  background: color-mix(in srgb, #52c41a 14%, var(--color-bg-container));
-  color: #52c41a;
+  background: color-mix(in srgb, var(--color-status-success) 14%, var(--color-bg-container));
+  color: var(--color-status-success);
 }
 
 .cliTag_orange {
-  background: color-mix(in srgb, #faad14 16%, var(--color-bg-container));
-  color: #faad14;
+  background: color-mix(in srgb, var(--color-status-warning) 16%, var(--color-bg-container));
+  color: var(--color-status-warning);
 }
 
 .cliTag_red {
-  background: color-mix(in srgb, #ff4d4f 14%, var(--color-bg-container));
-  color: #ff4d4f;
+  background: color-mix(in srgb, var(--color-status-error) 14%, var(--color-bg-container));
+  color: var(--color-status-error);
 }
 
 .cliTag_gray {

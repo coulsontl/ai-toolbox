@@ -10,7 +10,12 @@ use serde_json::{json, Value};
 // ============================================================================
 
 /// Helper function to get string value with backward compatibility (camelCase and snake_case)
-fn get_str_compat(value: &Value, snake_key: &str, camel_key: &str, default: &str) -> String {
+pub(crate) fn get_str_compat(
+    value: &Value,
+    snake_key: &str,
+    camel_key: &str,
+    default: &str,
+) -> String {
     value
         .get(snake_key)
         .or_else(|| value.get(camel_key))
@@ -20,7 +25,11 @@ fn get_str_compat(value: &Value, snake_key: &str, camel_key: &str, default: &str
 }
 
 /// Helper function to get optional string with backward compatibility
-fn get_opt_str_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option<String> {
+pub(crate) fn get_opt_str_compat(
+    value: &Value,
+    snake_key: &str,
+    camel_key: &str,
+) -> Option<String> {
     value
         .get(snake_key)
         .or_else(|| value.get(camel_key))
@@ -29,7 +38,12 @@ fn get_opt_str_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option
 }
 
 /// Helper function to get bool with backward compatibility
-pub fn get_bool_compat(value: &Value, snake_key: &str, camel_key: &str, default: bool) -> bool {
+pub(crate) fn get_bool_compat(
+    value: &Value,
+    snake_key: &str,
+    camel_key: &str,
+    default: bool,
+) -> bool {
     value
         .get(snake_key)
         .or_else(|| value.get(camel_key))
@@ -39,7 +53,7 @@ pub fn get_bool_compat(value: &Value, snake_key: &str, camel_key: &str, default:
 
 /// Deep merge two JSON Values recursively
 /// Overlay values will overwrite base values for the same keys
-pub fn deep_merge_json(base: &mut Value, overlay: &Value) {
+pub(crate) fn deep_merge_json(base: &mut Value, overlay: &Value) {
     if let (Some(base_obj), Some(overlay_obj)) = (base.as_object_mut(), overlay.as_object()) {
         for (key, value) in overlay_obj {
             if let Some(base_value) = base_obj.get_mut(key) {
@@ -57,7 +71,7 @@ pub fn deep_merge_json(base: &mut Value, overlay: &Value) {
 
 /// Recursively remove empty objects and null values from a JSON value
 /// This is useful for cleaning up config files before writing
-pub fn clean_empty_values(value: &mut Value) {
+pub(crate) fn clean_empty_values(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.retain(|_key, v| {
@@ -108,8 +122,8 @@ pub fn to_db_value(content: &OhMyOpenAgentAgentsProfileContent) -> Value {
     })
 }
 
-/// Helper function to safely convert Value to Option<Vec<String>>, handling SurrealDB types
-fn safe_to_string_array(value: &Value) -> Option<Vec<String>> {
+/// Helper function to safely convert Value to Option<Vec<String>>.
+pub(crate) fn safe_to_string_array(value: &Value) -> Option<Vec<String>> {
     match value {
         // Already an array of strings
         Value::Array(arr) => {
@@ -128,7 +142,7 @@ fn safe_to_string_array(value: &Value) -> Option<Vec<String>> {
             }
             Some(result)
         }
-        // SurrealDB enum - try to parse
+        // Legacy enum(...) string - try to parse
         Value::String(s) if s.starts_with("enum(") => {
             // Try to extract the value from enum format
             let inner = s.trim_start_matches("enum(").trim_end_matches(')');

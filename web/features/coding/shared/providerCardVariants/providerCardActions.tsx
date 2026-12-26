@@ -1,5 +1,6 @@
 import React from 'react';
-import { Button, Switch, Tooltip } from 'antd';
+import { Button, Tooltip } from 'antd';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { useTranslation } from 'react-i18next';
 import type { ProviderCardActions } from './types';
 
@@ -140,7 +141,12 @@ export const ProviderEnabledSwitch: React.FC<{
 }> = ({ isDisabled, onToggleDisabled, tooltip = true }) => {
   const { t } = useTranslation();
   const control = (
-    <Switch size="small" checked={!isDisabled} onChange={onToggleDisabled} />
+    <AppSwitch
+      size="sm"
+      checked={!isDisabled}
+      onChange={onToggleDisabled}
+      ariaLabel={isDisabled ? t('common.provider.disabled') : t('common.provider.enabled')}
+    />
   );
   return tooltip ? (
     <Tooltip title={isDisabled ? t('common.provider.disabled') : t('common.provider.enabled')}>

@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 /// Check whether a line is a top-level YAML mapping key (column 0, not a
 /// comment / sequence item, contains `:` followed by whitespace or EOL).
-fn is_top_level_key_line(line: &str) -> bool {
+pub(crate) fn is_top_level_key_line(line: &str) -> bool {
     if line.is_empty() {
         return false;
     }

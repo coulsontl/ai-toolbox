@@ -10,7 +10,7 @@ import { useTranslation } from 'react-i18next';
  *
  * `SERVICE_TIER_LABELS` are proper nouns (the `name` field codex writes into
  * the catalog), not translatable copy, so they are a static map rather than
- * i18n keys — mirrors how `ReasoningLevelsEditor` renders raw effort ids.
+ * i18n keys.
  */
 const CODEX_SERVICE_TIERS = ['priority', 'ultrafast'] as const;
 const SERVICE_TIER_LABELS: Record<string, string> = {
@@ -35,8 +35,6 @@ interface ServiceTiersEditorProps {
  * (Fast / Ultrafast, multi-select, stays open). Unlike reasoning levels there
  * is no "default" selector — `service_tiers` only declares which speed tiers
  * the model advertises; codex picks the active tier at request time.
- *
- * Ported from the same pattern as `ReasoningLevelsEditor` (antd).
  */
 function ServiceTiersEditor({ tiers, onTiersChange }: ServiceTiersEditorProps) {
   const { t } = useTranslation();

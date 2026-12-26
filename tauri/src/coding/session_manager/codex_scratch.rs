@@ -978,7 +978,7 @@ mod tests {
     /// prefix, a trust key that will not compare, an archived sibling that does
     /// not resolve.
     #[test]
-    #[ignore]
+    #[ignore = "smoke test; requires CODEX_SMOKE_WSL_HOME pointing at a real WSL Codex home"]
     fn codex_scratch_wsl_smoke() {
         let Ok(home) = std::env::var("CODEX_SMOKE_WSL_HOME") else {
             return;
@@ -1163,7 +1163,7 @@ mod tests {
     ///
     /// Run with `cargo test --lib -- --ignored codex_scratch_local_smoke`.
     #[test]
-    #[ignore]
+    #[ignore = "smoke test; requires CODEX_SMOKE_LOCAL_FIXTURE or CODEX_SMOKE_LOCAL_HOME fixture"]
     fn codex_scratch_local_smoke() {
         if let Ok(fixture) = std::env::var("CODEX_SMOKE_LOCAL_FIXTURE") {
             local_clean_smoke(&PathBuf::from(fixture));

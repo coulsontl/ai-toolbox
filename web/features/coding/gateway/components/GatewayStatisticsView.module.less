@@ -197,7 +197,7 @@
    a separator character, so the hint reads the same in every locale. */
 .unpricedModelName {
   margin-inline-end: 4px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-family: var(--font-mono);
   font-size: 10px;
 }
 
@@ -259,11 +259,12 @@
   width: auto;
   min-width: 86px;
 
-  :global(.ant-select-selector) {
+  &:global(.ant-select) {
     padding: 0 4px !important;
   }
 
-  :global(.ant-select-selection-item) {
+  :global(.ant-select-selection-item),
+  :global(.ant-select-content-value) {
     color: var(--color-text-primary);
     font-size: 13px;
   }
@@ -590,7 +591,7 @@
   border-radius: 4px;
   background: var(--color-bg-elevated);
   color: var(--color-text-tertiary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-family: var(--font-mono);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -696,7 +697,7 @@
   border-radius: 4px;
   background: var(--color-bg-elevated);
   color: var(--color-text-tertiary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-family: var(--font-mono);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;

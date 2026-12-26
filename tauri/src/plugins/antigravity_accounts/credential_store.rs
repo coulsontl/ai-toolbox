@@ -23,19 +23,20 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 
 const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(feature = "desktop", target_os = "windows"), test))]
 const WINDOWS_CREDENTIAL_MAX_BLOB_BYTES: usize = 5 * 512;
 pub const DESKTOP_FALLBACK_FILE: &str = "jetski-standalone-oauth-token";
 pub const CLI_FALLBACK_TOKEN_FILE: &str = "antigravity-oauth-token";
 pub const DESKTOP_CREDENTIAL_SCOPE_FILE: &str = "credential-user-scope";
 
 /// Credential-store target/account name used by `agy`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(feature = "desktop", target_os = "windows"), test))]
 pub const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity";
 /// Service part of the macOS Keychain `service`/`account` pair.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub const ANTIGRAVITY_CREDENTIAL_SERVICE: &str = "gemini";
 /// Account part of the macOS Keychain `service`/`account` pair.
+#[cfg(any(feature = "desktop", test))]
 pub const ANTIGRAVITY_CREDENTIAL_ACCOUNT: &str = "antigravity";
 
 /// Injectable boundary for account-switch round trips without touching real
@@ -142,7 +143,7 @@ fn normalize_credential_secret(secret: &str) -> Result<String, String> {
 /// limit, drop only the `id_token` and preserve its email as `id_token_email`
 /// (`agy` 1.5's own shape). Every other field, including unknown future ones,
 /// stays intact. If the result still exceeds the limit, report an error.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(feature = "desktop", target_os = "windows"), test))]
 fn fit_windows_credential_payload(contents: &str) -> Result<String, String> {
     if contents.len() <= WINDOWS_CREDENTIAL_MAX_BLOB_BYTES {
         return Ok(contents.to_string());

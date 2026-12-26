@@ -9,7 +9,7 @@
 // `web/App.css` CSS variables, so the plugin console follows the global
 // light / dark theme variables without keeping a second palette.
 
-.pluginThemeLight() {
+.pluginThemeCommon() {
   /* Canvas, surfaces, borders and text follow the global theme tokens */
   --pl-bg: var(--color-bg-layout);
   --pl-surface: var(--color-bg-container);
@@ -26,11 +26,6 @@
   /* Accent follows the app-wide primary blue; tints are derived from the live
      token so light and dark stay aligned with Ant Design and App.css. */
   --pl-accent: var(--ant-color-primary, var(--color-primary));
-  --pl-accent-hover: var(--ant-color-primary-hover, #40a9ff);
-  --pl-accent-text: var(--ant-color-primary-active, #096dd9);
-  --pl-accent-bg: var(--color-bg-selected);
-  --pl-accent-bg-hover: color-mix(in srgb, var(--pl-accent) 16%, var(--pl-surface));
-  --pl-accent-border: color-mix(in srgb, var(--pl-accent) 26%, transparent);
 
   /* Protocol badge hues come from the Ant Design palette; the hex values are
      only fallbacks for contexts where the palette tokens are unavailable. */
@@ -44,6 +39,16 @@
   --pl-protocol-image: var(--ant-volcano-6, #fa541c);
   --pl-protocol-video: var(--ant-red-6, #f5222d);
   --pl-protocol-audio: var(--ant-orange-6, #fa8c16);
+}
+
+.pluginThemeLight() {
+  .pluginThemeCommon();
+
+  --pl-accent-hover: var(--ant-color-primary-hover, #40a9ff);
+  --pl-accent-text: var(--ant-color-primary-active, #096dd9);
+  --pl-accent-bg: var(--color-bg-selected);
+  --pl-accent-bg-hover: color-mix(in srgb, var(--pl-accent) 16%, var(--pl-surface));
+  --pl-accent-border: color-mix(in srgb, var(--pl-accent) 26%, transparent);
 
   /* Toned semantic colors */
   --pl-success: #15803d;
@@ -67,38 +72,15 @@
 
 .pluginThemeDark() {
   /* Dark mode inherits the same global tokens; the dark palette lives in App.css. */
-  --pl-bg: var(--color-bg-layout);
-  --pl-surface: var(--color-bg-container);
-  --pl-surface-raised: var(--color-bg-elevated);
-  --pl-surface-hover: var(--color-bg-hover);
-  --pl-border: var(--color-border);
-  --pl-border-strong: var(--color-border-secondary);
-  --pl-divider: var(--color-border-card-subtle);
-
-  --pl-text-primary: var(--color-text-primary);
-  --pl-text-secondary: var(--color-text-secondary);
-  --pl-text-muted: var(--color-text-tertiary);
+  .pluginThemeCommon();
 
   /* Dark mode keeps the same primary family; the hover alias doubles as the
      readable light-blue text on low-saturation accent tints. */
-  --pl-accent: var(--ant-color-primary, var(--color-primary));
   --pl-accent-hover: var(--ant-color-primary-hover, #3c9ae8);
   --pl-accent-text: var(--ant-color-primary-hover, var(--ant-color-primary, #3c9ae8));
   --pl-accent-bg: color-mix(in srgb, var(--pl-accent) 18%, transparent);
   --pl-accent-bg-hover: color-mix(in srgb, var(--pl-accent) 26%, transparent);
   --pl-accent-border: color-mix(in srgb, var(--pl-accent) 34%, transparent);
-
-  /* Same Ant Design palette hues as light mode; tints adapt via the surface. */
-  --pl-protocol-chat: var(--ant-blue-6, #1677ff);
-  --pl-protocol-responses: var(--ant-purple-6, #722ed1);
-  --pl-protocol-anthropic: var(--ant-gold-6, #faad14);
-  --pl-protocol-gemini: var(--ant-green-6, #52c41a);
-  --pl-protocol-embedding: var(--ant-cyan-6, #13c2c2);
-  --pl-protocol-rerank: var(--ant-geekblue-6, #2f54eb);
-  --pl-protocol-decision: var(--ant-magenta-6, #eb2f96);
-  --pl-protocol-image: var(--ant-volcano-6, #fa541c);
-  --pl-protocol-video: var(--ant-red-6, #f5222d);
-  --pl-protocol-audio: var(--ant-orange-6, #fa8c16);
 
   --pl-success: #4ade80;
   --pl-success-bg: rgba(34, 197, 94, 0.14);

@@ -243,18 +243,6 @@ pub(super) fn parse(
     )
 }
 
-/// Parse one transcript from a stream a `SourceReaderSession` supplied.
-#[allow(dead_code)]
-pub(super) fn parse_from_reader(
-    tool: GatewayUsageTool,
-    path: &Path,
-    reader: Box<dyn BufRead>,
-    dynamic_labels: &HashMap<String, String>,
-    fallback: i64,
-) -> Result<ParsedSession, String> {
-    parse_from_reader_with_context(tool, path, reader, dynamic_labels, None, fallback)
-}
-
 /// Parse one transcript stream with preloaded Desktop metadata context.
 ///
 /// The parser itself never touches the host filesystem, preserving plugin

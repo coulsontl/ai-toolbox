@@ -11,12 +11,12 @@
   user-select: none;
 
   &:hover {
-    color: #1890ff;
-    background: rgba(24, 144, 255, 0.06);
+    color: var(--ant-color-primary, var(--color-primary));
+    background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 8%, transparent);
   }
 
   &.active {
-    color: #1890ff;
+    color: var(--ant-color-primary, var(--color-primary));
   }
 }
 

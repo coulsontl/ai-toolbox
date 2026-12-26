@@ -1,17 +1,12 @@
 use super::super::error::ProtocolConversionError;
 use super::super::llm::{Request, Response};
 use super::super::traits::OutboundTransformer;
-use super::super::types::AiProtocol;
 use super::convert::{gemini_response_to_llm, llm_request_to_gemini};
 use serde_json::Value;
 
 pub struct GeminiOutbound;
 
 impl OutboundTransformer for GeminiOutbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::GeminiNative
-    }
-
     fn request_from_llm(&self, request: Request) -> Result<Value, ProtocolConversionError> {
         let body = llm_request_to_gemini(request);
         // Gemini requires at least one user or model turn; system/developer

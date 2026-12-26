@@ -12,6 +12,9 @@ use super::constants::{
 };
 use super::types::*;
 use crate::coding::db_id::db_new_id;
+use crate::coding::mcp::yaml_sync::{
+    atomic_write_bytes, is_top_level_key_line, json_value_to_yaml, read_yaml_object_or_empty,
+};
 use crate::coding::open_code::shell_env;
 use crate::coding::prompt_file::{read_prompt_content_file, write_prompt_content_file};
 use crate::coding::runtime_location;
@@ -67,19 +70,6 @@ fn get_hermes_config_dir_from_shell() -> Option<PathBuf> {
     shell_env::get_env_from_shell_config(HERMES_ENV_KEY)
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
-}
-
-/// Resolve the config dir without consulting the DB: env -> shell -> default.
-fn resolve_hermes_config_dir_without_db() -> Result<PathBuf, String> {
-    if let Ok(env_path) = std::env::var(HERMES_ENV_KEY) {
-        if !env_path.trim().is_empty() {
-            return Ok(PathBuf::from(env_path));
-        }
-    }
-    if let Some(shell_path) = get_hermes_config_dir_from_shell() {
-        return Ok(shell_path);
-    }
-    default_hermes_config_dir()
 }
 
 /// `(path, source)` resolution without DB. Source is one of
@@ -192,128 +182,8 @@ pub async fn get_hermes_prompt_path_async(db: &SqliteDbState) -> Result<PathBuf,
 // ---------------------------------------------------------------------------
 // YAML I/O
 // ---------------------------------------------------------------------------
-
-/// Check if a line is a YAML top-level key (mapping key at column 0).
-/// Mirrors cc-switch `is_top_level_key_line`: must start at column 0, not be a
-/// comment / sequence item, and contain `:` followed by space/tab/EOL/CR.
-fn is_top_level_key_line(line: &str) -> bool {
-    if line.is_empty() {
-        return false;
-    }
-    let first_char = line.as_bytes()[0];
-    if first_char == b' ' || first_char == b'\t' || first_char == b'#' || first_char == b'-' {
-        return false;
-    }
-    if let Some(colon_pos) = line.find(':') {
-        let after_colon = &line[colon_pos + 1..];
-        after_colon.is_empty() || after_colon.starts_with([' ', '\t', '\r', '\n'])
-    } else {
-        false
-    }
-}
-
-/// Remove duplicate top-level YAML sections, keeping the LAST occurrence of
-/// each key. Ported from cc-switch: older section-append tooling could leave
-/// several copies of a top-level key behind, which serde_yaml rejects outright
-/// and bricks the panel. Keep-last matches PyYAML's last-wins semantics, i.e.
-/// what Hermes actually runs with. No-op when there are no duplicates.
-fn deduplicate_top_level_keys(raw: &str) -> String {
-    use std::collections::HashMap;
-
-    // Pass 1: locate every top-level key line as (key, byte offset).
-    let mut sections: Vec<(&str, usize)> = Vec::new();
-    let mut offset = 0;
-    for line in raw.split('\n') {
-        if is_top_level_key_line(line) {
-            if let Some(colon_pos) = line.find(':') {
-                sections.push((&line[..colon_pos], offset));
-            }
-        }
-        offset += line.len() + 1;
-    }
-
-    let mut remaining: HashMap<&str, usize> = HashMap::new();
-    for (key, _) in &sections {
-        *remaining.entry(key).or_insert(0) += 1;
-    }
-    if remaining.values().all(|&count| count <= 1) {
-        return raw.to_string();
-    }
-
-    // Pass 2: re-emit, dropping every section that has a later occurrence of
-    // the same key. A section spans its key line to the next top-level key
-    // (or EOF). Content before the first section (comments, `---`) is kept.
-    let mut result = String::with_capacity(raw.len());
-    let head_end = sections
-        .first()
-        .map(|&(_, start)| start)
-        .unwrap_or(raw.len());
-    result.push_str(&raw[..head_end]);
-
-    for (i, &(key, start)) in sections.iter().enumerate() {
-        let end = sections
-            .get(i + 1)
-            .map(|&(_, next_start)| next_start)
-            .unwrap_or(raw.len());
-        let count = remaining.get_mut(key).expect("key collected in pass 1");
-        *count -= 1;
-        if *count > 0 {
-            log::warn!(
-                "Hermes config: dropped duplicate top-level section '{key}' (keeping the last occurrence)"
-            );
-            continue;
-        }
-        result.push_str(&raw[start..end]);
-    }
-
-    result
-}
-
-fn read_yaml_object_or_empty(path: &Path) -> Result<Value, String> {
-    if !path.exists() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let content = fs::read_to_string(path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-    if content.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    // Heal duplicate top-level keys (e.g. from a config previously written by
-    // older section-append tooling) before parsing; serde_yaml rejects them.
-    let healed = deduplicate_top_level_keys(&content);
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&healed)
-        .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
-    let parsed: Value = serde_json::to_value(yaml)
-        .map_err(|error| format!("Failed to convert {}: {error}", path.display()))?;
-    if parsed.is_object() {
-        Ok(parsed)
-    } else {
-        Err(format!("{} must contain a YAML mapping", path.display()))
-    }
-}
-
-/// Write bytes atomically via a same-directory temp file + rename, so a crash
-/// mid-write never leaves a truncated `config.yaml`.
-fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
-    }
-    let temp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&temp_path, content)
-        .map_err(|error| format!("Failed to write temp file {}: {error}", temp_path.display()))?;
-    fs::rename(&temp_path, path)
-        .map_err(|error| format!("Failed to rename temp file to {}: {error}", path.display()))?;
-    Ok(())
-}
-
-/// Convert a JSON value to a `serde_yaml` value (used to serialize a section).
-fn json_value_to_yaml(value: &Value) -> Result<serde_yaml::Value, String> {
-    let json_str = serde_json::to_string(value)
-        .map_err(|error| format!("Failed to serialize JSON: {error}"))?;
-    serde_yaml::from_str(&json_str)
-        .map_err(|error| format!("Failed to convert JSON to YAML: {error}"))
-}
+// Read/dedupe/atomic-write helpers live in `coding::mcp::yaml_sync`; only the
+// Hermes-specific comment-preserving section writer stays here.
 
 /// Serialize a top-level section `key:` + value into a YAML fragment like:
 ///
@@ -955,16 +825,6 @@ fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>, payload: &st
 // ---------------------------------------------------------------------------
 // Root / path commands
 // ---------------------------------------------------------------------------
-
-#[ai_toolbox_rpc_macros::command]
-pub async fn get_hermes_default_config_dir() -> Result<String, String> {
-    default_hermes_config_dir().map(|path| path.to_string_lossy().to_string())
-}
-
-#[ai_toolbox_rpc_macros::command]
-pub async fn get_hermes_config_dir_without_db() -> Result<String, String> {
-    resolve_hermes_config_dir_without_db().map(|path| path.to_string_lossy().to_string())
-}
 
 #[ai_toolbox_rpc_macros::command]
 pub async fn get_hermes_root_path_info(
@@ -1942,6 +1802,7 @@ pub async fn launch_hermes_dashboard() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding::mcp::yaml_sync::deduplicate_top_level_keys;
 
     #[test]
     fn model_section_targeting_the_removed_provider_is_detected() {
@@ -1973,25 +1834,6 @@ mod tests {
             .collect();
 
         assert_eq!(keys, vec!["zeta", "alpha", "mike", "builtin-one"]);
-    }
-
-    #[test]
-    fn dedup_keeps_last_toplevel_occurrence() {
-        // Duplicates come from older section-append tooling; the last block is
-        // the newest data and must win (PyYAML last-wins).
-        let yaml = "\
-model:
-  default: gpt-4
-agent:
-  max_turns: 10
-model:
-  default: claude-opus-4-8
-";
-        let result = deduplicate_top_level_keys(yaml);
-        assert_eq!(result.lines().filter(|line| *line == "model:").count(), 1);
-        assert!(result.contains("claude-opus-4-8"));
-        assert!(!result.contains("gpt-4"));
-        assert!(result.contains("max_turns"));
     }
 
     #[test]

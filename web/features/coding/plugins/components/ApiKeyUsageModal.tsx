@@ -3,6 +3,7 @@ import { Modal, Spin } from 'antd';
 import { BarChart3 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   getPluginApiKeyUsage,
   type PluginApiKeyUsageDetail,
@@ -153,25 +154,15 @@ const ApiKeyUsageModal: React.FC<ApiKeyUsageModalProps> = ({
       rootClassName={styles.modalRoot}
     >
       <div className={modalStyles.content}>
-        <div
-          className={styles.rangeBar}
-          role="group"
-          aria-label={t('plugins.apiKeys.usage.rangeLabel')}
-        >
-          {RANGE_OPTIONS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              className={`${styles.rangeButton} ${
-                range === option.value ? styles.rangeButtonActive : ''
-              }`}
-              aria-pressed={range === option.value}
-              onClick={() => setRange(option.value)}
-            >
-              {t(option.labelKey)}
-            </button>
-          ))}
-        </div>
+        <SegmentedTabs<PluginApiKeyUsageRange>
+          value={range}
+          ariaLabel={t('plugins.apiKeys.usage.rangeLabel')}
+          options={RANGE_OPTIONS.map((option) => ({
+            value: option.value,
+            label: t(option.labelKey),
+          }))}
+          onChange={setRange}
+        />
 
         {loading ? (
           <div className={modalStyles.pickerLoading}>

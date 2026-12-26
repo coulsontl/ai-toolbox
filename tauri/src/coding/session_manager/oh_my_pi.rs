@@ -17,8 +17,9 @@ use super::utils::{
 };
 use super::{assign_missing_message_ids, SessionMessage, SessionMessageUsage, SessionMeta};
 
-/// 同一份 senpi 引擎会话格式被两个工具使用：Oh My Pi（`omp`）与 OmO Native（`omo`）。
-/// 解析逻辑完全同构，只有 provider id 与 resume 命令不同，所以参数化而不是复制 800 行。
+/// 同一份 senpi 引擎会话格式被三个工具使用：Pi、Oh My Pi（`omp`）与 OmO Native
+/// （`omo`）。解析逻辑完全同构，差异都收在 [`SessionIdentity`] 里，所以参数化而不是
+/// 复制 800 行。
 #[derive(Debug, Clone, Copy)]
 pub struct SessionIdentity {
     /// 会话元数据里的 provider id（前端按此区分工具）。
@@ -27,12 +28,39 @@ pub struct SessionIdentity {
     pub fallback_file_stem: &'static str,
     /// 续接命令的模板，`{}` 处填被引号包裹的会话文件路径。
     pub resume_template: &'static str,
+    /// 标题存储格式（Pi 的 `session_info`/`name` 或 OMP 的 title slot）。
+    pub title_format: SessionTitleFormat,
+    /// `model_change` 条目的字段格式。
+    pub model_change_format: SessionModelChangeFormat,
+    /// 重命名相关错误文案里的产品名（`Pi` / `OMP`）。
+    pub display_label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTitleFormat {
+    /// Pi：`session_info` 条目带 `name`。
+    SessionInfo,
+    /// Oh My Pi / OmO Native：第一行 256 字节 `title` 固宽槽位 +
+    /// append-only 的 `title_change` 审计条目，`session.title` 兜底。
+    TitleSlot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionModelChangeFormat {
+    /// Pi：`provider` 与 `modelId` 两个字段。
+    SplitFields,
+    /// Oh My Pi / OmO Native：优先顶层 `model: "provider/modelId"`，
+    /// 否则回退 `provider` + `modelId`。
+    CombinedOrSplitFields,
 }
 
 pub const OH_MY_PI_IDENTITY: SessionIdentity = SessionIdentity {
     provider_id: "omp",
     fallback_file_stem: "omp-session",
     resume_template: "omp --resume {}",
+    title_format: SessionTitleFormat::TitleSlot,
+    model_change_format: SessionModelChangeFormat::CombinedOrSplitFields,
+    display_label: "OMP",
 };
 
 /// OmO Native 用同一个 senpi 引擎，会话格式与 Oh My Pi 一致。
@@ -44,6 +72,19 @@ pub const OMO_NATIVE_IDENTITY: SessionIdentity = SessionIdentity {
     provider_id: "omo_native",
     fallback_file_stem: "omo-session",
     resume_template: "omo --session {}",
+    title_format: SessionTitleFormat::TitleSlot,
+    model_change_format: SessionModelChangeFormat::CombinedOrSplitFields,
+    display_label: "OMP",
+};
+
+/// Pi：标题走 `session_info`/`name`，`model_change` 用分开的 `provider`/`modelId`。
+pub const PI_IDENTITY: SessionIdentity = SessionIdentity {
+    provider_id: "pi",
+    fallback_file_stem: "pi-session",
+    resume_template: "pi --session {}",
+    title_format: SessionTitleFormat::SessionInfo,
+    model_change_format: SessionModelChangeFormat::SplitFields,
+    display_label: "Pi",
 };
 
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -52,15 +93,11 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn scan_sessions(root: &Path) -> Vec<SessionMeta> {
-    scan_sessions_with(root, OH_MY_PI_IDENTITY)
+    scan_sessions_for(root, OH_MY_PI_IDENTITY)
 }
 
-/// OmO Native 会话扫描（同一引擎格式，不同 provider id）。
+/// 会话扫描（同一引擎格式，不同 identity）。
 pub fn scan_sessions_for(root: &Path, identity: SessionIdentity) -> Vec<SessionMeta> {
-    scan_sessions_with(root, identity)
-}
-
-fn scan_sessions_with(root: &Path, identity: SessionIdentity) -> Vec<SessionMeta> {
     let mut files = Vec::new();
     collect_jsonl_files(root, &mut files);
 
@@ -74,7 +111,7 @@ pub fn scan_recent_sessions(root: &Path, limit: usize) -> Vec<SessionMeta> {
     scan_recent_sessions_for(root, limit, OH_MY_PI_IDENTITY)
 }
 
-/// OmO Native 最近会话扫描（同一引擎格式，不同 provider id）。
+/// 最近会话扫描（同一引擎格式，不同 identity）。
 pub fn scan_recent_sessions_for(
     root: &Path,
     limit: usize,
@@ -106,7 +143,7 @@ pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
     load_messages_for(path, OH_MY_PI_IDENTITY)
 }
 
-/// OmO Native 会话消息加载（同一引擎格式，不同 provider id）。
+/// 会话消息加载（同一引擎格式，不同 identity）。
 pub fn load_messages_for(
     path: &Path,
     identity: SessionIdentity,
@@ -126,7 +163,7 @@ pub fn load_messages_for(
             Err(_) => continue,
         };
 
-        if let Some(message) = message_from_entry(&value) {
+        if let Some(message) = message_from_entry(&value, identity) {
             messages.push(message);
         }
     }
@@ -136,6 +173,15 @@ pub fn load_messages_for(
 }
 
 pub fn scan_messages_for_query(path: &Path, query_lower: &str) -> Result<bool, String> {
+    scan_messages_for_query_for(path, query_lower, OH_MY_PI_IDENTITY)
+}
+
+/// 会话消息查询扫描（同一引擎格式，不同 identity）。
+pub fn scan_messages_for_query_for(
+    path: &Path,
+    query_lower: &str,
+    identity: SessionIdentity,
+) -> Result<bool, String> {
     let file =
         File::open(path).map_err(|error| format!("Failed to open Pi session file: {error}"))?;
     let reader = BufReader::new(file);
@@ -150,7 +196,7 @@ pub fn scan_messages_for_query(path: &Path, query_lower: &str) -> Result<bool, S
             Err(_) => continue,
         };
 
-        if let Some(message) = message_from_entry(&value) {
+        if let Some(message) = message_from_entry(&value, identity) {
             if text_contains_query(&message.content, query_lower) {
                 return Ok(true);
             }
@@ -174,6 +220,14 @@ pub fn delete_session(path: &Path) -> Result<(), String> {
 /// (session-entries.ts / session-title-slot.ts)。重命名必须两者都更新才有
 /// 效:更新槽位供 OMP 读取标题,追加 title_change 供审计与列表推导。
 pub fn rename_session(source_path: &str, next_title: &str) -> Result<(), String> {
+    rename_session_for(source_path, next_title, OH_MY_PI_IDENTITY)
+}
+
+pub fn rename_session_for(
+    source_path: &str,
+    next_title: &str,
+    identity: SessionIdentity,
+) -> Result<(), String> {
     let normalized_title = next_title.trim();
     if normalized_title.is_empty() {
         return Err("Session title cannot be empty".to_string());
@@ -182,35 +236,77 @@ pub fn rename_session(source_path: &str, next_title: &str) -> Result<(), String>
     let session_path = Path::new(source_path);
     if !session_path.exists() {
         return Err(format!(
-            "OMP session file not found: {}",
+            "{} session file not found: {}",
+            identity.display_label,
             session_path.display()
         ));
     }
 
     let timestamp = Utc::now().to_rfc3339();
 
-    // 1) 覆盖第一行 title slot(若该行是 `type:"title"` 条目)。
-    update_title_slot_if_present(session_path, &normalized_title, &timestamp)?;
+    match identity.title_format {
+        SessionTitleFormat::SessionInfo => {
+            let entry = json!({
+                "type": "session_info",
+                "id": new_entry_id(),
+                "parentId": null,
+                "timestamp": timestamp,
+                "name": normalized_title,
+            });
+            let line = serde_json::to_string(&entry).map_err(|error| {
+                format!(
+                    "Failed to serialize {} session info: {error}",
+                    identity.display_label
+                )
+            })?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(session_path)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    writeln!(file, "{line}")
+                })
+                .map_err(|error| {
+                    format!(
+                        "Failed to append {} session info: {error}",
+                        identity.display_label
+                    )
+                })
+        }
+        SessionTitleFormat::TitleSlot => {
+            // 1) 覆盖第一行 title slot(若该行是 `type:"title"` 条目)。
+            update_title_slot_if_present(session_path, &normalized_title, &timestamp)?;
 
-    // 2) 追加 title_change 审计条目(OMP 原生格式,替代 Pi 的 session_info)。
-    let entry = json!({
-        "type": "title_change",
-        "id": new_entry_id(),
-        "parentId": null,
-        "timestamp": timestamp,
-        "title": normalized_title,
-        "source": "user",
-    });
-    let line = serde_json::to_string(&entry)
-        .map_err(|error| format!("Failed to serialize OMP title change: {error}"))?;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(session_path)
-        .and_then(|mut file| {
-            use std::io::Write;
-            writeln!(file, "{line}")
-        })
-        .map_err(|error| format!("Failed to append OMP title change: {error}"))
+            // 2) 追加 title_change 审计条目(OMP 原生格式,替代 Pi 的 session_info)。
+            let entry = json!({
+                "type": "title_change",
+                "id": new_entry_id(),
+                "parentId": null,
+                "timestamp": timestamp,
+                "title": normalized_title,
+                "source": "user",
+            });
+            let line = serde_json::to_string(&entry).map_err(|error| {
+                format!(
+                    "Failed to serialize {} title change: {error}",
+                    identity.display_label
+                )
+            })?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(session_path)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    writeln!(file, "{line}")
+                })
+                .map_err(|error| {
+                    format!(
+                        "Failed to append {} title change: {error}",
+                        identity.display_label
+                    )
+                })
+        }
+    }
 }
 
 /// 按标题槽位容量截断标题(二分搜索,与上游 truncateTitleForSlot 一致):返回
@@ -333,6 +429,15 @@ pub fn import_native_snapshot(
     session_id: &str,
     snapshot: &Value,
 ) -> Result<PathBuf, String> {
+    import_native_snapshot_for(root, session_id, snapshot, OH_MY_PI_IDENTITY)
+}
+
+pub fn import_native_snapshot_for(
+    root: &Path,
+    session_id: &str,
+    snapshot: &Value,
+    identity: SessionIdentity,
+) -> Result<PathBuf, String> {
     let relative_session_path = snapshot
         .get("relativeSessionPath")
         .and_then(Value::as_str)
@@ -345,7 +450,7 @@ pub fn import_native_snapshot(
 
     let fallback_file_name = format!(
         "{}.jsonl",
-        sanitize_path_segment(session_id, OH_MY_PI_IDENTITY.fallback_file_stem)
+        sanitize_path_segment(session_id, identity.fallback_file_stem)
     );
     let normalized_relative_path = if relative_session_path.ends_with(".jsonl") {
         relative_session_path.to_string()
@@ -432,43 +537,76 @@ fn parse_session(path: &Path, identity: SessionIdentity) -> Option<SessionMeta> 
         }
 
         let ts = value.get("timestamp").and_then(parse_timestamp_to_ms);
-        if ts.is_some() && !matches!(entry_type, "session_info" | "title" | "title_change") {
+        let is_title_metadata = match identity.title_format {
+            SessionTitleFormat::SessionInfo => entry_type == "session_info",
+            SessionTitleFormat::TitleSlot => {
+                matches!(entry_type, "session_info" | "title" | "title_change")
+            }
+        };
+        if ts.is_some() && !is_title_metadata {
             last_active_at = ts.or(last_active_at);
         }
 
-        if entry_type == "title" {
-            // 第一行 OMP 标题槽位是事实源。
-            if let Some(name) = value
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                latest_session_name = Some(name.to_string());
+        match identity.title_format {
+            SessionTitleFormat::SessionInfo => {
+                if entry_type == "session_info" {
+                    if let Some(name) = value
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    {
+                        latest_session_name = Some(name.to_string());
+                    }
+                } else if first_user_title.is_none() {
+                    if let Some(message) = message_from_entry(&value, identity) {
+                        if message.role.eq_ignore_ascii_case("user")
+                            && !message.content.trim().is_empty()
+                        {
+                            first_user_title = extract_prompt_title_text(&message.content, 80)
+                                .or_else(|| Some(truncate_summary(&message.content, 80)));
+                        }
+                    }
+                }
             }
-        } else if entry_type == "title_change" {
-            if let Some(name) = value
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                latest_session_name = Some(name.to_string());
-            }
-        } else if entry_type == "session" && latest_session_name.is_none() {
-            if let Some(name) = value
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                latest_session_name = Some(name.to_string());
-            }
-        } else if first_user_title.is_none() {
-            if let Some(message) = message_from_entry(&value) {
-                if message.role.eq_ignore_ascii_case("user") && !message.content.trim().is_empty() {
-                    first_user_title = extract_prompt_title_text(&message.content, 80)
-                        .or_else(|| Some(truncate_summary(&message.content, 80)));
+            SessionTitleFormat::TitleSlot => {
+                if entry_type == "title" {
+                    // 第一行 OMP 标题槽位是事实源。
+                    if let Some(name) = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    {
+                        latest_session_name = Some(name.to_string());
+                    }
+                } else if entry_type == "title_change" {
+                    if let Some(name) = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    {
+                        latest_session_name = Some(name.to_string());
+                    }
+                } else if entry_type == "session" && latest_session_name.is_none() {
+                    if let Some(name) = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    {
+                        latest_session_name = Some(name.to_string());
+                    }
+                } else if first_user_title.is_none() {
+                    if let Some(message) = message_from_entry(&value, identity) {
+                        if message.role.eq_ignore_ascii_case("user")
+                            && !message.content.trim().is_empty()
+                        {
+                            first_user_title = extract_prompt_title_text(&message.content, 80)
+                                .or_else(|| Some(truncate_summary(&message.content, 80)));
+                        }
+                    }
                 }
             }
         }
@@ -498,7 +636,46 @@ fn parse_session(path: &Path, identity: SessionIdentity) -> Option<SessionMeta> 
     })
 }
 
-fn message_from_entry(entry: &Value) -> Option<SessionMessage> {
+fn parse_model_change(entry: &Value, identity: SessionIdentity) -> (String, String) {
+    match identity.model_change_format {
+        SessionModelChangeFormat::SplitFields => (
+            entry
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            entry
+                .get("modelId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        SessionModelChangeFormat::CombinedOrSplitFields => {
+            // OMP 的 model_change 用顶层 `model: "provider/modelId"`;Pi 旧格式用 provider/modelId 分开。
+            let from_entry = entry.get("model").and_then(Value::as_str).unwrap_or("");
+            match from_entry.find('/') {
+                Some(index) if index > 0 => (
+                    from_entry[..index].to_string(),
+                    from_entry[index + 1..].to_string(),
+                ),
+                _ => (
+                    entry
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    entry
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            }
+        }
+    }
+}
+
+fn message_from_entry(entry: &Value, identity: SessionIdentity) -> Option<SessionMessage> {
     let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
     let ts = entry.get("timestamp").and_then(parse_timestamp_to_ms);
     match entry_type {
@@ -528,26 +705,7 @@ fn message_from_entry(entry: &Value) -> Option<SessionMessage> {
             Some(message)
         }
         "model_change" => {
-            // OMP 的 model_change 用顶层 `model: "provider/modelId"`;Pi 旧格式用 provider/modelId 分开。
-            let from_entry = entry.get("model").and_then(Value::as_str).unwrap_or("");
-            let (provider, model) = match from_entry.find('/') {
-                Some(index) if index > 0 => (
-                    from_entry[..index].to_string(),
-                    from_entry[index + 1..].to_string(),
-                ),
-                _ => (
-                    entry
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    entry
-                        .get("modelId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                ),
-            };
+            let (provider, model) = parse_model_change(entry, identity);
             let mut message = message_from_blocks(
                 "system",
                 ts,
@@ -559,11 +717,7 @@ fn message_from_entry(entry: &Value) -> Option<SessionMessage> {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             message.message_type = Some("model_change".to_string());
-            message.model = if model.is_empty() {
-                None
-            } else {
-                Some(model.to_string())
-            };
+            message.model = if model.is_empty() { None } else { Some(model) };
             message.metadata = Some(entry.clone());
             Some(message)
         }
@@ -892,39 +1046,43 @@ mod tests {
 
     #[test]
     fn rename_session_does_not_change_last_active_at() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let session_path = temp_dir.path().join("pi-session.jsonl");
-        let original_content = [
-            json!({
-                "type": "session",
-                "id": "pi-session-id",
-                "timestamp": "2026-06-21T09:00:00.000Z",
-                "cwd": "/tmp/project"
-            })
-            .to_string(),
-            json!({
-                "type": "message",
-                "id": "user-message",
-                "timestamp": "2026-06-21T09:05:00.000Z",
-                "message": {
-                    "role": "user",
-                    "content": "Original request"
-                }
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        std::fs::write(&session_path, format!("{original_content}\n")).expect("write session");
+        for identity in [OH_MY_PI_IDENTITY, PI_IDENTITY] {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let session_path = temp_dir.path().join("pi-session.jsonl");
+            let original_content = [
+                json!({
+                    "type": "session",
+                    "id": "pi-session-id",
+                    "timestamp": "2026-06-21T09:00:00.000Z",
+                    "cwd": "/tmp/project"
+                })
+                .to_string(),
+                json!({
+                    "type": "message",
+                    "id": "user-message",
+                    "timestamp": "2026-06-21T09:05:00.000Z",
+                    "message": {
+                        "role": "user",
+                        "content": "Original request"
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n");
+            std::fs::write(&session_path, format!("{original_content}\n")).expect("write session");
 
-        let before =
-            parse_session(&session_path, OH_MY_PI_IDENTITY).expect("parse before rename");
-        rename_session(session_path.to_string_lossy().as_ref(), "Renamed title")
+            let before = parse_session(&session_path, identity).expect("parse before rename");
+            rename_session_for(
+                session_path.to_string_lossy().as_ref(),
+                "Renamed title",
+                identity,
+            )
             .expect("rename session");
-        let after =
-            parse_session(&session_path, OH_MY_PI_IDENTITY).expect("parse after rename");
+            let after = parse_session(&session_path, identity).expect("parse after rename");
 
-        assert_eq!(after.title.as_deref(), Some("Renamed title"));
-        assert_eq!(after.last_active_at, before.last_active_at);
+            assert_eq!(after.title.as_deref(), Some("Renamed title"));
+            assert_eq!(after.last_active_at, before.last_active_at);
+        }
     }
 
     #[test]

@@ -13,7 +13,6 @@ use super::super::shared::{
     json_string, message_parts, stop_from_value, tool_choice_from_anthropic,
 };
 use super::super::traits::InboundTransformer;
-use super::super::types::AiProtocol;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -28,10 +27,6 @@ const ANTHROPIC_WEB_SEARCH_TOOL_TYPE: &str = "web_search_20250305";
 pub struct AnthropicInbound;
 
 impl InboundTransformer for AnthropicInbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::AnthropicMessages
-    }
-
     fn request_to_llm(&self, body: Value) -> Result<Request, ProtocolConversionError> {
         Ok(anthropic_request_to_llm(body))
     }

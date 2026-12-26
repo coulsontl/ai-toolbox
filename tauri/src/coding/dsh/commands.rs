@@ -51,19 +51,6 @@ fn get_dsh_config_dir_from_shell() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Resolve the config dir without consulting the DB: env -> shell -> default.
-fn resolve_dsh_config_dir_without_db() -> Result<PathBuf, String> {
-    if let Ok(env_path) = std::env::var(DSH_ENV_KEY) {
-        if !env_path.trim().is_empty() {
-            return Ok(PathBuf::from(env_path));
-        }
-    }
-    if let Some(shell_path) = get_dsh_config_dir_from_shell() {
-        return Ok(shell_path);
-    }
-    default_dsh_config_dir()
-}
-
 /// `(path, source)` resolution without DB. Source is one of
 /// `env` / `shell` / `default`, mirroring `runtime_location`.
 pub(crate) fn resolve_dsh_path_without_db() -> (PathBuf, String) {
@@ -886,16 +873,6 @@ fn emit_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>, payload: &st
 // ---------------------------------------------------------------------------
 // Root / path commands
 // ---------------------------------------------------------------------------
-
-#[ai_toolbox_rpc_macros::command]
-pub async fn get_dsh_default_config_dir() -> Result<String, String> {
-    default_dsh_config_dir().map(|path| path.to_string_lossy().to_string())
-}
-
-#[ai_toolbox_rpc_macros::command]
-pub async fn get_dsh_config_dir_without_db() -> Result<String, String> {
-    resolve_dsh_config_dir_without_db().map(|path| path.to_string_lossy().to_string())
-}
 
 #[ai_toolbox_rpc_macros::command]
 pub async fn get_dsh_path_info(

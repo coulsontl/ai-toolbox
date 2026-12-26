@@ -1337,9 +1337,7 @@ async fn perform_classifier_request(
     let drain_outcome = drain_classifier_response_stream(&mut response).await;
     let result = if response.status_code == 404 {
         ClassifierCallResult::Unsupported
-    } else if drain_outcome.error.is_some() {
-        ClassifierCallResult::Failed("classifier_error")
-    } else if !(200..300).contains(&response.status_code) {
+    } else if drain_outcome.error.is_some() || !(200..300).contains(&response.status_code) {
         ClassifierCallResult::Failed("classifier_error")
     } else if drain_outcome.streamed {
         ClassifierCallResult::VerdictText(extract_classifier_text_from_sse(&response.body))

@@ -1,4 +1,4 @@
-//! Deep-link helper utilities: log redaction, tolerant base64 decode, secret masking.
+//! Deep-link helper utilities: log redaction and tolerant base64 decode.
 
 use base64::engine::general_purpose;
 
@@ -83,23 +83,6 @@ fn pad_base64(s: &str) -> String {
     out
 }
 
-/// Mask a secret for display: first 4 chars + 20 asterisks; values of length
-/// ≤ 4 are fully masked. Mirrors the cc-switch dialog masking.
-///
-/// Currently unused on the backend (the frontend masks for display), but kept
-/// here for any future backend-side log redaction of provider secrets.
-#[allow(dead_code)]
-pub fn mask_api_key(value: &str) -> String {
-    if value.is_empty() {
-        return "****".to_string();
-    }
-    if value.chars().count() <= 4 {
-        return "*".repeat(4);
-    }
-    let head: String = value.chars().take(4).collect();
-    format!("{head}{}", "*".repeat(20))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,20 +135,5 @@ mod tests {
     #[test]
     fn base64_rejects_garbage() {
         assert!(tolerant_base64_decode("!!!!not-base64!!!!").is_err());
-    }
-
-    #[test]
-    fn mask_shows_first_four_then_stars() {
-        let masked = mask_api_key("sk-ant-abcdef");
-        assert!(masked.starts_with("sk-a"));
-        assert_eq!(masked.len(), 4 + 20);
-        assert!(!masked.contains("nt-"));
-    }
-
-    #[test]
-    fn mask_fully_masks_short_values() {
-        assert_eq!(mask_api_key("ab"), "****");
-        assert_eq!(mask_api_key("abcd"), "****");
-        assert_eq!(mask_api_key(""), "****");
     }
 }

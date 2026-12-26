@@ -143,8 +143,8 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "select_claude_desktop_provider" | "apply_claude_desktop_provider" | "get_claude_desktop_common_config" | "save_claude_desktop_common_config" |
         "import_claude_desktop_providers_from_claude" | "list_claude_desktop_prompt_configs" | "create_claude_desktop_prompt_config" | "update_claude_desktop_prompt_config" |
         "delete_claude_desktop_prompt_config" | "disable_claude_desktop_prompt_config" | "apply_claude_desktop_prompt_config" | "reorder_claude_desktop_prompt_configs" |
-        "save_claude_desktop_local_prompt_config" | "list_claude_desktop_all_api_hub_providers" | "resolve_claude_desktop_all_api_hub_providers" | "get_dsh_default_config_dir" |
-        "get_dsh_config_dir_without_db" | "get_dsh_path_info" | "get_dsh_settings_config" | "save_dsh_settings_config" |
+        "save_claude_desktop_local_prompt_config" | "list_claude_desktop_all_api_hub_providers" | "resolve_claude_desktop_all_api_hub_providers" |
+        "get_dsh_path_info" | "get_dsh_settings_config" | "save_dsh_settings_config" |
         "read_dsh_runtime_config" | "save_dsh_models_provider" | "reorder_dsh_providers" | "delete_dsh_runtime_provider" |
         "save_dsh_model_settings" | "save_dsh_credential" | "delete_dsh_credential" | "get_dsh_credential_value" |
         "save_dsh_other_settings" | "list_dsh_prompt_configs" | "create_dsh_prompt_config" | "update_dsh_prompt_config" |
@@ -164,8 +164,8 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "cancel_codex_official_account_oauth" | "start_codex_official_account_device_auth" | "cancel_codex_official_account_device_auth" | "save_codex_official_local_account" |
         "import_codex_official_account_auth_json" | "apply_codex_official_account" | "delete_codex_official_account" | "refresh_codex_official_account_limits" |
         "copy_codex_official_account_token" | "fetch_codex_official_models" | "create_codex_provider" | "update_codex_provider" |
-        "delete_codex_provider" | "repair_codex_providers" | "reorder_codex_providers" | "select_codex_provider" |
-        "apply_codex_config" | "toggle_codex_provider_disabled" | "read_codex_settings" | "get_codex_common_config" |
+        "delete_codex_provider" | "reorder_codex_providers" | "select_codex_provider" |
+        "toggle_codex_provider_disabled" | "read_codex_settings" | "get_codex_common_config" |
         "extract_codex_common_config_from_current_file" | "save_codex_common_config" | "save_codex_local_config" | "list_codex_all_api_hub_providers" |
         "resolve_codex_all_api_hub_providers" | "list_codex_prompt_configs" | "create_codex_prompt_config" | "update_codex_prompt_config" |
         "delete_codex_prompt_config" | "disable_codex_prompt_config" | "apply_codex_prompt_config" | "reorder_codex_prompt_configs" |
@@ -187,7 +187,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
     }
     if matches!(
         command,
-        "get_hermes_default_config_dir" | "get_hermes_config_dir_without_db" | "get_hermes_root_path_info" | "get_hermes_settings_config" |
+        "get_hermes_root_path_info" | "get_hermes_settings_config" |
         "save_hermes_settings_config" | "read_hermes_runtime_config" | "save_hermes_models_provider" | "reorder_hermes_providers" |
         "delete_hermes_runtime_provider" | "save_hermes_model_settings" | "save_hermes_other_settings" | "get_hermes_memory" |
         "set_hermes_memory" | "get_hermes_memory_limits" | "set_hermes_memory_enabled" | "list_hermes_prompt_configs" |
@@ -207,7 +207,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "list_grok_plugin_workspace_roots" | "add_grok_plugin_workspace_root" | "remove_grok_plugin_workspace_root" | "install_grok_plugin" |
         "enable_grok_plugin" | "disable_grok_plugin" | "uninstall_grok_plugin" | "update_grok_plugin" |
         "get_grok_plugin_details" | "validate_grok_plugin" | "update_grok_plugin_marketplace" | "set_grok_installed_plugins_enabled" |
-        "get_kimi_root_path_info" | "get_kimi_config_dir_path" | "get_kimi_config_file_path" | "reveal_kimi_config_folder" |
+        "get_kimi_root_path_info" | "get_kimi_config_file_path" | "reveal_kimi_config_folder" |
         "read_kimi_settings" | "list_kimi_providers" | "create_kimi_provider" | "update_kimi_provider" |
         "delete_kimi_provider" | "reorder_kimi_providers" | "toggle_kimi_provider_disabled" | "select_kimi_provider" |
         "get_kimi_common_config" | "get_kimi_preset_models" | "extract_kimi_common_config_from_current_file" | "save_kimi_common_config" |
@@ -231,7 +231,7 @@ fn classify_command(command: &str) -> Option<RpcDomain> {
         "save_omo_native_local_config" | "list_omo_native_builtin_agents" | "list_omo_native_builtin_categories" | "list_omo_native_model_profiles" |
         "list_omo_native_providers" | "save_omo_native_provider" | "reorder_omo_native_providers" | "delete_omo_native_provider" |
         "save_omo_native_other_config" | "save_omo_native_other_settings" | "list_omo_native_builtin_providers" | "save_omo_native_auth_config" |
-        "list_omo_native_mcp_servers" | "save_omo_native_mcp_server" | "delete_omo_native_mcp_server" | "list_omo_native_skills" |
+        "list_omo_native_mcp_servers" | "save_omo_native_mcp_server" | "delete_omo_native_mcp_server" |
         "list_omo_native_extensions" | "install_omo_native_extension" | "uninstall_omo_native_extension" | "update_omo_native_extensions" |
         "set_omo_native_extension_enabled" | "list_omo_native_prompt_configs" | "create_omo_native_prompt_config" | "update_omo_native_prompt_config" |
         "delete_omo_native_prompt_config" | "apply_omo_native_prompt_config" | "disable_omo_native_prompt_config" | "reorder_omo_native_prompt_configs" |
@@ -978,8 +978,6 @@ async fn coding_db_clis(
         "save_claude_desktop_local_prompt_config" => invoke_rpc!(crate::coding::claude_desktop::__rpc_save_claude_desktop_local_prompt_config, app, args),
         "list_claude_desktop_all_api_hub_providers" => invoke_rpc!(crate::coding::claude_desktop::__rpc_list_claude_desktop_all_api_hub_providers, app, args),
         "resolve_claude_desktop_all_api_hub_providers" => invoke_rpc!(crate::coding::claude_desktop::__rpc_resolve_claude_desktop_all_api_hub_providers, app, args),
-        "get_dsh_default_config_dir" => invoke_rpc!(crate::coding::dsh::__rpc_get_dsh_default_config_dir, app, args),
-        "get_dsh_config_dir_without_db" => invoke_rpc!(crate::coding::dsh::__rpc_get_dsh_config_dir_without_db, app, args),
         "get_dsh_path_info" => invoke_rpc!(crate::coding::dsh::__rpc_get_dsh_path_info, app, args),
         "get_dsh_settings_config" => invoke_rpc!(crate::coding::dsh::__rpc_get_dsh_settings_config, app, args),
         "save_dsh_settings_config" => invoke_rpc!(crate::coding::dsh::__rpc_save_dsh_settings_config, app, args),
@@ -1060,10 +1058,8 @@ async fn coding_db_clis(
         "create_codex_provider" => invoke_rpc!(crate::coding::codex::__rpc_create_codex_provider, app, args),
         "update_codex_provider" => invoke_rpc!(crate::coding::codex::__rpc_update_codex_provider, app, args),
         "delete_codex_provider" => invoke_rpc!(crate::coding::codex::__rpc_delete_codex_provider, app, args),
-        "repair_codex_providers" => invoke_rpc!(crate::coding::codex::__rpc_repair_codex_providers, app, args),
         "reorder_codex_providers" => invoke_rpc!(crate::coding::codex::__rpc_reorder_codex_providers, app, args),
         "select_codex_provider" => invoke_rpc!(crate::coding::codex::__rpc_select_codex_provider, app, args),
-        "apply_codex_config" => invoke_rpc!(crate::coding::codex::__rpc_apply_codex_config, app, args),
         "toggle_codex_provider_disabled" => invoke_rpc!(crate::coding::codex::__rpc_toggle_codex_provider_disabled, app, args),
         "read_codex_settings" => invoke_rpc!(crate::coding::codex::__rpc_read_codex_settings, app, args),
         "get_codex_common_config" => invoke_rpc!(crate::coding::codex::__rpc_get_codex_common_config, app, args),
@@ -1141,8 +1137,6 @@ async fn coding_file_clis_a(
     args: Value,
 ) -> Result<Value, RpcError> {
     match command {
-        "get_hermes_default_config_dir" => invoke_rpc!(crate::coding::hermes::__rpc_get_hermes_default_config_dir, app, args),
-        "get_hermes_config_dir_without_db" => invoke_rpc!(crate::coding::hermes::__rpc_get_hermes_config_dir_without_db, app, args),
         "get_hermes_root_path_info" => invoke_rpc!(crate::coding::hermes::__rpc_get_hermes_root_path_info, app, args),
         "get_hermes_settings_config" => invoke_rpc!(crate::coding::hermes::__rpc_get_hermes_settings_config, app, args),
         "save_hermes_settings_config" => invoke_rpc!(crate::coding::hermes::__rpc_save_hermes_settings_config, app, args),
@@ -1222,7 +1216,6 @@ async fn coding_file_clis_a(
         "update_grok_plugin_marketplace" => invoke_rpc!(crate::coding::grok::__rpc_update_grok_plugin_marketplace, app, args),
         "set_grok_installed_plugins_enabled" => invoke_rpc!(crate::coding::grok::__rpc_set_grok_installed_plugins_enabled, app, args),
         "get_kimi_root_path_info" => invoke_rpc!(crate::coding::kimi::__rpc_get_kimi_root_path_info, app, args),
-        "get_kimi_config_dir_path" => invoke_rpc!(crate::coding::kimi::__rpc_get_kimi_config_dir_path, app, args),
         "get_kimi_config_file_path" => invoke_rpc!(crate::coding::kimi::__rpc_get_kimi_config_file_path, app, args),
         "reveal_kimi_config_folder" => invoke_rpc!(crate::coding::kimi::__rpc_reveal_kimi_config_folder, app, args),
         "read_kimi_settings" => invoke_rpc!(crate::coding::kimi::__rpc_read_kimi_settings, app, args),
@@ -1320,7 +1313,6 @@ async fn coding_file_clis_a(
         "list_omo_native_mcp_servers" => invoke_rpc!(crate::coding::omo_native::__rpc_list_omo_native_mcp_servers, app, args),
         "save_omo_native_mcp_server" => invoke_rpc!(crate::coding::omo_native::__rpc_save_omo_native_mcp_server, app, args),
         "delete_omo_native_mcp_server" => invoke_rpc!(crate::coding::omo_native::__rpc_delete_omo_native_mcp_server, app, args),
-        "list_omo_native_skills" => invoke_rpc!(crate::coding::omo_native::__rpc_list_omo_native_skills, app, args),
         "list_omo_native_extensions" => invoke_rpc!(crate::coding::omo_native::__rpc_list_omo_native_extensions, app, args),
         "install_omo_native_extension" => invoke_rpc!(crate::coding::omo_native::__rpc_install_omo_native_extension, app, args),
         "uninstall_omo_native_extension" => invoke_rpc!(crate::coding::omo_native::__rpc_uninstall_omo_native_extension, app, args),

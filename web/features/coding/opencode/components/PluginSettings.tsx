@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tag, Input, Space, Empty, Typography, Collapse, message, Tooltip, Popconfirm, Switch } from 'antd';
+import { Tag, Input, Space, Empty, Typography, Collapse, message, Tooltip, Popconfirm } from 'antd';
 import { PlusOutlined, CloseOutlined, DownOutlined, RightOutlined, ApiOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { OpenCodePluginEntry } from '@/types/opencode';
@@ -12,6 +12,7 @@ import {
   OpenCodeFavoritePlugin,
 } from '@/services/opencodeApi';
 import { refreshTrayMenu } from '@/services/appApi';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   createOpenCodePluginEntry,
   getOpenCodePluginPackageName,
@@ -305,7 +306,12 @@ const PluginSettings: React.FC<PluginSettingsProps> = ({ plugins, onChange, defa
         <Text style={{ ...sectionTitleStyle, marginBottom: 0 }}>
           {t('opencode.plugin.showInMenu')}:
         </Text>
-        <Switch size="small" checked={showInMenu} onChange={handleShowInMenuChange} />
+        <AppSwitch
+          size="sm"
+          checked={showInMenu}
+          onChange={handleShowInMenuChange}
+          ariaLabel={t('opencode.plugin.showInMenu')}
+        />
       </div>
 
       {/* Favorite plugins - Collapsible section */}

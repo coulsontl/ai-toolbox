@@ -29,7 +29,8 @@ This document provides essential information for AI coding agents working on thi
 15. **`aitoolbox` CLI / Control API zero-duplicate-flow iron law.** `tauri/src/control_api/` and `cli/` are adapters, never a second implementation. Do not re-implement config parsing/writing (JSON/JSONC/TOML/YAML, merge vs replace, secret preservation), provider create/update/apply or model add/delete/set-default semantics, gateway takeover orchestration (restore → write → re-engage, aggregate replay), self-loop/base-URL checks, provider-family channel hashing, or credential storage/IO there. Call the existing backend Service or Tauri command instead. If the only complete implementation currently lives in the frontend, first sink it into Rust and expose it from both sides (for example `proxy_gateway::provider_switch::{apply_or_switch_provider, with_gateway_reattach, begin_provider_write, finish_provider_write}`), then let both the desktop page and the control API call that one path. Never feed a redacted DTO (`***` placeholders) into an internal business function; redaction belongs at the response boundary only, and raw credentials are read from the source of truth inside the backend. Any new or changed control-plane command must update the built-in `ai-toolbox` Skill (`tauri/resources/builtin_skills/ai-toolbox/`) in the same change, and the change must pass `pnpm run test:control-api-reuse` plus the route contract tests (`cargo test --lib control_api`). **This rule is mechanically guarded by `scripts/verify-control-api-reuse.mjs`**: it forbids direct file writes in control-plane files (except the PATH installer and discovery writer), forbids TOML/YAML parsing or merging inside `tauri/src/control_api/` outside the response-boundary redactor, forbids bypassing `provider_switch` for the six gateway-managed CLIs, forbids duplicate family-hash/SHA-256 implementations, and fails when `cli/src/args.rs` and the built-in Skill disagree in either direction. Real-app behavior is part of the contract: every new or changed `aitoolbox` command must also pass the Live E2E SOP in `tauri/src/control_api/AGENTS.md` against a running debug app, using the built-in Skill. Unit tests alone cannot prove approval prompts, takeover re-engagement, backups, or config side effects.
 16. **弹窗内禁止使用 Ant Design `<Alert>`。** 所有弹窗文件（`*Modal*.tsx` / `*Dialog*.tsx` / `modals/**`）、其他组件中 `<Modal>...</Modal>` 内联区域以及被弹窗直接挂载的子组件，均不得使用 antd `<Alert>`（其带 `description` 形态图标与内边距过大，破坏工作台紧凑密度），一律使用自绘紧凑提示条 `web/components/common/InlineNotice`。**本规则由 `scripts/verify-modal-alert.mjs`（`pnpm run test:modal-alert`，已纳入 `pnpm test`）机械守护**，新增任何弹窗内 antd `<Alert>` 都会直接报错。
 17. **插件能力变更必须同步内置 Skill。** 凡新增、修改或移除插件体系能力（插件类型、`package.json` 清单字段、权限、`window.aiToolbox` Bridge API、宿主能力或工作台交互），必须在同一任务内同步更新内置 `ai-toolbox` Skill（`tauri/resources/builtin_skills/ai-toolbox/SKILL.md` 与 `tauri/resources/builtin_skills/ai-toolbox/references/plugins.md`），确保用户与 Agent 看到的开发/使用文档与后端实际能力一致。只改 Rust / 前端而不同步 Skill 视为任务未完成。**本规则由 `scripts/verify-builtin-skill-sync.mjs`（`pnpm run test:builtin-skill-sync`，已纳入 `pnpm test`）机械守护**：它从源码动态提取 `/v1/plugins/` 保留命名空间与全部定时任务端点、`window.aiToolbox` 扩展命名空间方法、插件权限 scope、`fields[].type` 与 `TaskRunner` 枚举，逐项校验 `references/control-cli.md` §5 与 `references/plugins.md` §8/§8.8 的文档覆盖；脚本内置正反自测，漏更任一项都会非零退出。
-18. **弹窗尺寸常量与表单间距统一基线。** 标准供应商表单与主要设置弹窗宽度统一引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`（`min(920px, 92vw)`），只读配置预览弹窗统一引用 `web/components/common/configPreviewLayout.ts` 常量并开启 `centered`，不得在各弹窗散落硬编码像素宽度或 `calc(75vh - …)` 高度。全局 `ConfigProvider`（`web/app/providers.tsx`）已配置 `Form.itemMarginBottom = 14`，`web/App.css` 已配置 `.ant-form-item-extra` / `.ant-form-item-explain-error` 与弹窗表单末项清零，业务弹窗不要再重复写 `.ant-form-item` 基础行距。`<Form.Item>` 的静态辅助说明一律使用 `extra`，禁止使用不带 `validateStatus` 的 `help`（antd 会动态注入负边距把说明贴死在下一行，且会屏蔽 `rules` 必填校验报错）。**本规则由 `scripts/verify-form-modal-layout.mjs`（`pnpm run test:form-modal-layout`，已纳入 `pnpm test`）机械守护**，新增静态 `help=` 或未引用 `STANDARD_FORM_MODAL_WIDTH` 的供应商弹窗会直接报错。
+18. **弹窗尺寸常量与表单间距统一基线。** 标准供应商表单与主要设置弹窗宽度统一引用 `web/components/common/modalLayout.ts` 的 `STANDARD_FORM_MODAL_WIDTH`（`min(920px, 92vw)`），只读配置预览弹窗统一引用 `web/components/common/configPreviewLayout.ts` 常量并开启 `centered`，不得在各弹窗散落硬编码像素宽度或 `calc(75vh - …)` 高度。全局 `ConfigProvider`（`web/app/providers.tsx`）已配置 `Form.itemMarginBottom = 14`，`web/App.css` 已配置 `.ant-form-item-extra` / `.ant-form-item-explain-error` 与弹窗表单末项清零，业务弹窗不要再重复写 `.ant-form-item` 基础行距。`<Form.Item>` 的静态辅助说明一律使用 `extra`，禁止使用不带 `validateStatus` 的 `help`（antd 会动态注入负边距把说明贴死在下一行，且会屏蔽 `rules` 必填校验报错）。**本规则由 `scripts/verify-form-modal-layout.mjs`（`pnpm run test:form-modal-layout`，已纳入 `pnpm test`）机械守护**：扫描 `web/features/coding/**` 下的 `*ProviderFormModal.tsx` / `*ProviderModal.tsx` / `*ModelFormModal.tsx` / `*ModelModal.tsx` 与共享 `web/components/common/ModelFormModal/index.tsx`（豁免项以脚本内注释为准），校验每个受管弹窗只声明一种布局、同一家族（provider 横向 / model 纵排 `MODEL_FORM_LAYOUT`）内布局一致、非横向布局不得带 `labelCol` / `wrapperCol`、成对字段必须共处 `MODEL_FORM_PAIR_STYLE` / `MODEL_FORM_TRIPLE_STYLE` 网格、禁止不带 `validateStatus` 的静态 `help=`，并要求供应商弹窗引用 `STANDARD_FORM_MODAL_WIDTH`。该脚本**不扫描**其它弹窗（模型定价、配置路径、备份设置、隐私规则等），这些弹窗仍必须人工遵守本规则与 `DESIGN.md` 的尺寸常量。
+19. **共享基础控件与主题常量单一事实源。** 所有新增或修改的 `web/**` 可见 UI 必须按 `DESIGN.md` 的「新增/修改 UI 必选组件决策表」选型：紧凑工具条 / 卡片操作优先 `AppButton` / `AppIconButton`，独立受控设置项开关用 `AppSwitch`，工具条 / 列表过滤 / 弹层搜索用 `AppSearchInput`，会被外部 `form.setFieldsValue` 回写的表单字段用 `ImeSafeInput` / `ImeSafeAutoComplete`，分段切换只用 `web/components/common/SegmentedTabs`（全仓禁止引入 antd `<Segmented>`；`ManagementSegmented` 仅为管理页兼容薄包装），弹窗内提示条只用 `InlineNotice`（禁止 antd `<Alert>`）。颜色、字体栈与圆角必须消费 `web/App.css` + `web/styles/themeTokens.ts` 定义的 `var(--color-*)` / `var(--ant-*)` / `var(--font-sans)` / `var(--font-mono)` 变量，禁止硬编码单一亮/暗色、局部等宽或无衬线字体栈，也禁止使用未定义变量（如 `--color-text`、`--font-family-mono`）。**本规则由 `scripts/verify-design-system.mjs`（`pnpm run test:design-system`，已纳入 `pnpm test` 与 `.husky/pre-commit` 的 `web/` 条件检查）机械守护**：禁止 `web/**` 样式中的裸 `#hex` 颜色与裸 `font-family`、截断文本的 `line-height: 1`、未定义变量与 antd v5 失效选择器、`<Input.Search` / antd `Segmented` / 手写 segmented 类名、新增独立 antd `<Switch>`（基线只减不增），并校验通用配置 / 提示词 / 配置预览弹窗使用共享宽度常量与 `centered`。
 
 ### Template
 
@@ -46,7 +47,7 @@ This document provides essential information for AI coding agents working on thi
 | `tauri/src/coding/codex/` | Codex 后端配置、auth/config.toml、prompt、plugin 与 WSL 同步约束 |
 | `tauri/src/coding/claude_desktop/` | Claude Desktop 3P profile 配置（deploymentMode+configLibrary+_meta）、Direct 应用、快照回滚与恢复官方；网关接管由 proxy_gateway 的 GatewayCliKey::ClaudeDesktop 驱动 |
 | `tauri/src/coding/workbuddy_family/` | WorkBuddy 桌面版与 CodeBuddy Code 共用的引擎契约：`models.json` 形状与 `availableModels` 三态、渠道聚合、原子写与容错解析 |
-| `tauri/src/coding/workbuddy/` | WorkBuddy 桌面版（`~/.workbuddy`）后端：配置根、`models.json` 渠道命令、按账号隔离的四个身份文件 |
+| `tauri/src/coding/workbuddy/` | WorkBuddy 桌面版（`~/.workbuddy`）后端：配置根、`models.json` 渠道命令 |
 | `tauri/src/coding/codebuddy/` | CodeBuddy Code CLI（`~/.codebuddy`）后端：配置根、共享 `models.json` 渠道、`CODEBUDDY.md` 预案、`settings.json` 只读、`.mcp.json` 优先级 |
 | `tauri/src/coding/hermes/` | Hermes Agent 运行时 config.yaml 的 custom_providers/模型/MCP 可视化与同步 |
 | `tauri/src/coding/grok/` | Grok CLI 后端 provider、config/auth、官方账号、prompt、plugin 与同步约束 |
@@ -74,7 +75,7 @@ This document provides essential information for AI coding agents working on thi
 | `web/features/coding/dsh/` | DSH 前端页面、runtime 配置整份替换语义、凭证共享与删除计划、模型字段白名单 |
 | `web/features/coding/hermes/` | Hermes 前端页面、custom_providers 与模型设置交互（复用 pi 样式） |
 | `web/features/coding/shared/modelsJson/` | `models.json` 两个消费方（WorkBuddy 桌面 / CodeBuddy CLI）共用的渠道区块、卡片映射与模型弹窗；两侧页面只写自己的配置根与提示词部分（渠道无存储顺序，故无拖拽） |
-| `web/features/coding/workbuddy/` | WorkBuddy 桌面版页面：配置根、渠道列表（OpenCode 样式）、身份文件直接编辑 |
+| `web/features/coding/workbuddy/` | WorkBuddy 桌面版页面：配置根、渠道列表（OpenCode 样式） |
 | `web/features/coding/codebuddy/` | CodeBuddy Code CLI 页面：配置根、渠道列表（OpenCode 样式）、`CODEBUDDY.md` 全局提示词、`settings.json` 只读预览 |
 | `web/features/coding/pi/` | Pi 前端页面、provider/models、extensions 与导入映射 |
 | `web/features/coding/oh_my_pi/` | Oh My Pi 前端页面、models.yml provider、Codex 订阅卡片（官方账号共享组件的 embedded 宿主）、subagent 方案与 OMP 语义诊断（复用 pi 样式） |
@@ -168,7 +169,7 @@ Gateway 协议转换采用双文档维护：
 
 1. **读取顺序**：涉及 `web/**` 可见 UI 时，先完整阅读根目录 `DESIGN.md`，再阅读目标目录最近的模块级 `AGENTS.md`，最后阅读相关实现文件。
 2. **方案阶段**：UI 方案必须显式映射到 `DESIGN.md` 中的调性、布局密度、颜色/token、字体层级、组件形态和 Do / Don't；不能只写“参考现有风格”。
-3. **实现阶段**：颜色、边框、阴影、圆角、间距、状态色和主题适配优先使用 `DESIGN.md` 指向的 `web/App.css` CSS 变量和 Ant Design token；不要在 feature 代码里新增一套局部视觉系统。
+3. **实现阶段**：颜色、边框、阴影、圆角、间距、状态色和主题适配优先使用 `DESIGN.md` 指向的 `web/App.css` CSS 变量、`web/styles/themeTokens.ts` 与 Ant Design token；不要在 feature 代码里新增一套局部视觉系统。
 4. **冲突处理**：如果 `DESIGN.md` 与模块级 `AGENTS.md` 或现有业务语义冲突，先保留更具体的模块行为约束，并在结果说明中指出视觉规则如何取舍；不要静默覆盖模块语义。
 5. **验收检查**：完成 UI 改动后，至少自查亮色、暗色、system theme、长文本、空态、加载态、hover/active/disabled/selected 状态，以及是否出现卡片套卡片、硬编码颜色或布局跳动。
 6. **维护校验**：修改 `DESIGN.md` 本身时，必须运行 `pnpm design:lint`。该命令封装 Google `@google/design.md` CLI 的 `designmd lint DESIGN.md`，用于检查 DESIGN.md 格式、frontmatter token 和可被工具识别的设计规范问题。仅修改业务 UI 代码时不强制运行它，除非同时改了 `DESIGN.md`。
@@ -178,7 +179,7 @@ Gateway 协议转换采用双文档维护：
 AI Toolbox is a cross-platform desktop application built with:
 - **Frontend**: React 19 + TypeScript 5 + Ant Design 6 + Vite 7
 - **Backend**: Tauri 2.x + Rust
-- **Database**: SQLite JSONB primary store; SurrealDB is only used for one-time legacy import
+- **Database**: embedded SQLite JSONB (`SqliteDbState`) is the only primary store; the historical SurrealDB import code has been removed, and legacy SurrealDB-only backups are explicitly rejected on restore
 - **Package Manager**: pnpm
 
 ## Directory Structure
@@ -287,7 +288,7 @@ cd cli && cargo test --offline
 ### Test Execution Rules
 
 - 对跨模块、跨层、会影响“保存/应用/同步/恢复/导入导出/配置落盘”的**大功能迭代**，不要只跑针对性测试；在交付前必须补跑当前仓库可用的全量测试集合。
-- 当前仓库前端测试统一通过 `pnpm test` 执行；该脚本会发现并运行 `web/test/**` 下的 `.test.ts` / `.spec.ts` 文件。
+- 当前仓库前端测试统一通过 `pnpm test` 执行；该脚本会先运行 `pnpm run design:lint` 与 `pnpm run test:scripts`，再运行各静态守卫（`test:web` / `test:form-modal-layout` / `test:provider-card-layout` / `test:css-module-classes` / `test:official-accounts-shared` / `test:modal-alert` / `test:control-api-reuse` / `test:builtin-skill-sync` / `test:headless-rpc-parity`），其中 `test:web` 会发现并运行 `web/test/**` 下的 `.test.ts` / `.spec.ts` / `.test.mjs` 文件。
 - `node:test.run()` 会先发送各文件的 `test:summary`，不能用第一个 summary 决定整套测试成败。测试入口必须等事件流结束，并让任何 `test:fail` 设置非零退出码；用“首文件成功、后续文件失败”的子进程回归验证，避免本地和 CI 假通过。
 - `run-web-tests.mjs` 结束时会按测试事件里的 `file` 字段校验每个发现的测试文件都产生过测试点。Node 22 + Windows 下实测出现过同一命令一次 543 个用例、一次 554 个且都 exit 0：某个测试文件被静默跳过但仍报全绿。这类守卫触发时是 runner/子进程调度问题，必须保留失败输出排查，不能靠重跑掩盖；不要移除该守卫或 `test:fail` 的退出码逻辑。
 - 前端测试文件必须放在 `web/test/` 下，并镜像对应功能目录结构；不要把 `.test.ts` 文件继续与实现文件并排放在 `web/features/**`、`web/components/**` 等源码目录里。
@@ -410,7 +411,7 @@ pnpm inspect eval "(() => {
 - `BorderBeam` 是 Ant Design 6.4.0 起提供的装饰性边框流光组件，用于强调少量关键容器或高亮状态；不要用它替代普通卡片、表单、Modal section 或高密度列表里的常规 `border` 样式。
 - 使用 `BorderBeam` 前必须先确认交互价值：如果只是普通信息分组，继续使用 `border: 1px solid var(--color-border)` 和现有 section/card 样式；如果用于长期动画效果，还要考虑 `prefers-reduced-motion` 或等效降级。
 - `https://ant.design/components/_util-cn` 不是视觉组件页，主要记录公开 TypeScript 工具类型：`GetRef`、`GetProps`、`GetProp`。当需要抽取 antd 组件的 ref、props 或单个 prop 类型时，优先从 `antd` 导入这些类型，不要引用 `antd/es/**/_util` 内部路径，也不要手写重复类型。
-- `ConfigProvider` 的全局配置入口已经在 `web/app/providers.tsx`，当前负责 `locale`、亮暗主题 `algorithm` 和 `colorPrimary`。新增全局 antd 配置时优先集中改这里，不要在业务页面随手套第二层全局 `ConfigProvider`。
+- `ConfigProvider` 的全局配置入口在 `web/app/providers.tsx`：它通过 `web/styles/themeTokens.ts` 集中配置 `locale`、亮暗主题 `algorithm`、全局 `token` 以及 `Button / Form / Input / InputNumber / Select / Switch / Card / Descriptions / Table / Tag / Modal` 组件 token。新增全局 antd 配置时优先改 `themeTokens.ts`，业务页面不得另建第二层 `ConfigProvider` 覆写全局主题。
 - `ConfigProvider` 的 `theme.components`、组件默认配置、`componentSize`、`variant`、`warning`、`getPopupContainer` 等能力只有在出现跨页面重复需求时才全局化；单个页面的视觉差异仍应局部处理，避免全局副作用。
 - 静态 `Modal` / `message` / `notification` 默认拿不到 React context。当前仓库优先使用 `<App>` + `App.useApp()`；只有无法进入 React 组件树的静态调用，才考虑 `ConfigProvider.config({ holderRender })` 这类全局静态方法配置。
 
@@ -650,7 +651,7 @@ AI Toolbox supports light, dark, and system theme. Visual token usage is defined
 
 #### Theme Rules
 
-- UI colors, borders, shadows, radius and spacing must use `DESIGN.md` tokens, `web/App.css` CSS variables, or Ant Design tokens. Never hardcode light-only or dark-only values in business components.
+- UI colors, borders, shadows, radius and spacing must use `DESIGN.md` tokens, `web/App.css` CSS variables, `web/styles/themeTokens.ts`, or Ant Design tokens. Never hardcode light-only or dark-only values in business components.
 - Theme-specific overrides must use `[data-theme="dark"]` / `[data-theme="light"]` selectors. Do not use `@media (prefers-color-scheme: dark)` for app theme styling, because the app supports an explicit user-selected theme mode.
 - Inline styles are acceptable only when the component API requires them; values must still come from CSS variables or Ant Design tokens.
 - Images and icons that assume a light background must be checked in dark mode and adjusted through existing icon assets, tokenized colors, or scoped filters.
@@ -722,21 +723,21 @@ features/
 ## Important Notes
 
 1. **Strict TypeScript**: `noUnusedLocals` and `noUnusedParameters` are enabled
-2. **Database**: Uses embedded SQLite JSONB as the primary local database; SurrealDB is legacy import-only state for users upgrading from old versions
+2. **Database**: Uses embedded SQLite JSONB (`SqliteDbState`) as the only primary local database; the historical SurrealDB import code has been removed, and legacy SurrealDB-only backups are explicitly rejected on restore
 3. **i18n**: Supports `zh-CN` and `en-US`
 4. **Theme**: Full dark mode / light mode / system theme support implemented; visual token rules live in `DESIGN.md`, and implementation mechanics are summarized in the Theme System section above
 5. **Dev Server**: Runs on `http://127.0.0.1:5173`
 
 ## SQLite JSONB Database Notes
 
-- 主数据库是 SQLite JSONB。新增或改造的持久化路径必须直接读写 `SqliteDbState`，禁止新增 SurrealDB-only 或 SurrealDB 双写路径。
+- 唯一主数据库是嵌入式 SQLite JSONB（`SqliteDbState`）。新增或改造的持久化路径必须直接读写 `SqliteDbState`，禁止新增双写路径。
 - SQLite 表结构统一遵循 `id + data(JSONB) + created_at + updated_at`，业务字段放在 JSONB `data` 中；新增/删除普通业务字段不需要 schema migration，adapter 负责默认值与兼容读取。
-- 启动阶段必须先检测旧库迁移状态，再打开 SQLite。只有旧 `{app_data_dir}/database` 存在且需要导入时，才临时打开 SurrealDB 执行一次性全量导入。
+- 启动阶段不再检测旧库迁移状态，也不会临时打开 SurrealDB；直接打开 SQLite。
 - 打开 SQLite 文件后必须先用 `PRAGMA user_version` 做只读兼容检查；如果版本高于当前 `TARGET_SCHEMA_VERSION`，立即显示阻塞错误并退出，不要继续设置 WAL、跑 health probe、seed 数据或迁移。
 - 对真实文件数据库执行 schema 升级前，必须先创建迁移前 SQLite 快照；快照失败时应阻断升级，避免在没有回退点的情况下修改用户数据库。
-- 旧 SurrealDB 目录在导入、计数校验和完成标记成功前绝不能删除。完成标记必须在归档旧目录前写入；如果归档中途崩溃，下次启动应进入 `NeedsLegacyArchive` 而不是清理已导入的 SQLite。导入完成后压缩为 `{app_data_dir}/database.migrated.zip` 永久保留，并删除旧目录。
+- 历史 SurrealDB 导入代码已移除；旧 SurrealDB-only 备份在恢复时显式报错拦截。
 - 迁移失败不能写完成标记；不完整 SQLite 文件需要清理，下次启动重试。连续 3 次失败后应向用户展示 `migration.log` 路径。
-- 备份恢复以 SQLite 单文件和 `db_manifest.json` 为准。旧 SurrealDB 备份只能作为恢复输入，恢复时导入 SQLite；新备份不要再包含旧 SurrealDB 快照作为事实源。
+- 备份恢复以 SQLite 单文件 `sqlite/ai-toolbox.db` 与 `db_manifest.json` 为准；旧 SurrealDB-only 备份在恢复时显式报错拦截，不再导入；新备份不要再包含旧 SurrealDB 快照作为事实源。
 - 跨表状态切换（如 applied flag）必须在 SQLite 事务或 helper 组合内完成；单表 applied 切换优先用 `db_update_applied_status`，不能在业务层逐条 `db_patch_where_bool` 后再单独 patch 目标记录。
 - 合并后的共享表（`cli_provider` / `cli_official_account` / `cli_config` / `relay_entity` / `skill_entity` / `mcp_entity` / `sync_entity` / `image_entity`）靠 `DbTable` 变体自带的作用域（`cli_key` / `kind`）隔离行，helper 一律自动加谓词，调用方不得绕过 helper 手写 SQL。这一层不是可选的：`db_update_applied_status` 会清空**整个作用域**的 applied 后再置位，作用域丢失会把其它 CLI 的选中状态一起清掉，且不产生任何错误。新增 CLI 只加 `schema::Cli` 一行，不建表、不写迁移；已发布迁移里的旧表名必须保持字符串字面量，改成新表名会让老库升级时凭空建空表并丢数据。
 - 更新带 `CHECK (json_valid(data, 4))` 的 JSONB 列时，SQL 结果必须仍是 JSONB：SQLite 的 `json_set` / `json_insert` / `json_remove` / `json_replace` 即使输入是 JSONB 也返回 TEXT，会触发 CHECK 失败并阻断启动；应改用对应的 `jsonb_set` / `jsonb_insert` / `jsonb_remove` / `jsonb_replace`，或在外层包 `jsonb(...)`。迁移测试的建表语句必须复制生产 CHECK，不能再用无约束的简化表，否则这类错误在测试里不可见。
@@ -838,7 +839,7 @@ features/
 - 更改应用数据目录前必须先恢复所有 Gateway CLI 直连；接管 manifest 与原始备份不自动迁移。目录保存和完整的 Gateway 接管/切换编排共用互斥，待重启期间禁止新增接管，避免丢失原始恢复依据。
 - “备份 → 切目录 → 重启 → 恢复”只迁移备份包实际覆盖的数据，不是整个目录的镜像迁移；独立自定义的 Skills 中央仓库和外部工具目录仍遵循各自设置。
 
-**IMPORTANT**: All data storage and retrieval must go through the service layer API and interact directly with the backend SQLite JSONB database. SurrealDB is only a legacy import source during startup migration.
+**IMPORTANT**: All data storage and retrieval must go through the service layer API and interact directly with the backend SQLite JSONB database (`SqliteDbState`). The historical SurrealDB import code has been removed; legacy SurrealDB-only backups are explicitly rejected on restore.
 
 ### DO NOT use localStorage
 
@@ -874,7 +875,7 @@ export const saveSettings = async (settings: AppSettings): Promise<void> => {
 
 ### Backend Command Pattern
 
-All Tauri commands interacting with persisted JSON records must follow the **Adapter Pattern**. Production persistence paths should use `SqliteDbState` plus `db_helpers`/JSONB helpers; raw SurrealQL belongs only in the legacy import/migration modules.
+All Tauri commands interacting with persisted JSON records must follow the **Adapter Pattern**. Production persistence paths should use `SqliteDbState` plus `db_helpers`/JSONB helpers; the historical SurrealDB import code has been removed.
 
 #### 1. Database Naming Convention
 - **Database Fields**: Must use `snake_case`.
@@ -915,7 +916,7 @@ pub fn to_db_value(settings: &AppSettings) -> Value {
 - 新建普通记录优先用 `db_create(conn, DbTable::X, &payload)`；需要手动 ID 时使用 `db_new_id()`，单例记录使用固定 ID。
 - 局部更新用 `db_patch_fields`；批量谓词更新若影响互斥状态必须包在 `db_transaction` 或使用专用 helper。需要原子更新多张表时用 `db_transaction`。
 - 表名必须来自 `DbTable` 或经过 identifier 校验，不要拼接未经校验的外部输入。
-- 旧 SurrealDB 查询规则只允许存在于一次性导入老用户旧库到 SQLite 的迁移代码中（`tauri/src/db/` 下的导入模块；2026-10 时该模块与 `db_migration/` 已移除，如无遗留则此限制不再适用）。业务模块、Tauri command、store、tray、backup、WSL/SSH 同步路径都不能新增 SurrealQL。
+- 历史 SurrealDB 导入代码已移除；业务模块、Tauri command、store、tray、backup、WSL/SSH 同步路径都不能新增 SurrealQL。
 
 ```rust
 #[tauri::command]

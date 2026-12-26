@@ -106,8 +106,6 @@ pub struct LoginStart {
 
 struct RestoreLogin {
     raw: String,
-    #[allow(dead_code)]
-    account_id: Option<String>,
 }
 
 struct PendingLogin {
@@ -338,20 +336,14 @@ fn recover_live_for_overwrite(
                 stash::UNRECOGNIZED_KEY,
                 &raw,
             )?;
-            Ok(Some(RestoreLogin {
-                raw,
-                account_id: None,
-            }))
+            Ok(Some(RestoreLogin { raw }))
         }
         LiveCredential::Known { raw, credential } => {
             let matched = super::update_managed_live_snapshot(db, scope, &credential, &raw)?;
             if matched.is_none() {
                 super::stash_unmanaged_login(app_data_dir, &credential, &raw)?;
             }
-            Ok(Some(RestoreLogin {
-                raw,
-                account_id: matched,
-            }))
+            Ok(Some(RestoreLogin { raw }))
         }
     }
 }

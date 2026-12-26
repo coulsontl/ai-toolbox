@@ -1,6 +1,6 @@
 use chrono::Local;
 use rusqlite::{params_from_iter, Connection, OptionalExtension, ToSql};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use super::schema::{
     sql_string_literal, JsonFieldPath, OrderSpec, ScopedTable, TableScope, ValidatedTableName,
@@ -678,9 +678,4 @@ fn remove_helper_metadata(value: &mut Value) {
 
 fn now_string() -> String {
     Local::now().to_rfc3339()
-}
-
-#[allow(dead_code)]
-fn value_to_number(value: i64) -> Value {
-    Value::Number(Number::from(value))
 }

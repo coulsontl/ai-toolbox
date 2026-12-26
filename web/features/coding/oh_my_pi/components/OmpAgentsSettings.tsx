@@ -277,7 +277,7 @@ const SortableCard: React.FC<{
                         <Tag color={role.color} style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '16px', fontWeight: 600 }}>
                           {role.tag}
                         </Tag>
-                        <Text strong style={{ fontSize: 12, color: 'var(--color-text)' }}>
+                        <Text strong style={{ fontSize: 12, color: 'var(--color-text-primary)' }}>
                           {role.model}
                         </Text>
                         {role.thinkingLevel && (

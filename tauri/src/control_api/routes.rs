@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use hyper::Method;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::approval::{require_approval, ApprovalContext, ApprovalRequestSpec, RiskLevel};
 use super::discovery;
@@ -110,6 +110,23 @@ pub fn redacted(value: Value) -> Value {
     let mut value = value;
     redact_value(&mut value);
     value
+}
+
+/// Rejects any top-level key that is not in `allowed`, naming the payload in
+/// the error (`Unknown {what} field '{key}'`).
+pub(crate) fn reject_unknown_fields(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    what: &str,
+) -> ApiResult<()> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "Unknown {what} field '{key}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn body_string(body: &Value, key: &str) -> ApiResult<String> {

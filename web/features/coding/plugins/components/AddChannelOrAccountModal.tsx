@@ -3,6 +3,7 @@ import { Input, Modal, Tooltip } from 'antd';
 import { ChevronRight, Plus, Search, Store } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { CustomChannelView, PluginProviderRow } from '@/services';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   filterAddChannelPickerItems,
   isPluginProviderLoginDisabled,
@@ -82,28 +83,28 @@ const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
     || showTemplatesSection
     || showExistingSection;
 
-  const categoryTabs: Array<{
-    key: AddChannelPickerCategory;
+  const categoryOptions: Array<{
+    value: AddChannelPickerCategory;
     label: string;
     count: number;
   }> = [
     {
-      key: 'all',
+      value: 'all',
       label: t('plugins.accounts.picker.category.all'),
       count: filtered.counts.all,
     },
     {
-      key: 'plugin',
+      value: 'plugin',
       label: t('plugins.accounts.picker.category.plugin'),
       count: filtered.counts.plugin,
     },
     {
-      key: 'template',
+      value: 'template',
       label: t('plugins.accounts.picker.category.template'),
       count: filtered.counts.template,
     },
     {
-      key: 'existing',
+      value: 'existing',
       label: t('plugins.accounts.picker.category.existing'),
       count: filtered.counts.existing,
     },
@@ -142,22 +143,12 @@ const AddChannelOrAccountModal: React.FC<AddChannelOrAccountModalProps> = ({
     >
       <div className={styles.content}>
         <div className={styles.toolbar}>
-          <div className={styles.categoryTabs}>
-            {categoryTabs.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                className={`${styles.categoryTab} ${
-                  category === tab.key ? styles.categoryTabActive : ''
-                }`}
-                aria-pressed={category === tab.key}
-                onClick={() => setCategory(tab.key)}
-              >
-                <span>{tab.label}</span>
-                <span className={styles.categoryCount}>{tab.count}</span>
-              </button>
-            ))}
-          </div>
+          <SegmentedTabs<AddChannelPickerCategory>
+            value={category}
+            ariaLabel={t('plugins.accounts.picker.title')}
+            options={categoryOptions}
+            onChange={setCategory}
+          />
           <Input
             allowClear
             value={search}

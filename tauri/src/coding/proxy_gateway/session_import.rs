@@ -1668,7 +1668,7 @@ fn qoder_cli_root(variable: &str, default: &str) -> PathBuf {
 /// Tools whose transcript parser can consume a `SourceReaderSession` stream.
 ///
 /// This list must stay identical to the accepted arms of
-/// [`parsers::parse_file_from_reader`]: a tool that is offered as a reader
+/// [`parsers::parse_file_from_reader_with_qoder_context`]: a tool that is offered as a reader
 /// target but cannot be parsed from a stream would fail every file once routed,
 /// instead of falling back to its native parser. Database-rooted tools and
 /// tools whose sync adapter merges several sources keep their native adapter;

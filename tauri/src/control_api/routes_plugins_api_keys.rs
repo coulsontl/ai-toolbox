@@ -19,7 +19,7 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::routes::{approve_write, redacted};
+use super::routes::{approve_write, redacted, reject_unknown_fields};
 use super::ServerContext;
 use crate::plugins::api_keys::commands as api_key_commands;
 use crate::plugins::api_keys::ip_filter::normalize_and_validate_allowed_ips;
@@ -309,7 +309,7 @@ fn usage(
 /// 400 before any approval dialog.
 fn parse_enabled_body(body: &Value) -> ApiResult<bool> {
     let object = require_object(body)?;
-    reject_unknown_fields(object, &["enabled"])?;
+    reject_unknown_fields(object, &["enabled"], "plugin API key")?;
     match object.get("enabled") {
         Some(Value::Bool(value)) => Ok(*value),
         _ => Err(ApiError::bad_request("'enabled' must be a boolean")),
@@ -318,7 +318,7 @@ fn parse_enabled_body(body: &Value) -> ApiResult<bool> {
 
 fn parse_create_input(body: &Value) -> ApiResult<CreatePluginApiKeyInput> {
     let object = require_object(body)?;
-    reject_unknown_fields(object, &API_KEY_FIELDS)?;
+    reject_unknown_fields(object, &API_KEY_FIELDS, "plugin API key")?;
     Ok(CreatePluginApiKeyInput {
         name: required_name(object)?,
         remark: optional_string_field(object, "remark")?,
@@ -341,7 +341,7 @@ fn parse_update_input(body: &Value, id: &str) -> ApiResult<UpdatePluginApiKeyInp
             "Provide at least one of 'name', 'remark', 'channelScope', 'allowedChannelIds', 'toolScope', 'allowedToolNames', 'allowedIps' or 'enabled'",
         ));
     }
-    reject_unknown_fields(object, &API_KEY_FIELDS)?;
+    reject_unknown_fields(object, &API_KEY_FIELDS, "plugin API key")?;
     Ok(UpdatePluginApiKeyInput {
         id: id.to_string(),
         name: optional_name(object)?,
@@ -405,7 +405,7 @@ fn parse_network_input(body: &Value) -> ApiResult<SetPluginApiKeyNetworkAccessIn
             "Provide at least one of 'allowRemote' or 'allowedIps'",
         ));
     }
-    reject_unknown_fields(object, &["allowRemote", "allowedIps"])?;
+    reject_unknown_fields(object, &["allowRemote", "allowedIps"], "plugin API key")?;
     Ok(SetPluginApiKeyNetworkAccessInput {
         allow_remote: optional_bool_field(object, "allowRemote")?,
         allowed_ips: optional_allowed_ips(object)?,
@@ -445,17 +445,6 @@ fn parse_usage_range(query: &HashMap<String, String>) -> ApiResult<&'static str>
 fn require_object(body: &Value) -> ApiResult<&Map<String, Value>> {
     body.as_object()
         .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))
-}
-
-fn reject_unknown_fields(object: &Map<String, Value>, allowed: &[&str]) -> ApiResult<()> {
-    for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown plugin API key field '{key}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn required_name(object: &Map<String, Value>) -> ApiResult<String> {

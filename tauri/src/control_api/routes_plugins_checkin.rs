@@ -21,7 +21,7 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::routes::{approve_write, redacted};
+use super::routes::{approve_write, redacted, reject_unknown_fields};
 use super::ServerContext;
 use crate::plugins::checkin::planner;
 use crate::plugins::checkin::store as checkin_store;
@@ -657,21 +657,6 @@ fn parse_runs_limit(raw: &str) -> ApiResult<usize> {
 fn require_object(body: &Value) -> ApiResult<&Map<String, Value>> {
     body.as_object()
         .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))
-}
-
-fn reject_unknown_fields(
-    object: &Map<String, Value>,
-    allowed: &[&str],
-    what: &str,
-) -> ApiResult<()> {
-    for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown {what} field '{key}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 // ---- Shared helpers ---------------------------------------------------------

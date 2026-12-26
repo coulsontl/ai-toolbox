@@ -13,7 +13,8 @@ use crate::coding::host_local_config::{self, HostLocalSpec, PlatformClass};
 use crate::coding::open_code::shell_env;
 use crate::coding::skills::central_repo::{resolve_central_repo_path_sync, skill_storage_dir_name};
 use crate::coding::{
-    claude_code, codex, gemini_cli, grok, kimi, oh_my_pi, omo_native, pi, runtime_location,
+    claude_code, codex, env_home_dir, gemini_cli, grok, kimi, oh_my_pi, omo_native, pi,
+    runtime_location,
 };
 use crate::settings::types::{
     BackupCustomEntry, BackupCustomEntryType, BackupFileFilterPathOption, BackupFileFilterRule,
@@ -463,13 +464,6 @@ fn build_db_manifest(engine: &str, schema_version: i64) -> serde_json::Value {
 }
 
 /// Get home directory
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
-}
-
 pub fn get_claude_restore_dir() -> Result<PathBuf, String> {
     claude_code::get_claude_root_dir_without_db()
 }
@@ -494,7 +488,7 @@ pub fn get_hermes_restore_dir() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| {
-                get_home_dir()
+                env_home_dir()
                     .unwrap_or_default()
                     .join("AppData")
                     .join("Local")
@@ -503,13 +497,13 @@ pub fn get_hermes_restore_dir() -> Result<PathBuf, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(get_home_dir()?.join(".hermes"))
+        Ok(env_home_dir()?.join(".hermes"))
     }
 }
 
 /// Platform-default dsh config directory: `~/.dsh` (used as the restore fallback).
 pub fn get_dsh_restore_dir() -> Result<PathBuf, String> {
-    Ok(get_home_dir()?.join(".dsh"))
+    Ok(env_home_dir()?.join(".dsh"))
 }
 
 pub fn harden_restored_sensitive_file(path: &Path) -> Result<(), String> {
@@ -761,12 +755,12 @@ pub fn get_claude_mcp_restore_path(runtime_root_dir: Option<&Path>) -> Result<Pa
         }
     }
 
-    Ok(get_home_dir()?.join(".claude.json"))
+    Ok(env_home_dir()?.join(".claude.json"))
 }
 
 /// Get OpenCode auth.json path if it exists
 pub fn get_opencode_auth_path() -> Result<Option<PathBuf>, String> {
-    let home_dir = get_home_dir()?;
+    let home_dir = env_home_dir()?;
     let auth_path = home_dir
         .join(".local")
         .join("share")
@@ -807,7 +801,7 @@ pub fn get_opencode_auth_restore_path(runtime_root_dir: Option<&Path>) -> Result
         }
     }
 
-    Ok(get_home_dir()?
+    Ok(env_home_dir()?
         .join(".local")
         .join("share")
         .join("opencode")

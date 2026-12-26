@@ -5,7 +5,6 @@ import {
   Input,
   InputNumber,
   Select,
-  Switch,
   TimePicker,
 } from 'antd';
 import dayjs from 'dayjs';
@@ -13,6 +12,7 @@ import { Save, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   patchPluginTask,
   previewPluginTaskCron,
@@ -505,7 +505,11 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           <div className={styles.formRow}>
             <span className={styles.formLabel}>{t('plugins.tasks.config.notify')}</span>
             <div className={styles.inlineSwitchRow}>
-              <Switch checked={notifyAllowed} onChange={setNotifyAllowed} />
+              <AppSwitch
+                checked={notifyAllowed}
+                onChange={setNotifyAllowed}
+                ariaLabel={t('plugins.tasks.config.notify')}
+              />
               <span className={styles.formHelper}>{t('plugins.tasks.config.notifyHint')}</span>
             </div>
           </div>

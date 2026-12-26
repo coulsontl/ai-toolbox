@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::host::Manager;
 use zip::ZipArchive;
 
+use crate::coding::env_home_dir;
 use super::credentials::{self, backup_error};
 use super::encryption::{self, CryptoError};
 use super::plugins::{self, PluginConflictItem, PluginConflictPolicy, PluginRestorePlan};
@@ -42,13 +43,6 @@ use crate::db::SqliteDbState;
 use crate::plugins::paths::PluginPaths;
 use crate::settings::store;
 use crate::settings::types::default_backup_file_filter_rules;
-
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
-}
 
 #[cfg(unix)]
 fn set_pi_auth_file_permissions(path: &Path) {
@@ -699,7 +693,7 @@ fn restore_from_archive_with_plan<R: Read + Seek>(
     fs::create_dir_all(&db_path)
         .map_err(|e| format!("Failed to create database directory: {}", e))?;
 
-    let home_dir = get_home_dir()?;
+    let home_dir = env_home_dir()?;
     // Always-include tools may still read root-dir.txt when optional CLI files are skipped.
     // Never read overrides when the user explicitly requested local/default roots.
     let opencode_restore_dir_override = should_use_root_override_for_tool(

@@ -14,10 +14,9 @@
 //! schema migration.
 
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -25,6 +24,7 @@ use serde_json::{json, Map, Value};
 
 use crate::db::SqliteDbState;
 
+use super::extension_fs::write_atomic;
 use super::paths::{is_reserved_windows_name, PluginPaths};
 use super::store;
 
@@ -579,64 +579,6 @@ fn modified_rfc3339(metadata: &fs::Metadata) -> Value {
         .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
         .map(Value::String)
         .unwrap_or(Value::Null)
-}
-
-/// Write through a same-folder temporary file so a crash never leaves a
-/// half-written store or file behind.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("'{}' has no parent folder", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("Failed to create '{}': {error}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("data");
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temporary = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
-
-    write_synced(&temporary, bytes)
-        .map_err(|error| format!("Failed to write '{}': {error}", temporary.display()))?;
-    if let Err(error) = rename_retrying_sharing_violation(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("Failed to replace '{}': {error}", path.display()));
-    }
-    Ok(())
-}
-
-/// Write the whole file and flush it to disk, so a rename can never expose a
-/// half-written store after a crash or a power loss.
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Windows refuses to rename over a file another process briefly holds open
-/// (an antivirus scanner, Explorer's preview). Three short retries ride that
-/// out; every other error is returned immediately.
-fn rename_retrying_sharing_violation(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let sharing_violation = cfg!(windows) && error.raw_os_error() == Some(32);
-                if !sharing_violation {
-                    return Err(error);
-                }
-                last_error = Some(error);
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-    }
-    Err(last_error.expect("a failed rename always records its error"))
 }
 
 /// Delete a plugin's whole private data directory. Missing data is not an

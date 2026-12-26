@@ -3,6 +3,7 @@ import { Globe, Wrench, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import type { InstalledPluginRecord } from '@/services';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   getPluginsToolTabPath,
   type PluginToolTabKey,
@@ -90,38 +91,26 @@ const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
         </div>
       </div>
 
-      <div
-        className={styles.tabBar}
+      <SegmentedTabs<PluginToolTabKey>
+        value={toolTab}
         role="tablist"
-        aria-label={t('plugins.tools.title')}
-      >
-        {PLUGIN_TOOL_TABS.map((tab) => {
+        ariaLabel={t('plugins.tools.title')}
+        options={PLUGIN_TOOL_TABS.map((tab) => {
           const Icon = tab.icon;
-          const selected = toolTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              id={`plugin-tools-tab-${tab.key}`}
-              aria-selected={selected}
-              aria-controls={`plugin-tools-panel-${tab.key}`}
-              className={`${styles.tabButton} ${selected ? styles.tabButtonActive : ''}`}
-              onClick={() => navigate(getPluginsToolTabPath(tab.key))}
-            >
-              <Icon size={14} aria-hidden="true" />
-              <span>{labelForTab(tab.key)}</span>
-            </button>
-          );
+          return {
+            value: tab.key,
+            icon: <Icon size={14} aria-hidden="true" />,
+            label: labelForTab(tab.key),
+          };
         })}
-      </div>
+        onChange={(nextTab) => navigate(getPluginsToolTabPath(nextTab))}
+      />
 
       <div className={styles.tabPanels}>
         {visitedTabs.has('search') ? (
           <div
             id="plugin-tools-panel-search"
             role="tabpanel"
-            aria-labelledby="plugin-tools-tab-search"
             className={styles.tabPanel}
             style={{ display: toolTab === 'search' ? undefined : 'none' }}
           >
@@ -138,7 +127,6 @@ const PluginToolsCenterView: React.FC<PluginToolsCenterViewProps> = ({
           <div
             id="plugin-tools-panel-mcp"
             role="tabpanel"
-            aria-labelledby="plugin-tools-tab-mcp"
             className={styles.tabPanel}
             style={{ display: toolTab === 'mcp' ? undefined : 'none' }}
           >

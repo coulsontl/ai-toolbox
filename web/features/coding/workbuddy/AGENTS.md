@@ -33,7 +33,7 @@ sequenceDiagram
 
 ## 易错点与历史坑（Gotchas）
 
-- **页面外壳必须走 `SectionSidebarLayout` + `.pageContent { display: block }`**（2026-10-30 初版漏了，全仓其余 16 个 coding 页面都有）。当时还漏了 `routeConfig` 的 `contentPadding: 'compact'`，内容区退回 24px。三处都不报错。改页面外壳后跑 `pnpm run test:page-rhythm`。
+- **页面外壳必须走 `SectionSidebarLayout` + `.pageContent { display: block }`**（2026-10-30 初版漏了，全仓其余 16 个 coding 页面都有）。当时还漏了 `routeConfig` 的 `contentPadding: 'compact'`，内容区退回 24px。三处都不报错。改页面外壳后需在真实应用中手工核对页头→首区块、区块→区块的 16px 节奏（原 `test:page-rhythm` 夹具已随 `6d41c854` 移除）。
 - **`SidebarSettingsModal` 必须接线**（页头 `onMoreOptions` + 弹窗里的「显示侧栏」开关）。全仓 14 个 coding 页面都有；漏了它，用户把侧栏隐藏后**没有任何办法再打开**——这是个不可逆的界面状态。
 - **「预览配置」必须读文件原文**（`readWorkbuddyModelsFile`），不要用运行时视图重新 `JSON.stringify`：视图会丢掉无 URL 条目、重排字段、丢产品自有键。回归：`workbuddy::commands::tests::a_saved_model_survives_the_runtime_view_and_the_raw_file_read`。
 - **新增区块必须同时进三处**：DOM 上的 `data-workbuddy-sidebar-section="true"` + `data-sidebar-title`、页面顶部的 `sidebarSections` 数组、`SIDEBAR_ICON_BY_SECTION_ID` 映射。漏了第一处，侧栏点了不会滚动；漏了后两处，侧栏里没有这一项。
@@ -45,7 +45,7 @@ sequenceDiagram
 
 ## 最小验证
 
-- `pnpm run test:workbuddy-page`：真实页面 + 桩 Tauri 桥的浏览器夹具（亮/暗或 `WORKBUDDY_PAGE_THEME=dark`）。它守的是组件级测试看不见的东西：卡片越界、页面横向滚动、卡片套卡片、侧栏两个区块标记齐全、**「添加供应商」打开的是供应商表单且不含任何能力开关**（SOP §4.2.1）、**渠道铅笔打开的是编辑态供应商表单且端点已回填**、**卡片视图是紧凑格 + 模型管理在侧栏**。
-- `pnpm run test:page-rhythm`（含 WorkBuddy 两项：页头→首区块 16px、区块→区块 16px）。
+- 原 `test:workbuddy-page` 浏览器夹具已随 `6d41c854` 移除，改为真实应用手工验收（亮/暗两套主题）：卡片越界、页面横向滚动、卡片套卡片、侧栏两个区块标记齐全、**「添加供应商」打开的是供应商表单且不含任何能力开关**（SOP §4.2.1）、**渠道铅笔打开的是编辑态供应商表单且端点已回填**、**卡片视图是紧凑格 + 模型管理在侧栏**。
+- 原 `test:page-rhythm` 夹具（页头→首区块 16px、区块→区块 16px）已随 `6d41c854` 移除，页面节奏改为真实应用手工核对。
 - `pnpm run test:provider-card-layout` / `test:css-module-classes` / `test:form-modal-layout`。
 - 手工：在产品里加一条模型 → 本页能看到 → 在本页编辑另一条 → 第一条不丢；点「预览配置」看到的是 `models.json` 原文（含注释/未知键）。

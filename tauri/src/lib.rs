@@ -2,16 +2,23 @@
 #[allow(unused_imports)]
 use tauri::{Emitter, Listener, Manager};
 
+#[cfg(feature = "desktop")]
 use std::fs;
+#[cfg(feature = "desktop")]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "desktop")]
+use std::sync::atomic::Ordering;
+#[cfg(feature = "desktop")]
 use std::time::Duration;
 
 #[cfg(all(test, feature = "desktop", target_os = "windows"))]
 #[link(name = "resource", kind = "static")]
 extern "C" {}
 
+#[cfg(feature = "desktop")]
 use log::{error, info, warn};
+#[cfg(feature = "desktop")]
 use simplelog::{
     ColorChoice, CombinedLogger, ConfigBuilder, LevelFilter, TermLogger, TerminalMode, WriteLogger,
 };
@@ -2677,8 +2684,6 @@ pub fn run() {
             coding::claude_desktop::list_claude_desktop_all_api_hub_providers,
             coding::claude_desktop::resolve_claude_desktop_all_api_hub_providers,
             // Hermes
-            coding::hermes::get_hermes_default_config_dir,
-            coding::hermes::get_hermes_config_dir_without_db,
             coding::hermes::get_hermes_root_path_info,
             coding::hermes::get_hermes_settings_config,
             coding::hermes::save_hermes_settings_config,
@@ -2704,8 +2709,6 @@ pub fn run() {
             coding::hermes::launch_hermes_dashboard,
             coding::hermes::list_hermes_all_api_hub_providers,
             coding::hermes::resolve_hermes_all_api_hub_providers,
-            coding::dsh::get_dsh_default_config_dir,
-            coding::dsh::get_dsh_config_dir_without_db,
             coding::dsh::get_dsh_path_info,
             coding::dsh::get_dsh_settings_config,
             coding::dsh::save_dsh_settings_config,
@@ -2866,10 +2869,8 @@ pub fn run() {
             coding::codex::create_codex_provider,
             coding::codex::update_codex_provider,
             coding::codex::delete_codex_provider,
-            coding::codex::repair_codex_providers,
             coding::codex::reorder_codex_providers,
             coding::codex::select_codex_provider,
-            coding::codex::apply_codex_config,
             coding::codex::toggle_codex_provider_disabled,
             coding::codex::read_codex_settings,
             coding::codex::get_codex_common_config,
@@ -2942,7 +2943,6 @@ pub fn run() {
             coding::grok::set_grok_installed_plugins_enabled,
             // Kimi Code CLI
             coding::kimi::get_kimi_root_path_info,
-            coding::kimi::get_kimi_config_dir_path,
             coding::kimi::get_kimi_config_file_path,
             coding::kimi::reveal_kimi_config_folder,
             coding::kimi::read_kimi_settings,
@@ -3167,7 +3167,6 @@ pub fn run() {
             coding::omo_native::list_omo_native_mcp_servers,
             coding::omo_native::save_omo_native_mcp_server,
             coding::omo_native::delete_omo_native_mcp_server,
-            coding::omo_native::list_omo_native_skills,
             coding::omo_native::list_omo_native_extensions,
             coding::omo_native::install_omo_native_extension,
             coding::omo_native::uninstall_omo_native_extension,

@@ -15,7 +15,9 @@ use crate::coding::proxy_gateway::{
         find_gateway_profile_endpoint, is_supported_profile_tool,
         load_gateway_provider_profiles_for_runtime,
     },
-    provider_protocol::gateway_profile_tool_for_cli,
+    provider_protocol::{
+        gateway_profile_tool_for_cli, json_bool_value, json_string_compat, json_value_string,
+    },
     transformer::AiProtocol,
 };
 use crate::coding::{claude_code, claude_desktop, codex, gemini_cli, grok, kimi};
@@ -26,7 +28,6 @@ use crate::db::schema::{
 use crate::db::SqliteDbState;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -414,70 +415,6 @@ pub(crate) async fn load_provider_by_id_for_connectivity_test(
             "Provider '{provider_id}' is disabled or not eligible for Gateway connectivity testing"
         )
     })
-}
-
-/// Sync helper kept for non-async call sites/tests. Request hot path uses the async variant.
-#[allow(dead_code)]
-pub(crate) fn load_gateway_provider_selection(
-    paths: Option<&ProxyGatewayPaths>,
-    cli_key: GatewayCliKey,
-) -> Result<Option<GatewayProviderSelection>, String> {
-    let Some(paths) = paths else {
-        return Ok(None);
-    };
-    let manifest_path = paths.manifest_path(cli_key);
-    let cache_key = format!("{}:{}", cli_key.as_str(), manifest_path.display());
-    if let Ok(cache) = selection_manifest_cache().lock() {
-        if let Some(entry) = cache.get(&cache_key) {
-            if entry.loaded_at.elapsed() < SELECTION_MANIFEST_CACHE_TTL {
-                return Ok(entry.selection.clone());
-            }
-        }
-    }
-    let selection = if !manifest_path.exists() {
-        None
-    } else {
-        let content = fs::read_to_string(&manifest_path).map_err(|error| {
-            format!(
-                "Failed to read gateway manifest {}: {}",
-                manifest_path.display(),
-                error
-            )
-        })?;
-        let manifest = serde_json::from_str::<CliProxyManifest>(&content).map_err(|error| {
-            format!(
-                "Failed to parse gateway manifest {}: {}",
-                manifest_path.display(),
-                error
-            )
-        })?;
-        if !manifest.enabled {
-            None
-        } else {
-            let aggregate = manifest.aggregate.clone().unwrap_or_default();
-            Some(GatewayProviderSelection {
-                mode: manifest.mode,
-                primary_provider_id: manifest.primary_provider_id,
-                aggregate_provider_ids: aggregate.provider_ids,
-                aggregate_separator: aggregate.separator,
-                aggregate_aliases: aggregate.aliases,
-                aggregate_naming: aggregate.naming,
-                aggregate_subagent_exposed_models: aggregate.subagent_exposed_models,
-                aggregate_slug_table: aggregate.slug_table,
-                cross_site_failover: aggregate.cross_site_failover,
-            })
-        }
-    };
-    if let Ok(mut cache) = selection_manifest_cache().lock() {
-        cache.insert(
-            cache_key,
-            SelectionManifestCacheEntry {
-                loaded_at: Instant::now(),
-                selection: selection.clone(),
-            },
-        );
-    }
-    Ok(selection)
 }
 
 /// Async variant for request hot paths: avoids blocking a Tokio worker on disk I/O.
@@ -1890,16 +1827,6 @@ fn model_service_tiers_from_meta(meta_value: &Value) -> Option<Vec<ModelServiceT
     }
 }
 
-fn json_string_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option<String> {
-    value
-        .get(snake_key)
-        .or_else(|| value.get(camel_key))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
 fn json_bool_compat(value: &Value, snake_key: &str, camel_key: &str) -> Option<bool> {
     value
         .get(snake_key)
@@ -2020,22 +1947,6 @@ fn input_modalities_support_image(value: &Value) -> Option<bool> {
 fn push_unique_string(items: &mut Vec<String>, item: String) {
     if !items.iter().any(|existing| existing == &item) {
         items.push(item);
-    }
-}
-
-fn json_bool_value(value: &Value) -> Option<bool> {
-    match value {
-        Value::Bool(value) => Some(*value),
-        Value::Number(value) => value.as_i64().map(|value| value != 0),
-        Value::String(value) => {
-            let normalized = value.trim().to_ascii_lowercase();
-            if normalized.is_empty() {
-                None
-            } else {
-                Some(matches!(normalized.as_str(), "true" | "1" | "yes" | "on"))
-            }
-        }
-        _ => None,
     }
 }
 
@@ -2372,15 +2283,6 @@ fn claude_desktop_model_mapping(meta: &Option<Value>, settings: &Value) -> Upstr
         }
     }
     mapping
-}
-
-fn json_value_string(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 pub(super) fn json_object_string(

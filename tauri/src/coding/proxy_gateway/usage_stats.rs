@@ -3778,53 +3778,6 @@ pub(super) struct SessionPricingResult {
     pub(super) pricing_tier: Option<String>,
 }
 
-/// Kept with its original signature for existing callers/tests; prices one
-/// session-style token summary with context tiers enabled.
-#[allow(dead_code)]
-pub(super) fn calculate_session_costs(
-    conn: &Connection,
-    model: &str,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    cache_creation_tokens: u64,
-) -> CostBreakdown {
-    calculate_session_costs_with_1h(
-        conn,
-        model,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_creation_tokens,
-        0,
-    )
-}
-
-/// Kept with its original signature for existing callers/tests; prices one
-/// session-style token summary with context tiers enabled.
-#[allow(dead_code)]
-pub(super) fn calculate_session_costs_with_1h(
-    conn: &Connection,
-    model: &str,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    cache_creation_tokens: u64,
-    cache_creation_1h_tokens: u64,
-) -> CostBreakdown {
-    calculate_session_costs_with_1h_and_tiers(
-        conn,
-        model,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_creation_tokens,
-        cache_creation_1h_tokens,
-        true,
-    )
-    .cost
-}
-
 /// Price one session-style usage row, optionally resolving context tiers from
 /// the row's prompt tokens. Multi-call aggregates must pass `false`: their
 /// accumulated tokens are not a single request's context length.
@@ -3969,25 +3922,6 @@ pub(crate) fn find_model_pricing_lookup(
             context_tiers: matched.pricing.context_tier_dtos(),
         }))
     })
-}
-
-/// Resolve the pricing table for one model id through the gateway's single
-/// matcher; delegates to [`find_model_pricing_lookup`].
-///
-/// The CLI sync path prices whole model lists through
-/// [`find_model_pricing_for_models`], so this single-id form has no in-tree
-/// caller today; keep it as the documented one-model accessor.
-#[allow(dead_code)]
-pub(crate) fn find_model_pricing_for_model(
-    db: &SqliteDbState,
-    model_id: &str,
-) -> Result<Option<ResolvedModelPricingPerMillion>, String> {
-    Ok(find_model_pricing_lookup(db, model_id)?.map(|lookup| ResolvedModelPricingPerMillion {
-        input: lookup.input,
-        output: lookup.output,
-        cache_read: lookup.cache_read,
-        cache_write: lookup.cache_write,
-    }))
 }
 
 /// Resolve the pricing table for several model ids in one database snapshot.

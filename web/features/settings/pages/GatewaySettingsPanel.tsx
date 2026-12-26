@@ -1,5 +1,5 @@
 import React from 'react';
-import { AutoComplete, Switch } from 'antd';
+import { AutoComplete } from 'antd';
 import { platform } from '@tauri-apps/plugin-os';
 import {
   AlertCircle,
@@ -34,6 +34,7 @@ import {
 } from '@/services';
 import { listClaudeProviders } from '@/services/claudeCodeApi';
 import InlineNotice from '@/components/common/InlineNotice';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import GatewayPrivacySettings from '@/features/coding/gateway/components/GatewayPrivacySettings';
 import GatewayAggregateSettings from '@/features/coding/gateway/components/GatewayAggregateSettings';
 import {
@@ -240,7 +241,7 @@ interface SwitchControlProps {
 
 const SwitchControl: React.FC<SwitchControlProps> = ({ checked, disabled, label, ariaLabel, onChange }) => (
   <div className={styles.switchControl}>
-    <Switch size="small" checked={checked} disabled={disabled} aria-label={ariaLabel} onChange={onChange} />
+    <AppSwitch size="sm" checked={checked} disabled={disabled} ariaLabel={ariaLabel} onChange={onChange} />
     {label ? <span className={styles.switchLabel}>{label}</span> : null}
   </div>
 );
@@ -892,6 +893,7 @@ const GatewaySettingsPanel: React.FC<GatewaySettingsPanelProps> = ({
                   <SwitchControl
                     checked={draftSettings.port_auto_select}
                     label={draftSettings.port_auto_select ? t('common.enabled') : t('common.disabled')}
+                    ariaLabel={t('settings.gateway.fields.autoSelectPort')}
                     onChange={(checked) => updateDraftAndSave('port_auto_select', checked)}
                   />
                 </FieldRow>

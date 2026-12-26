@@ -7,7 +7,6 @@ import {
   Progress,
 } from 'antd';
 import {
-  Check,
   ChevronsDown,
   ChevronsUp,
   ChevronRight,
@@ -27,7 +26,6 @@ import {
   PowerOff,
   Radar,
   RefreshCw,
-  Search,
   SlidersHorizontal,
   Tag,
   Trash2,
@@ -42,9 +40,11 @@ import {
   ManagementMenu,
   ManagementSearchInput,
   ManagementSegmented,
+  TagFilterDropdown,
   MANAGEMENT_GRID_COLUMN_OPTIONS,
   type ManagementGridColumnSetting,
   type ManagementMenuItem,
+  type TagFilterOption,
 } from '@/features/coding/shared/management';
 import { useSkillsStore } from '../stores/skillsStore';
 import { useSkills } from '../hooks/useSkills';
@@ -152,128 +152,6 @@ const ToolbarActionItem: React.FC<ToolbarActionItemProps> = ({ icon, title, desc
     <ChevronRight size={15} className={styles.toolbarActionArrow} aria-hidden="true" />
   </button>
 );
-
-interface TagFilterOption {
-  value: string;
-  label: string;
-  count: number;
-}
-
-// axonhub-style faceted tag filter: a dashed outline trigger (plus icon +
-// title + selected badges) opening a searchable option list with per-tag
-// counts and a clear action. Selection stays multi-select AND; the untagged
-// sentinel stays mutually exclusive with concrete tags (handleToggleTagFilter).
-const TagFilterDropdown: React.FC<{
-  options: TagFilterOption[];
-  selected: string[];
-  onToggle: (value: string) => void;
-  onClear: () => void;
-}> = ({ options, selected, onToggle, onClear }) => {
-  const { t } = useTranslation();
-  const [open, setOpen] = React.useState(false);
-  const [query, setQuery] = React.useState('');
-
-  const selectedSet = React.useMemo(() => new Set(selected), [selected]);
-  const selectedBadges = React.useMemo(
-    () => options.filter((option) => selectedSet.has(option.value)),
-    [options, selectedSet],
-  );
-  const visibleOptions = React.useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    if (!keyword) return options;
-    return options.filter((option) => option.label.toLowerCase().includes(keyword));
-  }, [options, query]);
-
-  const handleOpenChange = (nextOpen: boolean) => {
-    setOpen(nextOpen);
-    if (!nextOpen) {
-      setQuery('');
-    }
-  };
-
-  return (
-    <Popover
-      trigger="click"
-      placement="bottomLeft"
-      arrow={false}
-      open={open}
-      onOpenChange={handleOpenChange}
-      content={(
-        <div className={styles.tagFilterPopover}>
-          <div className={styles.tagFilterSearch}>
-            <Search size={13} aria-hidden="true" />
-            <input
-              value={query}
-              placeholder={t('skills.tags.searchPlaceholder')}
-              aria-label={t('skills.tags.searchPlaceholder')}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </div>
-          <div className={styles.tagFilterList} role="listbox" aria-multiselectable aria-label={t('skills.tags.filterLabel')}>
-            {visibleOptions.map((option) => {
-              const isSelected = selectedSet.has(option.value);
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  className={styles.tagFilterOption}
-                  onClick={() => onToggle(option.value)}
-                >
-                  <span
-                    className={`${styles.tagFilterCheckbox}${isSelected ? ` ${styles.tagFilterCheckboxChecked}` : ''}`}
-                    aria-hidden="true"
-                  >
-                    {isSelected && <Check size={12} />}
-                  </span>
-                  <span className={styles.tagFilterOptionLabel}>{option.label}</span>
-                  <span className={styles.tagFilterCount}>{option.count}</span>
-                </button>
-              );
-            })}
-            {visibleOptions.length === 0 && (
-              <div className={styles.tagFilterEmpty}>{t('skills.tags.noMatch')}</div>
-            )}
-            {selected.length > 0 && (
-              <>
-                {visibleOptions.length > 0 && <div className={styles.tagFilterSeparator} />}
-                <button type="button" className={styles.tagFilterClear} onClick={onClear}>
-                  {t('skills.tags.clearFilter')}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-    >
-      <button
-        type="button"
-        className={styles.tagFilterTrigger}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title={t('skills.tags.filterLabel')}
-      >
-        <PlusCircle size={14} aria-hidden="true" />
-        <span>{t('skills.tags.filterLabel')}</span>
-        {selectedBadges.length > 0 && (
-          <>
-            <span className={styles.tagFilterDivider} aria-hidden="true" />
-            {selectedBadges.length > 2
-              ? (
-                <span className={styles.tagFilterBadge}>
-                  {t('skills.tags.selectedCount', { count: selectedBadges.length })}
-                </span>
-              )
-              : selectedBadges.map((badge) => (
-                <span key={badge.value} className={styles.tagFilterBadge}>{badge.label}</span>
-              ))}
-          </>
-        )}
-      </button>
-    </Popover>
-  );
-};
 
 const SkillsPage: React.FC = () => {
   const { t } = useTranslation();
@@ -1168,6 +1046,14 @@ const SkillsPage: React.FC = () => {
               selected={tagFilter}
               onToggle={handleToggleTagFilter}
               onClear={() => setTagFilter([])}
+              labels={{
+                filterLabel: t('skills.tags.filterLabel'),
+                searchPlaceholder: t('skills.tags.searchPlaceholder'),
+                clearSearch: t('common.clearSearch'),
+                noMatch: t('skills.tags.noMatch'),
+                clearFilter: t('skills.tags.clearFilter'),
+                selectedCount: (count) => t('skills.tags.selectedCount', { count }),
+              }}
             />
           )}
         </div>

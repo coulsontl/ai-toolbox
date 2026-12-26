@@ -7,8 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{ErrorKind, Write as _};
-use std::path::Path;
+use std::io::ErrorKind;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -16,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::plugins::custom_channels::api_key_preview;
+use crate::plugins::extension_fs::write_atomic;
 use crate::plugins::paths::PluginPaths;
 
 use super::http::UsageError;
@@ -91,60 +91,6 @@ fn save_cache(paths: &PluginPaths, cache: &QuotaCacheFile) -> Result<(), String>
     write_atomic(&path, &bytes)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("'{}' has no parent folder", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("Failed to create '{}': {error}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("custom-channel-quotas.json");
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temporary = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "Failed to write '{}': {error}",
-            temporary.display()
-        ));
-    }
-    if let Err(error) = rename_retrying_sharing_violation(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("Failed to replace '{}': {error}", path.display()));
-    }
-    Ok(())
-}
-
-fn rename_retrying_sharing_violation(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let sharing_violation = cfg!(windows) && error.raw_os_error() == Some(32);
-                if !sharing_violation {
-                    return Err(error);
-                }
-                last_error = Some(error);
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
-        }
-    }
-    Err(last_error.expect("a failed rename always records its error"))
-}
-
 /// One query attempt for a single key (or for `"__account__"`).
 #[derive(Clone, Debug)]
 pub struct KeyQueryOutcome {
@@ -183,12 +129,7 @@ pub fn record_query_outcomes(
         .unwrap_or_default();
 
     let mut next_entries: Vec<ChannelKeyQuotaSnapshot> = Vec::new();
-    if account_scope {
-        for outcome in &outcomes {
-            let previous = existing_by_ref.get(outcome.key_ref.as_str()).copied();
-            next_entries.push(build_snapshot_from_outcome(outcome, previous, &timestamp));
-        }
-    } else if replace_all_entries {
+    if account_scope || replace_all_entries {
         for outcome in &outcomes {
             let previous = existing_by_ref.get(outcome.key_ref.as_str()).copied();
             next_entries.push(build_snapshot_from_outcome(outcome, previous, &timestamp));
@@ -475,21 +416,13 @@ pub fn validate_plugin_quota_report(
         Some(_) => return Err("payload.ok must be a boolean".to_string()),
     };
     let key_ref = match object.get("keyRef") {
-        None | Some(Value::Null) => {
-            if account_scope {
-                ACCOUNT_KEY_REF.to_string()
-            } else {
-                ACCOUNT_KEY_REF.to_string()
-            }
-        }
+        None | Some(Value::Null) => ACCOUNT_KEY_REF.to_string(),
         Some(value) => {
             let raw = value
                 .as_str()
                 .ok_or_else(|| "payload.keyRef must be a string".to_string())?
                 .trim();
-            if raw.is_empty() {
-                ACCOUNT_KEY_REF.to_string()
-            } else if raw == ACCOUNT_KEY_REF {
+            if raw.is_empty() || raw == ACCOUNT_KEY_REF {
                 ACCOUNT_KEY_REF.to_string()
             } else if raw.len() == 16 && raw.chars().all(|ch| ch.is_ascii_hexdigit()) {
                 raw.to_ascii_lowercase()

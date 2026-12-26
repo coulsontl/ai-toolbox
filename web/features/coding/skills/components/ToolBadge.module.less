@@ -10,9 +10,9 @@
   border: 1px solid;
 
   &.active {
-    background: rgba(24, 144, 255, 0.1);
-    border-color: #1890ff;
-    color: #1890ff;
+    background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 10%, transparent);
+    border-color: var(--ant-color-primary, var(--color-primary));
+    color: var(--ant-color-primary, var(--color-primary));
   }
 
   &.inactive {
@@ -21,8 +21,8 @@
     color: var(--color-text-secondary);
 
     &:hover {
-      border-color: #1890ff;
-      color: #1890ff;
+      border-color: var(--ant-color-primary, var(--color-primary));
+      color: var(--ant-color-primary, var(--color-primary));
     }
   }
 }
@@ -31,5 +31,5 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #52c41a;
+  background: var(--color-status-success);
 }

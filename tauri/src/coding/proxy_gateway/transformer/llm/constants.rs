@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -7,7 +5,6 @@ use serde::{Deserialize, Serialize};
 pub enum RequestType {
     Chat,
     Compact,
-    Completion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -18,18 +15,6 @@ pub enum ApiFormat {
     OpenAiResponsesCompact,
     AnthropicMessages,
     GeminiContents,
-}
-
-impl ApiFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenAiChatCompletions => "openai/chat_completions",
-            Self::OpenAiResponses => "openai/responses",
-            Self::OpenAiResponsesCompact => "openai/responses_compact",
-            Self::AnthropicMessages => "anthropic/messages",
-            Self::GeminiContents => "gemini/contents",
-        }
-    }
 }
 
 pub const TOOL_TYPE_FUNCTION: &str = "function";

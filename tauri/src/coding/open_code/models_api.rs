@@ -1746,13 +1746,7 @@ pub(crate) async fn run_connectivity_test_for_model_with_transforms(
         request_headers.insert("anthropic-version".to_string(), "2023-06-01".to_string());
     }
 
-    if is_anthropic {
-        if let Some(api_key) = &request.api_key {
-            if !api_key.is_empty() {
-                request_headers.insert("Authorization".to_string(), format!("Bearer {}", api_key));
-            }
-        }
-    } else if !is_google {
+    if !is_google {
         if let Some(api_key) = &request.api_key {
             if !api_key.is_empty() {
                 request_headers.insert("Authorization".to_string(), format!("Bearer {}", api_key));

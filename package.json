@@ -22,17 +22,19 @@
     "preview": "vite preview",
     "sync:version": "node scripts/sync-tauri-version.mjs",
     "tauri": "tauri",
-    "test": "pnpm run test:web && pnpm run test:form-modal-layout && pnpm run test:provider-card-layout && pnpm run test:css-module-classes && pnpm run test:official-accounts-shared && pnpm run test:modal-alert && pnpm run test:control-api-reuse && pnpm run test:builtin-skill-sync && pnpm run test:headless-rpc-parity",
+    "test": "pnpm run design:lint && pnpm run test:scripts && pnpm run test:web && pnpm run test:form-modal-layout && pnpm run test:provider-card-layout && pnpm run test:css-module-classes && pnpm run test:official-accounts-shared && pnpm run test:modal-alert && pnpm run test:design-system && pnpm run test:control-api-reuse && pnpm run test:builtin-skill-sync && pnpm run test:headless-rpc-parity",
     "test:web": "node ./scripts/run-web-tests.mjs",
     "test:builtin-skill-sync": "node ./scripts/verify-builtin-skill-sync.mjs",
     "test:control-api-reuse": "node ./scripts/verify-control-api-reuse.mjs",
     "test:control-api-live": "node ./scripts/control-api-live-e2e.mjs",
     "test:css-module-classes": "node ./scripts/verify-css-module-classes.mjs",
+    "test:design-system": "node ./scripts/verify-design-system.mjs",
     "test:form-modal-layout": "node ./scripts/verify-form-modal-layout.mjs",
     "test:headless-rpc-parity": "node ./scripts/verify-headless-rpc-parity.mjs",
     "test:modal-alert": "node ./scripts/verify-modal-alert.mjs",
     "test:official-accounts-shared": "node ./scripts/verify-official-accounts-shared.mjs",
-    "test:provider-card-layout": "node ./scripts/verify-provider-card-layout.mjs"
+    "test:provider-card-layout": "node ./scripts/verify-provider-card-layout.mjs",
+    "test:scripts": "node --test scripts/check-versions.test.mjs scripts/sync-tauri-version.test.mjs"
   },
   "dependencies": {
     "@ant-design/icons": "6.2.5",

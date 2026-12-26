@@ -34,11 +34,11 @@
 - **`CardShell` 的 `setNodeRef` 必须无条件挂载。** dnd-kit 需要测量节点来计算 transform；未注册的节点在父级重新启用拖拽时拖不动。写成 `draggable ? setNodeRef : undefined` 会引入「禁用一次就再也拖不动」的隐性 bug。
 - **`useSortable` 每次渲染都必须执行。** 没有 id 时传占位符并置 `disabled`，不要条件调用 hook——违反 hooks 规则会在拖拽开关切换时崩。
 - **卡片自己留底部间距（`marginBottom: 12`），不靠父容器的 `gap`；间距挂在外层 `div` 上，不挂在 antd `Card` 上。** 这样重排后间距不会错位；靠父容器 gap 时，把官方账号卡片之类的异类插进列表会丢间距。间距必须在**外层**是因为外层才是「这张卡片的盒子」：它带 `data-provider-id`、也承载定位闪光环（`ProviderListSection` 的「定位」），写在 `Card` 上会让间距落在盒子**内部**（flex item 不会与子元素折叠外边距），环就画到卡片下方 12px 处去了。视觉上两种写法等价（间距值不变），差别只在盒子边界。
-- **每张卡片必须带 `data-provider-id={sortableId}`（外层 `div`）。** 这是「定位当前已应用供应商」在 DOM 里找到卡片的唯一锚点：`ProviderListSection` 的定位动作按这个属性查询、滚动并闪光。复用 `sortableId` 而不是新增 id prop，因为 dnd-kit 本来就要求它在列表内唯一——正是定位查询需要的那条保证。删掉或改名会让定位静默失效（点了没反应，或者只弹「找不到」）。回归：`pnpm run test:provider-list-locate`。
+- **每张卡片必须带 `data-provider-id={sortableId}`（外层 `div`）。** 这是「定位当前已应用供应商」在 DOM 里找到卡片的唯一锚点：`ProviderListSection` 的定位动作按这个属性查询、滚动并闪光。复用 `sortableId` 而不是新增 id prop，因为 dnd-kit 本来就要求它在列表内唯一——正是定位查询需要的那条保证。删掉或改名会让定位静默失效（点了没反应，或者只弹「找不到」）。回归：原 `test:provider-list-locate` 夹具已随 `6d41c854` 移除，改为真实应用手工核对定位动作。
 - **卡片的拖拽把手带 `data-provider-card-handle`。** 卡片里的把手与它**模型行上的把手**（`ModelItem`）都是 `HolderOutlined`，所以「这张卡片里的那个把手图标」在模型列表展开后有两种答案：夹具按图标找会抓到模型行，报出「非自定义排序下也能拖」这种不存在的结论（2026-10-12 `ProviderListDragFixture` 实际发生过）。夹具要按这个属性定位，别按图标。
 - **「已应用 / 网关 P0」的高亮属于 `CardShell`，不属于映射层。** 四个 bespoke 卡片各自抄了一份「选中 > 网关 P0 > 已应用」的优先级；迁到共享组件时如果不把它一起搬进来，卡片会静默变成统一的灰边框——**没有任何报错，只是状态看不见了**。映射层只负责把 `providerState.accent` 算出来。
 - **标签与它的值必须在同一个 `metaEntries` 项里。** 拆成两个项（`{kind:'text', value:'Haiku:'}` + `{kind:'code', value:'…'}`）数据上等价，渲染上不等价：行的 `gap: 16px` 会插到标签和值之间，而 `alignItems` 让两者的盒子按顶边对齐——`<code>` 的 padding 一撑，标签就明显偏高。这是 Claude Code 卡片上真实出现过的错位。用 `entry.label`，组件把它渲染成同一个 flex 项。
-- **`metaEntries` 那一行永远只有一行：条目压缩，尾部动作不换行**（2026-10-21）。行容器是 `flexWrap: 'nowrap'`，每个条目 `minWidth: 0`、`code`/`text` 值开 antd `ellipsis`，`inlineActions` 外面那个 `<span>` 是 `flexShrink: 0`。用户报的是 Claude Desktop 卡片：端点 + 四个角色绑定把「模型测试」挤到第二行。判据是**动作属于这一行，内容是这一行可以压的**——先省略事实，不要折行（同 `ProviderCompactCard` 的 `subtitle` 与 `actions` 的关系）。回归：`test:migrated-provider-cards` 的「the meta line keeps 模型测试 on the same row as the facts」（几何断言：行高 ≤26px + 动作与端点的中线差 ≤6px + 不越出卡片；夹具专门复刻「长端点 + 四个角色绑定」那种会溢出的形状，别读代码）与「a compressed entry still carries its full value on hover」。
+- **`metaEntries` 那一行永远只有一行：条目压缩，尾部动作不换行**（2026-10-21）。行容器是 `flexWrap: 'nowrap'`，每个条目 `minWidth: 0`、`code`/`text` 值开 antd `ellipsis`，`inlineActions` 外面那个 `<span>` 是 `flexShrink: 0`。用户报的是 Claude Desktop 卡片：端点 + 四个角色绑定把「模型测试」挤到第二行。判据是**动作属于这一行，内容是这一行可以压的**——先省略事实，不要折行（同 `ProviderCompactCard` 的 `subtitle` 与 `actions` 的关系）。回归：原 `test:migrated-provider-cards` 夹具已随 `6d41c854` 移除，改为真实应用手工核对「the meta line keeps 模型测试 on the same row as the facts」（几何核对：行高 ≤26px + 动作与端点的中线差 ≤6px + 不越出卡片；专门复刻「长端点 + 四个角色绑定」那种会溢出的形状，别读代码）与「a compressed entry still carries its full value on hover」。
 - **`metaEntries` 里的每个条目把未截断的值写进 `title`**（2026-10-21）。一行是硬约束，被压掉的端点/模型名必须还能读到——用原生 `title`，不要换成 antd 的 ellipsis tooltip（后者会接管这一行的测量）。**`value` 是节点时（官方账号说明句由 `OfficialAccountHint` 渲染）字符串回退失效，必须显式传 `entry.title`**，否则窄窗口下那句话被截断且无处可读；`title` 属性挂在外层条目 span 上，标签 + 值一起触发。`inlineActions` 为 `undefined` 时外层不渲染那个 `flexShrink: 0` 的 span：空 flex 项仍会吃掉一个 gap。
 - **`primaryAction.disabledReason` 是「为什么不能点」，只在 `disabled` 时出现**（2026-10-21）。`tooltip` 是「这个动作做什么」，按钮可用时也要显示；把禁用原因写进 `tooltip` 会让可用状态的按钮也在解释一个不存在的阻塞。Grok 官方渠道没有账号时就是这样锁住「应用」并说明原因（见 `grok/AGENTS.md`）。禁用**不要**改成隐藏：缺按钮会被读成缺功能。
 - **`transparentRows` 自带透明规则**（`ModelListSection.module.less`）。该规则曾以 `.codex-model-list-collapse` / `.grok-model-list-collapse` 的形式在 CLI 侧各存一份，迁移时漏 import 就会在**有底色的卡片**上露出白色标题条——没有底色时完全看不出来，所以能潜伏很久。现在由共享组件统一施加，CLI 侧不要再复制：卡片形态的 Collapse 每一层都由 `transparentCollapse` 清掉，行（`ModelItem`）默认画自己的底色，由 `transparentRows` 清掉。
@@ -49,8 +49,8 @@
 - **样式统一不等于数值统一：原来就不一致的数值要按变体保留。** 两个值是真差异，不是分叉——判据是「原实现是不是这个值」（`git show <迁移前>:<原文件>`）。
   - body padding：`16`（claudecode/codex 迁移前就是 16，claudedesktop/geminicli/grok 迁移前也是 16，迁后保持）。曾从 `components/common/ProviderCard` 抄了 `8px 12px`，导致每个迁移过的 tab 静默少 8px 上下。
   - 标题→副标题间距：**Claude 式 8**（原实现是 `Space size={4}` 叠在带 `marginTop: 4` 的行上），**Codex 式 4**（原实现是 `flexDirection: column; gap: 4`）。
-  - 两条都有浏览器断言：`pnpm run test:provider-card-spacing`（只挂卡片组件本身，不挂页面）。**间距类改动必须量，不能读代码**（SOP 13.1 模式六十三 / 六十五）。
-- **`footer` 必须渲染在头部两栏之外。** 头部是「左内容 / 右动作链接」两栏 flex（`justify-content: space-between`），任何放进**左栏内部**的区块，右边缘都会比卡片少一截——正好是那组动作链接的宽度（Codex 官方账号区实测差 160px）。2026-10-08 就是这样：`footer` 被写在左栏里，账号行的「切换 / 删除」比下方模型区工具栏短一截，用户报成「账号列表右侧空了一大块」。**凡是卡片的一个「区」，就应该和模型区一样跨满整宽**；判据是**用几何量对齐**，不是看代码：`scripts/verify-codex-official-accounts.mjs` 断言账号行右边缘 == 卡片内容右边缘 == 头部动作右边缘。
+  - 两条原先由 `test:provider-card-spacing`（只挂卡片组件本身，不挂页面）在真浏览器中测量，该夹具已随 `6d41c854` 移除，间距改动需在真实应用/组件挂载中实测。**间距类改动必须量，不能读代码**（SOP 13.1 模式六十三 / 六十五）。
+- **`footer` 必须渲染在头部两栏之外。** 头部是「左内容 / 右动作链接」两栏 flex（`justify-content: space-between`），任何放进**左栏内部**的区块，右边缘都会比卡片少一截——正好是那组动作链接的宽度（Codex 官方账号区实测差 160px）。2026-10-08 就是这样：`footer` 被写在左栏里，账号行的「切换 / 删除」比下方模型区工具栏短一截，用户报成「账号列表右侧空了一大块」。**凡是卡片的一个「区」，就应该和模型区一样跨满整宽**；判据是**用几何量对齐**，不是看代码：原 `scripts/verify-codex-official-accounts.mjs`（已随 `6d41c854` 移除）断言账号行右边缘 == 卡片内容右边缘 == 头部动作右边缘，改为真实应用手工量测。
 
 ## 跨模块依赖
 
@@ -123,7 +123,7 @@ Claude / Codex 式的菜单**固定为**：启用（含副标题）→ 编辑 �
 - `pnpm run test:provider-card-layout` 通过（薄映射层守卫）。
 - 该 CLI 页面能正常列出卡片：名称、第二行、操作按钮、模型折叠区（若有）与迁移前一致。
 - 拖拽：能拖动排序；在搜索/非自定义排序下拖拽被禁用（**且界面说明了原因**——把手消失而没有任何解释时，用户会把「有意禁用」报成「拖拽坏了」，2026-10-08 真实发生）；批量选择模式下拖拽句柄换成复选框。
-  > **必须用真事件验证，不能只读链路。** `pnpm run test:provider-list-drag` 在真 Chromium 里对真实 `CodexPage` 发指针事件并核对回写。这条守卫存在的原因就是：拖拽被「读链路确认每一层都对」的方式修好过两次，两次都没修好（SOP #112 / 13.1 模式六十）。
+  > **必须用真事件验证，不能只读链路。** 原 `test:provider-list-drag` 夹具（在真 Chromium 里对真实 `CodexPage` 发指针事件并核对回写）已随 `6d41c854` 移除，改为真实应用用指针拖拽并核对回写。这条规则存在的原因就是：拖拽被「读链路确认每一层都对」的方式修好过两次，两次都没修好（SOP #112 / 13.1 模式六十）。
 - 选中态：批量选择时卡片边框变主色。
 - **高亮态**（若有 `accent`）：已应用的卡片是主色边框 + 选中底色；网关 failover 的 P0 卡片是成功色边框 + 渐变底。两者同时成立时 P0 胜出。
 - 若该 CLI 有「设为默认」：点击后卡片标记与磁盘上的运行时指针**同时**更新（只查一处会漏掉脱节）。

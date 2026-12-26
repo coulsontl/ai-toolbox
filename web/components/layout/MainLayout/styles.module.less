@@ -52,15 +52,10 @@
   z-index: 50;
   width: 100%;
   transition: all 300ms;
-  background-color: rgba(255, 255, 255, 0.68);
+  background-color: color-mix(in srgb, var(--color-bg-container) 68%, transparent);
   backdrop-filter: blur(12px) saturate(180%);
   -webkit-backdrop-filter: blur(12px) saturate(180%);
   border-bottom: 1px solid var(--color-border);
-
-  /* 深色模式 */
-  :global([data-theme="dark"]) & {
-    background-color: rgba(35, 35, 39, 0.68);
-  }
 }
 
 .headerContent {
@@ -296,12 +291,12 @@
   height: 32px;
 
   &:hover {
-    color: #1890ff;
-    background: rgba(24, 144, 255, 0.06);
+    color: var(--ant-color-primary, var(--color-primary));
+    background: color-mix(in srgb, var(--ant-color-primary, var(--color-primary)) 8%, transparent);
   }
 
   &.active {
-    color: #1890ff;
+    color: var(--ant-color-primary, var(--color-primary));
   }
 }
 

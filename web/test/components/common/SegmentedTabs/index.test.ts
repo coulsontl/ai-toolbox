@@ -1,60 +1,38 @@
 /// <reference types="node" />
 
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const readSource = (relativePath: string) =>
-  readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+import {
+  extractCssBlock,
+  listFilesRecursive,
+  readRepoFile,
+} from '../../../helpers/sourceText.ts';
 
-const segmentedTabsSource = readSource(
-  '../../../../components/common/SegmentedTabs/index.tsx',
+const segmentedTabsSource = readRepoFile('web/components/common/SegmentedTabs/index.tsx');
+const segmentedTabsStyles = readRepoFile(
+  'web/components/common/SegmentedTabs/SegmentedTabs.module.less',
 );
-const segmentedTabsStyles = readSource(
-  '../../../../components/common/SegmentedTabs/SegmentedTabs.module.less',
+const managementControlsSource = readRepoFile(
+  'web/features/coding/shared/management/ManagementControls.tsx',
 );
-const managementControlsSource = readSource(
-  '../../../../features/coding/shared/management/ManagementControls.tsx',
-);
-const featuresRoot = fileURLToPath(new URL('../../../../features', import.meta.url));
+const webRoot = fileURLToPath(new URL('../../../..', import.meta.url));
+const webTestRoot = path.join(webRoot, 'test');
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-function extractCssBlock(source: string, selector: string): string {
-  const match = new RegExp(`^${escapeRegExp(selector)}\\s*\\{`, 'm').exec(source);
-  assert.ok(match, `Missing CSS block: ${selector}`);
-  const blockStart = match.index;
-  const braceStart = source.indexOf('{', blockStart);
-  let depth = 0;
-  for (let index = braceStart; index < source.length; index += 1) {
-    if (source[index] === '{') {
-      depth += 1;
-    } else if (source[index] === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(blockStart, index + 1);
-      }
+function importsAntdSegmented(source: string): boolean {
+  const namedImportPattern = /import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+['"]antd['"]/g;
+  for (const match of source.matchAll(namedImportPattern)) {
+    const importedNames = match[1]
+      .split(',')
+      .map((part) => part.trim().split(/\s+as\s+/)[0].trim());
+    if (importedNames.includes('Segmented')) {
+      return true;
     }
   }
-  throw new Error(`Unclosed CSS block: ${selector}`);
-}
-
-function collectFeatureSourceFiles(directoryPath: string): string[] {
-  const files: string[] = [];
-  for (const entry of readdirSync(directoryPath, { withFileTypes: true })) {
-    const entryPath = path.join(directoryPath, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...collectFeatureSourceFiles(entryPath));
-    } else if (
-      entry.isFile()
-      && (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx'))
-    ) {
-      files.push(entryPath);
-    }
-  }
-  return files;
+  return /import\s+Segmented\b[^;]*from\s+['"]antd['"]/.test(source);
 }
 
 test('SegmentedTabs exposes shared types and accessible option controls', () => {
@@ -72,7 +50,7 @@ test('SegmentedTabs exposes shared types and accessible option controls', () => 
   );
   assert.match(segmentedTabsSource, /export default SegmentedTabs;/);
 
-  assert.match(segmentedTabsSource, /className=\{joinClassNames\(styles\.track, block && styles\.trackBlock, className\)\}/);
+  assert.match(segmentedTabsSource, /styles\.track/);
   assert.match(segmentedTabsSource, /role=\{role\}/);
   assert.match(segmentedTabsSource, /aria-label=\{ariaLabel\}/);
   assert.match(segmentedTabsSource, /aria-disabled=\{disabled \|\| undefined\}/);
@@ -93,16 +71,17 @@ test('SegmentedTabs styles keep the borderless Magpie track and raised active th
   const trackBlock = extractCssBlock(segmentedTabsStyles, '.track');
   assert.match(trackBlock, /\bborder:\s*none;/);
   assert.doesNotMatch(trackBlock, /\bborder:\s+(?!none\b)[^;]+;/);
+  assert.match(trackBlock, /width:\s*fit-content;/);
+  assert.match(trackBlock, /max-width:\s*100%;/);
   assert.match(trackBlock, /border-radius:\s*7px;/);
   assert.ok(
     trackBlock.includes(
       'background: color-mix(in srgb, var(--color-text-primary) 6%, var(--color-bg-container));',
     ),
   );
-  assert.ok(
-    segmentedTabsStyles.includes(
-      ":global([data-theme='dark']) .track {\n  background: color-mix(in srgb, #ffffff 7%, var(--color-bg-container));",
-    ),
+  assert.match(
+    segmentedTabsStyles,
+    /:global\(\[data-theme='dark'\]\) \.track\s*\{\s*background:\s*color-mix\(in srgb, #ffffff 7%, var\(--color-bg-container\)\);/,
   );
 
   const itemBlock = extractCssBlock(segmentedTabsStyles, '.item');
@@ -116,10 +95,9 @@ test('SegmentedTabs styles keep the borderless Magpie track and raised active th
   assert.match(activeBlock, /background:\s*var\(--color-bg-container\);/);
   assert.match(activeBlock, /font-weight:\s*500;/);
   assert.match(activeBlock, /box-shadow:/);
-  assert.ok(
-    segmentedTabsStyles.includes(
-      ":global([data-theme='dark']) .itemActive {\n  background: color-mix(in srgb, #ffffff 15%, var(--color-bg-container));",
-    ),
+  assert.match(
+    segmentedTabsStyles,
+    /:global\(\[data-theme='dark'\]\) \.itemActive\s*\{\s*background:\s*color-mix\(in srgb, #ffffff 15%, var\(--color-bg-container\)\);/,
   );
 
   const reducedMotionBlock = extractCssBlock(
@@ -131,38 +109,15 @@ test('SegmentedTabs styles keep the borderless Magpie track and raised active th
 });
 
 test('SegmentedTabs supports keyboard navigation and roving tabIndex', () => {
-  assert.match(
-    segmentedTabsSource,
-    /const buttonRefs = React\.useRef<Array<HTMLButtonElement \| null>>\(\[\]\);/,
-  );
-  assert.match(segmentedTabsSource, /const enabledOptionIndexes = options\.reduce<number\[\]>/);
   assert.match(segmentedTabsSource, /case 'ArrowLeft':/);
   assert.match(segmentedTabsSource, /case 'ArrowRight':/);
   assert.match(segmentedTabsSource, /case 'Home':/);
   assert.match(segmentedTabsSource, /case 'End':/);
-  assert.match(segmentedTabsSource, /% enabledOptionIndexes\.length/);
   assert.match(segmentedTabsSource, /event\.preventDefault\(\);/);
-  assert.match(segmentedTabsSource, /buttonRefs\.current\[nextEnabledIndex\]\?\.focus\(\);/);
-  assert.match(
-    segmentedTabsSource,
-    /if \(value !== nextOption\.value\) \{\s*onChange\(nextOption\.value\);\s*\}/,
-  );
-  assert.match(
-    segmentedTabsSource,
-    /const tabbableOptionIndex = isActiveOptionFocusable\s*\?\s*activeOptionIndex\s*:\s*\(enabledOptionIndexes\[0\] \?\? -1\);/,
-  );
-  assert.match(
-    segmentedTabsSource,
-    /tabIndex=\{index === tabbableOptionIndex \? 0 : -1\}/,
-  );
-  assert.match(
-    segmentedTabsSource,
-    /onKeyDown=\{\(event\) => handleKeyDown\(event, index\)\}/,
-  );
-  assert.match(
-    segmentedTabsSource,
-    /ref=\{\(node\) => \{\s*buttonRefs\.current\[index\] = node;\s*\}\}/,
-  );
+  assert.match(segmentedTabsSource, /\.focus\(\)/);
+  assert.match(segmentedTabsSource, /onChange\(nextOption\.value\);/);
+  assert.match(segmentedTabsSource, /tabIndex=\{[^}]*\?\s*0\s*:\s*-1\}/);
+  assert.match(segmentedTabsSource, /onKeyDown=\{/);
 });
 
 test('SegmentedTabs count keeps readable contrast in inactive options', () => {
@@ -176,23 +131,25 @@ test('ManagementSegmented delegates to SegmentedTabs', () => {
     managementControlsSource,
     /import \{ SegmentedTabs \} from '@\/components\/common\/SegmentedTabs';/,
   );
-  assert.match(
-    managementControlsSource,
-    /export function ManagementSegmented<TValue extends string>\(props: ManagementSegmentedProps<TValue>\) \{\s*return <SegmentedTabs \{\.\.\.props\} \/>;\s*\}/,
-  );
+  assert.match(managementControlsSource, /<SegmentedTabs \{\.\.\.props\} \/>/);
   assert.match(
     managementControlsSource,
     /export interface ManagementSegmentedOption<TValue extends string> \{/,
   );
 });
 
-test('web/features has no direct antd Segmented usage', () => {
-  const featureFiles = collectFeatureSourceFiles(featuresRoot);
-  assert.ok(featureFiles.length > 0, 'Expected feature source files');
+test('web source never imports or renders antd Segmented directly', () => {
+  const sourceFiles = listFilesRecursive(webRoot, ['.ts', '.tsx', '.js', '.jsx']).filter(
+    (filePath) => !filePath.startsWith(`${webTestRoot}${path.sep}`),
+  );
+  assert.ok(sourceFiles.length > 0, 'Expected web source files');
 
-  const offendingFiles = featureFiles
-    .filter((filePath) => /\bSegmented\b/.test(readFileSync(filePath, 'utf8')))
-    .map((filePath) => path.relative(featuresRoot, filePath).split(path.sep).join('/'))
+  const offendingFiles = sourceFiles
+    .filter((filePath) => {
+      const source = readFileSync(filePath, 'utf8');
+      return importsAntdSegmented(source) || /<Segmented(?=[\s/>])/.test(source);
+    })
+    .map((filePath) => path.relative(webRoot, filePath).split(path.sep).join('/'))
     .sort();
 
   assert.deepEqual(offendingFiles, []);

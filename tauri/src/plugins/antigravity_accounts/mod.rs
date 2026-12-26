@@ -35,6 +35,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 use crate::coding::db_new_id;
+use crate::coding::mask_token_preview;
 use crate::db::helpers::{
     db_delete, db_get, db_list, db_patch_fields, db_patch_where_bool, db_put, db_transaction,
     db_update_applied_status,
@@ -670,27 +671,6 @@ fn token_preview_from_snapshot(snapshot: &str, pointer: &str) -> Option<String> 
         .pointer(pointer)
         .and_then(Value::as_str)
         .and_then(mask_token_preview)
-}
-
-fn mask_token_preview(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let char_count = trimmed.chars().count();
-    if char_count <= 12 {
-        return Some(trimmed.to_string());
-    }
-    let head: String = trimmed.chars().take(6).collect();
-    let tail: String = trimmed
-        .chars()
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    Some(format!("{head}...{tail}"))
 }
 
 fn token_expires_at_from_snapshot(snapshot: &str) -> Option<i64> {

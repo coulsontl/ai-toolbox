@@ -474,12 +474,12 @@ fn collect_path_header_secrets(
         if trimmed.is_empty() {
             continue;
         }
-        if crate::control_api::redact::is_secret_header_name(&rendered_name) {
-            secrets.push(Some(trimmed));
-        } else if !is_placeholder_template_value(value)
+        let looks_like_secret_value = !is_placeholder_template_value(value)
             && !rendered_value.contains("{{")
             && !rendered_value.contains("}}")
-            && trimmed.chars().count() >= MIN_CUSTOM_HEADER_SECRET_CHARS
+            && trimmed.chars().count() >= MIN_CUSTOM_HEADER_SECRET_CHARS;
+        if crate::control_api::redact::is_secret_header_name(&rendered_name)
+            || looks_like_secret_value
         {
             secrets.push(Some(trimmed));
         }

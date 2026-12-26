@@ -2,17 +2,9 @@ use crate::coding::proxy_gateway::transformer::AiProtocol;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub(super) struct PipelineContext {
-    pub provider_type: Option<String>,
     pub target_protocol: Option<AiProtocol>,
     pub billing_cch: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ErrorDecision {
-    Propagate,
-    Retry,
 }
 
 pub(super) trait Middleware: Send + Sync {
@@ -29,14 +21,6 @@ pub(super) trait Middleware: Send + Sync {
     }
 
     fn on_outbound_body(&self, _body: &mut Value, _ctx: &PipelineContext) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn on_stream_chunk(
-        &self,
-        _chunk: &mut Value,
-        _ctx: &mut PipelineContext,
-    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -57,16 +41,11 @@ pub(super) trait Middleware: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-
-    fn on_error(&self, _message: &str, _ctx: &PipelineContext) -> ErrorDecision {
-        ErrorDecision::Propagate
-    }
 }
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)]
 pub(super) struct BillingHeaderCchMiddleware;
 
 impl Middleware for BillingHeaderCchMiddleware {
@@ -148,13 +127,11 @@ impl BillingHeaderCchMiddleware {
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(super) struct EnsureMaxTokensMiddleware {
     default_max_tokens: i64,
 }
 
 impl EnsureMaxTokensMiddleware {
-    #[allow(dead_code)]
     pub(super) fn new(default_max_tokens: i64) -> Self {
         Self { default_max_tokens }
     }

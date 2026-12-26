@@ -8,6 +8,7 @@ use super::types::{
     CodexPromptConfig, CodexPromptConfigContent, CodexProvider, CodexProviderContent,
 };
 use crate::coding::db_id::db_extract_id;
+use crate::coding::mask_token_preview;
 
 fn decode_jwt_expiration(value: &str) -> Option<i64> {
     let payload = value.split('.').nth(1)?;
@@ -38,27 +39,6 @@ fn token_expires_at_from_snapshot(snapshot: &str) -> Option<i64> {
                 .and_then(Value::as_str)
                 .and_then(decode_jwt_expiration)
         })
-}
-
-fn mask_token_preview(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let char_count = trimmed.chars().count();
-    if char_count <= 12 {
-        return Some(trimmed.to_string());
-    }
-    let head: String = trimmed.chars().take(6).collect();
-    let tail: String = trimmed
-        .chars()
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    Some(format!("{head}...{tail}"))
 }
 
 fn token_preview_from_snapshot(snapshot: &str, pointer: &str) -> Option<String> {

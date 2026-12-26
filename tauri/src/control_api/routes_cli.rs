@@ -440,7 +440,7 @@ async fn get_config(context: &ServerContext, cli: &str, scope: &str) -> ApiResul
             .await
             .ok();
             let config = cli_dispatch::read_opencode_config_value(context).await?;
-            (redacted_value(config), None, String::new())
+            (redacted(config), None, String::new())
         }
         "openclaw" => {
             config_path = crate::coding::open_claw::commands::get_openclaw_config_path(
@@ -449,20 +449,20 @@ async fn get_config(context: &ServerContext, cli: &str, scope: &str) -> ApiResul
             .await
             .ok();
             let config = cli_dispatch::read_openclaw_config_value(context).await?;
-            (redacted_value(config), None, String::new())
+            (redacted(config), None, String::new())
         }
         "pi" => {
             let runtime = crate::coding::pi::commands::read_pi_runtime_config(db_state(context))
                 .await
                 .map_err(internal)?;
-            (redacted_value(runtime.other_settings), None, String::new())
+            (redacted(runtime.other_settings), None, String::new())
         }
         "oh_my_pi" => {
             let runtime =
                 crate::coding::oh_my_pi::commands::read_omp_runtime_config(db_state(context))
                     .await
                     .map_err(internal)?;
-            (redacted_value(runtime.other_settings), None, String::new())
+            (redacted(runtime.other_settings), None, String::new())
         }
         "omo_native" => {
             let runtime = crate::coding::omo_native::commands::read_omo_native_runtime_config(
@@ -472,11 +472,11 @@ async fn get_config(context: &ServerContext, cli: &str, scope: &str) -> ApiResul
             .map_err(internal)?;
             if scope == "omo" {
                 // `omo.jsonc` shared top-level keys (the file the engine reads).
-                (redacted_value(runtime.shared_base), None, String::new())
+                (redacted(runtime.shared_base), None, String::new())
             } else {
                 // `settings.json` keys owned by neither model settings nor
                 // extensions (the default scope kept for compatibility).
-                (redacted_value(runtime.other_settings), None, String::new())
+                (redacted(runtime.other_settings), None, String::new())
             }
         }
         "hermes" => {
@@ -484,13 +484,13 @@ async fn get_config(context: &ServerContext, cli: &str, scope: &str) -> ApiResul
                 crate::coding::hermes::commands::read_hermes_runtime_config(db_state(context))
                     .await
                     .map_err(internal)?;
-            (redacted_value(runtime.other_settings), None, String::new())
+            (redacted(runtime.other_settings), None, String::new())
         }
         "dsh" => {
             let runtime = crate::coding::dsh::commands::read_dsh_runtime_config(db_state(context))
                 .await
                 .map_err(internal)?;
-            (redacted_value(runtime.other_settings), None, String::new())
+            (redacted(runtime.other_settings), None, String::new())
         }
         "codebuddy" => {
             let raw =
@@ -675,11 +675,6 @@ fn parse_config_text(raw: &str, format: &str) -> Value {
         return Value::String(redact_text(raw));
     }
     redact_json_string(raw)
-}
-
-fn redacted_value(mut value: Value) -> Value {
-    redact_value(&mut value);
-    value
 }
 
 async fn put_config(

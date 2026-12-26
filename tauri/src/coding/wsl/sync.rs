@@ -130,7 +130,7 @@ fn looks_like_utf16_le(bytes: &[u8]) -> bool {
 }
 
 /// Decode WSL command output which may be UTF-16 LE (Windows) or UTF-8 (Linux)
-/// Also strips null characters to prevent SurrealDB panics
+/// Also strips null characters from the decoded output
 fn decode_wsl_output(bytes: &[u8]) -> String {
     let result = if looks_like_utf16_le(bytes) {
         let utf16_data: Vec<u16> = bytes
@@ -141,7 +141,7 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
     } else {
         String::from_utf8_lossy(bytes).to_string()
     };
-    // Strip null characters to prevent SurrealDB panics
+    // Strip null characters from the decoded output
     result.replace('\0', "")
 }
 

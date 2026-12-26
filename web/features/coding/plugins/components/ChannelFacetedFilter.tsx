@@ -1,7 +1,8 @@
 import React from 'react';
 import { Popover } from 'antd';
-import { Check, PlusCircle, Search, X } from 'lucide-react';
+import { Check, PlusCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { AppSearchInput } from '@/components/common/AppInput';
 import styles from './ChannelFacetedFilter.module.less';
 
 export interface FacetedFilterOption {
@@ -117,24 +118,14 @@ const ChannelFacetedFilter: React.FC<ChannelFacetedFilterProps> = ({
     >
       {searchable ? (
         <div className={styles.searchRow}>
-          <Search size={13} className={styles.searchIcon} aria-hidden="true" />
-          <input
-            className={styles.searchInput}
+          <AppSearchInput
             value={query}
+            onChange={setQuery}
             placeholder={searchPlaceholder ?? title}
-            aria-label={searchPlaceholder ?? title}
-            onChange={(event) => setQuery(event.target.value)}
+            ariaLabel={searchPlaceholder ?? title}
+            clearLabel={t('common.clearSearch')}
+            className={styles.searchInput}
           />
-          {query ? (
-            <button
-              type="button"
-              className={styles.searchClear}
-              aria-label={t('common.clearSearch')}
-              onClick={() => setQuery('')}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          ) : null}
         </div>
       ) : null}
       <div

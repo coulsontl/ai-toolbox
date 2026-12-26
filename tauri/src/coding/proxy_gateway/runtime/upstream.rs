@@ -17481,7 +17481,7 @@ fn build_upstream_body_for_provider_with_reasoning_effort(
         is_openai_legacy_completion_request(cli_key, &request.path),
         preserve_explicit_reasoning_effort,
     );
-    let mut pipeline_context = build_pipeline_context(provider_meta, target_protocol);
+    let mut pipeline_context = build_pipeline_context(target_protocol);
     pipeline
         .run_inbound_request(&mut value, &mut pipeline_context)
         .map_err(|error| GatewayForwardError {
@@ -18041,12 +18041,8 @@ fn build_provider_pipeline_with_reasoning_effort(
     Pipeline::new(middleware)
 }
 
-fn build_pipeline_context(
-    provider_meta: Option<&ProviderGatewayMeta>,
-    target_protocol: AiProtocol,
-) -> PipelineContext {
+fn build_pipeline_context(target_protocol: AiProtocol) -> PipelineContext {
     PipelineContext {
-        provider_type: provider_meta.and_then(|meta| meta.provider_type.clone()),
         target_protocol: Some(target_protocol),
         ..PipelineContext::default()
     }
@@ -26400,7 +26396,7 @@ data: {data}\r\n\r\n"
             AiProtocol::AnthropicMessages,
         ] {
             let pipeline = build_provider_pipeline(None, None, protocol, true);
-            let context = build_pipeline_context(None, protocol);
+            let context = build_pipeline_context(protocol);
             let first_chunk =
                 b"event: response.created data: {\"type\":\"response.created\"}".to_vec();
             let stream: DebugBodyStream = Box::pin(
@@ -28897,7 +28893,7 @@ data: {data}\r\n\r\n"
         // Stock middleware no-op: body must round-trip after reverse response hooks.
         let original = br#"{"id":"resp_1","output":[],"status":"completed"}"#.to_vec();
         let pipeline = build_provider_pipeline(None, None, AiProtocol::OpenAiResponses, true);
-        let pipeline_context = build_pipeline_context(None, AiProtocol::OpenAiResponses);
+        let pipeline_context = build_pipeline_context(AiProtocol::OpenAiResponses);
         let rewritten = apply_provider_pipeline_outbound_response(
             original.clone(),
             &pipeline,
@@ -28914,7 +28910,7 @@ data: {data}\r\n\r\n"
     fn pipeline_outbound_response_passes_through_non_json() {
         let body = b"not-json-body".to_vec();
         let pipeline = build_provider_pipeline(None, None, AiProtocol::OpenAiChat, true);
-        let pipeline_context = build_pipeline_context(None, AiProtocol::OpenAiChat);
+        let pipeline_context = build_pipeline_context(AiProtocol::OpenAiChat);
         let out = apply_provider_pipeline_outbound_response(
             body.clone(),
             &pipeline,
@@ -33363,7 +33359,7 @@ data: {data}\r\n\r\n"
             reasoning_field: Some("reasoning".to_string()),
             ..ProviderGatewayMeta::default()
         };
-        let pipeline_context = build_pipeline_context(Some(&meta), AiProtocol::OpenAiChat);
+        let pipeline_context = build_pipeline_context(AiProtocol::OpenAiChat);
         let mut body = json!({
             "model": "openrouter/deepseek-reasoner",
             "messages": [

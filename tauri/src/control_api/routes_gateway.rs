@@ -11,10 +11,9 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::redact_value;
 use super::routes::{
     approve_write, body_bool, body_optional_string, body_string, merge_settings_patch,
-    merge_settings_patch_after_approval,
+    merge_settings_patch_after_approval, redacted,
 };
 use super::ServerContext;
 use crate::coding::proxy_gateway::commands as gateway_commands;
@@ -1058,13 +1057,6 @@ fn gateway_state(context: &ServerContext) -> crate::host::State<'_, ProxyGateway
 
 fn sqlite_state(context: &ServerContext) -> crate::host::State<'_, SqliteDbState> {
     context.app.state::<SqliteDbState>()
-}
-
-#[allow(dead_code)]
-fn redacted(value: Value) -> Value {
-    let mut value = value;
-    redact_value(&mut value);
-    value
 }
 
 #[cfg(test)]

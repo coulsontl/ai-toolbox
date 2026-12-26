@@ -6,7 +6,7 @@
 
 ## Source of Truth
 
-- **写入层随 dsh 版本切换，判据是「dsh 自己有没有完成迁移」，不是「有没有 profile 目录」。** dsh >= 0.1.7 不再读 `$DSH_HOME/settings.yaml`：`@deepseek-ai/dsh-settings` 在 Loader 就绪后把它一次性导入当前 profile 的 `profiles/<profile>/cordis.patch.yml`，随后把源文件改名为 `settings.yaml.imported`（见上游 `packages/settings/settings/src/index.ts` 的 `importLegacyDocument`）。**`profiles/web/` 是 dsh 0.1.5 安装时就会创建的**，它的存在只说明 dsh 启动过这个 profile，不说明供应商数据在哪一层。因此 `commands.rs` 里的 `DshConfigLayer` 是唯一分层入口：
+- **写入层随 dsh 版本切换，判据是「dsh 自己有没有完成迁移」，不是「有没有 profile 目录」。** dsh >= 0.1.7 不再读 `$DSH_HOME/settings.yaml`：`@deepseek-ai/dsh-settings` 在 Loader 就绪后把它迁移导入当前 profile 的 `profiles/<profile>/cordis.patch.yml`，随后把源文件改名为 `settings.yaml.imported`（见上游 `packages/settings/settings/src/index.ts` 的 `importLegacyDocument`）。**`profiles/web/` 是 dsh 0.1.5 安装时就会创建的**，它的存在只说明 dsh 启动过这个 profile，不说明供应商数据在哪一层。因此 `commands.rs` 里的 `DshConfigLayer` 是唯一分层入口：
   - `settings.yaml` 仍存在、且没有 `settings.yaml.imported` → 写 `SettingsYaml`。这是 dsh < 0.1.7 的常态，也是 0.1.7+ 尚未启动过的状态；此时 `profiles/<name>/cordis.patch.yml` 里通常只有 `webserver` 之类，硬读它会得到一个**空供应商列表**（真实故障：0.1.5-rc.3 机器上整页空白，而配置完整躺在 `settings.yaml` 里）。
   - 迁移标记 `settings.yaml.imported` 存在 → 写 `ProfilePatch`：`llm-pi-ai` / `agent-default-model` 各是一行 `{ id, name, config }` patch entry，其余插件行原样保留。
   - 既无 `settings.yaml` 也无标记（全新安装且从未写 legacy 文件）→ 有 profile 就走 `ProfilePatch`，否则 `SettingsYaml`。
@@ -30,7 +30,7 @@
 - 模型条目的合法字段由上游 `packages/llm/llm-pi-ai/src/config.ts` 的 `modelFields` 决定：`id`（必填）、`name`、`contextWindow`、`maxTokens`、`input`（`text`/`image`）、`reasoningEfforts`、`compat`。`input` 与 `compat` 是上游 schema 字段，前端白名单必须包含；`reasoning` / `cost` 不是上游字段，仅因 schemastery 对未知键透传而保留为展示层数据。
 - `DSH_BUILTIN_PROVIDERS` 必须与已安装 pi-ai 的 `catalogProviderIds()` 对齐（`llm-pi-ai/src/catalog.ts` 的 `servesChat`：至少有 chat 模型，或 catalog 完全不列模型）。`@earendil-works/pi-ai@1.1.0` 下共 41 条，`typesafe` 因为只有非 chat 模型而被排除。名单只负责显示名与「内置」标记，不决定配置是否存在，**也不决定可删除性**：是否可删由用户层的 `llm-pi-ai.providers.<route>` 或凭据是否存在决定（上游 `removable` 语义是「用户层有记录、base 层没有」）。
 - `provider_catalog.rs` 是内置 route 默认协议/Base URL/认证方式的唯一后端来源（`resources/dsh_provider_catalog.json`）。`build_provider_views` 把它填进 `catalogApi` / `catalogBaseUrl`，`builtin_providers()` 额外给出 `auth` 与 `hasBuiltinModels`。**内置 route 的 `api` 是用户层 override，catalog 协议只在没有 override 时生效**；前端展示、拉取模型、连通性测试必须使用「override 优先、catalog 兜底」的有效值，不能只看用户层字段。
-- 新增内置 route 时**不要写 `api` / `displayName`**：上游 `llm-pi-ai` 的 catalog route 通过 pi-ai 自带协议工作，显式 `api` 只接受三种兼容协议，会把 Gemini 等原生协议改坏。`resources/dsh_builtin_models.json` 当前为 `google` 提供 22 个默认模型；其它 39 个 route 没有内置模型目录，前端通过「获取模型」按 `catalogApi` / `catalogBaseUrl` 拉取。
+- 新增内置 route 时**不要写 `api` / `displayName`**：上游 `llm-pi-ai` 的 catalog route 通过 pi-ai 自带协议工作，显式 `api` 只接受三种兼容协议，会把 Gemini 等原生协议改坏。`resources/dsh_builtin_models.json` 当前为 `deepseek` 提供 2 个默认模型、为 `google` 提供 22 个默认模型；其它 39 个 route 没有内置模型目录，前端通过「获取模型」按 `catalogApi` / `catalogBaseUrl` 拉取。
 - 默认模型 `agent-default-model` 采用字符串字段「空串=删除键」语义（同 pi/hermes）；`provider` 与 `model` 任一为空时整节删除（profile 层即删除该 patch row）。
 - Other Settings 编辑器隐藏并保留托管键：`llm-pi-ai`、`agent-default-model`。**profile 层上该编辑器整体冻结**（`read_dsh_runtime_config` 返回 `otherSettings: {}`，`save_dsh_other_settings` 直接拒绝）：patch 里是 dsh 全部插件的行，自由 JSON 编辑会破坏无关插件，这些配置归 dsh 自己的设置页所有。
 - 凭据读写集中在 `commands.rs` 的 `CredentialsDocument`：写入**统一输出版本化布局**（盖 `version: 1` 戳、只改 `refs:` 节点、整体重写保留 `records:` 与键序）；读到旧扁平文档时按 dsh 官方迁移规则把既有条目原样收编进 `refs:` 再改写（等价于 dsh 的 boot migration，避免覆盖丢密钥）。`records:` 归 dsh 登录流所有，本模块永不写入或删除。

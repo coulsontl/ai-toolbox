@@ -237,7 +237,7 @@
   border-radius: 6px;
   color: var(--color-text-tertiary);
   font-size: 12px;
-  line-height: 1;
+  line-height: 18px;
   white-space: nowrap;
   cursor: pointer;
   background: transparent;
@@ -854,7 +854,7 @@
   max-width: min(260px, 34vw);
   overflow: hidden;
   color: var(--color-text-secondary);
-  font-family: var(--ant-font-family-code, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace);
+  font-family: var(--font-mono);
   text-overflow: ellipsis;
   cursor: copy;
   transition: border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
@@ -1226,8 +1226,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.navigatorIconButton,
-.navigatorClearButton {
+.navigatorIconButton {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1259,49 +1258,8 @@
   border-bottom: 1px solid color-mix(in srgb, var(--color-border) 48%, transparent);
 }
 
-.navigatorFilterInputShell {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 34px;
-  padding: 0 8px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  color: var(--color-text-tertiary);
-  background: color-mix(in srgb, var(--color-bg-container) 74%, var(--color-bg-layout));
-
-  input {
-    width: 100%;
-    min-width: 0;
-    border: 0;
-    color: var(--color-text-primary);
-    font-size: 13px;
-    background: transparent;
-    outline: none;
-
-    &::placeholder {
-      color: var(--color-text-tertiary);
-    }
-  }
-}
-
-.navigatorFilterInputShell:focus-within {
-  border-color: color-mix(in srgb, var(--ant-color-primary) 36%, var(--color-border));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ant-color-primary) 10%, transparent);
-}
-
-.navigatorClearButton {
-  flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-}
-
-.navigatorClearButton:hover,
-.navigatorClearButton:focus-visible {
-  color: var(--color-text-primary);
-  background: var(--color-bg-hover);
-  outline: none;
+.navigatorFilterInput {
+  width: 100%;
 }
 
 .navigatorList {

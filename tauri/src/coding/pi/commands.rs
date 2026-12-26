@@ -11,6 +11,7 @@ use super::constants::{
 };
 use super::types::*;
 use crate::coding::db_id::db_new_id;
+use crate::coding::env_home_dir;
 use crate::coding::open_code::shell_env;
 use crate::coding::prompt_file::{read_prompt_content_file, write_prompt_content_file};
 use crate::coding::provider_order;
@@ -33,15 +34,8 @@ const PI_EXTENDED_THINKING_LEVEL_KEYS: [&str; 2] = ["xhigh", "max"];
 /// a stale editor snapshot must not write it back.
 const PI_OTHER_SETTINGS_PROTECTED_KEYS: [&str; 2] = ["packages", "extensions"];
 
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
-}
-
 pub fn get_pi_default_root_dir() -> Result<PathBuf, String> {
-    Ok(get_home_dir()?.join(".pi").join("agent"))
+    Ok(env_home_dir()?.join(".pi").join("agent"))
 }
 
 fn get_pi_root_dir_from_shell() -> Option<PathBuf> {

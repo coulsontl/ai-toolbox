@@ -2,5 +2,10 @@
 pnpm sync:version
 git add package.json tauri/Cargo.toml tauri/Cargo.lock
 
+# Fast design-system guard: only when staged changes touch web/
+if git diff --cached --name-only | grep -q '^web/'; then
+  node scripts/verify-design-system.mjs
+fi
+
 # Run TypeScript type check on all files
 pnpm exec tsc --noEmit --pretty

@@ -60,8 +60,6 @@ sequenceDiagram
 ## 最小验证
 
 - `pnpm run test:provider-card-layout`（本目录的映射层必须是 `providerCardVariants` 的薄映射层）
-- `pnpm run test:form-modal-layout`（弹窗横向布局；`ModelsJsonProviderFormModal` 靠文件名里的 `ProviderFormModal` 被扫描到）
-- `pnpm run test:workbuddy-page` / `test:codebuddy-page`：真实页面 + 桩桥，断言「添加供应商」打开的是供应商表单且不含任何 `.ant-switch`、**模型弹窗有「选择预设模型」且展开后有条目**、**卡片视图渲染的是紧凑格、格子里没有「模型列表」、模型管理在侧栏里**（切到卡片视图 → 检查 `[data-provider-grid-cell]` → 点开格子 → 断言 `[data-provider-detail-panel]` 含模型列表）
-- **夹具必须自己灌预设目录**：真实应用在启动时调 `load_cached_preset_models` / `fetch_remote_preset_models` 填充 `PRESET_MODELS`，夹具不跑那段 bootstrap，于是预设列表是空的——断言会以「入口不存在」的形式失败，看起来像功能没做，实际是夹具缺数据。两个页面夹具都已 `updatePresetModels(bundled)`（读 `tauri/resources/preset_models.json`）
-- `waitFor` / `evaluate` 的表达式必须返回**可序列化值**：`document.querySelector(...)` 直接返回会抛 `Object reference chain is too long`，要包 `Boolean(...)`
+- `pnpm run test:form-modal-layout`（守护受管弹窗的布局一致性：供应商弹窗横向、模型弹窗纵排 `MODEL_FORM_LAYOUT`；`ModelsJsonProviderFormModal` 靠 `ProviderFormModal` 后缀被扫描并要求引用 `STANDARD_FORM_MODAL_WIDTH`，`ModelsJsonModelModal` 靠 `ModelModal.tsx` 后缀被扫描并按 model 家族校验纵排）
+- `pnpm run test:web` / `pnpm test`：覆盖 `modelModalPreviousId.test.mjs`、`modelsJsonPresetFields.test.mjs` 等 Node 回归；原真浏览器夹具 `test:workbuddy-page` / `test:codebuddy-page` 已随 `6d41c854` 移除，以下场景改为真实应用手工验收：「添加供应商」打开的是供应商表单且不含任何 `.ant-switch`、**模型弹窗有「选择预设模型」且展开后有条目**、**卡片视图渲染的是紧凑格、格子里没有「模型列表」、模型管理在侧栏里**（切到卡片视图 → 检查 `[data-provider-grid-cell]` → 点开格子 → 断言 `[data-provider-detail-panel]` 含模型列表）。真实应用启动时会经 `load_cached_preset_models` / `fetch_remote_preset_models` 填充预设目录，手工验收时若预设列表为空，先确认预设缓存已加载。
 - 手工：在 WorkBuddy 加一条模型 → 在 CodeBuddy 打开另一个配置根，确认两边的布局偏好互不影响；切换列表/卡片视图后重启仍保持。

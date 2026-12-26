@@ -1,6 +1,5 @@
 import React from 'react';
-import { ConfigProvider, Spin, App, theme as antdTheme, Button, Modal, Typography, Space } from 'antd';
-import type { ThemeConfig } from 'antd';
+import { ConfigProvider, Spin, App, Button, Modal, Typography, Space } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import enUS from 'antd/locale/en_US';
 import { listen } from '@tauri-apps/api/event';
@@ -33,6 +32,7 @@ import {
 } from '@/services';
 import { restartApp } from '@/services/settingsApi';
 import { formatUpdateFailureReason } from '@/utils/updateFailureReason';
+import { buildAntdTheme, getWindowBackgroundRgb } from '@/styles/themeTokens';
 import i18n from '@/i18n';
 
 interface ProvidersProps {
@@ -45,25 +45,6 @@ const antdLocales = {
 };
 
 const MODELS_DEV_CATALOG_MAX_AGE_MS = 6 * 60 * 60 * 1000;
-
-// Keep these stacks identical to --font-sans / --font-mono in web/App.css.
-const REFINED_FONT_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif";
-const REFINED_FONT_MONO =
-  "'Cascadia Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Microsoft YaHei UI', 'Microsoft YaHei', monospace";
-
-const refinedThemeBaseToken = {
-  colorPrimary: '#1890ff',
-  fontFamily: REFINED_FONT_SANS,
-  fontFamilyCode: REFINED_FONT_MONO,
-  fontSize: 13,
-  borderRadius: 7,
-  borderRadiusSM: 5,
-  borderRadiusLG: 12,
-  controlHeight: 28,
-  controlHeightSM: 24,
-  controlHeightLG: 32,
-};
 
 const isModelsDevCatalogStale = (payload: ModelsDevCatalogPayload | null): boolean => {
   if (!payload || payload.status.source === 'bundled' || !payload.status.updatedAt) {
@@ -370,105 +351,7 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
   const modalConfig = React.useMemo(() => ({
     centered: true,
   }), []);
-  const antdThemeConfig = React.useMemo<ThemeConfig>(() => {
-    const algorithm = resolvedTheme === 'dark' ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm;
-    const isDark = resolvedTheme === 'dark';
-    return {
-      algorithm,
-      token: {
-        ...refinedThemeBaseToken,
-        colorBgLayout: isDark ? '#1a1a1e' : '#f4f4f6',
-        colorBgContainer: isDark ? '#232327' : '#ffffff',
-        colorBgElevated: isDark ? '#2a2a30' : '#f9f9fb',
-        colorBorder: isDark ? '#333339' : '#e3e3e8',
-        colorBorderSecondary: isDark ? '#42424b' : '#d4d4dc',
-        colorText: isDark ? '#ededf1' : '#1c1c21',
-        colorTextSecondary: isDark ? '#b9b9c1' : '#4b4b53',
-        colorTextTertiary: isDark ? '#94949f' : '#68686f',
-      },
-      components: {
-        Button: {
-          // Button-level primary only: keeps `<Button type="primary">` in step
-          // with `AppButton variant="primary"` (white-text contrast 5.00:1
-          // light / 5.19:1 dark) without shifting the global colorPrimary used
-          // by Switch tracks, selected borders and focus rings.
-          colorPrimary: isDark ? '#1668dc' : '#096dd9',
-          colorPrimaryHover: isDark ? '#1554ad' : '#0958d9',
-          colorPrimaryActive: isDark ? '#15417e' : '#0050b3',
-          controlHeight: 28,
-          controlHeightSM: 24,
-          controlHeightLG: 32,
-          contentFontSize: 12,
-          contentFontSizeSM: 12,
-          contentFontSizeLG: 13,
-          borderRadius: 7,
-          borderRadiusSM: 6,
-          primaryShadow: 'none',
-          defaultShadow: isDark ? 'none' : '0 1px 1px rgba(0, 0, 0, 0.04)',
-        },
-        Form: {
-          // Compact baseline shared by every antd Form (antd default is 24px).
-          // Feature modules must not re-declare `.ant-form-item` row spacing.
-          itemMarginBottom: 14,
-        },
-        Input: {
-          controlHeight: 28,
-          controlHeightSM: 26,
-          borderRadius: 7,
-          borderRadiusSM: 6,
-          fontSize: 12.5,
-          inputFontSize: 12.5,
-        },
-        InputNumber: {
-          controlHeight: 28,
-          controlHeightSM: 26,
-          borderRadius: 7,
-          borderRadiusSM: 6,
-          fontSize: 12.5,
-          inputFontSize: 12.5,
-        },
-        Select: {
-          controlHeight: 28,
-          controlHeightSM: 26,
-          borderRadius: 7,
-          borderRadiusSM: 6,
-          fontSize: 12.5,
-          optionFontSize: 12.5,
-        },
-        Switch: {
-          trackHeight: 19,
-          trackMinWidth: 32,
-          trackPadding: 2,
-          handleSize: 15,
-          trackHeightSM: 16,
-          trackMinWidthSM: 28,
-          handleSizeSM: 12,
-        },
-        Card: {
-          borderRadiusLG: 12,
-          headerFontSize: 14,
-        },
-        Descriptions: {
-          // Bordered descriptions live inside modals/cards; keep their four
-          // corners at the 8px inner-surface radius instead of 12px.
-          borderRadiusLG: 8,
-        },
-        Table: {
-          fontSize: 12.5,
-          // Tables sit inside 12px cards; derive the table radius from 8px so
-          // embedded tables stay proportionate to their container.
-          headerBorderRadius: 8,
-        },
-        Tag: {
-          borderRadiusSM: 5,
-        },
-        Modal: {
-          borderRadiusLG: 12,
-          titleFontSize: 15,
-        },
-      },
-    };
-  }, [resolvedTheme]);
+  const antdThemeConfig = React.useMemo(() => buildAntdTheme(resolvedTheme), [resolvedTheme]);
 
   // Initialize app, settings and theme on mount
   React.useEffect(() => {
@@ -520,10 +403,7 @@ export const Providers: React.FC<ProvidersProps> = ({ children }) => {
   // Set window background color for macOS titlebar
   React.useEffect(() => {
     if (themeInitialized && runtimeMode === 'desktop') {
-      // Light theme: #ffffff; dark theme: #232327
-      const bgColor = resolvedTheme === 'dark'
-        ? { r: 35, g: 35, b: 39 }
-        : { r: 255, g: 255, b: 255 };
+      const bgColor = getWindowBackgroundRgb(resolvedTheme);
       setWindowBackgroundColor(bgColor.r, bgColor.g, bgColor.b).catch(console.error);
     }
   }, [resolvedTheme, themeInitialized, runtimeMode]);

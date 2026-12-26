@@ -366,7 +366,7 @@ const OhMyOpenCodeSlimSettings: React.FC<OhMyOpenCodeSlimSettingsProps> = ({
         />
       )}
       {!disabled && (
-        <div style={{ fontSize: 12, color: 'rgba(0,0,0,0.45)', borderLeft: '2px solid rgba(0,0,0,0.12)', paddingLeft: 8, marginBottom: 12 }}>
+        <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', borderLeft: '2px solid var(--color-border)', paddingLeft: 8, marginBottom: 12 }}>
           <div>{t('opencode.ohMyOpenCodeSlim.sectionHint')}</div>
           <div>{t('opencode.ohMyOpenCodeSlim.sectionWarning')}</div>
         </div>

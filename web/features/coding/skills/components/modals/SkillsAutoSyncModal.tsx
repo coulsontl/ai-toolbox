@@ -1,11 +1,12 @@
 import React from 'react';
-import { Button, Checkbox, Modal, Switch, Tooltip, message } from 'antd';
+import { Button, Checkbox, Modal, Tooltip, message } from 'antd';
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import { useSkillsStore } from '../../stores/skillsStore';
 import { ToolIcon } from '@/features/coding/shared/toolIcon/ToolIcon';
 import * as api from '../../services/skillsApi';
@@ -270,7 +271,11 @@ export const SkillsAutoSyncModal: React.FC<SkillsAutoSyncModalProps> = ({
             <div className={styles.sectionTitle}>{t('skills.autoSync.enabled')}</div>
             <p className={styles.hint}>{t('skills.autoSync.enabledHint')}</p>
           </div>
-          <Switch checked={enabled} onChange={setEnabled} />
+          <AppSwitch
+            checked={enabled}
+            onChange={setEnabled}
+            ariaLabel={t('skills.autoSync.enabled')}
+          />
         </div>
       </div>
 

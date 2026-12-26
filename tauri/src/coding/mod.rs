@@ -62,8 +62,8 @@ pub mod ssh;
 pub mod sync_hash;
 pub mod tools;
 pub(crate) mod url_utils;
-// WorkBuddy desktop and CodeBuddy Code share one engine: their custom-model
-// contract and (desktop-only) identity files live in one place.
+// WorkBuddy desktop and CodeBuddy Code share one engine for their custom-model
+// contract.
 pub mod workbuddy;
 pub mod workbuddy_family;
 pub mod wsl;
@@ -94,3 +94,35 @@ pub use db_id::{
 
 mod path_expand;
 pub use path_expand::expand_local_path;
+
+/// Masks a credential for display: empty input yields `None`, tokens of at
+/// most 12 characters are shown verbatim, longer tokens keep the first and
+/// last 6 characters around `...`.
+pub(crate) fn mask_token_preview(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count <= 12 {
+        return Some(trimmed.to_string());
+    }
+    let head: String = trimmed.chars().take(6).collect();
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    Some(format!("{head}...{tail}"))
+}
+
+/// Resolves the user's home directory from `USERPROFILE` (Windows) or `HOME`.
+pub(crate) fn env_home_dir() -> Result<std::path::PathBuf, String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(std::path::PathBuf::from)
+        .map_err(|_| "Failed to get home directory".to_string())
+}

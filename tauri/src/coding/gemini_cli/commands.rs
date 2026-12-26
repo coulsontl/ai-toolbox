@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use super::adapter;
 use super::types::*;
 use crate::coding::db_id::db_new_id;
+use crate::coding::env_home_dir;
 use crate::coding::open_code::shell_env;
 use crate::coding::prompt_file::{read_prompt_content_file, write_prompt_content_file};
 use crate::coding::proxy_gateway::{cli_proxy, paths::ProxyGatewayPaths, types::GatewayCliKey};
@@ -121,15 +122,8 @@ struct RemoteGeminiCliModel {
     created: Option<i64>,
 }
 
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
-}
-
 pub fn get_gemini_cli_default_root_dir() -> Result<PathBuf, String> {
-    Ok(get_home_dir()?.join(".gemini"))
+    Ok(env_home_dir()?.join(".gemini"))
 }
 
 pub fn get_gemini_cli_root_dir_from_home_override(home_dir: &str) -> Option<PathBuf> {

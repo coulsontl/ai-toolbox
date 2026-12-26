@@ -29,11 +29,11 @@
 }
 
 .wsl-status-dot-green {
-  background-color: #52c41a;
+  background-color: var(--ant-color-success, #52c41a);
 }
 
 .wsl-status-dot-red {
-  background-color: #ff4d4f;
+  background-color: var(--ant-color-error, #ff4d4f);
 }
 
 .wsl-status-label {

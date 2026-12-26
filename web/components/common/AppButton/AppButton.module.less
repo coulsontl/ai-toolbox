@@ -79,23 +79,19 @@
 }
 
 .primary {
-  border-color: var(--ant-color-primary-active, #096dd9);
-  background: var(--ant-color-primary-active, #096dd9);
+  border-color: var(--color-primary-btn, #096dd9);
+  background: var(--color-primary-btn, #096dd9);
   color: #ffffff;
 
   &:hover:not(:disabled) {
-    border-color: #0958d9;
-    background: #0958d9;
+    border-color: var(--color-primary-btn-hover, #0958d9);
+    background: var(--color-primary-btn-hover, #0958d9);
+    color: #ffffff;
   }
-}
 
-:global([data-theme='dark']) .primary {
-  border-color: #1668dc;
-  background: #1668dc;
-
-  &:hover:not(:disabled) {
-    border-color: #1554ad;
-    background: #1554ad;
+  &:active:not(:disabled) {
+    border-color: var(--color-primary-btn-active, #0050b3);
+    background: var(--color-primary-btn-active, #0050b3);
   }
 }
 

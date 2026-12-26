@@ -10,8 +10,9 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::redact_value;
-use super::routes::{approve_write, body_bool, body_optional_string, body_string};
+use super::routes::{
+    approve_write, body_bool, body_optional_string, body_string, redacted, reject_unknown_fields,
+};
 use super::ServerContext;
 use crate::plugins::credential_schedule::normalize_schedule_strategy;
 use crate::plugins::installer;
@@ -1542,21 +1543,6 @@ fn require_object(body: &Value) -> ApiResult<&Map<String, Value>> {
         .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))
 }
 
-fn reject_unknown_fields(
-    object: &Map<String, Value>,
-    allowed: &[&str],
-    what: &str,
-) -> ApiResult<()> {
-    for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown {what} field '{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn required_trimmed_string(object: &Map<String, Value>, key: &str) -> ApiResult<String> {
     match object.get(key) {
         Some(Value::String(value)) => {
@@ -1590,17 +1576,14 @@ fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManage
     context.app.state::<PluginManagerState>()
 }
 
-fn redacted(mut value: Value) -> Value {
-    redact_value(&mut value);
-    value
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "desktop")]
     use crate::db::SqliteDbState;
     use crate::plugins::cli_integration::AddPluginProviderToCliInput;
     use crate::plugins::gateway_bridge::PluginAccountStrategy;
+    #[cfg(feature = "desktop")]
     use crate::plugins::PluginManager;
 
     fn link_input(provider_id: &str, plugin_spec: &str) -> AddPluginProviderToCliInput {
@@ -2156,6 +2139,7 @@ mod tests {
 
     // ---- Provider / account / list-sort routes -----------------------------
 
+    #[cfg(feature = "desktop")]
     fn test_plugin_app() -> (tempfile::TempDir, SqliteDbState, PluginManagerState) {
         let dir = tempfile::tempdir().unwrap();
         let db = SqliteDbState::in_memory_for_test().unwrap();
@@ -2199,6 +2183,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn provider_account_strategy_command_persists_the_canonical_value() {
         let (_dir, db, manager) = test_plugin_app();
@@ -2295,6 +2280,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn provider_and_account_proxy_commands_persist_and_clear() {
         let (_dir, db, manager) = test_plugin_app();
@@ -2392,6 +2378,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn reordering_accounts_persists_sort_indexes_and_returns_summaries() {
         let (_dir, db, manager) = test_plugin_app();
@@ -2483,6 +2470,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn account_enabled_command_persists_the_metadata_record() {
         let (_dir, db, manager) = test_plugin_app();
@@ -2689,6 +2677,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn channel_and_page_sort_writers_persist_and_return_the_saved_state() {
         let (_dir, db, manager) = test_plugin_app();

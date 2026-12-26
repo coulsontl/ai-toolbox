@@ -21,7 +21,7 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::routes::{approve_write, redacted};
+use super::routes::{approve_write, redacted, reject_unknown_fields};
 use super::ServerContext;
 use crate::plugins::search_hub::types::{
     normalize_search_config, PluginSearchConfig, PluginSearchSourceConfig,
@@ -765,21 +765,6 @@ fn require_object(body: &Value) -> ApiResult<&Map<String, Value>> {
         .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))
 }
 
-fn reject_unknown_fields(
-    object: &Map<String, Value>,
-    allowed: &[&str],
-    what: &str,
-) -> ApiResult<()> {
-    for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown {what} field '{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn parse_bool(value: &Value, key: &str) -> ApiResult<bool> {
     value
         .as_bool()
@@ -845,6 +830,7 @@ fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManage
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "desktop")]
     use std::time::Duration;
 
     use serde_json::json;
@@ -854,9 +840,12 @@ mod tests {
     use crate::db::SqliteDbState;
     use crate::plugins::search_hub::types::{
         all_search_modes, PluginSearchListingView, PluginSearchSourceView,
-        PluginWebSearchQueryResult,
     };
-    use crate::plugins::{store, PluginManager};
+    #[cfg(feature = "desktop")]
+    use crate::plugins::search_hub::types::PluginWebSearchQueryResult;
+    #[cfg(feature = "desktop")]
+    use crate::plugins::PluginManager;
+    use crate::plugins::store;
 
     fn segments(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
@@ -1400,6 +1389,7 @@ mod tests {
         assert_eq!(store::get_search_config(&db).unwrap(), seeded);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn saving_config_persists_the_merged_patch_and_clears_query_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -1474,6 +1464,7 @@ mod tests {
         assert_eq!(store::get_search_config(&db).unwrap(), saved);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn clearing_search_cache_reports_the_removed_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1510,6 +1501,7 @@ mod tests {
         assert_eq!(second.cleared, 0);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn source_updates_preserve_existing_fields_and_append_new_sources() {
         let dir = tempfile::tempdir().unwrap();

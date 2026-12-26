@@ -28,3 +28,9 @@ export {
   parseManagementGridColumnSetting,
   type ManagementGridColumnSetting,
 } from './gridColumns';
+export {
+  TagFilterDropdown,
+  type TagFilterDropdownLabels,
+  type TagFilterDropdownProps,
+  type TagFilterOption,
+} from './TagFilterDropdown';

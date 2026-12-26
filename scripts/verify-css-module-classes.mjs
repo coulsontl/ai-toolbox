@@ -28,21 +28,14 @@ const SKIPPED_DIRECTORIES = new Set(['node_modules', '__tests__', 'fixtures']);
  *
  * **This list may only shrink.** Fixing a file without removing its entry is an
  * error, so the list cannot silently go stale.
+ *
+ * **Empty since 2026-12-26** — the three pre-existing offenders
+ * (`CodexMemoriesPanel` `.modalEditorBody`, `GatewayAggregateSettings`
+ * `.listActions`, `ModelRewritesCollapse` `.toolbar`) now have their missing
+ * classes defined. Keep the map so a future offender has somewhere to be
+ * recorded while it is being fixed.
  */
-const KNOWN_MISSING = new Map([
-  [
-    'features/coding/codex/components/CodexMemoriesPanel/CodexMemoriesPanel.tsx',
-    'modalEditorBody',
-  ],
-  [
-    'features/coding/gateway/components/GatewayAggregateSettings.tsx',
-    'listActions',
-  ],
-  [
-    'features/coding/shared/providerModelRewrites/ModelRewritesCollapse.tsx',
-    'toolbar',
-  ],
-]);
+const KNOWN_MISSING = new Map();
 
 /**
  * Orphan counts that existed when the reverse check was added (2026-10-23).

@@ -1900,9 +1900,7 @@ pub(super) fn build_target_url(
         && (forwarded_path == "/v1" || forwarded_path.starts_with("/v1/"))
     {
         forwarded_path.strip_prefix("/v1").unwrap_or(forwarded_path)
-    } else if base_path.ends_with("/v1beta") {
-        strip_leading_gemini_api_version(forwarded_path).unwrap_or(forwarded_path)
-    } else if base_path.ends_with("/v1alpha") {
+    } else if base_path.ends_with("/v1beta") || base_path.ends_with("/v1alpha") {
         strip_leading_gemini_api_version(forwarded_path).unwrap_or(forwarded_path)
     } else {
         forwarded_path

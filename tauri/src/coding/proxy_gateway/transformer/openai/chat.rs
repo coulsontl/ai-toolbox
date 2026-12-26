@@ -23,7 +23,6 @@ use super::super::shared::{
     stop_from_value, stop_to_value, tool_choice_from_openai, tool_choice_to_openai,
 };
 use super::super::traits::{InboundTransformer, OutboundTransformer};
-use super::super::types::AiProtocol;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
@@ -51,10 +50,6 @@ pub(crate) fn gemini_thought_signature_extra_content(signature: &str) -> Option<
 }
 
 impl InboundTransformer for OpenAiChatInbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::OpenAiChat
-    }
-
     fn request_to_llm(&self, body: Value) -> Result<Request, ProtocolConversionError> {
         Ok(chat_request_to_llm(body))
     }
@@ -69,10 +64,6 @@ impl InboundTransformer for OpenAiChatInbound {
 }
 
 impl OutboundTransformer for OpenAiChatOutbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::OpenAiChat
-    }
-
     fn request_from_llm(&self, request: Request) -> Result<Value, ProtocolConversionError> {
         Ok(llm_request_to_chat(request))
     }

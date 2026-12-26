@@ -21,6 +21,10 @@
 
   /* Brand primary, aligned with the antd colorPrimary token in providers.tsx */
   --color-primary: #1890ff;
+  /* Primary button surfaces, aligned with the antd Button tokens in providers.tsx */
+  --color-primary-btn: #096dd9;
+  --color-primary-btn-hover: #0958d9;
+  --color-primary-btn-active: #0050b3;
 
   /* Semantic status colors */
   --color-status-info: #0958d9;
@@ -78,6 +82,10 @@
 
   /* Brand primary, aligned with the antd darkAlgorithm colorPrimary token in providers.tsx */
   --color-primary: #177ddc;
+  /* Primary button surfaces, aligned with the antd Button tokens in providers.tsx */
+  --color-primary-btn: #1668dc;
+  --color-primary-btn-hover: #1554ad;
+  --color-primary-btn-active: #15417e;
 
   /* Semantic status colors */
   --color-status-info: #60a5fa;
@@ -283,7 +291,6 @@ kbd {
   overflow: hidden;
 }
 
-.ant-collapse > .ant-collapse-item > .ant-collapse-content,
 .ant-collapse > .ant-collapse-item > .ant-collapse-panel {
   overflow: visible;
   border-top: 1px solid var(--color-border-card-subtle);
@@ -301,59 +308,7 @@ kbd {
   overflow: hidden;
 }
 
-/* Legacy (antd v5) DOM. The classes below no longer exist in the antd v6
-   DOM (`.ant-collapse-panel > .ant-collapse-body`), so this rule is a
-   no-op and the real body padding is antd's default `16px 16px`. Do not
-   derive bleed/offset numbers from it. */
-.ant-collapse > .ant-collapse-item > .ant-collapse-content > .ant-collapse-content-box {
-  padding: 16px 20px;
-}
-
-/* ProLayout dark mode support */
-[data-theme='dark'] .ant-pro-layout {
-  background: var(--color-bg-layout);
-}
-
-[data-theme='dark'] .ant-pro-layout .ant-pro-top-nav-header {
-  background: var(--color-bg-container);
-  border-bottom-color: var(--color-border);
-}
-
-[data-theme='dark'] .ant-pro-layout .ant-pro-top-nav-header-main-left {
-  border-right-color: var(--color-border);
-}
-
-/* ProLayout header actions (right side buttons) */
-[data-theme='dark'] .ant-pro-layout .ant-pro-global-header-header-actions-item {
-  border-color: transparent;
-}
-
-[data-theme='dark'] .ant-pro-layout .ant-pro-global-header-header-actions-avatar {
-  border-color: transparent;
-}
-
-/* Ensure default buttons have proper dark mode styles */
-[data-theme='dark'] .ant-btn-default:not(.ant-btn-dangerous) {
-  background-color: transparent;
-  border-color: var(--color-border-secondary);
-  color: var(--color-text-primary);
-}
-
-[data-theme='dark'] .ant-btn-default:not(.ant-btn-dangerous):hover {
-  background-color: var(--color-bg-hover);
-  border-color: #1890ff;
-  color: #1890ff;
-}
-
-/* Fix Select dropdown popup in dark mode */
-[data-theme='dark'] .ant-select-dropdown {
-  background-color: var(--color-bg-elevated);
-}
-
-[data-theme='dark'] .ant-select-item {
-  color: var(--color-text-primary);
-}
-
+/* Keep Select option hover/selected states aligned with the refined dark palette. */
 [data-theme='dark'] .ant-select-item-option-active:not(.ant-select-item-option-disabled) {
   background-color: var(--color-bg-hover);
 }
@@ -373,7 +328,6 @@ kbd {
   max-width: calc(100vw - var(--ai-modal-viewport-inline-gap, 32px));
 }
 
-.ant-modal .ant-modal-content,
 .ant-modal .ant-modal-container {
   display: flex;
   max-height: calc(100vh - var(--ai-modal-viewport-block-gap, 48px));
@@ -407,14 +361,6 @@ kbd {
 }
 
 /* Fix Modal in dark mode */
-[data-theme='dark'] .ant-modal-content {
-  background-color: var(--color-bg-container);
-}
-
-[data-theme='dark'] .ant-modal-header {
-  background-color: var(--color-bg-container);
-}
-
 [data-theme='dark'] .ant-modal-title {
   color: var(--color-text-primary);
 }
@@ -427,25 +373,4 @@ kbd {
 [data-theme='dark'] .ant-modal-close:hover {
   color: var(--color-text-primary);
   background-color: var(--color-bg-hover);
-}
-
-/* Fix Notification in dark mode */
-[data-theme='dark'] .ant-notification-notice {
-  background-color: var(--color-bg-elevated);
-}
-
-[data-theme='dark'] .ant-notification-notice-message {
-  color: var(--color-text-primary);
-}
-
-[data-theme='dark'] .ant-notification-notice-description {
-  color: var(--color-text-secondary);
-}
-
-[data-theme='dark'] .ant-notification-notice-close {
-  color: var(--color-text-secondary);
-}
-
-[data-theme='dark'] .ant-notification-notice-close:hover {
-  color: var(--color-text-primary);
 }

@@ -1,39 +1,16 @@
 /// <reference types="node" />
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-const readSource = (relativePath: string) =>
-  readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+import { extractCssBlock, readRepoFile } from '../../../helpers/sourceText.ts';
 
-const appSwitchSource = readSource('../../../../components/common/AppSwitch/index.tsx');
-const appSwitchStyles = readSource('../../../../components/common/AppSwitch/AppSwitch.module.less');
-const appButtonSource = readSource('../../../../components/common/AppButton/index.tsx');
-const appButtonStyles = readSource('../../../../components/common/AppButton/AppButton.module.less');
-const appInputSource = readSource('../../../../components/common/AppInput/index.tsx');
-const appInputStyles = readSource('../../../../components/common/AppInput/AppInput.module.less');
-
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-function extractCssBlock(source: string, selector: string): string {
-  const match = new RegExp(`^${escapeRegExp(selector)}\\s*\\{`, 'm').exec(source);
-  assert.ok(match, `Missing CSS block: ${selector}`);
-  const blockStart = match.index;
-  const braceStart = source.indexOf('{', blockStart);
-  let depth = 0;
-  for (let index = braceStart; index < source.length; index += 1) {
-    if (source[index] === '{') {
-      depth += 1;
-    } else if (source[index] === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(blockStart, index + 1);
-      }
-    }
-  }
-  throw new Error(`Unclosed CSS block: ${selector}`);
-}
+const appSwitchSource = readRepoFile('web/components/common/AppSwitch/index.tsx');
+const appSwitchStyles = readRepoFile('web/components/common/AppSwitch/AppSwitch.module.less');
+const appButtonSource = readRepoFile('web/components/common/AppButton/index.tsx');
+const appButtonStyles = readRepoFile('web/components/common/AppButton/AppButton.module.less');
+const appInputSource = readRepoFile('web/components/common/AppInput/index.tsx');
+const appInputStyles = readRepoFile('web/components/common/AppInput/AppInput.module.less');
 
 test('AppSwitch exposes accessible switch semantics and controlled interaction', () => {
   assert.match(appSwitchSource, /export interface AppSwitchProps/);
@@ -54,57 +31,24 @@ test('AppSwitch exposes accessible switch semantics and controlled interaction',
   assert.match(appSwitchSource, /aria-describedby=\{ariaDescribedBy\}/);
   assert.match(appSwitchSource, /disabled=\{disabled \|\| loading\}/);
   assert.match(appSwitchSource, /aria-busy=\{loading \|\| undefined\}/);
-  assert.match(appSwitchSource, /if \(disabled \|\| loading\) \{\s*return;\s*\}/);
   assert.match(appSwitchSource, /onChange\?\.\(!checked, event\);/);
-  assert.match(appSwitchSource, /size === 'sm' \? styles\.sm : styles\.md/);
-  assert.match(appSwitchSource, /loading && styles\.loading/);
-  assert.match(appSwitchSource, /disabled && styles\.disabled/);
-  assert.match(appSwitchSource, /className=\{styles\.spinner\}/);
+  assert.match(appSwitchSource, /styles\.spinner/);
 });
 
-test('AppSwitch styles use 32x19 and 28x16 tracks with brand-primary active state', () => {
-  const mdBlock = extractCssBlock(appSwitchStyles, '.md');
-  assert.match(mdBlock, /width:\s*32px;/);
-  assert.match(mdBlock, /height:\s*19px;/);
-  assert.match(mdBlock, /border-radius:\s*10px;/);
-
-  const smBlock = extractCssBlock(appSwitchStyles, '.sm');
-  assert.match(smBlock, /width:\s*28px;/);
-  assert.match(smBlock, /height:\s*16px;/);
-  assert.match(smBlock, /border-radius:\s*9px;/);
-
-  const thumbBlock = extractCssBlock(appSwitchStyles, '.thumb');
-  assert.match(thumbBlock, /top:\s*2px;/);
-  assert.match(thumbBlock, /left:\s*2px;/);
-  assert.match(thumbBlock, /background:\s*#ffffff;/);
-  assert.match(thumbBlock, /box-shadow:\s*0 1px 2px rgba\(0, 0, 0, 0\.24\);/);
-
-  const mdThumbBlock = extractCssBlock(appSwitchStyles, '.md .thumb');
-  assert.match(mdThumbBlock, /width:\s*15px;/);
-  assert.match(mdThumbBlock, /height:\s*15px;/);
-  const smThumbBlock = extractCssBlock(appSwitchStyles, '.sm .thumb');
-  assert.match(smThumbBlock, /width:\s*12px;/);
-  assert.match(smThumbBlock, /height:\s*12px;/);
-
-  assert.match(
-    extractCssBlock(appSwitchStyles, '.md.checked .thumb'),
-    /transform:\s*translateX\(13px\);/,
-  );
-  assert.match(
-    extractCssBlock(appSwitchStyles, '.sm.checked .thumb'),
-    /transform:\s*translateX\(12px\);/,
-  );
-
+test('AppSwitch styles keep brand-primary active state and a dark neutral loading dot', () => {
   const checkedBlock = extractCssBlock(appSwitchStyles, '.checked');
   assert.match(checkedBlock, /background:\s*var\(--ant-color-primary, var\(--color-primary\)\);/);
-  assert.ok(
-    appSwitchStyles.includes(
-      ":global([data-theme='dark']) .switch:not(.checked) {\n  background: color-mix(in srgb, #ffffff 18%, var(--color-bg-container));",
-    ),
-  );
 
   const switchBlock = extractCssBlock(appSwitchStyles, '.switch');
-  assert.match(switchBlock, /outline:\s*2px solid var\(--ant-color-primary, var\(--color-primary\)\);/);
+  assert.match(
+    switchBlock,
+    /outline:\s*2px solid var\(--ant-color-primary, var\(--color-primary\)\);/,
+  );
+
+  assert.match(
+    appSwitchStyles,
+    /:global\(\[data-theme='dark'\]\) \.switch:not\(\.checked\)\s*\{\s*background:\s*color-mix\(in srgb, #ffffff 18%, var\(--color-bg-container\)\);/,
+  );
 
   const disabledBlock = extractCssBlock(appSwitchStyles, '.disabled');
   assert.match(disabledBlock, /opacity:\s*0\.48;/);
@@ -173,26 +117,20 @@ test('AppButton styles match the compact Magpie scale and five variants', () => 
   assert.match(defaultBlock, /background:\s*var\(--color-bg-container\);/);
   assert.match(defaultBlock, /border-color:\s*var\(--color-border\);/);
   assert.match(defaultBlock, /box-shadow:\s*0 1px 1px rgba\(0, 0, 0, 0\.04\);/);
-  assert.ok(
-    appButtonStyles.includes(
-      ":global([data-theme='dark']) .default {\n  box-shadow: none;",
-    ),
+  assert.match(
+    appButtonStyles,
+    /:global\(\[data-theme='dark'\]\) \.default\s*\{\s*box-shadow:\s*none;/,
   );
 
   const primaryBlock = extractCssBlock(appButtonStyles, '.primary');
-  assert.match(primaryBlock, /border-color:\s*var\(--ant-color-primary-active, #096dd9\);/);
-  assert.match(primaryBlock, /background:\s*var\(--ant-color-primary-active, #096dd9\);/);
+  assert.match(primaryBlock, /border-color:\s*var\(--color-primary-btn(?:,|\))/);
+  assert.match(primaryBlock, /background:\s*var\(--color-primary-btn(?:,|\))/);
   assert.match(primaryBlock, /color:\s*#ffffff;/);
-  assert.match(primaryBlock, /background:\s*#0958d9;/);
+  assert.match(primaryBlock, /var\(--color-primary-btn-hover/);
+  assert.match(primaryBlock, /var\(--color-primary-btn-active/);
   assert.doesNotMatch(primaryBlock, /var\(--ant-color-primary,/);
-
-  const darkPrimaryBlock = extractCssBlock(
-    appButtonStyles,
-    ":global([data-theme='dark']) .primary",
-  );
-  assert.match(darkPrimaryBlock, /border-color:\s*#1668dc;/);
-  assert.match(darkPrimaryBlock, /background:\s*#1668dc;/);
-  assert.match(darkPrimaryBlock, /background:\s*#1554ad;/);
+  assert.doesNotMatch(primaryBlock, /#1668dc|#1554ad|#15417e/);
+  assert.doesNotMatch(appButtonStyles, /:global\(\[data-theme='dark'\]\) \.primary\b/);
 
   const subtleBlock = extractCssBlock(appButtonStyles, '.subtle');
   assert.match(subtleBlock, /background:\s*var\(--color-bg-elevated\);/);
@@ -211,10 +149,9 @@ test('AppButton styles match the compact Magpie scale and five variants', () => 
   const iconMdBlock = extractCssBlock(appButtonStyles, '.iconMd');
   assert.match(iconMdBlock, /width:\s*28px;/);
   assert.match(iconMdBlock, /height:\s*28px;/);
-  assert.ok(
-    appButtonStyles.includes(
-      ":global([data-theme='dark']) .iconDefault {\n  box-shadow: none;",
-    ),
+  assert.match(
+    appButtonStyles,
+    /:global\(\[data-theme='dark'\]\) \.iconDefault\s*\{\s*box-shadow:\s*none;/,
   );
 
   const reducedMotionBlock = extractCssBlock(

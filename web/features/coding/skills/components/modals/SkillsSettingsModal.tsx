@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, InputNumber, Button, Checkbox, message, Form, Input, Space, Tooltip, Switch, Radio } from 'antd';
+import { Modal, InputNumber, Button, Checkbox, message, Form, Input, Space, Tooltip, Radio } from 'antd';
 import { FolderOpenOutlined, DeleteOutlined, PlusOutlined, ClearOutlined, ReloadOutlined, SwapOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { useRuntimeStore } from '@/stores/runtimeStore';
 import InlineNotice from '@/components/common/InlineNotice';
 import { STANDARD_FORM_MODAL_WIDTH } from '@/components/common/modalLayout';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import type { ToolInfo, CustomTool, SkillViewMode, CentralRepoPathPreview, CentralRepoScan } from '../../types';
 import * as api from '../../services/skillsApi';
 import { useSkillsStore } from '../../stores/skillsStore';
@@ -568,7 +569,11 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
             <label className={styles.label}>{t('skills.showInTray')}</label>
           </div>
           <div className={styles.inputArea}>
-            <Switch checked={showInTray} onChange={handleShowInTrayChange} />
+            <AppSwitch
+              checked={showInTray}
+              onChange={handleShowInTrayChange}
+              ariaLabel={t('skills.showInTray')}
+            />
             <p className={styles.hint}>{t('skills.showInTrayHint')}</p>
           </div>
         </div>
@@ -595,7 +600,11 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
           <label className={styles.label}>{t('skills.autoUpdate.enabled')}</label>
         </div>
         <div className={styles.inputArea}>
-          <Switch checked={autoUpdateEnabled} onChange={setAutoUpdateEnabled} />
+          <AppSwitch
+            checked={autoUpdateEnabled}
+            onChange={setAutoUpdateEnabled}
+            ariaLabel={t('skills.autoUpdate.enabled')}
+          />
           <p className={styles.hint}>{t('skills.autoUpdate.enabledHint')}</p>
         </div>
       </div>
@@ -738,9 +747,10 @@ export const SkillsSettingsModal: React.FC<SkillsSettingsModalProps> = ({
           </div>
           <p className={styles.hint}>{t('skills.preferredToolsHint')}</p>
           <div className={styles.inlineOption}>
-            <Switch
+            <AppSwitch
               checked={limitAddMoreToPreferredTools}
               onChange={setLimitAddMoreToPreferredTools}
+              ariaLabel={t('skills.limitAddMoreToPreferredTools')}
             />
             <span className={styles.optionLabel}>{t('skills.limitAddMoreToPreferredTools')}</span>
           </div>

@@ -7,7 +7,7 @@
 ## Source of Truth
 
 - 当前生效配置文件路径的优先级是：应用内 `common_config.config_path` > 环境变量 `OPENCODE_CONFIG` > shell 配置 > 默认路径。默认目录统一由 `commands::default_config_dir()` 解析：先读 `OPENCODE_CONFIG_DIR`（OpenCode 官方的全局配置目录覆盖），再读 `XDG_CONFIG_HOME/opencode`，最后回退 `~/.config/opencode`；与官方一样，`OPENCODE_CONFIG` 指向的文件优先级高于目录内文件。MCP 同步、备份/恢复和默认配置路径都必须复用它，不要各自拼 `~/.config/opencode`。默认目录内文件名按 `opencode.jsonc` > `opencode.json` > 旧版 `config.json` 查找；`config.json` 只服务 V1，V2 运行时不会加载它，所以在默认路径开启 V2 前会先改名（见下文）。
-- `opencode_common_config` 和 `opencode_prompt_config` 的主存储是 SQLite JSONB；旧 SurrealDB 仅用于启动时一次性导入。
+- `opencode_common_config` 和 `opencode_prompt_config` 的主存储是 SQLite JSONB。
 - OpenCode prompt 文件不是独立根目录配置，而是基于当前生效配置文件所在目录派生出的 `AGENTS.md`。
 - OpenCode 主模型和小模型的运行时值都使用 `provider_id/model_id` 格式；不要把它降成裸 `model_id`。
 - OpenCode Core 的 Agent 配置位于顶层单数 `agent`，Agent 独立模型同样使用完整 `provider_id/model_id`；插件 OMO/OMOS 使用的复数 `agents` 是另一份配置，不能混用。`small_model` 当前仍用于标题生成等轻量内部任务，并未被 `agent` 取代。
@@ -61,7 +61,7 @@ sequenceDiagram
 - **Windows 桌面端探测/终止严禁只按镜像名（Blocker B1 历史坑）**：Windows 下 `tasklist /FI "IMAGENAME eq OpenCode.exe"`、WMI `Name='OpenCode.exe'` 和 `taskkill /IM OpenCode.exe` 均**大小写不敏感**，而 OpenCode 后台服务跑的是 `@opencode/cli` 的 `opencode.exe` CLI，会与 Prod 桌面端 `OpenCode.exe` 重名。曾经因此把在跑的 CLI 服务误判为桌面客户端、弹窗错走 both 文案，并用 `taskkill /IM` 误杀 CLI，重启后还会把 `opencode.exe` 当桌面端无参数 spawn。正确做法：必须用 `is_windows_desktop_executable` 同时校验文件名命中渠道**且**同目录存在 `resources/app.asar`（electron-builder 打包的物理铁证，裸 CLI 二进制绝无此文件），只对筛出的真实桌面端 PID 逐个 `taskkill /PID <pid> /T /F`，并用其真实 `exe_path` 拉起；回归测试见 `windows_desktop_executable_requires_resources_app_asar`、`parse_windows_desktop_processes_filters_out_cli_binaries`。
 - **Linux 桌面端探测不能依赖 `pgrep -x ai.opencode.desktop`（15 字节 `comm` 截断历史坑）**：`ai.opencode.desktop` 长 19 字节，超过 Linux `/proc/<pid>/comm` 的 15 字节上限，`pgrep -x` 按 `comm` 匹配永远命不中。正确做法是纯 Rust 扫描 `/proc/<pid>/exe` 的符号链接，取文件名去掉 ` (deleted)` 后缀后匹配 `LINUX_DESKTOP_PROCESS_NAMES`（`linux_desktop_exe_matches`），终止用 `libc::kill` 按 PID 发 `SIGTERM`/`SIGKILL`。
 - 官方卡片分享只读取选中 provider 的 API-key 认证，不能复用会 fallback 到 OAuth access 的连通性 `resolve_auth_credential`。默认 URL/SDK/模型从本地 cache/bundled metadata 补齐；用户当前配置优先，分享不触发远端刷新。
-- 凭据来源是 `auth.json` **与** `opencode.db` 的 `credential` 表合并：OpenCode 2.x 只在数据库迁移时把 `auth.json` 一次性导入 `credential` 表，之后 CLI 登录/切换只写数据库。`read_auth_map` 先读 `auth.json` 再用数据库条目覆盖（同一 integration 以数据库为准）；数据库内按 `active DESC, time_created DESC, id DESC` 取第一条，对应官方 `resolveConnections(...)[0]`。`value` 是 JSON：`key` → API key、`oauth` → access/refresh、`external` → 无可读密钥。数据目录统一走 `session_manager::resolve_opencode_data_root`（含 XDG_DATA_HOME 与 WSL Direct），不要重新拼 `~/.local/share/opencode`。编辑仍写 `auth.json`，页面在 V2 模式提示用户执行 `opencode auth login`。
+- 凭据来源是 `auth.json` **与** `opencode.db` 的 `credential` 表合并：OpenCode 2.x 只在数据库迁移时把 `auth.json` 导入 `credential` 表，之后 CLI 登录/切换只写数据库。`read_auth_map` 先读 `auth.json` 再用数据库条目覆盖（同一 integration 以数据库为准）；数据库内按 `active DESC, time_created DESC, id DESC` 取第一条，对应官方 `resolveConnections(...)[0]`。`value` 是 JSON：`key` → API key、`oauth` → access/refresh、`external` → 无可读密钥。数据目录统一走 `session_manager::resolve_opencode_data_root`（含 XDG_DATA_HOME 与 WSL Direct），不要重新拼 `~/.local/share/opencode`。编辑仍写 `auth.json`，页面在 V2 模式提示用户执行 `opencode auth login`。
 
 - 不要把 OpenCode prompt 路径写死成 `~/.config/opencode/AGENTS.md`。应始终先走当前配置路径决议，再取同目录下的 `AGENTS.md`。
 - 前端显示的 `configPathInfo.source` 只是“路径来自哪里”，不是 WSL Direct 判断。WSL Direct 统一看 `runtime_location` / `module_statuses`。

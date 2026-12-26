@@ -65,16 +65,15 @@
 .settingsMergeStrategySelect {
   width: 100%;
   max-width: 320px;
-  height: 28px;
-  min-height: 28px;
 
-  :global(.ant-select-selector) {
+  &:global(.ant-select) {
     height: 28px !important;
     min-height: 28px !important;
   }
 
   :global(.ant-select-selection-item),
-  :global(.ant-select-selection-placeholder) {
+  :global(.ant-select-content-value),
+  :global(.ant-select-placeholder) {
     font-size: 11px;
     line-height: 26px !important;
   }
@@ -100,7 +99,7 @@
 
 .extraSettingsEditor {
   width: 100%;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace);
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 

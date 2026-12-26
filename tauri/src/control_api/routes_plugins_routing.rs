@@ -23,8 +23,8 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::{contains_redacted, is_secret_header_name, redact_value, REDACTED};
-use super::routes::approve_write;
+use super::redact::{contains_redacted, is_secret_header_name, REDACTED};
+use super::routes::{approve_write, redacted};
 use super::ServerContext;
 use crate::plugins::channel_usage::{
     self, DetectCustomChannelUsageInput, RefreshCustomChannelUsageInput,
@@ -1285,12 +1285,6 @@ fn gateway_state(
     context
         .app
         .state::<crate::coding::proxy_gateway::ProxyGatewayState>()
-}
-
-fn redacted(value: Value) -> Value {
-    let mut value = value;
-    redact_value(&mut value);
-    value
 }
 
 /// Parses the `PUT .../targets/:targetId/when` body.

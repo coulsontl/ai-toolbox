@@ -29,22 +29,6 @@ pub(super) struct SkillEvolutionSuggestion {
     pub created_at_ms: i64,
 }
 
-/// Optional per-turn credits/tokens observed in `main.sqlite`'s
-/// `chat_session_messages`.
-///
-/// The desktop client populates `turn_credits` lazily via server prefetch/hover,
-/// so it is neither complete nor authoritative over transcript明细; kept as
-/// reconciliation metadata rather than synthesized into duplicate request rows.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub(super) struct MainTurnCreditsSummary {
-    pub session_id: String,
-    pub turn_id: Option<String>,
-    pub request_set_id: Option<String>,
-    pub turn_credits: Option<f64>,
-    pub turn_total_tokens: Option<u64>,
-}
-
 /// Cross-source context loaded once per Qoder edition during a sync pass.
 #[derive(Clone, Debug, Default)]
 pub(super) struct QoderAppContext {
@@ -55,8 +39,6 @@ pub(super) struct QoderAppContext {
     pub main_sessions: HashMap<String, QoderMainSessionMeta>,
     /// Sorted by `created_at_ms` ascending for nearest-neighbor time-window lookup.
     pub skill_evolution_suggestions: Vec<SkillEvolutionSuggestion>,
-    /// Per-session turn credit/token summaries observed in `main.sqlite`.
-    pub main_turn_summaries: HashMap<String, Vec<MainTurnCreditsSummary>>,
     /// Provider request IDs already recorded in legacy `local.db`
     /// (`chat_message.request_id`), preventing double counting if an older
     /// session spans both `local.db` and `.qoder/projects`.
@@ -305,26 +287,6 @@ fn merge_main_database(path: &Path, ctx: &mut QoderAppContext) -> Result<(), Str
         let has_turn_credits = cols.contains("turn_credits");
         let has_turn_tokens = cols.contains("turn_total_tokens");
         if cols.contains("session_id") && (has_turn_credits || has_turn_tokens) {
-            let turn_id = if cols.contains("turn_id") {
-                "turn_id"
-            } else {
-                "NULL"
-            };
-            let request_set_id = if cols.contains("turn_credits_request_set_id") {
-                "turn_credits_request_set_id"
-            } else {
-                "NULL"
-            };
-            let turn_credits = if has_turn_credits {
-                "turn_credits"
-            } else {
-                "NULL"
-            };
-            let turn_total_tokens = if has_turn_tokens {
-                "turn_total_tokens"
-            } else {
-                "NULL"
-            };
             let role_filter = if cols.contains("role") {
                 "AND (role IS NULL OR role = 'assistant')"
             } else {
@@ -337,43 +299,21 @@ fn merge_main_database(path: &Path, ctx: &mut QoderAppContext) -> Result<(), Str
                 (false, false) => unreachable!(),
             };
             let sql = format!(
-                "SELECT session_id, {turn_id}, {request_set_id}, {turn_credits}, {turn_total_tokens}
+                "SELECT DISTINCT session_id
                  FROM chat_session_messages
                  WHERE session_id IS NOT NULL AND TRIM(session_id) != ''
                    AND {value_filter} {role_filter}"
             );
             let mut stmt = source.prepare(&sql).map_err(|error| error.to_string())?;
             let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<f64>>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                    ))
-                })
+                .query_map([], |row| row.get::<_, String>(0))
                 .map_err(|error| error.to_string())?;
             for row in rows {
-                let (session_id, turn_id, request_set_id, turn_credits, turn_total_tokens) =
-                    row.map_err(|error| error.to_string())?;
-                let session_id = session_id.trim().to_string();
-                if session_id.is_empty() {
-                    continue;
+                let session_id = row.map_err(|error| error.to_string())?;
+                let session_id = session_id.trim();
+                if !session_id.is_empty() {
+                    ctx.app_session_ids.insert(session_id.to_string());
                 }
-                ctx.app_session_ids.insert(session_id.clone());
-                let summary = MainTurnCreditsSummary {
-                    session_id: session_id.clone(),
-                    turn_id: turn_id.filter(|s| !s.trim().is_empty()),
-                    request_set_id: request_set_id.filter(|s| !s.trim().is_empty()),
-                    turn_credits: turn_credits.filter(|v| v.is_finite() && *v >= 0.0),
-                    turn_total_tokens: turn_total_tokens
-                        .and_then(|v| (v > 0).then_some(v as u64)),
-                };
-                ctx.main_turn_summaries
-                    .entry(session_id)
-                    .or_default()
-                    .push(summary);
             }
         }
     }

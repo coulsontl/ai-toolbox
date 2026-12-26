@@ -186,11 +186,11 @@ const CardShell: React.FC<CardShellProps> = ({
               style={{
                 ...dragHandleStyle,
                 cursor: isDragging ? 'grabbing' : 'grab',
-                color: isDragging ? 'var(--color-text)' : dragHandleStyle.color,
+                color: isDragging ? 'var(--color-text-primary)' : dragHandleStyle.color,
                 background: isDragging ? 'var(--color-fill-secondary)' : undefined,
               }}
               onMouseEnter={(event) => {
-                event.currentTarget.style.color = 'var(--color-text)';
+                event.currentTarget.style.color = 'var(--color-text-primary)';
                 event.currentTarget.style.background = 'var(--color-fill-secondary)';
               }}
               onMouseLeave={(event) => {

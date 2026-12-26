@@ -934,8 +934,9 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
               borderRadius: 10,
               fontSize: 10,
               fontWeight: 500,
-              background: 'rgba(16,185,129,0.08)',
-              color: '#059669',
+              background: 'var(--color-status-success-bg)',
+              border: '1px solid var(--color-status-success-border)',
+              color: 'var(--color-status-success)',
             }}
           >
             <span
@@ -943,7 +944,7 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
                 width: 6,
                 height: 6,
                 borderRadius: '50%',
-                background: '#10b981',
+                background: 'var(--color-status-success)',
               }}
             />
             {t('gateway.page.modelHealthState.healthy')}
@@ -964,8 +965,9 @@ const CodexProviderCard: React.FC<CodexProviderCardProps> = ({
                 borderRadius: 4,
                 fontSize: 10,
                 fontWeight: 650,
-                background: 'rgba(16,185,129,0.08)',
-                color: '#059669',
+                background: 'var(--color-status-success-bg)',
+                border: '1px solid var(--color-status-success-border)',
+                color: 'var(--color-status-success)',
               }}
             >
               {priorityEntry.label}

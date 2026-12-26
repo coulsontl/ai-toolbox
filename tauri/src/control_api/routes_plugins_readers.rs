@@ -20,8 +20,7 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::redact_value;
-use super::routes::approve_write;
+use super::routes::{approve_write, redacted, reject_unknown_fields};
 use super::ServerContext;
 use crate::plugins::commands as plugin_commands;
 use crate::plugins::types::ReaderProbeInput;
@@ -190,21 +189,6 @@ fn validate_probe_target(
     plugin_commands::validate_probe_reader_target(manager, input).map_err(reader_command_error)
 }
 
-fn reject_unknown_fields(
-    object: &Map<String, Value>,
-    allowed: &[&str],
-    label: &str,
-) -> ApiResult<()> {
-    for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "Unknown {label} field '{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn required_text(object: &Map<String, Value>, key: &str) -> ApiResult<String> {
     match object.get(key) {
         Some(Value::String(value)) if !value.trim().is_empty() => {
@@ -249,11 +233,6 @@ fn parse_limit(object: &Map<String, Value>) -> ApiResult<Option<usize>> {
 
 fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
-}
-
-fn redacted(mut value: Value) -> Value {
-    redact_value(&mut value);
-    value
 }
 
 /// Reader command validation errors are user input errors, not server

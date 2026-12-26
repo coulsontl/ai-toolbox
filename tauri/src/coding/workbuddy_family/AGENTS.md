@@ -2,15 +2,13 @@
 
 ## 一句话职责
 
-- `workbuddy_family/` 是 WorkBuddy 桌面版与 CodeBuddy Code 共用的引擎契约层：两者是同一个引擎的两张皮，`models.json` 的形状、渠道聚合方式、身份文件定位都只在这里实现一次。
+- `workbuddy_family/` 是 WorkBuddy 桌面版与 CodeBuddy Code 共用的引擎契约层：两者是同一个引擎的两张皮，`models.json` 的形状、渠道聚合方式都只在这里实现一次。
 
 ## Source of Truth
 
 - **`models.json` 是渠道的唯一事实源**。不存在 `workbuddy_provider` 之类的表；页面上的「渠道」是按 `(规范化 url, apiKey)` 分组得到的**视图**，其 `id` 是这对值的 FNV-1a 哈希，从不落盘。
 - 文件接受两种顶层形状：`{models: [...], availableModels: [...]}` 对象，或裸数组。**写回时必须保持读到的形状**——产品自己也会写这个文件，形状漂移会让它的加载器走到另一条分支。
 - `availableModels` 的三态语义：**缺失**和**空数组**都表示「显示全部模型（含 59 个内置模型）」。只有非空列表才是限制。AI Toolbox 从不主动收窄这个列表（计划 §11 风险表第一行）。
-- 身份文件按账号隔离：`user-<uid>-<enterpriseId|personal>`，`uid` 来自 `storage/skeleton/account-snapshot.json` 的 `primary.uid`。未登录时该能力整体不可用，页面显示原因而不是报错。
-- **`uid` / `enterpriseId` 按不可信输入处理**：它们来自产品写的快照文件，会直接拼进目录名。含 `/`、`\`、`:`、`\0`、`..` 或为空时 `active_identity_dir` 返回 `None`（能力不可用），不允许解析到配置根之外。回归在 `identity::tests::a_uid_that_could_escape_the_config_root_is_refused`——它用 `serde_json` 构造快照，不用 `format!`，否则含反斜杠的用例会因为生成非法 JSON 而「通过」，实际没测到守卫。
 
 ## 核心设计决策（Why）
 

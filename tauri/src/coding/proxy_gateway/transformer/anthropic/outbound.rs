@@ -18,7 +18,6 @@ use super::super::shared::{
     stop_to_anthropic_value, tool_arguments_value, tool_choice_to_anthropic,
 };
 use super::super::traits::OutboundTransformer;
-use super::super::types::AiProtocol;
 use super::inbound::{
     anthropic_request_to_llm, anthropic_response_to_llm, llm_response_to_anthropic,
     normalize_anthropic_tool_use_id, ANTHROPIC_ARRAY_INSTRUCTIONS_KEY, ANTHROPIC_MESSAGE_INDEX_KEY,
@@ -30,10 +29,6 @@ use std::collections::HashSet;
 pub struct AnthropicOutbound;
 
 impl OutboundTransformer for AnthropicOutbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::AnthropicMessages
-    }
-
     fn request_from_llm(&self, request: Request) -> Result<Value, ProtocolConversionError> {
         llm_request_to_anthropic(request)
     }

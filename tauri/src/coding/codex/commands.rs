@@ -34,8 +34,8 @@ use crate::coding::proxy_gateway::{
 use crate::coding::runtime_location;
 use crate::coding::skills::commands::resync_all_skills_if_tool_path_changed;
 use crate::db::helpers::{
-    db_count, db_delete, db_delete_all, db_get, db_list, db_max_i64, db_patch_fields, db_put,
-    db_query_by_bool, db_update_applied_status,
+    db_count, db_delete, db_get, db_list, db_max_i64, db_patch_fields, db_put, db_query_by_bool,
+    db_update_applied_status,
 };
 use crate::db::schema::{
     Cli, CliConfigKind, DbTable, JsonFieldPath, OrderDirection, OrderField, OrderSpec,
@@ -193,15 +193,8 @@ struct RemoteCodexModel {
 // ============================================================================
 
 /// Get Codex config directory path (~/.codex/)
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
-}
-
 pub fn get_codex_default_root_dir() -> Result<PathBuf, String> {
-    Ok(get_home_dir()?.join(".codex"))
+    Ok(crate::coding::env_home_dir()?.join(".codex"))
 }
 
 /// Codex's root directory when no database is available.
@@ -877,27 +870,6 @@ fn emit_codex_runtime_config_changed<R: Runtime>(app: &crate::host::AppHandle<R>
 fn codex_gateway_takeover_active<R: Runtime>(_app: &crate::host::AppHandle<R>) -> bool {
     let paths = ProxyGatewayPaths::new(crate::app_paths::resolved_data_dir());
     cli_proxy::provider_switch_locked_by_manifest(&paths, GatewayCliKey::Codex)
-}
-
-fn ensure_codex_provider_native_for_direct<R: crate::host::Runtime>(
-    db: &SqliteDbState,
-    app: Option<&crate::host::AppHandle<R>>,
-    provider_id: &str,
-) -> Result<(), String> {
-    let Some(provider) = get_codex_provider_from_sqlite(db, provider_id)? else {
-        return Ok(());
-    };
-    let gateway_addrs = self_loop::configured_and_active_gateway_addrs(db, app);
-    if provider_protocol::provider_needs_gateway_proxy_with_addrs(
-        GatewayCliKey::Codex,
-        &provider.category,
-        provider.meta.as_ref(),
-        &provider.settings_config,
-        &gateway_addrs,
-    ) {
-        return Err("该渠道协议不是 Codex 原生协议，请先开启网关后使用“应用并代理”".to_string());
-    }
-    Ok(())
 }
 
 fn codex_provider_order() -> Result<OrderSpec, String> {
@@ -5687,18 +5659,6 @@ async fn get_current_applied_managed_codex_config(
     ))
 }
 
-/// 修复损坏的 Codex provider 数据
-/// 删除所有 provider 记录，需要重新创建
-#[ai_toolbox_rpc_macros::command]
-pub async fn repair_codex_providers(
-    state: crate::host::State<'_, SqliteDbState>,
-) -> Result<String, String> {
-    let db = state.db();
-    db.with_conn(|conn| db_delete_all(conn, DbTable::CliProvider(Cli::Codex)).map(|_| ()))?;
-
-    Ok("All Codex providers have been deleted. Please recreate them.".to_string())
-}
-
 /// Create a new Codex provider
 #[ai_toolbox_rpc_macros::command]
 pub async fn create_codex_provider(
@@ -6217,26 +6177,6 @@ async fn write_codex_config_files(
         .map_err(|e| format!("Failed to write config.toml: {}", e))?;
 
     Ok(())
-}
-
-/// Apply Codex config to files
-#[ai_toolbox_rpc_macros::command]
-pub async fn apply_codex_config(
-    state: crate::host::State<'_, SqliteDbState>,
-    app: crate::host::AppHandle,
-    provider_id: String,
-) -> Result<(), String> {
-    if provider_id == CODEX_LOCAL_PROVIDER_ID {
-        return Err("Local Codex provider must be saved before it can be applied".to_string());
-    }
-    if codex_gateway_takeover_active(&app) {
-        return Err(
-            "当前 Codex 已由网关接管，请通过网关代理切换入口切换渠道，或先恢复直连".to_string(),
-        );
-    }
-    let db = state.db();
-    ensure_codex_provider_native_for_direct(&db, Some(&app), &provider_id)?;
-    apply_config_internal(&db, &app, &provider_id, false).await
 }
 
 /// Toggle is_disabled status for a provider

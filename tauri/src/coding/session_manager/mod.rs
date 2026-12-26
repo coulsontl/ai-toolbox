@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::host::Manager;
 
+use crate::coding::env_home_dir;
 use crate::coding::runtime_location::{
     build_windows_unc_path, expand_home_from_user_root, get_antigravity_runtime_location_async,
     get_claude_runtime_location_async, get_codex_runtime_location_async,
@@ -3440,7 +3441,7 @@ async fn resolve_context(
         }
         SessionTool::AntigravityApp => {
             // The App always keeps its conversation index under the local home.
-            let db_path = get_home_dir()?
+            let db_path = env_home_dir()?
                 .join(".gemini")
                 .join("antigravity")
                 .join("conversation_summaries.db");
@@ -3621,7 +3622,7 @@ pub(crate) fn resolve_opencode_data_root(
         }
     }
 
-    Ok(get_home_dir()?
+    Ok(env_home_dir()?
         .join(".local")
         .join("share")
         .join("opencode"))
@@ -3640,7 +3641,7 @@ fn resolve_opencode_state_root(location: &RuntimeLocationInfo) -> Result<PathBuf
         }
     }
 
-    Ok(get_home_dir()?
+    Ok(env_home_dir()?
         .join(".local")
         .join("state")
         .join("opencode"))
@@ -3709,7 +3710,7 @@ fn resolve_pi_session_dir_value(
     }
 
     if session_dir == "~" || session_dir.starts_with("~/") || session_dir.starts_with("~\\") {
-        let home = get_home_dir()?;
+        let home = env_home_dir()?;
         let rest = session_dir
             .trim_start_matches('~')
             .trim_start_matches(['/', '\\']);
@@ -3735,13 +3736,6 @@ fn is_windows_style_path(path: &str) -> bool {
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/'))
-}
-
-fn get_home_dir() -> Result<PathBuf, String> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .map_err(|_| "Failed to get home directory".to_string())
 }
 
 #[cfg(test)]
@@ -4674,7 +4668,7 @@ mod tests {
     /// play: the list must still show exactly one row per thread id, and every
     /// row's `source_path` must be a file the database actually selected.
     #[test]
-    #[ignore]
+    #[ignore = "smoke test; requires CODEX_SMOKE_HOME pointing at a real Codex home"]
     fn codex_state_db_smoke() {
         let Ok(home) = std::env::var("CODEX_SMOKE_HOME") else {
             return;

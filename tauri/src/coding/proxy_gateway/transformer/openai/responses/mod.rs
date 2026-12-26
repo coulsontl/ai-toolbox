@@ -16,7 +16,6 @@ use crate::coding::proxy_gateway::transformer::shared::{
     extract_error_code, extract_error_message, extract_error_param, extract_error_type,
 };
 use crate::coding::proxy_gateway::transformer::traits::{InboundTransformer, OutboundTransformer};
-use crate::coding::proxy_gateway::transformer::types::AiProtocol;
 use serde_json::{json, Value};
 
 pub use request::{
@@ -32,10 +31,6 @@ pub struct OpenAiResponsesInbound;
 pub struct OpenAiResponsesOutbound;
 
 impl InboundTransformer for OpenAiResponsesInbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::OpenAiResponses
-    }
-
     fn request_to_llm(&self, body: Value) -> Result<Request, ProtocolConversionError> {
         validate_responses_namespace_tool_names(&body)?;
         Ok(responses_request_to_llm(body))
@@ -60,10 +55,6 @@ impl InboundTransformer for OpenAiResponsesInbound {
 }
 
 impl OutboundTransformer for OpenAiResponsesOutbound {
-    fn protocol(&self) -> AiProtocol {
-        AiProtocol::OpenAiResponses
-    }
-
     fn request_from_llm(&self, request: Request) -> Result<Value, ProtocolConversionError> {
         Ok(llm_request_to_responses(request))
     }

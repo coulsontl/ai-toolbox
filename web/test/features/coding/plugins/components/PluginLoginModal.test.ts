@@ -81,7 +81,7 @@ test('import results report a summary toast and closing after success still refr
   assert.match(modalSource, /const importCommittedRef = React\.useRef\(false\);/);
   assert.match(
     modalSource,
-    /if \(added \+ updated > 0\) \{\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*importCommittedRef\.current = true;\s*\}/,
+    /if \(added \+ updated > 0\) \{[^}]*importCommittedRef\.current = true;/,
   );
   assert.match(
     modalSource,
@@ -93,7 +93,7 @@ test('import results report a summary toast and closing after success still refr
   );
   assert.match(
     modalSource,
-    /React\.useEffect\(\(\) => \{\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*importCommittedRef\.current = false;\s*if \(!open\) return;/,
+    /React\.useEffect\(\(\) => \{[^}]*importCommittedRef\.current = false;\s*if \(!open\) return;/,
   );
   // Backing out of import results clears the UI list but must keep the owed refresh flag.
   assert.match(

@@ -45,7 +45,7 @@ return join(homedir(), dir, "models.json");
 
 ## 核心设计决策（Why）
 
-- **提示词走 DB 预案，身份文件不走**：`CODEBUDDY.md` 是单文件全局提示词，与 Claude/Codex/Kimi 的形态相同，适合「多套预案切换」；WorkBuddy 桌面版的四个身份文件则各是一份不同的文档，直接编辑（见 `../workbuddy/AGENTS.md`）。
+- **提示词走 DB 预案**：`CODEBUDDY.md` 是单文件全局提示词，与 Claude/Codex/Kimi 的形态相同，适合「多套预案切换」。
 - `list_codebuddy_prompt_configs` 在 DB 为空时返回一条 `__local__` 桥接记录，内容是当前 `CODEBUDDY.md`。这是共享 `GlobalPromptSettings` 的既定契约，不是特例。
 - `disable_codebuddy_prompt_config` 接收 `config_id` 只为对齐共享 `GlobalPromptApi.disableConfig(configId)`，效果是全局的（清空所有 applied 并清空文件），与其它 CLI 一致。
 

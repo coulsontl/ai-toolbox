@@ -96,7 +96,7 @@ sequenceDiagram
 - 拖拽排序是乐观更新 + 失败回滚（`reorderOmpAgentsConfigs`），不要在失败分支里保留新顺序。
 - 扩展区与 Pi 同构但走 `omp plugin` 命令；「打开目录」用 `invoke('open_folder')`。`omp` 二进制路径来自「更多选项」的 `CliManualPathSetting commandName="omp"`（后端 `cli_manual_paths` 的 key 就是 `omp`，`pi` 是另一个 key），不要在页面里另做探测。
 
-- **页面容器的间距规则（2026-10-22 修）**：`.pageContent` 只写 `display: block`，**不要 `flex` + `gap`**——`CodingPageHeader` 自带 `marginBottom: 16`，容器再加 16px 的 gap 会让页头与第一个区块之间变成 32px（OpenCode 2026-10-19、pi / oh_my_pi / dsh / hermes 2026-10-22 各犯一次）。间距一律由区块类 `.ompSection { margin-bottom: 16px; }` 自带，使 `block` 布局下的 margin 折叠生效。任何时刻改 `.pageContent` / 区块类都要跑 `pnpm run test:page-rhythm`（真浏览器量页头→首区块与区块→区块，必须都是 16px）。层级同理：`styles.xxx` 在 CSS Modules 里少一个键只得到 `undefined`，元素会渲染成 `class=""`——改名后跑 `pnpm run test:css-module-classes`（**本页就是那个错配的现场**：页面写 `styles.ompSection` 而 less 写 `.piSection`，6 个区块长期渲染成 `class=""`，`scroll-margin-top` 与间距一起失效）。
+- **页面容器的间距规则（2026-10-22 修）**：`.pageContent` 只写 `display: block`，**不要 `flex` + `gap`**——`CodingPageHeader` 自带 `marginBottom: 16`，容器再加 16px 的 gap 会让页头与第一个区块之间变成 32px（OpenCode 2026-10-19、pi / oh_my_pi / dsh / hermes 2026-10-22 各犯一次）。间距一律由区块类 `.ompSection { margin-bottom: 16px; }` 自带，使 `block` 布局下的 margin 折叠生效。任何时刻改 `.pageContent` / 区块类都要在真实应用手工量页头→首区块与区块→区块，必须都是 16px（原 `test:page-rhythm` 夹具已随 `6d41c854` 移除）。层级同理：`styles.xxx` 在 CSS Modules 里少一个键只得到 `undefined`，元素会渲染成 `class=""`——改名后跑 `pnpm run test:css-module-classes`（**本页就是那个错配的现场**：页面写 `styles.ompSection` 而 less 写 `.piSection`，6 个区块长期渲染成 `class=""`，`scroll-margin-top` 与间距一起失效）。
 ## 跨模块依赖
 
 - 后端 `oh_my_pi::*` 命令（`web/services/ohMyPiApi.ts` 一一对应）、prompt presets 走 `ohMyPiPromptApi`。

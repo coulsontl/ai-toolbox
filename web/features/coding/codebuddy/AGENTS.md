@@ -34,7 +34,7 @@ sequenceDiagram
 ## 易错点与历史坑（Gotchas）
 
 - **MCP 文件是 `.mcp.json`，不是 `mcp.json`**：CLI 先读 `.mcp.json`，两者都存在时写 `mcp.json` 会被静默忽略。备份、WSL/SSH 映射、`builtin.rs` 的 `mcp_config_path` 全部用 `.mcp.json`。
-- **页面外壳必须走 `SectionSidebarLayout` + `.pageContent { display: block }`**，且 `routeConfig` 要有 `contentPadding: 'compact'`（2026-10-30 初版这三处都漏了，全仓其余 16 个 coding 页面都有）。改外壳后跑 `pnpm run test:page-rhythm`。
+- **页面外壳必须走 `SectionSidebarLayout` + `.pageContent { display: block }`**，且 `routeConfig` 要有 `contentPadding: 'compact'`（2026-10-30 初版这三处都漏了，全仓其余 16 个 coding 页面都有）。改外壳后需在真实应用中手工核对页头→首区块、区块→区块的 16px 节奏（原 `test:page-rhythm` 夹具已随 `6d41c854` 移除）。
 - **`SidebarSettingsModal` 必须接线**（页头 `onMoreOptions` + 弹窗里的「显示侧栏」开关）。全仓 14 个 coding 页面都有；漏了它，侧栏一旦隐藏就无法恢复。
 - **i18n 动态前缀已登记**（`useRootDirectoryConfig` 保护表加了 `codebuddy`）；漏登记时 `i18n:check` 仍通过，但 `i18n:prune` 会删掉整块 `codebuddy.rootPathSource.modal.*`。
 - 三个区块标记（`codebuddy-providers` / `codebuddy-global-prompt` / `codebuddy-settings`）必须同时出现在 DOM 标记、`sidebarSections` 数组与 `SIDEBAR_ICON_BY_SECTION_ID` 三处。
@@ -43,8 +43,8 @@ sequenceDiagram
 
 ## 最小验证
 
-- `pnpm run test:codebuddy-page`：真实页面 + 桩 Tauri 桥的浏览器夹具（`CODEBUDDY_PAGE_THEME=dark` 跑暗色）。守卡片越界、横向滚动、卡片套卡片、四区块标记、`availableModels` 限制提示走的是受限分支、**「添加供应商」打开的是供应商表单且不含任何能力开关**（SOP §4.2.1），以及**卡片视图是紧凑格 + 模型管理在侧栏**。
-- `pnpm run test:page-rhythm`（含 CodeBuddy 两项）。
+- 原 `test:codebuddy-page` 浏览器夹具已随 `6d41c854` 移除，改为真实应用手工验收（亮/暗两套主题）：卡片越界、横向滚动、卡片套卡片、四区块标记、`availableModels` 限制提示走的是受限分支、**「添加供应商」打开的是供应商表单且不含任何能力开关**（SOP §4.2.1），以及**卡片视图是紧凑格 + 模型管理在侧栏**。
+- 原 `test:page-rhythm` 夹具已随 `6d41c854` 移除，页面节奏（页头→首区块 16px、区块→区块 16px）改为真实应用手工核对。
 - `pnpm run test:provider-card-layout` / `test:css-module-classes` / `test:form-modal-layout`。
 - **`read_codebuddy_settings_file` 的返回类型是 `string | null`，不是对象**：页面直接渲染这个值，夹具桩返回 `{ exists, path, content }` 会触发 React error #31（对象不能作为 child）。写桩前先看 `web/services/codebuddyApi.ts` 的签名，别按 REST 习惯构造。
 - `cargo test --lib codebuddy --jobs 2`（后端契约：形状往返、`__local__` 桥接、adapter 往返）。

@@ -13,7 +13,7 @@
 ## 核心设计决策（Why）
 
 - WSL 自动同步被建模为事件驱动，而不是把同步逻辑内嵌进每个工具模块，避免各工具模块各自复制“启用判断 + 调用同步”的逻辑。
-- 读写 WSL 配置时必须直接走 SQLite；`last_sync_*` 状态更新、默认 mapping backfill 和用户 mapping CRUD 都要更新 SQLite，不能写回旧 SurrealDB。
+- 读写 WSL 配置时必须直接走 SQLite；`last_sync_*` 状态更新、默认 mapping backfill 和用户 mapping CRUD 都要更新 SQLite。
 - `module_statuses` 由运行时路径统一产出，这样 WSL 设置页和 SSH 设置页都能基于相同事实源显示 WSL Direct 状态。
 - 启用 WSL sync 时会触发一次全量同步，减少“刚打开但远端还是旧状态”的初始分叉。
 - 备份恢复后的同步由恢复编排独占：普通启动全量同步看到 `.resync_required` / `.reapply_applied_required` 时必须让位；恢复任务按本机 re-apply → Skills → MCP 的顺序完成后，只调用一次 WSL full sync，并通过 `skip_modules` 排除本轮未改写的 CLI 模块。这里的“本轮已改写”必须同时包含 `.resync_required` payload 记录的 direct external-configs restore 模块，以及 re-apply summary 里的模块；不能只看 re-apply 结果，否则正常恢复会跳过所有 CLI WSL 映射。

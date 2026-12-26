@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   clearCheckinRuns,
   deleteCheckinPlan,
@@ -1163,21 +1164,12 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
       <div className={styles.tabPanel}>
         <div className={styles.runsToolbar}>
           <div className={styles.runsFilters}>
-            <div className={styles.rangeGroup} role="group" aria-label={t('plugins.checkin.runs.columns.time')}>
-              {rangeOptions.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={`${styles.rangeButton} ${
-                    rangeFilter === option.value ? styles.rangeButtonActive : ''
-                  }`}
-                  aria-pressed={rangeFilter === option.value}
-                  onClick={() => setRangeFilter(option.value)}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedTabs<CheckinRunsRange>
+              value={rangeFilter}
+              ariaLabel={t('plugins.checkin.runs.columns.time')}
+              options={rangeOptions}
+              onChange={setRangeFilter}
+            />
             <Select<string>
               className={styles.filterSelect}
               value={providerFilter || undefined}
@@ -1360,10 +1352,10 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
     );
   };
 
-  const tabItems: Array<{ key: CheckinOrchestrationTab; label: string }> = [
-    { key: 'plans', label: t('plugins.checkin.tabs.plans') },
-    { key: 'retry', label: t('plugins.checkin.tabs.retry') },
-    { key: 'runs', label: t('plugins.checkin.tabs.runs') },
+  const tabOptions: Array<{ value: CheckinOrchestrationTab; label: string }> = [
+    { value: 'plans', label: t('plugins.checkin.tabs.plans') },
+    { value: 'retry', label: t('plugins.checkin.tabs.retry') },
+    { value: 'runs', label: t('plugins.checkin.tabs.runs') },
   ];
 
   return (
@@ -1378,26 +1370,13 @@ const CheckinOrchestrationModal: React.FC<CheckinOrchestrationModalProps> = ({
       >
         <div className={styles.content}>
           <div className={styles.topBar}>
-            <div
-              className={styles.tabSwitcher}
+            <SegmentedTabs<CheckinOrchestrationTab>
+              value={activeTab}
               role="tablist"
-              aria-label={t('plugins.checkin.title')}
-            >
-              {tabItems.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === item.key}
-                  className={`${styles.tabButton} ${
-                    activeTab === item.key ? styles.tabButtonActive : ''
-                  }`}
-                  onClick={() => setActiveTab(item.key)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
+              ariaLabel={t('plugins.checkin.title')}
+              options={tabOptions}
+              onChange={setActiveTab}
+            />
             <div className={styles.topActions}>
               <span className={styles.scheduleStatus}>
                 <span className={`${styles.statusDot} ${statusDotClass}`} aria-hidden="true" />

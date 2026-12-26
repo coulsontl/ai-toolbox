@@ -1161,7 +1161,7 @@ mod tests {
     /// Smoke test over a real artifact: point `DSH_SMOKE_SESSION` at a
     /// `session[.v<N>].jsonl[.zstd]` path and run with `cargo test -- --ignored`.
     #[test]
-    #[ignore]
+    #[ignore = "smoke test; requires DSH_SMOKE_SESSION pointing at a real dsh artifact"]
     fn real_artifact_smoke() {
         let Ok(source) = std::env::var("DSH_SMOKE_SESSION") else {
             return;
@@ -1200,7 +1200,7 @@ mod tests {
     /// applied on top, so the ground truth splits each directory into visible
     /// and deliberately hidden (subagent or blank) before comparing.
     #[test]
-    #[ignore]
+    #[ignore = "smoke test; requires DSH_SMOKE_SESSIONS_ROOT pointing at a real dsh sessions root"]
     fn real_sessions_root_smoke() {
         let Ok(root) = std::env::var("DSH_SMOKE_SESSIONS_ROOT") else {
             return;

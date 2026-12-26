@@ -6,10 +6,10 @@ import {
   Search,
   User,
   Wrench,
-  X,
 } from 'lucide-react';
 import type { TFunction } from 'i18next';
 
+import { AppSearchInput } from '@/components/common/AppInput';
 import type { SessionNavigatorEntry } from './domain/messageNavigator';
 import styles from './SessionDetailWorkbench.module.less';
 
@@ -111,27 +111,14 @@ const SessionMessageNavigator: React.FC<SessionMessageNavigatorProps> = ({
       </div>
 
       <div className={styles.navigatorFilterBar}>
-        <div className={styles.navigatorFilterInputShell}>
-          <Search size={15} aria-hidden="true" />
-          <input
-            type="text"
-            value={filterText}
-            placeholder={t('sessionManager.navigatorFilterPlaceholder')}
-            aria-label={t('sessionManager.navigatorFilterPlaceholder')}
-            onChange={(event) => setFilterText(event.target.value)}
-          />
-          {filterText ? (
-            <button
-              type="button"
-              className={styles.navigatorClearButton}
-              aria-label={t('common.clear')}
-              title={t('common.clear')}
-              onClick={() => setFilterText('')}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
+        <AppSearchInput
+          value={filterText}
+          onChange={setFilterText}
+          placeholder={t('sessionManager.navigatorFilterPlaceholder')}
+          ariaLabel={t('sessionManager.navigatorFilterPlaceholder')}
+          clearLabel={t('common.clear')}
+          className={styles.navigatorFilterInput}
+        />
       </div>
 
       <div className={styles.navigatorList} role="listbox" aria-label={t('sessionManager.messageNavigatorTitle')}>

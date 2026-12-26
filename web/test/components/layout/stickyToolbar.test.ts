@@ -2,19 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
+import { sliceBetween } from '../../helpers/sourceText.ts';
+
 const readSource = (relativePath: string) =>
   readFileSync(new URL(relativePath, import.meta.url), 'utf8');
-
-/** Slice between two markers, failing loudly when either one moved. */
-const sliceBetween = (source: string, startMarker: string, endMarker: string) => {
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker, start + startMarker.length);
-  assert.ok(
-    start >= 0 && end > start,
-    `expected both "${startMarker}" and "${endMarker}" to exist in order`,
-  );
-  return source.slice(start, end);
-};
 
 /** Body of a top-level rule. Line-anchored so nested/compound selectors miss. */
 const ruleBlock = (source: string, selector: string) => {
@@ -52,7 +43,7 @@ const imageHeader = readSource(
 const collapseBlock = sliceBetween(
   appCss,
   '/* Global Collapse card style',
-  '/* ProLayout dark mode support',
+  '/* Keep tall modals within the viewport and scroll their body instead. */',
 );
 
 test('page-level collapse clips with `clip` so sticky headers keep rounded corners', () => {

@@ -2,7 +2,6 @@ import React from 'react';
 import { ConfigProvider, App, Spin, Modal, Typography, Button, Space, Select, Input } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import enUS from 'antd/locale/en_US';
-import { theme as antdTheme } from 'antd';
 import { listen } from '@tauri-apps/api/event';
 import i18n, { detectLanguageSync } from '@/i18n';
 import {
@@ -20,6 +19,7 @@ import {
   normalizeUpdateGithubMirror,
 } from '@/utils/updateGithubMirror';
 import UpdateProgressModal from '@/components/common/UpdateProgressModal';
+import { buildAntdTheme } from '@/styles/themeTokens';
 
 const { Title, Paragraph } = Typography;
 
@@ -68,13 +68,7 @@ const RecoveryApp: React.FC<{ errorMessage: string }> = ({ errorMessage }) => {
   }, []);
 
   const antdLocale = antdLocales[language];
-  const antdThemeConfig = React.useMemo(
-    () => ({
-      algorithm: resolvedTheme === 'dark' ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
-      token: { colorPrimary: '#1890ff' },
-    }),
-    [resolvedTheme],
-  );
+  const antdThemeConfig = React.useMemo(() => buildAntdTheme(resolvedTheme), [resolvedTheme]);
 
   return (
     <ConfigProvider locale={antdLocale} theme={antdThemeConfig}>

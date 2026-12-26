@@ -41,8 +41,8 @@ const BUTTON_SIZE_CLASS: Record<AppButtonSize, string> = {
  * Compact shared button at the Magpie control scale.
  *
  * Sizes: sm 26px, md 28px, lg 30px. The default variant is intended for
- * compact toolbars and setting rows; heavy forms and modal footers may keep
- * the existing 30–32px Ant Design button baseline.
+ * compact toolbars and setting rows; heavy forms and modal footers use the
+ * matching 28px Ant Design button baseline (32px for large controls).
  */
 export const AppButton = React.forwardRef<HTMLButtonElement, AppButtonProps>(
   (

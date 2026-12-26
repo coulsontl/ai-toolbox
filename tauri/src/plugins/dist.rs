@@ -1319,6 +1319,7 @@ fn make_tree_writable(path: &Path) {
     }
     let mut permissions = metadata.permissions();
     let mut changed = false;
+    #[cfg(windows)]
     if permissions.readonly() {
         permissions.set_readonly(false);
         changed = true;

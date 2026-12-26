@@ -35,10 +35,9 @@ sequenceDiagram
 
 - 本模块**没有**托盘支持，这是有意的：托盘用来在多个「已应用」的 provider/模型间切换，而这里既没有单一 active provider，也没有可靠的默认自定义模型指针。不要为了「和其它 tab 对齐」凭空加一个。
 - `models_write_lock()` 只在本模块内串行化读写；CodeBuddy 模块有自己的锁、操作另一个文件。
-- 身份文件在未登录时不可用：`active_identity_dir` 返回 `None`，页面必须显示原因（`unavailableReason`），不能显示不存在的路径。
 - 保存配置根目录后要刷新 `runtime_location` 缓存（`refresh_runtime_location_cache_for_module_async(&state, "workbuddy")`），否则后续同步链路会继续用旧路径。
 
 ## 最小验证
 
-- `cargo test --lib workbuddy --jobs 2`：覆盖身份状态（未登录/已登录/缺文件）、`~/.workbuddy/app` 折叠、路径来源标签、runtime config 三态。
+- `cargo test --lib workbuddy --jobs 2`：覆盖 `~/.workbuddy/app` 折叠、路径来源标签、runtime config 三态。
 - 改写入路径后验证：在产品里手加一条模型 → 页面能看到 → 在页面编辑另一条 → 第一条不丢。

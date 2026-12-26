@@ -85,7 +85,7 @@ fn save_grants(paths: &PluginPaths, grants: &[ExtensionFsGrant]) -> Result<(), S
     write_atomic(&path, &bytes)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("'{}' has no parent folder", path.display()))?;
@@ -119,7 +119,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn rename_retrying_sharing_violation(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_retrying_sharing_violation(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut last_error = None;
     for attempt in 0..3 {
         match fs::rename(from, to) {

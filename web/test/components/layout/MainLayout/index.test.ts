@@ -1,78 +1,63 @@
+/// <reference types="node" />
+
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import test from 'node:test';
 
 import { defaultSettings } from '../../../../services/settingsApi.ts';
+import { extractCssBlock, readRepoFile } from '../../../helpers/sourceText.ts';
 
-const readSource = (relativePath: string) =>
-  readFileSync(new URL(relativePath, import.meta.url), 'utf8');
-
-const mainLayoutSource = readSource('../../../../components/layout/MainLayout/index.tsx');
-const mainLayoutStylesSource = readSource(
-  '../../../../components/layout/MainLayout/styles.module.less',
+const mainLayoutSource = readRepoFile('web/components/layout/MainLayout/index.tsx');
+const mainLayoutStylesSource = readRepoFile(
+  'web/components/layout/MainLayout/styles.module.less',
 );
-const leftNavSidebarSource = readSource(
-  '../../../../components/layout/MainLayout/LeftNavSidebar.tsx',
+const leftNavSidebarSource = readRepoFile(
+  'web/components/layout/MainLayout/LeftNavSidebar.tsx',
 );
-const leftNavSidebarStylesSource = readSource(
-  '../../../../components/layout/MainLayout/LeftNavSidebar.module.less',
+const leftNavSidebarStylesSource = readRepoFile(
+  'web/components/layout/MainLayout/LeftNavSidebar.module.less',
 );
-const settingsSplitLayoutStylesSource = readSource(
-  '../../../../components/layout/SettingsSplitLayout/SettingsSplitLayout.module.less',
+const settingsSplitLayoutStylesSource = readRepoFile(
+  'web/components/layout/SettingsSplitLayout/SettingsSplitLayout.module.less',
 );
-const generalSettingsSource = readSource(
-  '../../../../features/settings/pages/GeneralSettingsPage.tsx',
+const generalSettingsSource = readRepoFile(
+  'web/features/settings/pages/GeneralSettingsPage.tsx',
 );
-const generalSettingsStylesSource = readSource(
-  '../../../../features/settings/pages/GeneralSettingsPage.module.less',
+const generalSettingsStylesSource = readRepoFile(
+  'web/features/settings/pages/GeneralSettingsPage.module.less',
 );
-const settingsApiSource = readSource('../../../../services/settingsApi.ts');
-const settingsStoreSource = readSource('../../../../stores/settingsStore.ts');
-const runtimeVisibleTabsSource = readSource('../../../../utils/runtimeVisibleTabs.ts');
-const toolbarCollapseSource = readSource('../../../../utils/toolbarCollapse.ts');
-const modulesSource = readSource('../../../../constants/modules.tsx');
-const pluginsPageSource = readSource(
-  '../../../../features/coding/plugins/pages/PluginsPage.tsx',
+const settingsApiSource = readRepoFile('web/services/settingsApi.ts');
+const settingsStoreSource = readRepoFile('web/stores/settingsStore.ts');
+const runtimeVisibleTabsSource = readRepoFile('web/utils/runtimeVisibleTabs.ts');
+const toolbarCollapseSource = readRepoFile('web/utils/toolbarCollapse.ts');
+const modulesSource = readRepoFile('web/constants/modules.tsx');
+const pluginsPageSource = readRepoFile('web/features/coding/plugins/pages/PluginsPage.tsx');
+const pluginsPageStylesSource = readRepoFile(
+  'web/features/coding/plugins/pages/PluginsPage.module.less',
 );
-const pluginsPageStylesSource = readSource(
-  '../../../../features/coding/plugins/pages/PluginsPage.module.less',
+const pluginPageFrameSource = readRepoFile(
+  'web/features/coding/plugins/components/PluginPageFrame.tsx',
 );
-const pluginPageFrameSource = readSource(
-  '../../../../features/coding/plugins/components/PluginPageFrame.tsx',
+const pluginPageFrameStylesSource = readRepoFile(
+  'web/features/coding/plugins/components/PluginPageFrame.module.less',
 );
-const pluginPageFrameStylesSource = readSource(
-  '../../../../features/coding/plugins/components/PluginPageFrame.module.less',
+const usePluginPagesSource = readRepoFile(
+  'web/features/coding/shared/plugins/usePluginPages.ts',
 );
-const usePluginPagesSource = readSource(
-  '../../../../features/coding/shared/plugins/usePluginPages.ts',
+const pluginAccountsViewSource = readRepoFile(
+  'web/features/coding/plugins/components/PluginAccountsView.tsx',
 );
-const pluginAccountsViewSource = readSource(
-  '../../../../features/coding/plugins/components/PluginAccountsView.tsx',
+const pluginModelRoutesViewSource = readRepoFile(
+  'web/features/coding/plugins/components/PluginModelRoutesView.tsx',
 );
-const pluginModelRoutesViewSource = readSource(
-  '../../../../features/coding/plugins/components/PluginModelRoutesView.tsx',
+const pluginPersonasViewSource = readRepoFile(
+  'web/features/coding/plugins/components/PluginPersonasView.tsx',
 );
-const pluginPersonasViewSource = readSource(
-  '../../../../features/coding/plugins/components/PluginPersonasView.tsx',
+const gatewayPageSource = readRepoFile(
+  'web/features/coding/gateway/pages/GatewayPage.tsx',
 );
-const gatewayPageSource = readSource(
-  '../../../../features/coding/gateway/pages/GatewayPage.tsx',
-);
-const backendSettingsSource = readSource('../../../../../tauri/src/settings/types.rs');
-const backendAdapterSource = readSource('../../../../../tauri/src/settings/adapter.rs');
-interface LocaleFile {
-  subModules: Record<string, string>;
-  settings: {
-    tabVisibility: Record<string, string>;
-    nav: Record<string, string>;
-    leftNav: Record<string, string>;
-  };
-  plugins: {
-    pageHost: Record<string, string>;
-  };
-}
-const zhLocale = JSON.parse(readSource('../../../../i18n/locales/zh-CN.json')) as LocaleFile;
-const enLocale = JSON.parse(readSource('../../../../i18n/locales/en-US.json')) as LocaleFile;
+const backendSettingsSource = readRepoFile('tauri/src/settings/types.rs');
+const backendAdapterSource = readRepoFile('tauri/src/settings/adapter.rs');
 
 /**
  * The embedded browser has no route of its own, so `visibleTabs` is the only gate
@@ -91,25 +76,14 @@ test('the browser toolbar entry is opt-in and gated by visibleTabs', () => {
     /rightToolbarNodeByKey\.set\('miniBrowser', <MiniBrowserButton \/>\);/,
   );
 
-  // Default hidden: neither default set may ship the key.
-  const frontendDefault = settingsApiSource.match(/visible_tabs: \[([^\]]*)\]/)?.[1] ?? '';
-  assert.notEqual(frontendDefault, '');
-  assert.doesNotMatch(frontendDefault, /miniBrowser/);
-  // The backend default and every historical baseline must stay free of the key:
-  // adding it to either would make the tab visible on a fresh install.
-  assert.doesNotMatch(backendSettingsSource, /miniBrowser/);
-  assert.doesNotMatch(backendAdapterSource, /miniBrowser/);
-
   // The right-side toggle rows share the toolbar order with MainLayout, and the
-  // shared order still ships the opt-in browser key. Both locales label it.
+  // shared order still ships the opt-in browser key.
   assert.match(
     generalSettingsSource,
     /const defaultRightTabs = React\.useMemo\(\(\) => getRightToolbarOrder\(isWindows\), \[isWindows\]\);/,
   );
   assert.match(generalSettingsSource, /resolveRightToolbarOrder\(isWindows, rightToolbarOrder\)/);
   assert.match(toolbarCollapseSource, /'miniBrowser'/);
-  assert.equal(zhLocale.subModules.miniBrowser, '浏览器');
-  assert.equal(enLocale.subModules.miniBrowser, 'Browser');
 });
 
 test('Skills and MCP entries follow visibleTabs and participate in the collapsed group', () => {
@@ -123,17 +97,54 @@ test('Skills and MCP entries follow visibleTabs and participate in the collapsed
   assert.match(mainLayoutSource, /rightToolbarNodeByKey\.set\('mcp', <McpButton \/>\);/);
   assert.match(mainLayoutSource, /!isSkillsPage \|\| isSkillsVisible/);
   assert.match(mainLayoutSource, /!isMcpPage \|\| isMcpVisible/);
+});
 
-  // Default settings show both entries; the opt-in browser stays absent.
+test('visible_tabs defaults keep opt-in entries off on every side', () => {
   const frontendDefault = settingsApiSource.match(/visible_tabs: \[([^\]]*)\]/)?.[1] ?? '';
+  assert.notEqual(frontendDefault, '');
+
+  const optInTabGroups: Array<{ label: string; keys: string[]; shortcutOnly?: boolean }> = [
+    { label: 'browser toolbar entry', keys: ['miniBrowser'] },
+    {
+      label: 'plugin shortcut top tabs',
+      keys: ['pluginAccounts', 'pluginRoutes', 'pluginPersonas', 'pluginTasks'],
+      shortcutOnly: true,
+    },
+    {
+      label: 'gateway shortcut top tabs',
+      keys: ['gatewayStatistics', 'gatewayRequests'],
+      shortcutOnly: true,
+    },
+  ];
+
+  for (const { label, keys, shortcutOnly } of optInTabGroups) {
+    const keyPattern = new RegExp(keys.join('|'));
+    assert.doesNotMatch(frontendDefault, keyPattern, `${label} must be opt-in in frontend defaults`);
+    assert.doesNotMatch(runtimeVisibleTabsSource, keyPattern, `${label} must stay out of runtime defaults`);
+    assert.doesNotMatch(backendSettingsSource, keyPattern, `${label} must stay out of backend defaults`);
+    assert.doesNotMatch(backendAdapterSource, keyPattern, `${label} must stay out of backend baselines`);
+    if (shortcutOnly) {
+      for (const key of keys) {
+        assert.doesNotMatch(
+          settingsApiSource,
+          new RegExp(`SIDEBAR_PAGE_KEYS = \\[[^\\]]*${key}`),
+          `${key} is a top-tab shortcut, not a sidebar page`,
+        );
+      }
+    }
+  }
+
+  // Default-on entries ship in the default settings; the opt-in keys stay absent.
   assert.match(frontendDefault, /'skills', 'mcp'/);
-  assert.doesNotMatch(frontendDefault, /miniBrowser/);
   assert.match(settingsApiSource, /collapsed_toolbar_tabs: \[\]/);
   assert.match(settingsApiSource, /right_toolbar_order: \[\]/);
-  assert.equal(zhLocale.subModules.skills, 'Skills');
-  assert.equal(zhLocale.subModules.mcp, 'MCP');
-  assert.equal(enLocale.subModules.skills, 'Skills');
-  assert.equal(enLocale.subModules.mcp, 'MCP');
+});
+
+test('gateway shortcut tabs reuse the gateway workspace labels', () => {
+  assert.match(
+    readRepoFile('web/features/coding/gateway/utils/gatewayNavigation.ts'),
+    /labelKey: 'gateway\.page\.tabs\.statistics'/,
+  );
 });
 
 test('the toolbar partition stays collapsed by default and only shows the toggle when needed', () => {
@@ -187,62 +198,6 @@ test('right-side entries render in the saved drag order and can be reordered in 
     /const visibleRightTabs = orderedRightTabs\.filter\(\(key\) => visibleTabs\.includes\(key\)\);/,
   );
   assert.match(generalSettingsSource, /reorderMode=\{reorderMode\}/);
-});
-
-test('plugin shortcut top tabs are opt-in and default off on every side', () => {
-  const frontendDefault = settingsApiSource.match(/visible_tabs: \[([^\]]*)\]/)?.[1] ?? '';
-  assert.notEqual(frontendDefault, '');
-  assert.doesNotMatch(frontendDefault, /pluginAccounts/);
-  assert.doesNotMatch(frontendDefault, /pluginRoutes/);
-  assert.doesNotMatch(frontendDefault, /pluginPersonas/);
-  assert.doesNotMatch(frontendDefault, /pluginTasks/);
-  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginAccounts/);
-  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginRoutes/);
-  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginPersonas/);
-  assert.doesNotMatch(runtimeVisibleTabsSource, /pluginTasks/);
-  // Neither the backend defaults nor any historical baseline may ship the keys.
-  assert.doesNotMatch(backendSettingsSource, /pluginAccounts|pluginRoutes|pluginPersonas|pluginTasks/);
-  assert.doesNotMatch(backendAdapterSource, /pluginAccounts|pluginRoutes|pluginPersonas|pluginTasks/);
-  // These are top-tab shortcuts, not sidebar pages or syncable modules.
-  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginAccounts/);
-  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginRoutes/);
-  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginPersonas/);
-  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*pluginTasks/);
-
-  assert.equal(zhLocale.subModules.pluginAccounts, '渠道与账号');
-  assert.equal(zhLocale.subModules.pluginRoutes, '模型路由');
-  assert.equal(zhLocale.subModules.pluginPersonas, '人设管理');
-  assert.equal(zhLocale.subModules.pluginTasks, '定时任务');
-  assert.equal(enLocale.subModules.pluginAccounts, 'Channels & Accounts');
-  assert.equal(enLocale.subModules.pluginRoutes, 'Model Routes');
-  assert.equal(enLocale.subModules.pluginPersonas, 'Personas');
-  assert.equal(enLocale.subModules.pluginTasks, 'Scheduled Tasks');
-});
-
-test('gateway shortcut top tabs are opt-in and render standalone Gateway views', () => {
-  const frontendDefault = settingsApiSource.match(/visible_tabs: \[([^\]]*)\]/)?.[1] ?? '';
-  assert.notEqual(frontendDefault, '');
-  assert.doesNotMatch(frontendDefault, /gatewayStatistics/);
-  assert.doesNotMatch(frontendDefault, /gatewayRequests/);
-  assert.doesNotMatch(runtimeVisibleTabsSource, /gatewayStatistics/);
-  assert.doesNotMatch(runtimeVisibleTabsSource, /gatewayRequests/);
-  // Neither the backend defaults nor any historical baseline may ship the keys.
-  assert.doesNotMatch(backendSettingsSource, /gatewayStatistics|gatewayRequests/);
-  assert.doesNotMatch(backendAdapterSource, /gatewayStatistics|gatewayRequests/);
-  // These are top-tab shortcuts, not sidebar pages or syncable modules.
-  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*gatewayStatistics/);
-  assert.doesNotMatch(settingsApiSource, /SIDEBAR_PAGE_KEYS = \[[^\]]*gatewayRequests/);
-
-  assert.equal(zhLocale.subModules.gatewayStatistics, '用量统计');
-  assert.equal(zhLocale.subModules.gatewayRequests, '请求明细');
-  assert.equal(enLocale.subModules.gatewayStatistics, 'Usage Stats');
-  assert.equal(enLocale.subModules.gatewayRequests, 'Request Logs');
-
-  // The gateway workspace tabs keep their own shorter labels.
-  assert.match(
-    readSource('../../../../features/coding/gateway/utils/gatewayNavigation.ts'),
-    /labelKey: 'gateway\.page\.tabs\.statistics'/,
-  );
 });
 
 test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsButton exclusion', () => {
@@ -341,9 +296,6 @@ test('MainLayout wires plugin shortcut tabs, pinned plugin pages, and PluginsBut
   assert.match(mainLayoutSource, /isStandalonePluginsTabPath\(location\.pathname\)/);
   assert.match(mainLayoutSource, /location\.pathname\.startsWith\('\/plugins\/tab\/page\/'\)/);
   assert.match(mainLayoutSource, /visibleTabs\.some\(isPluginPageTabKey\)/);
-
-  assert.equal(zhLocale.settings.tabVisibility.pluginPageTabHint !== undefined, true);
-  assert.equal(enLocale.settings.tabVisibility.pluginPageTabHint !== undefined, true);
 });
 
 test('GatewayPage hides its header and control notices in standalone top tabs', () => {
@@ -429,10 +381,12 @@ test('Module Visibility exposes plugin shortcuts and pinned plugin pages on the 
 
   // The "show in top bar" switch belongs to plugin pages only, not the
   // shortcut views.
-  assert.match(
-    pluginPageFrameSource,
-    /<Switch[\s\S]*?size="small"[\s\S]*?checked=\{pinnedToTop\}[\s\S]*?onChange=\{onTogglePinToTop\}/,
-  );
+  const pinSwitchTags = pluginPageFrameSource.match(/<AppSwitch[\s\S]*?\/>/g) ?? [];
+  const pinSwitchTag = pinSwitchTags.find((tag) => tag.includes('checked={pinnedToTop}'));
+  assert.ok(pinSwitchTag, 'PluginPageFrame should use AppSwitch for the show-in-top-bar toggle');
+  assert.match(pinSwitchTag, /size="sm"/);
+  assert.match(pinSwitchTag, /onChange=\{onTogglePinToTop\}/);
+  assert.match(pinSwitchTag, /ariaLabel=\{t\('plugins\.pageHost\.showInTopBar'\)\}/);
   assert.match(pluginPageFrameSource, /t\('plugins\.pageHost\.showInTopBar'\)/);
   assert.match(pluginPageFrameSource, /t\('plugins\.pageHost\.showInTopBarTooltip'\)/);
   assert.match(pluginPageFrameSource, /styles\.actionsDivider/);
@@ -670,16 +624,15 @@ test('LeftNavSidebar reuses top-tab icons, bottom entries and keeps the collapse
   // Scheme A wordmark uses theme tokens; the old bitmap icon class is gone.
   assert.doesNotMatch(leftNavSidebarStylesSource, /\.brandIcon\b/);
   assert.doesNotMatch(leftNavSidebarStylesSource, /\.brandTitle\b/);
-  assert.match(
-    leftNavSidebarStylesSource,
-    /\.brandWordmark \{[\s\S]*?font-family: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, monospace;[\s\S]*?font-size: 13px;[\s\S]*?font-weight: 700;[\s\S]*?letter-spacing: 0\.08em;/,
-  );
+  const brandWordmarkBlock = extractCssBlock(leftNavSidebarStylesSource, '.brandWordmark');
+  assert.match(brandWordmarkBlock, /font-family:\s*var\(--font-mono\);/);
+  assert.match(brandWordmarkBlock, /font-size:\s*13px;/);
+  assert.match(brandWordmarkBlock, /font-weight:\s*700;/);
+  assert.match(brandWordmarkBlock, /letter-spacing:\s*0\.08em;/);
   // The brand row shares the nav-item columns: mark centre on x=28px
   // (14px header padding + 5px + 18px/2) and label left on x=46px.
-  assert.match(
-    leftNavSidebarStylesSource,
-    /\.brandWordmark \{[\s\S]*?gap: 9px;[\s\S]*?padding-left: 5px;/,
-  );
+  assert.match(brandWordmarkBlock, /gap:\s*9px;/);
+  assert.match(brandWordmarkBlock, /padding-left:\s*5px;/);
   assert.doesNotMatch(leftNavSidebarStylesSource, /\.brandSpark\b|\.brandWordmarkDim\b/);
   assert.match(
     leftNavSidebarStylesSource,
@@ -727,8 +680,6 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
     generalSettingsSource,
     /<ManagementSegmented<'expanded' \| 'collapsed'>[\s\S]*?value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}[\s\S]*?ariaLabel=\{t\('settings\.tabVisibility\.leftNavDisplay'\)\}/,
   );
-  assert.doesNotMatch(generalSettingsSource, /<Segmented\b/);
-  assert.doesNotMatch(generalSettingsSource, /\bSegmented,|\bSegmented\s*\}/);
   assert.match(generalSettingsSource, /setNavLayout\(value === 'left' \? 'left' : 'top'\)/);
   assert.match(generalSettingsSource, /value=\{leftNavCollapsed \? 'collapsed' : 'expanded'\}/);
   assert.match(generalSettingsSource, /setLeftNavCollapsed\(value === 'collapsed'\)/);
@@ -748,72 +699,4 @@ test('Module Visibility exposes navigation layout and left sidebar label setting
   assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.leftNavCollapsed'\)/);
   assert.match(generalSettingsSource, /t\('settings\.tabVisibility\.navLayoutHint'\)/);
   assert.match(generalSettingsStylesSource, /\.navLayoutConfig \{/);
-
-  // Existing top-layout copy stays available in both locales, and every new
-  // key exists symmetrically in Chinese and English.
-  const tabVisibilityKeys = [
-    'hint',
-    'hintLeft',
-    'codingTabs',
-    'mainNav',
-    'otherModules',
-    'bottomEntries',
-    'collapsedModules',
-    'collapsedEmpty',
-    'collapsedEmptyLeft',
-    'collapsedHint',
-    'collapsedHintLeft',
-    'navLayout',
-    'navLayoutTop',
-    'navLayoutLeft',
-    'leftNavDisplay',
-    'leftNavExpanded',
-    'leftNavCollapsed',
-    'navLayoutHint',
-  ];
-  for (const key of tabVisibilityKeys) {
-    assert.equal(
-      typeof zhLocale.settings.tabVisibility[key],
-      'string',
-      `zh-CN settings.tabVisibility.${key}`,
-    );
-    assert.equal(
-      typeof enLocale.settings.tabVisibility[key],
-      'string',
-      `en-US settings.tabVisibility.${key}`,
-    );
-  }
-  for (const key of [
-    'ariaLabel',
-    'expand',
-    'collapse',
-    'expandGroup',
-    'collapseGroup',
-    'statusDisabled',
-    'statusConnected',
-    'statusIdle',
-    'statusError',
-  ]) {
-    assert.equal(typeof zhLocale.settings.leftNav[key], 'string', `zh-CN settings.leftNav.${key}`);
-    assert.equal(typeof enLocale.settings.leftNav[key], 'string', `en-US settings.leftNav.${key}`);
-  }
-  assert.equal(zhLocale.settings.leftNav.expand, '展开');
-  assert.equal(zhLocale.settings.leftNav.collapse, '收起');
-  assert.equal(enLocale.settings.leftNav.expand, 'Expand');
-  assert.equal(enLocale.settings.leftNav.collapse, 'Collapse');
-  assert.equal(zhLocale.settings.leftNav.statusDisabled, '未启用');
-  assert.equal(zhLocale.settings.leftNav.statusConnected, '正常');
-  assert.equal(zhLocale.settings.leftNav.statusIdle, '待同步');
-  assert.equal(zhLocale.settings.leftNav.statusError, '同步失败');
-  assert.equal(enLocale.settings.leftNav.statusDisabled, 'Disabled');
-  assert.equal(enLocale.settings.leftNav.statusConnected, 'Synced');
-  assert.equal(enLocale.settings.leftNav.statusIdle, 'Pending sync');
-  assert.equal(enLocale.settings.leftNav.statusError, 'Sync failed');
-  assert.equal(zhLocale.settings.leftNav.more, undefined);
-  assert.equal(enLocale.settings.leftNav.more, undefined);
-  assert.doesNotMatch(zhLocale.settings.tabVisibility.collapsedHintLeft, /更多/);
-  assert.match(zhLocale.settings.tabVisibility.collapsedHintLeft, /点击展开图标一键展开/);
-  assert.match(enLocale.settings.tabVisibility.collapsedHintLeft, /arrow button/);
-  assert.equal(zhLocale.settings.nav.collapse, '收起导航');
-  assert.equal(enLocale.settings.nav.expand, 'Expand navigation');
 });

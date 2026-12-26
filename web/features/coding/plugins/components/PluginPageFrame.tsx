@@ -1,5 +1,5 @@
 import React from 'react';
-import { Spin, Switch, Tooltip } from 'antd';
+import { Spin, Tooltip } from 'antd';
 import { RefreshCw, Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -13,6 +13,7 @@ import {
   type RegisteredPluginPage,
 } from '@/services';
 import { copyTextToClipboard } from '@/services/clipboardApi';
+import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   isPluginBridgeRecord,
   readPluginBridgeImagePayload,
@@ -925,11 +926,11 @@ const PluginPageFrame: React.FC<PluginPageFrameProps> = ({
           <div className={styles.actions}>
             <Tooltip title={t('plugins.pageHost.showInTopBarTooltip')}>
               <label className={styles.pinToggle}>
-                <Switch
-                  size="small"
+                <AppSwitch
+                  size="sm"
                   checked={pinnedToTop}
                   onChange={onTogglePinToTop}
-                  aria-label={t('plugins.pageHost.showInTopBar')}
+                  ariaLabel={t('plugins.pageHost.showInTopBar')}
                 />
                 <span className={styles.pinToggleLabel}>
                   {t('plugins.pageHost.showInTopBar')}

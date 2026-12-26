@@ -15,8 +15,7 @@ use crate::host::Manager;
 
 use super::approval::RiskLevel;
 use super::error::{ApiError, ApiResult};
-use super::redact::redact_value;
-use super::routes::approve_write;
+use super::routes::{approve_write, redacted};
 use super::ServerContext;
 use crate::plugins::personas::{self, PersonaImportInput, PersonaPreviewInput, PersonaRecord};
 use crate::plugins::PluginManagerState;
@@ -420,11 +419,6 @@ fn parse_settings_body(body: &Value) -> ApiResult<Value> {
 
 fn manager_state(context: &ServerContext) -> crate::host::State<'_, PluginManagerState> {
     context.app.state::<PluginManagerState>()
-}
-
-fn redacted(mut value: Value) -> Value {
-    redact_value(&mut value);
-    value
 }
 
 /// Persona text is authored by the desktop user and must round-trip exactly.

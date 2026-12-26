@@ -673,19 +673,6 @@ fn parse_gemini_sse_block(block: &[u8]) -> Option<Value> {
     serde_json::from_str::<Value>(&data).ok()
 }
 
-#[allow(dead_code)]
-fn inspect_gemini_sse_block(
-    block: &[u8],
-    store: &GeminiShadowStore,
-    key: &GeminiShadowSessionKey,
-) {
-    let mut accumulator = GeminiShadowStreamAccumulator::default();
-    accumulator.push_block(block);
-    if let Some(response) = accumulator.into_response() {
-        store.record_response(key.clone(), &response);
-    }
-}
-
 fn gemini_shadow_turn_from_content(content: &Value) -> Option<GeminiShadowTurn> {
     let parts = content.get("parts").and_then(Value::as_array)?;
     let has_part_signature = parts.iter().any(|part| part_signature(part).is_some());

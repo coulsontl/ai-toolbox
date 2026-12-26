@@ -339,8 +339,8 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
 
   // Monaco theme based on app theme
   const monacoTheme = resolvedTheme === 'dark' ? 'vs-dark' : 'vs';
-  const borderColor = resolvedTheme === 'dark' ? 'var(--color-border-secondary)' : '#d9d9d9';
-  const placeholderColor = resolvedTheme === 'dark' ? 'rgba(255, 255, 255, 0.45)' : '#999';
+  const borderColor = 'var(--color-border-secondary)';
+  const placeholderColor = 'var(--color-text-tertiary)';
 
   return (
     <div style={{ position: 'relative', height: actualHeight }}>

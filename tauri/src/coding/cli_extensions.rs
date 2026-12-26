@@ -255,7 +255,7 @@ fn apply_cli_extension_npm_compat_env(command: &mut Command) {
 }
 
 /// 用户级 bin 目录前缀（WSL 下 GUI 进程不继承登录 shell 的 PATH）。
-fn wsl_path_prefix(linux_user_root: Option<&str>) -> String {
+pub(crate) fn wsl_path_prefix(linux_user_root: Option<&str>) -> String {
     let Some(linux_user_root) = linux_user_root.filter(|root| !root.trim().is_empty()) else {
         return String::new();
     };
@@ -534,7 +534,7 @@ fn extract_refused_package(message: &str) -> Option<String> {
 }
 
 /// 把解析出的 CLI 路径附到错误上，让多份安装的 PATH 问题可诊断。
-fn annotate_cli_command_error(
+pub(crate) fn annotate_cli_command_error(
     spec: &CliExtensionSpec,
     message: String,
     local_program_label: Option<&str>,
@@ -729,7 +729,7 @@ fn is_cli_package_source(source: &str) -> bool {
         .any(|prefix| lower_source.starts_with(prefix))
 }
 
-fn is_protected_local_extension_source(spec: &CliExtensionSpec, source: &str) -> bool {
+pub(crate) fn is_protected_local_extension_source(spec: &CliExtensionSpec, source: &str) -> bool {
     let source = source.trim();
     spec.protected_prefixes
         .iter()
@@ -1566,7 +1566,7 @@ fn enrich_current_versions(extensions: Vec<CliExtensionSummary>) -> Vec<CliExten
 
 /// 解析 `npm:name` / `npm:@scope/name` 与可选的尾部 `@version` 钉版。
 /// 是 npm 包时返回 `(package_name, pinned_version)`。
-fn parse_npm_package_source(source: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn parse_npm_package_source(source: &str) -> Option<(String, Option<String>)> {
     let trimmed = source.trim();
     let without_prefix = trimmed.strip_prefix("npm:")?;
     if without_prefix.is_empty() {
@@ -1605,7 +1605,7 @@ fn parse_npm_package_source(source: &str) -> Option<(String, Option<String>)> {
     Some((name_part.to_string(), pinned))
 }
 
-fn is_version_newer(latest: &str, current: &str) -> bool {
+pub(crate) fn is_version_newer(latest: &str, current: &str) -> bool {
     let parse = |value: &str| -> Vec<u64> {
         value
             .trim()
@@ -1635,7 +1635,10 @@ fn is_version_newer(latest: &str, current: &str) -> bool {
     false
 }
 
-async fn fetch_npm_latest_version(client: &reqwest::Client, package_name: &str) -> Option<String> {
+pub(crate) async fn fetch_npm_latest_version(
+    client: &reqwest::Client,
+    package_name: &str,
+) -> Option<String> {
     let package_url = format!(
         "{}/{}",
         NPM_REGISTRY_BASE_URL,
@@ -1659,15 +1662,40 @@ async fn fetch_npm_latest_version(client: &reqwest::Client, package_name: &str) 
         .map(str::to_string)
 }
 
+/// Looks up `dist-tags.latest` for every package name on the npm registry.
+/// Returns a lowercase package-name -> latest-version map.
+pub(crate) async fn fetch_latest_npm_versions(
+    db: &SqliteDbState,
+    package_names: Vec<String>,
+) -> HashMap<String, String> {
+    let client = match http_client::client_with_timeout(db, NPM_LATEST_LOOKUP_TIMEOUT_SECS).await {
+        Ok(client) => client,
+        Err(_) => return HashMap::new(),
+    };
+
+    let mut latest_by_package = HashMap::new();
+    for chunk in package_names.chunks(NPM_LATEST_LOOKUP_CONCURRENCY) {
+        let lookups = chunk.iter().map(|package_name| {
+            let client = client.clone();
+            let package_name = package_name.clone();
+            async move {
+                let latest = fetch_npm_latest_version(&client, &package_name).await;
+                (package_name, latest)
+            }
+        });
+        for (package_name, latest) in join_all(lookups).await {
+            if let Some(version) = latest {
+                latest_by_package.insert(package_name.to_ascii_lowercase(), version);
+            }
+        }
+    }
+    latest_by_package
+}
+
 async fn enrich_npm_update_availability(
     db: &SqliteDbState,
     extensions: Vec<CliExtensionSummary>,
 ) -> Vec<CliExtensionSummary> {
-    let client = match http_client::client_with_timeout(db, NPM_LATEST_LOOKUP_TIMEOUT_SECS).await {
-        Ok(client) => client,
-        Err(_) => return extensions,
-    };
-
     let mut package_names = Vec::new();
     let mut seen_names = HashSet::new();
     for extension in &extensions {
@@ -1694,22 +1722,7 @@ async fn enrich_npm_update_availability(
         return extensions;
     }
 
-    let mut latest_by_package = HashMap::new();
-    for chunk in package_names.chunks(NPM_LATEST_LOOKUP_CONCURRENCY) {
-        let lookups = chunk.iter().map(|package_name| {
-            let client = client.clone();
-            let package_name = package_name.clone();
-            async move {
-                let latest = fetch_npm_latest_version(&client, &package_name).await;
-                (package_name, latest)
-            }
-        });
-        for (package_name, latest) in join_all(lookups).await {
-            if let Some(version) = latest {
-                latest_by_package.insert(package_name.to_ascii_lowercase(), version);
-            }
-        }
-    }
+    let latest_by_package = fetch_latest_npm_versions(db, package_names).await;
 
     extensions
         .into_iter()
@@ -1742,23 +1755,33 @@ async fn enrich_npm_update_availability(
         .collect()
 }
 
+/// Appends local extensions whose identity is not already present in the CLI list.
+pub(crate) fn merge_extension_lists<T>(
+    cli_extensions: Vec<T>,
+    local_extensions: Vec<T>,
+    identity: impl Fn(&T) -> String,
+) -> Vec<T> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+
+    for extension in cli_extensions {
+        seen.insert(identity(&extension));
+        merged.push(extension);
+    }
+    for extension in local_extensions {
+        if seen.insert(identity(&extension)) {
+            merged.push(extension);
+        }
+    }
+
+    merged
+}
+
 fn merge_extensions(
     cli_extensions: Vec<CliExtensionSummary>,
     local_extensions: Vec<CliExtensionSummary>,
 ) -> Vec<CliExtensionSummary> {
-    let mut seen = HashSet::new();
-    let mut merged: Vec<CliExtensionSummary> = Vec::new();
-
-    for extension in cli_extensions {
-        seen.insert(extension_identity(&extension));
-        merged.push(extension);
-    }
-    for extension in local_extensions {
-        let identity = extension_identity(&extension);
-        if seen.insert(identity) {
-            merged.push(extension);
-        }
-    }
+    let mut merged = merge_extension_lists(cli_extensions, local_extensions, extension_identity);
 
     // `list` 每个 settings 条目打一行，所以同一个 source 可能出现两次
     // （一个普通条目 + 一个过滤条目）。id 喂给 React key 与逐行补丁，
@@ -1784,17 +1807,40 @@ fn extension_identity(extension: &CliExtensionSummary) -> String {
         .to_string()
 }
 
+fn capitalize_first(message: String) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => message,
+    }
+}
+
 fn delete_local_extension(
     spec: &CliExtensionSpec,
     extensions_path: &Path,
     input: &CliExtensionActionInput,
 ) -> Result<(), String> {
+    delete_local_extension_with_label(spec, extensions_path, input, "")
+}
+
+/// Deletes a local extension file/directory. `product_label` is empty for
+/// Pi / OmO Native and `"OMP "` for Oh My Pi so every error keeps its wording.
+pub(crate) fn delete_local_extension_with_label(
+    spec: &CliExtensionSpec,
+    extensions_path: &Path,
+    input: &CliExtensionActionInput,
+    product_label: &str,
+) -> Result<(), String> {
     let source = input.source.trim();
     if source.is_empty() {
-        return Err("Extension source cannot be empty".to_string());
+        return Err(capitalize_first(format!(
+            "{product_label}extension source cannot be empty"
+        )));
     }
     if is_protected_local_extension_source(spec, source) {
-        return Err("Built-in extension cannot be deleted".to_string());
+        return Err(format!(
+            "Built-in {product_label}extension cannot be deleted"
+        ));
     }
 
     let target_path = input
@@ -1804,34 +1850,34 @@ fn delete_local_extension(
         .unwrap_or_else(|| extensions_path.join(source));
     let canonical_extensions_path = fs::canonicalize(extensions_path).map_err(|error| {
         format!(
-            "Failed to resolve extensions directory {}: {error}",
+            "Failed to resolve {product_label}extensions directory {}: {error}",
             extensions_path.display()
         )
     })?;
     let canonical_target_path = fs::canonicalize(&target_path).map_err(|error| {
         format!(
-            "Failed to resolve extension path {}: {error}",
+            "Failed to resolve {product_label}extension path {}: {error}",
             target_path.display()
         )
     })?;
     if !canonical_target_path.starts_with(&canonical_extensions_path) {
-        return Err(format!(
-            "Extension path is outside extensions directory: {}",
+        return Err(capitalize_first(format!(
+            "{product_label}extension path is outside extensions directory: {}",
             canonical_target_path.display()
-        ));
+        )));
     }
 
     if canonical_target_path.is_dir() {
         fs::remove_dir_all(&canonical_target_path).map_err(|error| {
             format!(
-                "Failed to delete extension directory {}: {error}",
+                "Failed to delete {product_label}extension directory {}: {error}",
                 canonical_target_path.display()
             )
         })
     } else {
         fs::remove_file(&canonical_target_path).map_err(|error| {
             format!(
-                "Failed to delete extension file {}: {error}",
+                "Failed to delete {product_label}extension file {}: {error}",
                 canonical_target_path.display()
             )
         })
