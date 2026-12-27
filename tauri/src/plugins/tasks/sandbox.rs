@@ -34,11 +34,11 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use url::Url;
 
+use crate::http_client::ProxyMode;
 use crate::plugins::paths::PluginPaths;
 
 use super::captcha::{self, CaptchaCancel};
 use super::notify;
-use super::store;
 use super::types::{TaskCaptchaSettingsRecord, TaskExecutionOutcome, TaskNotifySettingsRecord};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -85,6 +85,10 @@ pub struct SandboxCaptchaContext {
     pub settings: Option<TaskCaptchaSettingsRecord>,
     /// Egress proxy handed to the cloud solver; `None` solves directly.
     pub proxy_url: Option<String>,
+    /// Local proxy-gateway listener addresses rejected as self-loop targets.
+    pub gateway_addrs: Vec<std::net::SocketAddr>,
+    /// Hard deadline for the whole task run, shared across solver attempts.
+    pub task_deadline: Option<std::time::Instant>,
 }
 
 /// One sandbox execution request.
@@ -106,6 +110,7 @@ pub struct SandboxInput {
     pub declares_captcha: bool,
     pub manager: Option<crate::plugins::PluginManagerState>,
     pub notify_allowed: bool,
+    pub proxy_mode: ProxyMode,
     pub proxy_url: String,
     pub timeout_secs: u32,
     pub preview_mode: bool,
@@ -132,6 +137,7 @@ impl Default for SandboxInput {
             declares_captcha: false,
             manager: None,
             notify_allowed: true,
+            proxy_mode: ProxyMode::Direct,
             proxy_url: String::new(),
             timeout_secs: 60,
             preview_mode: false,
@@ -191,6 +197,7 @@ struct SandboxHost {
     declares_captcha: bool,
     manager: Option<crate::plugins::PluginManagerState>,
     notify_allowed: bool,
+    proxy_mode: ProxyMode,
     proxy_url: String,
     timeout: Duration,
     preview_mode: bool,
@@ -428,7 +435,9 @@ impl SandboxHost {
             .paths
             .as_ref()
             .ok_or_else(|| "CF auto-solve settings are not available in this context".to_string())?;
-        let api_key = store::decrypt_captcha_api_key(paths, &settings.api_key_enc)?;
+        let client = self.captcha.client.as_ref().ok_or_else(|| {
+            "CF auto-solve network client is not available".to_string()
+        })?;
 
         let kind = payload
             .get("kind")
@@ -477,21 +486,18 @@ impl SandboxHost {
                     flag: self.abort.clone(),
                     notify: self.abort_notify.clone(),
                 };
-                let solution = captcha::solve_turnstile(
-                    self.captcha
-                        .client
-                        .as_ref()
-                        .ok_or_else(|| {
-                            "CF auto-solve network client is not available".to_string()
-                        })?,
+                let solution = captcha::solve_turnstile_with_services(
+                    client,
+                    &self.captcha.gateway_addrs,
+                    paths,
                     settings,
-                    &api_key,
                     self.captcha.proxy_url.as_deref(),
                     raw_url,
                     sitekey,
                     action.as_deref(),
                     cdata.as_deref(),
                     Some(cancel),
+                    self.captcha.task_deadline,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -519,18 +525,15 @@ impl SandboxHost {
                     flag: self.abort.clone(),
                     notify: self.abort_notify.clone(),
                 };
-                let solution = captcha::solve_cf_clearance(
-                    self.captcha
-                        .client
-                        .as_ref()
-                        .ok_or_else(|| {
-                            "CF auto-solve network client is not available".to_string()
-                        })?,
+                let solution = captcha::solve_cf_clearance_with_services(
+                    client,
+                    &self.captcha.gateway_addrs,
+                    paths,
                     settings,
-                    &api_key,
                     self.captcha.proxy_url.as_deref(),
                     raw_url,
                     Some(cancel),
+                    self.captcha.task_deadline,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -562,12 +565,7 @@ impl SandboxHost {
         }
         let host = url
             .host_str()
-            .map(|host| {
-                host.trim()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_ascii_lowercase()
-            })
+            .map(normalize_host)
             .filter(|host| !host.is_empty())
             .ok_or_else(|| "The URL is missing a host".to_string())?;
         if is_blocked_host(&host) {
@@ -634,15 +632,46 @@ impl SandboxHost {
             .no_brotli()
             .no_zstd()
             .no_deflate();
-        let proxy = self.proxy_url.trim();
-        if !proxy.is_empty() {
-            let proxy = reqwest::Proxy::all(proxy)
-                .map_err(|error| format!("Invalid app proxy URL: {error}"))?;
-            builder = builder.proxy(proxy);
+        match self.proxy_mode {
+            ProxyMode::Direct => {
+                // Explicit direct mode ignores process/container proxy variables
+                // and any leftover proxy URL.
+                builder = builder.no_proxy();
+            }
+            ProxyMode::Custom => {
+                let proxy_url = normalize_sandbox_proxy_url(&self.proxy_url);
+                if proxy_url.is_empty() {
+                    return Err("Custom proxy mode requires a proxy URL".to_string());
+                }
+                let proxy = reqwest::Proxy::all(&proxy_url).map_err(|error| {
+                    format!("Invalid task proxy URL: {}", error.without_url())
+                })?;
+                builder = builder.proxy(proxy);
+            }
+            ProxyMode::System => {
+                // Never consume `settings.proxy_url` here: leave reqwest's
+                // default system/env proxy detection untouched.
+            }
         }
-        builder
-            .build()
-            .map_err(|error| format!("Failed to build the network client: {error}"))
+        builder.build().map_err(|error| {
+            format!(
+                "Failed to build the network client: {}",
+                error.without_url()
+            )
+        })
+    }
+
+    /// Whether requests are explicitly forwarded through a task/profile proxy.
+    ///
+    /// Only [`ProxyMode::Custom`] with a non-empty URL qualifies: reqwest is
+    /// then forced through `Proxy::all`, so the proxy resolves public hostnames
+    /// remotely and the local DNS pre-check can be skipped. `System` mode stays
+    /// conservative and still runs the local DNS pre-check because system proxy
+    /// rules (`NO_PROXY` / `ProxyOverride`, per-scheme fallbacks) may bypass the
+    /// proxy and connect directly. `validate_url` still rejects literal
+    /// private/loopback targets and non-allow-listed hosts on every hop.
+    fn uses_explicit_proxy(&self) -> bool {
+        self.proxy_mode == ProxyMode::Custom && !self.proxy_url.trim().is_empty()
     }
 
     async fn http_request(&self, payload: Value) -> Result<Value, String> {
@@ -660,7 +689,9 @@ impl SandboxHost {
             if self.is_aborted() {
                 return Err("The task was stopped".to_string());
             }
-            self.verify_public_dns(&url).await?;
+            if !self.uses_explicit_proxy() {
+                self.verify_public_dns(&url).await?;
+            }
 
             let mut builder = client
                 .request(method.clone(), url.clone())
@@ -752,6 +783,32 @@ impl SandboxHost {
     }
 }
 
+/// Normalize one sandbox proxy URL.
+///
+/// A bare `host:port` gets an `http://` scheme (legacy configs), and
+/// `socks5://` is upgraded to `socks5h://` (case-insensitive) so the proxy
+/// resolves target hostnames remotely instead of the host doing local DNS.
+fn normalize_sandbox_proxy_url(raw: &str) -> String {
+    const SOCKS5_PREFIX: &str = "socks5://";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if with_scheme.len() >= SOCKS5_PREFIX.len()
+        && with_scheme.as_bytes()[..SOCKS5_PREFIX.len()]
+            .eq_ignore_ascii_case(SOCKS5_PREFIX.as_bytes())
+    {
+        format!("socks5h://{}", &with_scheme[SOCKS5_PREFIX.len()..])
+    } else {
+        with_scheme
+    }
+}
+
 fn describe_network_error(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "the request timed out"
@@ -822,10 +879,13 @@ fn request_body(payload: &Value) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// Normalize a host/allow-list entry: trim whitespace and IPv6 brackets, drop
+/// any trailing FQDN dot (`localhost.` -> `localhost`) and lower-case.
 fn normalize_host(host: &str) -> String {
     host.trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase()
 }
 
@@ -1220,6 +1280,7 @@ pub async fn execute_sandbox(input: SandboxInput) -> TaskExecutionOutcome {
         declares_captcha: input.declares_captcha,
         manager: input.manager.clone(),
         notify_allowed: input.notify_allowed,
+        proxy_mode: input.proxy_mode,
         proxy_url: input.proxy_url.clone(),
         timeout,
         preview_mode: input.preview_mode,
@@ -2080,25 +2141,39 @@ try {
         assert!(message.contains("disabled"), "{message}");
 
         let temp = tempfile::tempdir().unwrap();
-        let mut missing_key = fast_timeout(input(script));
-        missing_key.declares_captcha = true;
-        missing_key.captcha.paths = Some(PluginPaths::new(temp.path()));
-        missing_key.captcha.settings = Some(TaskCaptchaSettingsRecord {
+        let mut missing_service = fast_timeout(input(script));
+        missing_service.declares_captcha = true;
+        missing_service.captcha.client = Some(reqwest::Client::new());
+        missing_service.captcha.paths = Some(PluginPaths::new(temp.path()));
+        missing_service.captcha.settings = Some(TaskCaptchaSettingsRecord {
             enabled: true,
-            api_key_enc: String::new(),
             ..TaskCaptchaSettingsRecord::default()
         });
-        let outcome = execute_sandbox(missing_key).await;
+        let outcome = execute_sandbox(missing_service).await;
         assert!(outcome.success, "{:?}", outcome.error);
         let message = outcome.message.unwrap();
-        assert!(message.contains("not configured"), "{message}");
+        assert!(
+            message.contains("No enabled CF auto-solve service"),
+            "{message}"
+        );
 
         let mut corrupt_key = fast_timeout(input(script));
         corrupt_key.declares_captcha = true;
+        corrupt_key.captcha.client = Some(reqwest::Client::new());
         corrupt_key.captcha.paths = Some(PluginPaths::new(temp.path()));
+        let mut service = crate::plugins::tasks::types::TaskCaptchaServiceRecord {
+            id: "svc-1".to_string(),
+            name: "Broken Key".to_string(),
+            enabled: true,
+            base_url: "https://solver.example.com".to_string(),
+            api_key_enc: "enc:v1:not-base64!".to_string(),
+            ..Default::default()
+        };
+        service.cf_clearance.enabled = true;
+        service.cf_clearance.submit = captcha::custom_service_template().cf_clearance.submit;
         corrupt_key.captcha.settings = Some(TaskCaptchaSettingsRecord {
             enabled: true,
-            api_key_enc: "enc:v1:not-base64!".to_string(),
+            services: vec![service],
             ..TaskCaptchaSettingsRecord::default()
         });
         let outcome = execute_sandbox(corrupt_key).await;
@@ -2141,5 +2216,252 @@ try {
         assert!(normalized.contains("async function onSchedule(ctx)"));
         assert!(normalized.contains("const helper = 2"));
         assert!(!normalized.contains("export "));
+    }
+
+    /// Minimal loopback HTTP proxy that answers every request with `200 ok`
+    /// without forwarding, recording each request line.
+    async fn spawn_mock_http_proxy() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => {
+                                buffer.extend_from_slice(&chunk[..read]);
+                                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buffer);
+                    let first_line = head.lines().next().unwrap_or_default().to_string();
+                    if let Ok(mut entries) = recorded.lock() {
+                        entries.push(first_line);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, requests)
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_skips_local_dns_and_reaches_a_public_host() {
+        let (proxy_addr, requests) = spawn_mock_http_proxy().await;
+        let mut task = fast_timeout(input(
+            r#"
+const response = await ctx.http.get('http://nonexistent-proxy-test.example.invalid/ping');
+return { message: response.status + ':' + response.body };
+"#,
+        ));
+        task.domains = vec!["*".to_string()];
+        task.proxy_mode = ProxyMode::Custom;
+        task.proxy_url = format!("http://{proxy_addr}");
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(outcome.message.as_deref(), Some("200:ok"));
+        let recorded = requests.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|line| {
+                line.contains("nonexistent-proxy-test.example.invalid/ping")
+            }),
+            "{recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_still_blocks_literal_private_and_local_targets() {
+        for target in [
+            "http://192.168.1.10:8080/",
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://localhost./",
+            "http://foo.localhost./",
+            "http://printer.local./",
+        ] {
+            let script = format!(
+                r#"
+try {{
+  await ctx.http.get('{target}');
+  return {{ message: 'allowed' }};
+}} catch (error) {{
+  return {{ message: String(error.message) }};
+}}
+"#
+            );
+            let mut task = fast_timeout(input(&script));
+            task.domains = vec!["*".to_string()];
+            task.proxy_mode = ProxyMode::Custom;
+            task.proxy_url = "http://127.0.0.1:9".to_string();
+
+            let outcome = execute_sandbox(task).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            let message = outcome.message.unwrap();
+            assert!(
+                message.contains("loopback or private"),
+                "{target}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_mode_ignores_the_proxy_and_runs_the_local_dns_precheck() {
+        let (proxy_addr, requests) = spawn_mock_http_proxy().await;
+        let mut task = fast_timeout(input(
+            r#"
+try {
+  await ctx.http.get('http://nonexistent-proxy-test.example.invalid/ping');
+  return { message: 'allowed' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#,
+        ));
+        task.domains = vec!["*".to_string()];
+        task.proxy_mode = ProxyMode::Direct;
+        task.proxy_url = format!("http://{proxy_addr}");
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.unwrap();
+        assert!(message.contains("Could not resolve"), "{message}");
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn system_mode_ignores_a_stale_proxy_url_and_still_runs_the_local_dns_precheck() {
+        let (proxy_addr, requests) = spawn_mock_http_proxy().await;
+        let mut task = fast_timeout(input(
+            r#"
+try {
+  await ctx.http.get('http://nonexistent-proxy-test.example.invalid/ping');
+  return { message: 'allowed' };
+} catch (error) {
+  return { message: String(error.message) };
+}
+"#,
+        ));
+        task.domains = vec!["*".to_string()];
+        task.proxy_mode = ProxyMode::System;
+        task.proxy_url = format!("http://{proxy_addr}");
+
+        let outcome = execute_sandbox(task).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let message = outcome.message.unwrap();
+        assert!(message.contains("Could not resolve"), "{message}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "system mode must not consume the stale custom proxy URL"
+        );
+    }
+
+    #[test]
+    fn uses_explicit_proxy_only_for_custom_mode_with_a_url() {
+        let make_host = |proxy_mode: ProxyMode, proxy_url: &str| SandboxHost {
+            task_id: "task-1".to_string(),
+            task_name: "Demo".to_string(),
+            plugin_id: String::new(),
+            domains: Vec::new(),
+            declares_notify: false,
+            declares_channels_quota_write: false,
+            declares_captcha: false,
+            manager: None,
+            notify_allowed: false,
+            proxy_mode,
+            proxy_url: proxy_url.to_string(),
+            timeout: Duration::from_secs(10),
+            preview_mode: false,
+            abort: Arc::new(AtomicBool::new(false)),
+            abort_notify: Arc::new(Notify::new()),
+            notify: SandboxNotifyContext::default(),
+            captcha: SandboxCaptchaContext::default(),
+            logs: Arc::new(Mutex::new(OutputBuffer::new())),
+            storage: Arc::new(Mutex::new(StorageState::default())),
+        };
+        assert!(make_host(ProxyMode::Custom, "http://127.0.0.1:7890").uses_explicit_proxy());
+        assert!(!make_host(ProxyMode::Custom, "   ").uses_explicit_proxy());
+        assert!(!make_host(ProxyMode::System, "http://127.0.0.1:7890").uses_explicit_proxy());
+        assert!(!make_host(ProxyMode::Direct, "http://127.0.0.1:7890").uses_explicit_proxy());
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_mode_requires_a_proxy_url() {
+        let mut task = fast_timeout(input(
+            "await ctx.http.get('http://example.com/');",
+        ));
+        task.domains = vec!["example.com".to_string()];
+        task.proxy_mode = ProxyMode::Custom;
+
+        let outcome = execute_sandbox(task).await;
+        assert!(!outcome.success);
+        assert!(outcome.error.unwrap().contains("requires a proxy URL"));
+    }
+
+    #[test]
+    fn sandbox_proxy_urls_normalize_socks5_to_remote_dns() {
+        assert_eq!(
+            normalize_sandbox_proxy_url("  socks5://proxy.example:1080 "),
+            "socks5h://proxy.example:1080"
+        );
+        assert_eq!(
+            normalize_sandbox_proxy_url("SOCKS5://user:pass@proxy.example:1080"),
+            "socks5h://user:pass@proxy.example:1080"
+        );
+        assert_eq!(
+            normalize_sandbox_proxy_url("socks5h://proxy.example:1080"),
+            "socks5h://proxy.example:1080"
+        );
+        assert_eq!(
+            normalize_sandbox_proxy_url("http://192.168.1.5:7890"),
+            "http://192.168.1.5:7890"
+        );
+        assert_eq!(
+            normalize_sandbox_proxy_url("192.168.1.5:7890"),
+            "http://192.168.1.5:7890"
+        );
+        assert_eq!(
+            normalize_sandbox_proxy_url("  proxy.example:8080  "),
+            "http://proxy.example:8080"
+        );
+        assert_eq!(normalize_sandbox_proxy_url("   "), "");
+    }
+
+    #[test]
+    fn fqdn_trailing_dots_are_normalized_for_blocking_and_allow_lists() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "LOCALHOST.",
+            "foo.localhost.",
+            "printer.local.",
+            "printer.local",
+            "127.0.0.1.",
+            "192.168.1.10",
+        ] {
+            assert!(is_blocked_host(host), "{host}");
+        }
+        assert!(!is_blocked_host("api.example.com."));
+        let allow = vec!["api.example.com".to_string()];
+        assert!(host_matches_allow_list(&allow, "api.example.com."));
+        assert!(host_matches_allow_list(&["api.example.com.".to_string()], "api.example.com"));
     }
 }

@@ -19,6 +19,8 @@ import type {
   PluginTaskSource,
   PluginTaskStatusFieldDef,
   PluginTaskView,
+  ProxyProfile,
+  ProxySelection,
 } from '@/services';
 import {
   normalizePluginListSortMode,
@@ -72,9 +74,14 @@ export const taskTimezoneOptions = (current?: string | null): string[] => {
   return [trimmed, ...TASK_TIMEZONE_PRESETS];
 };
 
+/** Whether a declarative field stores a secret (`secret: true` or `type: 'password'`). */
+export const isTaskSecretField = (
+  field: Pick<PluginTaskFieldDef, 'secret' | 'type'>,
+): boolean => Boolean(field.secret) || field.type === 'password';
+
 /** Whether any field of the script stores a secret value. */
 export const taskHasSecretFields = (fields: PluginTaskFieldDef[]): boolean =>
-  fields.some((field) => Boolean(field.secret) || field.type === 'password');
+  fields.some((field) => isTaskSecretField(field));
 
 /**
  * Task values without secret/password fields.
@@ -89,7 +96,7 @@ export const nonSecretTaskValues = (
 ): Record<string, unknown> => {
   const secretKeys = new Set(
     fields
-      .filter((field) => Boolean(field.secret) || field.type === 'password')
+      .filter((field) => isTaskSecretField(field))
       .map((field) => field.key),
   );
   const result: Record<string, unknown> = {};
@@ -113,7 +120,7 @@ export const defaultValuesForFields = (
 ): Record<string, unknown> => {
   const values: Record<string, unknown> = {};
   for (const field of fields) {
-    if (field.secret) continue;
+    if (isTaskSecretField(field)) continue;
     if (field.defaultValue !== undefined && field.defaultValue !== null) {
       values[field.key] = field.defaultValue;
       continue;
@@ -143,7 +150,7 @@ const hasFieldValue = (
   values: Record<string, unknown>,
   savedSecrets: Record<string, boolean>,
 ): boolean => {
-  if (field.secret && savedSecrets[field.key]) return true;
+  if (isTaskSecretField(field) && savedSecrets[field.key]) return true;
   const value = values[field.key];
   if (field.type === 'switch') return value !== undefined && value !== null;
   if (field.type === 'multiselect') return Array.isArray(value) && value.length > 0;
@@ -643,3 +650,183 @@ export const taskTriggerLabel = (trigger: string, t: TFunction): string => {
       return trigger;
   }
 };
+
+// ---- per-task network proxy selection ---------------------------------------
+
+/**
+ * Normalize a task proxy override. Missing, `inherit` and unknown modes all
+ * fall back to app-proxy inheritance; non-profile modes never keep a proxy id.
+ */
+export const normalizeTaskProxySelection = (
+  selection?: ProxySelection | null,
+): ProxySelection => {
+  if (!selection) return { mode: 'inherit', proxyId: null };
+  if (selection.mode === 'profile') {
+    return { mode: 'profile', proxyId: selection.proxyId?.trim() || null };
+  }
+  if (selection.mode === 'system' || selection.mode === 'direct') {
+    return { mode: selection.mode, proxyId: null };
+  }
+  return { mode: 'inherit', proxyId: null };
+};
+
+/** Whether two task proxy selections are equivalent after normalization. */
+export const isTaskProxySelectionEqual = (
+  a?: ProxySelection | null,
+  b?: ProxySelection | null,
+): boolean => {
+  const left = normalizeTaskProxySelection(a);
+  const right = normalizeTaskProxySelection(b);
+  return left.mode === right.mode && (left.proxyId ?? null) === (right.proxyId ?? null);
+};
+
+/**
+ * `profile` requires an enabled profile from the current pool; every other
+ * mode is always valid. Callers skip this check while the pool is loading.
+ */
+export const isTaskProxySelectionValid = (
+  selection: ProxySelection,
+  profiles: readonly Pick<ProxyProfile, 'id' | 'enabled'>[],
+): boolean => {
+  const normalized = normalizeTaskProxySelection(selection);
+  if (normalized.mode !== 'profile') return true;
+  const proxyId = normalized.proxyId?.trim() ?? '';
+  return Boolean(proxyId) && profiles.some(
+    (profile) => profile.enabled && profile.id === proxyId,
+  );
+};
+
+/** Payload shape sent to the backend: no stale `proxyId` for non-profile modes. */
+export const buildTaskProxySelectionPayload = (
+  selection: ProxySelection,
+): ProxySelection => {
+  const normalized = normalizeTaskProxySelection(selection);
+  if (normalized.mode === 'profile') {
+    return { mode: 'profile', proxyId: normalized.proxyId?.trim() || null };
+  }
+  return { mode: normalized.mode, proxyId: null };
+};
+
+export interface TaskProxyBadgeLabels {
+  direct: string;
+  system: string;
+  profile: (name: string) => string;
+  missingProfile: string;
+}
+
+export interface TaskProxyBadge {
+  label: string;
+  warning: boolean;
+}
+
+export interface TaskProxyBadgeOptions {
+  /**
+   * The proxy profile pool is still loading or failed to load. A missing
+   * profile match is then not a configuration error, so no warning is shown.
+   */
+  profilesUnavailable?: boolean;
+  /**
+   * The profile pool request is still in flight: suppress profile badges until
+   * it settles so a transient empty list does not flicker.
+   */
+  profilesLoading?: boolean;
+}
+
+/**
+ * Compact list badge for a non-default task proxy override. `inherit` returns
+ * `null` so default tasks stay free of noise; disabled or missing profiles
+ * are still labelled but flagged with `warning: true` once the pool loaded.
+ */
+export const formatTaskProxyBadge = (
+  selection: ProxySelection | null | undefined,
+  profiles: readonly Pick<ProxyProfile, 'id' | 'name' | 'enabled'>[],
+  labels: TaskProxyBadgeLabels,
+  options?: TaskProxyBadgeOptions,
+): TaskProxyBadge | null => {
+  const normalized = normalizeTaskProxySelection(selection);
+  switch (normalized.mode) {
+    case 'direct':
+      return { label: labels.direct, warning: false };
+    case 'system':
+      return { label: labels.system, warning: false };
+    case 'profile': {
+      const proxyId = normalized.proxyId ?? '';
+      const found = proxyId
+        ? profiles.find((profile) => profile.id === proxyId)
+        : undefined;
+      if (!found) {
+        if (options?.profilesUnavailable) {
+          if (options.profilesLoading) return null;
+          const fallbackId = proxyId.trim();
+          return fallbackId
+            ? { label: labels.profile(fallbackId), warning: false }
+            : null;
+        }
+        return { label: labels.missingProfile, warning: true };
+      }
+      const name = found.name?.trim() || found.id;
+      return { label: labels.profile(name), warning: !found.enabled };
+    }
+    case 'inherit':
+    default:
+      return null;
+  }
+};
+
+// ---- saved secret masking ---------------------------------------------------
+
+/** Mask shown for saved secrets until the user reveals or edits them. */
+export const MASKED_SECRET_DISPLAY = '••••••••••••';
+
+export type TaskSecretFieldState = 'saved' | 'edited' | 'cleared' | 'empty';
+
+export interface TaskSecretFieldStateInput {
+  saved: boolean;
+  cleared: boolean;
+  /** Current `secretValues[key]` text. */
+  draft: string;
+  /** Whether `secretValues` has an entry for the key (the user touched it). */
+  touched?: boolean;
+}
+
+/**
+ * Mutually exclusive state of one secret field:
+ * - `saved`: stored, not cleared and not edited yet -> show the display mask
+ * - `edited`: the user typed or edited a draft value
+ * - `cleared`: marked for removal on the next save
+ * - `empty`: new secret field with no value yet
+ */
+export const resolveTaskSecretFieldState = (
+  input: TaskSecretFieldStateInput,
+): TaskSecretFieldState => {
+  if (input.cleared) return 'cleared';
+  if (input.touched || input.draft !== '') return 'edited';
+  if (input.saved) return 'saved';
+  return 'empty';
+};
+
+/** Saved, not marked for clearing and not edited yet. */
+export const isSavedUnmodifiedTaskSecret = (
+  input: TaskSecretFieldStateInput,
+): boolean => (
+  !input.cleared && !input.touched && input.draft === '' && input.saved
+);
+
+/**
+ * Turn an input change made on the masked display back into the user's real
+ * input: mask bullets never belong to the secret. Backspacing the mask yields
+ * an empty draft; typing or pasting after/into it keeps only the new text.
+ */
+export const resolveMaskedSecretInput = (nextDisplayValue: string): string =>
+  nextDisplayValue.replace(/•/g, '');
+
+/** Whether a value is only the display mask and must never be submitted. */
+export const isMaskedSecretDisplay = (value: string): boolean => {
+  const trimmed = value.trim();
+  return trimmed === MASKED_SECRET_DISPLAY || /^•+$/.test(trimmed);
+};
+
+/** Non-empty secret text that is not a mask placeholder. */
+export const isSubmitableTaskSecretValue = (value: string): boolean => (
+  value.trim() !== '' && !isMaskedSecretDisplay(value)
+);

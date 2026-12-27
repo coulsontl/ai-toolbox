@@ -21,7 +21,8 @@ export type ChannelProxyContext =
   | 'plugin-channel'
   | 'plugin-account'
   | 'login'
-  | 'task-captcha';
+  | 'task-captcha'
+  | 'task';
 
 interface ChannelProxySelectProps {
   value?: ProxySelection | null;
@@ -88,6 +89,7 @@ const ChannelProxySelect: React.FC<ChannelProxySelectProps> = ({
     && Boolean(selectedProxyId)
     && enabledProfiles.some((profile) => profile.id === selectedProxyId);
 
+  // Custom channels, plugin channels and scheduled tasks all inherit the app proxy.
   const inheritLabel = context === 'plugin-account'
     ? t('plugins.channelProxy.modeInheritChannel')
     : context === 'login'

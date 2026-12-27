@@ -1,49 +1,39 @@
 /**
- * Pure helpers for the CF auto-solve settings modal (API key validation and
- * draft feedback invalidation). Zero React/Tauri runtime dependencies so the
- * plain Node test runner can load this module directly.
+ * Settings-level helpers for the CF auto-solve modal. Service-level validation
+ * and draft serialization live in `captchaServiceHelpers.ts`; this module only
+ * combines global switches / proxy selection with the ordered service drafts.
+ * Zero React/Tauri runtime dependencies so plain Node tests load it directly.
  */
 
 import type { ProxySelection } from '../../../../services/proxyPoolApi';
+import type { CaptchaServiceDraft } from './captchaServiceHelpers';
+import { buildServiceDraftFeedbackKey } from './captchaServiceHelpers';
 
-export interface CaptchaApiKeyValidationInput {
+export interface CaptchaSettingsFeedbackSnapshot {
   enabled: boolean;
-  hasSavedApiKey: boolean;
-  apiKeyInput: string;
-  clearSavedApiKey: boolean;
-}
-
-/**
- * An enabled CF solver needs a usable API key: either a newly typed key or a
- * saved key that the user has not asked to clear.
- */
-export function isCaptchaApiKeyMissing(input: CaptchaApiKeyValidationInput): boolean {
-  return input.enabled
-    && !input.apiKeyInput.trim()
-    && (!input.hasSavedApiKey || input.clearSavedApiKey);
-}
-
-export interface CaptchaDraftFeedbackSnapshot {
-  enabled: boolean;
-  baseUrl: string;
-  apiKey: string;
-  clearApiKey: boolean;
-  timeoutSecs: number | null;
   proxySelection: ProxySelection;
+  services: readonly CaptchaServiceDraft[];
+}
+
+/** True when the global switch is on but no service can actually solve. */
+export function isCaptchaEnabledWithoutService(
+  enabled: boolean,
+  services: readonly Pick<CaptchaServiceDraft, 'enabled'>[],
+): boolean {
+  return enabled && !services.some((service) => service.enabled);
 }
 
 /**
- * Stable key for the fields that affect test/save output. A different key
- * means any previously shown test result or save error is stale.
+ * Stable key for the whole settings draft. A different key invalidates the
+ * previous save error and any global feedback.
  */
-export function buildCaptchaDraftFeedbackKey(snapshot: CaptchaDraftFeedbackSnapshot): string {
+export function buildCaptchaSettingsFeedbackKey(
+  snapshot: CaptchaSettingsFeedbackSnapshot,
+): string {
   return JSON.stringify([
     snapshot.enabled,
-    snapshot.baseUrl,
-    snapshot.apiKey,
-    snapshot.clearApiKey,
-    snapshot.timeoutSecs,
     snapshot.proxySelection.mode,
     snapshot.proxySelection.proxyId ?? null,
+    snapshot.services.map(buildServiceDraftFeedbackKey),
   ]);
 }

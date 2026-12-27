@@ -7,7 +7,13 @@ import {
   Select,
   Switch,
 } from '@/ui';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Loader2,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
@@ -18,7 +24,14 @@ import type {
   PluginTaskStatusFieldDef,
 } from '@/services';
 import { encodeQrSvgDataUrl } from '../utils/taskQrSvg';
-import { isFieldVisible } from '../utils/taskHelpers';
+import {
+  MASKED_SECRET_DISPLAY,
+  isFieldVisible,
+  isTaskSecretField,
+  resolveMaskedSecretInput,
+  resolveTaskSecretFieldState,
+  type TaskSecretFieldState,
+} from '../utils/taskHelpers';
 import styles from './TaskDeclarativeForm.module.less';
 
 export interface TaskActionFeedback {
@@ -37,6 +50,14 @@ export interface TaskDeclarativeFormProps {
   onClearSecretChange: (key: string, clear: boolean) => void;
   /** Preview mode: reuse saved secrets read-only without offering a clear action. */
   savedSecretsLocked?: boolean;
+  /** Decrypted plaintext of saved secrets, fetched on demand via `onRevealSecret`. */
+  revealedSecrets?: Record<string, string>;
+  /** Keys whose plaintext is currently being fetched from the backend. */
+  revealingSecretKeys?: Record<string, boolean>;
+  /** Fetch one saved secret's plaintext; resolves to the plaintext or `null`. */
+  onRevealSecret?: (key: string) => Promise<string | null> | void;
+  /** Change this token when the owning task/session resets to hide shown secrets. */
+  resetKey?: string | number;
   actions?: PluginTaskActionDef[];
   onAction?: (action: PluginTaskActionDef) => void | Promise<void>;
   actionBusyId?: string | null;
@@ -45,6 +66,13 @@ export interface TaskDeclarativeFormProps {
   feedback?: TaskActionFeedback | null;
   disabled?: boolean;
   className?: string;
+}
+
+interface TaskSecretStateInfo {
+  saved: boolean;
+  cleared: boolean;
+  draft: string;
+  state: TaskSecretFieldState;
 }
 
 const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
@@ -57,6 +85,10 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
   onSecretChange,
   onClearSecretChange,
   savedSecretsLocked = false,
+  revealedSecrets = {},
+  revealingSecretKeys = {},
+  onRevealSecret,
+  resetKey,
   actions = [],
   onAction,
   actionBusyId = null,
@@ -70,6 +102,17 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
   const [cooldowns, setCooldowns] = React.useState<Record<string, number>>({});
   const [now, setNow] = React.useState(() => Date.now());
+  const [visibleSecrets, setVisibleSecrets] = React.useState<Record<string, boolean>>({});
+  const revealedSecretsRef = React.useRef(revealedSecrets);
+  revealedSecretsRef.current = revealedSecrets;
+  // Per-key operation version so an async reveal that resolves after the user
+  // edited, cleared, toggled again or switched task is discarded.
+  const secretOpSeqRef = React.useRef<Record<string, number>>({});
+  const bumpSecretOpSeq = (key: string): number => {
+    const next = (secretOpSeqRef.current[key] ?? 0) + 1;
+    secretOpSeqRef.current[key] = next;
+    return next;
+  };
   const hasActiveCooldown = Object.values(cooldowns).some((until) => until > now);
 
   React.useEffect(() => {
@@ -77,6 +120,19 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [hasActiveCooldown]);
+
+  // Hide every revealed secret again when the owning task/script changes or the
+  // drawer reopens, so plaintext does not linger across form sessions.
+  const secretResetSignature = React.useMemo(() => [
+    String(resetKey ?? ''),
+    fields.map((field) => field.key).join(','),
+    Object.keys(savedSecrets).sort().join(','),
+  ].join('|'), [fields, resetKey, savedSecrets]);
+
+  React.useEffect(() => {
+    secretOpSeqRef.current = {};
+    setVisibleSecrets((current) => (Object.keys(current).length === 0 ? current : {}));
+  }, [secretResetSignature]);
 
   const basicFields = fields.filter((field) => field.group !== 'advanced' && isFieldVisible(field, values));
   const advancedFields = fields.filter((field) => field.group === 'advanced' && isFieldVisible(field, values));
@@ -133,6 +189,19 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
     );
   };
 
+  const secretStateFor = (field: PluginTaskFieldDef): TaskSecretStateInfo => {
+    const saved = Boolean(savedSecrets[field.key]);
+    const cleared = clearSecrets.includes(field.key);
+    const touched = Object.prototype.hasOwnProperty.call(secretValues, field.key);
+    const draft = secretValues[field.key] ?? '';
+    return {
+      saved,
+      cleared,
+      draft,
+      state: resolveTaskSecretFieldState({ saved, cleared, touched, draft }),
+    };
+  };
+
   const renderSecretAction = (field: PluginTaskFieldDef) => {
     if (savedSecretsLocked) return null;
     const saved = Boolean(savedSecrets[field.key]);
@@ -142,7 +211,16 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
       <button
         type="button"
         className={styles.secretButton}
-        onClick={() => onClearSecretChange(field.key, !cleared)}
+        onClick={() => {
+          bumpSecretOpSeq(field.key);
+          onClearSecretChange(field.key, !cleared);
+          setVisibleSecrets((current) => {
+            if (!current[field.key]) return current;
+            const next = { ...current };
+            delete next[field.key];
+            return next;
+          });
+        }}
       >
         {cleared
           ? t('plugins.tasks.form.undoClearSecret')
@@ -184,33 +262,199 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
     return field.placeholder || '';
   };
 
-  const renderControl = (field: PluginTaskFieldDef) => {
-    const value = values[field.key];
-    const secret = Boolean(field.secret);
+  const selectSecretMaskOnFocus = (
+    event: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) => {
+    event.currentTarget.select();
+  };
+
+  const handleToggleSecretVisibility = async (
+    field: PluginTaskFieldDef,
+    pristineSaved: boolean,
+  ) => {
+    const key = field.key;
+    if (savedSecretsLocked && savedSecrets[key]) return;
+    if (revealingSecretKeys[key]) return;
+    const revealedKnown = revealedSecretsRef.current[key] !== undefined;
+    const currentlyVisible = Boolean(visibleSecrets[key]) && (!pristineSaved || revealedKnown);
+    if (currentlyVisible) {
+      bumpSecretOpSeq(key);
+      setVisibleSecrets((current) => ({ ...current, [key]: false }));
+      return;
+    }
+    if (!pristineSaved || revealedKnown) {
+      bumpSecretOpSeq(key);
+      setVisibleSecrets((current) => ({ ...current, [key]: true }));
+      return;
+    }
+    if (!onRevealSecret) return;
+    const opSeq = bumpSecretOpSeq(key);
+    const result = await onRevealSecret(key);
+    if (secretOpSeqRef.current[key] !== opSeq) return;
+    const revealed = typeof result === 'string'
+      ? result
+      : revealedSecretsRef.current[key];
+    if (revealed === undefined) return;
+    setVisibleSecrets((current) => ({ ...current, [key]: true }));
+  };
+
+  const renderSecretToggle = (field: PluginTaskFieldDef) => {
+    const key = field.key;
+    const { saved, state } = secretStateFor(field);
+    if (savedSecretsLocked && saved) return null;
+    const pristineSaved = state === 'saved';
+    const revealed = revealedSecrets[key];
+    const revealing = Boolean(revealingSecretKeys[key]);
+    const visible = Boolean(visibleSecrets[key])
+      && (!pristineSaved || revealed !== undefined);
+    const label = revealing
+      ? t('plugins.tasks.form.revealingSecret')
+      : visible
+        ? t('plugins.tasks.form.hideSecret')
+        : t('plugins.tasks.form.showSecret');
+    return (
+      <button
+        type="button"
+        className={styles.secretIconButton}
+        aria-label={label}
+        title={label}
+        disabled={disabled || revealing}
+        onClick={() => void handleToggleSecretVisibility(field, pristineSaved)}
+      >
+        {revealing ? (
+          <Loader2 size={14} className={styles.secretSpin} aria-hidden="true" />
+        ) : visible ? (
+          <EyeOff size={14} aria-hidden="true" />
+        ) : (
+          <Eye size={14} aria-hidden="true" />
+        )}
+      </button>
+    );
+  };
+
+  const renderSecretControl = (field: PluginTaskFieldDef) => {
+    const key = field.key;
     const controlDisabled = disabled;
-    switch (field.type) {
-      case 'password':
+    const multiline = field.type === 'textarea';
+    const {
+      saved,
+      cleared,
+      draft,
+      state,
+    } = secretStateFor(field);
+    const locked = savedSecretsLocked && saved;
+    const pristineSaved = state === 'saved';
+    const revealed = revealedSecrets[key];
+    const visible = Boolean(visibleSecrets[key])
+      && (!pristineSaved || revealed !== undefined);
+    // Any edit invalidates a pending reveal so it cannot flip the new draft to plaintext.
+    const emitSecretChange = (value: string) => {
+      bumpSecretOpSeq(key);
+      onSecretChange(key, value);
+    };
+    // Saved secrets show the display mask by default; hidden non-empty
+    // multiline drafts keep the mask too so newlines are never flattened.
+    const showMask = (saved && !cleared && locked)
+      || (!locked && !visible && (pristineSaved || (multiline && draft !== '')));
+
+    if (showMask) {
+      const handleMaskedChange = (
+        event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
+      ) => {
+        if (locked) return;
+        const nextValue = resolveMaskedSecretInput(event.target.value);
+        if (multiline) {
+          setVisibleSecrets((current) => ({ ...current, [key]: true }));
+        }
+        emitSecretChange(nextValue);
+      };
+      if (multiline) {
         return (
-          <Input.Password
-            value={secretValues[field.key] ?? ''}
-            placeholder={secretPlaceholder(field)}
+          <Input.TextArea
+            value={MASKED_SECRET_DISPLAY}
             disabled={controlDisabled}
-            onChange={(event) => onSecretChange(field.key, event.target.value)}
-            autoComplete="new-password"
+            readOnly={locked}
+            autoSize={{ minRows: 2, maxRows: 6 }}
+            onFocus={selectSecretMaskOnFocus}
+            onChange={handleMaskedChange}
           />
         );
+      }
+      return (
+        <Input
+          value={MASKED_SECRET_DISPLAY}
+          disabled={controlDisabled}
+          readOnly={locked}
+          onFocus={selectSecretMaskOnFocus}
+          onChange={handleMaskedChange}
+          autoComplete="off"
+        />
+      );
+    }
+
+    if (visible) {
+      const plainValue = pristineSaved ? (revealed ?? '') : draft;
+      if (multiline) {
+        return (
+          <Input.TextArea
+            value={plainValue}
+            placeholder={secretPlaceholder(field)}
+            disabled={controlDisabled}
+            autoSize={{ minRows: 2, maxRows: 6 }}
+            onChange={(event) => emitSecretChange(event.target.value)}
+          />
+        );
+      }
+      return (
+        <Input
+          value={plainValue}
+          placeholder={secretPlaceholder(field)}
+          disabled={controlDisabled}
+          onChange={(event) => emitSecretChange(event.target.value)}
+          autoComplete="new-password"
+        />
+      );
+    }
+
+    if (multiline) {
+      return (
+        <Input.TextArea
+          value={draft}
+          placeholder={secretPlaceholder(field)}
+          disabled={controlDisabled}
+          autoSize={{ minRows: 2, maxRows: 6 }}
+          onChange={(event) => {
+            setVisibleSecrets((current) => ({ ...current, [key]: true }));
+            emitSecretChange(event.target.value);
+          }}
+        />
+      );
+    }
+    return (
+      <Input
+        type="password"
+        value={draft}
+        placeholder={secretPlaceholder(field)}
+        disabled={controlDisabled}
+        onChange={(event) => emitSecretChange(event.target.value)}
+        autoComplete="new-password"
+      />
+    );
+  };
+
+  const renderControl = (field: PluginTaskFieldDef) => {
+    if (isTaskSecretField(field)) return renderSecretControl(field);
+    const value = values[field.key];
+    const controlDisabled = disabled;
+    switch (field.type) {
       case 'textarea':
         return (
           <Input.TextArea
-            value={secret ? secretValues[field.key] ?? '' : String(value ?? '')}
-            placeholder={secret ? secretPlaceholder(field) : field.placeholder}
+            value={String(value ?? '')}
+            placeholder={field.placeholder}
             disabled={controlDisabled}
             autoSize={{ minRows: 2, maxRows: 6 }}
-            onChange={(event) => (
-              secret
-                ? onSecretChange(field.key, event.target.value)
-                : onValueChange(field.key, event.target.value)
-            )}
+            onChange={(event) => onValueChange(field.key, event.target.value)}
           />
         );
       case 'number':
@@ -271,17 +515,6 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
           />
         );
       default:
-        if (secret) {
-          return (
-            <Input.Password
-              value={secretValues[field.key] ?? ''}
-              placeholder={secretPlaceholder(field)}
-              disabled={controlDisabled}
-              onChange={(event) => onSecretChange(field.key, event.target.value)}
-              autoComplete="new-password"
-            />
-          );
-        }
         return (
           <Input
             value={String(value ?? '')}
@@ -325,8 +558,11 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
         </div>
       );
     }
-    const secretAction = field.secret ? renderSecretAction(field) : null;
-    const hasControlActions = Boolean(secretAction) || inlineActions.length > 0;
+    const secretToggle = isTaskSecretField(field) ? renderSecretToggle(field) : null;
+    const secretAction = isTaskSecretField(field) ? renderSecretAction(field) : null;
+    const hasControlActions = Boolean(secretToggle)
+      || Boolean(secretAction)
+      || inlineActions.length > 0;
     return (
       <div className={styles.fieldRow} key={field.key}>
         <div className={styles.fieldHeader}>
@@ -337,12 +573,13 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
             <div className={styles.controlMain}>{renderControl(field)}</div>
             {hasControlActions ? (
               <div className={styles.inlineActions}>
+                {secretToggle}
                 {secretAction}
                 {inlineActions.map(renderActionButton)}
               </div>
             ) : null}
           </div>
-          {field.secret ? renderSecretHint(field) : null}
+          {isTaskSecretField(field) ? renderSecretHint(field) : null}
         </div>
         {description}
       </div>

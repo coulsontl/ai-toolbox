@@ -560,3 +560,75 @@ test('tasks sort i18n keys exist in both locales with matching structure', () =>
     assert.equal(typeof enSort[key], 'string');
   }
 });
+
+test('task rows show compact non-default proxy badges with warning state for unavailable profiles', () => {
+  assert.match(tasksViewSource, /\bTriangleAlert,/);
+  assert.match(
+    tasksViewSource,
+    /import \{ useProxyProfiles \} from '@\/features\/settings\/hooks\/useProxyProfiles';/,
+  );
+  assert.match(tasksViewSource, /const \{\s*profiles: proxyProfiles,\s*loading: proxyProfilesLoading,\s*loadFailed: proxyProfilesLoadFailed,\s*\} = useProxyProfiles\(active\);/);
+  assert.match(tasksViewSource, /\bformatTaskProxyBadge,/);
+  assert.match(
+    tasksViewSource,
+    /const taskProxyBadgeLabels = React\.useMemo\(\(\) => \(\{\s*direct: t\('plugins\.channelProxy\.modeDirect'\),\s*system: t\('plugins\.channelProxy\.modeSystem'\),\s*profile: \(name: string\) => t\('plugins\.tasks\.table\.proxyProfile', \{ name \}\),\s*missingProfile: t\('plugins\.tasks\.table\.proxyMissing'\),\s*\}\), \[t\]\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /const proxyBadge = formatTaskProxyBadge\(\s*task\.proxySelection,\s*proxyProfiles,\s*taskProxyBadgeLabels,\s*\{\s*profilesUnavailable: proxyProfilesLoading \|\| proxyProfilesLoadFailed,\s*profilesLoading: proxyProfilesLoading,\s*\},\s*\);/,
+  );
+  assert.match(
+    tasksViewSource,
+    /\{proxyBadge \? \(\s*<span\s+className=\{`\$\{styles\.proxyPill\}\$\{proxyBadge\.warning \? ` \$\{styles\.proxyPillWarning\}` : ''\}`\}\s+title=\{proxyBadge\.label\}\s*>\s*\{proxyBadge\.warning \? <TriangleAlert size=\{11\} aria-hidden="true" \/> : null\}\s*<span className=\{styles\.proxyPillText\}>\{proxyBadge\.label\}<\/span>\s*<\/span>\s*\) : null\}/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.proxyPill\s*\{[^}]*display: inline-flex;[^}]*max-width: 160px;[^}]*border: 1px solid var\(--pl-border\);[^}]*background: var\(--pl-surface-raised\);[^}]*color: var\(--pl-text-secondary\);[^}]*font-size: 10px;/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.proxyPillWarning\s*\{[^}]*border-color: var\(--pl-warning-border\);[^}]*background: var\(--pl-warning-bg\);[^}]*color: var\(--pl-warning\);/,
+  );
+  assert.match(
+    tasksStylesSource,
+    /\.proxyPillText\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/,
+  );
+});
+
+test('proxy badges treat loading and failed profile pools as unavailable instead of missing', () => {
+  assert.match(
+    tasksViewSource,
+    /const proxyBadge = formatTaskProxyBadge\(\s*task\.proxySelection,\s*proxyProfiles,\s*taskProxyBadgeLabels,\s*\{\s*profilesUnavailable: proxyProfilesLoading \|\| proxyProfilesLoadFailed,\s*profilesLoading: proxyProfilesLoading,\s*\},\s*\);/,
+  );
+  assert.ok(
+    tasksViewSource.indexOf('loading: proxyProfilesLoading,') > 0,
+    'the loading flag from useProxyProfiles should be wired into the badge options',
+  );
+  assert.ok(
+    tasksViewSource.indexOf('loadFailed: proxyProfilesLoadFailed,') > 0,
+    'the loadFailed flag from useProxyProfiles should be wired into the badge options',
+  );
+});
+
+test('task proxy and secret reveal i18n keys exist in both locales', () => {
+  const zh = JSON.parse(readSource('../../../../../i18n/locales/zh-CN.json'));
+  const en = JSON.parse(readSource('../../../../../i18n/locales/en-US.json'));
+  for (const keys of [
+    ['plugins', 'tasks', 'config', 'proxy'],
+    ['plugins', 'tasks', 'config', 'proxyHint'],
+    ['plugins', 'tasks', 'config', 'proxyProfileRequired'],
+    ['plugins', 'tasks', 'config', 'saveProxyBeforeAction'],
+    ['plugins', 'tasks', 'config', 'revealSecretFailed'],
+    ['plugins', 'tasks', 'config', 'revealSecretMissing'],
+    ['plugins', 'tasks', 'form', 'showSecret'],
+    ['plugins', 'tasks', 'form', 'hideSecret'],
+    ['plugins', 'tasks', 'form', 'revealingSecret'],
+    ['plugins', 'tasks', 'table', 'proxyProfile'],
+    ['plugins', 'tasks', 'table', 'proxyMissing'],
+  ]) {
+    const zhValue = keys.reduce((acc, key) => acc?.[key], zh);
+    const enValue = keys.reduce((acc, key) => acc?.[key], en);
+    assert.equal(typeof zhValue, 'string', `zh-CN missing ${keys.join('.')}`);
+    assert.equal(typeof enValue, 'string', `en-US missing ${keys.join('.')}`);
+  }
+});

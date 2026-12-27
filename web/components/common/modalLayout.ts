@@ -8,6 +8,13 @@
 export const STANDARD_FORM_MODAL_WIDTH = 'min(920px, 92vw)';
 
 /**
+ * Wider modal width for two-column workbench modals (priority list on the
+ * left, detail editor on the right) that need more horizontal room than the
+ * standard form width.
+ */
+export const WIDE_WORKBENCH_MODAL_WIDTH = 'min(1120px, 92vw)';
+
+/**
  * Viewport-aware editor heights for modal-hosted editors (MarkdownEditor /
  * JsonEditor / TomlEditor). Pair them with `resizable={false}` so the CSS
  * height string is honored directly and the modal body does not need its own

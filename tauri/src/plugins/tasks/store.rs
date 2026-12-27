@@ -19,7 +19,9 @@ use crate::db::schema::{DbTable, OrderDirection, OrderField, OrderSpec, PluginEn
 use crate::db::SqliteDbState;
 use crate::plugins::paths::PluginPaths;
 use crate::plugins::types::InstalledPluginRecord;
-use crate::settings::proxy_pool::{find_proxy_profile_by_id, ProxySelection};
+use crate::settings::proxy_pool::{
+    find_proxy_profile_by_id, normalize_proxy_selection, ProxySelection,
+};
 
 use super::cron;
 use super::crypto;
@@ -27,13 +29,16 @@ use super::notify::validate_http_url;
 use super::runs;
 use super::types::{
     normalize_domain, ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput,
-    ScheduledTaskView, TaskCaptchaSettingsPatch, TaskCaptchaSettingsRecord,
+    ScheduledTaskView, TaskCaptchaActionConfig, TaskCaptchaProbeParseConfig,
+    TaskCaptchaRequestTemplate, TaskCaptchaServicePatch, TaskCaptchaServicePreset,
+    TaskCaptchaServiceRecord, TaskCaptchaSettingsPatch, TaskCaptchaSettingsRecord,
     TaskCaptchaSettingsView, TaskExecutionOutcome, TaskNotifyChannelKind,
     TaskNotifyChannelRecord, TaskNotifyChannelView, TaskNotifySettingsPatch,
     TaskNotifySettingsRecord, TaskNotifySettingsView, TaskRunner, TaskSchedule, TaskScriptRecord,
-    TaskSource, DEFAULT_RETRY_DELAY_MINUTES, MAX_CAPTCHA_TIMEOUT_SECS, MAX_JITTER_MINUTES,
-    MAX_NOTIFY_CHANNELS, MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_CAPTCHA_TIMEOUT_SECS,
-    MIN_RETRY_DELAY_MINUTES,
+    TaskSource, CAPTCHA_SETTINGS_SCHEMA_VERSION, DEFAULT_RETRY_DELAY_MINUTES,
+    MAX_CAPTCHA_POLL_INTERVAL_MS, MAX_CAPTCHA_SERVICES, MAX_CAPTCHA_TIMEOUT_SECS,
+    MAX_JITTER_MINUTES, MAX_NOTIFY_CHANNELS, MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES,
+    MIN_CAPTCHA_POLL_INTERVAL_MS, MIN_CAPTCHA_TIMEOUT_SECS, MIN_RETRY_DELAY_MINUTES,
 };
 
 const NOTIFY_SETTINGS_ID: &str = "settings";
@@ -226,6 +231,30 @@ pub fn decrypt_task_secrets(
     crypto::open_json(paths, &record.secrets_enc)
 }
 
+/// Decrypt and return one saved secret for the desktop task settings UI.
+///
+/// `Ok(None)` means the task has no stored value for `key`. Control API never
+/// calls this: its task responses only expose `savedSecrets` key flags.
+pub fn reveal_task_secret(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    id: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Task id cannot be empty".to_string());
+    }
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Secret key cannot be empty".to_string());
+    }
+    let record = get_task_record(db, id)?
+        .ok_or_else(|| format!("Scheduled task '{id}' was not found"))?;
+    let secrets = decrypt_task_secrets(paths, &record)?;
+    Ok(secrets.get(key).cloned())
+}
+
 fn saved_secret_flags(paths: &PluginPaths, record: &ScheduledTaskRecord) -> BTreeMap<String, bool> {
     match decrypt_task_secrets(paths, record) {
         Ok(secrets) => secrets.into_iter().map(|(key, _)| (key, true)).collect(),
@@ -375,6 +404,15 @@ pub fn save_task(
                 .ok_or_else(|| format!("Scheduled task '{id}' was not found"))?,
         ),
         None => None,
+    };
+    // Explicit selections are validated and normalized (`inherit` becomes
+    // `None`). An omitted selection on update keeps the stored override; on
+    // create it stays empty (inherit).
+    let proxy_selection = match input.proxy_selection {
+        Some(selection) => normalize_proxy_selection(Some(selection))?,
+        None => existing
+            .as_ref()
+            .and_then(|record| record.proxy_selection.clone()),
     };
 
     let script = match input.source {
@@ -579,6 +617,7 @@ pub fn save_task(
         consecutive_failures,
         retry_attempts,
         jitter_minutes,
+        proxy_selection,
         domains,
         values,
         secrets_enc,
@@ -646,6 +685,9 @@ pub fn patch_task(
     }
     if let Some(jitter_minutes) = patch.jitter_minutes {
         record.jitter_minutes = jitter_minutes.min(MAX_JITTER_MINUTES);
+    }
+    if let Some(selection) = patch.proxy_selection {
+        record.proxy_selection = normalize_proxy_selection(Some(selection))?;
     }
     if let Some(domains) = patch.domains {
         record.domains = normalize_domains(&domains)?;
@@ -876,6 +918,7 @@ pub fn sync_manifest_tasks_for_plugin(
             consecutive_failures: 0,
             retry_attempts: 0,
             jitter_minutes: 0,
+            proxy_selection: None,
             domains,
             values: BTreeMap::new(),
             secrets_enc: String::new(),
@@ -1517,9 +1560,13 @@ pub fn get_captcha_settings_record(
             CAPTCHA_SETTINGS_ID,
         )
     })?;
-    match value {
-        None => Ok(TaskCaptchaSettingsRecord::default()),
-        Some(value) => parse_value(value, "CF auto-solve settings"),
+    let Some(value) = value else {
+        return Ok(TaskCaptchaSettingsRecord::default());
+    };
+    // Schema v1 records are intentionally discarded instead of migrated.
+    match serde_json::from_value::<TaskCaptchaSettingsRecord>(value) {
+        Ok(record) if record.schema_version == CAPTCHA_SETTINGS_SCHEMA_VERSION => Ok(record),
+        _ => Ok(TaskCaptchaSettingsRecord::default()),
     }
 }
 
@@ -1527,19 +1574,277 @@ pub fn get_captcha_settings_view(
     db: &SqliteDbState,
     _paths: &PluginPaths,
 ) -> Result<TaskCaptchaSettingsView, String> {
-    let record = get_captcha_settings_record(db)?;
-    Ok(TaskCaptchaSettingsView {
-        enabled: record.enabled,
-        base_url: record.base_url,
-        has_api_key: !record.api_key_enc.trim().is_empty(),
-        timeout_secs: record.timeout_secs,
-        proxy_selection: record
-            .proxy_selection
-            .unwrap_or_else(ProxySelection::inherit),
-    })
+    Ok(get_captcha_settings_record(db)?.to_view())
 }
 
-/// Apply a partial update in memory, sealing any plaintext API key.
+fn new_captcha_service_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn restore_masked_secret_headers(
+    template: &mut TaskCaptchaRequestTemplate,
+    previous: Option<&TaskCaptchaRequestTemplate>,
+) -> Result<(), String> {
+    for header in &mut template.headers {
+        if header.value.trim() != "***" {
+            continue;
+        }
+        if !crate::control_api::redact::is_secret_header_name(&header.name) {
+            continue;
+        }
+        let restored = previous.and_then(|old| {
+            old.headers
+                .iter()
+                .find(|candidate| {
+                    candidate.name.trim().eq_ignore_ascii_case(header.name.trim())
+                        && !candidate.value.trim().is_empty()
+                        && candidate.value.trim() != "***"
+                })
+                .map(|candidate| candidate.value.clone())
+        });
+        match restored {
+            Some(value) => header.value = value,
+            None => {
+                return Err(format!(
+                    "Template header '{}' contains a redaction placeholder; enter the real value or remove the header",
+                    header.name.trim()
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_masked_action_headers(
+    action: &mut TaskCaptchaActionConfig,
+    previous: Option<&TaskCaptchaActionConfig>,
+) -> Result<(), String> {
+    restore_masked_secret_headers(&mut action.submit, previous.map(|old| &old.submit))?;
+    restore_masked_secret_headers(
+        &mut action.poll.request,
+        previous.map(|old| &old.poll.request),
+    )?;
+    Ok(())
+}
+
+fn apply_captcha_service_fields(
+    paths: &PluginPaths,
+    service: &mut TaskCaptchaServiceRecord,
+    patch: &TaskCaptchaServicePatch,
+    previous: Option<&TaskCaptchaServiceRecord>,
+) -> Result<(), String> {
+    if let Some(preset) = patch.preset {
+        service.preset = preset;
+    }
+    if let Some(name) = &patch.name {
+        service.name = name.trim().to_string();
+    }
+    if let Some(enabled) = patch.enabled {
+        service.enabled = enabled;
+    }
+    if let Some(base_url) = &patch.base_url {
+        service.base_url = base_url.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(timeout_secs) = patch.timeout_secs {
+        service.timeout_secs = timeout_secs;
+    }
+    if patch.clear_api_key == Some(true) {
+        service.api_key_enc.clear();
+    } else if let Some(api_key) = &patch.api_key {
+        let api_key = api_key.trim();
+        if api_key == "***" {
+            return Err(
+                "CF auto-solve API key cannot be the redaction placeholder; enter a new key or clear the saved key"
+                    .to_string(),
+            );
+        }
+        if !api_key.is_empty() {
+            service.api_key_enc = crypto::seal_bytes(paths, api_key.as_bytes())?;
+        }
+    }
+    if let Some(turnstile) = &patch.turnstile {
+        let mut next = turnstile.clone();
+        restore_masked_action_headers(&mut next, previous.map(|old| &old.turnstile))?;
+        service.turnstile = next;
+    }
+    if let Some(cf_clearance) = &patch.cf_clearance {
+        let mut next = cf_clearance.clone();
+        restore_masked_action_headers(&mut next, previous.map(|old| &old.cf_clearance))?;
+        service.cf_clearance = next;
+    }
+    if let Some(probe) = &patch.probe {
+        let mut next = probe.clone();
+        restore_masked_secret_headers(
+            &mut next.request,
+            previous.map(|old| &old.probe.request),
+        )?;
+        service.probe = next;
+    }
+    Ok(())
+}
+
+fn new_service_from_patch(
+    paths: &PluginPaths,
+    patch: &TaskCaptchaServicePatch,
+    requested_id: Option<&str>,
+) -> Result<TaskCaptchaServiceRecord, String> {
+    let mut service = match patch.preset.unwrap_or_default() {
+        TaskCaptchaServicePreset::FlareSolverr => {
+            super::captcha::flaresolverr_service_preset()
+        }
+        TaskCaptchaServicePreset::Custom => super::captcha::custom_service_template(),
+    };
+    service.id = requested_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(new_captcha_service_id);
+    apply_captcha_service_fields(paths, &mut service, patch, None)?;
+    Ok(service)
+}
+
+fn add_captcha_service_to_record(
+    paths: &PluginPaths,
+    record: &mut TaskCaptchaSettingsRecord,
+    patch: &TaskCaptchaServicePatch,
+) -> Result<(), String> {
+    if record.services.len() >= MAX_CAPTCHA_SERVICES {
+        return Err(format!(
+            "At most {MAX_CAPTCHA_SERVICES} CF auto-solve services can be configured"
+        ));
+    }
+    let requested_id = patch
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if let Some(id) = requested_id {
+        if record.services.iter().any(|service| service.id == id) {
+            return Err(format!("CF auto-solve service id '{id}' already exists"));
+        }
+    }
+    let service = new_service_from_patch(paths, patch, requested_id)?;
+    record.services.push(service);
+    Ok(())
+}
+
+fn apply_service_patch(
+    paths: &PluginPaths,
+    record: &mut TaskCaptchaSettingsRecord,
+    service_id: &str,
+    patch: &TaskCaptchaServicePatch,
+) -> Result<(), String> {
+    let service_id = service_id.trim();
+    let index = record
+        .services
+        .iter()
+        .position(|service| service.id == service_id)
+        .ok_or_else(|| format!("CF auto-solve service '{service_id}' was not found"))?;
+    let previous = record.services[index].clone();
+    let mut updated = previous.clone();
+    apply_captcha_service_fields(paths, &mut updated, patch, Some(&previous))?;
+    updated.id = service_id.to_string();
+    record.services[index] = updated;
+    Ok(())
+}
+
+/// Validate a settings patch in memory without persisting it.
+pub fn preview_save_captcha_settings(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    patch: &TaskCaptchaSettingsPatch,
+) -> Result<TaskCaptchaSettingsRecord, String> {
+    let mut record = get_captcha_settings_record(db)?;
+    apply_captcha_patch(paths, &mut record, patch)?;
+    validate_captcha_settings(db, &record)?;
+    Ok(record)
+}
+
+/// Validate adding one service in memory without persisting it.
+pub fn preview_add_captcha_service(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    service: &TaskCaptchaServicePatch,
+) -> Result<TaskCaptchaSettingsRecord, String> {
+    let mut record = get_captcha_settings_record(db)?;
+    add_captcha_service_to_record(paths, &mut record, service)?;
+    validate_captcha_settings(db, &record)?;
+    Ok(record)
+}
+
+/// Validate updating one service in memory without persisting it.
+pub fn preview_update_captcha_service(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    service_id: &str,
+    patch: &TaskCaptchaServicePatch,
+) -> Result<TaskCaptchaSettingsRecord, String> {
+    let mut record = get_captcha_settings_record(db)?;
+    apply_service_patch(paths, &mut record, service_id, patch)?;
+    validate_captcha_settings(db, &record)?;
+    Ok(record)
+}
+
+/// Resolve and validate the target service for a connection test without
+/// persisting anything. Connection tests may run while CF auto-solve is
+/// disabled, so only the selected service and any drafted proxy selection are
+/// validated.
+pub fn preview_test_captcha_service(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    service_id: Option<&str>,
+    draft_patch: Option<&TaskCaptchaSettingsPatch>,
+) -> Result<TaskCaptchaServiceRecord, String> {
+    let mut record = get_captcha_settings_record(db)?;
+    if let Some(patch) = draft_patch {
+        apply_captcha_patch(paths, &mut record, patch)?;
+        if let Some(selection) = &patch.proxy_selection {
+            validate_captcha_proxy_selection(db, selection)?;
+        }
+    }
+    let requested_id = service_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let target = match requested_id {
+        Some(id) => record
+            .services
+            .iter()
+            .find(|service| service.id == id)
+            .cloned()
+            .ok_or_else(|| format!("The selected CF auto-solve service '{id}' was not found"))?,
+        None => record
+            .services
+            .iter()
+            .find(|service| service.enabled)
+            .or_else(|| record.services.first())
+            .cloned()
+            .ok_or_else(|| {
+                "No CF auto-solve service is configured; service not found".to_string()
+            })?,
+    };
+    validate_captcha_service(&target)?;
+    Ok(target)
+}
+
+fn persist_captcha_settings(
+    db: &SqliteDbState,
+    mut record: TaskCaptchaSettingsRecord,
+) -> Result<TaskCaptchaSettingsView, String> {
+    record.schema_version = CAPTCHA_SETTINGS_SCHEMA_VERSION;
+    validate_captcha_settings(db, &record)?;
+    let value = record_to_value(&record)?;
+    db.with_conn(|conn| {
+        db_put(
+            conn,
+            table(PluginEntityKind::TaskCaptchaSettings),
+            CAPTCHA_SETTINGS_ID,
+            &value,
+        )
+    })?;
+    Ok(record.to_view())
+}
+
+/// Apply a partial update in memory, sealing any plaintext API keys.
 ///
 /// Validation is deliberately left to [`save_captcha_settings`] and the
 /// connection test command so partially completed drafts can be tested.
@@ -1551,23 +1856,61 @@ pub fn apply_captcha_patch(
     if let Some(enabled) = patch.enabled {
         record.enabled = enabled;
     }
-    if let Some(base_url) = &patch.base_url {
-        record.base_url = base_url.trim().trim_end_matches('/').to_string();
-    }
-    if let Some(timeout_secs) = patch.timeout_secs {
-        record.timeout_secs = timeout_secs;
-    }
     if let Some(selection) = &patch.proxy_selection {
         record.proxy_selection = normalize_captcha_proxy_selection(Some(selection.clone()))?;
     }
-    if patch.clear_api_key == Some(true) {
-        record.api_key_enc.clear();
-    } else if let Some(api_key) = &patch.api_key {
-        let api_key = api_key.trim();
-        if !api_key.is_empty() {
-            record.api_key_enc = crypto::seal_bytes(paths, api_key.as_bytes())?;
-        }
+    let Some(service_patches) = &patch.services else {
+        return Ok(());
+    };
+    if service_patches.len() > MAX_CAPTCHA_SERVICES {
+        return Err(format!(
+            "At most {MAX_CAPTCHA_SERVICES} CF auto-solve services can be configured"
+        ));
     }
+    let baseline: std::collections::HashMap<String, TaskCaptchaServiceRecord> = record
+        .services
+        .iter()
+        .filter(|service| !service.id.trim().is_empty())
+        .map(|service| (service.id.clone(), service.clone()))
+        .collect();
+    let mut merged: Vec<TaskCaptchaServiceRecord> = Vec::with_capacity(service_patches.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for service_patch in service_patches {
+        let requested_id = service_patch
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let existing_id = requested_id.and_then(|id| baseline.get(id).map(|_| id));
+        let mut service = match existing_id {
+            Some(id) => {
+                let previous = baseline
+                    .get(id)
+                    .cloned()
+                    .expect("existing id comes from baseline");
+                let mut existing = previous.clone();
+                apply_captcha_service_fields(
+                    paths,
+                    &mut existing,
+                    service_patch,
+                    Some(&previous),
+                )?;
+                existing
+            }
+            None => new_service_from_patch(paths, service_patch, requested_id)?,
+        };
+        if service.id.trim().is_empty() {
+            service.id = new_captcha_service_id();
+        }
+        if !seen_ids.insert(service.id.clone()) {
+            return Err(format!(
+                "Duplicate CF auto-solve service id '{}'",
+                service.id
+            ));
+        }
+        merged.push(service);
+    }
+    record.services = merged;
     Ok(())
 }
 
@@ -1653,19 +1996,188 @@ pub fn validate_captcha_proxy_selection(
     Ok(())
 }
 
+fn validate_parse_paths(paths: &[String], label: &str) -> Result<(), String> {
+    for raw in paths {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        super::captcha::validate_json_path(raw).map_err(|error| format!("{label}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn has_non_empty_path(paths: &[String]) -> bool {
+    paths.iter().any(|path| !path.trim().is_empty())
+}
+
+fn validate_captcha_action(
+    action: &TaskCaptchaActionConfig,
+    label: &str,
+    require_token_paths: bool,
+    cookie_value_paths_name: &str,
+) -> Result<(), String> {
+    if !action.enabled {
+        return Ok(());
+    }
+    super::captcha::validate_request_template(&action.submit, &format!("{label} submit request"))?;
+    if action.poll.enabled {
+        if !(MIN_CAPTCHA_POLL_INTERVAL_MS..=MAX_CAPTCHA_POLL_INTERVAL_MS)
+            .contains(&action.poll.interval_ms)
+        {
+            return Err(format!(
+                "{label} poll interval must be between {MIN_CAPTCHA_POLL_INTERVAL_MS} and {MAX_CAPTCHA_POLL_INTERVAL_MS} milliseconds"
+            ));
+        }
+        super::captcha::validate_request_template(
+            &action.poll.request,
+            &format!("{label} poll request"),
+        )?;
+        if !has_non_empty_path(&action.parse.task_id_paths) {
+            return Err(format!(
+                "{label} polling requires at least one task ID JSONPath"
+            ));
+        }
+    }
+    let parse = &action.parse;
+    let parse_fields: [(&[String], &str); 16] = [
+        (&parse.task_id_paths, "taskIdPaths"),
+        (&parse.status_paths, "statusPaths"),
+        (&parse.error_flag_paths, "errorFlagPaths"),
+        (&parse.success_flag_paths, "successFlagPaths"),
+        (&parse.error_code_paths, "errorCodePaths"),
+        (&parse.error_message_paths, "errorMessagePaths"),
+        (&parse.token_paths, "tokenPaths"),
+        (&parse.user_agent_paths, "userAgentPaths"),
+        (&parse.cookie_value_paths, "cookieValuePaths"),
+        (&parse.cookie_name_paths, "cookieNamePaths"),
+        (&parse.cookie_domain_paths, "cookieDomainPaths"),
+        (&parse.cookie_path_paths, "cookiePathPaths"),
+        (&parse.cookie_http_only_paths, "cookieHttpOnlyPaths"),
+        (&parse.cookie_secure_paths, "cookieSecurePaths"),
+        (&parse.proxy_paths, "proxyPaths"),
+        (&[], ""),
+    ];
+    for (paths, field_name) in parse_fields {
+        if field_name.is_empty() {
+            continue;
+        }
+        validate_parse_paths(paths, &format!("{label} {field_name}"))?;
+    }
+    if require_token_paths && !has_non_empty_path(&parse.token_paths) {
+        return Err(format!(
+            "{label} requires at least one token JSONPath (tokenPaths)"
+        ));
+    }
+    if !require_token_paths && !has_non_empty_path(&parse.cookie_value_paths) {
+        return Err(format!(
+            "{label} requires at least one cookie value JSONPath ({cookie_value_paths_name})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_probe_paths(parse: &TaskCaptchaProbeParseConfig, label: &str) -> Result<(), String> {
+    let fields: [(&[String], &str); 9] = [
+        (&parse.error_flag_paths, "errorFlagPaths"),
+        (&parse.success_flag_paths, "successFlagPaths"),
+        (&parse.error_code_paths, "errorCodePaths"),
+        (&parse.error_message_paths, "errorMessagePaths"),
+        (&parse.balance_paths, "balancePaths"),
+        (&parse.quota_total_paths, "quotaTotalPaths"),
+        (&parse.quota_used_paths, "quotaUsedPaths"),
+        (&parse.daily_limit_paths, "dailyLimitPaths"),
+        (&parse.daily_used_paths, "dailyUsedPaths"),
+    ];
+    for (paths, field_name) in fields {
+        validate_parse_paths(paths, &format!("{label} {field_name}"))?;
+    }
+    Ok(())
+}
+
+/// Validate one CF auto-solve service definition.
+pub fn validate_captcha_service(service: &TaskCaptchaServiceRecord) -> Result<(), String> {
+    if service.name.trim().is_empty() {
+        return Err("CF auto-solve service name cannot be empty".to_string());
+    }
+    if !service.base_url.trim().is_empty() {
+        validate_http_url(&service.base_url, "CF auto-solve service URL")?;
+    }
+    if !(MIN_CAPTCHA_TIMEOUT_SECS..=MAX_CAPTCHA_TIMEOUT_SECS).contains(&service.timeout_secs) {
+        return Err("CF auto-solve service timeout must be between 10 and 180 seconds".to_string());
+    }
+    if service.enabled && !service.turnstile.enabled && !service.cf_clearance.enabled {
+        return Err(format!(
+            "Enabled CF auto-solve service '{}' must enable Turnstile or cf_clearance",
+            service.name.trim()
+        ));
+    }
+    validate_captcha_action(&service.turnstile, "Turnstile", true, "cookieValuePaths")?;
+    validate_captcha_action(
+        &service.cf_clearance,
+        "cf_clearance",
+        false,
+        "cookieValuePaths",
+    )?;
+    if service.probe.enabled {
+        super::captcha::validate_request_template(
+            &service.probe.request,
+            "CF auto-solve probe request",
+        )?;
+        validate_probe_paths(&service.probe.parse, "CF auto-solve probe")?;
+    }
+    if service.enabled && service.api_key_enc.trim().is_empty() {
+        let references_api_key = (service.turnstile.enabled
+            && (super::captcha::template_references_api_key(&service.turnstile.submit)
+                || (service.turnstile.poll.enabled
+                    && super::captcha::template_references_api_key(
+                        &service.turnstile.poll.request,
+                    ))))
+            || (service.cf_clearance.enabled
+                && (super::captcha::template_references_api_key(&service.cf_clearance.submit)
+                    || (service.cf_clearance.poll.enabled
+                        && super::captcha::template_references_api_key(
+                            &service.cf_clearance.poll.request,
+                        ))))
+            || (service.probe.enabled
+                && super::captcha::template_references_api_key(&service.probe.request));
+        if references_api_key {
+            return Err(format!(
+                "CF auto-solve service '{}' references {{{{apiKey}}}} but no API key is configured",
+                service.name.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_captcha_settings(
     db: &SqliteDbState,
     record: &TaskCaptchaSettingsRecord,
 ) -> Result<(), String> {
-    validate_http_url(&record.base_url, "CF auto-solve service URL")?;
-    if !(MIN_CAPTCHA_TIMEOUT_SECS..=MAX_CAPTCHA_TIMEOUT_SECS).contains(&record.timeout_secs) {
-        return Err("CF auto-solve timeout must be between 10 and 180 seconds".to_string());
-    }
     if let Some(selection) = &record.proxy_selection {
         validate_captcha_proxy_selection(db, selection)?;
     }
-    if record.enabled && record.api_key_enc.trim().is_empty() {
-        return Err("CF auto-solve is enabled but no API key is configured".to_string());
+    if record.services.len() > MAX_CAPTCHA_SERVICES {
+        return Err(format!(
+            "At most {MAX_CAPTCHA_SERVICES} CF auto-solve services can be configured"
+        ));
+    }
+    let mut seen_ids = HashSet::new();
+    for service in &record.services {
+        let id = service.id.trim();
+        if id.is_empty() {
+            return Err("CF auto-solve service ID cannot be empty".to_string());
+        }
+        if !seen_ids.insert(id.to_string()) {
+            return Err(format!("Duplicate CF auto-solve service id '{id}'"));
+        }
+        validate_captcha_service(service)?;
+    }
+    if record.enabled && !record.services.iter().any(|service| service.enabled) {
+        return Err(
+            "CF auto-solve is enabled but no solving service is enabled; disable CF auto-solve first or enable a service"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1675,27 +2187,76 @@ pub fn save_captcha_settings(
     paths: &PluginPaths,
     patch: TaskCaptchaSettingsPatch,
 ) -> Result<TaskCaptchaSettingsView, String> {
+    let record = preview_save_captcha_settings(db, paths, &patch)?;
+    persist_captcha_settings(db, record)
+}
+
+pub fn add_captcha_service(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    patch: TaskCaptchaServicePatch,
+) -> Result<TaskCaptchaSettingsView, String> {
+    let record = preview_add_captcha_service(db, paths, &patch)?;
+    persist_captcha_settings(db, record)
+}
+
+pub fn update_captcha_service(
+    db: &SqliteDbState,
+    paths: &PluginPaths,
+    service_id: &str,
+    patch: TaskCaptchaServicePatch,
+) -> Result<TaskCaptchaSettingsView, String> {
+    let record = preview_update_captcha_service(db, paths, service_id, &patch)?;
+    persist_captcha_settings(db, record)
+}
+
+pub fn delete_captcha_service(
+    db: &SqliteDbState,
+    _paths: &PluginPaths,
+    service_id: &str,
+) -> Result<TaskCaptchaSettingsView, String> {
+    let service_id = service_id.trim();
     let mut record = get_captcha_settings_record(db)?;
-    apply_captcha_patch(paths, &mut record, &patch)?;
-    validate_captcha_settings(db, &record)?;
-    let value = record_to_value(&record)?;
-    db.with_conn(|conn| {
-        db_put(
-            conn,
-            table(PluginEntityKind::TaskCaptchaSettings),
-            CAPTCHA_SETTINGS_ID,
-            &value,
-        )
-    })?;
-    Ok(TaskCaptchaSettingsView {
-        enabled: record.enabled,
-        base_url: record.base_url,
-        has_api_key: !record.api_key_enc.trim().is_empty(),
-        timeout_secs: record.timeout_secs,
-        proxy_selection: record
-            .proxy_selection
-            .unwrap_or_else(ProxySelection::inherit),
-    })
+    let index = record
+        .services
+        .iter()
+        .position(|service| service.id == service_id)
+        .ok_or_else(|| format!("CF auto-solve service '{service_id}' was not found"))?;
+    record.services.remove(index);
+    persist_captcha_settings(db, record)
+}
+
+pub fn reorder_captcha_services(
+    db: &SqliteDbState,
+    _paths: &PluginPaths,
+    service_ids: &[String],
+) -> Result<TaskCaptchaSettingsView, String> {
+    let record = get_captcha_settings_record(db)?;
+    let normalized: Vec<String> = service_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .collect();
+    let mut seen = HashSet::new();
+    for id in &normalized {
+        if !seen.insert(id.clone()) {
+            return Err(format!("Duplicate CF auto-solve service id '{id}'"));
+        }
+    }
+    if normalized.len() != record.services.len() {
+        return Err("CF auto-solve service order must list every configured service exactly once".to_string());
+    }
+    let mut reordered = Vec::with_capacity(record.services.len());
+    for id in &normalized {
+        let service = record
+            .services
+            .iter()
+            .find(|service| service.id == *id)
+            .ok_or_else(|| format!("CF auto-solve service '{id}' was not found"))?;
+        reordered.push(service.clone());
+    }
+    let mut next = record;
+    next.services = reordered;
+    persist_captcha_settings(db, next)
 }
 
 pub fn decrypt_captcha_api_key(paths: &PluginPaths, envelope: &str) -> Result<String, String> {
@@ -3515,46 +4076,104 @@ mod tests {
         assert!(record.next_run_at.unwrap() > nominal);
     }
 
-    #[test]
-    fn captcha_settings_defaults_to_disabled_with_the_service_url() {
-        let db = test_db();
-        let record = get_captcha_settings_record(&db).unwrap();
-        assert_eq!(record, TaskCaptchaSettingsRecord::default());
-        assert!(!record.enabled);
-        assert_eq!(record.base_url, super::super::types::DEFAULT_CAPTCHA_BASE_URL);
-        assert!(record.api_key_enc.is_empty());
-        assert_eq!(record.timeout_secs, 60);
-        assert!(record.proxy_selection.is_none());
+    fn custom_service_patch(name: &str, base_url: &str) -> TaskCaptchaServicePatch {
+        TaskCaptchaServicePatch {
+            preset: Some(TaskCaptchaServicePreset::Custom),
+            name: Some(name.to_string()),
+            base_url: Some(base_url.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn stored_captcha_value(db: &SqliteDbState) -> Value {
+        db.with_conn(|conn| {
+            db_get(
+                conn,
+                table(PluginEntityKind::TaskCaptchaSettings),
+                CAPTCHA_SETTINGS_ID,
+            )
+        })
+        .unwrap()
+        .expect("stored captcha row")
     }
 
     #[test]
-    fn captcha_settings_ignore_the_legacy_proxy_field_and_views_expose_only_selection() {
-        let record: TaskCaptchaSettingsRecord = serde_json::from_value(serde_json::json!({
+    fn captcha_settings_default_to_schema_v2_with_no_services() {
+        let db = test_db();
+        let record = get_captcha_settings_record(&db).unwrap();
+        assert_eq!(record, TaskCaptchaSettingsRecord::default());
+        assert_eq!(record.schema_version, CAPTCHA_SETTINGS_SCHEMA_VERSION);
+        assert!(!record.enabled);
+        assert!(record.services.is_empty());
+        assert!(record.proxy_selection.is_none());
+
+        let temp = tempfile::tempdir().unwrap();
+        let view = get_captcha_settings_view(&db, &PluginPaths::new(temp.path())).unwrap();
+        assert_eq!(view.proxy_selection, ProxySelection::inherit());
+        assert!(view.services.is_empty());
+    }
+
+    #[test]
+    fn captcha_settings_discard_legacy_or_corrupt_records() {
+        let db = test_db();
+        let legacy = serde_json::json!({
             "enabled": true,
             "baseUrl": "https://captcha.example.com",
             "apiKeyEnc": "enc:v1:abc",
             "timeoutSecs": 30,
             "proxy": "http://user:secret-pass@legacy-proxy.example:8080"
-        }))
+        });
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                table(PluginEntityKind::TaskCaptchaSettings),
+                CAPTCHA_SETTINGS_ID,
+                &legacy,
+            )
+        })
         .unwrap();
-        assert!(record.proxy_selection.is_none());
+        assert_eq!(
+            get_captcha_settings_record(&db).unwrap(),
+            TaskCaptchaSettingsRecord::default()
+        );
 
-        let view = TaskCaptchaSettingsView {
-            enabled: true,
-            base_url: "https://captcha.example.com".to_string(),
-            has_api_key: true,
-            timeout_secs: 30,
-            proxy_selection: ProxySelection::inherit(),
-        };
-        let value = serde_json::to_value(view).unwrap();
-        assert_eq!(value["proxySelection"]["mode"], "inherit");
-        assert!(value["proxySelection"].get("proxyId").is_none());
-        assert!(value.get("proxy").is_none());
-        assert!(!value.to_string().contains("secret-pass"));
+        let wrong_version = serde_json::json!({
+            "schemaVersion": 1,
+            "enabled": true,
+            "services": []
+        });
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                table(PluginEntityKind::TaskCaptchaSettings),
+                CAPTCHA_SETTINGS_ID,
+                &wrong_version,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            get_captcha_settings_record(&db).unwrap(),
+            TaskCaptchaSettingsRecord::default()
+        );
+
+        let corrupt = serde_json::json!({ "schemaVersion": "two", "services": "nope" });
+        db.with_conn(|conn| {
+            db_put(
+                conn,
+                table(PluginEntityKind::TaskCaptchaSettings),
+                CAPTCHA_SETTINGS_ID,
+                &corrupt,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            get_captcha_settings_record(&db).unwrap(),
+            TaskCaptchaSettingsRecord::default()
+        );
     }
 
     #[test]
-    fn saving_captcha_settings_encrypts_the_api_key_and_keeps_it_when_blank() {
+    fn saving_captcha_settings_seals_service_keys_and_preserves_blank_keys() {
         let temp = tempfile::tempdir().unwrap();
         let paths = PluginPaths::new(temp.path());
         let db = test_db();
@@ -3578,64 +4197,73 @@ mod tests {
             &paths,
             TaskCaptchaSettingsPatch {
                 enabled: Some(true),
-                base_url: Some("  https://captcha.example.com///  ".to_string()),
-                api_key: Some("  cf-secret-key  ".to_string()),
-                timeout_secs: Some(45),
                 proxy_selection: Some(ProxySelection::profile(profile.id.clone())),
-                ..Default::default()
+                services: Some(vec![TaskCaptchaServicePatch {
+                    preset: Some(TaskCaptchaServicePreset::Custom),
+                    name: Some("  Primary  ".to_string()),
+                    base_url: Some("  https://captcha.example.com///  ".to_string()),
+                    api_key: Some("  cf-secret-key  ".to_string()),
+                    timeout_secs: Some(45),
+                    ..Default::default()
+                }]),
             },
         )
         .unwrap();
         assert!(view.enabled);
-        assert_eq!(view.base_url, "https://captcha.example.com");
-        assert!(view.has_api_key);
-        assert_eq!(view.timeout_secs, 45);
         assert_eq!(view.proxy_selection, ProxySelection::profile(profile.id.clone()));
+        assert_eq!(view.services.len(), 1);
+        let service = &view.services[0];
+        assert!(!service.id.is_empty());
+        assert_eq!(service.name, "Primary");
+        assert_eq!(service.base_url, "https://captcha.example.com");
+        assert_eq!(service.preset, TaskCaptchaServicePreset::Custom);
+        assert!(service.has_api_key);
+        assert_eq!(service.timeout_secs, 45);
 
-        let raw = db
-            .with_conn(|conn| {
-                db_get(
-                    conn,
-                    table(PluginEntityKind::TaskCaptchaSettings),
-                    CAPTCHA_SETTINGS_ID,
-                )
-            })
-            .unwrap()
-            .expect("stored captcha row");
+        let raw = stored_captcha_value(&db);
         let raw_text = raw.to_string();
+        assert_eq!(raw["schemaVersion"], 2);
         assert!(!raw_text.contains("cf-secret-key"), "{raw_text}");
         assert!(!raw_text.contains("proxy-user"), "{raw_text}");
         assert!(!raw_text.contains("proxy-secret-pass"), "{raw_text}");
         assert_eq!(raw["proxySelection"]["mode"], "profile");
         assert_eq!(raw["proxySelection"]["proxyId"], profile.id);
-        assert!(raw.get("proxy").is_none(), "{raw_text}");
-        let api_key_enc = raw["apiKeyEnc"].as_str().expect("apiKeyEnc field");
+        let api_key_enc = raw["services"][0]["apiKeyEnc"]
+            .as_str()
+            .expect("service apiKeyEnc");
         assert!(api_key_enc.starts_with("enc:v1:"), "{api_key_enc}");
         assert_eq!(
             decrypt_captcha_api_key(&paths, api_key_enc).unwrap(),
             "cf-secret-key"
         );
 
-        // Updating other fields with a blank key keeps the stored envelope and
-        // the proxy selection.
+        // Re-saving with a blank key keeps the stored envelope.
+        let service_id = service.id.clone();
         let view = save_captcha_settings(
             &db,
             &paths,
             TaskCaptchaSettingsPatch {
-                timeout_secs: Some(90),
-                api_key: Some("   ".to_string()),
+                services: Some(vec![TaskCaptchaServicePatch {
+                    id: Some(service_id.clone()),
+                    api_key: Some("   ".to_string()),
+                    timeout_secs: Some(90),
+                    ..Default::default()
+                }]),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert!(view.has_api_key);
-        assert_eq!(view.timeout_secs, 90);
-        assert_eq!(view.base_url, "https://captcha.example.com");
-        assert_eq!(view.proxy_selection, ProxySelection::profile(profile.id.clone()));
-        let record = get_captcha_settings_record(&db).unwrap();
-        assert_eq!(record.api_key_enc, api_key_enc);
+        assert!(view.services[0].has_api_key);
+        assert_eq!(view.services[0].timeout_secs, 90);
+        assert_eq!(view.services[0].name, "Primary");
+        assert_eq!(
+            stored_captcha_value(&db)["services"][0]["apiKeyEnc"]
+                .as_str()
+                .unwrap(),
+            api_key_enc
+        );
 
-        // `inherit` clears the stored selection.
+        // `inherit` clears the stored proxy selection.
         let view = save_captcha_settings(
             &db,
             &paths,
@@ -3648,22 +4276,127 @@ mod tests {
         assert_eq!(view.proxy_selection, ProxySelection::inherit());
         assert!(get_captcha_settings_record(&db).unwrap().proxy_selection.is_none());
 
-        // clearApiKey drops it; disabling is required before saving without a key.
-        let view = save_captcha_settings(
+        // Clearing the key is allowed after disabling the global switch.
+        save_captcha_settings(
             &db,
             &paths,
             TaskCaptchaSettingsPatch {
                 enabled: Some(false),
-                clear_api_key: Some(true),
+                services: Some(vec![TaskCaptchaServicePatch {
+                    id: Some(service_id),
+                    enabled: Some(false),
+                    clear_api_key: Some(true),
+                    ..Default::default()
+                }]),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert!(!view.has_api_key);
-        assert!(get_captcha_settings_record(&db).unwrap().api_key_enc.is_empty());
-        let view = get_captcha_settings_view(&db, &paths).unwrap();
-        assert!(!view.has_api_key);
-        assert_eq!(view.timeout_secs, 90);
+        let record = get_captcha_settings_record(&db).unwrap();
+        assert!(record.services[0].api_key_enc.is_empty());
+        assert_eq!(
+            get_captcha_settings_view(&db, &paths)
+                .unwrap()
+                .services[0]
+                .has_api_key,
+            false
+        );
+        assert_eq!(
+            stored_captcha_value(&db)["services"][0]["apiKeyEnc"],
+            ""
+        );
+    }
+
+    #[test]
+    fn masked_secret_headers_round_trip_and_placeholders_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let mut template = super::super::captcha::custom_service_template().turnstile.submit;
+        template.headers = vec![super::super::types::TaskCaptchaKeyValue {
+            name: "Authorization".to_string(),
+            value: "Bearer literal-secret".to_string(),
+        }];
+        let view = add_captcha_service(
+            &db,
+            &paths,
+            TaskCaptchaServicePatch {
+                preset: Some(TaskCaptchaServicePreset::Custom),
+                name: Some("Header Service".to_string()),
+                base_url: Some("https://solver.example.com".to_string()),
+                api_key: Some("sk-service-key".to_string()),
+                turnstile: Some(TaskCaptchaActionConfig {
+                    enabled: true,
+                    submit: template,
+                    poll: super::super::captcha::custom_service_template().turnstile.poll,
+                    parse: super::super::captcha::custom_service_template().turnstile.parse,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let service = view.services[0].clone();
+        assert_eq!(service.turnstile.submit.headers[0].value, "***");
+        assert!(service.has_api_key);
+        let raw_text = stored_captcha_value(&db).to_string();
+        assert!(raw_text.contains("Bearer literal-secret"));
+
+        // Round-tripping the masked view keeps the stored literal header.
+        let updated = update_captcha_service(
+            &db,
+            &paths,
+            &service.id,
+            TaskCaptchaServicePatch {
+                turnstile: Some(service.turnstile.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.services[0].turnstile.submit.headers[0].value, "***");
+        let record = get_captcha_settings_record(&db).unwrap();
+        assert_eq!(
+            record.services[0].turnstile.submit.headers[0].value,
+            "Bearer literal-secret"
+        );
+
+        // A masked header with no stored counterpart is rejected.
+        let mut masked = super::super::captcha::custom_service_template().turnstile.submit;
+        masked.headers = vec![super::super::types::TaskCaptchaKeyValue {
+            name: "Authorization".to_string(),
+            value: "***".to_string(),
+        }];
+        let error = add_captcha_service(
+            &db,
+            &paths,
+            TaskCaptchaServicePatch {
+                preset: Some(TaskCaptchaServicePreset::Custom),
+                name: Some("Bad Header".to_string()),
+                base_url: Some("https://solver.example.com".to_string()),
+                turnstile: Some(TaskCaptchaActionConfig {
+                    enabled: true,
+                    submit: masked,
+                    poll: super::super::captcha::custom_service_template().turnstile.poll,
+                    parse: super::super::captcha::custom_service_template().turnstile.parse,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("redaction placeholder"), "{error}");
+
+        // The API key field never accepts the redaction placeholder.
+        let error = update_captcha_service(
+            &db,
+            &paths,
+            &service.id,
+            TaskCaptchaServicePatch {
+                api_key: Some("***".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("redaction placeholder"), "{error}");
     }
 
     #[test]
@@ -3676,34 +4409,6 @@ mod tests {
             &db,
             &paths,
             TaskCaptchaSettingsPatch {
-                base_url: Some("ftp://captcha.example.com".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("CF auto-solve service URL"), "{error}");
-
-        for timeout in [9, 181] {
-            let error = save_captcha_settings(
-                &db,
-                &paths,
-                TaskCaptchaSettingsPatch {
-                    timeout_secs: Some(timeout),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err();
-            assert!(
-                error.contains("between 10 and 180 seconds"),
-                "{timeout}: {error}"
-            );
-        }
-
-        // The system proxy mode cannot be forwarded to the cloud solver.
-        let error = save_captcha_settings(
-            &db,
-            &paths,
-            TaskCaptchaSettingsPatch {
                 proxy_selection: Some(ProxySelection::system()),
                 ..Default::default()
             },
@@ -3711,7 +4416,6 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("system proxy mode"), "{error}");
 
-        // inherit / direct must not carry a stray profile id.
         for mode in ["inherit", "direct"] {
             let error = save_captcha_settings(
                 &db,
@@ -3728,7 +4432,6 @@ mod tests {
             assert!(error.contains("does not accept a proxyId"), "{mode}: {error}");
         }
 
-        // A profile must exist.
         let error = save_captcha_settings(
             &db,
             &paths,
@@ -3794,13 +4497,284 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(error.contains("no API key is configured"), "{error}");
+        assert!(error.contains("no solving service is enabled"), "{error}");
+
+        // Service-level validation errors.
+        let mut bad = super::super::captcha::custom_service_template();
+        bad.name = "Bad".to_string();
+        bad.id = "bad".to_string();
+        bad.base_url = "ftp://captcha.example.com".to_string();
+        assert!(validate_captcha_service(&bad).unwrap_err().contains("service URL"));
+
+        bad.base_url = "https://captcha.example.com".to_string();
+        bad.timeout_secs = 9;
+        assert!(validate_captcha_service(&bad)
+            .unwrap_err()
+            .contains("between 10 and 180 seconds"));
+
+        bad.timeout_secs = 60;
+        bad.name.clear();
+        assert!(validate_captcha_service(&bad).unwrap_err().contains("name cannot be empty"));
+
+        bad.name = "Bad".to_string();
+        bad.turnstile.enabled = false;
+        bad.cf_clearance.enabled = false;
+        assert!(validate_captcha_service(&bad)
+            .unwrap_err()
+            .contains("must enable Turnstile or cf_clearance"));
+
+        bad.turnstile.enabled = true;
+        bad.turnstile.poll.interval_ms = 50;
+        assert!(validate_captcha_service(&bad)
+            .unwrap_err()
+            .contains("poll interval"));
+
+        bad.turnstile.poll.interval_ms = 1000;
+        bad.turnstile.parse.token_paths = vec!["$[".to_string()];
+        assert!(validate_captcha_service(&bad)
+            .unwrap_err()
+            .contains("Invalid JSONPath"));
+        bad.turnstile.parse.token_paths = vec!["$.solution.token".to_string()];
+
+        bad.turnstile.parse.token_paths.clear();
+        assert!(validate_captcha_service(&bad)
+            .unwrap_err()
+            .contains("token JSONPath"));
+
+        let mut authenticated_submit =
+            super::super::captcha::custom_service_template().turnstile.submit;
+        authenticated_submit.headers = vec![super::super::types::TaskCaptchaKeyValue {
+            name: "Authorization".to_string(),
+            value: "Bearer {{apiKey}}".to_string(),
+        }];
+        let custom_template = super::super::captcha::custom_service_template();
+        let error = save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                enabled: Some(true),
+                services: Some(vec![TaskCaptchaServicePatch {
+                    preset: Some(TaskCaptchaServicePreset::Custom),
+                    name: Some("Needs Key".to_string()),
+                    base_url: Some("https://solver.example.com".to_string()),
+                    turnstile: Some(TaskCaptchaActionConfig {
+                        enabled: true,
+                        submit: authenticated_submit,
+                        poll: custom_template.turnstile.poll,
+                        parse: custom_template.turnstile.parse,
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("{{apiKey}}"), "{error}");
 
         // Failed saves never persist anything.
         assert_eq!(
             get_captcha_settings_record(&db).unwrap(),
             TaskCaptchaSettingsRecord::default()
         );
+
+        // The service list is bounded.
+        let mut record = TaskCaptchaSettingsRecord::default();
+        let too_many = vec![TaskCaptchaServicePatch::default(); MAX_CAPTCHA_SERVICES + 1];
+        let error = apply_captcha_patch(
+            &paths,
+            &mut record,
+            &TaskCaptchaSettingsPatch {
+                services: Some(too_many),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("At most"), "{error}");
+    }
+
+    #[test]
+    fn flare_solverr_service_adds_without_api_key_and_apply_patch_supports_preset() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let view = add_captcha_service(
+            &db,
+            &paths,
+            TaskCaptchaServicePatch {
+                preset: Some(TaskCaptchaServicePreset::FlareSolverr),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.services.len(), 1);
+        let service = &view.services[0];
+        assert_eq!(service.name, "FlareSolverr（自部署）");
+        assert_eq!(service.preset, TaskCaptchaServicePreset::FlareSolverr);
+        assert_eq!(service.base_url, "http://127.0.0.1:8191");
+        assert!(!service.has_api_key);
+        assert!(service.enabled);
+        assert!(!service.turnstile.enabled);
+        assert!(service.cf_clearance.enabled);
+        assert!(!service.cf_clearance.poll.enabled);
+        assert!(service.probe.enabled);
+        assert_eq!(service.probe.request.url, "{{baseUrl}}/health");
+        let raw = stored_captcha_value(&db);
+        assert_eq!(raw["services"][0]["preset"], "flaresolverr");
+        assert_eq!(raw["services"][0]["apiKeyEnc"], "");
+
+        // A full-list patch creates FlareSolverr services from the same preset.
+        let mut record = TaskCaptchaSettingsRecord::default();
+        apply_captcha_patch(
+            &paths,
+            &mut record,
+            &TaskCaptchaSettingsPatch {
+                services: Some(vec![TaskCaptchaServicePatch {
+                    preset: Some(TaskCaptchaServicePreset::FlareSolverr),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(record.services.len(), 1);
+        assert_eq!(
+            record.services[0].preset,
+            TaskCaptchaServicePreset::FlareSolverr
+        );
+        assert_eq!(record.services[0].base_url, "http://127.0.0.1:8191");
+        assert!(!record.services[0].cf_clearance.poll.enabled);
+    }
+
+    #[test]
+    fn captcha_service_crud_add_update_delete_and_reorder() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let first = add_captcha_service(
+            &db,
+            &paths,
+            custom_service_patch("Service A", "https://a.example.com/"),
+        )
+        .unwrap();
+        assert_eq!(first.services.len(), 1);
+        let first_id = first.services[0].id.clone();
+        assert!(!first_id.is_empty());
+        assert_eq!(first.services[0].base_url, "https://a.example.com");
+        assert_eq!(first.services[0].preset, TaskCaptchaServicePreset::Custom);
+
+        let second = add_captcha_service(
+            &db,
+            &paths,
+            TaskCaptchaServicePatch {
+                preset: Some(TaskCaptchaServicePreset::Custom),
+                name: Some("Service B".to_string()),
+                base_url: Some("https://b.example.com".to_string()),
+                api_key: Some("key-b".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(second.services.len(), 2);
+        let second_id = second.services[1].id.clone();
+        assert!(second.services[1].has_api_key);
+        let raw = stored_captcha_value(&db);
+        let second_key = raw["services"][1]["apiKeyEnc"].as_str().unwrap();
+        assert_eq!(decrypt_captcha_api_key(&paths, second_key).unwrap(), "key-b");
+
+        let duplicate = add_captcha_service(
+            &db,
+            &paths,
+            TaskCaptchaServicePatch {
+                id: Some(first_id.clone()),
+                preset: Some(TaskCaptchaServicePreset::Custom),
+                name: Some("Dup".to_string()),
+                base_url: Some("https://dup.example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(duplicate.contains("already exists"), "{duplicate}");
+
+        let updated = update_captcha_service(
+            &db,
+            &paths,
+            &first_id,
+            TaskCaptchaServicePatch {
+                name: Some("Service A2".to_string()),
+                base_url: Some("https://a2.example.com".to_string()),
+                timeout_secs: Some(30),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.services[0].name, "Service A2");
+        assert_eq!(updated.services[0].base_url, "https://a2.example.com");
+        assert_eq!(updated.services[0].timeout_secs, 30);
+
+        let missing = update_captcha_service(
+            &db,
+            &paths,
+            "missing",
+            TaskCaptchaServicePatch::default(),
+        )
+        .unwrap_err();
+        assert!(missing.contains("not found"), "{missing}");
+
+        let reordered = reorder_captcha_services(
+            &db,
+            &paths,
+            &[second_id.clone(), first_id.clone()],
+        )
+        .unwrap();
+        assert_eq!(reordered.services[0].id, second_id);
+        assert_eq!(reordered.services[1].id, first_id);
+
+        let bad_order = reorder_captcha_services(&db, &paths, &[second_id.clone()]).unwrap_err();
+        assert!(bad_order.contains("every configured service"), "{bad_order}");
+        let duplicate_order = reorder_captcha_services(
+            &db,
+            &paths,
+            &[second_id.clone(), second_id.clone()],
+        )
+        .unwrap_err();
+        assert!(duplicate_order.contains("Duplicate"), "{duplicate_order}");
+        let unknown_order =
+            reorder_captcha_services(&db, &paths, &[second_id.clone(), "unknown".to_string()])
+                .unwrap_err();
+        assert!(unknown_order.contains("not found"), "{unknown_order}");
+
+        let deleted = delete_captcha_service(&db, &paths, &first_id).unwrap();
+        assert_eq!(deleted.services.len(), 1);
+        assert_eq!(deleted.services[0].id, second_id);
+        let missing_delete = delete_captcha_service(&db, &paths, &first_id).unwrap_err();
+        assert!(missing_delete.contains("not found"), "{missing_delete}");
+
+        // Enabling the global switch requires at least one enabled service, so
+        // deleting the last enabled service is refused until it is disabled.
+        save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let refused = delete_captcha_service(&db, &paths, &second_id).unwrap_err();
+        assert!(refused.contains("disable CF auto-solve first"), "{refused}");
+        save_captcha_settings(
+            &db,
+            &paths,
+            TaskCaptchaSettingsPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let empty = delete_captcha_service(&db, &paths, &second_id).unwrap();
+        assert!(empty.services.is_empty());
     }
 
     #[test]
@@ -3814,5 +4788,237 @@ mod tests {
         assert!(error.contains("not configured"), "{error}");
         let error = decrypt_captcha_api_key(&paths, "enc:v1:not-base64!").unwrap_err();
         assert!(error.contains("could not be decrypted"), "{error}");
+    }
+
+    #[test]
+    fn task_proxy_selection_is_normalized_persisted_patched_and_duplicated() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        // New tasks default to inherit (stored as None).
+        let saved = save_task(&db, &paths, task_input("demo")).unwrap();
+        assert_eq!(saved.proxy_selection, ProxySelection::inherit());
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .proxy_selection,
+            None
+        );
+
+        // Explicit profile selection persists and is trimmed/normalized.
+        let mut profile_input = task_input("demo");
+        profile_input.id = Some(saved.id.clone());
+        profile_input.proxy_selection = Some(ProxySelection {
+            mode: " Profile ".to_string(),
+            proxy_id: Some("  corp  ".to_string()),
+        });
+        let updated = save_task(&db, &paths, profile_input).unwrap();
+        assert_eq!(updated.proxy_selection, ProxySelection::profile("corp"));
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .proxy_selection,
+            Some(ProxySelection::profile("corp"))
+        );
+
+        // An update that omits proxySelection keeps the stored override.
+        let mut rename = task_input("demo");
+        rename.id = Some(saved.id.clone());
+        rename.name = "Renamed".to_string();
+        let renamed = save_task(&db, &paths, rename).unwrap();
+        assert_eq!(renamed.proxy_selection, ProxySelection::profile("corp"));
+
+        // `inherit` collapses to None on save.
+        let mut clear = task_input("demo");
+        clear.id = Some(saved.id.clone());
+        clear.proxy_selection = Some(ProxySelection::inherit());
+        let cleared = save_task(&db, &paths, clear).unwrap();
+        assert_eq!(cleared.proxy_selection, ProxySelection::inherit());
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .proxy_selection,
+            None
+        );
+
+        // Invalid selections are rejected.
+        let mut invalid = task_input("demo");
+        invalid.id = Some(saved.id.clone());
+        invalid.proxy_selection = Some(ProxySelection {
+            mode: "bogus".to_string(),
+            proxy_id: None,
+        });
+        assert!(save_task(&db, &paths, invalid).is_err());
+
+        // patch_task sets, validates and clears the override.
+        let patched = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                proxy_selection: Some(ProxySelection::profile(" office ")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(patched.proxy_selection, ProxySelection::profile("office"));
+        let system = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                proxy_selection: Some(ProxySelection::system()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(system.proxy_selection, ProxySelection::system());
+        let untouched = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(untouched.proxy_selection, ProxySelection::system());
+        let inherited = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                proxy_selection: Some(ProxySelection::inherit()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(inherited.proxy_selection, ProxySelection::inherit());
+        assert!(patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                proxy_selection: Some(ProxySelection {
+                    mode: "profile".to_string(),
+                    proxy_id: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Duplicate keeps the selection.
+        patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                proxy_selection: Some(ProxySelection::profile("corp")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let duplicate = duplicate_task(&db, &paths, &saved.id).unwrap();
+        assert_eq!(duplicate.proxy_selection, ProxySelection::profile("corp"));
+    }
+
+    #[test]
+    fn manifest_sync_keeps_task_proxy_selection_and_defaults_new_tasks_to_inherit() {
+        use crate::plugins::types::{InstalledPluginRecord, PluginKind, PluginTaskManifest};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        let mut plugin = InstalledPluginRecord {
+            id: "demo-plugin".to_string(),
+            enabled: true,
+            kind: PluginKind::Extension,
+            tasks: vec![PluginTaskManifest {
+                id: "checkin".to_string(),
+                title: "Check-in".to_string(),
+                runner: TaskRunner::Sandbox,
+                entry: "tasks/checkin.js".to_string(),
+                ..PluginTaskManifest::default()
+            }],
+            ..InstalledPluginRecord::default()
+        };
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+        let created = list_tasks_for_plugin(&db, &paths, "demo-plugin").unwrap();
+        assert_eq!(created[0].proxy_selection, ProxySelection::inherit());
+
+        patch_task(
+            &db,
+            &paths,
+            &created[0].id,
+            ScheduledTaskPatchInput {
+                proxy_selection: Some(ProxySelection::profile("corp")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        plugin.tasks.push(PluginTaskManifest {
+            id: "refresh".to_string(),
+            title: "Refresh".to_string(),
+            runner: TaskRunner::Event,
+            tab_id: Some("board".to_string()),
+            ..PluginTaskManifest::default()
+        });
+        plugin.tasks[0].title = "Renamed".to_string();
+        sync_manifest_tasks_for_plugin(&db, &paths, &plugin).unwrap();
+
+        let records = list_task_records(&db).unwrap();
+        let checkin = records
+            .iter()
+            .find(|task| task.plugin_task_id.as_deref() == Some("checkin"))
+            .unwrap();
+        assert_eq!(
+            checkin.proxy_selection,
+            Some(ProxySelection::profile("corp"))
+        );
+        let refresh = records
+            .iter()
+            .find(|task| task.plugin_task_id.as_deref() == Some("refresh"))
+            .unwrap();
+        assert_eq!(refresh.proxy_selection, None);
+    }
+
+    #[test]
+    fn reveal_task_secret_returns_saved_values_and_reports_missing_items() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+        let mut input = task_input("demo");
+        input
+            .secrets
+            .insert("token".to_string(), "plain-secret".to_string());
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        assert_eq!(
+            reveal_task_secret(&db, &paths, &saved.id, " token ").unwrap(),
+            Some("plain-secret".to_string())
+        );
+        assert_eq!(
+            reveal_task_secret(&db, &paths, &saved.id, "missing").unwrap(),
+            None
+        );
+
+        let error = reveal_task_secret(&db, &paths, "missing-task", "token").unwrap_err();
+        assert!(error.contains("was not found"), "{error}");
+        assert!(reveal_task_secret(&db, &paths, "  ", "token").is_err());
+        assert!(reveal_task_secret(&db, &paths, &saved.id, "  ").is_err());
+        // Views still expose only key-presence flags.
+        assert_eq!(saved.saved_secrets.get("token"), Some(&true));
+        assert!(!serde_json::to_string(&saved)
+            .unwrap()
+            .contains("plain-secret"));
     }
 }

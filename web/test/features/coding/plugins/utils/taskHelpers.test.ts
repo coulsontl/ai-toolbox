@@ -12,9 +12,15 @@ import type {
   PluginTaskScript,
   PluginTaskView,
 } from '../../../../../services/pluginsApi.ts';
+import type {
+  ProxyProfile,
+  ProxySelection,
+} from '../../../../../services/proxyPoolApi.ts';
 import {
+  MASKED_SECRET_DISPLAY,
   TASK_CRON_PRESETS,
   TASK_TIMEZONE_PRESETS,
+  buildTaskProxySelectionPayload,
   canDeletePluginTask,
   collectManifestTaskTemplates,
   collectTemplateScriptItems,
@@ -24,14 +30,24 @@ import {
   filterScheduledTasks,
   filterTaskScripts,
   formatTaskDuration,
+  formatTaskProxyBadge,
   formatTaskScheduleSummary,
   formatTaskTimestamp,
   isFieldVisible,
+  isMaskedSecretDisplay,
+  isSavedUnmodifiedTaskSecret,
+  isSubmitableTaskSecretValue,
+  isTaskProxySelectionEqual,
+  isTaskProxySelectionValid,
+  isTaskSecretField,
   manifestTaskItemKey,
   nonSecretTaskValues,
   normalizeTaskListSortMode,
+  normalizeTaskProxySelection,
   resolveManifestTaskTitle,
+  resolveMaskedSecretInput,
   resolveTaskFieldsAndActions,
+  resolveTaskSecretFieldState,
   scriptTaskItemKey,
   selectTaskRowStatusChips,
   sortTaskInstances,
@@ -165,6 +181,16 @@ test('defaultValuesForFields seeds controls and skips secret defaults', () => {
   });
 });
 
+test('defaultValuesForFields skips password defaults even without an explicit secret flag', () => {
+  assert.deepEqual(
+    defaultValuesForFields([
+      field({ key: 'pin', type: 'password', defaultValue: '1234' }),
+      field({ key: 'name', defaultValue: 'alice' }),
+    ]),
+    { name: 'alice' },
+  );
+});
+
 test('isFieldVisible follows when.equals and compares string values', () => {
   const conditional = field({
     key: 'webhook',
@@ -223,6 +249,16 @@ test('validateDeclarativeFields checks visible required fields only', () => {
     ),
     [],
   );
+});
+
+test('validateDeclarativeFields recognises password fields as saved secrets without an explicit secret flag', () => {
+  const fields = [
+    field({ key: 'pin', type: 'password', required: true }),
+    field({ key: 'note', required: true }),
+  ];
+  assert.deepEqual(validateDeclarativeFields(fields, { note: 'ok' }, {}), ['pin']);
+  assert.deepEqual(validateDeclarativeFields(fields, { note: 'ok' }, { pin: true }), []);
+  assert.deepEqual(validateDeclarativeFields(fields, { note: 'ok', pin: '1234' }, {}), []);
 });
 
 test('formatTaskScheduleSummary recognizes daily, hourly and interval schedules', () => {
@@ -1009,4 +1045,327 @@ test('collectTemplateScriptItems appends unlisted rows in template-first order a
     'script:demo',
     'manifest:template-plugin:sync',
   ]);
+});
+
+const proxyProfileFixture = (patch: Partial<ProxyProfile> = {}): ProxyProfile => ({
+  id: 'corp',
+  name: 'Corp Proxy',
+  protocol: 'http',
+  host: '127.0.0.1',
+  port: 7890,
+  enabled: true,
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+  ...patch,
+});
+
+test('normalizeTaskProxySelection folds missing/invalid modes to inherit and trims profile ids', () => {
+  assert.deepEqual(normalizeTaskProxySelection(undefined), { mode: 'inherit', proxyId: null });
+  assert.deepEqual(normalizeTaskProxySelection(null), { mode: 'inherit', proxyId: null });
+  assert.deepEqual(
+    normalizeTaskProxySelection({ mode: 'inherit', proxyId: 'stale' }),
+    { mode: 'inherit', proxyId: null },
+  );
+  assert.deepEqual(
+    normalizeTaskProxySelection({ mode: 'system', proxyId: 'stale' }),
+    { mode: 'system', proxyId: null },
+  );
+  assert.deepEqual(
+    normalizeTaskProxySelection({ mode: 'direct', proxyId: 'stale' }),
+    { mode: 'direct', proxyId: null },
+  );
+  assert.deepEqual(
+    normalizeTaskProxySelection({ mode: 'profile', proxyId: '  corp  ' }),
+    { mode: 'profile', proxyId: 'corp' },
+  );
+  assert.deepEqual(
+    normalizeTaskProxySelection({ mode: 'profile', proxyId: '   ' }),
+    { mode: 'profile', proxyId: null },
+  );
+  assert.deepEqual(
+    normalizeTaskProxySelection({ mode: 'bogus' as ProxySelection['mode'], proxyId: 'x' }),
+    { mode: 'inherit', proxyId: null },
+  );
+});
+
+test('isTaskProxySelectionEqual compares normalized selections', () => {
+  assert.equal(isTaskProxySelectionEqual(undefined, { mode: 'inherit' }), true);
+  assert.equal(
+    isTaskProxySelectionEqual({ mode: 'inherit', proxyId: 'x' }, { mode: 'inherit', proxyId: null }),
+    true,
+  );
+  assert.equal(
+    isTaskProxySelectionEqual({ mode: 'profile', proxyId: ' corp ' }, { mode: 'profile', proxyId: 'corp' }),
+    true,
+  );
+  assert.equal(
+    isTaskProxySelectionEqual({ mode: 'profile', proxyId: 'corp' }, { mode: 'profile', proxyId: 'other' }),
+    false,
+  );
+  assert.equal(
+    isTaskProxySelectionEqual({ mode: 'profile', proxyId: null }, { mode: 'profile', proxyId: undefined }),
+    true,
+  );
+  assert.equal(
+    isTaskProxySelectionEqual({ mode: 'system' }, { mode: 'direct' }),
+    false,
+  );
+});
+
+test('isTaskProxySelectionValid requires an enabled matching profile only in profile mode', () => {
+  const profiles = [
+    proxyProfileFixture(),
+    proxyProfileFixture({ id: 'disabled', name: 'Disabled', enabled: false }),
+  ];
+  assert.equal(isTaskProxySelectionValid({ mode: 'inherit' }, profiles), true);
+  assert.equal(isTaskProxySelectionValid({ mode: 'system' }, []), true);
+  assert.equal(isTaskProxySelectionValid({ mode: 'direct' }, []), true);
+  assert.equal(isTaskProxySelectionValid({ mode: 'profile', proxyId: 'corp' }, profiles), true);
+  assert.equal(isTaskProxySelectionValid({ mode: 'profile', proxyId: ' corp ' }, profiles), true);
+  assert.equal(isTaskProxySelectionValid({ mode: 'profile', proxyId: 'disabled' }, profiles), false);
+  assert.equal(isTaskProxySelectionValid({ mode: 'profile', proxyId: 'missing' }, profiles), false);
+  assert.equal(isTaskProxySelectionValid({ mode: 'profile', proxyId: null }, profiles), false);
+  assert.equal(isTaskProxySelectionValid({ mode: 'profile', proxyId: '' }, profiles), false);
+});
+
+test('buildTaskProxySelectionPayload drops stale profile ids for non-profile modes', () => {
+  assert.deepEqual(
+    buildTaskProxySelectionPayload({ mode: 'inherit', proxyId: 'corp' }),
+    { mode: 'inherit', proxyId: null },
+  );
+  assert.deepEqual(
+    buildTaskProxySelectionPayload({ mode: 'system', proxyId: 'corp' }),
+    { mode: 'system', proxyId: null },
+  );
+  assert.deepEqual(
+    buildTaskProxySelectionPayload({ mode: 'direct', proxyId: 'corp' }),
+    { mode: 'direct', proxyId: null },
+  );
+  assert.deepEqual(
+    buildTaskProxySelectionPayload({ mode: 'profile', proxyId: ' corp ' }),
+    { mode: 'profile', proxyId: 'corp' },
+  );
+  assert.deepEqual(
+    buildTaskProxySelectionPayload({ mode: 'profile', proxyId: '  ' }),
+    { mode: 'profile', proxyId: null },
+  );
+});
+
+test('formatTaskProxyBadge hides inherit and flags disabled or missing profiles', () => {
+  const profiles = [
+    proxyProfileFixture(),
+    proxyProfileFixture({ id: 'unnamed', name: '   ' }),
+    proxyProfileFixture({ id: 'disabled', name: 'Old Proxy', enabled: false }),
+  ];
+  const labels = {
+    direct: 'Direct',
+    system: 'System',
+    profile: (name: string) => `Proxy: ${name}`,
+    missingProfile: 'Proxy unavailable',
+  };
+  assert.equal(formatTaskProxyBadge(undefined, profiles, labels), null);
+  assert.equal(formatTaskProxyBadge(null, profiles, labels), null);
+  assert.equal(formatTaskProxyBadge({ mode: 'inherit' }, profiles, labels), null);
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'direct' }, profiles, labels),
+    { label: 'Direct', warning: false },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'system' }, profiles, labels),
+    { label: 'System', warning: false },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'profile', proxyId: 'corp' }, profiles, labels),
+    { label: 'Proxy: Corp Proxy', warning: false },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'profile', proxyId: 'unnamed' }, profiles, labels),
+    { label: 'Proxy: unnamed', warning: false },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'profile', proxyId: 'disabled' }, profiles, labels),
+    { label: 'Proxy: Old Proxy', warning: true },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'profile', proxyId: 'missing' }, profiles, labels),
+    { label: 'Proxy unavailable', warning: true },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'profile', proxyId: null }, profiles, labels),
+    { label: 'Proxy unavailable', warning: true },
+  );
+});
+
+test('formatTaskProxyBadge treats unavailable profile pools as non-warning fallbacks', () => {
+  const labels = {
+    direct: 'Direct',
+    system: 'System',
+    profile: (name: string) => `Proxy: ${name}`,
+    missingProfile: 'Proxy unavailable',
+  };
+  const loaded = [
+    proxyProfileFixture(),
+    proxyProfileFixture({ id: 'disabled', name: 'Old Proxy', enabled: false }),
+  ];
+  // Load failure: unresolved profile shows its id without a warning.
+  assert.deepEqual(
+    formatTaskProxyBadge(
+      { mode: 'profile', proxyId: 'corp' },
+      [],
+      labels,
+      { profilesUnavailable: true },
+    ),
+    { label: 'Proxy: corp', warning: false },
+  );
+  // Loading: profile badges stay hidden until the pool settles to avoid flicker.
+  assert.equal(
+    formatTaskProxyBadge(
+      { mode: 'profile', proxyId: 'corp' },
+      [],
+      labels,
+      { profilesUnavailable: true, profilesLoading: true },
+    ),
+    null,
+  );
+  // Profile mode without an id has nothing to fall back to.
+  assert.equal(
+    formatTaskProxyBadge(
+      { mode: 'profile', proxyId: null },
+      [],
+      labels,
+      { profilesUnavailable: true },
+    ),
+    null,
+  );
+  // Once a matching profile exists the normal match/disabled logic applies.
+  assert.deepEqual(
+    formatTaskProxyBadge(
+      { mode: 'profile', proxyId: 'corp' },
+      loaded,
+      labels,
+      { profilesUnavailable: true },
+    ),
+    { label: 'Proxy: Corp Proxy', warning: false },
+  );
+  assert.deepEqual(
+    formatTaskProxyBadge(
+      { mode: 'profile', proxyId: 'disabled' },
+      loaded,
+      labels,
+      { profilesUnavailable: true },
+    ),
+    { label: 'Proxy: Old Proxy', warning: true },
+  );
+  // Without profilesUnavailable a missing profile remains a warning.
+  assert.deepEqual(
+    formatTaskProxyBadge({ mode: 'profile', proxyId: 'corp' }, [], labels, {}),
+    { label: 'Proxy unavailable', warning: true },
+  );
+  // Direct/system badges ignore pool availability.
+  assert.deepEqual(
+    formatTaskProxyBadge(
+      { mode: 'direct' },
+      [],
+      labels,
+      { profilesUnavailable: true, profilesLoading: true },
+    ),
+    { label: 'Direct', warning: false },
+  );
+});
+
+test('isTaskSecretField recognises secret flags and password inputs', () => {
+  assert.equal(isTaskSecretField({ type: 'text' }), false);
+  assert.equal(isTaskSecretField({ type: 'text', secret: true }), true);
+  assert.equal(isTaskSecretField({ type: 'password' }), true);
+  assert.equal(isTaskSecretField({ type: 'textarea', secret: true }), true);
+  assert.equal(isTaskSecretField({ type: 'textarea' }), false);
+});
+
+test('resolveTaskSecretFieldState covers saved, edited, cleared and empty states', () => {
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: true, cleared: false, draft: '', touched: false }),
+    'saved',
+  );
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: true, cleared: false, draft: 'typed' }),
+    'edited',
+  );
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: true, cleared: false, draft: '', touched: true }),
+    'edited',
+  );
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: false, cleared: false, draft: 'new' }),
+    'edited',
+  );
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: true, cleared: true, draft: '', touched: true }),
+    'cleared',
+  );
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: false, cleared: true, draft: '' }),
+    'cleared',
+  );
+  assert.equal(
+    resolveTaskSecretFieldState({ saved: false, cleared: false, draft: '', touched: false }),
+    'empty',
+  );
+});
+
+test('isSavedUnmodifiedTaskSecret is true only for untouched saved secrets', () => {
+  assert.equal(
+    isSavedUnmodifiedTaskSecret({ saved: true, cleared: false, draft: '', touched: false }),
+    true,
+  );
+  assert.equal(
+    isSavedUnmodifiedTaskSecret({ saved: true, cleared: false, draft: '' }),
+    true,
+  );
+  assert.equal(
+    isSavedUnmodifiedTaskSecret({ saved: true, cleared: true, draft: '' }),
+    false,
+  );
+  assert.equal(
+    isSavedUnmodifiedTaskSecret({ saved: true, cleared: false, draft: '', touched: true }),
+    false,
+  );
+  assert.equal(
+    isSavedUnmodifiedTaskSecret({ saved: true, cleared: false, draft: 'x' }),
+    false,
+  );
+  assert.equal(
+    isSavedUnmodifiedTaskSecret({ saved: false, cleared: false, draft: '' }),
+    false,
+  );
+});
+
+test('resolveMaskedSecretInput strips mask bullets from input made on the mask', () => {
+  assert.equal(MASKED_SECRET_DISPLAY, '••••••••••••');
+  // Typing replaces the selected mask with the real secret.
+  assert.equal(resolveMaskedSecretInput('s3cret-value'), 's3cret-value');
+  // Appending or prepending without selecting the mask keeps only new text.
+  assert.equal(resolveMaskedSecretInput(`${MASKED_SECRET_DISPLAY}abc`), 'abc');
+  assert.equal(resolveMaskedSecretInput(`abc${MASKED_SECRET_DISPLAY}`), 'abc');
+  assert.equal(resolveMaskedSecretInput('•••••abc•••••••'), 'abc');
+  // Backspacing part or all of the mask yields an empty draft.
+  assert.equal(resolveMaskedSecretInput('•••••••••••'), '');
+  assert.equal(resolveMaskedSecretInput(''), '');
+  // Pasted multiline secrets keep their line breaks.
+  assert.equal(resolveMaskedSecretInput('a=1\nb=2'), 'a=1\nb=2');
+});
+
+test('isMaskedSecretDisplay and isSubmitableTaskSecretValue never accept the mask', () => {
+  assert.equal(isMaskedSecretDisplay(MASKED_SECRET_DISPLAY), true);
+  assert.equal(isMaskedSecretDisplay('•••••'), true);
+  assert.equal(isMaskedSecretDisplay('  ••••••  '), true);
+  assert.equal(isMaskedSecretDisplay(''), false);
+  assert.equal(isMaskedSecretDisplay('s3cret'), false);
+
+  assert.equal(isSubmitableTaskSecretValue(MASKED_SECRET_DISPLAY), false);
+  assert.equal(isSubmitableTaskSecretValue('•••••'), false);
+  assert.equal(isSubmitableTaskSecretValue(''), false);
+  assert.equal(isSubmitableTaskSecretValue('   '), false);
+  assert.equal(isSubmitableTaskSecretValue('s3cret'), true);
+  assert.equal(isSubmitableTaskSecretValue('  s3cret  '), true);
+  assert.equal(isSubmitableTaskSecretValue('a=1\nb=2'), true);
 });

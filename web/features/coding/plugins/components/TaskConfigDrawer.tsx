@@ -16,6 +16,7 @@ import { AppSwitch } from '@/components/common/AppSwitch';
 import {
   patchPluginTask,
   previewPluginTaskCron,
+  revealPluginTaskSecret,
   runPluginTaskAction,
   savePluginTask,
   type InstalledPluginRecord,
@@ -24,12 +25,19 @@ import {
   type PluginTaskSchedule,
   type PluginTaskScript,
   type PluginTaskView,
+  type ProxySelection,
 } from '@/services';
+import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import { formatPluginError } from '../utils/pluginFormatters';
 import {
   TASK_CRON_PRESETS,
+  buildTaskProxySelectionPayload,
   defaultValuesForFields,
   formatTaskTimestamp,
+  isSubmitableTaskSecretValue,
+  isTaskProxySelectionEqual,
+  isTaskProxySelectionValid,
+  normalizeTaskProxySelection,
   resolveManifestTaskTitle,
   resolveTaskFieldsAndActions,
   taskRunnerLabel,
@@ -39,6 +47,7 @@ import {
   type ResolvedTaskDefinition,
   type TaskCronPresetId,
 } from '../utils/taskHelpers';
+import ChannelProxySelect from './ChannelProxySelect';
 import TaskDeclarativeForm, { type TaskActionFeedback } from './TaskDeclarativeForm';
 import styles from './TaskOverlays.module.less';
 
@@ -105,6 +114,12 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     : '';
   const initializedKeyRef = React.useRef<string | null>(null);
   const previewSeqRef = React.useRef(0);
+  const revealSeqRef = React.useRef(0);
+  const {
+    profiles: proxyProfiles,
+    loading: proxyProfilesLoading,
+    loadFailed: proxyProfilesLoadFailed,
+  } = useProxyProfiles(open);
 
   const [name, setName] = React.useState('');
   const [description, setDescription] = React.useState('');
@@ -113,9 +128,13 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const [notifyOnFailure, setNotifyOnFailure] = React.useState(true);
   const [maxRetries, setMaxRetries] = React.useState(0);
   const [retryDelayMinutes, setRetryDelayMinutes] = React.useState(10);
+  const [proxySelection, setProxySelection] = React.useState<ProxySelection>({ mode: 'inherit' });
   const [values, setValues] = React.useState<Record<string, unknown>>({});
   const [secretValues, setSecretValues] = React.useState<Record<string, string>>({});
   const [clearSecrets, setClearSecrets] = React.useState<string[]>([]);
+  const [revealedSecrets, setRevealedSecrets] = React.useState<Record<string, string>>({});
+  const [revealingSecretKeys, setRevealingSecretKeys] = React.useState<Record<string, boolean>>({});
+  const [editedSecretKeys, setEditedSecretKeys] = React.useState<string[]>([]);
   const [statusSummary, setStatusSummary] = React.useState<Record<string, string>>({});
   const [scheduleMode, setScheduleMode] = React.useState<ScheduleMode>('cron');
   const [dailyTime, setDailyTime] = React.useState('09:00');
@@ -133,6 +152,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const editingTask = activeTarget?.kind === 'edit' ? activeTarget.task : null;
   const newScript = activeTarget?.kind === 'new' ? activeTarget.script : null;
   const newManifest = activeTarget?.kind === 'new-manifest' ? activeTarget : null;
+  const currentRunner = editingTask?.runner
+    ?? newManifest?.manifestTask.runner
+    ?? 'sandbox';
 
   const resolution = React.useMemo<ResolvedTaskDefinition & { manifestTask?: PluginTaskManifest }>(() => {
     if (activeTarget?.kind === 'edit') {
@@ -164,10 +186,18 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   React.useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null;
+      revealSeqRef.current += 1;
+      setRevealedSecrets({});
+      setRevealingSecretKeys({});
+      setEditedSecretKeys([]);
       return;
     }
     if (!target || initializedKeyRef.current === targetKey) return;
     initializedKeyRef.current = targetKey;
+    revealSeqRef.current += 1;
+    setRevealedSecrets({});
+    setRevealingSecretKeys({});
+    setEditedSecretKeys([]);
 
     const task = target.kind === 'edit' ? target.task : null;
     const script = target.kind === 'new' ? target.script : null;
@@ -218,6 +248,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     });
     setSecretValues({});
     setClearSecrets([]);
+    setProxySelection(normalizeTaskProxySelection(task?.proxySelection));
     setStatusSummary(task?.statusSummary ?? {});
     setFeedback(null);
     setActionBusyId(null);
@@ -311,11 +342,79 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     return '';
   }, [editingTask, newManifest, newScript, resolution, t]);
 
+  const handleRevealSecret = async (key: string): Promise<string | null> => {
+    if (!editingTask) return null;
+    const cached = revealedSecrets[key];
+    if (cached !== undefined) return cached;
+    if (revealingSecretKeys[key]) return null;
+    const sequence = revealSeqRef.current;
+    setRevealingSecretKeys((current) => ({ ...current, [key]: true }));
+    try {
+      const value = await revealPluginTaskSecret(editingTask.id, key);
+      if (sequence !== revealSeqRef.current) return null;
+      if (typeof value !== 'string') {
+        message.error(t('plugins.tasks.config.revealSecretMissing'));
+        return null;
+      }
+      setRevealedSecrets((current) => ({ ...current, [key]: value }));
+      return value;
+    } catch (error) {
+      if (sequence !== revealSeqRef.current) return null;
+      message.error(
+        t('plugins.tasks.config.revealSecretFailed', { error: formatPluginError(error) }),
+      );
+      return null;
+    } finally {
+      if (sequence === revealSeqRef.current) {
+        setRevealingSecretKeys((current) => {
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
   const handleSecretChange = (key: string, value: string) => {
-    setSecretValues((current) => ({ ...current, [key]: value }));
-    if (value.trim()) {
+    const savedSecret = Boolean(editingTask?.savedSecrets?.[key]);
+    if (savedSecret && value === '') {
+      // Emptying a saved secret (visible or masked) means "clear it on save":
+      // the form shows the cleared hint/undo action, required validation sees
+      // no value and the backend receives the key in clearSecrets. Typing again
+      // removes the key from clearSecrets and resumes normal editing.
+      setClearSecrets((current) => (
+        current.includes(key) ? current : [...current, key]
+      ));
+      setSecretValues((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      setEditedSecretKeys((current) => current.filter((item) => item !== key));
+      return;
+    }
+    if (value.trim() && clearSecrets.includes(key)) {
       setClearSecrets((current) => current.filter((item) => item !== key));
     }
+    const revealedValue = revealedSecrets[key];
+    const matchesRevealed = !clearSecrets.includes(key)
+      && revealedValue !== undefined
+      && value === revealedValue;
+    if (matchesRevealed) {
+      // Reverting to the exact revealed plaintext is not an edit; drop the
+      // draft so hiding again returns to the fixed-length mask.
+      setSecretValues((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      setEditedSecretKeys((current) => current.filter((item) => item !== key));
+      return;
+    }
+    setSecretValues((current) => ({ ...current, [key]: value }));
+    setEditedSecretKeys((current) => (
+      current.includes(key) ? current : [...current, key]
+    ));
   };
 
   const handleClearSecretChange = (key: string, clear: boolean) => {
@@ -323,7 +422,12 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
       clear ? [...new Set([...current, key])] : current.filter((item) => item !== key)
     ));
     if (clear) {
-      setSecretValues((current) => ({ ...current, [key]: '' }));
+      setSecretValues((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      setEditedSecretKeys((current) => current.filter((item) => item !== key));
     }
   };
 
@@ -365,8 +469,12 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
       message.info(t('plugins.tasks.config.saveBeforeAction'));
       return;
     }
+    if (!isTaskProxySelectionEqual(proxySelection, editingTask.proxySelection)) {
+      message.info(t('plugins.tasks.config.saveProxyBeforeAction'));
+      return;
+    }
     const hasUnsavedSecrets = clearSecrets.length > 0
-      || Object.values(secretValues).some((value) => value.trim() !== '');
+      || editedSecretKeys.some((key) => (secretValues[key] ?? '').trim() !== '');
     if (hasUnsavedSecrets) {
       message.info(t('plugins.tasks.config.saveSecretsBeforeAction'));
       return;
@@ -406,14 +514,38 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
       setFormError(t('plugins.tasks.config.cronRequired'));
       return;
     }
+    const unchangedOnLoadFailure = proxyProfilesLoadFailed
+      && Boolean(editingTask)
+      && isTaskProxySelectionEqual(proxySelection, editingTask?.proxySelection);
+    if (
+      currentRunner !== 'event'
+      && proxySelection.mode === 'profile'
+      && !proxyProfilesLoading
+      && !unchangedOnLoadFailure
+      && !isTaskProxySelectionValid(proxySelection, proxyProfiles)
+    ) {
+      setFormError(t('plugins.tasks.config.proxyProfileRequired'));
+      return;
+    }
+    // Event-runner tasks never show the proxy selector and keep no usable
+    // frontend proxy field, so they must not overwrite it on save.
+    const proxySelectionPayload = currentRunner === 'event'
+      ? {}
+      : { proxySelection: buildTaskProxySelectionPayload(proxySelection) };
+    const secrets = Object.fromEntries(
+      editedSecretKeys
+        .map((key) => [key, secretValues[key] ?? ''] as const)
+        .filter(([, value]) => isSubmitableTaskSecretValue(value)),
+    );
+    const clearedKeys = clearSecrets.filter((key) => !secrets[key]);
     const effectiveSecrets: Record<string, boolean> = {
       ...(editingTask?.savedSecrets ?? {}),
     };
-    for (const [key, value] of Object.entries(secretValues)) {
-      if (value.trim()) effectiveSecrets[key] = true;
+    for (const key of Object.keys(secrets)) {
+      effectiveSecrets[key] = true;
     }
-    for (const key of clearSecrets) {
-      if (!secretValues[key]?.trim()) delete effectiveSecrets[key];
+    for (const key of clearedKeys) {
+      delete effectiveSecrets[key];
     }
     const missing = validateDeclarativeFields(resolution.fields, values, effectiveSecrets);
     if (missing.length > 0) {
@@ -432,10 +564,6 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         : { kind: 'cron', expr: effectiveCron };
     const normalizedMaxRetries = Math.min(5, Math.max(0, Math.round(maxRetries)));
     const normalizedRetryDelay = Math.min(180, Math.max(1, Math.round(retryDelayMinutes)));
-    const secrets = Object.fromEntries(
-      Object.entries(secretValues).filter(([, value]) => value.trim() !== ''),
-    );
-    const clearedKeys = clearSecrets.filter((key) => !secrets[key]);
     setSaving(true);
     setFormError(null);
     try {
@@ -451,6 +579,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           schedule,
           jitterMinutes,
           timeoutSecs,
+          ...proxySelectionPayload,
           enabled: true,
           notifyAllowed,
           notifyOnFailure,
@@ -476,6 +605,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           schedule,
           jitterMinutes,
           timeoutSecs,
+          ...proxySelectionPayload,
           enabled: true,
           notifyAllowed,
           notifyOnFailure,
@@ -492,6 +622,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           schedule,
           jitterMinutes,
           timeoutSecs,
+          ...proxySelectionPayload,
           notifyAllowed,
           notifyOnFailure,
           maxRetries: normalizedMaxRetries,
@@ -586,6 +717,23 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
             <span className={styles.formLabel}>{t('plugins.tasks.config.source')}</span>
             <span className={styles.readonlyValue}>{sourceLabel}</span>
           </div>
+          {currentRunner !== 'event' ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.proxy')}</span>
+              <div className={styles.formControlStack}>
+                <ChannelProxySelect
+                  context="task"
+                  value={proxySelection}
+                  onChange={setProxySelection}
+                  disabled={saving}
+                  profiles={proxyProfiles}
+                  profilesLoading={proxyProfilesLoading}
+                  profilesLoadFailed={proxyProfilesLoadFailed}
+                />
+                <span className={styles.formHelper}>{t('plugins.tasks.config.proxyHint')}</span>
+              </div>
+            </div>
+          ) : null}
           <div className={styles.formRow}>
             <span className={styles.formLabel}>{t('plugins.tasks.config.timeout')}</span>
             <div className={styles.formControlStack}>
@@ -826,6 +974,10 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
             clearSecrets={clearSecrets}
             onSecretChange={handleSecretChange}
             onClearSecretChange={handleClearSecretChange}
+            revealedSecrets={revealedSecrets}
+            revealingSecretKeys={revealingSecretKeys}
+            onRevealSecret={handleRevealSecret}
+            resetKey={`${targetKey}:${open ? 'open' : 'closed'}`}
             actions={resolution.actions}
             onAction={(action) => handleAction(action.id)}
             actionBusyId={actionBusyId}

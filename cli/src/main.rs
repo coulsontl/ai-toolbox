@@ -11,10 +11,10 @@ use args::{
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
     PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginPagePolicyCommand,
-    PluginSearchCommand, PluginSearchConfigFields, PluginSettingsFields, PluginTaskCaptchaCommand,
-    PluginTaskNotifyCommand,
+    PluginSearchCommand, PluginSearchConfigFields, PluginSettingsFields,
+    PluginTaskCaptchaCommand, PluginTaskCaptchaServiceCommand, PluginTaskNotifyCommand,
     PluginTaskScriptsCommand, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
-    TaskCaptchaProxyMode,
+    TaskCaptchaPreset, TaskCaptchaProxyMode,
     ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, SkillsCommand,
     TaskCreateFields, TaskUpdateFields, TakeoverMode,
 };
@@ -582,66 +582,147 @@ fn validate_plugin_tasks_command(command: &PluginTasksCommand) -> Result<(), Fai
             PluginTaskCaptchaCommand::Get => {}
             PluginTaskCaptchaCommand::Set {
                 enabled,
-                base_url,
-                timeout_secs,
                 proxy_mode,
                 proxy_profile_id,
-                clear_api_key,
-                api_key_env,
-                api_key_stdin,
                 json_body,
             } => {
                 if enabled.is_none()
-                    && base_url.is_none()
-                    && timeout_secs.is_none()
                     && proxy_mode.is_none()
                     && proxy_profile_id.is_none()
-                    && !*clear_api_key
-                    && api_key_env.is_none()
-                    && !*api_key_stdin
                     && json_body.is_none()
                 {
                     return Err(Failure::Usage(
-                        "Provide at least one of --enabled, --base-url, --timeout-secs, --proxy-mode, --proxy-profile-id, --clear-api-key, --api-key-env, --api-key-stdin or --json-body"
+                        "Provide at least one of --enabled, --proxy-mode, --proxy-profile-id or --json-body"
                             .to_string(),
                     ));
-                }
-                if api_key_env.is_some() && *api_key_stdin {
-                    return Err(Failure::Usage(
-                        "--api-key-env and --api-key-stdin cannot be combined".to_string(),
-                    ));
-                }
-                if *clear_api_key && (api_key_env.is_some() || *api_key_stdin) {
-                    return Err(Failure::Usage(
-                        "--clear-api-key cannot be combined with --api-key-env or --api-key-stdin"
-                            .to_string(),
-                    ));
-                }
-                if *api_key_stdin && json_body.as_deref() == Some("-") {
-                    return Err(Failure::Usage(
-                        "--api-key-stdin cannot be combined with --json-body - (both read stdin)"
-                            .to_string(),
-                    ));
-                }
-                if let Some(env_name) = api_key_env {
-                    read_captcha_env_key(env_name)?;
-                }
-                if let Some(base_url) = base_url {
-                    require_non_empty(base_url, "--base-url")?;
-                }
-                if let Some(seconds) = timeout_secs {
-                    validate_captcha_timeout_secs(*seconds)?;
                 }
                 validate_captcha_proxy_flags(*proxy_mode, proxy_profile_id.as_deref())?;
                 if let Some(json_body) = json_body {
                     require_non_empty(json_body, "--json-body")?;
                 }
             }
-            PluginTaskCaptchaCommand::Test { json_body } => {
+            PluginTaskCaptchaCommand::Test {
+                service_id,
+                json_body,
+            } => {
+                if let Some(service_id) = service_id {
+                    require_non_empty(service_id, "--service-id")?;
+                }
                 if let Some(json_body) = json_body {
                     require_non_empty(json_body, "--json-body")?;
                 }
             }
+            PluginTaskCaptchaCommand::Service { command } => match command {
+                PluginTaskCaptchaServiceCommand::Add {
+                    name,
+                    base_url,
+                    timeout_secs,
+                    api_key_env,
+                    api_key_stdin,
+                    json_body,
+                    ..
+                } => {
+                    if api_key_env.is_some() && *api_key_stdin {
+                        return Err(Failure::Usage(
+                            "--api-key-env and --api-key-stdin cannot be combined".to_string(),
+                        ));
+                    }
+                    if *api_key_stdin && json_body.as_deref() == Some("-") {
+                        return Err(Failure::Usage(
+                            "--api-key-stdin cannot be combined with --json-body - (both read stdin)"
+                                .to_string(),
+                        ));
+                    }
+                    if let Some(env_name) = api_key_env {
+                        read_captcha_env_key(env_name)?;
+                    }
+                    if let Some(name) = name {
+                        require_non_empty(name, "--name")?;
+                    }
+                    if let Some(base_url) = base_url {
+                        require_non_empty(base_url, "--base-url")?;
+                    }
+                    if let Some(seconds) = timeout_secs {
+                        validate_captcha_timeout_secs(*seconds)?;
+                    }
+                    if let Some(json_body) = json_body {
+                        require_non_empty(json_body, "--json-body")?;
+                    }
+                }
+                PluginTaskCaptchaServiceCommand::Update {
+                    service_id,
+                    name,
+                    preset,
+                    base_url,
+                    timeout_secs,
+                    enabled,
+                    clear_api_key,
+                    api_key_env,
+                    api_key_stdin,
+                    json_body,
+                } => {
+                    require_non_empty(service_id, "service id")?;
+                    if name.is_none()
+                        && preset.is_none()
+                        && base_url.is_none()
+                        && timeout_secs.is_none()
+                        && enabled.is_none()
+                        && !*clear_api_key
+                        && api_key_env.is_none()
+                        && !*api_key_stdin
+                        && json_body.is_none()
+                    {
+                        return Err(Failure::Usage(
+                            "Provide at least one of --name, --preset, --base-url, --timeout-secs, --enabled, --clear-api-key, --api-key-env, --api-key-stdin or --json-body"
+                                .to_string(),
+                        ));
+                    }
+                    if api_key_env.is_some() && *api_key_stdin {
+                        return Err(Failure::Usage(
+                            "--api-key-env and --api-key-stdin cannot be combined".to_string(),
+                        ));
+                    }
+                    if *clear_api_key && (api_key_env.is_some() || *api_key_stdin) {
+                        return Err(Failure::Usage(
+                            "--clear-api-key cannot be combined with --api-key-env or --api-key-stdin"
+                                .to_string(),
+                        ));
+                    }
+                    if *api_key_stdin && json_body.as_deref() == Some("-") {
+                        return Err(Failure::Usage(
+                            "--api-key-stdin cannot be combined with --json-body - (both read stdin)"
+                                .to_string(),
+                        ));
+                    }
+                    if let Some(env_name) = api_key_env {
+                        read_captcha_env_key(env_name)?;
+                    }
+                    if let Some(name) = name {
+                        require_non_empty(name, "--name")?;
+                    }
+                    if let Some(base_url) = base_url {
+                        require_non_empty(base_url, "--base-url")?;
+                    }
+                    if let Some(seconds) = timeout_secs {
+                        validate_captcha_timeout_secs(*seconds)?;
+                    }
+                    if let Some(json_body) = json_body {
+                        require_non_empty(json_body, "--json-body")?;
+                        // Do not consume stdin in local validation; the request
+                        // builder checks it once before connecting.
+                        if *clear_api_key && json_body.as_str() != "-" {
+                            let body = read_json_object(json_body, "--json-body")?;
+                            validate_captcha_service_clear_api_key_json(true, &body)?;
+                        }
+                    }
+                }
+                PluginTaskCaptchaServiceCommand::Delete { service_id } => {
+                    require_non_empty(service_id, "service id")?;
+                }
+                PluginTaskCaptchaServiceCommand::Reorder { service_ids } => {
+                    normalize_captcha_service_ids(service_ids)?;
+                }
+            },
         },
     }
     Ok(())
@@ -700,6 +781,7 @@ fn validate_task_create_fields(fields: &TaskCreateFields) -> Result<(), Failure>
     for spec in &fields.secret_envs {
         parse_task_secret_env_spec(spec)?;
     }
+    task_proxy_selection(fields.proxy_mode.as_deref(), fields.proxy_id.as_deref())?;
     Ok(())
 }
 
@@ -738,7 +820,57 @@ fn validate_task_update_fields(fields: &TaskUpdateFields) -> Result<(), Failure>
     for key in &fields.clear_secrets {
         require_non_empty(key, "secret key")?;
     }
+    task_proxy_selection(fields.proxy_mode.as_deref(), fields.proxy_id.as_deref())?;
     Ok(())
+}
+
+/// Build the `proxySelection` JSON body from `--proxy-mode` / `--proxy-id`.
+///
+/// `inherit|system|direct` take no id; `profile` requires a non-empty
+/// `--proxy-id`; `--proxy-id` is only meaningful with `--proxy-mode profile`.
+fn task_proxy_selection(
+    proxy_mode: Option<&str>,
+    proxy_id: Option<&str>,
+) -> Result<Option<Value>, Failure> {
+    let Some(raw_mode) = proxy_mode else {
+        if proxy_id.is_some() {
+            return Err(Failure::Usage(
+                "--proxy-id requires --proxy-mode profile".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let mode = raw_mode.trim().to_ascii_lowercase();
+    if mode.is_empty() {
+        return Err(Failure::Usage(
+            "--proxy-mode must be one of inherit, system, direct or profile".to_string(),
+        ));
+    }
+    if !matches!(mode.as_str(), "inherit" | "system" | "direct" | "profile") {
+        return Err(Failure::Usage(format!(
+            "Invalid --proxy-mode '{raw_mode}': expected inherit, system, direct or profile"
+        )));
+    }
+    let trimmed_id = proxy_id.map(str::trim);
+    if let Some(id) = trimmed_id {
+        if id.is_empty() {
+            return Err(Failure::Usage("--proxy-id must not be empty".to_string()));
+        }
+    }
+    if mode == "profile" {
+        let Some(id) = trimmed_id else {
+            return Err(Failure::Usage(
+                "--proxy-mode profile requires --proxy-id".to_string(),
+            ));
+        };
+        return Ok(Some(json!({ "mode": "profile", "proxyId": id })));
+    }
+    if trimmed_id.is_some() {
+        return Err(Failure::Usage(format!(
+            "--proxy-id is only allowed with --proxy-mode profile (got '{mode}')"
+        )));
+    }
+    Ok(Some(json!({ "mode": mode })))
 }
 
 fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
@@ -1499,61 +1631,150 @@ fn build_task_captcha_request(command: &PluginTaskCaptchaCommand) -> Result<Task
         },
         PluginTaskCaptchaCommand::Set {
             enabled,
-            base_url,
-            timeout_secs,
             proxy_mode,
             proxy_profile_id,
-            clear_api_key,
-            api_key_env,
-            api_key_stdin,
             json_body,
-        } => {
-            if api_key_env.is_some() && *api_key_stdin {
-                return Err(Failure::Usage(
-                    "--api-key-env and --api-key-stdin cannot be combined".to_string(),
-                ));
-            }
-            if *clear_api_key && (api_key_env.is_some() || *api_key_stdin) {
-                return Err(Failure::Usage(
-                    "--clear-api-key cannot be combined with --api-key-env or --api-key-stdin"
-                        .to_string(),
-                ));
-            }
-            if *api_key_stdin && json_body.as_deref() == Some("-") {
-                return Err(Failure::Usage(
-                    "--api-key-stdin cannot be combined with --json-body - (both read stdin)"
-                        .to_string(),
-                ));
-            }
-            let api_key = if let Some(env_name) = api_key_env {
-                Some(read_captcha_env_key(env_name)?)
-            } else if *api_key_stdin {
-                Some(read_secret_stdin()?)
-            } else {
-                None
-            };
-            TaskRequest {
-                method: Method::Put,
-                path: "/v1/plugins/tasks/captcha".to_string(),
-                body: Some(task_captcha_set_body(
-                    *enabled,
-                    base_url.as_deref(),
-                    *timeout_secs,
-                    *proxy_mode,
-                    proxy_profile_id.as_deref(),
-                    *clear_api_key,
-                    api_key.as_deref(),
-                    json_body.as_deref(),
-                )?),
-            }
-        }
-        PluginTaskCaptchaCommand::Test { json_body } => TaskRequest {
+        } => TaskRequest {
+            method: Method::Put,
+            path: "/v1/plugins/tasks/captcha".to_string(),
+            body: Some(task_captcha_set_body(
+                *enabled,
+                *proxy_mode,
+                proxy_profile_id.as_deref(),
+                json_body.as_deref(),
+            )?),
+        },
+        PluginTaskCaptchaCommand::Test {
+            service_id,
+            json_body,
+        } => TaskRequest {
             method: Method::Post,
             path: "/v1/plugins/tasks/captcha/test".to_string(),
-            body: Some(task_captcha_test_body(json_body.as_deref())?),
+            body: Some(task_captcha_test_body(
+                service_id.as_deref(),
+                json_body.as_deref(),
+            )?),
+        },
+        PluginTaskCaptchaCommand::Service { command } => match command {
+            PluginTaskCaptchaServiceCommand::Add {
+                preset,
+                name,
+                base_url,
+                timeout_secs,
+                enabled,
+                api_key_env,
+                api_key_stdin,
+                json_body,
+            } => {
+                let api_key = read_captcha_key_source(api_key_env.as_deref(), *api_key_stdin)?;
+                TaskRequest {
+                    method: Method::Post,
+                    path: "/v1/plugins/tasks/captcha/services".to_string(),
+                    body: Some(task_captcha_service_body(
+                        *preset,
+                        name.as_deref(),
+                        base_url.as_deref(),
+                        *timeout_secs,
+                        *enabled,
+                        false,
+                        api_key.as_deref(),
+                        json_body.as_deref(),
+                        false,
+                    )?),
+                }
+            }
+            PluginTaskCaptchaServiceCommand::Update {
+                service_id,
+                name,
+                preset,
+                base_url,
+                timeout_secs,
+                enabled,
+                clear_api_key,
+                api_key_env,
+                api_key_stdin,
+                json_body,
+            } => {
+                let id = require_non_empty(service_id, "service id")?;
+                let api_key = read_captcha_key_source(api_key_env.as_deref(), *api_key_stdin)?;
+                TaskRequest {
+                    method: Method::Patch,
+                    path: format!(
+                        "/v1/plugins/tasks/captcha/services/{}",
+                        encode_segment(id)
+                    ),
+                    body: Some(task_captcha_service_update_body(
+                        *preset,
+                        name.as_deref(),
+                        base_url.as_deref(),
+                        *timeout_secs,
+                        *enabled,
+                        *clear_api_key,
+                        api_key.as_deref(),
+                        json_body.as_deref(),
+                    )?),
+                }
+            }
+            PluginTaskCaptchaServiceCommand::Delete { service_id } => {
+                let id = require_non_empty(service_id, "service id")?;
+                TaskRequest {
+                    method: Method::Delete,
+                    path: format!(
+                        "/v1/plugins/tasks/captcha/services/{}",
+                        encode_segment(id)
+                    ),
+                    body: None,
+                }
+            }
+            PluginTaskCaptchaServiceCommand::Reorder { service_ids } => {
+                let ids = normalize_captcha_service_ids(service_ids)?;
+                TaskRequest {
+                    method: Method::Put,
+                    path: "/v1/plugins/tasks/captcha/services/reorder".to_string(),
+                    body: Some(json!({ "serviceIds": ids })),
+                }
+            }
         },
     };
     Ok(request)
+}
+
+/// Reads the CF auto-solve API key from `--api-key-env` or `--api-key-stdin`.
+/// Plaintext keys are never accepted in argv.
+fn read_captcha_key_source(
+    api_key_env: Option<&str>,
+    api_key_stdin: bool,
+) -> Result<Option<String>, Failure> {
+    if api_key_env.is_some() && api_key_stdin {
+        return Err(Failure::Usage(
+            "--api-key-env and --api-key-stdin cannot be combined".to_string(),
+        ));
+    }
+    if let Some(env_name) = api_key_env {
+        Ok(Some(read_captcha_env_key(env_name)?))
+    } else if api_key_stdin {
+        Ok(Some(read_secret_stdin()?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Validates and trims a service id list for `captcha service reorder`.
+fn normalize_captcha_service_ids(raw: &[String]) -> Result<Vec<String>, Failure> {
+    if raw.is_empty() {
+        return Err(Failure::Usage(
+            "Provide at least one service id".to_string(),
+        ));
+    }
+    let mut ids: Vec<String> = Vec::with_capacity(raw.len());
+    for item in raw {
+        let id = require_non_empty(item, "service id")?;
+        if ids.iter().any(|existing| existing == id) {
+            return Err(Failure::Usage(format!("Duplicate service id '{id}'")));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
 }
 
 /// Reads the CF auto-solve API key from a named environment variable. The
@@ -1805,6 +2026,11 @@ fn task_create_body(fields: &TaskCreateFields) -> Result<Value, Failure> {
     if let Some(jitter_minutes) = fields.jitter_minutes {
         body["jitterMinutes"] = json!(jitter_minutes);
     }
+    if let Some(selection) =
+        task_proxy_selection(fields.proxy_mode.as_deref(), fields.proxy_id.as_deref())?
+    {
+        body["proxySelection"] = selection;
+    }
     if !fields.domains.is_empty() {
         body["domains"] = task_domains_value(&fields.domains)?;
     }
@@ -1835,6 +2061,8 @@ fn task_update_has_changes(fields: &TaskUpdateFields) -> bool {
         || fields.max_retries.is_some()
         || fields.retry_delay_minutes.is_some()
         || fields.jitter_minutes.is_some()
+        || fields.proxy_mode.is_some()
+        || fields.proxy_id.is_some()
         || fields.name.is_some()
         || fields.description.is_some()
         || !fields.domains.is_empty()
@@ -1893,6 +2121,11 @@ fn task_update_body(fields: &TaskUpdateFields) -> Result<Value, Failure> {
     }
     if let Some(jitter_minutes) = fields.jitter_minutes {
         body["jitterMinutes"] = json!(jitter_minutes);
+    }
+    if let Some(selection) =
+        task_proxy_selection(fields.proxy_mode.as_deref(), fields.proxy_id.as_deref())?
+    {
+        body["proxySelection"] = selection;
     }
     if let Some(name) = &fields.name {
         body["name"] = json!(require_non_empty(name, "name")?);
@@ -2086,33 +2319,94 @@ fn task_notify_test_body(
 }
 
 /// Builds the `plugin tasks captcha set` body. `--json-body` is the base
-/// object and explicit flags override its fields; `api_key` is already read
-/// from an environment variable or stdin (never from argv).
+/// object and explicit flags override its fields.
 fn task_captcha_set_body(
     enabled: Option<bool>,
-    base_url: Option<&str>,
-    timeout_secs: Option<u32>,
     proxy_mode: Option<TaskCaptchaProxyMode>,
     proxy_profile_id: Option<&str>,
-    clear_api_key: bool,
-    api_key: Option<&str>,
     json_body: Option<&str>,
 ) -> Result<Value, Failure> {
     if enabled.is_none()
-        && base_url.is_none()
-        && timeout_secs.is_none()
         && proxy_mode.is_none()
         && proxy_profile_id.is_none()
-        && !clear_api_key
-        && api_key.is_none()
         && json_body.is_none()
     {
         return Err(Failure::Usage(
-            "Provide at least one of --enabled, --base-url, --timeout-secs, --proxy-mode, --proxy-profile-id, --clear-api-key, --api-key-env, --api-key-stdin or --json-body"
+            "Provide at least one of --enabled, --proxy-mode, --proxy-profile-id or --json-body"
                 .to_string(),
         ));
     }
     let mut body = optional_json_object(json_body)?;
+    let object = task_body_object(&mut body);
+    if let Some(enabled) = enabled {
+        object.insert("enabled".to_string(), json!(enabled));
+    }
+    if let Some(selection) = captcha_proxy_selection(proxy_mode, proxy_profile_id)? {
+        object.insert("proxySelection".to_string(), selection);
+    }
+    Ok(body)
+}
+
+/// Builds the `plugin tasks captcha test` body. `--json-body` is an optional
+/// draft settings patch wrapped as `draftPatch`; `--service-id` selects the
+/// stored service to test.
+fn task_captcha_test_body(
+    service_id: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    let mut body = Map::new();
+    if let Some(service_id) = service_id {
+        body.insert(
+            "serviceId".to_string(),
+            json!(require_non_empty(service_id, "--service-id")?),
+        );
+    }
+    if let Some(source) = json_body {
+        let draft_patch = read_json_object(source, "--json-body")?;
+        body.insert("draftPatch".to_string(), draft_patch);
+    }
+    Ok(Value::Object(body))
+}
+
+/// Rejects `--clear-api-key` combined with a non-empty `apiKey` in `--json-body`
+/// so a new key embedded in JSON is never silently discarded.
+fn validate_captcha_service_clear_api_key_json(
+    clear_api_key: bool,
+    body: &Value,
+) -> Result<(), Failure> {
+    if !clear_api_key {
+        return Ok(());
+    }
+    let has_non_empty_api_key = body
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .is_some_and(|api_key| !api_key.trim().is_empty());
+    if has_non_empty_api_key {
+        return Err(Failure::Usage(
+            "--clear-api-key cannot be combined with a non-empty apiKey in --json-body"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds a `captcha service add` / `update` body. `--json-body` is the base
+/// object and explicit flags override its fields; `api_key` is already read
+/// from an environment variable or stdin (never from argv).
+#[allow(clippy::too_many_arguments)]
+fn task_captcha_service_body(
+    preset: Option<TaskCaptchaPreset>,
+    name: Option<&str>,
+    base_url: Option<&str>,
+    timeout_secs: Option<u32>,
+    enabled: Option<bool>,
+    clear_api_key: bool,
+    api_key: Option<&str>,
+    json_body: Option<&str>,
+    require_non_empty_body: bool,
+) -> Result<Value, Failure> {
+    let mut body = optional_json_object(json_body)?;
+    validate_captcha_service_clear_api_key_json(clear_api_key, &body)?;
     let object = task_body_object(&mut body);
     if api_key.is_some() {
         if clear_api_key {
@@ -2128,8 +2422,14 @@ fn task_captcha_set_body(
             ));
         }
     }
-    if let Some(enabled) = enabled {
-        object.insert("enabled".to_string(), json!(enabled));
+    if let Some(preset) = preset {
+        object.insert("preset".to_string(), json!(preset.as_api_str()));
+    }
+    if let Some(name) = name {
+        object.insert(
+            "name".to_string(),
+            json!(require_non_empty(name, "--name")?),
+        );
     }
     if let Some(base_url) = base_url {
         object.insert(
@@ -2141,8 +2441,8 @@ fn task_captcha_set_body(
         validate_captcha_timeout_secs(seconds)?;
         object.insert("timeoutSecs".to_string(), json!(seconds));
     }
-    if let Some(selection) = captcha_proxy_selection(proxy_mode, proxy_profile_id)? {
-        object.insert("proxySelection".to_string(), selection);
+    if let Some(enabled) = enabled {
+        object.insert("enabled".to_string(), json!(enabled));
     }
     if clear_api_key {
         object.insert("clearApiKey".to_string(), json!(true));
@@ -2156,20 +2456,37 @@ fn task_captcha_set_body(
         }
         object.insert("apiKey".to_string(), json!(trimmed));
     }
+    if require_non_empty_body && object.is_empty() {
+        return Err(Failure::Usage(
+            "Provide at least one service field flag or --json-body".to_string(),
+        ));
+    }
     Ok(body)
 }
 
-/// Builds the `plugin tasks captcha test` body. `--json-body` is an optional
-/// draft settings patch wrapped as `draftPatch`; without it the stored
-/// settings are tested.
-fn task_captcha_test_body(json_body: Option<&str>) -> Result<Value, Failure> {
-    match json_body {
-        Some(source) => {
-            let draft_patch = read_json_object(source, "--json-body")?;
-            Ok(json!({ "draftPatch": draft_patch }))
-        }
-        None => Ok(json!({})),
-    }
+/// Builds a `captcha service update` body. Update requires a non-empty result.
+#[allow(clippy::too_many_arguments)]
+fn task_captcha_service_update_body(
+    preset: Option<TaskCaptchaPreset>,
+    name: Option<&str>,
+    base_url: Option<&str>,
+    timeout_secs: Option<u32>,
+    enabled: Option<bool>,
+    clear_api_key: bool,
+    api_key: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    task_captcha_service_body(
+        preset,
+        name,
+        base_url,
+        timeout_secs,
+        enabled,
+        clear_api_key,
+        api_key,
+        json_body,
+        true,
+    )
 }
 
 /// Trims trailing CR/LF from a notification body read from stdin while
@@ -7406,6 +7723,31 @@ fn format_task_script_detail(object: &Map<String, Value>) -> Vec<String> {
     lines
 }
 
+/// Short task proxy label for human output: `None` when the task inherits the
+/// global app proxy, otherwise `system` / `direct` or `profile:<proxyId>`.
+fn task_proxy_selection_text(object: &Map<String, Value>) -> Option<String> {
+    let selection = object.get("proxySelection").and_then(Value::as_object)?;
+    let mode = selection
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if mode.is_empty() || mode.eq_ignore_ascii_case("inherit") {
+        return None;
+    }
+    if mode.eq_ignore_ascii_case("profile") {
+        let proxy_id = selection
+            .get("proxyId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if !proxy_id.is_empty() {
+            return Some(format!("profile:{proxy_id}"));
+        }
+    }
+    Some(mode.to_ascii_lowercase())
+}
+
 /// `<id>  <name>  [enabled|disabled]  schedule=...  timeout=Ns  domains=...  notify=...`
 fn summarize_task_view(object: &Map<String, Value>) -> String {
     let id = text(object.get("id"));
@@ -7466,6 +7808,9 @@ fn summarize_task_view(object: &Map<String, Value>) -> String {
     {
         line.push_str(&format!("  last={status}"));
     }
+    if let Some(proxy) = task_proxy_selection_text(object) {
+        line.push_str(&format!("  proxy={proxy}"));
+    }
     let secrets = task_object_keys(object.get("savedSecrets"), true);
     if !secrets.is_empty() {
         line.push_str(&format!("  secrets={}", secrets.join(",")));
@@ -7513,6 +7858,9 @@ fn format_task_view_detail(object: &Map<String, Value>) -> Vec<String> {
         .filter(|minutes| *minutes > 0)
     {
         lines.push(format!("jitter:         ±{jitter_minutes} min"));
+    }
+    if let Some(proxy) = task_proxy_selection_text(object) {
+        lines.push(format!("proxy:          {proxy}"));
     }
     if let Some(consecutive_failures) = object.get("consecutiveFailures").and_then(Value::as_u64) {
         lines.push(format!("consecutive:    {consecutive_failures}"));
@@ -7733,16 +8081,6 @@ fn format_task_captcha_settings(object: &Map<String, Value>) -> Vec<String> {
         Some(false) => "disabled",
         None => "-",
     };
-    let has_api_key = match object.get("hasApiKey").and_then(Value::as_bool) {
-        Some(true) => "configured",
-        Some(false) => "not configured",
-        None => "-",
-    };
-    let timeout = object
-        .get("timeoutSecs")
-        .and_then(Value::as_u64)
-        .map(|seconds| format!("{seconds}s"))
-        .unwrap_or_else(|| "-".to_string());
     let selection = object.get("proxySelection").and_then(Value::as_object);
     let proxy_mode = selection
         .and_then(|selection| selection.get("mode"))
@@ -7756,14 +8094,92 @@ fn format_task_captcha_settings(object: &Map<String, Value>) -> Vec<String> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .unwrap_or("-");
-    vec![
+    let mut lines = vec![
         line("enabled:", enabled.to_string()),
-        line("base url:", non_blank_text(object.get("baseUrl"))),
-        line("api key:", has_api_key.to_string()),
-        line("timeout:", timeout),
         line("proxy mode:", proxy_mode.to_string()),
         line("proxy profile:", proxy_profile.to_string()),
-    ]
+    ];
+    let services = object
+        .get("services")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if services.is_empty() {
+        lines.push(line("services:", "(none)".to_string()));
+        return lines;
+    }
+    lines.push(line("services:", services.len().to_string()));
+    for (index, service) in services.iter().enumerate() {
+        let Some(service) = service.as_object() else {
+            continue;
+        };
+        let preset = service
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|preset| !preset.is_empty())
+            .unwrap_or("-");
+        let enabled = match service.get("enabled").and_then(Value::as_bool) {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "-",
+        };
+        let mut capabilities: Vec<&str> = Vec::new();
+        if service
+            .get("turnstile")
+            .and_then(|value| value.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            capabilities.push("turnstile");
+        }
+        if service
+            .get("cfClearance")
+            .and_then(|value| value.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            capabilities.push("cf_clearance");
+        }
+        let capabilities = if capabilities.is_empty() {
+            "none".to_string()
+        } else {
+            capabilities.join(",")
+        };
+        let has_api_key = match service.get("hasApiKey").and_then(Value::as_bool) {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "-",
+        };
+        let probe = match service
+            .get("probe")
+            .and_then(|value| value.get("enabled"))
+            .and_then(Value::as_bool)
+        {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "-",
+        };
+        let timeout = service
+            .get("timeoutSecs")
+            .and_then(Value::as_u64)
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "  #{} {} {} [{}] enabled={} capabilities={} probe={} hasApiKey={} timeout={} baseUrl={}",
+            index + 1,
+            non_blank_text(service.get("id")),
+            non_blank_text(service.get("name")),
+            preset,
+            enabled,
+            capabilities,
+            probe,
+            has_api_key,
+            timeout,
+            non_blank_text(service.get("baseUrl")),
+        ));
+    }
+    lines
 }
 
 fn format_captcha_number(value: &Value) -> String {
@@ -7782,6 +8198,20 @@ fn format_task_captcha_test(object: &Map<String, Value>) -> Vec<String> {
         None => "-",
     };
     let mut lines = vec![line("ok:", ok.to_string())];
+    if let Some(service_id) = object
+        .get("serviceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        lines.push(line("service id:", service_id.to_string()));
+    }
+    if object.get("probeSkipped").and_then(Value::as_bool) == Some(true) {
+        lines.push(line(
+            "probe:",
+            "probe skipped (template/JSONPath syntax validated)".to_string(),
+        ));
+    }
     if let Some(message) = object
         .get("message")
         .and_then(Value::as_str)
@@ -7887,10 +8317,8 @@ fn format_plugin_tasks_human(object: &Map<String, Value>) -> Option<Vec<String>>
         return Some(format_task_notify_test(object));
     }
     if object.get("enabled").is_some_and(Value::is_boolean)
-        && object.get("baseUrl").is_some_and(Value::is_string)
-        && object.get("hasApiKey").is_some_and(Value::is_boolean)
-        && object.get("timeoutSecs").is_some_and(Value::is_u64)
         && object.get("proxySelection").is_some_and(Value::is_object)
+        && object.get("services").is_some_and(Value::is_array)
     {
         return Some(format_task_captcha_settings(object));
     }
@@ -14648,6 +15076,75 @@ mod tests {
     }
 
     #[test]
+    fn task_proxy_selection_flags_validate_and_build_bodies() {
+        assert_eq!(task_proxy_selection(None, None).unwrap(), None);
+        assert_eq!(
+            task_proxy_selection(Some(" Profile "), Some(" office ")).unwrap(),
+            Some(json!({ "mode": "profile", "proxyId": "office" }))
+        );
+        for mode in ["inherit", "SYSTEM", "direct"] {
+            assert_eq!(
+                task_proxy_selection(Some(mode), None).unwrap(),
+                Some(json!({ "mode": mode.to_ascii_lowercase() }))
+            );
+        }
+        for (mode, id) in [
+            (None, Some("office")),
+            (Some("direct"), Some("office")),
+            (Some("profile"), None),
+            (Some("profile"), Some("  ")),
+            (Some("   "), None),
+            (Some("bogus"), None),
+            (Some("system"), Some("office")),
+        ] {
+            let error = task_proxy_selection(mode, id).unwrap_err();
+            assert!(
+                matches!(error, Failure::Usage(_)),
+                "{mode:?}/{id:?}: {error:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{mode:?}/{id:?}");
+        }
+
+        // The task command validators surface the same usage errors.
+        let error = validate_plugin_tasks_command(&PluginTasksCommand::Create {
+            fields: TaskCreateFields {
+                script_id: Some("demo".to_string()),
+                name: Some("Demo".to_string()),
+                proxy_mode: Some("profile".to_string()),
+                ..TaskCreateFields::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let error = validate_plugin_tasks_command(&PluginTasksCommand::Set {
+            id: "task-1".to_string(),
+            fields: TaskUpdateFields {
+                proxy_id: Some("office".to_string()),
+                ..TaskUpdateFields::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        validate_plugin_tasks_command(&PluginTasksCommand::Set {
+            id: "task-1".to_string(),
+            fields: TaskUpdateFields {
+                proxy_mode: Some("profile".to_string()),
+                proxy_id: Some("office".to_string()),
+                ..TaskUpdateFields::default()
+            },
+        })
+        .unwrap();
+
+        // PATCH body can clear a stored override with --proxy-mode inherit.
+        let body = task_update_body(&TaskUpdateFields {
+            proxy_mode: Some("inherit".to_string()),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(body, json!({ "proxySelection": { "mode": "inherit" } }));
+    }
+
+    #[test]
     fn task_create_body_builds_and_merges_flags() {
         let env_name = "AITOOLBOX_TEST_TASK_CREATE_SECRET";
         std::env::set_var(env_name, "create-secret");
@@ -14665,6 +15162,8 @@ mod tests {
             max_retries: Some(3),
             retry_delay_minutes: Some(15),
             jitter_minutes: Some(10),
+            proxy_mode: Some("profile".to_string()),
+            proxy_id: Some("office".to_string()),
             domains: vec!["example.com".to_string(), "api.example.com".to_string()],
             values: vec![
                 "count=3".to_string(),
@@ -14693,6 +15192,7 @@ mod tests {
                 "maxRetries": 3,
                 "retryDelayMinutes": 15,
                 "jitterMinutes": 10,
+                "proxySelection": { "mode": "profile", "proxyId": "office" },
                 "domains": ["example.com", "api.example.com"],
                 "values": {
                     "count": 3,
@@ -14819,6 +15319,8 @@ mod tests {
             max_retries: Some(2),
             retry_delay_minutes: Some(20),
             jitter_minutes: Some(10),
+            proxy_mode: Some("direct".to_string()),
+            proxy_id: None,
             name: Some("Renamed".to_string()),
             description: Some("Updated".to_string()),
             domains: vec!["a.example.com".to_string()],
@@ -14845,6 +15347,7 @@ mod tests {
                 "maxRetries": 2,
                 "retryDelayMinutes": 20,
                 "jitterMinutes": 10,
+                "proxySelection": { "mode": "direct" },
                 "name": "Renamed",
                 "description": "Updated",
                 "domains": ["a.example.com"],
@@ -15224,120 +15727,225 @@ mod tests {
 
     #[test]
     fn task_captcha_bodies_merge_flags_json_and_env_keys() {
+        // captcha set: global switches + proxySelection.
         assert_eq!(
             task_captcha_set_body(
                 Some(true),
-                Some(" https://cloudflare.pigeonw.com "),
-                Some(90),
                 Some(TaskCaptchaProxyMode::Profile),
                 Some("corp"),
-                false,
-                Some("test-key"),
                 None,
             )
             .unwrap(),
             json!({
                 "enabled": true,
-                "baseUrl": "https://cloudflare.pigeonw.com",
-                "timeoutSecs": 90,
-                "proxySelection": { "mode": "profile", "proxyId": "corp" },
-                "apiKey": "test-key"
+                "proxySelection": { "mode": "profile", "proxyId": "corp" }
             })
         );
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, None, true, None, None).unwrap(),
-            json!({ "clearApiKey": true })
+            task_captcha_set_body(None, None, Some("home"), None).unwrap(),
+            json!({ "proxySelection": { "mode": "profile", "proxyId": "home" } })
         );
-        // Clearing the key and supplying an explicit env/stdin key conflict locally.
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, None, true, Some("test-key"), None)
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Inherit), None, None).unwrap(),
+            json!({ "proxySelection": { "mode": "inherit" } })
+        );
+        assert_eq!(
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Direct), None, None).unwrap(),
+            json!({ "proxySelection": { "mode": "direct" } })
+        );
+        let set_path = task_temp_file(
+            "captcha-set",
+            r#"{"enabled":false,"proxySelection":{"mode":"direct"}}"#,
+        );
+        let set_payload = set_path.to_str().unwrap();
+        assert_eq!(
+            task_captcha_set_body(None, None, None, Some(set_payload)).unwrap(),
+            json!({ "enabled": false, "proxySelection": { "mode": "direct" } })
+        );
+        assert_eq!(
+            task_captcha_set_body(
+                Some(true),
+                Some(TaskCaptchaProxyMode::Profile),
+                Some("corp"),
+                Some(set_payload),
+            )
+            .unwrap(),
+            json!({
+                "enabled": true,
+                "proxySelection": { "mode": "profile", "proxyId": "corp" }
+            })
+        );
+        std::fs::remove_file(&set_path).ok();
+        assert_eq!(
+            task_captcha_set_body(None, None, None, None)
                 .unwrap_err()
                 .exit_code(),
             2
         );
-        // A profile id without --proxy-mode implies profile.
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, Some("home"), false, None, None).unwrap(),
-            json!({ "proxySelection": { "mode": "profile", "proxyId": "home" } })
-        );
-        // inherit / direct send only the mode.
-        assert_eq!(
-            task_captcha_set_body(
-                None,
-                None,
-                None,
-                Some(TaskCaptchaProxyMode::Inherit),
-                None,
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
-            json!({ "proxySelection": { "mode": "inherit" } })
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Profile), None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
         );
         assert_eq!(
-            task_captcha_set_body(
-                None,
-                None,
-                None,
-                Some(TaskCaptchaProxyMode::Direct),
-                None,
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
-            json!({ "proxySelection": { "mode": "direct" } })
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Inherit), Some("corp"), None)
+                .unwrap_err()
+                .exit_code(),
+            2
         );
-        // API keys from env/stdin are trimmed before reaching the body.
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, None, false, Some("  test-key\r\n"), None)
-                .unwrap(),
-            json!({ "apiKey": "test-key" })
+            task_captcha_set_body(None, Some(TaskCaptchaProxyMode::Direct), Some("corp"), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_captcha_set_body(None, None, Some("   "), None)
+                .unwrap_err()
+                .exit_code(),
+            2
         );
 
-        let json_path = task_temp_file(
-            "captcha-set",
-            r#"{"enabled":false,"baseUrl":"https://base.example","apiKey":"base-key","timeoutSecs":30,"proxySelection":{"mode":"direct"}}"#,
-        );
-        let payload = json_path.to_str().unwrap();
+        // captcha test: optional serviceId + optional draftPatch.
+        assert_eq!(task_captcha_test_body(None, None).unwrap(), json!({}));
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, None, false, None, Some(payload)).unwrap(),
+            task_captcha_test_body(Some(" svc-1 "), None).unwrap(),
+            json!({ "serviceId": "svc-1" })
+        );
+        assert_eq!(
+            task_captcha_test_body(Some("  "), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        let draft_path = task_temp_file(
+            "captcha-test-draft",
+            r#"{"services":[{"preset":"custom","apiKey":"test-key"}]}"#,
+        );
+        assert_eq!(
+            task_captcha_test_body(None, Some(draft_path.to_str().unwrap())).unwrap(),
             json!({
-                "enabled": false,
-                "baseUrl": "https://base.example",
-                "apiKey": "base-key",
-                "timeoutSecs": 30,
-                "proxySelection": { "mode": "direct" }
+                "draftPatch": { "services": [{ "preset": "custom", "apiKey": "test-key" }] }
             })
         );
-        // Explicit proxy flags override the JSON body's proxySelection.
         assert_eq!(
-            task_captcha_set_body(
+            task_captcha_test_body(Some("svc-1"), Some(draft_path.to_str().unwrap())).unwrap(),
+            json!({
+                "serviceId": "svc-1",
+                "draftPatch": { "services": [{ "preset": "custom", "apiKey": "test-key" }] }
+            })
+        );
+        std::fs::remove_file(&draft_path).ok();
+        let array_path = task_temp_file("captcha-test-array", "[]");
+        assert_eq!(
+            task_captcha_test_body(None, Some(array_path.to_str().unwrap()))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&array_path).ok();
+
+        // captcha service add: empty body or preset; explicit flags override JSON.
+        assert_eq!(TaskCaptchaPreset::Custom.as_api_str(), "custom");
+        assert_eq!(
+            task_captcha_service_body(
+                Some(TaskCaptchaPreset::Custom),
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+            json!({ "preset": "custom" })
+        );
+        assert_eq!(
+            task_captcha_service_body(
+                Some(TaskCaptchaPreset::FlareSolverr),
+                Some(" Local "),
+                Some(" http://127.0.0.1:8191 "),
+                Some(30),
                 Some(true),
+                false,
+                Some("  test-key\r\n"),
+                None,
+                false,
+            )
+            .unwrap(),
+            json!({
+                "preset": "flaresolverr",
+                "name": "Local",
+                "baseUrl": "http://127.0.0.1:8191",
+                "timeoutSecs": 30,
+                "enabled": true,
+                "apiKey": "test-key"
+            })
+        );
+        assert_eq!(
+            task_captcha_service_body(
+                None, None, None, None, None, false, None, None, false
+            )
+            .unwrap(),
+            json!({})
+        );
+        let service_json = task_temp_file(
+            "captcha-service-add",
+            r#"{"preset":"custom","baseUrl":"https://base.example","apiKey":"base-key","timeoutSecs":30}"#,
+        );
+        let service_payload = service_json.to_str().unwrap();
+        assert_eq!(
+            task_captcha_service_body(
+                None,
+                Some("Override"),
                 Some("https://override.example"),
                 Some(120),
-                Some(TaskCaptchaProxyMode::Profile),
-                Some("corp"),
+                Some(false),
                 false,
                 Some("fresh-key"),
-                Some(payload),
+                Some(service_payload),
+                false,
             )
             .unwrap(),
             json!({
-                "enabled": true,
+                "preset": "custom",
+                "name": "Override",
                 "baseUrl": "https://override.example",
-                "apiKey": "fresh-key",
                 "timeoutSecs": 120,
-                "proxySelection": { "mode": "profile", "proxyId": "corp" }
+                "enabled": false,
+                "apiKey": "fresh-key"
             })
         );
-        std::fs::remove_file(&json_path).ok();
-
-        // A JSON body that clears the key also conflicts with an explicit env/stdin key.
-        let clear_path = task_temp_file("captcha-set-clear", r#"{"clearApiKey":true}"#);
+        // service update: an explicit key conflicts with --clear-api-key / JSON clearApiKey.
         assert_eq!(
-            task_captcha_set_body(
+            task_captcha_service_body(
+                None, None, None, None, None, true, None, None, true,
+            )
+            .unwrap(),
+            json!({ "clearApiKey": true })
+        );
+        assert_eq!(
+            task_captcha_service_body(
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                Some("test-key"),
+                None,
+                true,
+            )
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        let clear_path = task_temp_file("captcha-service-clear", r#"{"clearApiKey":true}"#);
+        assert_eq!(
+            task_captcha_service_body(
                 None,
                 None,
                 None,
@@ -15346,100 +15954,118 @@ mod tests {
                 false,
                 Some("test-key"),
                 Some(clear_path.to_str().unwrap()),
+                true,
             )
             .unwrap_err()
             .exit_code(),
             2
         );
         std::fs::remove_file(&clear_path).ok();
-
+        let empty_json = task_temp_file("captcha-service-empty", "{}");
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, None, false, None, None)
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-        assert_eq!(
-            task_captcha_set_body(None, Some("  "), None, None, None, false, None, None)
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-        assert_eq!(
-            task_captcha_set_body(None, None, Some(9), None, None, false, None, None)
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-        assert_eq!(
-            task_captcha_set_body(None, None, Some(181), None, None, false, None, None)
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-        assert_eq!(
-            task_captcha_set_body(None, None, None, None, None, false, Some("  "), None)
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-        // profile requires an id; inherit / direct reject a stray id.
-        assert_eq!(
-            task_captcha_set_body(
+            task_captcha_service_body(
                 None,
                 None,
                 None,
-                Some(TaskCaptchaProxyMode::Profile),
+                None,
+                None,
+                false,
+                None,
+                Some(empty_json.to_str().unwrap()),
+                true,
+            )
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        std::fs::remove_file(&empty_json).ok();
+        std::fs::remove_file(&service_json).ok();
+        assert_eq!(
+            task_captcha_service_body(
+                None,
+                Some("  "),
+                None,
+                None,
                 None,
                 false,
                 None,
                 None,
+                false,
             )
             .unwrap_err()
             .exit_code(),
             2
         );
         assert_eq!(
-            task_captcha_set_body(
+            task_captcha_service_body(
                 None,
                 None,
+                Some("  "),
                 None,
-                Some(TaskCaptchaProxyMode::Inherit),
-                Some("corp"),
+                None,
                 false,
                 None,
                 None,
+                false,
             )
             .unwrap_err()
             .exit_code(),
             2
         );
         assert_eq!(
-            task_captcha_set_body(None, None, None, None, Some("   "), false, None, None)
-                .unwrap_err()
-                .exit_code(),
+            task_captcha_service_body(
+                None, None, None, Some(9), None, false, None, None, false
+            )
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_captcha_service_body(
+                None, None, None, Some(181), None, false, None, None, false
+            )
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_captcha_service_body(
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some("  "),
+                None,
+                false,
+            )
+            .unwrap_err()
+            .exit_code(),
             2
         );
 
-        // Test body wraps an optional draft patch.
-        assert_eq!(task_captcha_test_body(None).unwrap(), json!({}));
-        let draft_path = task_temp_file(
-            "captcha-test-draft",
-            r#"{"baseUrl":"https://draft.example"}"#,
+        // Reorder ids are trimmed, non-empty and unique.
+        assert_eq!(
+            normalize_captcha_service_ids(&[" b ".to_string(), "a".to_string()]).unwrap(),
+            vec!["b".to_string(), "a".to_string()]
         );
         assert_eq!(
-            task_captcha_test_body(Some(draft_path.to_str().unwrap())).unwrap(),
-            json!({ "draftPatch": { "baseUrl": "https://draft.example" } })
+            normalize_captcha_service_ids(&[]).unwrap_err().exit_code(),
+            2
         );
-        std::fs::remove_file(&draft_path).ok();
-        let array_path = task_temp_file("captcha-test-array", "[]");
         assert_eq!(
-            task_captcha_test_body(Some(array_path.to_str().unwrap()))
+            normalize_captcha_service_ids(&["a".to_string(), " ".to_string()])
                 .unwrap_err()
                 .exit_code(),
             2
         );
-        std::fs::remove_file(&array_path).ok();
+        assert_eq!(
+            normalize_captcha_service_ids(&["a".to_string(), " a ".to_string()])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
 
         // Env key resolution trims values and reports missing/empty variables.
         let env_name = "AITOOLBOX_TEST_CAPTCHA_KEY";
@@ -15456,6 +16082,72 @@ mod tests {
             2
         );
         std::env::remove_var(empty_env_name);
+    }
+
+    #[test]
+    fn task_captcha_service_update_rejects_clear_api_key_with_json_api_key() {
+        let update_command = |source: &str| PluginTasksCommand::Captcha {
+            command: PluginTaskCaptchaCommand::Service {
+                command: PluginTaskCaptchaServiceCommand::Update {
+                    service_id: "svc-1".to_string(),
+                    name: None,
+                    preset: None,
+                    base_url: None,
+                    timeout_secs: None,
+                    enabled: None,
+                    clear_api_key: true,
+                    api_key_env: None,
+                    api_key_stdin: false,
+                    json_body: Some(source.to_string()),
+                },
+            },
+        };
+
+        let conflicting_path = task_temp_file(
+            "captcha-service-clear-json-key",
+            r#"{"apiKey":"json-new-key"}"#,
+        );
+        let source = conflicting_path.to_str().unwrap();
+        let error = task_captcha_service_update_body(
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            Some(source),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Failure::Usage(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 2);
+        let error = validate_plugin_tasks_command(&update_command(source)).unwrap_err();
+        assert!(matches!(error, Failure::Usage(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 2);
+        std::fs::remove_file(&conflicting_path).ok();
+
+        // A blank JSON apiKey is not a new key and remains allowed with --clear-api-key.
+        let blank_path = task_temp_file(
+            "captcha-service-clear-json-blank-key",
+            r#"{"apiKey":"   "}"#,
+        );
+        let source = blank_path.to_str().unwrap();
+        validate_plugin_tasks_command(&update_command(source)).unwrap();
+        assert_eq!(
+            task_captcha_service_update_body(
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                None,
+                Some(source),
+            )
+            .unwrap(),
+            json!({ "apiKey": "   ", "clearApiKey": true })
+        );
+        std::fs::remove_file(&blank_path).ok();
     }
 
     #[test]
@@ -15744,27 +16436,130 @@ mod tests {
             vec!["tasks", "notify", "set"],
             vec!["tasks", "notify", "test", "--channel", " "],
             vec!["tasks", "captcha", "set"],
-            vec!["tasks", "captcha", "set", "--timeout-secs", "9"],
-            vec!["tasks", "captcha", "set", "--timeout-secs", "181"],
-            vec!["tasks", "captcha", "set", "--base-url", " "],
-            vec!["tasks", "captcha", "set", "--api-key-env", " "],
+            vec!["tasks", "captcha", "set", "--proxy-mode", "profile"],
             vec![
                 "tasks",
                 "captcha",
                 "set",
+                "--proxy-mode",
+                "inherit",
+                "--proxy-profile-id",
+                "corp",
+            ],
+            vec!["tasks", "captcha", "set", "--json-body", " "],
+            vec!["tasks", "captcha", "test", "--service-id", " "],
+            vec!["tasks", "captcha", "test", "--json-body", " "],
+            vec!["tasks", "captcha", "service", "add", "--timeout-secs", "9"],
+            vec!["tasks", "captcha", "service", "add", "--timeout-secs", "181"],
+            vec!["tasks", "captcha", "service", "add", "--base-url", " "],
+            vec!["tasks", "captcha", "service", "add", "--name", " "],
+            vec!["tasks", "captcha", "service", "add", "--api-key-env", " "],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "add",
                 "--api-key-env",
                 "AITOOLBOX_TEST_MISSING_CAPTCHA_ENV",
             ],
             vec![
                 "tasks",
                 "captcha",
-                "set",
+                "service",
+                "add",
                 "--api-key-stdin",
                 "--json-body",
                 "-",
             ],
-            vec!["tasks", "captcha", "set", "--json-body", " "],
-            vec!["tasks", "captcha", "test", "--json-body", " "],
+            vec!["tasks", "captcha", "service", "add", "--json-body", " "],
+            vec!["tasks", "captcha", "service", "update", " "],
+            vec!["tasks", "captcha", "service", "update", "svc-1"],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                " ",
+                "--enabled",
+                "true",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--clear-api-key",
+                "--api-key-env",
+                "AITOOLBOX_TEST_CAPTCHA_KEY",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--clear-api-key",
+                "--api-key-stdin",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--name",
+                " ",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--timeout-secs",
+                "9",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--api-key-env",
+                " ",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--api-key-env",
+                "AITOOLBOX_TEST_MISSING_CAPTCHA_ENV",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--api-key-stdin",
+                "--json-body",
+                "-",
+            ],
+            vec![
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc-1",
+                "--json-body",
+                " ",
+            ],
+            vec!["tasks", "captcha", "service", "delete", " "],
+            vec!["tasks", "captcha", "service", "reorder", "a", " "],
+            vec!["tasks", "captcha", "service", "reorder", "a", "a"],
             vec![
                 "tasks",
                 "notify",
@@ -16484,10 +17279,19 @@ mod tests {
     fn plugin_task_captcha_requests_use_expected_routes() {
         let settings_response = json!({
             "enabled": true,
-            "baseUrl": "https://cloudflare.pigeonw.com",
-            "hasApiKey": true,
-            "timeoutSecs": 60,
-            "proxySelection": { "mode": "inherit" }
+            "proxySelection": { "mode": "inherit" },
+            "services": [{
+                "id": "svc-1",
+                "name": "Primary",
+                "preset": "custom",
+                "enabled": true,
+                "baseUrl": "https://solver.example.com",
+                "hasApiKey": true,
+                "timeoutSecs": 60,
+                "turnstile": { "enabled": true },
+                "cfClearance": { "enabled": false },
+                "probe": { "enabled": false }
+            }]
         });
         let (value, request) =
             run_plugin_mock(&["tasks", "captcha", "get"], settings_response.clone());
@@ -16497,13 +17301,12 @@ mod tests {
         assert_eq!(path, "/v1/plugins/tasks/captcha");
         assert_eq!(body, Value::Null);
 
-        let captcha_body_path = task_temp_file(
+        // captcha set updates global switches + proxy selection only.
+        let set_body_path = task_temp_file(
             "http-captcha-set",
-            r#"{"enabled":false,"baseUrl":"https://base.example","apiKey":"base-key"}"#,
+            r#"{"enabled":false,"proxySelection":{"mode":"direct"}}"#,
         );
-        let captcha_body_str = captcha_body_path.to_string_lossy().to_string();
-        let env_name = "AITOOLBOX_TEST_CAPTCHA_HTTP_KEY";
-        std::env::set_var(env_name, "test-env-key");
+        let set_body_str = set_body_path.to_string_lossy().to_string();
         let (_, request) = run_plugin_mock(
             &[
                 "tasks",
@@ -16511,18 +17314,15 @@ mod tests {
                 "set",
                 "--enabled",
                 "true",
-                "--timeout-secs",
-                "90",
                 "--proxy-mode",
-                "direct",
-                "--api-key-env",
-                env_name,
+                "profile",
+                "--proxy-profile-id",
+                "corp",
                 "--json-body",
-                &captcha_body_str,
+                &set_body_str,
             ],
             settings_response.clone(),
         );
-        std::env::remove_var(env_name);
         let (method, path, body) = parse_mock_request(&request);
         assert_eq!(method, "PUT");
         assert_eq!(path, "/v1/plugins/tasks/captcha");
@@ -16530,43 +17330,117 @@ mod tests {
             body,
             json!({
                 "enabled": true,
-                "baseUrl": "https://base.example",
-                "apiKey": "test-env-key",
-                "timeoutSecs": 90,
-                "proxySelection": { "mode": "direct" }
+                "proxySelection": { "mode": "profile", "proxyId": "corp" }
             })
         );
-        std::fs::remove_file(&captcha_body_path).ok();
+        std::fs::remove_file(&set_body_path).ok();
 
-        let (_, request) = run_plugin_mock(
-            &["tasks", "captcha", "set", "--clear-api-key"],
-            settings_response.clone(),
-        );
-        let (method, path, body) = parse_mock_request(&request);
-        assert_eq!(method, "PUT");
-        assert_eq!(path, "/v1/plugins/tasks/captcha");
-        assert_eq!(body, json!({ "clearApiKey": true }));
-
+        // captcha service add with an env key.
+        let env_name = "AITOOLBOX_TEST_CAPTCHA_HTTP_KEY";
+        std::env::set_var(env_name, "test-env-key");
         let (_, request) = run_plugin_mock(
             &[
                 "tasks",
                 "captcha",
-                "set",
-                "--proxy-profile-id",
-                "corp",
+                "service",
+                "add",
+                "--preset",
+                "custom",
+                "--name",
+                "Primary",
+                "--base-url",
+                "https://solver.example.com/",
+                "--timeout-secs",
+                "90",
+                "--enabled",
+                "true",
+                "--api-key-env",
+                env_name,
+            ],
+            settings_response.clone(),
+        );
+        std::env::remove_var(env_name);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/captcha/services");
+        assert_eq!(
+            body,
+            json!({
+                "preset": "custom",
+                "name": "Primary",
+                "baseUrl": "https://solver.example.com/",
+                "timeoutSecs": 90,
+                "enabled": true,
+                "apiKey": "test-env-key"
+            })
+        );
+
+        // captcha service add from JSON only (flaresolverr preset).
+        let add_path = task_temp_file("http-captcha-service-add", r#"{"preset":"flaresolverr"}"#);
+        let add_str = add_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &["tasks", "captcha", "service", "add", "--json-body", &add_str],
+            settings_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/captcha/services");
+        assert_eq!(body, json!({ "preset": "flaresolverr" }));
+        std::fs::remove_file(&add_path).ok();
+
+        // captcha service update targets /services/:id (encoded) with clearApiKey.
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "captcha",
+                "service",
+                "update",
+                "svc 1/主",
+                "--name",
+                "Renamed",
+                "--clear-api-key",
+            ],
+            settings_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PATCH");
+        assert_eq!(
+            path,
+            "/v1/plugins/tasks/captcha/services/svc%201%2F%E4%B8%BB"
+        );
+        assert_eq!(body, json!({ "name": "Renamed", "clearApiKey": true }));
+
+        // captcha service delete sends no body.
+        let (_, request) = run_plugin_mock(
+            &["tasks", "captcha", "service", "delete", "svc 1"],
+            settings_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/tasks/captcha/services/svc%201");
+        assert_eq!(body, Value::Null);
+
+        // captcha service reorder uses PUT /services/reorder with serviceIds.
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "captcha",
+                "service",
+                "reorder",
+                "svc-2",
+                "svc-1",
             ],
             settings_response.clone(),
         );
         let (method, path, body) = parse_mock_request(&request);
         assert_eq!(method, "PUT");
-        assert_eq!(path, "/v1/plugins/tasks/captcha");
-        assert_eq!(
-            body,
-            json!({ "proxySelection": { "mode": "profile", "proxyId": "corp" } })
-        );
+        assert_eq!(path, "/v1/plugins/tasks/captcha/services/reorder");
+        assert_eq!(body, json!({ "serviceIds": ["svc-2", "svc-1"] }));
 
         let test_response = json!({
             "ok": true,
+            "probeSkipped": false,
+            "serviceId": "svc-1",
             "errorCode": null,
             "message": null,
             "balance": {
@@ -16585,13 +17459,30 @@ mod tests {
         assert_eq!(path, "/v1/plugins/tasks/captcha/test");
         assert_eq!(body, json!({}));
 
+        let (_, request) = run_plugin_mock(
+            &["tasks", "captcha", "test", "--service-id", "svc-1"],
+            test_response.clone(),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/captcha/test");
+        assert_eq!(body, json!({ "serviceId": "svc-1" }));
+
         let draft_path = task_temp_file(
             "http-captcha-test-draft",
             r#"{"baseUrl":"https://draft.example","apiKey":"test-key"}"#,
         );
         let draft_str = draft_path.to_string_lossy().to_string();
         let (_, request) = run_plugin_mock(
-            &["tasks", "captcha", "test", "--json-body", &draft_str],
+            &[
+                "tasks",
+                "captcha",
+                "test",
+                "--service-id",
+                "svc-1",
+                "--json-body",
+                &draft_str,
+            ],
             test_response.clone(),
         );
         let (method, path, body) = parse_mock_request(&request);
@@ -16600,6 +17491,7 @@ mod tests {
         assert_eq!(
             body,
             json!({
+                "serviceId": "svc-1",
                 "draftPatch": {
                     "baseUrl": "https://draft.example",
                     "apiKey": "test-key"
@@ -16613,20 +17505,40 @@ mod tests {
     fn captcha_settings_and_test_human_output_is_readable() {
         let settings = json!({
             "enabled": true,
-            "baseUrl": "https://cloudflare.pigeonw.com",
-            "hasApiKey": true,
-            "timeoutSecs": 60,
-            "proxySelection": { "mode": "inherit" }
+            "proxySelection": { "mode": "inherit" },
+            "services": [{
+                "id": "svc-1",
+                "name": "Custom Solver",
+                "preset": "custom",
+                "enabled": true,
+                "baseUrl": "https://solver.example.com",
+                "hasApiKey": true,
+                "timeoutSecs": 60,
+                "turnstile": { "enabled": true },
+                "cfClearance": { "enabled": true },
+                "probe": { "enabled": true }
+            }, {
+                "id": "svc-2",
+                "name": "Local Flare",
+                "preset": "flaresolverr",
+                "enabled": false,
+                "baseUrl": "http://127.0.0.1:8191",
+                "hasApiKey": false,
+                "timeoutSecs": 45,
+                "turnstile": { "enabled": false },
+                "cfClearance": { "enabled": true },
+                "probe": { "enabled": false }
+            }]
         });
         assert_eq!(
             format_task_captcha_settings(settings.as_object().unwrap()),
             vec![
                 "enabled:        enabled",
-                "base url:       https://cloudflare.pigeonw.com",
-                "api key:        configured",
-                "timeout:        60s",
                 "proxy mode:     inherit",
                 "proxy profile:  -",
+                "services:       2",
+                "  #1 svc-1 Custom Solver [custom] enabled=true capabilities=turnstile,cf_clearance probe=true hasApiKey=true timeout=60s baseUrl=https://solver.example.com",
+                "  #2 svc-2 Local Flare [flaresolverr] enabled=false capabilities=cf_clearance probe=false hasApiKey=false timeout=45s baseUrl=http://127.0.0.1:8191",
             ]
         );
         assert_eq!(
@@ -16636,25 +17548,27 @@ mod tests {
 
         let profile_settings = json!({
             "enabled": false,
-            "baseUrl": "https://cloudflare.pigeonw.com",
-            "hasApiKey": false,
-            "timeoutSecs": 60,
-            "proxySelection": { "mode": "profile", "proxyId": "corp" }
+            "proxySelection": { "mode": "profile", "proxyId": "corp" },
+            "services": []
         });
         assert_eq!(
             format_task_captcha_settings(profile_settings.as_object().unwrap()),
             vec![
                 "enabled:        disabled",
-                "base url:       https://cloudflare.pigeonw.com",
-                "api key:        not configured",
-                "timeout:        60s",
                 "proxy mode:     profile",
                 "proxy profile:  corp",
+                "services:       (none)",
             ]
+        );
+        assert_eq!(
+            format_plugin_tasks_human(profile_settings.as_object().unwrap()).unwrap(),
+            format_task_captcha_settings(profile_settings.as_object().unwrap())
         );
 
         let ok_test = json!({
             "ok": true,
+            "probeSkipped": false,
+            "serviceId": "svc-1",
             "errorCode": null,
             "message": null,
             "balance": {
@@ -16669,6 +17583,7 @@ mod tests {
             format_task_captcha_test(ok_test.as_object().unwrap()),
             vec![
                 "ok:             yes",
+                "service id:     svc-1",
                 "balance:        10",
                 "quota total:    100.5",
                 "quota used:     90",
@@ -16681,8 +17596,29 @@ mod tests {
             format_task_captcha_test(ok_test.as_object().unwrap())
         );
 
+        let skipped_test = json!({
+            "ok": true,
+            "probeSkipped": true,
+            "serviceId": "svc-2",
+            "errorCode": null,
+            "message": "probe disabled",
+            "balance": null
+        });
+        assert_eq!(
+            format_task_captcha_test(skipped_test.as_object().unwrap()),
+            vec![
+                "ok:             yes",
+                "service id:     svc-2",
+                "probe:          probe skipped (template/JSONPath syntax validated)",
+                "message:        probe disabled",
+            ]
+        );
+        assert!(format_plugin_tasks_human(skipped_test.as_object().unwrap()).is_some());
+
         let failed_test = json!({
             "ok": false,
+            "probeSkipped": false,
+            "serviceId": "svc-1",
             "errorCode": "ERROR_ZERO_BALANCE",
             "message": "captcha account balance is insufficient",
             "balance": null
@@ -16691,6 +17627,7 @@ mod tests {
             format_task_captcha_test(failed_test.as_object().unwrap()),
             vec![
                 "ok:             no",
+                "service id:     svc-1",
                 "message:        captcha account balance is insufficient",
                 "error code:     ERROR_ZERO_BALANCE",
             ]
@@ -16889,6 +17826,54 @@ mod tests {
             vec![
                 "task:           task-4  On-time task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed",
             ]
+        );
+
+        let proxy_task = json!({
+            "id": "task-5",
+            "name": "Proxy task",
+            "schedule": { "kind": "interval", "minutes": 30 },
+            "timeoutSecs": 60,
+            "enabled": true,
+            "notifyAllowed": true,
+            "proxySelection": { "mode": "profile", "proxyId": "office" },
+            "domains": [],
+            "values": {},
+            "savedSecrets": {}
+        });
+        let proxy_task_object = proxy_task.as_object().unwrap();
+        assert_eq!(
+            summarize_task_view(proxy_task_object),
+            "task-5  Proxy task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed  proxy=profile:office"
+        );
+        assert_eq!(
+            format_task_view_detail(proxy_task_object),
+            vec![
+                "task:           task-5  Proxy task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed  proxy=profile:office",
+                "proxy:          profile:office",
+            ]
+        );
+
+        // Inherit stays out of the summary and detail output.
+        let inherit_task = json!({
+            "id": "task-6",
+            "name": "Inherit task",
+            "schedule": { "kind": "interval", "minutes": 30 },
+            "timeoutSecs": 60,
+            "enabled": true,
+            "notifyAllowed": true,
+            "proxySelection": { "mode": "inherit" },
+            "domains": [],
+            "values": {},
+            "savedSecrets": {}
+        });
+        let inherit_object = inherit_task.as_object().unwrap();
+        assert_eq!(
+            summarize_task_view(inherit_object),
+            "task-6  Inherit task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed"
+        );
+        assert_eq!(
+            format_task_view_detail(inherit_object),
+            vec!["task:           task-6  Inherit task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed"]
         );
 
         let outcome = json!({

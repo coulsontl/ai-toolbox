@@ -2469,6 +2469,14 @@ fn parse_task(root: &Path, raw: &Value) -> Result<PluginTaskManifest, String> {
         if field.label.is_empty() {
             field.label = field.key.clone();
         }
+        // Match `.task.js` normalization: password fields are always secret
+        // and secret fields never keep a default value.
+        if field.field_type == "password" {
+            field.secret = true;
+        }
+        if field.secret {
+            field.default_value = None;
+        }
         !field.key.is_empty() && field_keys.insert(field.key.clone())
     });
     let mut action_ids = HashSet::new();
@@ -5280,6 +5288,58 @@ mod tests {
             error.contains("declares more than 64 network domains"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn task_password_fields_are_always_secret_without_default_values() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("task-password-fields");
+        write_package(
+            &dir,
+            r#"{
+                "name": "task-password-fields",
+                "aiToolbox": {
+                    "tasks": [
+                        {
+                            "id": "login",
+                            "title": "Login",
+                            "runner": "host",
+                            "fields": [
+                                {
+                                    "key": "password",
+                                    "label": "Password",
+                                    "type": "password",
+                                    "defaultValue": "must-be-dropped"
+                                },
+                                {
+                                    "key": "token",
+                                    "label": "Token",
+                                    "type": "text",
+                                    "secret": true,
+                                    "defaultValue": "also-dropped"
+                                },
+                                {
+                                    "key": "account",
+                                    "label": "Account",
+                                    "type": "text",
+                                    "defaultValue": "alice"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }"#,
+        );
+
+        let inspection = inspect_installed_package(&dir).unwrap();
+        let fields = &inspection.tasks[0].fields;
+        assert_eq!(fields.len(), 3);
+        assert!(fields[0].secret, "password fields are always secret");
+        assert!(fields[0].default_value.is_none());
+        assert!(fields[1].secret);
+        assert!(fields[1].default_value.is_none());
+        assert!(!fields[2].secret);
+        assert_eq!(fields[2].default_value, Some(serde_json::json!("alice")));
     }
 
     #[test]

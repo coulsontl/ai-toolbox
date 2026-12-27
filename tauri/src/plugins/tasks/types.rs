@@ -25,7 +25,6 @@ pub const MAX_DOMAINS: usize = 32;
 pub const DEFAULT_TIMEOUT_SECS: u32 = 60;
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 pub const DEFAULT_BARK_SERVER_URL: &str = "https://api.day.app";
-pub const DEFAULT_CAPTCHA_BASE_URL: &str = "https://cloudflare.pigeonw.com";
 pub const DEFAULT_CAPTCHA_TIMEOUT_SECS: u32 = 60;
 pub const MIN_CAPTCHA_TIMEOUT_SECS: u32 = 10;
 pub const MAX_CAPTCHA_TIMEOUT_SECS: u32 = 180;
@@ -76,10 +75,6 @@ fn default_telegram_api_base() -> String {
 
 fn default_bark_server_url() -> String {
     DEFAULT_BARK_SERVER_URL.to_string()
-}
-
-fn default_captcha_base_url() -> String {
-    DEFAULT_CAPTCHA_BASE_URL.to_string()
 }
 
 fn default_captcha_timeout_secs() -> u32 {
@@ -729,6 +724,10 @@ pub struct ScheduledTaskRecord {
     /// Random scheduling offset in minutes around the nominal time (clamped to 0..=60).
     #[serde(default)]
     pub jitter_minutes: u32,
+    /// `None` means inherit the global app proxy (subject to plugin follow_app_proxy).
+    /// `inherit` is normalized away to `None` on save.
+    #[serde(default)]
+    pub proxy_selection: Option<ProxySelection>,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
@@ -782,6 +781,10 @@ impl ScheduledTaskRecord {
             retry_delay_minutes: self.retry_delay_minutes,
             consecutive_failures: self.consecutive_failures,
             jitter_minutes: self.jitter_minutes,
+            proxy_selection: self
+                .proxy_selection
+                .clone()
+                .unwrap_or_else(ProxySelection::inherit),
             domains: self.domains.clone(),
             values: self.values.clone(),
             saved_secrets,
@@ -821,6 +824,8 @@ pub struct ScheduledTaskView {
     pub retry_delay_minutes: u32,
     pub consecutive_failures: u32,
     pub jitter_minutes: u32,
+    /// Always present; `inherit` when no explicit task proxy is stored.
+    pub proxy_selection: ProxySelection,
     pub domains: Vec<String>,
     pub values: BTreeMap<String, Value>,
     pub saved_secrets: BTreeMap<String, bool>,
@@ -873,6 +878,9 @@ pub struct ScheduledTaskUpsertInput {
     pub retry_delay_minutes: u32,
     #[serde(default)]
     pub jitter_minutes: u32,
+    /// Explicit per-task proxy selection; `inherit` collapses to `None`.
+    #[serde(default)]
+    pub proxy_selection: Option<ProxySelection>,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
@@ -905,6 +913,7 @@ impl Default for ScheduledTaskUpsertInput {
             max_retries: 0,
             retry_delay_minutes: DEFAULT_RETRY_DELAY_MINUTES,
             jitter_minutes: 0,
+            proxy_selection: None,
             domains: Vec::new(),
             values: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -936,6 +945,9 @@ pub struct ScheduledTaskPatchInput {
     pub retry_delay_minutes: Option<u32>,
     #[serde(default)]
     pub jitter_minutes: Option<u32>,
+    /// Explicit per-task proxy selection; `inherit` clears the stored override.
+    #[serde(default)]
+    pub proxy_selection: Option<ProxySelection>,
     #[serde(default)]
     pub domains: Option<Vec<String>>,
     #[serde(default)]
@@ -1298,43 +1310,315 @@ pub struct TaskNotifySettingsPatch {
 
 // ---- CF auto-solve (captcha) settings --------------------------------------
 
-/// Persisted CF auto-solve settings. `api_key_enc` is an AES-256-GCM envelope
+pub const CAPTCHA_SETTINGS_SCHEMA_VERSION: u32 = 2;
+pub const MAX_CAPTCHA_SERVICES: usize = 20;
+pub const MIN_CAPTCHA_POLL_INTERVAL_MS: u32 = 100;
+pub const MAX_CAPTCHA_POLL_INTERVAL_MS: u32 = 10_000;
+pub const DEFAULT_CAPTCHA_POLL_INTERVAL_MS: u32 = 1_000;
+
+fn default_captcha_poll_interval_ms() -> u32 {
+    DEFAULT_CAPTCHA_POLL_INTERVAL_MS
+}
+
+fn default_captcha_http_method() -> String {
+    "GET".to_string()
+}
+
+/// Built-in solving service presets. `custom` is the default for new records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskCaptchaServicePreset {
+    #[serde(rename = "flaresolverr")]
+    FlareSolverr,
+    #[default]
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskCaptchaBodyType {
+    #[default]
+    None,
+    Json,
+    Form,
+    Raw,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaKeyValue {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaRequestTemplate {
+    #[serde(default = "default_captcha_http_method")]
+    pub method: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<TaskCaptchaKeyValue>,
+    #[serde(default)]
+    pub query: Vec<TaskCaptchaKeyValue>,
+    #[serde(default)]
+    pub body_type: TaskCaptchaBodyType,
+    #[serde(default)]
+    pub body: String,
+}
+
+impl Default for TaskCaptchaRequestTemplate {
+    fn default() -> Self {
+        Self {
+            method: default_captcha_http_method(),
+            url: String::new(),
+            headers: Vec::new(),
+            query: Vec::new(),
+            body_type: TaskCaptchaBodyType::None,
+            body: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaPollConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_captcha_poll_interval_ms")]
+    pub interval_ms: u32,
+    #[serde(default)]
+    pub request: TaskCaptchaRequestTemplate,
+}
+
+impl Default for TaskCaptchaPollConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: DEFAULT_CAPTCHA_POLL_INTERVAL_MS,
+            request: TaskCaptchaRequestTemplate::default(),
+        }
+    }
+}
+
+/// JSONPath rules used to read one task result or poll response.
+///
+/// Field names intentionally end with `Paths` / `Values` (not `token` /
+/// `secret` / `apikey`) so control-plane key redaction never treats a parse
+/// rule as credential material.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaResultParseConfig {
+    pub task_id_paths: Vec<String>,
+    pub status_paths: Vec<String>,
+    pub success_status_values: Vec<String>,
+    pub failure_status_values: Vec<String>,
+    pub error_flag_paths: Vec<String>,
+    pub success_flag_paths: Vec<String>,
+    pub success_flag_values: Vec<String>,
+    pub error_code_paths: Vec<String>,
+    pub error_message_paths: Vec<String>,
+    pub token_paths: Vec<String>,
+    pub user_agent_paths: Vec<String>,
+    pub cookie_value_paths: Vec<String>,
+    pub cookie_name_paths: Vec<String>,
+    pub cookie_domain_paths: Vec<String>,
+    pub cookie_path_paths: Vec<String>,
+    pub cookie_http_only_paths: Vec<String>,
+    pub cookie_secure_paths: Vec<String>,
+    pub proxy_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaActionConfig {
+    pub enabled: bool,
+    pub submit: TaskCaptchaRequestTemplate,
+    pub poll: TaskCaptchaPollConfig,
+    pub parse: TaskCaptchaResultParseConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaProbeParseConfig {
+    pub error_flag_paths: Vec<String>,
+    pub success_flag_paths: Vec<String>,
+    pub success_flag_values: Vec<String>,
+    pub error_code_paths: Vec<String>,
+    pub error_message_paths: Vec<String>,
+    pub balance_paths: Vec<String>,
+    pub quota_total_paths: Vec<String>,
+    pub quota_used_paths: Vec<String>,
+    pub daily_limit_paths: Vec<String>,
+    pub daily_used_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaProbeConfig {
+    pub enabled: bool,
+    pub request: TaskCaptchaRequestTemplate,
+    pub parse: TaskCaptchaProbeParseConfig,
+}
+
+/// Persisted CF auto-solve service. `api_key_enc` is an AES-256-GCM envelope
 /// and never leaves the backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct TaskCaptchaSettingsRecord {
+pub struct TaskCaptchaServiceRecord {
+    pub id: String,
+    pub name: String,
+    pub preset: TaskCaptchaServicePreset,
     pub enabled: bool,
     pub base_url: String,
     pub api_key_enc: String,
+    #[serde(default = "default_captcha_timeout_secs")]
     pub timeout_secs: u32,
+    pub turnstile: TaskCaptchaActionConfig,
+    pub cf_clearance: TaskCaptchaActionConfig,
+    pub probe: TaskCaptchaProbeConfig,
+}
+
+impl Default for TaskCaptchaServiceRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            preset: TaskCaptchaServicePreset::Custom,
+            enabled: false,
+            base_url: String::new(),
+            api_key_enc: String::new(),
+            timeout_secs: DEFAULT_CAPTCHA_TIMEOUT_SECS,
+            turnstile: TaskCaptchaActionConfig::default(),
+            cf_clearance: TaskCaptchaActionConfig::default(),
+            probe: TaskCaptchaProbeConfig::default(),
+        }
+    }
+}
+
+fn redact_service_template_headers(template: &mut TaskCaptchaRequestTemplate) {
+    for header in &mut template.headers {
+        if crate::control_api::redact::is_secret_header_name(&header.name)
+            && !header.value.trim().is_empty()
+            && !crate::plugins::channel_usage::types::is_placeholder_template_value(&header.value)
+        {
+            header.value = "***".to_string();
+        }
+    }
+}
+
+impl TaskCaptchaServiceRecord {
+    /// Public service DTO: the API key becomes a presence flag and literal
+    /// credentials accidentally typed into header values are masked.
+    pub fn to_view(&self) -> TaskCaptchaServiceView {
+        let mut turnstile = self.turnstile.clone();
+        redact_service_template_headers(&mut turnstile.submit);
+        redact_service_template_headers(&mut turnstile.poll.request);
+        let mut cf_clearance = self.cf_clearance.clone();
+        redact_service_template_headers(&mut cf_clearance.submit);
+        redact_service_template_headers(&mut cf_clearance.poll.request);
+        let mut probe = self.probe.clone();
+        redact_service_template_headers(&mut probe.request);
+        TaskCaptchaServiceView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preset: self.preset,
+            enabled: self.enabled,
+            base_url: self.base_url.clone(),
+            has_api_key: !self.api_key_enc.trim().is_empty(),
+            timeout_secs: self.timeout_secs,
+            turnstile,
+            cf_clearance,
+            probe,
+        }
+    }
+}
+
+/// Public CF auto-solve service DTO; credentials are reduced to presence flags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaServiceView {
+    pub id: String,
+    pub name: String,
+    pub preset: TaskCaptchaServicePreset,
+    pub enabled: bool,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub timeout_secs: u32,
+    pub turnstile: TaskCaptchaActionConfig,
+    pub cf_clearance: TaskCaptchaActionConfig,
+    pub probe: TaskCaptchaProbeConfig,
+}
+
+/// Partial update for one CF auto-solve service.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskCaptchaServicePatch {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub preset: Option<TaskCaptchaServicePreset>,
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub timeout_secs: Option<u32>,
+    pub turnstile: Option<TaskCaptchaActionConfig>,
+    pub cf_clearance: Option<TaskCaptchaActionConfig>,
+    pub probe: Option<TaskCaptchaProbeConfig>,
+}
+
+/// Persisted CF auto-solve settings. Older records without schema version 2
+/// are discarded instead of migrated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCaptchaSettingsRecord {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub enabled: bool,
     /// `None` means inherit the global app proxy. Only `direct` and `profile`
     /// are ever persisted; `inherit` is normalized away on save.
     #[serde(default)]
     pub proxy_selection: Option<ProxySelection>,
+    #[serde(default)]
+    pub services: Vec<TaskCaptchaServiceRecord>,
 }
 
 impl Default for TaskCaptchaSettingsRecord {
     fn default() -> Self {
         Self {
+            schema_version: CAPTCHA_SETTINGS_SCHEMA_VERSION,
             enabled: false,
-            base_url: default_captcha_base_url(),
-            api_key_enc: String::new(),
-            timeout_secs: default_captcha_timeout_secs(),
             proxy_selection: None,
+            services: Vec::new(),
         }
     }
 }
 
-/// Public CF auto-solve settings DTO; the API key is reduced to a flag.
+impl TaskCaptchaSettingsRecord {
+    pub fn to_view(&self) -> TaskCaptchaSettingsView {
+        TaskCaptchaSettingsView {
+            enabled: self.enabled,
+            proxy_selection: self
+                .proxy_selection
+                .clone()
+                .unwrap_or_else(ProxySelection::inherit),
+            services: self.services.iter().map(TaskCaptchaServiceRecord::to_view).collect(),
+        }
+    }
+}
+
+/// Public CF auto-solve settings DTO.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCaptchaSettingsView {
     pub enabled: bool,
-    pub base_url: String,
-    pub has_api_key: bool,
-    pub timeout_secs: u32,
     /// Always present; `inherit` when no explicit selection is stored.
     pub proxy_selection: ProxySelection,
+    pub services: Vec<TaskCaptchaServiceView>,
 }
 
 /// Partial update for the CF auto-solve settings singleton.
@@ -1342,12 +1626,10 @@ pub struct TaskCaptchaSettingsView {
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskCaptchaSettingsPatch {
     pub enabled: Option<bool>,
-    pub base_url: Option<String>,
-    pub api_key: Option<String>,
-    pub clear_api_key: Option<bool>,
-    pub timeout_secs: Option<u32>,
     /// Omitted keeps the stored selection; `inherit` clears it.
     pub proxy_selection: Option<ProxySelection>,
+    /// When present, replaces the whole ordered service list.
+    pub services: Option<Vec<TaskCaptchaServicePatch>>,
 }
 
 /// Balance snapshot returned by the CF auto-solve service.
@@ -1370,6 +1652,10 @@ pub struct TaskCaptchaBalance {
 #[serde(rename_all = "camelCase")]
 pub struct TaskCaptchaTestResponse {
     pub ok: bool,
+    #[serde(default)]
+    pub probe_skipped: bool,
+    #[serde(default)]
+    pub service_id: Option<String>,
     #[serde(default)]
     pub error_code: Option<String>,
     #[serde(default)]

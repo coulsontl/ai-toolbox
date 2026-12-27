@@ -3623,6 +3623,8 @@ export interface PluginTaskView {
   schedule: PluginTaskSchedule;
   /** Random offset in minutes applied around the scheduled time; 0 disables jitter. */
   jitterMinutes?: number;
+  /** Task-level proxy override; missing/inherit falls back to the app proxy. */
+  proxySelection?: ProxySelection | null;
   timeoutSecs: number;
   enabled: boolean;
   notifyAllowed: boolean;
@@ -3662,6 +3664,8 @@ export interface PluginTaskUpsertInput {
   schedule?: PluginTaskSchedule;
   /** Random offset in minutes applied around the scheduled time; 0 disables jitter. */
   jitterMinutes?: number;
+  /** Task-level proxy override; `inherit` restores app-proxy inheritance. */
+  proxySelection?: ProxySelection | null;
   timeoutSecs?: number;
   enabled?: boolean;
   notifyAllowed?: boolean;
@@ -3680,6 +3684,8 @@ export interface PluginTaskPatchInput {
   schedule?: PluginTaskSchedule;
   /** Random offset in minutes applied around the scheduled time; 0 disables jitter. */
   jitterMinutes?: number;
+  /** Task-level proxy override; `inherit` restores app-proxy inheritance. */
+  proxySelection?: ProxySelection | null;
   timeoutSecs?: number;
   enabled?: boolean;
   notifyAllowed?: boolean;
@@ -3906,6 +3912,11 @@ export const patchPluginTask = (
 ): Promise<PluginTaskView> =>
   invoke<PluginTaskView>('plugins_tasks_patch', { id, patch });
 
+/** Decrypt and return one saved task secret's plaintext for the desktop UI. */
+export async function revealPluginTaskSecret(id: string, key: string): Promise<string | null> {
+  return invoke<string | null>('plugins_tasks_reveal_secret', { id, key });
+}
+
 export const deletePluginTask = (id: string): Promise<void> =>
   invoke<void>('plugins_tasks_delete', { id });
 
@@ -3972,6 +3983,104 @@ export const testPluginTaskNotifyChannel = (
 
 // Cloudflare auto-solve settings
 
+export type PluginTaskCaptchaServicePreset = 'flaresolverr' | 'custom';
+export type PluginTaskCaptchaHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
+export type PluginTaskCaptchaBodyType = 'none' | 'json' | 'form' | 'raw';
+
+export interface PluginTaskCaptchaKeyValue {
+  name: string;
+  value: string;
+}
+
+export interface PluginTaskCaptchaRequestTemplate {
+  method: PluginTaskCaptchaHttpMethod;
+  url: string;
+  headers: PluginTaskCaptchaKeyValue[];
+  query: PluginTaskCaptchaKeyValue[];
+  bodyType: PluginTaskCaptchaBodyType;
+  body: string;
+}
+
+export interface PluginTaskCaptchaPollConfig {
+  enabled: boolean;
+  intervalMs: number;
+  request: PluginTaskCaptchaRequestTemplate;
+}
+
+export interface PluginTaskCaptchaResultParseConfig {
+  taskIdPaths: string[];
+  statusPaths: string[];
+  successStatusValues: string[];
+  failureStatusValues: string[];
+  errorFlagPaths: string[];
+  successFlagPaths: string[];
+  successFlagValues: string[];
+  errorCodePaths: string[];
+  errorMessagePaths: string[];
+  tokenPaths: string[];
+  userAgentPaths: string[];
+  cookieValuePaths: string[];
+  cookieNamePaths: string[];
+  cookieDomainPaths: string[];
+  cookiePathPaths: string[];
+  cookieHttpOnlyPaths: string[];
+  cookieSecurePaths: string[];
+  proxyPaths: string[];
+}
+
+export interface PluginTaskCaptchaActionConfig {
+  enabled: boolean;
+  submit: PluginTaskCaptchaRequestTemplate;
+  poll: PluginTaskCaptchaPollConfig;
+  parse: PluginTaskCaptchaResultParseConfig;
+}
+
+export interface PluginTaskCaptchaProbeParseConfig {
+  errorFlagPaths: string[];
+  successFlagPaths: string[];
+  successFlagValues: string[];
+  errorCodePaths: string[];
+  errorMessagePaths: string[];
+  balancePaths: string[];
+  quotaTotalPaths: string[];
+  quotaUsedPaths: string[];
+  dailyLimitPaths: string[];
+  dailyUsedPaths: string[];
+}
+
+export interface PluginTaskCaptchaProbeConfig {
+  enabled: boolean;
+  request: PluginTaskCaptchaRequestTemplate;
+  parse: PluginTaskCaptchaProbeParseConfig;
+}
+
+export interface PluginTaskCaptchaService {
+  id: string;
+  name: string;
+  preset: PluginTaskCaptchaServicePreset;
+  enabled: boolean;
+  baseUrl: string;
+  hasApiKey: boolean;
+  timeoutSecs: number;
+  turnstile: PluginTaskCaptchaActionConfig;
+  cfClearance: PluginTaskCaptchaActionConfig;
+  probe: PluginTaskCaptchaProbeConfig;
+}
+
+export interface PluginTaskCaptchaServicePatch {
+  id?: string;
+  name?: string;
+  preset?: PluginTaskCaptchaServicePreset;
+  enabled?: boolean;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutSecs?: number;
+  turnstile?: PluginTaskCaptchaActionConfig;
+  cfClearance?: PluginTaskCaptchaActionConfig;
+  probe?: PluginTaskCaptchaProbeConfig;
+}
+
 /** Balance summary returned by the solving service probe; all fields are optional. */
 export interface PluginTaskCaptchaBalance {
   balance?: number | null;
@@ -3983,6 +4092,8 @@ export interface PluginTaskCaptchaBalance {
 
 export interface PluginTaskCaptchaTestResult {
   ok: boolean;
+  probeSkipped?: boolean;
+  serviceId?: string | null;
   errorCode?: string | null;
   message?: string | null;
   balance?: PluginTaskCaptchaBalance | null;
@@ -3990,19 +4101,14 @@ export interface PluginTaskCaptchaTestResult {
 
 export interface PluginTaskCaptchaSettings {
   enabled: boolean;
-  baseUrl: string;
-  hasApiKey: boolean;
-  timeoutSecs: number;
   proxySelection: ProxySelection;
+  services: PluginTaskCaptchaService[];
 }
 
 export interface PluginTaskCaptchaSettingsPatch {
   enabled?: boolean;
-  baseUrl?: string;
-  apiKey?: string;
-  clearApiKey?: boolean;
-  timeoutSecs?: number;
   proxySelection?: ProxySelection;
+  services?: PluginTaskCaptchaServicePatch[];
 }
 
 export const getPluginTaskCaptchaSettings = (): Promise<PluginTaskCaptchaSettings> =>
@@ -4014,9 +4120,11 @@ export const savePluginTaskCaptchaSettings = (
   invoke<PluginTaskCaptchaSettings>('plugins_task_captcha_save', { patch });
 
 export const testPluginTaskCaptchaSettings = (
+  serviceId?: string | null,
   draftPatch?: PluginTaskCaptchaSettingsPatch | null,
 ): Promise<PluginTaskCaptchaTestResult> =>
   invoke<PluginTaskCaptchaTestResult>('plugins_task_captcha_test', {
+    serviceId: serviceId ?? null,
     draftPatch: draftPatch ?? null,
   });
 

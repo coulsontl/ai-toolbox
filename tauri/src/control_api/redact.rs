@@ -127,6 +127,12 @@ fn redact_object(object: &mut Map<String, Value>) {
             continue;
         }
         if is_secret_key(key, value) {
+            if value
+                .as_str()
+                .is_some_and(crate::plugins::channel_usage::types::is_placeholder_template_value)
+            {
+                continue;
+            }
             redact_secret_value(value);
             continue;
         }
@@ -1442,5 +1448,55 @@ mod tests {
         });
         redact_value(&mut other);
         assert_eq!(other["secretFlags"]["cookie"], REDACTED);
+    }
+
+    #[test]
+    fn placeholder_template_values_stay_readable_under_secret_keys() {
+        let mut value = json!({
+            "apiKey": "{{apiKey}}",
+            "authorization": "Bearer {{apiKey}}",
+            "token": "Basic {{apiKey}}",
+            "api_key": "{{ apiKey }}",
+            "nested": {
+                "headers": [
+                    { "name": "Authorization", "value": "Bearer {{apiKey}}" }
+                ],
+                "body": "{\"apiKey\":\"{{apiKey}}\"}"
+            }
+        });
+        redact_value(&mut value);
+        assert_eq!(value["apiKey"], "{{apiKey}}");
+        assert_eq!(value["authorization"], "Bearer {{apiKey}}");
+        assert_eq!(value["token"], "Basic {{apiKey}}");
+        assert_eq!(value["api_key"], "{{ apiKey }}");
+        assert_eq!(
+            value["nested"]["headers"][0]["value"],
+            "Bearer {{apiKey}}"
+        );
+        // A string body is not itself a secret-key value; JSON templates keep
+        // their placeholder tokens readable.
+        let body = value["nested"]["body"].as_str().unwrap();
+        assert!(body.contains("{{apiKey}}"), "{body}");
+    }
+
+    #[test]
+    fn secret_keys_with_literal_material_stay_redacted() {
+        let mut value = json!({
+            "apiKey": "sk-real-secret",
+            "authorization": "Bearer sk-real-secret",
+            "token": "Bearer {{apiKey}} sk-real-secret",
+            "secret": "{{apiKey}}-suffix",
+            "password": "hunter2"
+        });
+        redact_value(&mut value);
+        assert_eq!(value["apiKey"], REDACTED);
+        assert_eq!(value["authorization"], REDACTED);
+        assert_eq!(value["token"], REDACTED);
+        assert_eq!(value["secret"], REDACTED);
+        assert_eq!(value["password"], REDACTED);
+        let text = value.to_string();
+        for secret in ["sk-real-secret", "hunter2"] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
     }
 }

@@ -738,6 +738,20 @@ pub fn get_proxy_profile_references(
             }
         }
     }
+    for task in crate::plugins::tasks::store::list_task_records(db)? {
+        if task
+            .proxy_selection
+            .as_ref()
+            .is_some_and(|selection| selection.references_profile(profile_id))
+        {
+            let label = task.name.trim();
+            references.push(if label.is_empty() {
+                task.id.clone()
+            } else {
+                label.to_string()
+            });
+        }
+    }
     Ok(references)
 }
 
@@ -990,6 +1004,49 @@ mod tests {
             references.contains(&"demo-provider / demo-provider#2".to_string()),
             "{references:?}"
         );
+
+        // Scheduled tasks that select the profile are reported by display name.
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::plugins::paths::PluginPaths::new(temp.path());
+        crate::plugins::tasks::store::upsert_script(
+            &db,
+            crate::plugins::tasks::types::TaskScriptRecord {
+                id: "demo-script".to_string(),
+                name: "Demo script".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::plugins::tasks::store::save_task(
+            &db,
+            &paths,
+            crate::plugins::tasks::types::ScheduledTaskUpsertInput {
+                source: crate::plugins::tasks::types::TaskSource::Script,
+                script_id: Some("demo-script".to_string()),
+                name: "Nightly check-in".to_string(),
+                proxy_selection: Some(ProxySelection::profile(saved.id.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::plugins::tasks::store::save_task(
+            &db,
+            &paths,
+            crate::plugins::tasks::types::ScheduledTaskUpsertInput {
+                source: crate::plugins::tasks::types::TaskSource::Script,
+                script_id: Some("demo-script".to_string()),
+                name: "Direct task".to_string(),
+                proxy_selection: Some(ProxySelection::direct()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let references = get_proxy_profile_references(&db, &saved.id).unwrap();
+        assert!(
+            references.contains(&"Nightly check-in".to_string()),
+            "{references:?}"
+        );
+        assert!(!references.contains(&"Direct task".to_string()), "{references:?}");
 
         // Toggle and delete.
         let disabled = toggle_proxy_profile(&db, &saved.id, false).unwrap();

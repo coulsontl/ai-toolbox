@@ -164,6 +164,7 @@ test('new-manifest initialization seeds defaults from the manifest task and plug
   assert.match(drawerSource, /setJitterMinutes\(Math\.min\(60, Math\.max\(0, Math\.round\(task\?\.jitterMinutes \?\? 0\)\)\)\);/);
   assert.match(drawerSource, /setSecretValues\(\{\}\);/);
   assert.match(drawerSource, /setClearSecrets\(\[\]\);/);
+  assert.match(drawerSource, /setProxySelection\(normalizeTaskProxySelection\(task\?\.proxySelection\)\);/);
 });
 
 test('new-manifest source label combines manifest source, runner and plugin name', () => {
@@ -176,7 +177,7 @@ test('new-manifest source label combines manifest source, runner and plugin name
 test('new-manifest save posts manifest source, runner, plugin ids and fallback domains', () => {
   assert.match(
     drawerSource,
-    /\} else if \(target\.kind === 'new-manifest'\) \{\s*saved = await savePluginTask\(\{\s*source: 'manifest',\s*runner: target\.manifestTask\.runner,\s*pluginId: target\.plugin\.id,\s*pluginTaskId: target\.manifestTask\.id,\s*entry: target\.manifestTask\.entry \|\| null,\s*tabId: target\.manifestTask\.tabId \?\? null,\s*domains: target\.manifestTask\.domains\?\.length\s*\?\s*target\.manifestTask\.domains\s*:\s*\(target\.plugin\.netAllowHosts \?\? \[\]\),\s*name: trimmedName,\s*description: description\.trim\(\),\s*schedule,\s*jitterMinutes,\s*timeoutSecs,\s*enabled: true,\s*notifyAllowed,\s*notifyOnFailure,\s*maxRetries: normalizedMaxRetries,\s*retryDelayMinutes: normalizedRetryDelay,\s*values,\s*secrets,\s*clearSecrets: clearedKeys,\s*\}\);/,
+    /\} else if \(target\.kind === 'new-manifest'\) \{\s*saved = await savePluginTask\(\{\s*source: 'manifest',\s*runner: target\.manifestTask\.runner,\s*pluginId: target\.plugin\.id,\s*pluginTaskId: target\.manifestTask\.id,\s*entry: target\.manifestTask\.entry \|\| null,\s*tabId: target\.manifestTask\.tabId \?\? null,\s*domains: target\.manifestTask\.domains\?\.length\s*\?\s*target\.manifestTask\.domains\s*:\s*\(target\.plugin\.netAllowHosts \?\? \[\]\),\s*name: trimmedName,\s*description: description\.trim\(\),\s*schedule,\s*jitterMinutes,\s*timeoutSecs,\s*\.\.\.proxySelectionPayload,\s*enabled: true,\s*notifyAllowed,\s*notifyOnFailure,\s*maxRetries: normalizedMaxRetries,\s*retryDelayMinutes: normalizedRetryDelay,\s*values,\s*secrets,\s*clearSecrets: clearedKeys,\s*\}\);/,
   );
 });
 
@@ -191,5 +192,183 @@ test('new-manifest uses the create title', () => {
   assert.match(
     drawerSource,
     /title=\{activeTarget\?\.kind === 'new' \|\| activeTarget\?\.kind === 'new-manifest'\s*\?\s*t\('plugins\.tasks\.config\.createTitle'\)\s*:\s*t\('plugins\.tasks\.config\.editTitle'\)\}/,
+  );
+});
+
+test('task proxy selection mounts ChannelProxySelect only for non-event runners with helper text', () => {
+  assert.match(drawerSource, /import ChannelProxySelect from '\.\/ChannelProxySelect';/);
+  assert.match(
+    drawerSource,
+    /import \{ useProxyProfiles \} from '@\/features\/settings\/hooks\/useProxyProfiles';/,
+  );
+  assert.match(
+    drawerSource,
+    /const \{\s*profiles: proxyProfiles,\s*loading: proxyProfilesLoading,\s*loadFailed: proxyProfilesLoadFailed,\s*\} = useProxyProfiles\(open\);/,
+  );
+  assert.match(
+    drawerSource,
+    /const \[proxySelection, setProxySelection\] = React\.useState<ProxySelection>\(\{ mode: 'inherit' \}\);/,
+  );
+  assert.match(
+    drawerSource,
+    /const currentRunner = editingTask\?\.runner\s*\?\? newManifest\?\.manifestTask\.runner\s*\?\? 'sandbox';/,
+  );
+  assert.match(
+    drawerSource,
+    /\{currentRunner !== 'event' \? \(\s*<div className=\{styles\.formRow\}>\s*<span className=\{styles\.formLabel\}>\{t\('plugins\.tasks\.config\.proxy'\)\}<\/span>\s*<div className=\{styles\.formControlStack\}>\s*<ChannelProxySelect\s+context="task"\s+value=\{proxySelection\}\s+onChange=\{setProxySelection\}\s+disabled=\{saving\}\s+profiles=\{proxyProfiles\}\s+profilesLoading=\{proxyProfilesLoading\}\s+profilesLoadFailed=\{proxyProfilesLoadFailed\}\s*\/>\s*<span className=\{styles\.formHelper\}>\{t\('plugins\.tasks\.config\.proxyHint'\)\}<\/span>\s*<\/div>\s*<\/div>\s*\) : null\}/,
+  );
+  const sourceRowIndex = drawerSource.indexOf("t('plugins.tasks.config.source')");
+  const proxyRowIndex = drawerSource.indexOf("t('plugins.tasks.config.proxy')");
+  const timeoutRowIndex = drawerSource.indexOf("t('plugins.tasks.config.timeout')");
+  assert.ok(
+    sourceRowIndex >= 0 && proxyRowIndex > sourceRowIndex && timeoutRowIndex > proxyRowIndex,
+    'proxy row should sit in basic settings between source and timeout',
+  );
+});
+
+test('task proxy profile is validated before save and sent in all three payloads for non-event runners', () => {
+  assert.match(
+    drawerSource,
+    /const unchangedOnLoadFailure = proxyProfilesLoadFailed\s*&& Boolean\(editingTask\)\s*&& isTaskProxySelectionEqual\(proxySelection, editingTask\?\.proxySelection\);\s*if \(\s*currentRunner !== 'event'\s*&& proxySelection\.mode === 'profile'\s*&& !proxyProfilesLoading\s*&& !unchangedOnLoadFailure\s*&& !isTaskProxySelectionValid\(proxySelection, proxyProfiles\)\s*\) \{\s*setFormError\(t\('plugins\.tasks\.config\.proxyProfileRequired'\)\);\s*return;\s*\}/,
+  );
+  assert.match(
+    drawerSource,
+    /const proxySelectionPayload = currentRunner === 'event'\s*\?\s*\{\}\s*:\s*\{ proxySelection: buildTaskProxySelectionPayload\(proxySelection\) \};/,
+  );
+  assert.equal(
+    (drawerSource.match(/\.\.\.proxySelectionPayload,/g) ?? []).length,
+    3,
+  );
+  assert.equal(
+    (drawerSource.match(/proxySelection: buildTaskProxySelectionPayload\(proxySelection\)/g) ?? []).length,
+    1,
+  );
+  assert.match(
+    drawerSource,
+    /if \(target\.kind === 'new'\) \{\s*saved = await savePluginTask\(\{\s*source: 'script',[\s\S]*?timeoutSecs,\s*\.\.\.proxySelectionPayload,/,
+  );
+  assert.match(
+    drawerSource,
+    /patchPluginTask\(target\.task\.id, \{[\s\S]*?timeoutSecs,\s*\.\.\.proxySelectionPayload,/,
+  );
+});
+
+test('proxy load failure and event-runner tasks do not block saving', () => {
+  // A loaded edit task whose saved profile cannot be resolved because the pool
+  // failed to load stays unchanged and must not trigger proxyProfileRequired.
+  assert.match(
+    drawerSource,
+    /const unchangedOnLoadFailure = proxyProfilesLoadFailed\s*&& Boolean\(editingTask\)\s*&& isTaskProxySelectionEqual\(proxySelection, editingTask\?\.proxySelection\);/,
+  );
+  assert.match(drawerSource, /!unchangedOnLoadFailure\s*&& !isTaskProxySelectionValid\(proxySelection, proxyProfiles\)/);
+  // Event runners skip proxy validation entirely and omit proxySelection from
+  // all three save/patch payloads so hidden frontend state is never persisted.
+  assert.match(drawerSource, /currentRunner !== 'event'\s*&& proxySelection\.mode === 'profile'/);
+  assert.match(
+    drawerSource,
+    /const proxySelectionPayload = currentRunner === 'event'\s*\?\s*\{\}\s*:\s*\{ proxySelection: buildTaskProxySelectionPayload\(proxySelection\) \};/,
+  );
+});
+
+test('running a declarative action blocks on unsaved proxy changes before unsaved secrets', () => {
+  assert.match(
+    drawerSource,
+    /if \(!isTaskProxySelectionEqual\(proxySelection, editingTask\.proxySelection\)\) \{\s*message\.info\(t\('plugins\.tasks\.config\.saveProxyBeforeAction'\)\);\s*return;\s*\}/,
+  );
+  assert.match(
+    drawerSource,
+    /const hasUnsavedSecrets = clearSecrets\.length > 0\s*\|\| editedSecretKeys\.some\(\(key\) => \(secretValues\[key\] \?\? ''\)\.trim\(\) !== ''\);/,
+  );
+  const proxyGuardIndex = drawerSource.indexOf("t('plugins.tasks.config.saveProxyBeforeAction')");
+  const secretsGuardIndex = drawerSource.indexOf("t('plugins.tasks.config.saveSecretsBeforeAction')");
+  assert.ok(proxyGuardIndex >= 0 && secretsGuardIndex > proxyGuardIndex);
+});
+
+test('saved task secrets are revealed on demand with race-guarded plaintext state', () => {
+  assert.match(drawerSource, /revealPluginTaskSecret,/);
+  assert.match(drawerSource, /const revealSeqRef = React\.useRef\(0\);/);
+  assert.match(
+    drawerSource,
+    /const \[revealedSecrets, setRevealedSecrets\] = React\.useState<Record<string, string>>\(\{\}\);/,
+  );
+  assert.match(
+    drawerSource,
+    /const \[revealingSecretKeys, setRevealingSecretKeys\] = React\.useState<Record<string, boolean>>\(\{\}\);/,
+  );
+  assert.match(drawerSource, /const \[editedSecretKeys, setEditedSecretKeys\] = React\.useState<string\[\]>\(\[\]\);/);
+  assert.match(
+    drawerSource,
+    /const handleRevealSecret = async \(key: string\): Promise<string \| null> => \{\s*if \(!editingTask\) return null;\s*const cached = revealedSecrets\[key\];\s*if \(cached !== undefined\) return cached;\s*if \(revealingSecretKeys\[key\]\) return null;\s*const sequence = revealSeqRef\.current;/,
+  );
+  assert.match(drawerSource, /const value = await revealPluginTaskSecret\(editingTask\.id, key\);/);
+  assert.match(drawerSource, /if \(sequence !== revealSeqRef\.current\) return null;/);
+  assert.match(
+    drawerSource,
+    /t\('plugins\.tasks\.config\.revealSecretFailed', \{ error: formatPluginError\(error\) \}\)/,
+  );
+  assert.match(drawerSource, /t\('plugins\.tasks\.config\.revealSecretMissing'\)/);
+  assert.equal((drawerSource.match(/setRevealedSecrets\(\{\}\);/g) ?? []).length, 2);
+  assert.equal((drawerSource.match(/setRevealingSecretKeys\(\{\}\);/g) ?? []).length, 2);
+  assert.equal((drawerSource.match(/setEditedSecretKeys\(\[\]\);/g) ?? []).length, 2);
+  assert.equal((drawerSource.match(/revealSeqRef\.current \+= 1;/g) ?? []).length, 2);
+});
+
+test('only edited secrets are submitted and viewing a revealed secret is not an unsaved change', () => {
+  assert.match(
+    drawerSource,
+    /const revealedValue = revealedSecrets\[key\];\s*const matchesRevealed = !clearSecrets\.includes\(key\)\s*&& revealedValue !== undefined\s*&& value === revealedValue;/,
+  );
+  assert.match(
+    drawerSource,
+    /if \(matchesRevealed\) \{\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*setSecretValues\(\(current\) => \{\s*const next = \{ \.\.\.current \};\s*delete next\[key\];\s*return next;\s*\}\);\s*setEditedSecretKeys\(\(current\) => current\.filter\(\(item\) => item !== key\)\);\s*return;\s*\}/,
+  );
+  assert.match(
+    drawerSource,
+    /if \(clear\) \{\s*setSecretValues\(\(current\) => \{\s*const next = \{ \.\.\.current \};\s*delete next\[key\];\s*return next;\s*\}\);\s*setEditedSecretKeys\(\(current\) => current\.filter\(\(item\) => item !== key\)\);\s*\}/,
+  );
+  assert.match(
+    drawerSource,
+    /const secrets = Object\.fromEntries\(\s*editedSecretKeys\s*\.map\(\(key\) => \[key, secretValues\[key\] \?\? ''\] as const\)\s*\.filter\(\(\[, value\]\) => isSubmitableTaskSecretValue\(value\)\),\s*\);/,
+  );
+  assert.match(
+    drawerSource,
+    /const clearedKeys = clearSecrets\.filter\(\(key\) => !secrets\[key\]\);/,
+  );
+  assert.match(
+    drawerSource,
+    /<TaskDeclarativeForm[\s\S]*?revealedSecrets=\{revealedSecrets\}\s*revealingSecretKeys=\{revealingSecretKeys\}\s*onRevealSecret=\{handleRevealSecret\}\s*resetKey=\{`\$\{targetKey\}:\$\{open \? 'open' : 'closed'\}`\}/,
+  );
+});
+
+test('emptying a saved secret moves it to clearSecrets and drops draft and edit marks', () => {
+  assert.match(
+    drawerSource,
+    /const savedSecret = Boolean\(editingTask\?\.savedSecrets\?\.\[key\]\);\s*if \(savedSecret && value === ''\) \{\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*setClearSecrets\(\(current\) => \(\s*current\.includes\(key\) \? current : \[\.\.\.current, key\]\s*\)\);\s*setSecretValues\(\(current\) => \{\s*const next = \{ \.\.\.current \};\s*delete next\[key\];\s*return next;\s*\}\);\s*setEditedSecretKeys\(\(current\) => current\.filter\(\(item\) => item !== key\)\);\s*return;\s*\}/,
+  );
+  // Typing a non-empty value lifts the pending clear and resumes normal editing.
+  assert.match(
+    drawerSource,
+    /if \(value\.trim\(\) && clearSecrets\.includes\(key\)\) \{\s*setClearSecrets\(\(current\) => current\.filter\(\(item\) => item !== key\)\);\s*\}/,
+  );
+  assert.match(
+    drawerSource,
+    /setSecretValues\(\(current\) => \(\{ \.\.\.current, \[key\]: value \}\)\);\s*setEditedSecretKeys\(\(current\) => \(\s*current\.includes\(key\) \? current : \[\.\.\.current, key\]\s*\)\);/,
+  );
+  // The matchesRevealed branch is skipped while cleared so retyping after a
+  // clear never snaps back to the mask or keeps a stale clear marker.
+  assert.match(
+    drawerSource,
+    /const matchesRevealed = !clearSecrets\.includes\(key\)\s*&& revealedValue !== undefined\s*&& value === revealedValue;/,
+  );
+});
+
+test('reverting an edited secret to the revealed plaintext clears its draft so hiding restores the fixed mask', () => {
+  const matchesRevealedStart = drawerSource.indexOf('const matchesRevealed');
+  const normalEditStart = drawerSource.indexOf('setSecretValues((current) => ({ ...current, [key]: value }));', matchesRevealedStart);
+  assert.ok(matchesRevealedStart >= 0 && normalEditStart > matchesRevealedStart);
+  const matchesRevealedBranch = drawerSource.slice(matchesRevealedStart, normalEditStart);
+  assert.match(
+    matchesRevealedBranch,
+    /if \(matchesRevealed\) \{[\s\S]*?setSecretValues\(\(current\) => \{\s*const next = \{ \.\.\.current \};\s*delete next\[key\];\s*return next;\s*\}\);\s*setEditedSecretKeys\(\(current\) => current\.filter\(\(item\) => item !== key\)\);\s*return;\s*\}/,
   );
 });

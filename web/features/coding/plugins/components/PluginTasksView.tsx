@@ -46,12 +46,14 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  TriangleAlert,
   Upload,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { AppSearchInput } from '@/components/common/AppInput';
 import { AppSwitch } from '@/components/common/AppSwitch';
 import { SegmentedTabs } from '@/components/common/SegmentedTabs';
+import { useProxyProfiles } from '@/features/settings/hooks/useProxyProfiles';
 import {
   deletePluginTask,
   deleteTaskScript,
@@ -83,6 +85,7 @@ import {
   filterScheduledTasks,
   filterTaskScripts,
   formatTaskDuration,
+  formatTaskProxyBadge,
   formatTaskScheduleSummary,
   formatTaskTimestamp,
   manifestTaskItemKey,
@@ -193,6 +196,11 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const { message, modal } = App.useApp();
+  const {
+    profiles: proxyProfiles,
+    loading: proxyProfilesLoading,
+    loadFailed: proxyProfilesLoadFailed,
+  } = useProxyProfiles(active);
   const [tasks, setTasks] = React.useState<PluginTaskView[]>([]);
   const [scripts, setScripts] = React.useState<PluginTaskScript[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -908,10 +916,26 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
     ];
   };
 
+  const taskProxyBadgeLabels = React.useMemo(() => ({
+    direct: t('plugins.channelProxy.modeDirect'),
+    system: t('plugins.channelProxy.modeSystem'),
+    profile: (name: string) => t('plugins.tasks.table.proxyProfile', { name }),
+    missingProfile: t('plugins.tasks.table.proxyMissing'),
+  }), [t]);
+
   const renderTaskRow = (task: PluginTaskView, sortableRowId: string | null = null) => {
     const running = task.lastStatus === 'running';
     const busy = busyTaskIds.has(task.id);
     const lastMessage = task.lastError || task.lastMessage;
+    const proxyBadge = formatTaskProxyBadge(
+      task.proxySelection,
+      proxyProfiles,
+      taskProxyBadgeLabels,
+      {
+        profilesUnavailable: proxyProfilesLoading || proxyProfilesLoadFailed,
+        profilesLoading: proxyProfilesLoading,
+      },
+    );
     const nextRun = task.nextRunAt
       ? t('plugins.tasks.table.nextRun', {
         time: formatTaskTimestamp(task.nextRunAt, i18n.language),
@@ -934,6 +958,15 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
               {taskSourceLabel(task.source, t)}
             </span>
             <span className={styles.runnerPill}>{taskRunnerLabel(task.runner, t)}</span>
+            {proxyBadge ? (
+              <span
+                className={`${styles.proxyPill}${proxyBadge.warning ? ` ${styles.proxyPillWarning}` : ''}`}
+                title={proxyBadge.label}
+              >
+                {proxyBadge.warning ? <TriangleAlert size={11} aria-hidden="true" /> : null}
+                <span className={styles.proxyPillText}>{proxyBadge.label}</span>
+              </span>
+            ) : null}
           </div>
           <div className={styles.taskMeta} title={taskTargetName(task)}>
             {taskTargetName(task)}

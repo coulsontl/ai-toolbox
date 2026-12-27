@@ -24,8 +24,10 @@ pub use scheduler::{
 };
 pub use types::{
     ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput, ScheduledTaskView,
-    TaskActionDef, TaskCaptchaBalance, TaskCaptchaSettingsPatch, TaskCaptchaSettingsRecord,
-    TaskCaptchaSettingsView, TaskCaptchaTestResponse, TaskExecutionOutcome, TaskFieldDef,
-    TaskNotifySettingsPatch, TaskNotifySettingsRecord, TaskNotifySettingsView, TaskRunRecord,
-    TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource, TaskStatusFieldDef,
+    TaskActionDef, TaskCaptchaBalance, TaskCaptchaServicePatch, TaskCaptchaServicePreset,
+    TaskCaptchaServiceRecord, TaskCaptchaServiceView, TaskCaptchaSettingsPatch,
+    TaskCaptchaSettingsRecord, TaskCaptchaSettingsView, TaskCaptchaTestResponse,
+    TaskExecutionOutcome, TaskFieldDef, TaskNotifySettingsPatch, TaskNotifySettingsRecord,
+    TaskNotifySettingsView, TaskRunRecord, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
+    TaskStatusFieldDef,
 };

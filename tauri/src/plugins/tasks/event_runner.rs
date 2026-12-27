@@ -353,6 +353,7 @@ mod tests {
             consecutive_failures: 0,
             retry_attempts: 0,
             jitter_minutes: 0,
+            proxy_selection: None,
             domains: Vec::new(),
             values: BTreeMap::new(),
             secrets_enc: String::new(),

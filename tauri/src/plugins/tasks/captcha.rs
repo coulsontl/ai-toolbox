@@ -1,35 +1,78 @@
-//! Client for the external CF auto-solve (captcha) service.
+//! Generic CF auto-solve (captcha) service client.
 //!
-//! The service exposes Turnstile token solving and full-page Cloudflare
-//! `cf_clearance` cookie solving. Tasks are submitted with `POST /turnstile`
-//! or `POST /cf_clearance`, then polled with `GET /result?id=<taskId>` until
-//! ready or until the configured deadline expires. `GET /balance` returns the
-//! account quota snapshot.
+//! Each configured service describes Turnstile token solving, full-page
+//! Cloudflare `cf_clearance` solving and a connection probe as declarative
+//! HTTP request templates plus JSONPath result extraction rules. Services are
+//! tried in the user-configured order: the first success wins and later
+//! services act as fallbacks.
 //!
-//! The caller supplies the HTTP client (so the app's rustls/proxy rules stay in
-//! one place). The API key is only ever sent as an `Authorization: Bearer`
-//! header; response tokens, cookies and the key itself are never logged or
-//! embedded in error messages.
+//! The caller supplies the HTTP client and the local proxy-gateway listener
+//! addresses. Redirects are never followed, responses are capped at 2 MiB and
+//! every error message is scrubbed of known credentials before leaving this
+//! module.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::header::ACCEPT;
-use reqwest::{Client, RequestBuilder, StatusCode};
-use serde_json::{json, Value};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Method, StatusCode};
+use serde_json::Value;
 use tokio::sync::Notify;
+use url::Url;
 
 use crate::db::SqliteDbState;
 use crate::http_client::ProxyMode;
 use crate::plugins::bun_host::redact_secrets;
+use crate::plugins::channel_usage::http::KnownSecrets;
+use crate::plugins::paths::PluginPaths;
 use crate::settings::proxy_pool::find_proxy_profile_by_id;
 
-use super::types::{TaskCaptchaBalance, TaskCaptchaSettingsRecord};
+use super::types::{
+    TaskCaptchaActionConfig, TaskCaptchaBalance, TaskCaptchaBodyType, TaskCaptchaKeyValue,
+    TaskCaptchaPollConfig, TaskCaptchaProbeConfig, TaskCaptchaProbeParseConfig,
+    TaskCaptchaRequestTemplate, TaskCaptchaResultParseConfig, TaskCaptchaServicePreset,
+    TaskCaptchaServiceRecord, TaskCaptchaSettingsRecord, TaskCaptchaTestResponse,
+    DEFAULT_CAPTCHA_POLL_INTERVAL_MS, DEFAULT_CAPTCHA_TIMEOUT_SECS,
+};
 
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const MAX_CAPTCHA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ERROR_DESCRIPTION_CHARS: usize = 300;
+const CANCELLED_MESSAGE: &str = "The task was stopped";
+
+const ALLOWED_CAPTCHA_VARIABLES: &[&str] = &[
+    "baseUrl",
+    "apiKey",
+    "timeout",
+    "timeoutMs",
+    "proxy",
+    "proxyOrigin",
+    "proxyProtocol",
+    "proxyHost",
+    "proxyPort",
+    "proxyUsername",
+    "proxyPassword",
+    "url",
+    "sitekey",
+    "action",
+    "cdata",
+    "taskId",
+];
+
+/// Headers the HTTP stack owns; a template may never set them.
+const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CfClearanceCookie {
@@ -90,7 +133,11 @@ impl CaptchaError {
     }
 
     fn cancelled() -> Self {
-        Self::plain("The task was stopped")
+        Self::plain(CANCELLED_MESSAGE)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.message == CANCELLED_MESSAGE
     }
 }
 
@@ -100,172 +147,321 @@ pub struct CaptchaCancel {
     pub notify: Arc<Notify>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CaptchaTiming {
-    poll_interval: Duration,
-    timeout: Option<Duration>,
-}
+// ---- Built-in service presets ----------------------------------------------
 
-impl CaptchaTiming {
-    fn from_settings(settings: &TaskCaptchaSettingsRecord) -> Self {
-        Self {
-            poll_interval: DEFAULT_POLL_INTERVAL,
-            timeout: Some(Duration::from_secs(
-                u64::from(settings.timeout_secs.clamp(1, 3600)),
-            )),
-        }
+const TURNSTILE_SUBMIT_BODY: &str = r#"{
+  "url": "{{url}}",
+  "sitekey": "{{sitekey}}",
+  "timeout": "{{timeout}}",
+  "action": "{{action}}",
+  "cdata": "{{cdata}}",
+  "proxy": "{{proxy}}"
+}"#;
+
+const CF_CLEARANCE_SUBMIT_BODY: &str = r#"{
+  "url": "{{url}}",
+  "timeout": "{{timeout}}",
+  "proxy": "{{proxy}}"
+}"#;
+
+fn key_value(name: &str, value: &str) -> TaskCaptchaKeyValue {
+    TaskCaptchaKeyValue {
+        name: name.to_string(),
+        value: value.to_string(),
     }
+}
 
-    fn timeout_duration(&self, settings: &TaskCaptchaSettingsRecord) -> Duration {
-        self.timeout
-            .unwrap_or_else(|| Duration::from_secs(u64::from(settings.timeout_secs.clamp(1, 3600))))
+fn accept_json_header() -> TaskCaptchaKeyValue {
+    key_value("Accept", "application/json")
+}
+
+fn build_turnstile_submit() -> TaskCaptchaRequestTemplate {
+    TaskCaptchaRequestTemplate {
+        method: "POST".to_string(),
+        url: "{{baseUrl}}/turnstile".to_string(),
+        headers: Vec::new(),
+        query: Vec::new(),
+        body_type: TaskCaptchaBodyType::Json,
+        body: TURNSTILE_SUBMIT_BODY.to_string(),
     }
 }
 
-/// Fetch the account balance snapshot.
-///
-/// The service documents this endpoint with only the bearer token: it must
-/// stay `GET {baseUrl}/balance` with no extra query parameters.
-pub async fn fetch_balance(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    api_key: &str,
-) -> Result<TaskCaptchaBalance, CaptchaError> {
-    let timing = CaptchaTiming::from_settings(settings);
-    fetch_balance_with_timing(client, settings, api_key, timing).await
+fn build_cf_clearance_submit() -> TaskCaptchaRequestTemplate {
+    TaskCaptchaRequestTemplate {
+        method: "POST".to_string(),
+        url: "{{baseUrl}}/cf_clearance".to_string(),
+        headers: Vec::new(),
+        query: Vec::new(),
+        body_type: TaskCaptchaBodyType::Json,
+        body: CF_CLEARANCE_SUBMIT_BODY.to_string(),
+    }
 }
 
-async fn fetch_balance_with_timing(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    api_key: &str,
-    timing: CaptchaTiming,
-) -> Result<TaskCaptchaBalance, CaptchaError> {
-    let base = service_base_url(settings)?;
-    let url = format!("{base}/balance");
-    let request = client
-        .get(url)
-        .bearer_auth(api_key)
-        .header(ACCEPT, "application/json");
-    let remaining = timing.timeout_duration(settings);
-    let (status, parsed) = run_request(request, None, remaining).await?;
-    if let Some(error) = envelope_error(status, parsed.as_ref()) {
-        return Err(error);
+fn build_result_poll_request() -> TaskCaptchaRequestTemplate {
+    TaskCaptchaRequestTemplate {
+        method: "GET".to_string(),
+        url: "{{baseUrl}}/result".to_string(),
+        headers: vec![accept_json_header()],
+        query: vec![key_value("id", "{{taskId}}")],
+        body_type: TaskCaptchaBodyType::None,
+        body: String::new(),
     }
-    let value = parsed.ok_or_else(|| CaptchaError::plain("captcha service returned an invalid JSON response"))?;
-    Ok(TaskCaptchaBalance {
-        balance: number_field(&value, &["balance"]),
-        quota_total: number_field(&value, &["quota_total", "quotaTotal"]),
-        quota_used: number_field(&value, &["quota_used", "quotaUsed"]),
-        daily_limit: number_field(&value, &["daily_limit", "dailyLimit"]),
-        daily_used: number_field(&value, &["daily_used", "dailyUsed"]),
-    })
 }
 
-/// Submit a Turnstile task and wait for its token.
-pub async fn solve_turnstile(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    api_key: &str,
-    proxy_url: Option<&str>,
-    url: &str,
-    sitekey: &str,
-    action: Option<&str>,
-    cdata: Option<&str>,
-    cancel: Option<CaptchaCancel>,
-) -> Result<TurnstileSolution, CaptchaError> {
-    let timing = CaptchaTiming::from_settings(settings);
-    solve_turnstile_with_timing(
-        client, settings, api_key, proxy_url, url, sitekey, action, cdata, cancel, timing,
-    )
-    .await
+fn build_probe_request() -> TaskCaptchaRequestTemplate {
+    TaskCaptchaRequestTemplate {
+        method: "GET".to_string(),
+        url: "{{baseUrl}}/balance".to_string(),
+        headers: vec![accept_json_header()],
+        query: Vec::new(),
+        body_type: TaskCaptchaBodyType::None,
+        body: String::new(),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn solve_turnstile_with_timing(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    api_key: &str,
-    proxy_url: Option<&str>,
-    url: &str,
-    sitekey: &str,
-    action: Option<&str>,
-    cdata: Option<&str>,
-    cancel: Option<CaptchaCancel>,
-    timing: CaptchaTiming,
-) -> Result<TurnstileSolution, CaptchaError> {
-    let base = service_base_url(settings)?;
-    let mut body = json!({
-        "url": url,
-        "sitekey": sitekey,
-        "timeout": settings.timeout_secs,
-    });
-    if let Some(action) = action.map(str::trim).filter(|value| !value.is_empty()) {
-        body["action"] = Value::String(action.to_string());
+fn build_poll_config(request: TaskCaptchaRequestTemplate) -> TaskCaptchaPollConfig {
+    TaskCaptchaPollConfig {
+        enabled: true,
+        interval_ms: DEFAULT_CAPTCHA_POLL_INTERVAL_MS,
+        request,
     }
-    if let Some(cdata) = cdata.map(str::trim).filter(|value| !value.is_empty()) {
-        body["cdata"] = Value::String(cdata.to_string());
-    }
-    if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
-        body["proxy"] = Value::String(proxy_url.to_string());
-    }
-    let payload = submit_and_poll(
-        client,
-        settings,
-        timing,
-        api_key,
-        &base,
-        "/turnstile",
-        body,
-        cancel.as_ref(),
-    )
-    .await?;
-    parse_turnstile_payload(&payload)
 }
 
-/// Submit a full-page Cloudflare clearance task and wait for its cookie.
-pub async fn solve_cf_clearance(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    api_key: &str,
-    proxy_url: Option<&str>,
-    url: &str,
-    cancel: Option<CaptchaCancel>,
-) -> Result<CfClearanceSolution, CaptchaError> {
-    let timing = CaptchaTiming::from_settings(settings);
-    solve_cf_clearance_with_timing(client, settings, api_key, proxy_url, url, cancel, timing).await
+fn build_turnstile_parse() -> TaskCaptchaResultParseConfig {
+    TaskCaptchaResultParseConfig {
+        task_id_paths: vec!["$.taskId".to_string()],
+        status_paths: vec!["$.status".to_string()],
+        success_status_values: vec![
+            "ready".to_string(),
+            "success".to_string(),
+            "completed".to_string(),
+        ],
+        failure_status_values: vec!["failed".to_string(), "error".to_string()],
+        error_flag_paths: vec!["$.errorId".to_string()],
+        success_flag_paths: Vec::new(),
+        success_flag_values: Vec::new(),
+        error_code_paths: vec!["$.errorCode".to_string()],
+        error_message_paths: vec!["$.errorDescription".to_string()],
+        token_paths: vec!["$.solution.token".to_string(), "$.solution.value".to_string()],
+        user_agent_paths: vec![
+            "$.solution.userAgent".to_string(),
+            "$.solution.user_agent".to_string(),
+            "$.user_agent".to_string(),
+            "$.userAgent".to_string(),
+        ],
+        cookie_value_paths: vec!["$.solution.cf_clearance.value".to_string()],
+        cookie_name_paths: vec!["$.solution.cf_clearance.name".to_string()],
+        cookie_domain_paths: vec!["$.solution.cf_clearance.domain".to_string()],
+        cookie_path_paths: vec!["$.solution.cf_clearance.path".to_string()],
+        cookie_http_only_paths: vec![
+            "$.solution.cf_clearance.httpOnly".to_string(),
+            "$.solution.cf_clearance.http_only".to_string(),
+        ],
+        cookie_secure_paths: vec!["$.solution.cf_clearance.secure".to_string()],
+        proxy_paths: Vec::new(),
+    }
 }
 
-async fn solve_cf_clearance_with_timing(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    api_key: &str,
-    proxy_url: Option<&str>,
-    url: &str,
-    cancel: Option<CaptchaCancel>,
-    timing: CaptchaTiming,
-) -> Result<CfClearanceSolution, CaptchaError> {
-    let base = service_base_url(settings)?;
-    let mut body = json!({
-        "url": url,
-        "timeout": settings.timeout_secs,
-    });
-    if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
-        body["proxy"] = Value::String(proxy_url.to_string());
+fn build_cf_clearance_parse() -> TaskCaptchaResultParseConfig {
+    TaskCaptchaResultParseConfig {
+        task_id_paths: vec!["$.taskId".to_string()],
+        status_paths: vec!["$.status".to_string()],
+        success_status_values: vec![
+            "ready".to_string(),
+            "success".to_string(),
+            "completed".to_string(),
+        ],
+        failure_status_values: vec!["failed".to_string(), "error".to_string()],
+        error_flag_paths: vec!["$.errorId".to_string()],
+        success_flag_paths: Vec::new(),
+        success_flag_values: Vec::new(),
+        error_code_paths: vec!["$.errorCode".to_string()],
+        error_message_paths: vec!["$.errorDescription".to_string()],
+        token_paths: Vec::new(),
+        user_agent_paths: vec![
+            "$.user_agent".to_string(),
+            "$.userAgent".to_string(),
+            "$.solution.userAgent".to_string(),
+            "$.solution.user_agent".to_string(),
+        ],
+        cookie_value_paths: vec![
+            "$.solution.cf_clearance.value".to_string(),
+            "$.solution.value".to_string(),
+        ],
+        cookie_name_paths: vec![
+            "$.solution.cf_clearance.name".to_string(),
+            "$.solution.name".to_string(),
+        ],
+        cookie_domain_paths: vec![
+            "$.solution.cf_clearance.domain".to_string(),
+            "$.solution.domain".to_string(),
+        ],
+        cookie_path_paths: vec![
+            "$.solution.cf_clearance.path".to_string(),
+            "$.solution.path".to_string(),
+        ],
+        cookie_http_only_paths: vec![
+            "$.solution.cf_clearance.httpOnly".to_string(),
+            "$.solution.cf_clearance.http_only".to_string(),
+            "$.solution.httpOnly".to_string(),
+            "$.solution.http_only".to_string(),
+        ],
+        cookie_secure_paths: vec![
+            "$.solution.cf_clearance.secure".to_string(),
+            "$.solution.secure".to_string(),
+        ],
+        proxy_paths: vec!["$.proxy".to_string(), "$.solution.proxy".to_string()],
     }
-    let payload = submit_and_poll(
-        client,
-        settings,
-        timing,
-        api_key,
-        &base,
-        "/cf_clearance",
-        body,
-        cancel.as_ref(),
-    )
-    .await?;
-    parse_cf_clearance_payload(&payload)
 }
+
+fn build_probe_parse() -> TaskCaptchaProbeParseConfig {
+    TaskCaptchaProbeParseConfig {
+        error_flag_paths: vec!["$.errorId".to_string()],
+        success_flag_paths: Vec::new(),
+        success_flag_values: Vec::new(),
+        error_code_paths: vec!["$.errorCode".to_string()],
+        error_message_paths: vec!["$.errorDescription".to_string()],
+        balance_paths: vec!["$.balance".to_string()],
+        quota_total_paths: vec!["$.quota_total".to_string(), "$.quotaTotal".to_string()],
+        quota_used_paths: vec!["$.quota_used".to_string(), "$.quotaUsed".to_string()],
+        daily_limit_paths: vec!["$.daily_limit".to_string(), "$.dailyLimit".to_string()],
+        daily_used_paths: vec!["$.daily_used".to_string(), "$.dailyUsed".to_string()],
+    }
+}
+
+/// Clean custom-service skeleton (Turnstile enabled, CF clearance and probe off).
+pub fn custom_service_template() -> TaskCaptchaServiceRecord {
+    TaskCaptchaServiceRecord {
+        id: String::new(),
+        name: "自定义求解服务".to_string(),
+        preset: TaskCaptchaServicePreset::Custom,
+        enabled: true,
+        base_url: String::new(),
+        api_key_enc: String::new(),
+        timeout_secs: DEFAULT_CAPTCHA_TIMEOUT_SECS,
+        turnstile: TaskCaptchaActionConfig {
+            enabled: true,
+            submit: build_turnstile_submit(),
+            poll: build_poll_config(build_result_poll_request()),
+            parse: build_turnstile_parse(),
+        },
+        cf_clearance: TaskCaptchaActionConfig {
+            enabled: false,
+            submit: build_cf_clearance_submit(),
+            poll: build_poll_config(build_result_poll_request()),
+            parse: build_cf_clearance_parse(),
+        },
+        probe: TaskCaptchaProbeConfig {
+            enabled: false,
+            request: build_probe_request(),
+            parse: build_probe_parse(),
+        },
+    }
+}
+
+const FLARESOLVERR_SUBMIT_BODY: &str = r#"{
+  "cmd": "request.get",
+  "url": "{{url}}",
+  "maxTimeout": "{{timeoutMs}}",
+  "returnOnlyCookies": true,
+  "proxy": {
+    "url": "{{proxyOrigin}}",
+    "username": "{{proxyUsername}}",
+    "password": "{{proxyPassword}}"
+  }
+}"#;
+
+fn build_flaresolverr_submit() -> TaskCaptchaRequestTemplate {
+    TaskCaptchaRequestTemplate {
+        method: "POST".to_string(),
+        url: "{{baseUrl}}/v1".to_string(),
+        headers: Vec::new(),
+        query: Vec::new(),
+        body_type: TaskCaptchaBodyType::Json,
+        body: FLARESOLVERR_SUBMIT_BODY.to_string(),
+    }
+}
+
+fn build_disabled_poll() -> TaskCaptchaPollConfig {
+    TaskCaptchaPollConfig {
+        enabled: false,
+        interval_ms: DEFAULT_CAPTCHA_POLL_INTERVAL_MS,
+        request: TaskCaptchaRequestTemplate::default(),
+    }
+}
+
+fn build_flaresolverr_parse(token_paths: Vec<String>) -> TaskCaptchaResultParseConfig {
+    let cookie_value_paths =
+        vec!["$.solution.cookies[?@.name=='cf_clearance'].value".to_string()];
+    let cookie_name_paths =
+        vec!["$.solution.cookies[?@.name=='cf_clearance'].name".to_string()];
+    let cookie_domain_paths =
+        vec!["$.solution.cookies[?@.name=='cf_clearance'].domain".to_string()];
+    let cookie_path_paths =
+        vec!["$.solution.cookies[?@.name=='cf_clearance'].path".to_string()];
+    let cookie_http_only_paths =
+        vec!["$.solution.cookies[?@.name=='cf_clearance'].httpOnly".to_string()];
+    let cookie_secure_paths =
+        vec!["$.solution.cookies[?@.name=='cf_clearance'].secure".to_string()];
+    TaskCaptchaResultParseConfig {
+        success_flag_paths: vec!["$.status".to_string()],
+        success_flag_values: vec!["ok".to_string()],
+        error_message_paths: vec!["$.message".to_string(), "$.error".to_string()],
+        token_paths,
+        user_agent_paths: vec!["$.solution.userAgent".to_string()],
+        cookie_value_paths,
+        cookie_name_paths,
+        cookie_domain_paths,
+        cookie_path_paths,
+        cookie_http_only_paths,
+        cookie_secure_paths,
+        ..TaskCaptchaResultParseConfig::default()
+    }
+}
+
+/// Built-in self-hosted FlareSolverr preset matching the plugin frontend.
+pub fn flaresolverr_service_preset() -> TaskCaptchaServiceRecord {
+    TaskCaptchaServiceRecord {
+        id: String::new(),
+        name: "FlareSolverr（自部署）".to_string(),
+        preset: TaskCaptchaServicePreset::FlareSolverr,
+        enabled: true,
+        base_url: "http://127.0.0.1:8191".to_string(),
+        api_key_enc: String::new(),
+        timeout_secs: DEFAULT_CAPTCHA_TIMEOUT_SECS,
+        turnstile: TaskCaptchaActionConfig {
+            enabled: false,
+            submit: build_flaresolverr_submit(),
+            poll: build_disabled_poll(),
+            parse: build_flaresolverr_parse(vec!["$.solution.turnstile_token".to_string()]),
+        },
+        cf_clearance: TaskCaptchaActionConfig {
+            enabled: true,
+            submit: build_flaresolverr_submit(),
+            poll: build_disabled_poll(),
+            parse: build_flaresolverr_parse(Vec::new()),
+        },
+        probe: TaskCaptchaProbeConfig {
+            enabled: true,
+            request: TaskCaptchaRequestTemplate {
+                method: "GET".to_string(),
+                url: "{{baseUrl}}/health".to_string(),
+                headers: vec![accept_json_header()],
+                query: Vec::new(),
+                body_type: TaskCaptchaBodyType::None,
+                body: String::new(),
+            },
+            parse: TaskCaptchaProbeParseConfig {
+                success_flag_paths: vec!["$.status".to_string()],
+                success_flag_values: vec!["ok".to_string()],
+                error_message_paths: vec!["$.message".to_string(), "$.error".to_string()],
+                ..TaskCaptchaProbeParseConfig::default()
+            },
+        },
+    }
+}
+
+// ---- Proxy resolution (global captcha egress proxy) -------------------------
 
 /// Resolve the CF auto-solve egress proxy.
 ///
@@ -329,194 +525,807 @@ pub async fn resolve_captcha_proxy_url(
     }
 }
 
-fn service_base_url(settings: &TaskCaptchaSettingsRecord) -> Result<String, CaptchaError> {
-    let base = settings
-        .base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
-    if base.is_empty() {
-        return Err(CaptchaError::plain(
-            "CF auto-solve service URL is not configured",
-        ));
-    }
-    Ok(base)
-}
+// ---- JSONPath helpers -------------------------------------------------------
 
-/// Submit a task and poll `/result` until it is ready or the deadline passes.
-///
-/// Returns the final result payload (or the submit payload when the service
-/// already included a `solution`).
-async fn submit_and_poll(
-    client: &Client,
-    settings: &TaskCaptchaSettingsRecord,
-    timing: CaptchaTiming,
-    api_key: &str,
-    base: &str,
-    endpoint: &str,
-    body: Value,
-    cancel: Option<&CaptchaCancel>,
-) -> Result<Value, CaptchaError> {
-    let deadline = Instant::now() + timing.timeout_duration(settings);
-    let remaining = remaining_until(deadline)?;
-    let submit_url = format!("{base}{endpoint}");
-    let request = client.post(&submit_url).bearer_auth(api_key).json(&body);
-    let (status, parsed) = run_request(request, cancel, remaining).await?;
-    if let Some(error) = envelope_error(status, parsed.as_ref()) {
-        return Err(error);
+/// Normalize a user-entered JSONPath expression.
+pub fn normalize_json_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    let value = parsed
-        .ok_or_else(|| CaptchaError::plain("captcha service returned an invalid JSON response"))?;
-    if value.get("solution").is_some_and(Value::is_object) {
-        return Ok(value);
-    }
-    let task_id = task_id_of(&value)
-        .ok_or_else(|| CaptchaError::plain("captcha service did not return a task ID"))?;
-    poll_result(client, timing, api_key, base, &task_id, deadline, cancel).await
-}
-
-async fn poll_result(
-    client: &Client,
-    timing: CaptchaTiming,
-    api_key: &str,
-    base: &str,
-    task_id: &str,
-    deadline: Instant,
-    cancel: Option<&CaptchaCancel>,
-) -> Result<Value, CaptchaError> {
-    let result_url = build_result_url(base, task_id)?;
-    loop {
-        let remaining = remaining_until(deadline)?;
-        let sleep_for = timing.poll_interval.min(remaining);
-        wait_cancel_or_sleep(cancel, sleep_for).await?;
-        let remaining = remaining_until(deadline)?;
-        let request = client
-            .get(result_url.clone())
-            .bearer_auth(api_key)
-            .header(ACCEPT, "application/json");
-        let (status, parsed) = run_request(request, cancel, remaining).await?;
-        if let Some(error) = envelope_error(status, parsed.as_ref()) {
-            return Err(error);
-        }
-        let value = parsed.ok_or_else(|| CaptchaError::plain("captcha service returned an invalid JSON response"))?;
-        let state = value
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        match state.to_ascii_lowercase().as_str() {
-            "ready" | "success" | "completed" => return Ok(value),
-            "failed" | "error" => {
-                return Err(CaptchaError::plain(match value.get("errorDescription").and_then(Value::as_str) {
-                    Some(description) if !description.trim().is_empty() => {
-                        sanitize_description(description)
-                    }
-                    _ => "captcha task failed".to_string(),
-                }));
-            }
-            "" if value.get("solution").is_some_and(Value::is_object) => return Ok(value),
-            _ => continue,
-        }
-    }
-}
-
-fn remaining_until(deadline: Instant) -> Result<Duration, CaptchaError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        Err(CaptchaError::timeout())
+    if trimmed.starts_with('$') {
+        trimmed.to_string()
+    } else if trimmed.starts_with('[') {
+        format!("${trimmed}")
     } else {
-        Ok(remaining)
+        format!("$.{trimmed}")
     }
 }
 
-fn build_result_url(base: &str, task_id: &str) -> Result<String, CaptchaError> {
-    let mut url = url::Url::parse(&format!("{base}/result"))
-        .map_err(|_| CaptchaError::plain("CF auto-solve service URL is not a valid URL"))?;
-    url.query_pairs_mut().append_pair("id", task_id);
-    Ok(url.to_string())
+/// Validate one JSONPath expression with `serde_json_path`.
+pub fn validate_json_path(raw: &str) -> Result<(), String> {
+    let normalized = normalize_json_path(raw);
+    if normalized.is_empty() {
+        return Err("JSONPath expressions cannot be empty".to_string());
+    }
+    serde_json_path::JsonPath::parse(&normalized)
+        .map(|_| ())
+        .map_err(|error| format!("Invalid JSONPath expression '{raw}': {error}"))
 }
 
-fn task_id_of(value: &Value) -> Option<String> {
-    match value.get("taskId") {
-        Some(Value::String(text)) => {
+fn query_json_path<'a>(value: &'a Value, raw_path: &str) -> Vec<&'a Value> {
+    let normalized = normalize_json_path(raw_path);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    match serde_json_path::JsonPath::parse(&normalized) {
+        Ok(path) => path.query(value).all(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn scalar_string_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
-        Some(Value::Number(number)) => Some(number.to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
         _ => None,
     }
 }
 
-async fn run_request(
-    request: RequestBuilder,
-    cancel: Option<&CaptchaCancel>,
-    remaining: Duration,
-) -> Result<(StatusCode, Option<Value>), CaptchaError> {
-    let future = async {
-        let response = request.send().await.map_err(|error| {
-            CaptchaError::plain(format!(
-                "captcha service request failed: {}",
-                describe_reqwest_error(&error)
-            ))
-        })?;
-        let status = response.status();
-        let text = response.text().await.map_err(|error| {
-            CaptchaError::plain(format!(
-                "captcha service response could not be read: {}",
-                describe_reqwest_error(&error)
-            ))
-        })?;
-        Ok::<_, CaptchaError>((status, serde_json::from_str::<Value>(&text).ok()))
-    };
-    let outcome = tokio::time::timeout(remaining, wait_cancel_or(cancel, future)).await;
-    match outcome {
-        Ok(Ok(inner)) => inner,
-        Ok(Err(cancel_error)) => Err(cancel_error),
-        Err(_) => Err(CaptchaError::timeout()),
-    }
-}
-
-/// Race one future against the task cancellation signal.
-async fn wait_cancel_or<F: Future>(
-    cancel: Option<&CaptchaCancel>,
-    future: F,
-) -> Result<F::Output, CaptchaError> {
-    let Some(cancel) = cancel else {
-        return Ok(future.await);
-    };
-    let notified = cancel.notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if cancel.flag.load(Ordering::SeqCst) {
-        return Err(CaptchaError::cancelled());
-    }
-    tokio::select! {
-        biased;
-        _ = &mut notified => Err(CaptchaError::cancelled()),
-        output = future => {
-            if cancel.flag.load(Ordering::SeqCst) {
-                Err(CaptchaError::cancelled())
-            } else {
-                Ok(output)
+/// First non-empty scalar (string, number or bool) across the paths.
+fn extract_scalar_string(value: &Value, paths: &[String]) -> Option<String> {
+    for path in paths {
+        for node in query_json_path(value, path) {
+            if let Some(text) = scalar_string_of(node) {
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
             }
         }
     }
+    None
 }
 
-async fn wait_cancel_or_sleep(
-    cancel: Option<&CaptchaCancel>,
-    duration: Duration,
-) -> Result<(), CaptchaError> {
-    if let Some(cancel) = cancel {
-        if cancel.flag.load(Ordering::SeqCst) {
-            return Err(CaptchaError::cancelled());
+/// First meaningful error code across the paths: a non-empty string or a
+/// non-zero number. Numeric `0` / `0.0`, booleans and `null` are ignored so
+/// services that always include `errorCode: 0` on success are not misread as
+/// failures.
+fn extract_error_code(value: &Value, paths: &[String]) -> Option<String> {
+    for path in paths {
+        for node in query_json_path(value, path) {
+            match node {
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+                Value::Number(number) => {
+                    if number.as_f64().is_some_and(|number| number != 0.0) {
+                        return Some(number.to_string());
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    let sleep = tokio::time::sleep(duration);
-    match wait_cancel_or(cancel, sleep).await {
-        Ok(()) => Ok(()),
-        Err(error) => Err(error),
+    None
+}
+
+/// First non-empty string across the paths.
+fn extract_string(value: &Value, paths: &[String]) -> Option<String> {
+    for path in paths {
+        for node in query_json_path(value, path) {
+            if let Value::String(text) = node {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
     }
+    None
+}
+
+fn extract_bool(value: &Value, paths: &[String]) -> Option<bool> {
+    for path in paths {
+        for node in query_json_path(value, path) {
+            match node {
+                Value::Bool(flag) => return Some(*flag),
+                Value::Number(number) => {
+                    if let Some(number) = number.as_f64() {
+                        return Some(number != 0.0);
+                    }
+                }
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.eq_ignore_ascii_case("true") {
+                        return Some(true);
+                    }
+                    if trimmed.eq_ignore_ascii_case("false") {
+                        return Some(false);
+                    }
+                    if let Ok(number) = trimmed.parse::<f64>() {
+                        return Some(number != 0.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn extract_f64(value: &Value, paths: &[String]) -> Option<f64> {
+    for path in paths {
+        for node in query_json_path(value, path) {
+            match node {
+                Value::Number(number) => {
+                    if let Some(number) = number.as_f64() {
+                        return Some(number);
+                    }
+                }
+                Value::String(text) => {
+                    if let Ok(number) = text.trim().parse::<f64>() {
+                        return Some(number);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn error_flag_triggered(value: &Value, paths: &[String]) -> bool {
+    for path in paths {
+        for node in query_json_path(value, path) {
+            match node {
+                Value::Bool(flag) if *flag => return true,
+                Value::Number(number) => {
+                    if number.as_f64().map(|number| number != 0.0).unwrap_or(false) {
+                        return true;
+                    }
+                }
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.eq_ignore_ascii_case("true") {
+                        return true;
+                    }
+                    if let Ok(number) = trimmed.parse::<f64>() {
+                        if number != 0.0 {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+// ---- Template validation and rendering --------------------------------------
+
+fn parse_captcha_method(raw: &str) -> Result<Method, String> {
+    let method = raw.trim().to_ascii_uppercase();
+    match method.as_str() {
+        "GET" => Ok(Method::GET),
+        "POST" => Ok(Method::POST),
+        "PUT" => Ok(Method::PUT),
+        "PATCH" => Ok(Method::PATCH),
+        "DELETE" => Ok(Method::DELETE),
+        "HEAD" => Ok(Method::HEAD),
+        other => Err(format!("unsupported HTTP method '{other}'")),
+    }
+}
+
+fn collect_template_variables(text: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative_start) = text[cursor..].find("{{") {
+        let start = cursor + relative_start;
+        let after_open = &text[start + 2..];
+        let Some(relative_end) = after_open.find("}}") else {
+            break;
+        };
+        let name = after_open[..relative_end].trim();
+        if !name.is_empty() {
+            if !ALLOWED_CAPTCHA_VARIABLES.contains(&name) {
+                return Err(format!("Unknown template variable: {name}"));
+            }
+            names.push(name.to_string());
+        }
+        cursor = start + 2 + relative_end + 2;
+    }
+    Ok(names)
+}
+
+fn validate_template_variables(text: &str) -> Result<(), String> {
+    collect_template_variables(text).map(|_| ())
+}
+
+fn text_contains_variable(text: &str, target: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(relative_start) = text[cursor..].find("{{") {
+        let start = cursor + relative_start;
+        let after_open = &text[start + 2..];
+        let Some(relative_end) = after_open.find("}}") else {
+            break;
+        };
+        if after_open[..relative_end].trim() == target {
+            return true;
+        }
+        cursor = start + 2 + relative_end + 2;
+    }
+    false
+}
+
+fn template_texts(template: &TaskCaptchaRequestTemplate) -> Vec<&str> {
+    let mut texts = vec![template.url.as_str()];
+    for header in &template.headers {
+        texts.push(header.name.as_str());
+        texts.push(header.value.as_str());
+    }
+    for entry in &template.query {
+        texts.push(entry.name.as_str());
+        texts.push(entry.value.as_str());
+    }
+    if template.body_type != TaskCaptchaBodyType::None {
+        texts.push(template.body.as_str());
+    }
+    texts
+}
+
+/// Whether any template text references `{{apiKey}}`.
+pub fn template_references_api_key(template: &TaskCaptchaRequestTemplate) -> bool {
+    template_texts(template)
+        .into_iter()
+        .any(|text| text_contains_variable(text, "apiKey"))
+}
+
+/// Validate one request template (method, URL, variables, JSON body).
+pub fn validate_request_template(
+    template: &TaskCaptchaRequestTemplate,
+    label: &str,
+) -> Result<(), String> {
+    parse_captcha_method(&template.method).map_err(|error| format!("{label}: {error}"))?;
+    if template.url.trim().is_empty() {
+        return Err(format!("{label}: request URL cannot be empty"));
+    }
+    for text in template_texts(template) {
+        validate_template_variables(text).map_err(|error| format!("{label}: {error}"))?;
+    }
+    if template.body_type == TaskCaptchaBodyType::Json {
+        let body = template.body.trim();
+        if body.is_empty() {
+            return Err(format!("{label}: JSON body cannot be empty"));
+        }
+        serde_json::from_str::<Value>(body)
+            .map_err(|_| format!("{label}: body is not valid JSON"))?;
+    }
+    Ok(())
+}
+
+fn is_optional_variable(name: &str) -> bool {
+    matches!(
+        name,
+        "action"
+            | "cdata"
+            | "proxy"
+            | "proxyOrigin"
+            | "proxyProtocol"
+            | "proxyHost"
+            | "proxyPort"
+            | "proxyUsername"
+            | "proxyPassword"
+    )
+}
+
+fn is_numeric_variable(name: &str) -> bool {
+    matches!(name, "timeout" | "timeoutMs" | "proxyPort")
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProxyInfo {
+    full: String,
+    origin: Option<String>,
+    protocol: String,
+    host: String,
+    port: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2])) {
+                output.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn parse_proxy_info(raw: Option<&str>) -> Option<ProxyInfo> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match Url::parse(trimmed) {
+        Ok(parsed) => {
+            let username = percent_decode(parsed.username());
+            let username = (!username.trim().is_empty()).then_some(username);
+            let password = parsed
+                .password()
+                .map(percent_decode)
+                .filter(|password| !password.is_empty());
+            let host = parsed.host_str().unwrap_or_default().to_string();
+            let origin = if host.is_empty() {
+                None
+            } else {
+                let bracketed_host = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
+                } else {
+                    host.clone()
+                };
+                Some(match parsed.port() {
+                    Some(port) => {
+                        format!("{}://{}:{}", parsed.scheme(), bracketed_host, port)
+                    }
+                    None => format!("{}://{}", parsed.scheme(), bracketed_host),
+                })
+            };
+            Some(ProxyInfo {
+                full: trimmed.to_string(),
+                origin,
+                protocol: parsed.scheme().to_string(),
+                host,
+                port: parsed.port().map(|port| port.to_string()),
+                username,
+                password,
+            })
+        }
+        Err(_) => Some(ProxyInfo {
+            full: trimmed.to_string(),
+            ..ProxyInfo::default()
+        }),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct TemplateVariables {
+    base_url: String,
+    api_key: Option<String>,
+    timeout: u32,
+    proxy: Option<ProxyInfo>,
+    url: String,
+    sitekey: Option<String>,
+    action: Option<String>,
+    cdata: Option<String>,
+    task_id: Option<String>,
+}
+
+impl TemplateVariables {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        service: &TaskCaptchaServiceRecord,
+        api_key: Option<&str>,
+        proxy_url: Option<&str>,
+        url: &str,
+        sitekey: Option<&str>,
+        action: Option<&str>,
+        cdata: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Self {
+        let clean = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            base_url: service
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
+            api_key: clean(api_key),
+            timeout: service.timeout_secs,
+            proxy: parse_proxy_info(proxy_url),
+            url: url.to_string(),
+            sitekey: clean(sitekey),
+            action: clean(action),
+            cdata: clean(cdata),
+            task_id: clean(task_id),
+        }
+    }
+
+    fn with_task_id(&self, task_id: &str) -> Self {
+        let mut next = self.clone();
+        next.task_id = Some(task_id.to_string());
+        next
+    }
+
+    fn value(&self, name: &str) -> Option<String> {
+        match name {
+            "baseUrl" => Some(self.base_url.clone()),
+            "apiKey" => self.api_key.clone(),
+            "timeout" => Some(self.timeout.to_string()),
+            "timeoutMs" => Some((u64::from(self.timeout) * 1000).to_string()),
+            "proxy" => self.proxy.as_ref().map(|proxy| proxy.full.clone()),
+            "proxyOrigin" => self.proxy.as_ref().and_then(|proxy| proxy.origin.clone()),
+            "proxyProtocol" => self.proxy.as_ref().map(|proxy| proxy.protocol.clone()),
+            "proxyHost" => self.proxy.as_ref().map(|proxy| proxy.host.clone()),
+            "proxyPort" => self.proxy.as_ref().and_then(|proxy| proxy.port.clone()),
+            "proxyUsername" => self
+                .proxy
+                .as_ref()
+                .and_then(|proxy| proxy.username.clone()),
+            "proxyPassword" => self
+                .proxy
+                .as_ref()
+                .and_then(|proxy| proxy.password.clone()),
+            "url" => Some(self.url.clone()),
+            "sitekey" => self.sitekey.clone(),
+            "action" => self.action.clone(),
+            "cdata" => self.cdata.clone(),
+            "taskId" => self.task_id.clone(),
+            _ => None,
+        }
+    }
+
+    fn optional_value_is_empty(&self, name: &str) -> bool {
+        self.value(name)
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+    }
+}
+
+fn form_encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn render_template_text(
+    text: &str,
+    variables: &TemplateVariables,
+    encode_values: bool,
+) -> Result<String, String> {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(relative_start) = text[cursor..].find("{{") {
+        let start = cursor + relative_start;
+        let after_open = &text[start + 2..];
+        let Some(relative_end) = after_open.find("}}") else {
+            break;
+        };
+        output.push_str(&text[cursor..start]);
+        let name = after_open[..relative_end].trim();
+        if name.is_empty() {
+            output.push_str(&text[start..start + 2 + relative_end + 2]);
+        } else if !ALLOWED_CAPTCHA_VARIABLES.contains(&name) {
+            return Err(format!("Unknown template variable: {name}"));
+        } else {
+            let rendered = match variables.value(name) {
+                Some(value) => value,
+                None if is_optional_variable(name) => String::new(),
+                None => return Err(format!("Template variable '{name}' is not set")),
+            };
+            let rendered = if encode_values {
+                form_encode(&rendered)
+            } else {
+                rendered
+            };
+            output.push_str(&rendered);
+        }
+        cursor = start + 2 + relative_end + 2;
+    }
+    output.push_str(&text[cursor..]);
+    Ok(output)
+}
+
+fn single_template_variable(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?;
+    if inner.contains("{{") || inner.contains("}}") {
+        return None;
+    }
+    let name = inner.trim();
+    ALLOWED_CAPTCHA_VARIABLES.contains(&name).then_some(name)
+}
+
+fn json_number_for(variables: &TemplateVariables, name: &str) -> Option<serde_json::Number> {
+    match name {
+        "timeout" => Some(serde_json::Number::from(u64::from(variables.timeout))),
+        "timeoutMs" => Some(serde_json::Number::from(
+            u64::from(variables.timeout) * 1000,
+        )),
+        "proxyPort" => variables
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.port.as_deref())
+            .and_then(|port| port.trim().parse::<u64>().ok())
+            .map(serde_json::Number::from),
+        _ => None,
+    }
+}
+
+fn render_json_value(value: &mut Value, variables: &TemplateVariables) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let remove_key = {
+                    let Some(item) = map.get_mut(&key) else {
+                        continue;
+                    };
+                    match item {
+                        Value::String(text) => {
+                            if let Some(name) = single_template_variable(text) {
+                                if is_optional_variable(name) && variables.optional_value_is_empty(name) {
+                                    true
+                                } else if is_numeric_variable(name) {
+                                    match json_number_for(variables, name) {
+                                        Some(number) => {
+                                            *item = Value::Number(number);
+                                            false
+                                        }
+                                        None if is_optional_variable(name) => true,
+                                        None => {
+                                            *item = Value::String(render_template_text(text, variables, false)?);
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    *item = Value::String(render_template_text(text, variables, false)?);
+                                    false
+                                }
+                            } else {
+                                *item = Value::String(render_template_text(text, variables, false)?);
+                                false
+                            }
+                        }
+                        Value::Object(child_map) => {
+                            let was_non_empty = !child_map.is_empty();
+                            render_json_value(item, variables)?;
+                            let became_empty = item
+                                .as_object()
+                                .is_some_and(|child_map| child_map.is_empty());
+                            was_non_empty && became_empty
+                        }
+                        Value::Array(_) => {
+                            render_json_value(item, variables)?;
+                            false
+                        }
+                        _ => false,
+                    }
+                };
+                if remove_key {
+                    map.remove(&key);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                if let Value::String(text) = item {
+                    let numeric = single_template_variable(text)
+                        .filter(|name| is_numeric_variable(name))
+                        .and_then(|name| json_number_for(variables, name))
+                        .map(Value::Number);
+                    if let Some(number) = numeric {
+                        *item = number;
+                        continue;
+                    }
+                    let rendered = render_template_text(text, variables, false)?;
+                    *item = Value::String(rendered);
+                } else if matches!(item, Value::Object(_) | Value::Array(_)) {
+                    render_json_value(item, variables)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn render_json_body(body: &str, variables: &TemplateVariables) -> Result<String, String> {
+    let mut value: Value =
+        serde_json::from_str(body).map_err(|_| "JSON body template is not valid JSON".to_string())?;
+    render_json_value(&mut value, variables)?;
+    serde_json::to_string(&value)
+        .map_err(|error| format!("Failed to serialize rendered JSON body: {error}"))
+}
+
+fn render_form_body(body: &str, variables: &TemplateVariables) -> Result<String, String> {
+    let mut pairs = Vec::new();
+    for line in body.split(|character| character == '&' || character == '\n') {
+        let segment = line.trim().trim_end_matches('\r').trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if let Some((key_template, value_template)) = segment.split_once('=') {
+            let key = render_template_text(key_template.trim(), variables, true)?;
+            let value = render_template_text(value_template.trim(), variables, true)?;
+            pairs.push(format!("{key}={value}"));
+        } else {
+            pairs.push(render_template_text(segment, variables, true)?);
+        }
+    }
+    Ok(pairs.join("&"))
+}
+
+struct RenderedRequest {
+    method: Method,
+    url: Url,
+    headers: HeaderMap,
+    body: Option<Vec<u8>>,
+}
+
+fn build_rendered_request(
+    template: &TaskCaptchaRequestTemplate,
+    variables: &TemplateVariables,
+) -> Result<RenderedRequest, CaptchaError> {
+    let method = parse_captcha_method(&template.method).map_err(CaptchaError::plain)?;
+    let rendered_url =
+        render_template_text(&template.url, variables, false).map_err(CaptchaError::plain)?;
+    let mut url = Url::parse(rendered_url.trim())
+        .map_err(|_| CaptchaError::plain("CF auto-solve request URL is not a valid URL"))?;
+    let has_host = url
+        .host_str()
+        .map(|host| !host.trim().is_empty())
+        .unwrap_or(false);
+    if !matches!(url.scheme(), "http" | "https") || !has_host {
+        return Err(CaptchaError::plain(
+            "CF auto-solve request URL must start with http:// or https:// and include a host",
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    let mut has_content_type = false;
+    for header in &template.headers {
+        let name_text =
+            render_template_text(&header.name, variables, false).map_err(CaptchaError::plain)?;
+        let lower = name_text.trim().to_ascii_lowercase();
+        if lower.is_empty() || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        let value_text =
+            render_template_text(&header.value, variables, false).map_err(CaptchaError::plain)?;
+        let name = HeaderName::from_bytes(lower.as_bytes())
+            .map_err(|_| CaptchaError::plain("Invalid header name in CF auto-solve request template"))?;
+        let value = HeaderValue::from_str(&value_text).map_err(|_| {
+            CaptchaError::plain("Invalid header value in CF auto-solve request template")
+        })?;
+        if lower == "content-type" {
+            has_content_type = true;
+        }
+        headers.insert(name, value);
+    }
+    let mut body: Option<Vec<u8>> = None;
+    match template.body_type {
+        TaskCaptchaBodyType::None => {}
+        TaskCaptchaBodyType::Json => {
+            let rendered = render_json_body(&template.body, variables).map_err(CaptchaError::plain)?;
+            if !has_content_type {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            }
+            body = Some(rendered.into_bytes());
+        }
+        TaskCaptchaBodyType::Form => {
+            let rendered =
+                render_form_body(&template.body, variables).map_err(CaptchaError::plain)?;
+            if !has_content_type {
+                headers.insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-www-form-urlencoded"),
+                );
+            }
+            body = Some(rendered.into_bytes());
+        }
+        TaskCaptchaBodyType::Raw => {
+            let rendered =
+                render_template_text(&template.body, variables, false).map_err(CaptchaError::plain)?;
+            body = Some(rendered.into_bytes());
+        }
+    }
+    for entry in &template.query {
+        let name = render_template_text(&entry.name, variables, false).map_err(CaptchaError::plain)?;
+        if let Some(variable) = single_template_variable(&entry.value) {
+            if is_optional_variable(variable) && variables.optional_value_is_empty(variable) {
+                continue;
+            }
+        }
+        let value =
+            render_template_text(&entry.value, variables, false).map_err(CaptchaError::plain)?;
+        url.query_pairs_mut().append_pair(&name, &value);
+    }
+    Ok(RenderedRequest {
+        method,
+        url,
+        headers,
+        body,
+    })
+}
+
+// ---- HTTP client, self-loop guard and error scrubbing -----------------------
+
+fn normalize_proxy_url(proxy_url: &str) -> String {
+    let trimmed = proxy_url.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Build the HTTP client used for CF auto-solve service calls.
+///
+/// Honors the application proxy settings like the plugin HTTP client, never
+/// follows redirects, keeps content-decompression enabled (solvers may return
+/// gzip JSON), and returns the local proxy-gateway addresses so every request
+/// can be checked for self-loop targets.
+pub async fn build_captcha_http_client(
+    db: &SqliteDbState,
+    timeout_secs: u64,
+) -> Result<(Client, Vec<SocketAddr>), String> {
+    let follow_app_proxy = crate::plugins::store::get_plugin_settings(db)?.follow_app_proxy;
+    let (proxy_mode, proxy_url) = if follow_app_proxy {
+        crate::http_client::get_proxy_from_settings(db).await?
+    } else {
+        (ProxyMode::Direct, String::new())
+    };
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .http1_title_case_headers()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(timeout_secs.max(1)));
+    match proxy_mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Custom => {
+            if proxy_url.trim().is_empty() {
+                return Err("Custom proxy mode requires a proxy URL".to_string());
+            }
+            let normalized = normalize_proxy_url(&proxy_url);
+            let proxy = reqwest::Proxy::all(&normalized).map_err(|error| {
+                format!("Invalid CF auto-solve proxy URL: {}", error.without_url())
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        ProxyMode::System => {}
+    }
+    let client = builder
+        .build()
+        .map_err(|error| format!("Failed to create CF auto-solve HTTP client: {}", error.without_url()))?;
+    let gateway_addrs = crate::coding::proxy_gateway::settings::load_settings_from_sqlite_state(db)
+        .map(|settings| {
+            crate::coding::proxy_gateway::self_loop::gateway_addrs_from_status_and_settings(
+                None,
+                Some(&settings),
+            )
+        })?;
+    Ok((client, gateway_addrs))
 }
 
 /// Never format a reqwest error directly: its `Display` includes the request
@@ -560,84 +1369,258 @@ fn redact_description_url_userinfo(text: &str) -> String {
     output
 }
 
-fn sanitize_description(description: &str) -> String {
-    redact_description_url_userinfo(&redact_secrets(description))
+fn redact_error_text(message: &str, known_secrets: &KnownSecrets) -> String {
+    let redacted = known_secrets.redact(message);
+    let redacted = redact_secrets(&redacted);
+    redact_description_url_userinfo(&redacted)
+}
+
+fn sanitize_error_message(message: &str, known_secrets: &KnownSecrets) -> String {
+    redact_error_text(message, known_secrets)
         .trim()
         .chars()
         .take(MAX_ERROR_DESCRIPTION_CHARS)
         .collect()
 }
 
-fn error_id_nonzero(value: &Value) -> bool {
-    match value.get("errorId") {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .map(|id| id != 0)
-            .or_else(|| number.as_f64().map(|id| id != 0.0))
-            .unwrap_or(false),
-        Some(Value::Bool(flag)) => *flag,
-        _ => false,
+fn push_proxy_known_secrets(known_secrets: &mut KnownSecrets, proxy_url: Option<&str>) {
+    known_secrets.push(proxy_url);
+    if let Some(proxy) = parse_proxy_info(proxy_url) {
+        known_secrets.push(proxy.username.as_deref());
+        known_secrets.push(proxy.password.as_deref());
+    }
+}
+
+// ---- HTTP execution and envelope evaluation ---------------------------------
+
+struct TemplateResponse {
+    status: StatusCode,
+    parsed: Option<Value>,
+}
+
+async fn remaining_until(deadline: Instant) -> Result<Duration, CaptchaError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(CaptchaError::timeout())
+    } else {
+        Ok(remaining)
+    }
+}
+
+/// Race one future against the task cancellation signal.
+async fn wait_cancel_or<F: Future>(
+    cancel: Option<&CaptchaCancel>,
+    future: F,
+) -> Result<F::Output, CaptchaError> {
+    let Some(cancel) = cancel else {
+        return Ok(future.await);
+    };
+    let notified = cancel.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if cancel.flag.load(Ordering::SeqCst) {
+        return Err(CaptchaError::cancelled());
+    }
+    tokio::select! {
+        biased;
+        _ = &mut notified => Err(CaptchaError::cancelled()),
+        output = future => {
+            if cancel.flag.load(Ordering::SeqCst) {
+                Err(CaptchaError::cancelled())
+            } else {
+                Ok(output)
+            }
+        }
+    }
+}
+
+async fn wait_cancel_or_sleep(
+    cancel: Option<&CaptchaCancel>,
+    duration: Duration,
+) -> Result<(), CaptchaError> {
+    if let Some(cancel) = cancel {
+        if cancel.flag.load(Ordering::SeqCst) {
+            return Err(CaptchaError::cancelled());
+        }
+    }
+    let sleep = tokio::time::sleep(duration);
+    wait_cancel_or(cancel, sleep).await.map(|_| ())
+}
+
+fn cancel_requested(cancel: Option<&CaptchaCancel>) -> bool {
+    cancel
+        .map(|cancel| cancel.flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_template_request(
+    client: &Client,
+    gateway_addrs: &[SocketAddr],
+    template: &TaskCaptchaRequestTemplate,
+    variables: &TemplateVariables,
+    cancel: Option<&CaptchaCancel>,
+    deadline: Instant,
+    known_secrets: &KnownSecrets,
+) -> Result<TemplateResponse, CaptchaError> {
+    let rendered = build_rendered_request(template, variables)?;
+    for &addr in gateway_addrs {
+        crate::coding::proxy_gateway::self_loop::ensure_url_not_self_loopback(&rendered.url, addr)
+            .map_err(|_| {
+                CaptchaError::plain("CF auto-solve request targets the local proxy gateway")
+            })?;
+    }
+    let remaining = remaining_until(deadline).await?;
+    let mut request = client.request(rendered.method, rendered.url).headers(rendered.headers);
+    if let Some(body) = rendered.body {
+        request = request.body(body);
+    }
+    let future = async {
+        let mut response = request.send().await.map_err(|error| {
+            CaptchaError::plain(format!(
+                "CF auto-solve request failed: {}",
+                describe_reqwest_error(&error)
+            ))
+        })?;
+        let status = response.status();
+        if let Some(length) = response.content_length() {
+            if length > MAX_CAPTCHA_RESPONSE_BYTES as u64 {
+                return Err(CaptchaError::plain(
+                    "CF auto-solve response exceeds the 2 MiB limit",
+                ));
+            }
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let chunk = response.chunk().await.map_err(|error| {
+                CaptchaError::plain(format!(
+                    "CF auto-solve response could not be read: {}",
+                    describe_reqwest_error(&error)
+                ))
+            })?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if bytes.len().saturating_add(chunk.len()) > MAX_CAPTCHA_RESPONSE_BYTES {
+                return Err(CaptchaError::plain(
+                    "CF auto-solve response exceeds the 2 MiB limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        Ok::<_, CaptchaError>(TemplateResponse { status, parsed })
+    };
+    let outcome = tokio::time::timeout(remaining, wait_cancel_or(cancel, future)).await;
+    let result = match outcome {
+        Ok(Ok(inner)) => inner,
+        Ok(Err(cancel_error)) => Err(cancel_error),
+        Err(_) => Err(CaptchaError::timeout()),
+    };
+    result.map_err(|error| CaptchaError {
+        code: error.code,
+        message: sanitize_error_message(&error.message, known_secrets),
+    })
+}
+
+struct EnvelopePaths<'a> {
+    error_code_paths: &'a [String],
+    error_message_paths: &'a [String],
+    error_flag_paths: &'a [String],
+    success_flag_paths: &'a [String],
+    success_flag_values: &'a [String],
+}
+
+impl<'a> EnvelopePaths<'a> {
+    fn from_result(parse: &'a TaskCaptchaResultParseConfig) -> Self {
+        Self {
+            error_code_paths: &parse.error_code_paths,
+            error_message_paths: &parse.error_message_paths,
+            error_flag_paths: &parse.error_flag_paths,
+            success_flag_paths: &parse.success_flag_paths,
+            success_flag_values: &parse.success_flag_values,
+        }
+    }
+
+    fn from_probe(parse: &'a TaskCaptchaProbeParseConfig) -> Self {
+        Self {
+            error_code_paths: &parse.error_code_paths,
+            error_message_paths: &parse.error_message_paths,
+            error_flag_paths: &parse.error_flag_paths,
+            success_flag_paths: &parse.success_flag_paths,
+            success_flag_values: &parse.success_flag_values,
+        }
     }
 }
 
 /// Map a non-success service payload to an error, or `None` when it succeeded.
-fn error_from_payload(status: StatusCode, value: &Value) -> Option<CaptchaError> {
-    let code = value
-        .get("errorCode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|code| !code.is_empty());
-    let description = value
-        .get("errorDescription")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|description| !description.is_empty());
-    if let Some(code) = code {
+fn envelope_error(
+    status: StatusCode,
+    parsed: Option<&Value>,
+    paths: &EnvelopePaths<'_>,
+    known_secrets: &KnownSecrets,
+) -> Option<CaptchaError> {
+    let Some(value) = parsed else {
+        if status.is_success() {
+            return Some(CaptchaError::plain(
+                "CF auto-solve service returned an invalid JSON response",
+            ));
+        }
+        return Some(CaptchaError::plain(format!(
+            "CF auto-solve request failed with HTTP {}",
+            status.as_u16()
+        )));
+    };
+    let error_message = extract_string(value, paths.error_message_paths)
+        .map(|message| sanitize_error_message(&message, known_secrets))
+        .filter(|message| !message.is_empty());
+    if let Some(code) = extract_error_code(value, paths.error_code_paths) {
         return Some(CaptchaError {
-            code: Some(code.to_string()),
-            message: describe_error_code(code, description),
+            code: Some(code.clone()),
+            message: describe_error_code_with_secrets(
+                &code,
+                error_message.as_deref(),
+                known_secrets,
+            ),
         });
     }
-    let failed = !status.is_success() || error_id_nonzero(value);
-    if !failed {
-        return None;
+    if error_flag_triggered(value, paths.error_flag_paths) {
+        return Some(CaptchaError::plain(
+            error_message
+                .clone()
+                .unwrap_or_else(|| "CF auto-solve service rejected the request".to_string()),
+        ));
     }
-    let message = match description {
-        Some(description) if status.is_success() => sanitize_description(description),
-        Some(description) => format!(
-            "{} (HTTP {})",
-            sanitize_description(description),
-            status.as_u16()
-        ),
-        None => format!(
-            "captcha service request failed with HTTP {}",
-            status.as_u16()
-        ),
-    };
-    Some(CaptchaError {
-        code: None,
-        message,
-    })
+    if !paths.success_flag_paths.is_empty() {
+        let flag_value = extract_scalar_string(value, paths.success_flag_paths);
+        let success = match flag_value {
+            Some(flag) => paths
+                .success_flag_values
+                .iter()
+                .any(|expected| expected.trim().eq_ignore_ascii_case(flag.trim())),
+            None => false,
+        };
+        if !success {
+            return Some(CaptchaError::plain(
+                error_message.clone().unwrap_or_else(|| {
+                    "CF auto-solve service reported an unsuccessful response".to_string()
+                }),
+            ));
+        }
+    }
+    if !status.is_success() {
+        let message = error_message
+            .map(|message| format!("{message} (HTTP {})", status.as_u16()))
+            .unwrap_or_else(|| {
+                format!("CF auto-solve request failed with HTTP {}", status.as_u16())
+            });
+        return Some(CaptchaError::plain(message));
+    }
+    None
 }
 
-fn envelope_error(status: StatusCode, parsed: Option<&Value>) -> Option<CaptchaError> {
-    match parsed {
-        Some(value) => error_from_payload(status, value),
-        None if status.is_success() => Some(CaptchaError::plain(
-            "captcha service returned an invalid JSON response",
-        )),
-        None => Some(CaptchaError::plain(format!(
-            "captcha service request failed with HTTP {}",
-            status.as_u16()
-        ))),
-    }
-}
-
-/// English description for a service error code, formatted as
-/// `"<description> (<CODE>)"`. Unknown codes fall back to the server's
-/// `errorDescription`, then to the raw code.
-fn describe_error_code(code: &str, server_description: Option<&str>) -> String {
-    let known = match code {
+fn known_error_code_description(code: &str) -> Option<&'static str> {
+    match code {
         "ERROR_KEY_DOES_NOT_EXIST" => Some("API key does not exist, is disabled or expired"),
         "ERROR_KEY_DENIED_ACCESS" => Some("API key's account is disabled"),
         "ERROR_ACCOUNT_EXPIRED" => Some("captcha account has expired"),
@@ -656,12 +1639,22 @@ fn describe_error_code(code: &str, server_description: Option<&str>) -> String {
         "ERROR_TIMEOUT" => Some("the captcha task timed out"),
         "ERROR_CAPTCHA_UNSOLVABLE" => Some("the captcha could not be solved"),
         _ => None,
-    };
-    if let Some(description) = known {
+    }
+}
+
+/// English description for a service error code, formatted as
+/// `"<description> (<CODE>)"`. Unknown codes fall back to the server's
+/// `errorDescription`, then to the raw code.
+fn describe_error_code_with_secrets(
+    code: &str,
+    server_description: Option<&str>,
+    known_secrets: &KnownSecrets,
+) -> String {
+    if let Some(description) = known_error_code_description(code) {
         return format!("{description} ({code})");
     }
     let fallback = server_description
-        .map(sanitize_description)
+        .map(|description| sanitize_error_message(description, known_secrets))
         .filter(|description| !description.is_empty())
         .unwrap_or_else(|| code.to_string());
     if fallback == code {
@@ -671,125 +1664,612 @@ fn describe_error_code(code: &str, server_description: Option<&str>) -> String {
     }
 }
 
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
+fn describe_error_code(code: &str, server_description: Option<&str>) -> String {
+    describe_error_code_with_secrets(code, server_description, &KnownSecrets::default())
 }
 
-fn bool_field(value: &Value, keys: &[&str]) -> Option<bool> {
-    keys.iter().find_map(|key| value.get(*key).and_then(Value::as_bool))
-}
+// ---- Result parsing ---------------------------------------------------------
 
-fn number_field(value: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|key| match value.get(*key) {
-        Some(Value::Number(number)) => number.as_f64(),
-        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    })
-}
-
-fn parse_cf_clearance_cookie(value: &Value) -> Option<CfClearanceCookie> {
-    if !value.is_object() {
-        return None;
-    }
-    let cookie_value = string_field(value, "value")?;
-    let name = string_field(value, "name").unwrap_or_else(|| "cf_clearance".to_string());
-    let domain = string_field(value, "domain").unwrap_or_default();
-    let path = string_field(value, "path").unwrap_or_else(|| "/".to_string());
-    let http_only = bool_field(value, &["httpOnly", "http_only"]).unwrap_or(false);
-    let secure = bool_field(value, &["secure"]).unwrap_or(true);
-    Some(CfClearanceCookie {
-        name,
-        value: cookie_value,
-        domain,
-        path,
-        http_only,
-        secure,
-    })
-}
-
-fn user_agent_from(payload: &Value, solution: Option<&Value>) -> Option<String> {
-    solution
-        .and_then(|value| {
-            string_field(value, "userAgent").or_else(|| string_field(value, "user_agent"))
-        })
-        .or_else(|| string_field(payload, "user_agent"))
-        .or_else(|| string_field(payload, "userAgent"))
-}
-
-fn parse_turnstile_payload(payload: &Value) -> Result<TurnstileSolution, CaptchaError> {
-    let solution = payload
-        .get("solution")
-        .filter(|value| value.is_object())
-        .ok_or_else(|| CaptchaError::plain("captcha service returned no Turnstile solution"))?;
-    let token = string_field(solution, "token")
-        .or_else(|| string_field(solution, "value"))
-        .ok_or_else(|| CaptchaError::plain("captcha service returned an empty Turnstile token"))?;
-    let user_agent = user_agent_from(payload, Some(solution));
-    let cf_clearance = solution
-        .get("cf_clearance")
-        .and_then(parse_cf_clearance_cookie);
-    Ok(TurnstileSolution {
+fn parse_turnstile_solution(
+    payload: &Value,
+    parse: &TaskCaptchaResultParseConfig,
+) -> Option<TurnstileSolution> {
+    let token = extract_string(payload, &parse.token_paths)?;
+    let user_agent = extract_string(payload, &parse.user_agent_paths);
+    let cf_clearance = extract_string(payload, &parse.cookie_value_paths).map(|value| {
+        CfClearanceCookie {
+            name: extract_string(payload, &parse.cookie_name_paths)
+                .unwrap_or_else(|| "cf_clearance".to_string()),
+            value,
+            domain: extract_string(payload, &parse.cookie_domain_paths).unwrap_or_default(),
+            path: extract_string(payload, &parse.cookie_path_paths)
+                .unwrap_or_else(|| "/".to_string()),
+            http_only: extract_bool(payload, &parse.cookie_http_only_paths).unwrap_or(false),
+            secure: extract_bool(payload, &parse.cookie_secure_paths).unwrap_or(true),
+        }
+    });
+    Some(TurnstileSolution {
         token,
         user_agent,
         cf_clearance,
     })
 }
 
-fn parse_cf_clearance_payload(payload: &Value) -> Result<CfClearanceSolution, CaptchaError> {
-    let solution = payload
-        .get("solution")
-        .filter(|value| value.is_object())
-        .ok_or_else(|| CaptchaError::plain("captcha service returned no Cloudflare clearance solution"))?;
-    let cookie_source = solution
-        .get("cf_clearance")
-        .filter(|value| value.is_object())
-        .unwrap_or(solution);
-    let cookie = parse_cf_clearance_cookie(cookie_source)
-        .ok_or_else(|| CaptchaError::plain("captcha service returned an empty cf_clearance cookie"))?;
-    let user_agent = string_field(payload, "user_agent")
-        .or_else(|| string_field(payload, "userAgent"))
-        .or_else(|| user_agent_from(payload, Some(solution)));
-    let proxy = payload
-        .get("proxy")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            solution
-                .get("proxy")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-        });
-    Ok(CfClearanceSolution {
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain,
-        path: cookie.path,
-        http_only: cookie.http_only,
-        secure: cookie.secure,
-        user_agent,
-        proxy,
+fn parse_cf_clearance_solution(
+    payload: &Value,
+    parse: &TaskCaptchaResultParseConfig,
+) -> Option<CfClearanceSolution> {
+    let value = extract_string(payload, &parse.cookie_value_paths)?;
+    Some(CfClearanceSolution {
+        name: extract_string(payload, &parse.cookie_name_paths)
+            .unwrap_or_else(|| "cf_clearance".to_string()),
+        value,
+        domain: extract_string(payload, &parse.cookie_domain_paths).unwrap_or_default(),
+        path: extract_string(payload, &parse.cookie_path_paths).unwrap_or_else(|| "/".to_string()),
+        http_only: extract_bool(payload, &parse.cookie_http_only_paths).unwrap_or(false),
+        secure: extract_bool(payload, &parse.cookie_secure_paths).unwrap_or(true),
+        user_agent: extract_string(payload, &parse.user_agent_paths),
+        proxy: extract_string(payload, &parse.proxy_paths),
     })
 }
+
+// ---- Single-service execution -----------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn solve_action<T>(
+    client: &Client,
+    gateway_addrs: &[SocketAddr],
+    action: &TaskCaptchaActionConfig,
+    capability_label: &str,
+    parse_solution: fn(&Value, &TaskCaptchaResultParseConfig) -> Option<T>,
+    variables: &TemplateVariables,
+    cancel: Option<&CaptchaCancel>,
+    deadline: Instant,
+    known_secrets: &KnownSecrets,
+) -> Result<T, CaptchaError> {
+    let parse = &action.parse;
+    let envelope = EnvelopePaths::from_result(parse);
+    let submit = send_template_request(
+        client,
+        gateway_addrs,
+        &action.submit,
+        variables,
+        cancel,
+        deadline,
+        known_secrets,
+    )
+    .await?;
+    if let Some(error) = envelope_error(submit.status, submit.parsed.as_ref(), &envelope, known_secrets) {
+        return Err(error);
+    }
+    let submit_value = submit.parsed.ok_or_else(|| {
+        CaptchaError::plain("CF auto-solve service returned an invalid JSON response")
+    })?;
+    // Short-circuit: a synchronous response may already carry the solution
+    // even when polling is enabled for asynchronous replies.
+    if let Some(solution) = parse_solution(&submit_value, parse) {
+        return Ok(solution);
+    }
+    if !action.poll.enabled {
+        return Err(CaptchaError::plain(format!(
+            "CF auto-solve service returned no {capability_label}"
+        )));
+    }
+    let task_id = extract_scalar_string(&submit_value, &parse.task_id_paths)
+        .ok_or_else(|| CaptchaError::plain("CF auto-solve service did not return a task ID"))?;
+    let poll_variables = variables.with_task_id(&task_id);
+    let interval = Duration::from_millis(u64::from(action.poll.interval_ms.clamp(1, 60_000)));
+    loop {
+        let remaining = remaining_until(deadline).await?;
+        wait_cancel_or_sleep(cancel, interval.min(remaining)).await?;
+        let response = send_template_request(
+            client,
+            gateway_addrs,
+            &action.poll.request,
+            &poll_variables,
+            cancel,
+            deadline,
+            known_secrets,
+        )
+        .await?;
+        if let Some(error) =
+            envelope_error(response.status, response.parsed.as_ref(), &envelope, known_secrets)
+        {
+            return Err(error);
+        }
+        let value = response.parsed.ok_or_else(|| {
+            CaptchaError::plain("CF auto-solve service returned an invalid JSON response")
+        })?;
+        let status = extract_scalar_string(&value, &parse.status_paths)
+            .map(|status| status.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !status.is_empty()
+            && parse
+                .failure_status_values
+                .iter()
+                .any(|expected| expected.trim().eq_ignore_ascii_case(&status))
+        {
+            let message = extract_string(&value, &parse.error_message_paths)
+                .map(|message| sanitize_error_message(&message, known_secrets))
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "CF auto-solve task failed".to_string());
+            return Err(CaptchaError::plain(message));
+        }
+        if status.is_empty()
+            || parse
+                .success_status_values
+                .iter()
+                .any(|expected| expected.trim().eq_ignore_ascii_case(&status))
+        {
+            match parse_solution(&value, parse) {
+                Some(solution) => return Ok(solution),
+                None if status.is_empty() => {}
+                None => {
+                    return Err(CaptchaError::plain(format!(
+                        "CF auto-solve service returned an empty {capability_label}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn service_display_name(service: &TaskCaptchaServiceRecord) -> String {
+    let name = service.name.trim();
+    if !name.is_empty() {
+        name.to_string()
+    } else if !service.id.trim().is_empty() {
+        service.id.trim().to_string()
+    } else {
+        "CF auto-solve service".to_string()
+    }
+}
+
+fn decrypt_service_api_key(
+    paths: &PluginPaths,
+    service: &TaskCaptchaServiceRecord,
+) -> Result<Option<String>, String> {
+    if service.api_key_enc.trim().is_empty() {
+        return Ok(None);
+    }
+    super::store::decrypt_captcha_api_key(paths, &service.api_key_enc).map(Some)
+}
+
+fn resolve_service_deadline(
+    service: &TaskCaptchaServiceRecord,
+    task_deadline: Option<Instant>,
+) -> Instant {
+    let service_deadline =
+        Instant::now() + Duration::from_secs(u64::from(service.timeout_secs.clamp(1, 3600)));
+    match task_deadline {
+        Some(task_deadline) => service_deadline.min(task_deadline),
+        None => service_deadline,
+    }
+}
+
+/// Submit a Turnstile task through the configured services in priority order.
+#[allow(clippy::too_many_arguments)]
+pub async fn solve_turnstile_with_services(
+    client: &Client,
+    gateway_addrs: &[SocketAddr],
+    paths: &PluginPaths,
+    settings: &TaskCaptchaSettingsRecord,
+    proxy_url: Option<&str>,
+    url: &str,
+    sitekey: &str,
+    action: Option<&str>,
+    cdata: Option<&str>,
+    cancel: Option<CaptchaCancel>,
+    task_deadline: Option<Instant>,
+) -> Result<TurnstileSolution, CaptchaError> {
+    let services: Vec<&TaskCaptchaServiceRecord> = settings
+        .services
+        .iter()
+        .filter(|service| service.enabled && service.turnstile.enabled)
+        .collect();
+    if services.is_empty() {
+        return Err(CaptchaError::plain(
+            "No enabled CF auto-solve service supports Turnstile",
+        ));
+    }
+    let mut failures = Vec::new();
+    let mut last_code = None;
+    for service in services {
+        if cancel_requested(cancel.as_ref()) {
+            return Err(CaptchaError::cancelled());
+        }
+        let service_name = service_display_name(service);
+        let mut known_secrets = KnownSecrets::default();
+        let api_key = match decrypt_service_api_key(paths, service) {
+            Ok(api_key) => api_key,
+            Err(error) => {
+                failures.push(format!("{service_name}: {error}"));
+                continue;
+            }
+        };
+        known_secrets.push(api_key.as_deref());
+        push_proxy_known_secrets(&mut known_secrets, proxy_url);
+        if (template_references_api_key(&service.turnstile.submit)
+            || (service.turnstile.poll.enabled
+                && template_references_api_key(&service.turnstile.poll.request)))
+            && api_key.is_none()
+        {
+            failures.push(format!(
+                "{service_name}: references {{{{apiKey}}}} but no API key is configured"
+            ));
+            continue;
+        }
+        let deadline = resolve_service_deadline(service, task_deadline);
+        if Instant::now() >= deadline {
+            let timeout = CaptchaError::timeout();
+            last_code = Some("ERROR_TIMEOUT".to_string());
+            failures.push(format!("{service_name}: {}", timeout.message));
+            continue;
+        }
+        let variables = TemplateVariables::new(
+            service,
+            api_key.as_deref(),
+            proxy_url,
+            url,
+            Some(sitekey),
+            action,
+            cdata,
+            None,
+        );
+        match solve_action(
+            client,
+            gateway_addrs,
+            &service.turnstile,
+            "Turnstile token",
+            parse_turnstile_solution,
+            &variables,
+            cancel.as_ref(),
+            deadline,
+            &known_secrets,
+        )
+        .await
+        {
+            Ok(solution) => return Ok(solution),
+            Err(error) => {
+                if error.is_cancelled() || cancel_requested(cancel.as_ref()) {
+                    return Err(CaptchaError::cancelled());
+                }
+                if let Some(code) = &error.code {
+                    last_code = Some(code.clone());
+                }
+                failures.push(format!(
+                    "{service_name}: {}",
+                    redact_error_text(&error.message, &known_secrets).trim()
+                ));
+                if task_deadline.is_some_and(|task_deadline| Instant::now() >= task_deadline) {
+                    break;
+                }
+            }
+        }
+    }
+    Err(CaptchaError {
+        code: last_code,
+        message: format!(
+            "All CF auto-solve services failed: {}",
+            failures.join("; ")
+        ),
+    })
+}
+
+/// Submit a full-page Cloudflare clearance task through the configured
+/// services in priority order.
+#[allow(clippy::too_many_arguments)]
+pub async fn solve_cf_clearance_with_services(
+    client: &Client,
+    gateway_addrs: &[SocketAddr],
+    paths: &PluginPaths,
+    settings: &TaskCaptchaSettingsRecord,
+    proxy_url: Option<&str>,
+    url: &str,
+    cancel: Option<CaptchaCancel>,
+    task_deadline: Option<Instant>,
+) -> Result<CfClearanceSolution, CaptchaError> {
+    let services: Vec<&TaskCaptchaServiceRecord> = settings
+        .services
+        .iter()
+        .filter(|service| service.enabled && service.cf_clearance.enabled)
+        .collect();
+    if services.is_empty() {
+        return Err(CaptchaError::plain(
+            "No enabled CF auto-solve service supports cf_clearance",
+        ));
+    }
+    let mut failures = Vec::new();
+    let mut last_code = None;
+    for service in services {
+        if cancel_requested(cancel.as_ref()) {
+            return Err(CaptchaError::cancelled());
+        }
+        let service_name = service_display_name(service);
+        let mut known_secrets = KnownSecrets::default();
+        let api_key = match decrypt_service_api_key(paths, service) {
+            Ok(api_key) => api_key,
+            Err(error) => {
+                failures.push(format!("{service_name}: {error}"));
+                continue;
+            }
+        };
+        known_secrets.push(api_key.as_deref());
+        push_proxy_known_secrets(&mut known_secrets, proxy_url);
+        if (template_references_api_key(&service.cf_clearance.submit)
+            || (service.cf_clearance.poll.enabled
+                && template_references_api_key(&service.cf_clearance.poll.request)))
+            && api_key.is_none()
+        {
+            failures.push(format!(
+                "{service_name}: references {{{{apiKey}}}} but no API key is configured"
+            ));
+            continue;
+        }
+        let deadline = resolve_service_deadline(service, task_deadline);
+        if Instant::now() >= deadline {
+            let timeout = CaptchaError::timeout();
+            last_code = Some("ERROR_TIMEOUT".to_string());
+            failures.push(format!("{service_name}: {}", timeout.message));
+            continue;
+        }
+        let variables = TemplateVariables::new(
+            service,
+            api_key.as_deref(),
+            proxy_url,
+            url,
+            None,
+            None,
+            None,
+            None,
+        );
+        match solve_action(
+            client,
+            gateway_addrs,
+            &service.cf_clearance,
+            "cf_clearance cookie",
+            parse_cf_clearance_solution,
+            &variables,
+            cancel.as_ref(),
+            deadline,
+            &known_secrets,
+        )
+        .await
+        {
+            Ok(solution) => return Ok(solution),
+            Err(error) => {
+                if error.is_cancelled() || cancel_requested(cancel.as_ref()) {
+                    return Err(CaptchaError::cancelled());
+                }
+                if let Some(code) = &error.code {
+                    last_code = Some(code.clone());
+                }
+                failures.push(format!(
+                    "{service_name}: {}",
+                    redact_error_text(&error.message, &known_secrets).trim()
+                ));
+                if task_deadline.is_some_and(|task_deadline| Instant::now() >= task_deadline) {
+                    break;
+                }
+            }
+        }
+    }
+    Err(CaptchaError {
+        code: last_code,
+        message: format!(
+            "All CF auto-solve services failed: {}",
+            failures.join("; ")
+        ),
+    })
+}
+
+/// Test one service: validate its templates/JSONPaths and, when its probe is
+/// enabled, call the probe endpoint and parse the balance snapshot.
+pub async fn test_service(
+    client: &Client,
+    gateway_addrs: &[SocketAddr],
+    paths: &PluginPaths,
+    service: &TaskCaptchaServiceRecord,
+    proxy_url: Option<&str>,
+) -> TaskCaptchaTestResponse {
+    let failure = |error_code: Option<String>, message: String| TaskCaptchaTestResponse {
+        ok: false,
+        probe_skipped: false,
+        service_id: Some(service.id.clone()),
+        error_code,
+        message: Some(message),
+        balance: None,
+    };
+    if let Err(error) = super::store::validate_captcha_service(service) {
+        return failure(None, error);
+    }
+    if !service.probe.enabled {
+        return TaskCaptchaTestResponse {
+            ok: true,
+            probe_skipped: true,
+            service_id: Some(service.id.clone()),
+            error_code: None,
+            message: Some(
+                "No probe endpoint configured; template and JSONPath syntax validated".to_string(),
+            ),
+            balance: None,
+        };
+    }
+    let api_key = match decrypt_service_api_key(paths, service) {
+        Ok(api_key) => api_key,
+        Err(error) => return failure(None, error),
+    };
+    if template_references_api_key(&service.probe.request) && api_key.is_none() {
+        return failure(
+            None,
+            "CF auto-solve probe references {{apiKey}} but no API key is configured".to_string(),
+        );
+    }
+    let mut known_secrets = KnownSecrets::default();
+    known_secrets.push(api_key.as_deref());
+    push_proxy_known_secrets(&mut known_secrets, proxy_url);
+    let variables = TemplateVariables::new(
+        service,
+        api_key.as_deref(),
+        proxy_url,
+        "",
+        None,
+        None,
+        None,
+        None,
+    );
+    let deadline =
+        Instant::now() + Duration::from_secs(u64::from(service.timeout_secs.clamp(1, 3600)));
+    let response = match send_template_request(
+        client,
+        gateway_addrs,
+        &service.probe.request,
+        &variables,
+        None,
+        deadline,
+        &known_secrets,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return failure(
+                error.code,
+                redact_error_text(&error.message, &known_secrets)
+                    .trim()
+                    .to_string(),
+            )
+        }
+    };
+    let parse = &service.probe.parse;
+    let envelope = EnvelopePaths::from_probe(parse);
+    if let Some(error) = envelope_error(
+        response.status,
+        response.parsed.as_ref(),
+        &envelope,
+        &known_secrets,
+    ) {
+        return failure(
+            error.code,
+            redact_error_text(&error.message, &known_secrets)
+                .trim()
+                .to_string(),
+        );
+    }
+    let Some(value) = response.parsed.as_ref() else {
+        return failure(
+            None,
+            "CF auto-solve service returned an invalid JSON response".to_string(),
+        );
+    };
+    let balance = TaskCaptchaBalance {
+        balance: extract_f64(value, &parse.balance_paths),
+        quota_total: extract_f64(value, &parse.quota_total_paths),
+        quota_used: extract_f64(value, &parse.quota_used_paths),
+        daily_limit: extract_f64(value, &parse.daily_limit_paths),
+        daily_used: extract_f64(value, &parse.daily_used_paths),
+    };
+    TaskCaptchaTestResponse {
+        ok: true,
+        probe_skipped: false,
+        service_id: Some(service.id.clone()),
+        error_code: None,
+        message: None,
+        balance: Some(balance),
+    }
+}
+
+// ---- Effective origins for control-plane approval summaries -----------------
+
+fn substitute_base_url(template_url: &str, base_url: &str) -> String {
+    let mut output = String::with_capacity(template_url.len());
+    let mut rest = template_url;
+    while let Some(start) = rest.find("{{") {
+        output.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            output.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        if after_open[..end].trim() == "baseUrl" {
+            output.push_str(base_url);
+        } else {
+            output.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after_open[end + 2..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn origin_of(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed
+        .host_str()
+        .map(|host| host.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+/// Effective `scheme://host[:port]` origins targeted by one service, in order.
+pub fn collect_service_effective_origins(service: &TaskCaptchaServiceRecord) -> Vec<String> {
+    let base_url = service.base_url.trim().trim_end_matches('/');
+    let mut urls: Vec<String> = Vec::new();
+    if !base_url.is_empty() {
+        urls.push(base_url.to_string());
+    }
+    for action in [&service.turnstile, &service.cf_clearance] {
+        if !action.enabled {
+            continue;
+        }
+        let rendered = substitute_base_url(action.submit.url.trim(), base_url);
+        if !rendered.is_empty() {
+            urls.push(rendered);
+        }
+        if action.poll.enabled {
+            let rendered = substitute_base_url(action.poll.request.url.trim(), base_url);
+            if !rendered.is_empty() {
+                urls.push(rendered);
+            }
+        }
+    }
+    if service.probe.enabled {
+        let rendered = substitute_base_url(service.probe.request.url.trim(), base_url);
+        if !rendered.is_empty() {
+            urls.push(rendered);
+        }
+    }
+    let mut origins: Vec<String> = Vec::new();
+    for raw in urls {
+        let origin = origin_of(&raw).unwrap_or_else(|| "configured service".to_string());
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    if origins.is_empty() {
+        origins.push("configured service".to_string());
+    }
+    origins
+}
+
+// Tests are appended below.
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::thread::JoinHandle;
-    use std::time::Duration;
 
+    use serde_json::json;
     use tokio::sync::Notify;
 
     #[derive(Clone, Debug)]
@@ -797,11 +2277,14 @@ mod tests {
         method: String,
         path: String,
         authorization: Option<String>,
-        body: Option<Value>,
+        content_type: Option<String>,
+        raw_body: String,
+        json_body: Option<Value>,
     }
 
     struct MockServer {
         base_url: String,
+        address: SocketAddr,
         requests: Arc<Mutex<Vec<RecordedRequest>>>,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
@@ -816,8 +2299,6 @@ mod tests {
         }
     }
 
-    /// Serve HTTP/1.1 requests on a loopback port, choosing each reply by the
-    /// zero-based request index. Uses `std::net` so tests add no dependencies.
     fn spawn_mock_server<F>(handler: F) -> MockServer
     where
         F: Fn(usize, &RecordedRequest) -> (u16, String) + Send + Sync + 'static,
@@ -843,9 +2324,6 @@ mod tests {
                     }
                     Err(_) => break,
                 };
-                // The nonblocking listener makes accepted sockets nonblocking
-                // on Windows too; switch back so blocking reads wait for the
-                // full request instead of failing with `WouldBlock`.
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
@@ -878,6 +2356,7 @@ mod tests {
                 let path = parts.next().unwrap_or("").to_string();
                 let mut content_length = 0usize;
                 let mut authorization = None;
+                let mut content_type = None;
                 for line in lines {
                     if let Some((name, value)) = line.split_once(':') {
                         let name = name.trim().to_ascii_lowercase();
@@ -886,6 +2365,8 @@ mod tests {
                             content_length = value.parse().unwrap_or(0);
                         } else if name == "authorization" {
                             authorization = Some(value.to_string());
+                        } else if name == "content-type" {
+                            content_type = Some(value.to_string());
                         }
                     }
                 }
@@ -899,12 +2380,15 @@ mod tests {
                     buffer.extend_from_slice(&chunk[..read]);
                 }
                 let body_bytes = &buffer[header_end..buffer.len().min(header_end + content_length)];
-                let body = serde_json::from_slice::<Value>(body_bytes).ok();
+                let raw_body = String::from_utf8_lossy(body_bytes).to_string();
+                let json_body = serde_json::from_slice::<Value>(body_bytes).ok();
                 let recorded = RecordedRequest {
                     method,
                     path,
                     authorization,
-                    body,
+                    content_type,
+                    raw_body,
+                    json_body,
                 };
                 requests_for_thread
                     .lock()
@@ -912,7 +2396,14 @@ mod tests {
                     .push(recorded.clone());
                 let (status, response_body) = handler(index, &recorded);
                 index += 1;
-                let reason = if status == 200 { "OK" } else { "Error" };
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
                     response_body.len()
@@ -924,182 +2415,443 @@ mod tests {
         });
         MockServer {
             base_url: format!("http://{address}"),
+            address,
             requests,
             stop,
             handle: Some(handle),
         }
     }
 
-    fn settings_for(base_url: &str) -> TaskCaptchaSettingsRecord {
+    fn test_paths() -> (tempfile::TempDir, PluginPaths) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = PluginPaths::new(temp.path());
+        (temp, paths)
+    }
+
+    fn custom_service(id: &str, name: &str, base_url: &str) -> TaskCaptchaServiceRecord {
+        let mut service = custom_service_template();
+        service.id = id.to_string();
+        service.name = name.to_string();
+        service.base_url = base_url.to_string();
+        service.timeout_secs = 30;
+        service.turnstile.poll.interval_ms = 100;
+        service
+    }
+
+    fn settings_with(services: Vec<TaskCaptchaServiceRecord>) -> TaskCaptchaSettingsRecord {
         TaskCaptchaSettingsRecord {
+            schema_version: super::super::types::CAPTCHA_SETTINGS_SCHEMA_VERSION,
             enabled: true,
-            base_url: base_url.to_string(),
-            api_key_enc: String::new(),
-            timeout_secs: 60,
             proxy_selection: None,
+            services,
         }
     }
 
-    fn fast_timing() -> CaptchaTiming {
-        CaptchaTiming {
-            poll_interval: Duration::from_millis(5),
-            timeout: Some(Duration::from_secs(2)),
+    fn no_cancel() -> Option<CaptchaCancel> {
+        None
+    }
+
+    fn make_cancel() -> CaptchaCancel {
+        CaptchaCancel {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
         }
     }
 
-    #[test]
-    fn error_codes_map_to_english_descriptions() {
-        assert_eq!(
-            describe_error_code("ERROR_KEY_DENIED_ACCESS", None),
-            "API key's account is disabled (ERROR_KEY_DENIED_ACCESS)"
-        );
-        assert_eq!(
-            describe_error_code("ERROR_ACCOUNT_EXPIRED", None),
-            "captcha account has expired (ERROR_ACCOUNT_EXPIRED)"
-        );
-        assert_eq!(
-            describe_error_code("ERROR_KEY_DOES_NOT_EXIST", None),
-            "API key does not exist, is disabled or expired (ERROR_KEY_DOES_NOT_EXIST)"
-        );
-        assert_eq!(
-            describe_error_code("ERROR_ZERO_BALANCE", None),
-            "captcha account balance is insufficient (ERROR_ZERO_BALANCE)"
-        );
-        assert!(describe_error_code("ERROR_DAILY_LIMIT", None).contains("(ERROR_DAILY_LIMIT)"));
-        assert!(
-            describe_error_code("ERROR_WRONG_CAPTCHA_ID", None)
-                .contains("does not exist or does not belong to this account")
-        );
-        assert!(describe_error_code("ERROR_TIMEOUT", None).contains("timed out"));
+    // ---- Presets, origins, JSONPath and template validation ----
 
-        // Unknown codes fall back to the server description, then the code.
-        assert_eq!(
-            describe_error_code("ERROR_CUSTOM", Some("upstream rejected the task")),
-            "upstream rejected the task (ERROR_CUSTOM)"
-        );
-        assert_eq!(describe_error_code("ERROR_CUSTOM", None), "ERROR_CUSTOM");
-        let long = "x".repeat(MAX_ERROR_DESCRIPTION_CHARS + 50);
-        assert!(!describe_error_code("ERROR_CUSTOM", Some(&long)).contains(&long));
+    #[test]
+    fn presets_use_expected_endpoints_and_parse_rules() {
+        let flare = flaresolverr_service_preset();
+        assert_eq!(flare.base_url, "http://127.0.0.1:8191");
+        assert_eq!(flare.preset, TaskCaptchaServicePreset::FlareSolverr);
+        assert!(!flare.turnstile.enabled);
+        assert!(flare.cf_clearance.enabled);
+        assert!(!flare.cf_clearance.poll.enabled);
+        assert_eq!(flare.cf_clearance.submit.url, "{{baseUrl}}/v1");
+        assert_eq!(flare.probe.request.url, "{{baseUrl}}/health");
+        assert!(validate_request_template(&flare.cf_clearance.submit, "submit").is_ok());
+        assert!(validate_request_template(&flare.probe.request, "probe").is_ok());
+        assert!(!template_references_api_key(&flare.cf_clearance.submit));
+        assert!(!template_references_api_key(&flare.probe.request));
+
+        let custom = custom_service_template();
+        assert_eq!(custom.preset, TaskCaptchaServicePreset::Custom);
+        assert_eq!(custom.turnstile.submit.url, "{{baseUrl}}/turnstile");
+        assert_eq!(custom.cf_clearance.submit.url, "{{baseUrl}}/cf_clearance");
+        assert_eq!(custom.turnstile.poll.request.url, "{{baseUrl}}/result");
+        assert_eq!(custom.probe.request.url, "{{baseUrl}}/balance");
+        assert_eq!(custom.turnstile.poll.request.query[0].value, "{{taskId}}");
+        assert!(validate_request_template(&custom.turnstile.submit, "submit").is_ok());
+        assert!(validate_request_template(&custom.cf_clearance.submit, "submit").is_ok());
+        assert!(validate_request_template(&custom.turnstile.poll.request, "poll").is_ok());
+        assert!(validate_request_template(&custom.probe.request, "probe").is_ok());
+        assert!(!template_references_api_key(&custom.turnstile.submit));
+        assert!(!custom.cf_clearance.enabled);
+        assert!(!custom.probe.enabled);
     }
 
     #[test]
-    fn payload_errors_are_detected_for_http_and_business_failures() {
-        let unauthorized = json!({
-            "errorId": 1,
-            "errorCode": "ERROR_KEY_DOES_NOT_EXIST",
-            "errorDescription": "ignored for known codes"
+    fn effective_origins_cover_submit_poll_and_probe() {
+        let mut service = custom_service_template();
+        service.base_url = "https://solver.example.com/api/".to_string();
+        service.turnstile.submit.url = "https://submit.example.com:8443/turnstile".to_string();
+        service.probe.enabled = false;
+        let origins = collect_service_effective_origins(&service);
+        assert_eq!(
+            origins,
+            vec![
+                "https://solver.example.com".to_string(),
+                "https://submit.example.com:8443".to_string(),
+            ]
+        );
+
+        let mut custom = custom_service_template();
+        custom.base_url = String::new();
+        custom.turnstile.submit.url = "{{url}}".to_string();
+        custom.turnstile.poll.enabled = false;
+        assert_eq!(
+            collect_service_effective_origins(&custom),
+            vec!["configured service".to_string()]
+        );
+    }
+
+    #[test]
+    fn json_path_helpers_normalize_validate_and_extract() {
+        assert_eq!(normalize_json_path(" solution.token "), "$.solution.token");
+        assert_eq!(normalize_json_path("[0].value"), "$[0].value");
+        assert_eq!(normalize_json_path("$.a"), "$.a");
+        assert_eq!(normalize_json_path("  "), "");
+
+        assert!(validate_json_path("solution.token").is_ok());
+        assert!(validate_json_path("$.items[0].name").is_ok());
+        assert!(validate_json_path("$[").is_err());
+        assert!(validate_json_path("  ").is_err());
+
+        let value = json!({
+            "solution": { "token": "tok", "flag": true },
+            "balance": "12.5",
+            "errorId": 0
         });
-        let error = error_from_payload(StatusCode::UNAUTHORIZED, &unauthorized).unwrap();
+        let paths = vec!["$.missing".to_string(), "$.solution.token".to_string()];
+        assert_eq!(extract_string(&value, &paths).as_deref(), Some("tok"));
+        assert_eq!(
+            extract_scalar_string(&value, &["$.errorId".to_string()]).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            extract_f64(&value, &["$.balance".to_string()]),
+            Some(12.5)
+        );
+        assert_eq!(
+            extract_bool(&value, &["$.solution.flag".to_string()]),
+            Some(true)
+        );
+        assert!(!error_flag_triggered(
+            &value,
+            &["$.errorId".to_string()]
+        ));
+        assert!(error_flag_triggered(
+            &json!({ "errorId": 1 }),
+            &["$.errorId".to_string()]
+        ));
+    }
+
+    #[test]
+    fn template_validation_rejects_unknown_variables_and_bad_json() {
+        let mut service = custom_service_template();
+        service.turnstile.submit.url = "{{baseUrl}}/{{bogus}}".to_string();
+        let error = validate_request_template(&service.turnstile.submit, "Turnstile submit")
+            .expect_err("unknown variable must fail");
+        assert!(error.contains("Unknown template variable: bogus"));
+
+        service.turnstile.submit.url = "{{baseUrl}}/turnstile".to_string();
+        service.turnstile.submit.body = "{not json".to_string();
+        assert!(validate_request_template(&service.turnstile.submit, "Turnstile submit").is_err());
+
+        service.turnstile.submit.body = json!({ "url": "{{url}}" }).to_string();
+        service.turnstile.submit.method = "TRACE".to_string();
+        assert!(validate_request_template(&service.turnstile.submit, "Turnstile submit").is_err());
+    }
+
+    #[test]
+    fn request_rendering_handles_json_types_query_headers_and_form() {
+        let mut service = custom_service_template();
+        service.base_url = "https://solver.example.com".to_string();
+        let variables = TemplateVariables::new(
+            &service,
+            Some("sk-secret"),
+            Some("socks5://user%40x:p%23ss@proxy.example.com:1080"),
+            "https://target.example.com/app",
+            Some("site-key"),
+            None,
+            None,
+            Some("task-1"),
+        );
+        assert_eq!(variables.value("proxyProtocol").as_deref(), Some("socks5"));
+        assert_eq!(
+            variables.value("proxyHost").as_deref(),
+            Some("proxy.example.com")
+        );
+        assert_eq!(variables.value("proxyPort").as_deref(), Some("1080"));
+        assert_eq!(variables.value("proxyUsername").as_deref(), Some("user@x"));
+        assert_eq!(variables.value("proxyPassword").as_deref(), Some("p#ss"));
+
+        let mut template = service.turnstile.submit.clone();
+        template.body = json!({
+            "url": "{{url}}",
+            "sitekey": "{{sitekey}}",
+            "timeout": "{{timeout}}",
+            "action": "{{action}}",
+            "nested": { "drop": "{{cdata}}", "keep": "v {{timeout}}" },
+            "list": ["{{timeout}}", "{{apiKey}}"]
+        })
+        .to_string();
+        template.headers = vec![
+            key_value("Authorization", "Bearer {{apiKey}}"),
+            key_value("Host", "evil.example.com"),
+            key_value("Connection", "close"),
+            key_value("X-Echo", "{{baseUrl}}"),
+        ];
+        template.query = vec![
+            key_value("id", "{{taskId}}"),
+            key_value("a", "{{action}}"),
+            key_value("q", "{{url}}"),
+        ];
+        template.body_type = TaskCaptchaBodyType::Json;
+        let rendered = build_rendered_request(&template, &variables).expect("render");
+        assert!(rendered.headers.get("host").is_none());
+        assert!(rendered.headers.get("connection").is_none());
+        assert_eq!(
+            rendered.headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-secret")
+        );
+        assert_eq!(
+            rendered.headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(rendered.url.as_str().contains("id=task-1"));
+        assert!(!rendered.url.as_str().contains("a="));
+        assert!(rendered.url.as_str().contains("q=https%3A%2F%2Ftarget.example.com%2Fapp"));
+        let body: Value = serde_json::from_slice(&rendered.body.expect("json body")).expect("json");
+        assert_eq!(body["url"], "https://target.example.com/app");
+        assert_eq!(body["sitekey"], "site-key");
+        assert_eq!(body["timeout"], 60);
+        assert!(body.get("action").is_none());
+        assert!(body["nested"].get("drop").is_none());
+        assert_eq!(body["nested"]["keep"], "v 60");
+        assert_eq!(body["list"][0], 60);
+        assert_eq!(body["list"][1], "sk-secret");
+
+        let mut form = TaskCaptchaRequestTemplate {
+            method: "POST".to_string(),
+            url: "{{baseUrl}}/form".to_string(),
+            headers: Vec::new(),
+            query: Vec::new(),
+            body_type: TaskCaptchaBodyType::Form,
+            body: "url={{url}}&empty={{action}}&sitekey={{sitekey}}".to_string(),
+        };
+        let form_rendered = build_rendered_request(&form, &variables).expect("form render");
+        assert_eq!(
+            form_rendered.headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(
+            String::from_utf8(form_rendered.body.expect("form body")).unwrap(),
+            "url=https%3A%2F%2Ftarget.example.com%2Fapp&empty=&sitekey=site-key"
+        );
+
+        form.body_type = TaskCaptchaBodyType::Raw;
+        form.body = "{\"key\":\"{{apiKey}}\"}".to_string();
+        let raw = build_rendered_request(&form, &variables).expect("raw render");
+        assert_eq!(
+            String::from_utf8(raw.body.expect("raw body")).unwrap(),
+            "{\"key\":\"sk-secret\"}"
+        );
+    }
+
+    #[test]
+    fn envelope_error_handles_codes_flags_status_and_redaction() {
+        let secrets = KnownSecrets::from_options(&[Some("sk-leak")]);
+        let parse = build_probe_parse();
+        let paths = EnvelopePaths::from_probe(&parse);
+
+        let error = envelope_error(
+            StatusCode::UNAUTHORIZED,
+            Some(&json!({
+                "errorId": 1,
+                "errorCode": "ERROR_KEY_DOES_NOT_EXIST",
+                "errorDescription": "ignored"
+            })),
+            &paths,
+            &secrets,
+        )
+        .expect("error");
         assert_eq!(error.code.as_deref(), Some("ERROR_KEY_DOES_NOT_EXIST"));
         assert_eq!(
             error.message,
             "API key does not exist, is disabled or expired (ERROR_KEY_DOES_NOT_EXIST)"
         );
 
-        let business = json!({ "errorId": 1, "errorCode": "ERROR_RATE_LIMIT" });
-        assert!(error_from_payload(StatusCode::OK, &business).is_some());
-
-        let error = error_from_payload(StatusCode::OK, &json!({ "errorId": 1 })).unwrap();
-        assert!(error.message.contains("HTTP 200"), "{}", error.message);
-
-        let error = error_from_payload(
-            StatusCode::BAD_GATEWAY,
-            &json!({ "errorDescription": "bad gateway" }),
-        )
-        .unwrap();
-        assert!(error.code.is_none());
-        assert!(error.message.contains("bad gateway"), "{}", error.message);
-
-        let error = error_from_payload(StatusCode::INTERNAL_SERVER_ERROR, &json!({})).unwrap();
-        assert_eq!(
-            error.message,
-            "captcha service request failed with HTTP 500"
-        );
-
-        // Successful payloads yield no error.
-        assert!(error_from_payload(
+        let custom = envelope_error(
             StatusCode::OK,
-            &json!({ "errorId": 0, "taskId": "abc" })
+            Some(&json!({
+                "errorId": 1,
+                "errorCode": "ERROR_CUSTOM",
+                "errorDescription": "failed with sk-leak"
+            })),
+            &paths,
+            &secrets,
+        )
+        .expect("custom error");
+        assert_eq!(custom.code.as_deref(), Some("ERROR_CUSTOM"));
+        assert!(custom.message.contains("failed with ***"));
+        assert!(!custom.message.contains("sk-leak"));
+
+        let flag = envelope_error(
+            StatusCode::OK,
+            Some(&json!({ "errorId": 2 })),
+            &paths,
+            &secrets,
+        )
+        .expect("flag error");
+        assert!(flag.code.is_none());
+        assert!(flag.message.contains("rejected"));
+
+        let http = envelope_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(&json!({})),
+            &paths,
+            &secrets,
+        )
+        .expect("http error");
+        assert!(http.message.contains("HTTP 500"));
+
+        let invalid = envelope_error(StatusCode::OK, None, &paths, &secrets).expect("invalid");
+        assert!(invalid.message.contains("invalid JSON"));
+
+        let fallback_paths = EnvelopePaths {
+            error_code_paths: &[],
+            error_message_paths: &[],
+            error_flag_paths: &[],
+            success_flag_paths: &["$.success".to_string()],
+            success_flag_values: &["ok".to_string()],
+        };
+        assert!(envelope_error(
+            StatusCode::OK,
+            Some(&json!({ "success": "OK" })),
+            &fallback_paths,
+            &secrets
         )
         .is_none());
-        assert!(error_from_payload(StatusCode::OK, &json!({ "status": "processing" })).is_none());
+        let rejected = envelope_error(
+            StatusCode::OK,
+            Some(&json!({ "success": "no" })),
+            &fallback_paths,
+            &secrets,
+        )
+        .expect("flag mismatch");
+        assert!(rejected.message.contains("unsuccessful"));
+        assert!(envelope_error(
+            StatusCode::OK,
+            Some(&json!({ "balance": 1 })),
+            &fallback_paths,
+            &secrets
+        )
+        .is_some());
 
-        // Non-JSON error bodies report the HTTP status.
-        let error = envelope_error(StatusCode::NOT_FOUND, None).unwrap();
-        assert_eq!(
-            error.message,
-            "captcha service request failed with HTTP 404"
-        );
-        let error = envelope_error(StatusCode::OK, None).unwrap();
-        assert!(error.message.contains("invalid JSON"), "{}", error.message);
+        // Numeric zero / false are placeholders in success payloads, not error codes.
+        for neutral in [
+            json!({ "errorCode": 0, "solution": { "token": "tok-ok" } }),
+            json!({ "errorCode": 0.0, "solution": { "token": "tok-ok" } }),
+            json!({ "errorCode": false, "solution": { "token": "tok-ok" } }),
+            json!({ "errorCode": null, "solution": { "token": "tok-ok" } }),
+        ] {
+            assert!(
+                envelope_error(StatusCode::OK, Some(&neutral), &paths, &secrets).is_none(),
+                "{neutral}"
+            );
+        }
+        let rate_limit = envelope_error(
+            StatusCode::OK,
+            Some(&json!({ "errorCode": "ERROR_RATE_LIMIT" })),
+            &paths,
+            &secrets,
+        )
+        .expect("string error code");
+        assert_eq!(rate_limit.code.as_deref(), Some("ERROR_RATE_LIMIT"));
+        assert!(rate_limit.message.contains("ERROR_RATE_LIMIT"));
+        let numeric = envelope_error(
+            StatusCode::OK,
+            Some(&json!({ "errorCode": 429 })),
+            &paths,
+            &secrets,
+        )
+        .expect("numeric error code");
+        assert_eq!(numeric.code.as_deref(), Some("429"));
     }
 
     #[test]
-    fn turnstile_and_cf_clearance_payloads_are_parsed_leniently() {
-        let turnstile = parse_turnstile_payload(&json!({
-            "errorId": 0,
-            "status": "ready",
-            "solution": { "token": "tok-1", "cf_clearance": {
-                "value": "cookie-1",
-                "domain": ".example.com",
-                "httpOnly": true
-            } },
-            "user_agent": "Mozilla/5.0"
-        }))
-        .unwrap();
-        assert_eq!(turnstile.token, "tok-1");
-        assert_eq!(turnstile.user_agent.as_deref(), Some("Mozilla/5.0"));
-        let cookie = turnstile.cf_clearance.expect("cf_clearance");
-        assert_eq!(cookie.name, "cf_clearance");
-        assert_eq!(cookie.value, "cookie-1");
-        assert_eq!(cookie.domain, ".example.com");
-        assert_eq!(cookie.path, "/");
-        assert!(cookie.http_only);
-        assert!(cookie.secure);
+    fn url_userinfo_is_removed_from_error_descriptions() {
+        let text = "upstream http://user:pass@proxy.example.com:8080 failed http://host/path";
+        assert_eq!(
+            redact_description_url_userinfo(text),
+            "upstream http://proxy.example.com:8080 failed http://host/path"
+        );
+    }
 
-        // `solution.value` is accepted as a token fallback; no clearance stays None.
-        let fallback = parse_turnstile_payload(&json!({
-            "solution": { "value": "tok-2", "userAgent": "UA-2" }
-        }))
-        .unwrap();
-        assert_eq!(fallback.token, "tok-2");
-        assert_eq!(fallback.user_agent.as_deref(), Some("UA-2"));
-        assert!(fallback.cf_clearance.is_none());
+    // ---- HTTP execution through mock servers ----
 
-        assert!(parse_turnstile_payload(&json!({ "solution": {} })).is_err());
-        assert!(parse_turnstile_payload(&json!({ "status": "ready" })).is_err());
-
-        let clearance = parse_cf_clearance_payload(&json!({
-            "errorId": 0,
-            "status": "ready",
-            "solution": {
-                "cf_clearance": {
-                    "name": "__cf_bm",
-                    "value": "clear-val",
-                    "domain": ".example.org",
-                    "path": "/app",
-                    "httpOnly": false,
-                    "secure": false
-                },
-                "user_agent": "UA-3",
-                "proxy": "http://proxy:8080"
-            }
-        }))
-        .unwrap();
-        assert_eq!(clearance.name, "__cf_bm");
-        assert_eq!(clearance.value, "clear-val");
-        assert_eq!(clearance.domain, ".example.org");
-        assert_eq!(clearance.path, "/app");
-        assert!(!clearance.http_only);
-        assert!(!clearance.secure);
-        assert_eq!(clearance.user_agent.as_deref(), Some("UA-3"));
-        assert_eq!(clearance.proxy.as_deref(), Some("http://proxy:8080"));
-
-        assert!(parse_cf_clearance_payload(&json!({ "solution": {} })).is_err());
+    #[tokio::test]
+    async fn sync_response_short_circuits_even_when_poll_is_enabled() {
+        let (_temp, paths) = test_paths();
+        let server = spawn_mock_server(|_, _| {
+            (
+                200,
+                json!({
+                    "errorId": 0,
+                    "solution": { "token": "sync-token" },
+                    "user_agent": "UA-1"
+                })
+                .to_string(),
+            )
+        });
+        let service = custom_service("svc-1", "Server A", &server.base_url);
+        let settings = settings_with(vec![service]);
+        let client = Client::new();
+        let solution = solve_turnstile_with_services(
+            &client,
+            &[],
+            &paths,
+            &settings,
+            None,
+            "https://target.example.com",
+            "site-key",
+            Some("managed"),
+            Some("cdata-1"),
+            no_cancel(),
+            None,
+        )
+        .await
+        .expect("solution");
+        assert_eq!(solution.token, "sync-token");
+        assert_eq!(solution.user_agent.as_deref(), Some("UA-1"));
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "poll must be skipped after sync result");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/turnstile");
+        let body = requests[0].json_body.as_ref().expect("json body");
+        assert_eq!(body["url"], "https://target.example.com");
+        assert_eq!(body["sitekey"], "site-key");
+        assert_eq!(body["action"], "managed");
+        assert_eq!(body["cdata"], "cdata-1");
+        assert_eq!(body["timeout"], 30);
+        assert!(body.get("proxy").is_none());
     }
 
     #[tokio::test]
-    async fn turnstile_submit_polls_until_ready_and_sends_auth_and_body() {
+    async fn submit_polls_until_ready_and_sends_query() {
+        let (_temp, paths) = test_paths();
         let server = spawn_mock_server(|index, _| match index {
             0 => (200, json!({ "errorId": 0, "taskId": "task-1" }).to_string()),
             1 => (200, json!({ "status": "processing" }).to_string()),
@@ -1108,484 +2860,510 @@ mod tests {
                 json!({
                     "errorId": 0,
                     "status": "ready",
-                    "solution": { "token": "solved-token" },
-                    "user_agent": "Mozilla/5.0"
+                    "solution": { "token": "polled-token" }
                 })
                 .to_string(),
             ),
         });
-        let settings = settings_for(&server.base_url);
+        let service = custom_service("svc-1", "Server A", &server.base_url);
+        let settings = settings_with(vec![service]);
         let client = Client::new();
-
-        let solution = solve_turnstile_with_timing(
+        let solution = solve_turnstile_with_services(
             &client,
+            &[],
+            &paths,
             &settings,
-            "secret-key",
-            Some("http://proxy.example.com:8080"),
-            "https://target.example.com/checkin",
-            "site-key",
-            Some("checkin"),
-            Some("cdata-value"),
             None,
-            fast_timing(),
+            "https://target.example.com",
+            "site-key",
+            None,
+            None,
+            no_cancel(),
+            None,
         )
         .await
-        .expect("solve turnstile");
-
-        assert_eq!(solution.token, "solved-token");
-        assert_eq!(solution.user_agent.as_deref(), Some("Mozilla/5.0"));
-        assert!(solution.cf_clearance.is_none());
-
+        .expect("solution");
+        assert_eq!(solution.token, "polled-token");
         let requests = server.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].path, "/turnstile");
-        assert_eq!(
-            requests[0].authorization.as_deref(),
-            Some("Bearer secret-key")
-        );
-        let body = requests[0].body.as_ref().expect("submit body");
-        assert_eq!(body["url"], "https://target.example.com/checkin");
-        assert_eq!(body["sitekey"], "site-key");
-        assert_eq!(body["timeout"], 60);
-        assert_eq!(body["action"], "checkin");
-        assert_eq!(body["cdata"], "cdata-value");
-        assert_eq!(body["proxy"], "http://proxy.example.com:8080");
-
         assert_eq!(requests[1].method, "GET");
         assert_eq!(requests[1].path, "/result?id=task-1");
-        assert_eq!(
-            requests[1].authorization.as_deref(),
-            Some("Bearer secret-key")
-        );
+        assert_eq!(requests[2].path, "/result?id=task-1");
     }
 
     #[tokio::test]
-    async fn turnstile_accepts_an_immediate_solution_and_omits_empty_options() {
-        let server = spawn_mock_server(|_, _| {
+    async fn services_fall_back_in_order_and_preserve_error_codes() {
+        let (_temp, paths) = test_paths();
+        let failing = spawn_mock_server(|_, _| {
             (
                 200,
                 json!({
-                    "errorId": 0,
-                    "solution": { "token": "direct-token" }
+                    "errorId": 1,
+                    "errorCode": "ERROR_ZERO_BALANCE",
+                    "errorDescription": "no balance"
                 })
                 .to_string(),
             )
         });
-        let settings = settings_for(&server.base_url);
-        let solution = solve_turnstile_with_timing(
-            &Client::new(),
+        let succeeding = spawn_mock_server(|_, _| {
+            (
+                200,
+                json!({
+                    "errorId": 0,
+                    "solution": { "token": "backup-token" }
+                })
+                .to_string(),
+            )
+        });
+        let first = custom_service("svc-1", "Primary", &failing.base_url);
+        let second = custom_service("svc-2", "Backup", &succeeding.base_url);
+        let settings = settings_with(vec![first, second]);
+        let client = Client::new();
+        let solution = solve_turnstile_with_services(
+            &client,
+            &[],
+            &paths,
             &settings,
-            "secret-key",
             None,
-            "https://example.com",
+            "https://target.example.com",
             "site-key",
             None,
-            Some("   "),
             None,
-            fast_timing(),
+            no_cancel(),
+            None,
         )
         .await
-        .expect("direct solution");
-        assert_eq!(solution.token, "direct-token");
+        .expect("fallback solution");
+        assert_eq!(solution.token, "backup-token");
+        assert_eq!(failing.requests.lock().unwrap().len(), 1);
+        assert_eq!(succeeding.requests.lock().unwrap().len(), 1);
 
-        let requests = server.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 1);
-        let body = requests[0].body.as_ref().unwrap();
-        assert!(body.get("action").is_none());
-        assert!(body.get("cdata").is_none());
-        assert!(body.get("proxy").is_none());
+        // Both failing: aggregated message names both services and keeps codes.
+        let other_failing = spawn_mock_server(|_, _| {
+            (
+                500,
+                json!({
+                    "errorId": 1,
+                    "errorCode": "ERROR_TIMEOUT",
+                    "errorDescription": "upstream timed out"
+                })
+                .to_string(),
+            )
+        });
+        let mut only_failing = settings.clone();
+        only_failing.services[1].base_url = other_failing.base_url.clone();
+        let error = solve_turnstile_with_services(
+            &client,
+            &[],
+            &paths,
+            &only_failing,
+            None,
+            "https://target.example.com",
+            "site-key",
+            None,
+            None,
+            no_cancel(),
+            None,
+        )
+        .await
+        .expect_err("all failed");
+        assert!(error.message.starts_with("All CF auto-solve services failed:"));
+        assert!(error.message.contains("Primary:"));
+        assert!(error.message.contains("ERROR_ZERO_BALANCE"));
+        assert!(error.message.contains("Backup:"));
+        assert!(error.message.contains("ERROR_TIMEOUT"));
+        assert_eq!(error.code.as_deref(), Some("ERROR_TIMEOUT"));
     }
 
     #[tokio::test]
-    async fn cf_clearance_submit_polls_and_returns_cookie_and_metadata() {
+    async fn cf_clearance_uses_selected_action_and_parses_cookie() {
+        let (_temp, paths) = test_paths();
         let server = spawn_mock_server(|index, _| match index {
-            0 => (200, json!({ "errorId": 0, "taskId": "task-2" }).to_string()),
+            0 => (200, json!({ "errorId": 0, "taskId": "cf-1" }).to_string()),
             _ => (
                 200,
                 json!({
                     "errorId": 0,
-                    "status": "ready",
+                    "status": "success",
                     "solution": {
                         "cf_clearance": {
-                            "value": "clearance-value",
+                            "name": "__cf_bm",
+                            "value": "clear-value",
                             "domain": ".example.com",
-                            "path": "/",
+                            "path": "/app",
                             "httpOnly": true,
-                            "secure": true
-                        }
-                    },
-                    "user_agent": "UA-cf",
-                    "proxy": "http://proxy.example.com:8080"
+                            "secure": false
+                        },
+                        "user_agent": "UA-CF",
+                        "proxy": "http://proxy:8080"
+                    }
                 })
                 .to_string(),
             ),
         });
-        let settings = settings_for(&server.base_url);
-        let solution = solve_cf_clearance_with_timing(
-            &Client::new(),
+        let mut service = custom_service("svc-cf", "CF", &server.base_url);
+        service.cf_clearance.enabled = true;
+        service.cf_clearance.submit.url = "{{baseUrl}}/cf_clearance".to_string();
+        service.cf_clearance.poll.interval_ms = 100;
+        let settings = settings_with(vec![service]);
+        let client = Client::new();
+        let solution = solve_cf_clearance_with_services(
+            &client,
+            &[],
+            &paths,
             &settings,
-            "secret-key",
             None,
-            "https://example.com/page",
+            "https://target.example.com",
+            no_cancel(),
             None,
-            fast_timing(),
         )
         .await
-        .expect("solve cf_clearance");
-
-        assert_eq!(solution.name, "cf_clearance");
-        assert_eq!(solution.value, "clearance-value");
+        .expect("cf solution");
+        assert_eq!(solution.name, "__cf_bm");
+        assert_eq!(solution.value, "clear-value");
         assert_eq!(solution.domain, ".example.com");
-        assert_eq!(solution.path, "/");
+        assert_eq!(solution.path, "/app");
         assert!(solution.http_only);
-        assert!(solution.secure);
-        assert_eq!(solution.user_agent.as_deref(), Some("UA-cf"));
-        assert_eq!(
-            solution.proxy.as_deref(),
-            Some("http://proxy.example.com:8080")
-        );
-
+        assert!(!solution.secure);
+        assert_eq!(solution.user_agent.as_deref(), Some("UA-CF"));
+        assert_eq!(solution.proxy.as_deref(), Some("http://proxy:8080"));
         let requests = server.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].path, "/cf_clearance");
-        let body = requests[0].body.as_ref().unwrap();
-        assert_eq!(body["url"], "https://example.com/page");
-        assert_eq!(body["timeout"], 60);
-        assert!(body.get("proxy").is_none());
-        assert_eq!(requests[1].path, "/result?id=task-2");
+        assert_eq!(requests[1].path, "/result?id=cf-1");
     }
 
     #[tokio::test]
-    async fn balance_returns_quota_fields_and_surfaces_business_errors() {
+    async fn cancellation_stops_polling_without_fallback() {
+        let (_temp, paths) = test_paths();
+        let server = spawn_mock_server(|index, _| {
+            if index == 0 {
+                (200, json!({ "errorId": 0, "taskId": "task-cancel" }).to_string())
+            } else {
+                (
+                    200,
+                    json!({ "status": "processing" }).to_string(),
+                )
+            }
+        });
+        let mut service = custom_service("svc-1", "Primary", &server.base_url);
+        service.turnstile.poll.interval_ms = 100;
+        let backup = spawn_mock_server(|_, _| {
+            (
+                200,
+                json!({ "errorId": 0, "solution": { "token": "must-not-run" } }).to_string(),
+            )
+        });
+        let second = custom_service("svc-2", "Backup", &backup.base_url);
+        let settings = settings_with(vec![service, second]);
+        let cancel = make_cancel();
+        let flag = cancel.flag.clone();
+        let notify = cancel.notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            flag.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+        });
+        let client = Client::new();
+        let error = solve_turnstile_with_services(
+            &client,
+            &[],
+            &paths,
+            &settings,
+            None,
+            "https://target.example.com",
+            "site-key",
+            None,
+            None,
+            Some(cancel),
+            None,
+        )
+        .await
+        .expect_err("cancelled");
+        assert_eq!(error.message, "The task was stopped");
+        assert!(backup.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn self_loop_gateway_target_is_rejected_without_sending() {
+        let (_temp, paths) = test_paths();
+        let server = spawn_mock_server(|_, _| {
+            (
+                200,
+                json!({ "errorId": 0, "solution": { "token": "should-not-happen" } }).to_string(),
+            )
+        });
+        let service = custom_service("svc-1", "Loop", &server.base_url);
+        let settings = settings_with(vec![service]);
+        let client = Client::new();
+        let error = solve_turnstile_with_services(
+            &client,
+            &[server.address],
+            &paths,
+            &settings,
+            None,
+            "https://target.example.com",
+            "site-key",
+            None,
+            None,
+            no_cancel(),
+            None,
+        )
+        .await
+        .expect_err("self loop must fail");
+        assert!(error.message.contains("local proxy gateway"));
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_key_and_proxy_password_are_redacted_from_errors() {
+        let (_temp, paths) = test_paths();
+        let server = spawn_mock_server(|_, _| {
+            (
+                200,
+                json!({
+                    "errorId": 1,
+                    "errorCode": "ERROR_CUSTOM",
+                    "errorDescription": "bad key sk-secret-value proxy pass p@ssword"
+                })
+                .to_string(),
+            )
+        });
+        let mut service = custom_service_template();
+        service.id = "svc-1".to_string();
+        service.name = "Custom".to_string();
+        service.base_url = server.base_url.clone();
+        service.turnstile.submit.headers = vec![TaskCaptchaKeyValue {
+            name: "Authorization".to_string(),
+            value: "Bearer {{apiKey}}".to_string(),
+        }];
+        let sealed = crate::plugins::tasks::crypto::seal_bytes(&paths, b"sk-secret-value")
+            .expect("seal api key");
+        service.api_key_enc = sealed;
+        let settings = settings_with(vec![service]);
+        let client = Client::new();
+        let error = solve_turnstile_with_services(
+            &client,
+            &[],
+            &paths,
+            &settings,
+            Some("http://proxyuser:p%40ssword@proxy.example.com:8080"),
+            "https://target.example.com",
+            "site-key",
+            None,
+            None,
+            no_cancel(),
+            None,
+        )
+        .await
+        .expect_err("error");
+        assert!(!error.message.contains("sk-secret-value"), "{}", error.message);
+        assert!(!error.message.contains("p@ssword"), "{}", error.message);
+        assert!(!error.message.contains("p%40ssword"), "{}", error.message);
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer sk-secret-value")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_service_skips_probe_and_reads_balance() {
+        let (_temp, paths) = test_paths();
         let server = spawn_mock_server(|_, _| {
             (
                 200,
                 json!({
                     "errorId": 0,
                     "balance": 12.5,
-                    "quota_total": 100,
-                    "quota_used": 87.5,
-                    "daily_limit": 50,
-                    "daily_used": 3
+                    "quota_total": "100",
+                    "quota_used": 7,
+                    "dailyLimit": 50,
+                    "daily_used": 3.5
                 })
                 .to_string(),
             )
         });
-        let settings = settings_for(&server.base_url);
-        let balance = fetch_balance_with_timing(
-            &Client::new(),
+        let client = Client::new();
+
+        let mut skipped = custom_service("svc-skip", "No Probe", &server.base_url);
+        skipped.probe.enabled = false;
+        let response = test_service(&client, &[], &paths, &skipped, None).await;
+        assert!(response.ok);
+        assert!(response.probe_skipped);
+        assert_eq!(response.service_id.as_deref(), Some("svc-skip"));
+        assert!(server.requests.lock().unwrap().is_empty());
+
+        let mut probed = custom_service("svc-probe", "Probe", &server.base_url);
+        probed.probe.enabled = true;
+        probed.probe.request.url = "{{baseUrl}}/balance".to_string();
+        probed.probe.request.method = "GET".to_string();
+        probed.probe.request.body_type = TaskCaptchaBodyType::None;
+        probed.probe.request.body = String::new();
+        let response = test_service(&client, &[], &paths, &probed, None).await;
+        assert!(response.ok, "{:?}", response.message);
+        assert!(!response.probe_skipped);
+        let balance = response.balance.expect("balance");
+        assert_eq!(balance.balance, Some(12.5));
+        assert_eq!(balance.quota_total, Some(100.0));
+        assert_eq!(balance.quota_used, Some(7.0));
+        assert_eq!(balance.daily_limit, Some(50.0));
+        assert_eq!(balance.daily_used, Some(3.5));
+        assert_eq!(server.requests.lock().unwrap()[0].path, "/balance");
+    }
+    #[tokio::test]
+    async fn flaresolverr_preset_solves_cf_clearance_with_and_without_proxy() {
+        let (_temp, paths) = test_paths();
+        let client = Client::new();
+        let success_body = json!({
+            "status": "ok",
+            "solution": {
+                "cookies": [
+                    { "name": "other", "value": "x" },
+                    {
+                        "name": "cf_clearance",
+                        "value": "cf-val-1",
+                        "domain": ".example.com",
+                        "path": "/",
+                        "httpOnly": true,
+                        "secure": true
+                    }
+                ],
+                "userAgent": "Mozilla/5.0 Test"
+            }
+        })
+        .to_string();
+        let server = spawn_mock_server(move |_, request| {
+            if request.path == "/health" {
+                (200, json!({ "status": "ok" }).to_string())
+            } else {
+                (200, success_body.clone())
+            }
+        });
+        let mut service = flaresolverr_service_preset();
+        service.id = "flare-1".to_string();
+        service.base_url = server.base_url.clone();
+        crate::plugins::tasks::store::validate_captcha_service(&service)
+            .expect("FlareSolverr preset must be valid");
+        assert_eq!(service.name, "FlareSolverr（自部署）");
+        assert_eq!(service.preset, TaskCaptchaServicePreset::FlareSolverr);
+        assert_eq!(service.base_url, server.base_url);
+        assert!(!service.turnstile.enabled);
+        assert!(service.cf_clearance.enabled);
+        assert!(!service.cf_clearance.poll.enabled);
+        assert!(service.probe.enabled);
+        let settings = settings_with(vec![service.clone()]);
+
+        let solution = solve_cf_clearance_with_services(
+            &client,
+            &[],
+            &paths,
             &settings,
-            "secret-key",
-            fast_timing(),
+            None,
+            "https://target.example.com",
+            no_cancel(),
+            None,
         )
         .await
-        .expect("balance");
-        assert_eq!(
-            balance,
-            TaskCaptchaBalance {
-                balance: Some(12.5),
-                quota_total: Some(100.0),
-                quota_used: Some(87.5),
-                daily_limit: Some(50.0),
-                daily_used: Some(3.0),
-            }
-        );
+        .expect("FlareSolverr cf_clearance solution");
+        assert_eq!(solution.name, "cf_clearance");
+        assert_eq!(solution.value, "cf-val-1");
+        assert_eq!(solution.domain, ".example.com");
+        assert_eq!(solution.path, "/");
+        assert!(solution.http_only);
+        assert!(solution.secure);
+        assert_eq!(solution.user_agent.as_deref(), Some("Mozilla/5.0 Test"));
+
+        let _ = solve_cf_clearance_with_services(
+            &client,
+            &[],
+            &paths,
+            &settings,
+            Some("http://user:p%40ss@1.2.3.4:8080"),
+            "https://target.example.com",
+            no_cancel(),
+            None,
+        )
+        .await
+        .expect("FlareSolverr cf_clearance solution with auth proxy");
+        let _ = solve_cf_clearance_with_services(
+            &client,
+            &[],
+            &paths,
+            &settings,
+            Some("http://1.2.3.4:8080"),
+            "https://target.example.com",
+            no_cancel(),
+            None,
+        )
+        .await
+        .expect("FlareSolverr cf_clearance solution with proxy");
+
         let requests = server.requests.lock().unwrap().clone();
-        assert_eq!(requests[0].path, "/balance");
-        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1");
+        let no_proxy_body = requests[0].json_body.as_ref().expect("JSON body");
+        assert_eq!(no_proxy_body["cmd"], "request.get");
+        assert_eq!(no_proxy_body["url"], "https://target.example.com");
+        assert_eq!(no_proxy_body["maxTimeout"], 60000);
+        assert_eq!(no_proxy_body["maxTimeout"].as_u64(), Some(60000));
+        assert_eq!(no_proxy_body["returnOnlyCookies"], true);
+        assert!(no_proxy_body.get("proxy").is_none(), "{no_proxy_body}");
+
+        let auth_proxy_body = requests[1].json_body.as_ref().expect("JSON body");
         assert_eq!(
-            requests[0].authorization.as_deref(),
-            Some("Bearer secret-key")
+            auth_proxy_body["proxy"],
+            json!({
+                "url": "http://1.2.3.4:8080",
+                "username": "user",
+                "password": "p@ss"
+            })
+        );
+
+        let proxy_only_body = requests[2].json_body.as_ref().expect("JSON body");
+        assert_eq!(
+            proxy_only_body["proxy"],
+            json!({ "url": "http://1.2.3.4:8080" })
         );
 
         let failing = spawn_mock_server(|_, _| {
             (
-                401,
-                json!({
-                    "errorId": 1,
-                    "errorCode": "ERROR_KEY_DENIED_ACCESS",
-                    "errorDescription": "disabled"
-                })
-                .to_string(),
-            )
-        });
-        let error = fetch_balance_with_timing(
-            &Client::new(),
-            &settings_for(&failing.base_url),
-            "secret-key",
-            fast_timing(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("ERROR_KEY_DENIED_ACCESS"));
-        assert_eq!(
-            error.message,
-            "API key's account is disabled (ERROR_KEY_DENIED_ACCESS)"
-        );
-    }
-
-    #[tokio::test]
-    async fn submit_failures_surface_the_service_error_code() {
-        let server = spawn_mock_server(|_, _| {
-            (
                 200,
-                json!({
-                    "errorId": 1,
-                    "errorCode": "ERROR_ZERO_BALANCE",
-                    "errorDescription": "no credit"
-                })
-                .to_string(),
+                json!({ "status": "error", "message": "Challenge not solved" }).to_string(),
             )
         });
-        let error = solve_turnstile_with_timing(
-            &Client::new(),
-            &settings_for(&server.base_url),
-            "secret-key",
+        let mut failing_service = flaresolverr_service_preset();
+        failing_service.base_url = failing.base_url.clone();
+        let failing_settings = settings_with(vec![failing_service]);
+        let error = solve_cf_clearance_with_services(
+            &client,
+            &[],
+            &paths,
+            &failing_settings,
             None,
-            "https://example.com",
-            "site-key",
+            "https://target.example.com",
+            no_cancel(),
             None,
-            None,
-            None,
-            fast_timing(),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("ERROR_ZERO_BALANCE"));
-        assert!(error.message.contains("ERROR_ZERO_BALANCE"));
-        assert!(!error.message.contains("secret-key"));
-    }
+        .expect_err("error status must fail");
+        assert!(error.message.contains("Challenge not solved"), "{}", error.message);
 
-    #[tokio::test]
-    async fn non_json_http_failures_report_the_status_only() {
-        let server = spawn_mock_server(|_, _| (503, "service unavailable".to_string()));
-        let error = fetch_balance_with_timing(
-            &Client::new(),
-            &settings_for(&server.base_url),
-            "secret-key",
-            fast_timing(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, None);
-        assert_eq!(
-            error.message,
-            "captcha service request failed with HTTP 503"
-        );
-    }
+        let probe = test_service(&client, &[], &paths, &service, None).await;
+        assert!(probe.ok, "{:?}", probe.message);
+        assert!(!probe.probe_skipped);
+        assert_eq!(probe.service_id.as_deref(), Some("flare-1"));
+        assert_eq!(server.requests.lock().unwrap().last().unwrap().path, "/health");
 
-    #[tokio::test]
-    async fn polling_times_out_at_the_deadline() {
-        let server = spawn_mock_server(|index, _| {
-            if index == 0 {
-                (200, json!({ "errorId": 0, "taskId": "task-slow" }).to_string())
-            } else {
-                (200, json!({ "status": "processing" }).to_string())
-            }
+        let failing_health = spawn_mock_server(|_, _| {
+            (200, json!({ "status": "error" }).to_string())
         });
-        let settings = settings_for(&server.base_url);
-        let started = Instant::now();
-        let error = solve_turnstile_with_timing(
-            &Client::new(),
-            &settings,
-            "secret-key",
-            None,
-            "https://example.com",
-            "site-key",
-            None,
-            None,
-            None,
-            CaptchaTiming {
-                poll_interval: Duration::from_millis(10),
-                timeout: Some(Duration::from_millis(120)),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("ERROR_TIMEOUT"));
-        assert!(error.message.contains("timed out"), "{}", error.message);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut unhealthy_service = flaresolverr_service_preset();
+        unhealthy_service.base_url = failing_health.base_url.clone();
+        let probe = test_service(&client, &[], &paths, &unhealthy_service, None).await;
+        assert!(!probe.ok);
+        assert!(!probe.probe_skipped);
+        assert_eq!(failing_health.requests.lock().unwrap()[0].path, "/health");
     }
 
-    #[tokio::test]
-    async fn polling_stops_when_the_task_is_cancelled() {
-        let server = spawn_mock_server(|index, _| {
-            if index == 0 {
-                (200, json!({ "errorId": 0, "taskId": "task-cancel" }).to_string())
-            } else {
-                (200, json!({ "status": "processing" }).to_string())
-            }
-        });
-        let settings = settings_for(&server.base_url);
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-        let cancel = CaptchaCancel {
-            flag: flag.clone(),
-            notify: notify.clone(),
-        };
-        let stopper_flag = flag.clone();
-        let stopper_notify = notify.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            stopper_flag.store(true, Ordering::SeqCst);
-            stopper_notify.notify_waiters();
-        });
-        let error = solve_turnstile_with_timing(
-            &Client::new(),
-            &settings,
-            "secret-key",
-            None,
-            "https://example.com",
-            "site-key",
-            None,
-            None,
-            Some(cancel),
-            CaptchaTiming {
-                poll_interval: Duration::from_millis(10),
-                timeout: Some(Duration::from_secs(5)),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, None);
-        assert_eq!(error.message, "The task was stopped");
-    }
-
-    #[tokio::test]
-    async fn balance_stays_plain_without_undocumented_query_parameters() {
-        let server = spawn_mock_server(|_, _| {
-            (
-                200,
-                json!({ "errorId": 0, "balance": 1.0 }).to_string(),
-            )
-        });
-        let settings = settings_for(&server.base_url);
-        fetch_balance(&Client::new(), &settings, "secret-key")
-            .await
-            .expect("balance");
-
-        let requests = server.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].path, "/balance");
-        assert_eq!(
-            requests[0].authorization.as_deref(),
-            Some("Bearer secret-key")
-        );
-    }
-
-    fn profile_input(name: &str, protocol: &str, enabled: bool) -> crate::settings::proxy_pool::SaveProxyProfileInput {
-        crate::settings::proxy_pool::SaveProxyProfileInput {
-            id: None,
-            name: name.to_string(),
-            protocol: protocol.to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 8080,
-            username: Some("user".to_string()),
-            password: Some("pass word".to_string()),
-            enabled: Some(enabled),
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_captcha_proxy_url_follows_inherit_direct_and_profiles() {
-        let db = crate::db::SqliteDbState::in_memory_for_test().expect("in-memory database");
-        let http_profile = crate::settings::proxy_pool::save_proxy_profile(
-            &db,
-            profile_input("HTTP", "http", true),
-        )
-        .unwrap();
-        let https_profile = crate::settings::proxy_pool::save_proxy_profile(
-            &db,
-            profile_input("HTTPS", "https", true),
-        )
-        .unwrap();
-        let disabled_profile = crate::settings::proxy_pool::save_proxy_profile(
-            &db,
-            profile_input("Disabled", "http", false),
-        )
-        .unwrap();
-        let socks_profile = crate::settings::proxy_pool::save_proxy_profile(
-            &db,
-            profile_input("SOCKS", "socks5", true),
-        )
-        .unwrap();
-
-        // Default global app proxy mode is `system`: inherit resolves to None.
-        let inherit = TaskCaptchaSettingsRecord::default();
-        assert_eq!(resolve_captcha_proxy_url(&db, &inherit).await.unwrap(), None);
-
-        // Point the global app proxy at the HTTP profile.
-        let mut app_settings =
-            crate::settings::store::load_settings_from_sqlite_state(&db).unwrap();
-        app_settings.proxy_mode = "custom".to_string();
-        app_settings.active_proxy_id = Some(http_profile.id.clone());
-        crate::settings::store::save_settings_to_sqlite_state(&db, &app_settings).unwrap();
-        assert_eq!(
-            resolve_captcha_proxy_url(&db, &inherit).await.unwrap(),
-            Some(http_profile.to_url())
-        );
-        assert_eq!(http_profile.to_url(), "http://user:pass%20word@127.0.0.1:8080");
-
-        // direct ignores the global proxy and any selection.
-        let direct = TaskCaptchaSettingsRecord {
-            proxy_selection: Some(crate::settings::proxy_pool::ProxySelection::direct()),
-            ..TaskCaptchaSettingsRecord::default()
-        };
-        assert_eq!(resolve_captcha_proxy_url(&db, &direct).await.unwrap(), None);
-
-        // profile resolves an enabled HTTP(S) profile.
-        let by_profile = |profile_id: &str| TaskCaptchaSettingsRecord {
-            proxy_selection: Some(crate::settings::proxy_pool::ProxySelection::profile(
-                profile_id,
-            )),
-            ..TaskCaptchaSettingsRecord::default()
-        };
-        assert_eq!(
-            resolve_captcha_proxy_url(&db, &by_profile(&https_profile.id))
-                .await
-                .unwrap(),
-            Some(https_profile.to_url())
-        );
-
-        let error = resolve_captcha_proxy_url(&db, &by_profile(&disabled_profile.id))
-            .await
-            .unwrap_err();
-        assert!(error.contains("is disabled"), "{error}");
-        let error = resolve_captcha_proxy_url(&db, &by_profile(&socks_profile.id))
-            .await
-            .unwrap_err();
-        assert!(error.contains("SOCKS5"), "{error}");
-        let error = resolve_captcha_proxy_url(&db, &by_profile("missing"))
-            .await
-            .unwrap_err();
-        assert!(error.contains("was not found"), "{error}");
-
-        let system = TaskCaptchaSettingsRecord {
-            proxy_selection: Some(crate::settings::proxy_pool::ProxySelection::system()),
-            ..TaskCaptchaSettingsRecord::default()
-        };
-        let error = resolve_captcha_proxy_url(&db, &system).await.unwrap_err();
-        assert!(error.contains("system proxy mode"), "{error}");
-
-        // Global mode `direct` yields no inherited proxy either.
-        app_settings.proxy_mode = "direct".to_string();
-        app_settings.active_proxy_id = None;
-        crate::settings::store::save_settings_to_sqlite_state(&db, &app_settings).unwrap();
-        assert_eq!(resolve_captcha_proxy_url(&db, &inherit).await.unwrap(), None);
-    }
-
-    #[test]
-    fn sanitize_description_removes_embedded_url_userinfo() {
-        let sanitized = sanitize_description(
-            "  upstream https://user:test-pass@captcha.example.com:8443/api?token=test-key failed; https://other:test-pass2@second.example/path  ",
-        );
-        assert_eq!(
-            sanitized,
-            "upstream https://captcha.example.com:8443/api?token=test-key failed; https://second.example/path"
-        );
-        assert!(!sanitized.contains("test-pass"));
-        assert!(!sanitized.contains("test-pass2"));
-    }
 }
