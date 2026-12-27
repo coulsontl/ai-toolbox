@@ -25,6 +25,14 @@ pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 pub const DEFAULT_BARK_SERVER_URL: &str = "https://api.day.app";
 /// Upper bound for the user-managed notification channel list.
 pub const MAX_NOTIFY_CHANNELS: usize = 30;
+/// Upper bound for automatic retries after a scheduled failure.
+pub const MAX_TASK_RETRIES: u32 = 5;
+/// Default delay between a failed scheduled run and its automatic retry.
+pub const DEFAULT_RETRY_DELAY_MINUTES: u32 = 10;
+/// Lower bound for the retry delay in minutes.
+pub const MIN_RETRY_DELAY_MINUTES: u32 = 1;
+/// Upper bound for the retry delay in minutes.
+pub const MAX_RETRY_DELAY_MINUTES: u32 = 180;
 
 fn default_version() -> String {
     "0.1.0".to_string()
@@ -36,6 +44,10 @@ fn default_true() -> bool {
 
 fn default_timeout_secs() -> u32 {
     DEFAULT_TIMEOUT_SECS
+}
+
+fn default_retry_delay_minutes() -> u32 {
+    DEFAULT_RETRY_DELAY_MINUTES
 }
 
 fn default_group() -> String {
@@ -130,7 +142,8 @@ pub struct TaskStatusFieldDef {
 }
 
 /// How a task is scheduled. Cron expressions use exactly five fields and are
-/// evaluated in the local timezone; intervals are pure fixed delays.
+/// evaluated in the configured IANA timezone, or the local timezone when none
+/// is set; intervals are pure fixed delays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TaskSchedule {
@@ -668,6 +681,21 @@ pub struct ScheduledTaskRecord {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub notify_allowed: bool,
+    /// Host-level failure alert switch for scheduled runs.
+    #[serde(default = "default_true")]
+    pub notify_on_failure: bool,
+    /// Automatic retry count for failed scheduled runs (clamped to 0..=5).
+    #[serde(default)]
+    pub max_retries: u32,
+    /// Delay in minutes before an automatic retry (clamped to 1..=180).
+    #[serde(default = "default_retry_delay_minutes")]
+    pub retry_delay_minutes: u32,
+    /// Consecutive scheduled failures since the last success.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Retries already consumed in the current failure streak.
+    #[serde(default)]
+    pub retry_attempts: u32,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
@@ -712,6 +740,10 @@ impl ScheduledTaskRecord {
             timeout_secs: self.timeout_secs,
             enabled: self.enabled,
             notify_allowed: self.notify_allowed,
+            notify_on_failure: self.notify_on_failure,
+            max_retries: self.max_retries,
+            retry_delay_minutes: self.retry_delay_minutes,
+            consecutive_failures: self.consecutive_failures,
             domains: self.domains.clone(),
             values: self.values.clone(),
             saved_secrets,
@@ -746,6 +778,10 @@ pub struct ScheduledTaskView {
     pub timeout_secs: u32,
     pub enabled: bool,
     pub notify_allowed: bool,
+    pub notify_on_failure: bool,
+    pub max_retries: u32,
+    pub retry_delay_minutes: u32,
+    pub consecutive_failures: u32,
     pub domains: Vec<String>,
     pub values: BTreeMap<String, Value>,
     pub saved_secrets: BTreeMap<String, bool>,
@@ -790,6 +826,12 @@ pub struct ScheduledTaskUpsertInput {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub notify_allowed: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_failure: bool,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_delay_minutes")]
+    pub retry_delay_minutes: u32,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
@@ -818,6 +860,9 @@ impl Default for ScheduledTaskUpsertInput {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             enabled: true,
             notify_allowed: true,
+            notify_on_failure: true,
+            max_retries: 0,
+            retry_delay_minutes: DEFAULT_RETRY_DELAY_MINUTES,
             domains: Vec::new(),
             values: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -841,6 +886,12 @@ pub struct ScheduledTaskPatchInput {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub notify_allowed: Option<bool>,
+    #[serde(default)]
+    pub notify_on_failure: Option<bool>,
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub retry_delay_minutes: Option<u32>,
     #[serde(default)]
     pub domains: Option<Vec<String>>,
     #[serde(default)]
@@ -1002,6 +1053,15 @@ pub enum TaskNotifyChannelKind {
     Bark,
 }
 
+/// Message body format for chat-bot channels (WeCom, DingTalk).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskNotifyMessageFormat {
+    #[default]
+    Markdown,
+    Text,
+}
+
 /// One persisted notification channel. Credential fields are AES-256-GCM
 /// envelopes and never leave the backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1011,6 +1071,10 @@ pub struct TaskNotifyChannelRecord {
     pub kind: TaskNotifyChannelKind,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub message_format: TaskNotifyMessageFormat,
+    #[serde(default = "default_true")]
+    pub strip_markdown: bool,
     pub url: String,
     pub secret_enc: String,
     pub headers_enc: String,
@@ -1031,6 +1095,8 @@ impl Default for TaskNotifyChannelRecord {
             kind: TaskNotifyChannelKind::default(),
             name: String::new(),
             enabled: false,
+            message_format: TaskNotifyMessageFormat::Markdown,
+            strip_markdown: true,
             url: String::new(),
             secret_enc: String::new(),
             headers_enc: String::new(),
@@ -1092,6 +1158,8 @@ pub struct TaskNotifyChannelView {
     pub kind: TaskNotifyChannelKind,
     pub name: String,
     pub enabled: bool,
+    pub message_format: TaskNotifyMessageFormat,
+    pub strip_markdown: bool,
     pub url: String,
     pub has_secret: bool,
     pub has_headers: bool,
@@ -1143,6 +1211,8 @@ pub struct TaskNotifyChannelPatch {
     pub kind: TaskNotifyChannelKind,
     pub name: Option<String>,
     pub enabled: Option<bool>,
+    pub message_format: Option<TaskNotifyMessageFormat>,
+    pub strip_markdown: Option<bool>,
     pub url: Option<String>,
     /// New plaintext secret; an empty value keeps the stored envelope.
     pub secret: Option<String>,
@@ -1337,6 +1407,7 @@ run();
                 kind: TaskNotifyChannelKind::Webhook,
                 name: "Hooks".to_string(),
                 enabled: true,
+                message_format: TaskNotifyMessageFormat::Markdown,
                 url: "https://hooks.example.com/x".to_string(),
                 secret_enc: "enc:v1:secret".to_string(),
                 headers_enc: "enc:v1:headers".to_string(),
@@ -1352,6 +1423,8 @@ run();
             kind: TaskNotifyChannelKind::Webhook,
             name: "Hooks".to_string(),
             enabled: true,
+            message_format: TaskNotifyMessageFormat::Markdown,
+            strip_markdown: true,
             url: "https://hooks.example.com/x".to_string(),
             has_secret: true,
             has_headers: true,

@@ -404,6 +404,13 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
     setConfigTarget({ kind: 'new', script });
   };
 
+  const handleViewScriptInstances = (script: PluginTaskScript) => {
+    setSubview('instances');
+    setSourceFilter('script');
+    setStatusFilter('all');
+    setQuery(script.id);
+  };
+
   const handleEmptyNewTask = () => {
     setSubview('scripts');
     message.info(scripts.length === 0
@@ -575,6 +582,18 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
             <span className={`${styles.statusPill} ${taskStatusPillClass(task.lastStatus)}`}>
               {taskStatusLabel(task.lastStatus, t)}
             </span>
+            {(task.consecutiveFailures ?? 0) > 0 ? (
+              <span
+                className={styles.failureStreakPill}
+                title={t('plugins.tasks.table.consecutiveFailures', {
+                  count: task.consecutiveFailures,
+                })}
+              >
+                {t('plugins.tasks.table.consecutiveFailures', {
+                  count: task.consecutiveFailures,
+                })}
+              </span>
+            ) : null}
             {task.lastDurationMs !== null ? (
               <span className={styles.cellMeta}>{formatTaskDuration(task.lastDurationMs)}</span>
             ) : null}
@@ -692,8 +711,24 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           </span>
         </div>
         <div className={styles.instanceCell}>
-          <span className={styles.instanceCount}>{instances}</span>
-          <span className={styles.cellMeta}>{t('plugins.tasks.scripts.instancesUnit')}</span>
+          {instances > 0 ? (
+            <Tooltip title={t('plugins.tasks.scripts.viewInstances')}>
+              <button
+                type="button"
+                className={styles.instanceButton}
+                aria-label={t('plugins.tasks.scripts.viewInstances')}
+                onClick={() => handleViewScriptInstances(script)}
+              >
+                <span className={styles.instanceCount}>{instances}</span>
+                <span className={styles.cellMeta}>{t('plugins.tasks.scripts.instancesUnit')}</span>
+              </button>
+            </Tooltip>
+          ) : (
+            <>
+              <span className={styles.instanceCount}>{instances}</span>
+              <span className={styles.cellMeta}>{t('plugins.tasks.scripts.instancesUnit')}</span>
+            </>
+          )}
         </div>
         <div className={styles.enableCell}>
           <AppSwitch
@@ -871,6 +906,8 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
           onChange={(nextSubview) => {
             setSubview(nextSubview);
             setQuery('');
+            setSourceFilter('all');
+            setStatusFilter('all');
           }}
         />
         <AppSearchInput
@@ -1050,6 +1087,14 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
       <TaskScriptEditorModal
         open={scriptEditorOpen}
         script={scriptEditorTarget}
+        relatedTasks={scriptEditorTarget
+          ? tasks.filter((task) => task.scriptId === scriptEditorTarget.id)
+          : []}
+        onOpenTaskConfig={(task) => {
+          setScriptEditorOpen(false);
+          setScriptEditorTarget(null);
+          setConfigTarget({ kind: 'edit', task });
+        }}
         onClose={() => {
           setScriptEditorOpen(false);
           setScriptEditorTarget(null);

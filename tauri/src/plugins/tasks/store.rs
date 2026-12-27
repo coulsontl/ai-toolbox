@@ -28,7 +28,8 @@ use super::types::{
     normalize_domain, ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput,
     ScheduledTaskView, TaskExecutionOutcome, TaskNotifyChannelKind, TaskNotifyChannelRecord,
     TaskNotifyChannelView, TaskNotifySettingsPatch, TaskNotifySettingsRecord,
-    TaskNotifySettingsView, TaskRunner, TaskScriptRecord, TaskSource, MAX_NOTIFY_CHANNELS,
+    TaskNotifySettingsView, TaskRunner, TaskScriptRecord, TaskSource, DEFAULT_RETRY_DELAY_MINUTES,
+    MAX_NOTIFY_CHANNELS, MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_RETRY_DELAY_MINUTES,
 };
 
 const NOTIFY_SETTINGS_ID: &str = "settings";
@@ -433,6 +434,10 @@ pub fn save_task(
     } else {
         None
     };
+    let max_retries = input.max_retries.min(MAX_TASK_RETRIES);
+    let retry_delay_minutes = input
+        .retry_delay_minutes
+        .clamp(MIN_RETRY_DELAY_MINUTES, MAX_RETRY_DELAY_MINUTES);
 
     let (
         task_id,
@@ -443,6 +448,8 @@ pub fn save_task(
         last_duration_ms,
         last_message,
         last_error,
+        consecutive_failures,
+        retry_attempts,
     ) = match &existing {
         Some(record) => (
             record.id.clone(),
@@ -453,6 +460,8 @@ pub fn save_task(
             record.last_duration_ms,
             record.last_message.clone(),
             record.last_error.clone(),
+            record.consecutive_failures,
+            record.retry_attempts,
         ),
         None => (
             uuid::Uuid::new_v4().simple().to_string(),
@@ -463,6 +472,8 @@ pub fn save_task(
             None,
             None,
             None,
+            0,
+            0,
         ),
     };
 
@@ -481,6 +492,11 @@ pub fn save_task(
         timeout_secs,
         enabled,
         notify_allowed: input.notify_allowed,
+        notify_on_failure: input.notify_on_failure,
+        max_retries,
+        retry_delay_minutes,
+        consecutive_failures,
+        retry_attempts,
         domains,
         values,
         secrets_enc,
@@ -507,6 +523,8 @@ pub fn patch_task(
 ) -> Result<ScheduledTaskView, String> {
     let mut record =
         get_task_record(db, id)?.ok_or_else(|| format!("Scheduled task '{id}' was not found"))?;
+    let schedule_changed = patch.schedule.is_some();
+    let disabled = patch.enabled == Some(false);
 
     if let Some(name) = patch.name {
         let name: String = name.trim().chars().take(100).collect();
@@ -530,8 +548,21 @@ pub fn patch_task(
     if let Some(notify_allowed) = patch.notify_allowed {
         record.notify_allowed = notify_allowed;
     }
+    if let Some(notify_on_failure) = patch.notify_on_failure {
+        record.notify_on_failure = notify_on_failure;
+    }
+    if let Some(max_retries) = patch.max_retries {
+        record.max_retries = max_retries.min(MAX_TASK_RETRIES);
+    }
+    if let Some(retry_delay_minutes) = patch.retry_delay_minutes {
+        record.retry_delay_minutes =
+            retry_delay_minutes.clamp(MIN_RETRY_DELAY_MINUTES, MAX_RETRY_DELAY_MINUTES);
+    }
     if let Some(domains) = patch.domains {
         record.domains = normalize_domains(&domains)?;
+    }
+    if schedule_changed || disabled {
+        record.retry_attempts = 0;
     }
 
     let mut secrets = decrypt_task_secrets(paths, &record)?;
@@ -709,6 +740,11 @@ pub fn sync_manifest_tasks_for_plugin(
             timeout_secs,
             enabled,
             notify_allowed: true,
+            notify_on_failure: true,
+            max_retries: 0,
+            retry_delay_minutes: DEFAULT_RETRY_DELAY_MINUTES,
+            consecutive_failures: 0,
+            retry_attempts: 0,
             domains: domains.clone(),
             values: BTreeMap::new(),
             secrets_enc: String::new(),
@@ -757,6 +793,8 @@ pub fn duplicate_task(
         last_duration_ms: None,
         last_message: None,
         last_error: None,
+        consecutive_failures: 0,
+        retry_attempts: 0,
         status_summary: BTreeMap::new(),
         created_at: now,
         updated_at: now,
@@ -770,6 +808,21 @@ pub fn duplicate_task(
         .ok_or_else(|| "Duplicated scheduled task disappeared after write".to_string())
 }
 
+/// Post-execution state returned to the scheduler so it can decide whether a
+/// host-level failure alert is due.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskExecutionPostState {
+    pub task_name: String,
+    pub notify_allowed: bool,
+    pub notify_on_failure: bool,
+    pub is_failure: bool,
+    pub will_retry: bool,
+    pub retry_attempt: u32,
+    pub max_retries: u32,
+    pub retry_delay_minutes: u32,
+    pub consecutive_failures: u32,
+}
+
 /// Persist the terminal state of one execution.
 ///
 /// The read-modify-write happens under one connection lock so a concurrent
@@ -777,19 +830,19 @@ pub fn duplicate_task(
 pub fn record_task_execution_result(
     db: &SqliteDbState,
     task_id: &str,
+    trigger: &str,
     outcome: &TaskExecutionOutcome,
-) -> Result<(), String> {
+) -> Result<TaskExecutionPostState, String> {
     let now = now_ms();
+    let succeeded = outcome.success || outcome.status == "success";
+    let is_failure = !succeeded
+        && (outcome.status == "failed"
+            || (!outcome.success && !matches!(outcome.status.as_str(), "skipped" | "cancelled")));
     db.with_conn(|conn| {
         let value = db_get(conn, table(PluginEntityKind::ScheduledTask), task_id)?
             .ok_or_else(|| format!("Scheduled task '{task_id}' was not found"))?;
         let mut record: ScheduledTaskRecord = parse_value(value, "scheduled task")?;
         record.last_run_at = Some((now - outcome.duration_ms.max(0)).max(0));
-        record.next_run_at = if record.enabled {
-            cron::compute_next_run_ms(&record.schedule, now).ok()
-        } else {
-            None
-        };
         record.last_status = Some(outcome.status.clone());
         record.last_duration_ms = Some(outcome.duration_ms);
         record.last_message = outcome.message.clone();
@@ -799,14 +852,67 @@ pub fn record_task_execution_result(
                 record.status_summary.insert(key.clone(), value.clone());
             }
         }
+
+        let mut will_retry = false;
+        if succeeded {
+            record.consecutive_failures = 0;
+            record.retry_attempts = 0;
+            record.next_run_at = if record.enabled {
+                cron::compute_next_run_ms(&record.schedule, now).ok()
+            } else {
+                None
+            };
+        } else if trigger == "schedule" && is_failure {
+            record.consecutive_failures = record.consecutive_failures.saturating_add(1);
+            if record.enabled
+                && record.max_retries > 0
+                && record.retry_attempts < record.max_retries
+            {
+                record.retry_attempts += 1;
+                let delay_minutes = record
+                    .retry_delay_minutes
+                    .clamp(MIN_RETRY_DELAY_MINUTES, MAX_RETRY_DELAY_MINUTES);
+                record.next_run_at = Some(now + i64::from(delay_minutes) * 60_000);
+                will_retry = true;
+            } else {
+                record.retry_attempts = 0;
+                record.next_run_at = if record.enabled {
+                    cron::compute_next_run_ms(&record.schedule, now).ok()
+                } else {
+                    None
+                };
+            }
+        } else if !record.enabled {
+            record.next_run_at = None;
+        } else if record.next_run_at.map(|next| next <= now).unwrap_or(true) {
+            // Manual / action runs and skipped or cancelled schedule runs must
+            // not postpone a future scheduled occurrence, but an expired or
+            // missing one is recomputed so the task stays on schedule.
+            record.next_run_at = cron::compute_next_run_ms(&record.schedule, now).ok();
+        }
+
         record.updated_at = now;
+        let post = TaskExecutionPostState {
+            task_name: record.name.clone(),
+            notify_allowed: record.notify_allowed,
+            notify_on_failure: record.notify_on_failure,
+            is_failure,
+            will_retry,
+            retry_attempt: record.retry_attempts,
+            max_retries: record.max_retries,
+            retry_delay_minutes: record
+                .retry_delay_minutes
+                .clamp(MIN_RETRY_DELAY_MINUTES, MAX_RETRY_DELAY_MINUTES),
+            consecutive_failures: record.consecutive_failures,
+        };
         let value = record_to_value(&record)?;
         db_put(
             conn,
             table(PluginEntityKind::ScheduledTask),
             task_id,
             &value,
-        )
+        )?;
+        Ok(post)
     })
 }
 
@@ -961,6 +1067,8 @@ fn channel_views(
             kind: channel.kind,
             name: channel.name,
             enabled: channel.enabled,
+            message_format: channel.message_format,
+            strip_markdown: channel.strip_markdown,
             url: channel.url,
             has_secret: !channel.secret_enc.trim().is_empty(),
             has_headers: !channel.headers_enc.trim().is_empty(),
@@ -1090,6 +1198,12 @@ pub fn apply_notify_patch(
             }
             if let Some(enabled) = channel_patch.enabled {
                 channel.enabled = enabled;
+            }
+            if let Some(message_format) = channel_patch.message_format {
+                channel.message_format = message_format;
+            }
+            if let Some(strip_markdown) = channel_patch.strip_markdown {
+                channel.strip_markdown = strip_markdown;
             }
             if let Some(url) = &channel_patch.url {
                 channel.url = url.trim().to_string();
@@ -1224,8 +1338,8 @@ pub fn decrypt_notify_headers(
 mod tests {
     use super::*;
     use crate::plugins::tasks::types::{
-        TaskNotifyBarkSettings, TaskNotifyChannelPatch, TaskNotifyTelegramSettings,
-        TaskNotifyWebhookSettings, TaskSchedule,
+        TaskNotifyBarkSettings, TaskNotifyChannelPatch, TaskNotifyMessageFormat,
+        TaskNotifyTelegramSettings, TaskNotifyWebhookSettings, TaskSchedule,
     };
 
     fn test_db() -> SqliteDbState {
@@ -1326,6 +1440,7 @@ mod tests {
         record_task_execution_result(
             &db,
             &saved.id,
+            "manual",
             &TaskExecutionOutcome {
                 success: true,
                 status: "success".to_string(),
@@ -1404,6 +1519,7 @@ mod tests {
         record_task_execution_result(
             &db,
             &saved.id,
+            "manual",
             &TaskExecutionOutcome {
                 success: false,
                 status: "failed".to_string(),
@@ -1474,6 +1590,7 @@ mod tests {
         record_task_execution_result(
             &db,
             &saved.id,
+            "manual",
             &TaskExecutionOutcome {
                 success: true,
                 status: "success".to_string(),
@@ -1956,6 +2073,10 @@ mod tests {
         assert_eq!(tasks[0].runner, TaskRunner::Sandbox);
         assert_eq!(tasks[0].timeout_secs, 90);
         assert_eq!(tasks[0].domains, vec!["api.example.com", "api.example.org"]);
+        assert!(tasks[0].notify_on_failure);
+        assert_eq!(tasks[0].max_retries, 0);
+        assert_eq!(tasks[0].retry_delay_minutes, DEFAULT_RETRY_DELAY_MINUTES);
+        assert_eq!(tasks[0].consecutive_failures, 0);
         assert!(tasks[0].next_run_at.is_some());
         let task_id = tasks[0].id.clone();
 
@@ -1967,6 +2088,9 @@ mod tests {
             ScheduledTaskPatchInput {
                 enabled: Some(false),
                 schedule: Some(TaskSchedule::Interval { minutes: 30 }),
+                notify_on_failure: Some(false),
+                max_retries: Some(3),
+                retry_delay_minutes: Some(20),
                 values: Some(BTreeMap::from([(
                     "account".to_string(),
                     Value::String("alice".to_string()),
@@ -1996,6 +2120,9 @@ mod tests {
         assert_eq!(checkin.name, "Renamed check-in");
         assert!(!checkin.enabled, "a user pause must survive a sync");
         assert_eq!(checkin.schedule, TaskSchedule::Interval { minutes: 30 });
+        assert!(!checkin.notify_on_failure);
+        assert_eq!(checkin.max_retries, 3);
+        assert_eq!(checkin.retry_delay_minutes, 20);
         assert_eq!(
             checkin.values.get("account").and_then(Value::as_str),
             Some("alice")
@@ -2039,5 +2166,432 @@ mod tests {
         input.runner = TaskRunner::Event;
         let view = save_task(&db, &paths, input).unwrap();
         assert!(view.tab_id.is_none());
+    }
+
+    fn failed_outcome(error: &str) -> TaskExecutionOutcome {
+        TaskExecutionOutcome {
+            success: false,
+            status: "failed".to_string(),
+            duration_ms: 25,
+            error: Some(error.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn success_outcome() -> TaskExecutionOutcome {
+        TaskExecutionOutcome {
+            success: true,
+            status: "success".to_string(),
+            duration_ms: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn task_retry_settings_are_clamped_and_kept_on_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.max_retries = 99;
+        input.retry_delay_minutes = 999;
+        let saved = save_task(&db, &paths, input).unwrap();
+        assert!(saved.notify_on_failure);
+        assert_eq!(saved.max_retries, MAX_TASK_RETRIES);
+        assert_eq!(saved.retry_delay_minutes, MAX_RETRY_DELAY_MINUTES);
+        assert_eq!(saved.consecutive_failures, 0);
+
+        let mut low = task_input("demo");
+        low.max_retries = 2;
+        low.retry_delay_minutes = 0;
+        let clamped = save_task(&db, &paths, low).unwrap();
+        assert_eq!(clamped.max_retries, 2);
+        assert_eq!(clamped.retry_delay_minutes, MIN_RETRY_DELAY_MINUTES);
+
+        // Editing the task keeps the failure streak tracking.
+        let post =
+            record_task_execution_result(&db, &clamped.id, "schedule", &failed_outcome("boom"))
+                .unwrap();
+        assert!(post.will_retry);
+        let mut edit = task_input("demo");
+        edit.id = Some(clamped.id.clone());
+        edit.name = "Renamed".to_string();
+        edit.max_retries = 3;
+        edit.retry_delay_minutes = 15;
+        edit.notify_on_failure = false;
+        let edited = save_task(&db, &paths, edit).unwrap();
+        assert_eq!(edited.max_retries, 3);
+        assert_eq!(edited.retry_delay_minutes, 15);
+        assert!(!edited.notify_on_failure);
+        assert_eq!(edited.consecutive_failures, 1);
+        let record = get_task_record(&db, &clamped.id).unwrap().unwrap();
+        assert_eq!(record.retry_attempts, 1);
+    }
+
+    #[test]
+    fn patch_task_updates_retry_policy_and_resets_retry_attempts() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.max_retries = 2;
+        input.retry_delay_minutes = 5;
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom")).unwrap();
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .retry_attempts,
+            1
+        );
+
+        // A name-only patch keeps the retry counter.
+        let renamed = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                name: Some("Renamed".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(renamed.max_retries, 2);
+        assert_eq!(renamed.retry_delay_minutes, 5);
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .retry_attempts,
+            1
+        );
+
+        // Changing the schedule resets the retry counter.
+        patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                schedule: Some(TaskSchedule::Interval { minutes: 15 }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .retry_attempts,
+            0
+        );
+
+        record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom")).unwrap();
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .retry_attempts,
+            1
+        );
+
+        // Disabling resets the retry counter and clamps the policy fields.
+        let paused = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                enabled: Some(false),
+                notify_on_failure: Some(false),
+                max_retries: Some(9),
+                retry_delay_minutes: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!paused.notify_on_failure);
+        assert_eq!(paused.max_retries, MAX_TASK_RETRIES);
+        assert_eq!(paused.retry_delay_minutes, MIN_RETRY_DELAY_MINUTES);
+        assert_eq!(
+            get_task_record(&db, &saved.id)
+                .unwrap()
+                .unwrap()
+                .retry_attempts,
+            0
+        );
+    }
+
+    #[test]
+    fn scheduled_failures_retry_until_exhausted_then_alert() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.max_retries = 2;
+        input.retry_delay_minutes = 5;
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        let before = now_ms();
+        let first =
+            record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom 1"))
+                .unwrap();
+        let after = now_ms();
+        assert!(first.is_failure);
+        assert!(first.will_retry);
+        assert!(first.notify_allowed);
+        assert!(first.notify_on_failure);
+        assert_eq!(first.retry_attempt, 1);
+        assert_eq!(first.max_retries, 2);
+        assert_eq!(first.retry_delay_minutes, 5);
+        assert_eq!(first.consecutive_failures, 1);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        let next = record.next_run_at.unwrap();
+        assert!(next >= before + 5 * 60_000);
+        assert!(next <= after + 5 * 60_000);
+
+        let second =
+            record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom 2"))
+                .unwrap();
+        assert!(second.will_retry);
+        assert_eq!(second.retry_attempt, 2);
+        assert_eq!(second.consecutive_failures, 2);
+
+        let third =
+            record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom 3"))
+                .unwrap();
+        assert!(third.is_failure);
+        assert!(!third.will_retry);
+        assert_eq!(third.retry_attempt, 0);
+        assert_eq!(third.consecutive_failures, 3);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.retry_attempts, 0);
+        // The next run falls back to the regular schedule (interval 10 minutes).
+        assert!(record.next_run_at.unwrap() > now_ms());
+
+        // A success clears the failure streak.
+        let success =
+            record_task_execution_result(&db, &saved.id, "schedule", &success_outcome()).unwrap();
+        assert!(!success.is_failure);
+        assert!(!success.will_retry);
+        assert_eq!(success.consecutive_failures, 0);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.consecutive_failures, 0);
+        assert_eq!(record.retry_attempts, 0);
+    }
+
+    #[test]
+    fn skipped_scheduled_runs_do_not_count_as_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.max_retries = 2;
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        let skipped = record_task_execution_result(
+            &db,
+            &saved.id,
+            "schedule",
+            &TaskExecutionOutcome {
+                success: false,
+                status: "skipped".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!skipped.is_failure);
+        assert!(!skipped.will_retry);
+        assert_eq!(skipped.consecutive_failures, 0);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.consecutive_failures, 0);
+        assert_eq!(record.retry_attempts, 0);
+        assert!(record.next_run_at.unwrap() > now_ms());
+
+        let cancelled = record_task_execution_result(
+            &db,
+            &saved.id,
+            "schedule",
+            &TaskExecutionOutcome {
+                success: false,
+                status: "cancelled".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cancelled.is_failure);
+        assert_eq!(cancelled.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn manual_failures_do_not_retry_or_move_a_future_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.max_retries = 3;
+        let saved = save_task(&db, &paths, input).unwrap();
+        let original_next = saved.next_run_at.expect("next run");
+
+        let post = record_task_execution_result(&db, &saved.id, "manual", &failed_outcome("boom"))
+            .unwrap();
+        assert!(post.is_failure);
+        assert!(!post.will_retry);
+        assert_eq!(post.consecutive_failures, 0);
+        assert_eq!(post.retry_attempt, 0);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.consecutive_failures, 0);
+        assert_eq!(record.retry_attempts, 0);
+        assert_eq!(record.next_run_at, Some(original_next));
+    }
+
+    #[test]
+    fn duplicate_task_resets_failure_tracking_but_keeps_retry_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.max_retries = 2;
+        input.retry_delay_minutes = 7;
+        input.notify_on_failure = false;
+        let saved = save_task(&db, &paths, input).unwrap();
+        record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom")).unwrap();
+
+        let copy = duplicate_task(&db, &paths, &saved.id).unwrap();
+        assert_eq!(copy.consecutive_failures, 0);
+        assert_eq!(copy.max_retries, 2);
+        assert_eq!(copy.retry_delay_minutes, 7);
+        assert!(!copy.notify_on_failure);
+        let copy_record = get_task_record(&db, &copy.id).unwrap().unwrap();
+        assert_eq!(copy_record.consecutive_failures, 0);
+        assert_eq!(copy_record.retry_attempts, 0);
+    }
+
+    #[test]
+    fn notification_channel_message_format_defaults_and_persists() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+
+        let saved = save_notify_settings(
+            &db,
+            &paths,
+            TaskNotifySettingsPatch {
+                channels: Some(vec![TaskNotifyChannelPatch {
+                    id: Some("wecom-1".to_string()),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: Some("Ops".to_string()),
+                    enabled: Some(true),
+                    url: Some(
+                        "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc".to_string(),
+                    ),
+                    message_format: Some(TaskNotifyMessageFormat::Text),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved.channels[0].message_format,
+            TaskNotifyMessageFormat::Text
+        );
+        assert!(saved.channels[0].strip_markdown);
+
+        // Renaming without messageFormat or stripMarkdown keeps both stored values.
+        let renamed = save_notify_settings(
+            &db,
+            &paths,
+            TaskNotifySettingsPatch {
+                channels: Some(vec![TaskNotifyChannelPatch {
+                    id: Some("wecom-1".to_string()),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: Some("Renamed".to_string()),
+                    strip_markdown: Some(false),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            renamed.channels[0].message_format,
+            TaskNotifyMessageFormat::Text
+        );
+        assert!(!renamed.channels[0].strip_markdown);
+        let stored = get_notify_settings_record(&db).unwrap();
+        assert_eq!(
+            stored.channels[0].message_format,
+            TaskNotifyMessageFormat::Text
+        );
+        assert!(!stored.channels[0].strip_markdown);
+
+        // A later patch that omits stripMarkdown keeps it false.
+        let renamed_again = save_notify_settings(
+            &db,
+            &paths,
+            TaskNotifySettingsPatch {
+                channels: Some(vec![TaskNotifyChannelPatch {
+                    id: Some("wecom-1".to_string()),
+                    kind: TaskNotifyChannelKind::Wecom,
+                    name: Some("Ops".to_string()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            renamed_again.channels[0].message_format,
+            TaskNotifyMessageFormat::Text
+        );
+        assert!(!renamed_again.channels[0].strip_markdown);
+
+        // A new channel defaults to markdown.
+        let added = save_notify_settings(
+            &db,
+            &paths,
+            TaskNotifySettingsPatch {
+                channels: Some(vec![
+                    TaskNotifyChannelPatch {
+                        id: Some("wecom-1".to_string()),
+                        kind: TaskNotifyChannelKind::Wecom,
+                        name: Some("Ops".to_string()),
+                        ..Default::default()
+                    },
+                    TaskNotifyChannelPatch {
+                        id: Some("hook-1".to_string()),
+                        kind: TaskNotifyChannelKind::Webhook,
+                        url: Some("https://hooks.example.com/x".to_string()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            added.channels[1].message_format,
+            TaskNotifyMessageFormat::Markdown
+        );
+        assert!(added.channels[1].strip_markdown);
+
+        // Legacy records without messageFormat or stripMarkdown decode as markdown / true.
+        let legacy: TaskNotifyChannelRecord =
+            serde_json::from_str(r#"{"id":"legacy","kind":"wecom"}"#).expect("legacy channel");
+        assert_eq!(legacy.message_format, TaskNotifyMessageFormat::Markdown);
+        assert!(legacy.strip_markdown);
     }
 }

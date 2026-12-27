@@ -33,8 +33,8 @@ use super::scheduler;
 use super::store;
 use super::types::{
     normalize_domain, ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput,
-    ScheduledTaskView, TaskExecutionOutcome, TaskNotifySettingsPatch, TaskNotifySettingsView,
-    TaskRunRecord, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
+    ScheduledTaskView, TaskExecutionOutcome, TaskFieldDef, TaskNotifySettingsPatch,
+    TaskNotifySettingsView, TaskRunRecord, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
 };
 
 /// How many dynamic tasks one plugin page may own at once.
@@ -167,7 +167,50 @@ pub fn plugins_task_scripts_import(
     Ok(saved)
 }
 
+/// Merge preview form values: script defaults, then the source task's saved
+/// values and decrypted secrets, then explicit request values. An empty or
+/// null request value never clears a secret inherited from the source task.
+fn merge_preview_form_values(
+    fields: &[TaskFieldDef],
+    source_values: Option<&BTreeMap<String, Value>>,
+    source_secrets: Option<&BTreeMap<String, String>>,
+    incoming_values: Option<BTreeMap<String, Value>>,
+) -> BTreeMap<String, Value> {
+    let mut form_values = BTreeMap::new();
+    for field in fields {
+        if let Some(default_value) = &field.default_value {
+            form_values.insert(field.key.clone(), default_value.clone());
+        }
+    }
+    if let Some(source_values) = source_values {
+        for (key, value) in source_values {
+            form_values.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(source_secrets) = source_secrets {
+        for (key, value) in source_secrets {
+            form_values.insert(key.clone(), Value::String(value.clone()));
+        }
+    }
+    if let Some(incoming_values) = incoming_values {
+        for (key, value) in incoming_values {
+            let is_empty_override = value.is_null() || value.as_str() == Some("");
+            let inherited_secret = source_secrets.is_some_and(|secrets| secrets.contains_key(&key))
+                && fields.iter().any(|field| field.secret && field.key == key);
+            if is_empty_override && inherited_secret {
+                continue;
+            }
+            form_values.insert(key, value);
+        }
+    }
+    form_values
+}
+
 /// Run a script once in preview mode: no persistence, no real notifications.
+///
+/// `source_task_id` lets the preview reuse the saved values and decrypted
+/// secrets of an existing scheduled task instance for this run only. The
+/// decrypted values stay in process memory and are never returned or logged.
 #[ai_toolbox_rpc_macros::command]
 pub async fn plugins_task_scripts_preview(
     manager: State<'_, PluginManagerState>,
@@ -175,19 +218,27 @@ pub async fn plugins_task_scripts_preview(
     action_id: Option<String>,
     values: Option<BTreeMap<String, Value>>,
     storage: Option<BTreeMap<String, String>>,
+    source_task_id: Option<String>,
 ) -> Result<TaskPreviewResponse, String> {
     let manager = manager.inner().clone();
-    let mut form_values = BTreeMap::new();
-    for field in &script.fields {
-        if let Some(default_value) = &field.default_value {
-            form_values.insert(field.key.clone(), default_value.clone());
+    let source_task_id = source_task_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let (source_values, source_secrets) = match &source_task_id {
+        Some(source_id) => {
+            let record = store::get_task_record(manager.db(), source_id)?
+                .ok_or_else(|| format!("Scheduled task '{source_id}' was not found"))?;
+            let secrets = store::decrypt_task_secrets(manager.paths(), &record)?;
+            (Some(record.values), Some(secrets))
         }
-    }
-    if let Some(values) = values {
-        for (key, value) in values {
-            form_values.insert(key, value);
-        }
-    }
+        None => (None, None),
+    };
+    let form_values = merge_preview_form_values(
+        &script.fields,
+        source_values.as_ref(),
+        source_secrets.as_ref(),
+        values,
+    );
     let settings = store::get_notify_settings_record(manager.db()).unwrap_or_default();
     let client = manager.http_client().await.ok();
     let proxy_url = manager.proxy_url().await.unwrap_or_default();
@@ -368,9 +419,13 @@ pub fn plugins_tasks_runs_clear(
 }
 
 #[ai_toolbox_rpc_macros::command]
-pub fn plugins_tasks_preview_cron(expr: String, count: Option<usize>) -> TaskCronPreviewResponse {
+pub fn plugins_tasks_preview_cron(
+    expr: String,
+    count: Option<usize>,
+    timezone: Option<String>,
+) -> TaskCronPreviewResponse {
     let count = count.unwrap_or(5).clamp(1, 10);
-    match cron::preview_next_runs(&expr, count) {
+    match cron::preview_next_runs(&expr, count, timezone.as_deref()) {
         Ok(next_runs) => TaskCronPreviewResponse {
             valid: true,
             next_runs,
@@ -542,6 +597,9 @@ pub fn plugins_bridge_tasks_register(
         timeout_secs: spec.timeout_secs.clamp(1, 300),
         enabled: spec.enabled,
         notify_allowed,
+        notify_on_failure: true,
+        max_retries: 0,
+        retry_delay_minutes: super::types::DEFAULT_RETRY_DELAY_MINUTES,
         domains,
         values: spec.values,
         secrets: spec.secrets,
@@ -1171,15 +1229,118 @@ mod tests {
 
     #[test]
     fn cron_preview_reports_invalid_expressions_in_band() {
-        let response = plugins_tasks_preview_cron("0 9 * * *".to_string(), Some(3));
+        let response = plugins_tasks_preview_cron("0 9 * * *".to_string(), Some(3), None);
         assert!(response.valid);
         assert_eq!(response.next_runs.len(), 3);
         assert!(response.error.is_none());
 
-        let response = plugins_tasks_preview_cron("0 9 * *".to_string(), None);
+        let response = plugins_tasks_preview_cron("0 9 * *".to_string(), None, None);
         assert!(!response.valid);
         assert!(response.next_runs.is_empty());
         assert!(response.error.unwrap().contains("5 fields"));
+
+        let response = plugins_tasks_preview_cron(
+            "0 9 * * *".to_string(),
+            Some(2),
+            Some("Asia/Shanghai".to_string()),
+        );
+        assert!(response.valid);
+        assert_eq!(response.next_runs.len(), 2);
+
+        let response = plugins_tasks_preview_cron(
+            "0 9 * * *".to_string(),
+            Some(2),
+            Some("Mars/Phobos".to_string()),
+        );
+        assert!(!response.valid);
+        assert!(response.next_runs.is_empty());
+        assert!(response.error.unwrap().contains("Invalid IANA timezone"));
+    }
+
+    fn preview_field(key: &str, secret: bool, default_value: Option<&str>) -> TaskFieldDef {
+        TaskFieldDef {
+            key: key.to_string(),
+            label: key.to_string(),
+            field_type: if secret { "password" } else { "text" }.to_string(),
+            secret,
+            default_value: default_value.map(|value| Value::String(value.to_string())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preview_form_values_layer_defaults_source_task_and_overrides() {
+        let fields = vec![
+            preview_field("account", false, Some("default-account")),
+            preview_field("region", false, None),
+            preview_field("token", true, None),
+        ];
+        let source_values = BTreeMap::from([
+            (
+                "account".to_string(),
+                Value::String("saved-account".to_string()),
+            ),
+            ("region".to_string(), Value::String("eu".to_string())),
+        ]);
+        let source_secrets = BTreeMap::from([("token".to_string(), "saved-token".to_string())]);
+
+        // Defaults < source values/decrypted secrets < explicit request values.
+        let incoming = BTreeMap::from([
+            (
+                "account".to_string(),
+                Value::String("explicit-account".to_string()),
+            ),
+            (
+                "token".to_string(),
+                Value::String("explicit-token".to_string()),
+            ),
+        ]);
+        let merged = merge_preview_form_values(
+            &fields,
+            Some(&source_values),
+            Some(&source_secrets),
+            Some(incoming),
+        );
+        assert_eq!(merged.get("account"), Some(&json!("explicit-account")));
+        assert_eq!(merged.get("region"), Some(&json!("eu")));
+        assert_eq!(merged.get("token"), Some(&json!("explicit-token")));
+
+        // Empty strings and null never clear a decrypted source secret, while
+        // non-secret fields can still be cleared explicitly.
+        let incoming = BTreeMap::from([
+            ("account".to_string(), Value::String(String::new())),
+            ("region".to_string(), Value::Null),
+            ("token".to_string(), Value::String(String::new())),
+        ]);
+        let merged = merge_preview_form_values(
+            &fields,
+            Some(&source_values),
+            Some(&source_secrets),
+            Some(incoming),
+        );
+        assert_eq!(merged.get("account"), Some(&json!("")));
+        assert_eq!(merged.get("region"), Some(&Value::Null));
+        assert_eq!(merged.get("token"), Some(&json!("saved-token")));
+
+        let incoming = BTreeMap::from([("token".to_string(), Value::Null)]);
+        let merged = merge_preview_form_values(
+            &fields,
+            Some(&source_values),
+            Some(&source_secrets),
+            Some(incoming),
+        );
+        assert_eq!(merged.get("token"), Some(&json!("saved-token")));
+
+        // Without a source task only defaults and request values apply, and an
+        // empty secret value is kept as sent.
+        let incoming = BTreeMap::from([
+            ("token".to_string(), Value::String(String::new())),
+            ("region".to_string(), Value::String("us".to_string())),
+        ]);
+        let merged = merge_preview_form_values(&fields, None, None, Some(incoming));
+        assert_eq!(merged.get("account"), Some(&json!("default-account")));
+        assert_eq!(merged.get("region"), Some(&json!("us")));
+        assert_eq!(merged.get("token"), Some(&json!("")));
     }
 
     #[test]

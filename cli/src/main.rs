@@ -11,9 +11,10 @@ use args::{
     PersonaAppendPosition, PersonaCommand, PersonaCreateFields, PersonaImportFields, PersonaMode,
     PersonaScopeMode, PersonaSettingsFields, PersonaTargetKind, PersonaUpdateFields,
     PluginApiKeysCommand, PluginCheckinCommand, PluginCommand, PluginSearchCommand,
-    PluginSearchConfigFields, PluginSettingsFields, PluginTasksCommand, PricingCommand,
-    PrivacyCommand, PromptCommand, ProviderCommand, ProviderFields, ReaderCommand, RouteCommand,
-    RouteFields, SkillsCommand, TakeoverMode,
+    PluginSearchConfigFields, PluginSettingsFields, PluginTaskNotifyCommand,
+    PluginTaskScriptsCommand, PluginTasksCommand, PricingCommand, PrivacyCommand, PromptCommand,
+    ProviderCommand, ProviderFields, ReaderCommand, RouteCommand, RouteFields, SkillsCommand,
+    TaskCreateFields, TaskUpdateFields, TakeoverMode,
 };
 use http_client::{encode_query, encode_segment, Client, Method, RemoteError, TransportError};
 use serde_json::{json, Map, Value};
@@ -182,10 +183,9 @@ fn plugin_command_timeout(command: &PluginCommand, base: u64) -> u64 {
             check_only: false,
             id: None,
         } => base.max(1800),
-        // A task run may wait for an event task's full 5-minute timeout.
-        PluginCommand::Tasks {
-            command: PluginTasksCommand::Run { .. },
-        } => base.max(330),
+        // Task runs, actions and script previews may wait for a full 5-minute
+        // task timeout.
+        PluginCommand::Tasks { command } => plugin_tasks_timeout(command, base),
         // A plan run signs in every eligible account (and waits on the plugin).
         PluginCommand::Checkin {
             command: PluginCheckinCommand::PlanRun { .. },
@@ -196,6 +196,18 @@ fn plugin_command_timeout(command: &PluginCommand, base: u64) -> u64 {
         PluginCommand::Search {
             command: PluginSearchCommand::Query { .. } | PluginSearchCommand::Fetch { .. },
         } => base.max(180),
+        _ => base,
+    }
+}
+
+/// A task run/action may wait for an event task's full 5-minute timeout, and
+/// a script preview runs the script with the same timeout.
+fn plugin_tasks_timeout(command: &PluginTasksCommand, base: u64) -> u64 {
+    match command {
+        PluginTasksCommand::Run { .. } | PluginTasksCommand::Action { .. } => base.max(330),
+        PluginTasksCommand::Scripts {
+            command: PluginTaskScriptsCommand::Preview { .. },
+        } => base.max(330),
         _ => base,
     }
 }
@@ -313,6 +325,7 @@ fn validate_plugin_command(command: &PluginCommand) -> Result<(), Failure> {
             }
             _ => {}
         },
+        PluginCommand::Tasks { command } => validate_plugin_tasks_command(command)?,
         _ => {}
     }
     Ok(())
@@ -355,8 +368,263 @@ fn validate_api_key_scope_flags(
     Ok(())
 }
 
+/// Validates the scheduled-task commands before the CLI reads the discovery
+/// file so blank arguments and flag-shape errors fail locally with exit code 2
+/// even when the desktop app is not running.
+fn validate_plugin_tasks_command(command: &PluginTasksCommand) -> Result<(), Failure> {
+    match command {
+        PluginTasksCommand::List => {}
+        PluginTasksCommand::Get { id }
+        | PluginTasksCommand::Delete { id }
+        | PluginTasksCommand::Duplicate { id }
+        | PluginTasksCommand::Run { id }
+        | PluginTasksCommand::Stop { id }
+        | PluginTasksCommand::RunsClear { id } => {
+            require_non_empty(id, "task id")?;
+        }
+        PluginTasksCommand::Runs { id, .. } => {
+            require_non_empty(id, "task id")?;
+        }
+        PluginTasksCommand::Create { fields } => validate_task_create_fields(fields)?,
+        PluginTasksCommand::Set { id, fields } => {
+            require_non_empty(id, "task id")?;
+            validate_task_update_fields(fields)?;
+        }
+        PluginTasksCommand::Action {
+            id,
+            action_id,
+            json_body,
+        } => {
+            require_non_empty(id, "task id")?;
+            require_non_empty(action_id, "action id")?;
+            if let Some(source) = json_body {
+                require_non_empty(source, "--json-body")?;
+            }
+        }
+        PluginTasksCommand::CronPreview {
+            expr,
+            timezone,
+            ..
+        } => {
+            require_non_empty(expr, "cron expression")?;
+            if let Some(timezone) = timezone {
+                require_non_empty(timezone, "timezone")?;
+            }
+        }
+        PluginTasksCommand::Scripts { command } => match command {
+            PluginTaskScriptsCommand::List => {}
+            PluginTaskScriptsCommand::Get { id } | PluginTaskScriptsCommand::Delete { id } => {
+                require_non_empty(id, "task script id")?;
+            }
+            PluginTaskScriptsCommand::Export { id, output } => {
+                require_non_empty(id, "task script id")?;
+                if let Some(output) = output {
+                    require_non_empty(output, "output path")?;
+                }
+            }
+            PluginTaskScriptsCommand::Import { source }
+            | PluginTaskScriptsCommand::Parse { source } => {
+                require_non_empty(source, "source")?;
+            }
+            PluginTaskScriptsCommand::Save { json_body } => {
+                require_non_empty(json_body, "--json-body")?;
+            }
+            PluginTaskScriptsCommand::Patch {
+                id,
+                enable,
+                disable,
+                notify_allowed,
+            } => {
+                require_non_empty(id, "task script id")?;
+                if *enable && *disable {
+                    return Err(Failure::Usage(
+                        "--enable and --disable cannot be combined".to_string(),
+                    ));
+                }
+                if !*enable && !*disable && notify_allowed.is_none() {
+                    return Err(Failure::Usage(
+                        "Provide at least one of --enable, --disable or --notify-allowed"
+                            .to_string(),
+                    ));
+                }
+            }
+            PluginTaskScriptsCommand::Preview {
+                script_id,
+                file,
+                json_body,
+                action,
+                values_json,
+                source_task_id,
+            } => {
+                let source_count = usize::from(script_id.is_some())
+                    + usize::from(file.is_some())
+                    + usize::from(json_body.is_some());
+                if source_count != 1 {
+                    return Err(Failure::Usage(
+                        "Provide exactly one of --script-id, --file or --json-body".to_string(),
+                    ));
+                }
+                if let Some(script_id) = script_id {
+                    require_non_empty(script_id, "task script id")?;
+                }
+                if let Some(file) = file {
+                    require_non_empty(file, "--file")?;
+                }
+                if let Some(json_body) = json_body {
+                    require_non_empty(json_body, "--json-body")?;
+                }
+                if let Some(action) = action {
+                    require_non_empty(action, "action id")?;
+                }
+                if let Some(source_task_id) = source_task_id {
+                    require_non_empty(source_task_id, "source task id")?;
+                }
+                if let Some(values_json) = values_json {
+                    require_non_empty(values_json, "--values-json")?;
+                    if values_json.as_str() == "-"
+                        && (file.as_deref() == Some("-")
+                            || json_body.as_deref() == Some("-"))
+                    {
+                        return Err(Failure::Usage(
+                            "--values-json - cannot be combined with --file - or --json-body - (both read stdin)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        },
+        PluginTasksCommand::Notify { command } => match command {
+            PluginTaskNotifyCommand::Get => {}
+            PluginTaskNotifyCommand::Set {
+                desktop_enabled,
+                json_body,
+            } => {
+                if desktop_enabled.is_none() && json_body.is_none() {
+                    return Err(Failure::Usage(
+                        "Provide at least one of --desktop-enabled or --json-body".to_string(),
+                    ));
+                }
+                if let Some(json_body) = json_body {
+                    require_non_empty(json_body, "--json-body")?;
+                }
+            }
+            PluginTaskNotifyCommand::Test {
+                channel,
+                channel_id,
+                json_body,
+            } => {
+                require_non_empty(channel, "channel")?;
+                if let Some(channel_id) = channel_id {
+                    require_non_empty(channel_id, "channel id")?;
+                }
+                if let Some(json_body) = json_body {
+                    require_non_empty(json_body, "--json-body")?;
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn validate_task_schedule_flags(
+    cron: Option<&str>,
+    timezone: Option<&str>,
+) -> Result<(), Failure> {
+    if let Some(cron) = cron {
+        require_non_empty(cron, "cron expression")?;
+        if let Some(timezone) = timezone {
+            require_non_empty(timezone, "timezone")?;
+        }
+    } else if timezone.is_some() {
+        return Err(Failure::Usage("--timezone requires --cron".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_task_create_fields(fields: &TaskCreateFields) -> Result<(), Failure> {
+    if fields.json_body.is_none() {
+        let script_id = fields.script_id.as_deref().ok_or_else(|| {
+            Failure::Usage(
+                "plugin tasks create requires --script-id (or --json-body)".to_string(),
+            )
+        })?;
+        require_non_empty(script_id, "script id")?;
+        let name = fields.name.as_deref().ok_or_else(|| {
+            Failure::Usage("plugin tasks create requires --name (or --json-body)".to_string())
+        })?;
+        require_non_empty(name, "name")?;
+    } else {
+        if let Some(script_id) = &fields.script_id {
+            require_non_empty(script_id, "script id")?;
+        }
+        if let Some(name) = &fields.name {
+            require_non_empty(name, "name")?;
+        }
+    }
+    validate_task_schedule_flags(fields.cron.as_deref(), fields.timezone.as_deref())?;
+    if fields.secret_stdin.is_some() && fields.json_body.as_deref() == Some("-") {
+        return Err(Failure::Usage(
+            "--secret-stdin cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    if let Some(key) = &fields.secret_stdin {
+        require_non_empty(key, "secret key")?;
+    }
+    for domain in &fields.domains {
+        require_non_empty(domain, "domain")?;
+    }
+    for spec in &fields.values {
+        parse_task_value_spec(spec)?;
+    }
+    for spec in &fields.secret_envs {
+        parse_task_secret_env_spec(spec)?;
+    }
+    Ok(())
+}
+
+fn validate_task_update_fields(fields: &TaskUpdateFields) -> Result<(), Failure> {
+    validate_task_schedule_flags(fields.cron.as_deref(), fields.timezone.as_deref())?;
+    if fields.secret_stdin.is_some() && fields.json_body.as_deref() == Some("-") {
+        return Err(Failure::Usage(
+            "--secret-stdin cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    if fields.clear_domains && !fields.domains.is_empty() {
+        return Err(Failure::Usage(
+            "--domain cannot be combined with --clear-domains".to_string(),
+        ));
+    }
+    if fields.json_body.is_none() && !task_update_has_changes(fields) {
+        return Err(Failure::Usage(
+            "Provide at least one task change flag or --json-body".to_string(),
+        ));
+    }
+    if let Some(name) = &fields.name {
+        require_non_empty(name, "name")?;
+    }
+    if let Some(key) = &fields.secret_stdin {
+        require_non_empty(key, "secret key")?;
+    }
+    for domain in &fields.domains {
+        require_non_empty(domain, "domain")?;
+    }
+    for spec in &fields.values {
+        parse_task_value_spec(spec)?;
+    }
+    for spec in &fields.secret_envs {
+        parse_task_secret_env_spec(spec)?;
+    }
+    for key in &fields.clear_secrets {
+        require_non_empty(key, "secret key")?;
+    }
+    Ok(())
+}
+
 fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
     validate_plugin_command(command)?;
+    if let PluginCommand::Tasks { command } = command {
+        return run_plugin_tasks(cli, command);
+    }
     let client = connect_with_timeout(cli, plugin_command_timeout(command, cli.timeout))?;
     match command {
         PluginCommand::List => Ok(client.request(Method::Get, "/v1/plugins", None)?.body),
@@ -777,89 +1045,709 @@ fn run_plugin(cli: &Cli, command: &PluginCommand) -> Result<Value, Failure> {
                 })),
             )?
             .body),
-        PluginCommand::Tasks { command } => match command {
-            PluginTasksCommand::List => {
-                Ok(client.request(Method::Get, "/v1/plugins/tasks", None)?.body)
-            }
-            PluginTasksCommand::Get { id } => Ok(client
-                .request(
-                    Method::Get,
-                    &format!("/v1/plugins/tasks/{}", encode_segment(id)),
-                    None,
-                )?
-                .body),
-            PluginTasksCommand::Runs { id, limit } => Ok(client
-                .request(
-                    Method::Get,
-                    &format!(
-                        "/v1/plugins/tasks/{}/runs?limit={limit}",
-                        encode_segment(id)
-                    ),
-                    None,
-                )?
-                .body),
-            PluginTasksCommand::Set {
-                id,
-                enable,
-                disable,
-                cron,
-                interval,
-                timeout_secs,
-            } => {
-                let mut patch = Map::new();
-                if *enable {
-                    patch.insert("enabled".to_string(), json!(true));
-                }
-                if *disable {
-                    patch.insert("enabled".to_string(), json!(false));
-                }
-                if let Some(expr) = cron {
-                    patch.insert(
-                        "schedule".to_string(),
-                        json!({ "kind": "cron", "expr": expr }),
-                    );
-                }
-                if let Some(minutes) = interval {
-                    patch.insert(
-                        "schedule".to_string(),
-                        json!({ "kind": "interval", "minutes": minutes }),
-                    );
-                }
-                if let Some(secs) = timeout_secs {
-                    patch.insert("timeoutSecs".to_string(), json!(secs));
-                }
-                if patch.is_empty() {
-                    return Err(Failure::Usage(
-                        "Provide at least one of --enable, --disable, --cron, --interval or --timeout"
-                            .to_string(),
-                    ));
-                }
-                Ok(client
-                    .request(
-                        Method::Patch,
-                        &format!("/v1/plugins/tasks/{}", encode_segment(id)),
-                        Some(&Value::Object(patch)),
-                    )?
-                    .body)
-            }
-            PluginTasksCommand::Run { id } => Ok(client
-                .request(
-                    Method::Post,
-                    &format!("/v1/plugins/tasks/{}/run", encode_segment(id)),
-                    Some(&json!({})),
-                )?
-                .body),
-            PluginTasksCommand::Stop { id } => Ok(client
-                .request(
-                    Method::Post,
-                    &format!("/v1/plugins/tasks/{}/stop", encode_segment(id)),
-                    Some(&json!({})),
-                )?
-                .body),
-        },
+        PluginCommand::Tasks { .. } => unreachable!("tasks are handled before connecting"),
         PluginCommand::ApiKeys { command } => run_plugin_api_keys(cli, &client, command),
         PluginCommand::Checkin { command } => run_plugin_checkin(&client, command),
     }
+}
+
+/// One control API request for the scheduled-task namespace. Built before the
+/// discovery file is read so flag, file and stdin usage errors stay local
+/// (exit code 2) even when the desktop app is not running.
+struct TaskRequest {
+    method: Method,
+    path: String,
+    body: Option<Value>,
+}
+
+fn run_plugin_tasks(cli: &Cli, command: &PluginTasksCommand) -> Result<Value, Failure> {
+    let request = build_task_request(command)?;
+    let client = connect_with_timeout(cli, plugin_tasks_timeout(command, cli.timeout))?;
+    let response = client
+        .request(request.method, &request.path, request.body.as_ref())?
+        .body;
+    if let PluginTasksCommand::Scripts {
+        command: PluginTaskScriptsCommand::Export {
+            output: Some(output),
+            ..
+        },
+    } = command
+    {
+        let output_path = require_non_empty(output, "output path")?;
+        let content = response
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Failure::Failed(RemoteError {
+                    code: "invalid_response".to_string(),
+                    message: "Export response did not include script content".to_string(),
+                    details: None,
+                })
+            })?;
+        let bytes = content.len();
+        std::fs::write(output_path, content)
+            .map_err(|error| Failure::Usage(format!("Cannot write {output_path}: {error}")))?;
+        if cli.json {
+            return Ok(response);
+        }
+        return Ok(json!({ "exportedPath": output_path, "bytes": bytes }));
+    }
+    Ok(response)
+}
+
+fn build_task_request(command: &PluginTasksCommand) -> Result<TaskRequest, Failure> {
+    let request = match command {
+        PluginTasksCommand::List => TaskRequest {
+            method: Method::Get,
+            path: "/v1/plugins/tasks".to_string(),
+            body: None,
+        },
+        PluginTasksCommand::Get { id } => TaskRequest {
+            method: Method::Get,
+            path: format!(
+                "/v1/plugins/tasks/{}",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: None,
+        },
+        PluginTasksCommand::Create { fields } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks".to_string(),
+            body: Some(task_create_body(fields)?),
+        },
+        PluginTasksCommand::Set { id, fields } => TaskRequest {
+            method: Method::Patch,
+            path: format!(
+                "/v1/plugins/tasks/{}",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: Some(task_update_body(fields)?),
+        },
+        PluginTasksCommand::Delete { id } => TaskRequest {
+            method: Method::Delete,
+            path: format!(
+                "/v1/plugins/tasks/{}",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: None,
+        },
+        PluginTasksCommand::Duplicate { id } => TaskRequest {
+            method: Method::Post,
+            path: format!(
+                "/v1/plugins/tasks/{}/duplicate",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: Some(json!({})),
+        },
+        PluginTasksCommand::Run { id } => TaskRequest {
+            method: Method::Post,
+            path: format!(
+                "/v1/plugins/tasks/{}/run",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: Some(json!({})),
+        },
+        PluginTasksCommand::Stop { id } => TaskRequest {
+            method: Method::Post,
+            path: format!(
+                "/v1/plugins/tasks/{}/stop",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: Some(json!({})),
+        },
+        PluginTasksCommand::Action {
+            id,
+            action_id,
+            json_body,
+        } => TaskRequest {
+            method: Method::Post,
+            path: format!(
+                "/v1/plugins/tasks/{}/action",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: Some(task_action_body(action_id, json_body.as_deref())?),
+        },
+        PluginTasksCommand::Runs { id, limit } => TaskRequest {
+            method: Method::Get,
+            path: format!(
+                "/v1/plugins/tasks/{}/runs?limit={limit}",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: None,
+        },
+        PluginTasksCommand::RunsClear { id } => TaskRequest {
+            method: Method::Delete,
+            path: format!(
+                "/v1/plugins/tasks/{}/runs",
+                encode_segment(require_non_empty(id, "task id")?)
+            ),
+            body: None,
+        },
+        PluginTasksCommand::CronPreview {
+            expr,
+            count,
+            timezone,
+        } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks/cron-preview".to_string(),
+            body: Some(task_cron_preview_body(expr, *count, timezone.as_deref())?),
+        },
+        PluginTasksCommand::Scripts { command } => build_task_script_request(command)?,
+        PluginTasksCommand::Notify { command } => build_task_notify_request(command)?,
+    };
+    Ok(request)
+}
+
+fn build_task_script_request(command: &PluginTaskScriptsCommand) -> Result<TaskRequest, Failure> {
+    let request = match command {
+        PluginTaskScriptsCommand::List => TaskRequest {
+            method: Method::Get,
+            path: "/v1/plugins/tasks/scripts".to_string(),
+            body: None,
+        },
+        PluginTaskScriptsCommand::Get { id } => TaskRequest {
+            method: Method::Get,
+            path: format!(
+                "/v1/plugins/tasks/scripts/{}",
+                encode_segment(require_non_empty(id, "task script id")?)
+            ),
+            body: None,
+        },
+        PluginTaskScriptsCommand::Import { source } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks/scripts/import".to_string(),
+            body: Some(task_script_source_body(source)?),
+        },
+        PluginTaskScriptsCommand::Parse { source } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks/scripts/parse".to_string(),
+            body: Some(task_script_source_body(source)?),
+        },
+        PluginTaskScriptsCommand::Save { json_body } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks/scripts".to_string(),
+            body: Some(read_json_object(json_body, "--json-body")?),
+        },
+        PluginTaskScriptsCommand::Export { id, .. } => TaskRequest {
+            method: Method::Get,
+            path: format!(
+                "/v1/plugins/tasks/scripts/{}/export",
+                encode_segment(require_non_empty(id, "task script id")?)
+            ),
+            body: None,
+        },
+        PluginTaskScriptsCommand::Patch {
+            id,
+            enable,
+            disable,
+            notify_allowed,
+        } => TaskRequest {
+            method: Method::Patch,
+            path: format!(
+                "/v1/plugins/tasks/scripts/{}",
+                encode_segment(require_non_empty(id, "task script id")?)
+            ),
+            body: Some(task_script_patch_body(*enable, *disable, *notify_allowed)?),
+        },
+        PluginTaskScriptsCommand::Delete { id } => TaskRequest {
+            method: Method::Delete,
+            path: format!(
+                "/v1/plugins/tasks/scripts/{}",
+                encode_segment(require_non_empty(id, "task script id")?)
+            ),
+            body: None,
+        },
+        PluginTaskScriptsCommand::Preview {
+            script_id,
+            file,
+            json_body,
+            action,
+            values_json,
+            source_task_id,
+        } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks/scripts/preview".to_string(),
+            body: Some(task_script_preview_body(
+                script_id.as_deref(),
+                file.as_deref(),
+                json_body.as_deref(),
+                action.as_deref(),
+                values_json.as_deref(),
+                source_task_id.as_deref(),
+            )?),
+        },
+    };
+    Ok(request)
+}
+
+fn build_task_notify_request(command: &PluginTaskNotifyCommand) -> Result<TaskRequest, Failure> {
+    let request = match command {
+        PluginTaskNotifyCommand::Get => TaskRequest {
+            method: Method::Get,
+            path: "/v1/plugins/tasks/notify".to_string(),
+            body: None,
+        },
+        PluginTaskNotifyCommand::Set {
+            desktop_enabled,
+            json_body,
+        } => TaskRequest {
+            method: Method::Put,
+            path: "/v1/plugins/tasks/notify".to_string(),
+            body: Some(task_notify_set_body(*desktop_enabled, json_body.as_deref())?),
+        },
+        PluginTaskNotifyCommand::Test {
+            channel,
+            channel_id,
+            json_body,
+        } => TaskRequest {
+            method: Method::Post,
+            path: "/v1/plugins/tasks/notify/test".to_string(),
+            body: Some(task_notify_test_body(
+                channel,
+                channel_id.as_deref(),
+                json_body.as_deref(),
+            )?),
+        },
+    };
+    Ok(request)
+}
+
+/// Parses one `--value KEY=VALUE` flag. `VALUE` is parsed as JSON (number,
+/// bool, array, object or null) and falls back to a plain string.
+fn parse_task_value_spec(raw: &str) -> Result<(String, Value), Failure> {
+    let Some((key, raw_value)) = raw.split_once('=') else {
+        return Err(Failure::Usage(format!(
+            "--value '{raw}' must be KEY=VALUE"
+        )));
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(Failure::Usage("--value key cannot be empty".to_string()));
+    }
+    let value = serde_json::from_str::<Value>(raw_value)
+        .unwrap_or_else(|_| Value::String(raw_value.to_string()));
+    Ok((key.to_string(), value))
+}
+
+/// Parses one `--secret-env KEY=ENV_VAR` flag and reads the plaintext value
+/// from the named environment variable. Secrets never appear in argv.
+fn parse_task_secret_env_spec(raw: &str) -> Result<(String, String), Failure> {
+    let Some((key, env_name)) = raw.split_once('=') else {
+        return Err(Failure::Usage(format!(
+            "--secret-env '{raw}' must be KEY=ENV_VAR"
+        )));
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(Failure::Usage(
+            "--secret-env key cannot be empty".to_string(),
+        ));
+    }
+    let env_name = env_name.trim();
+    if env_name.is_empty() {
+        return Err(Failure::Usage(
+            "--secret-env environment variable name cannot be empty".to_string(),
+        ));
+    }
+    let value = std::env::var(env_name)
+        .map_err(|_| Failure::Usage(format!("Environment variable '{env_name}' is not set")))?;
+    if value.trim().is_empty() {
+        return Err(Failure::Usage(format!(
+            "Environment variable '{env_name}' is empty"
+        )));
+    }
+    Ok((key.to_string(), value))
+}
+
+/// Trims trailing CR/LF from a secret read from stdin.
+fn normalize_secret_stdin(raw: &str) -> String {
+    raw.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn read_secret_stdin() -> Result<String, Failure> {
+    let value = normalize_secret_stdin(&read_stdin()?);
+    if value.is_empty() {
+        return Err(Failure::Usage(
+            "Secret read from stdin is empty".to_string(),
+        ));
+    }
+    Ok(value)
+}
+
+fn task_body_object(body: &mut Value) -> &mut Map<String, Value> {
+    body.as_object_mut().expect("task body is a JSON object")
+}
+
+fn task_object_slot<'a>(
+    body: &'a mut Map<String, Value>,
+    key: &str,
+) -> &'a mut Map<String, Value> {
+    if !body.get(key).is_some_and(Value::is_object) {
+        body.insert(key.to_string(), Value::Object(Map::new()));
+    }
+    body.get_mut(key)
+        .and_then(Value::as_object_mut)
+        .expect("object slot was just inserted")
+}
+
+fn task_schedule_value(
+    cron: Option<&str>,
+    timezone: Option<&str>,
+    interval: Option<u32>,
+) -> Result<Option<Value>, Failure> {
+    if let Some(expr) = cron {
+        let expr = require_non_empty(expr, "cron expression")?;
+        let mut schedule = Map::new();
+        schedule.insert("kind".to_string(), json!("cron"));
+        schedule.insert("expr".to_string(), json!(expr));
+        if let Some(timezone) = timezone {
+            let timezone = require_non_empty(timezone, "timezone")?;
+            schedule.insert("timezone".to_string(), json!(timezone));
+        }
+        return Ok(Some(Value::Object(schedule)));
+    }
+    if timezone.is_some() {
+        return Err(Failure::Usage("--timezone requires --cron".to_string()));
+    }
+    Ok(interval.map(|minutes| json!({ "kind": "interval", "minutes": minutes })))
+}
+
+fn task_domains_value(domains: &[String]) -> Result<Value, Failure> {
+    let normalized = domains
+        .iter()
+        .map(|domain| require_non_empty(domain, "domain").map(str::to_string))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!(normalized))
+}
+
+fn task_create_body(fields: &TaskCreateFields) -> Result<Value, Failure> {
+    if fields.secret_stdin.is_some() && fields.json_body.as_deref() == Some("-") {
+        return Err(Failure::Usage(
+            "--secret-stdin cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    if fields.json_body.is_none() {
+        let script_id = fields.script_id.as_deref().ok_or_else(|| {
+            Failure::Usage(
+                "plugin tasks create requires --script-id (or --json-body)".to_string(),
+            )
+        })?;
+        require_non_empty(script_id, "script id")?;
+        let name = fields.name.as_deref().ok_or_else(|| {
+            Failure::Usage("plugin tasks create requires --name (or --json-body)".to_string())
+        })?;
+        require_non_empty(name, "name")?;
+    }
+    let schedule = task_schedule_value(
+        fields.cron.as_deref(),
+        fields.timezone.as_deref(),
+        fields.interval,
+    )?;
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    if let Some(script_id) = &fields.script_id {
+        body["scriptId"] = json!(require_non_empty(script_id, "script id")?);
+    }
+    if let Some(name) = &fields.name {
+        body["name"] = json!(require_non_empty(name, "name")?);
+    }
+    if let Some(description) = &fields.description {
+        body["description"] = json!(description);
+    }
+    if let Some(schedule) = schedule {
+        body["schedule"] = schedule;
+    }
+    if let Some(timeout_secs) = fields.timeout_secs {
+        body["timeoutSecs"] = json!(timeout_secs);
+    }
+    if fields.disabled {
+        body["enabled"] = json!(false);
+    }
+    if let Some(notify_allowed) = fields.notify_allowed {
+        body["notifyAllowed"] = json!(notify_allowed);
+    }
+    if let Some(notify_on_failure) = fields.notify_on_failure {
+        body["notifyOnFailure"] = json!(notify_on_failure);
+    }
+    if let Some(max_retries) = fields.max_retries {
+        body["maxRetries"] = json!(max_retries);
+    }
+    if let Some(retry_delay_minutes) = fields.retry_delay_minutes {
+        body["retryDelayMinutes"] = json!(retry_delay_minutes);
+    }
+    if !fields.domains.is_empty() {
+        body["domains"] = task_domains_value(&fields.domains)?;
+    }
+    for spec in &fields.values {
+        let (key, value) = parse_task_value_spec(spec)?;
+        task_object_slot(task_body_object(&mut body), "values").insert(key, value);
+    }
+    for spec in &fields.secret_envs {
+        let (key, value) = parse_task_secret_env_spec(spec)?;
+        task_object_slot(task_body_object(&mut body), "secrets").insert(key, json!(value));
+    }
+    if let Some(key) = &fields.secret_stdin {
+        let key = require_non_empty(key, "secret key")?.to_string();
+        let value = read_secret_stdin()?;
+        task_object_slot(task_body_object(&mut body), "secrets").insert(key, json!(value));
+    }
+    Ok(body)
+}
+
+fn task_update_has_changes(fields: &TaskUpdateFields) -> bool {
+    fields.enable
+        || fields.disable
+        || fields.cron.is_some()
+        || fields.interval.is_some()
+        || fields.timeout_secs.is_some()
+        || fields.notify_allowed.is_some()
+        || fields.notify_on_failure.is_some()
+        || fields.max_retries.is_some()
+        || fields.retry_delay_minutes.is_some()
+        || fields.name.is_some()
+        || fields.description.is_some()
+        || !fields.domains.is_empty()
+        || fields.clear_domains
+        || !fields.values.is_empty()
+        || !fields.secret_envs.is_empty()
+        || fields.secret_stdin.is_some()
+        || !fields.clear_secrets.is_empty()
+}
+
+fn task_update_body(fields: &TaskUpdateFields) -> Result<Value, Failure> {
+    if fields.secret_stdin.is_some() && fields.json_body.as_deref() == Some("-") {
+        return Err(Failure::Usage(
+            "--secret-stdin cannot be combined with --json-body - (both read stdin)".to_string(),
+        ));
+    }
+    if fields.clear_domains && !fields.domains.is_empty() {
+        return Err(Failure::Usage(
+            "--domain cannot be combined with --clear-domains".to_string(),
+        ));
+    }
+    let schedule = task_schedule_value(
+        fields.cron.as_deref(),
+        fields.timezone.as_deref(),
+        fields.interval,
+    )?;
+    if fields.json_body.is_none() && !task_update_has_changes(fields) {
+        return Err(Failure::Usage(
+            "Provide at least one task change flag or --json-body".to_string(),
+        ));
+    }
+    let mut body = optional_json_object(fields.json_body.as_deref())?;
+    if fields.enable {
+        body["enabled"] = json!(true);
+    }
+    if fields.disable {
+        body["enabled"] = json!(false);
+    }
+    if let Some(schedule) = schedule {
+        body["schedule"] = schedule;
+    }
+    if let Some(timeout_secs) = fields.timeout_secs {
+        body["timeoutSecs"] = json!(timeout_secs);
+    }
+    if let Some(notify_allowed) = fields.notify_allowed {
+        body["notifyAllowed"] = json!(notify_allowed);
+    }
+    if let Some(notify_on_failure) = fields.notify_on_failure {
+        body["notifyOnFailure"] = json!(notify_on_failure);
+    }
+    if let Some(max_retries) = fields.max_retries {
+        body["maxRetries"] = json!(max_retries);
+    }
+    if let Some(retry_delay_minutes) = fields.retry_delay_minutes {
+        body["retryDelayMinutes"] = json!(retry_delay_minutes);
+    }
+    if let Some(name) = &fields.name {
+        body["name"] = json!(require_non_empty(name, "name")?);
+    }
+    if let Some(description) = &fields.description {
+        body["description"] = json!(description);
+    }
+    if fields.clear_domains {
+        body["domains"] = json!([]);
+    } else if !fields.domains.is_empty() {
+        body["domains"] = task_domains_value(&fields.domains)?;
+    }
+    for spec in &fields.values {
+        let (key, value) = parse_task_value_spec(spec)?;
+        task_object_slot(task_body_object(&mut body), "values").insert(key, value);
+    }
+    for spec in &fields.secret_envs {
+        let (key, value) = parse_task_secret_env_spec(spec)?;
+        task_object_slot(task_body_object(&mut body), "secrets").insert(key, json!(value));
+    }
+    if let Some(key) = &fields.secret_stdin {
+        let key = require_non_empty(key, "secret key")?.to_string();
+        let value = read_secret_stdin()?;
+        task_object_slot(task_body_object(&mut body), "secrets").insert(key, json!(value));
+    }
+    if !fields.clear_secrets.is_empty() {
+        let cleared = fields
+            .clear_secrets
+            .iter()
+            .map(|key| require_non_empty(key, "secret key").map(str::to_string))
+            .collect::<Result<Vec<_>, _>>()?;
+        body["clearSecrets"] = json!(cleared);
+    }
+    Ok(body)
+}
+
+fn task_action_body(action_id: &str, json_body: Option<&str>) -> Result<Value, Failure> {
+    let action_id = require_non_empty(action_id, "action id")?;
+    let mut body = Map::new();
+    body.insert("actionId".to_string(), json!(action_id));
+    if let Some(source) = json_body {
+        let draft = optional_json_object(Some(source))?;
+        body.insert("draftValues".to_string(), draft);
+    }
+    Ok(Value::Object(body))
+}
+
+fn task_cron_preview_body(
+    expr: &str,
+    count: usize,
+    timezone: Option<&str>,
+) -> Result<Value, Failure> {
+    let expr = require_non_empty(expr, "cron expression")?;
+    let mut body = Map::new();
+    body.insert("expr".to_string(), json!(expr));
+    body.insert("count".to_string(), json!(count));
+    if let Some(timezone) = timezone {
+        let timezone = require_non_empty(timezone, "timezone")?;
+        body.insert("timezone".to_string(), json!(timezone));
+    }
+    Ok(Value::Object(body))
+}
+
+fn task_script_source_body(source: &str) -> Result<Value, Failure> {
+    require_non_empty(source, "source")?;
+    let content = read_source(source)?;
+    if content.trim().is_empty() {
+        return Err(Failure::Usage(
+            "Task script source cannot be empty".to_string(),
+        ));
+    }
+    Ok(json!({ "rawScript": content }))
+}
+
+fn task_script_patch_body(
+    enable: bool,
+    disable: bool,
+    notify_allowed: Option<bool>,
+) -> Result<Value, Failure> {
+    if enable && disable {
+        return Err(Failure::Usage(
+            "--enable and --disable cannot be combined".to_string(),
+        ));
+    }
+    let mut body = Map::new();
+    if enable {
+        body.insert("enabled".to_string(), json!(true));
+    }
+    if disable {
+        body.insert("enabled".to_string(), json!(false));
+    }
+    if let Some(notify_allowed) = notify_allowed {
+        body.insert("notifyAllowed".to_string(), json!(notify_allowed));
+    }
+    if body.is_empty() {
+        return Err(Failure::Usage(
+            "Provide at least one of --enable, --disable or --notify-allowed".to_string(),
+        ));
+    }
+    Ok(Value::Object(body))
+}
+
+fn task_script_preview_body(
+    script_id: Option<&str>,
+    file: Option<&str>,
+    json_body: Option<&str>,
+    action: Option<&str>,
+    values_json: Option<&str>,
+    source_task_id: Option<&str>,
+) -> Result<Value, Failure> {
+    let source_count = usize::from(script_id.is_some())
+        + usize::from(file.is_some())
+        + usize::from(json_body.is_some());
+    if source_count != 1 {
+        return Err(Failure::Usage(
+            "Provide exactly one of --script-id, --file or --json-body".to_string(),
+        ));
+    }
+    if values_json == Some("-") && (file == Some("-") || json_body == Some("-")) {
+        return Err(Failure::Usage(
+            "--values-json - cannot be combined with --file - or --json-body - (both read stdin)"
+                .to_string(),
+        ));
+    }
+    let mut body = if let Some(source) = json_body {
+        optional_json_object(Some(source))?
+    } else if let Some(file) = file {
+        require_non_empty(file, "--file")?;
+        let content = read_source(file)?;
+        if content.trim().is_empty() {
+            return Err(Failure::Usage(format!(
+                "Task script source '{file}' cannot be empty"
+            )));
+        }
+        json!({ "rawScript": content })
+    } else {
+        let script_id = require_non_empty(script_id.unwrap_or_default(), "task script id")?;
+        json!({ "scriptId": script_id })
+    };
+    if let Some(action) = action {
+        let action = require_non_empty(action, "action id")?;
+        body["actionId"] = json!(action);
+    }
+    if let Some(source) = values_json {
+        let values = read_json_object(source, "--values-json")?;
+        body["values"] = values;
+    }
+    if let Some(source_task_id) = source_task_id {
+        let source_task_id = require_non_empty(source_task_id, "source task id")?;
+        body["sourceTaskId"] = json!(source_task_id);
+    }
+    Ok(body)
+}
+
+fn task_notify_set_body(
+    desktop_enabled: Option<bool>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    if desktop_enabled.is_none() && json_body.is_none() {
+        return Err(Failure::Usage(
+            "Provide at least one of --desktop-enabled or --json-body".to_string(),
+        ));
+    }
+    let mut body = optional_json_object(json_body)?;
+    if let Some(enabled) = desktop_enabled {
+        task_object_slot(task_body_object(&mut body), "desktop")
+            .insert("enabled".to_string(), json!(enabled));
+    }
+    Ok(body)
+}
+
+fn task_notify_test_body(
+    channel: &str,
+    channel_id: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<Value, Failure> {
+    let channel = require_non_empty(channel, "channel")?;
+    let mut body = Map::new();
+    body.insert("channel".to_string(), json!(channel));
+    if let Some(channel_id) = channel_id {
+        body.insert(
+            "channelId".to_string(),
+            json!(require_non_empty(channel_id, "channel id")?),
+        );
+    }
+    if let Some(source) = json_body {
+        let draft_patch = optional_json_object(Some(source))?;
+        body.insert("draftPatch".to_string(), draft_patch);
+    }
+    Ok(Value::Object(body))
 }
 
 /// Builds `{ "mode": "...", "proxyId"?: "..." }` for the provider/account
@@ -3796,20 +4684,21 @@ fn ensure_channel_create_fields(body: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+fn read_json_object(source: &str, flag: &str) -> Result<Value, Failure> {
+    let text = read_source(source)?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|error| Failure::Usage(format!("{flag} is not valid JSON: {error}")))?;
+    if !parsed.is_object() {
+        return Err(Failure::Usage(format!(
+            "{flag} must contain a JSON object"
+        )));
+    }
+    Ok(parsed)
+}
+
 fn optional_json_object(source: Option<&str>) -> Result<Value, Failure> {
     match source {
-        Some(source) => {
-            let text = read_source(source)?;
-            let parsed: Value = serde_json::from_str(&text).map_err(|error| {
-                Failure::Usage(format!("--json-body is not valid JSON: {error}"))
-            })?;
-            if !parsed.is_object() {
-                return Err(Failure::Usage(
-                    "--json-body must contain a JSON object".to_string(),
-                ));
-            }
-            Ok(parsed)
-        }
+        Some(source) => read_json_object(source, "--json-body"),
         None => Ok(Value::Object(Map::new())),
     }
 }
@@ -4391,6 +5280,19 @@ fn print_human(value: &Value) {
         return;
     }
     if let Some(object) = value.as_object() {
+        // Script export prints the .task.js content verbatim so it can be
+        // redirected straight to a file.
+        if let Some(content) = task_export_content(object) {
+            print!("{content}");
+            return;
+        }
+        // Scheduled tasks, task scripts and notification settings.
+        if let Some(lines) = format_plugin_tasks_human(object) {
+            for line in lines {
+                println!("{line}");
+            }
+            return;
+        }
         // Reader probes come first: a probe result also carries `ok`, and the
         // generic "ok" arm below would hide its stage and error details.
         if object.contains_key("stage") && object.contains_key("discoveredCount") {
@@ -5655,11 +6557,542 @@ fn summarize_plugin_account_summary(object: &Map<String, Value>) -> String {
     line
 }
 
+/// True for one `TaskScriptRecord` returned by `plugin tasks scripts ...`.
+fn is_task_script_record(object: &Map<String, Value>) -> bool {
+    object.contains_key("defaultSchedule") && object.contains_key("defaultTimeoutSecs")
+}
+
+/// True for one `ScheduledTaskView` returned by `plugin tasks ...`.
+fn is_task_view(object: &Map<String, Value>) -> bool {
+    object.contains_key("schedule")
+        && object.contains_key("timeoutSecs")
+        && object.contains_key("savedSecrets")
+}
+
+/// `cron <expr> (<timezone>)` or `every <N> min`.
+fn task_schedule_text(schedule: Option<&Value>) -> String {
+    let Some(schedule) = schedule.and_then(Value::as_object) else {
+        return "-".to_string();
+    };
+    match schedule.get("kind").and_then(Value::as_str) {
+        Some("cron") => {
+            let expr = schedule
+                .get("expr")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match schedule
+                .get("timezone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|timezone| !timezone.is_empty())
+            {
+                Some(timezone) => format!("cron {expr} ({timezone})"),
+                None => format!("cron {expr}"),
+            }
+        }
+        Some("interval") => format!(
+            "every {} min",
+            schedule
+                .get("minutes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ),
+        Some(kind) => kind.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn task_string_list_text(value: Option<&Value>) -> String {
+    let items: Vec<&str> = value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        "-".to_string()
+    } else {
+        items.join(",")
+    }
+}
+
+fn task_object_keys(value: Option<&Value>, only_true: bool) -> Vec<String> {
+    value
+        .and_then(Value::as_object)
+        .map(|object| {
+            object
+                .iter()
+                .filter(|(_, value)| !only_true || value.as_bool() != Some(false))
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn task_keys_text(keys: &[String]) -> String {
+    if keys.is_empty() {
+        "-".to_string()
+    } else {
+        keys.join(",")
+    }
+}
+
+fn non_blank_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        Some(Value::String(_)) | Some(Value::Null) | None => "-".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// `<id>  <name>  v<version>  [enabled|disabled]  schedule=...  timeout=Ns  domains=...  notify=allowed|blocked`
+fn summarize_task_script(object: &Map<String, Value>) -> String {
+    let id = text(object.get("id"));
+    let mut line = id.clone();
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !name.is_empty() && name != id {
+        line.push_str(&format!("  {name}"));
+    }
+    line.push_str(&format!("  v{}", text(object.get("version"))));
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    line.push_str(&format!(
+        "  schedule={}",
+        task_schedule_text(object.get("defaultSchedule"))
+    ));
+    if let Some(timeout_secs) = object.get("defaultTimeoutSecs").and_then(Value::as_u64) {
+        line.push_str(&format!("  timeout={timeout_secs}s"));
+    }
+    line.push_str(&format!(
+        "  domains={}",
+        task_string_list_text(object.get("domains"))
+    ));
+    line.push_str(match object.get("notifyAllowed").and_then(Value::as_bool) {
+        Some(false) => "  notify=blocked",
+        _ => "  notify=allowed",
+    });
+    line
+}
+
+fn format_task_script_detail(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![format!("script:         {}", summarize_task_script(object))];
+    let description = object
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !description.is_empty() {
+        lines.push(format!("description:    {description}"));
+    }
+    let field_keys = |key: &str, item_key: &str| -> String {
+        object
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get(item_key).and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|items| !items.is_empty())
+            .unwrap_or_else(|| "-".to_string())
+    };
+    lines.push(format!("fields:         {}", field_keys("fields", "key")));
+    lines.push(format!("actions:        {}", field_keys("actions", "id")));
+    lines.push(format!(
+        "status fields:  {}",
+        field_keys("statusFields", "key")
+    ));
+    lines.push(format!(
+        "declares notify: {}",
+        bool_text(object.get("declaresNotify"))
+    ));
+    if let Some(body) = object.get("scriptBody").and_then(Value::as_str) {
+        lines.push(format!("script body:    {} bytes", body.len()));
+    }
+    lines
+}
+
+/// `<id>  <name>  [enabled|disabled]  schedule=...  timeout=Ns  domains=...  notify=...`
+fn summarize_task_view(object: &Map<String, Value>) -> String {
+    let id = text(object.get("id"));
+    let mut line = id.clone();
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !name.is_empty() && name != id {
+        line.push_str(&format!("  {name}"));
+    }
+    line.push_str(match object.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    line.push_str(&format!(
+        "  schedule={}",
+        task_schedule_text(object.get("schedule"))
+    ));
+    if let Some(timeout_secs) = object.get("timeoutSecs").and_then(Value::as_u64) {
+        line.push_str(&format!("  timeout={timeout_secs}s"));
+    }
+    line.push_str(&format!(
+        "  domains={}",
+        task_string_list_text(object.get("domains"))
+    ));
+    line.push_str(match object.get("notifyAllowed").and_then(Value::as_bool) {
+        Some(false) => "  notify=blocked",
+        _ => "  notify=allowed",
+    });
+    if let Some(script_id) = object
+        .get("scriptId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|script_id| !script_id.is_empty())
+    {
+        line.push_str(&format!("  script={script_id}"));
+    }
+    if let Some(runner) = object
+        .get("runner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|runner| !runner.is_empty())
+    {
+        line.push_str(&format!("  runner={runner}"));
+    }
+    if let Some(status) = object
+        .get("lastStatus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|status| !status.is_empty())
+    {
+        line.push_str(&format!("  last={status}"));
+    }
+    let secrets = task_object_keys(object.get("savedSecrets"), true);
+    if !secrets.is_empty() {
+        line.push_str(&format!("  secrets={}", secrets.join(",")));
+    }
+    line
+}
+
+fn format_task_view_detail(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![format!("task:           {}", summarize_task_view(object))];
+    let description = object
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !description.is_empty() {
+        lines.push(format!("description:    {description}"));
+    }
+    let values = task_object_keys(object.get("values"), false);
+    if !values.is_empty() {
+        lines.push(format!("values:         {}", values.join(",")));
+    }
+    let secrets = task_object_keys(object.get("savedSecrets"), true);
+    if !secrets.is_empty() {
+        lines.push(format!("secrets:        {}", secrets.join(",")));
+    }
+    if object
+        .get("notifyOnFailure")
+        .and_then(Value::as_bool)
+        .is_some()
+    {
+        lines.push(format!(
+            "failure alert:  {}",
+            bool_text(object.get("notifyOnFailure"))
+        ));
+    }
+    if let Some(max_retries) = object.get("maxRetries").and_then(Value::as_u64) {
+        lines.push(format!("max retries:    {max_retries}"));
+    }
+    if let Some(retry_delay_minutes) = object.get("retryDelayMinutes").and_then(Value::as_u64) {
+        lines.push(format!("retry delay:    {retry_delay_minutes} min"));
+    }
+    if let Some(consecutive_failures) = object.get("consecutiveFailures").and_then(Value::as_u64) {
+        lines.push(format!("consecutive:    {consecutive_failures}"));
+    }
+    for (label, key) in [("last message:", "lastMessage"), ("last error:", "lastError")] {
+        if let Some(value) = object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(format!("{label:<14}  {value}"));
+        }
+    }
+    lines
+}
+
+fn format_task_outcome_result(object: &Map<String, Value>) -> Vec<String> {
+    let Some(outcome) = object.get("outcome").and_then(Value::as_object) else {
+        return vec!["outcome:        -".to_string()];
+    };
+    let duration_ms = outcome
+        .get("durationMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut lines = vec![
+        format!("status:         {}", text(outcome.get("status"))),
+        format!("success:        {}", bool_text(outcome.get("success"))),
+        format!("duration:       {duration_ms}ms"),
+        format!("message:        {}", non_blank_text(outcome.get("message"))),
+        format!("error:          {}", non_blank_text(outcome.get("error"))),
+        format!("output:         {}", non_blank_text(outcome.get("output"))),
+    ];
+    if let Some(task) = object.get("task").and_then(Value::as_object) {
+        lines.push(format!("task:           {}", summarize_task_view(task)));
+    }
+    if let Some(storage) = object.get("storage").and_then(Value::as_object) {
+        let keys: Vec<String> = storage.keys().cloned().collect();
+        lines.push(format!("storage keys:   {}", task_keys_text(&keys)));
+    }
+    lines
+}
+
+fn format_task_script_parse_result(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = match object.get("script").and_then(Value::as_object) {
+        Some(script) => format_task_script_detail(script),
+        None => vec!["script:         -".to_string()],
+    };
+    let raw_bytes = object
+        .get("rawScript")
+        .and_then(Value::as_str)
+        .map(str::len)
+        .unwrap_or(0);
+    lines.push(format!("raw script:     {raw_bytes} bytes"));
+    lines
+}
+
+fn format_task_cron_preview(object: &Map<String, Value>) -> Vec<String> {
+    let mut lines = vec![format!(
+        "valid:          {}",
+        bool_text(object.get("valid"))
+    )];
+    if let Some(error) = object
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+    {
+        lines.push(format!("error:          {error}"));
+    }
+    let next_runs = object
+        .get("nextRuns")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if next_runs.is_empty() {
+        lines.push("next runs:      (none)".to_string());
+    } else {
+        lines.push("next runs:".to_string());
+        for next_run in next_runs {
+            lines.push(format!("  {next_run}"));
+        }
+    }
+    lines
+}
+
+fn summarize_task_notify_channel(channel: &Map<String, Value>) -> String {
+    let id = text(channel.get("id"));
+    let kind = text(channel.get("kind"));
+    let mut line = format!("  {id}  {kind}");
+    let name = channel
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !name.is_empty() && name != id {
+        line.push_str(&format!("  {name}"));
+    }
+    line.push_str(match channel.get("enabled").and_then(Value::as_bool) {
+        Some(false) => "  [disabled]",
+        _ => "  [enabled]",
+    });
+    for (label, key) in [
+        ("hasSecret", "hasSecret"),
+        ("hasHeaders", "hasHeaders"),
+        ("hasBotToken", "hasBotToken"),
+        ("hasDeviceKey", "hasDeviceKey"),
+    ] {
+        if let Some(value) = channel.get(key).and_then(Value::as_bool) {
+            line.push_str(&format!("  {label}={}", if value { "yes" } else { "no" }));
+        }
+    }
+    let header_names: Vec<&str> = channel
+        .get("headerNames")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !header_names.is_empty() {
+        line.push_str(&format!("  headerNames={}", header_names.join(",")));
+    }
+    let non_empty = |key: &str| {
+        channel
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    if matches!(kind.as_str(), "wecom" | "dingtalk") {
+        if let Some(format) = non_empty("messageFormat") {
+            line.push_str(&format!("  format={format}"));
+            if format == "text" {
+                if let Some(strip_markdown) = channel.get("stripMarkdown").and_then(Value::as_bool) {
+                    line.push_str(&format!(
+                        "  stripMarkdown={}",
+                        if strip_markdown { "yes" } else { "no" }
+                    ));
+                }
+            }
+        }
+    }
+    match kind.as_str() {
+        "telegram" => {
+            if let Some(chat_id) = non_empty("chatId") {
+                line.push_str(&format!("  chatId={chat_id}"));
+            }
+        }
+        "bark" => {
+            for (label, key) in [
+                ("serverUrl", "serverUrl"),
+                ("group", "group"),
+                ("sound", "sound"),
+            ] {
+                if let Some(value) = non_empty(key) {
+                    line.push_str(&format!("  {label}={value}"));
+                }
+            }
+        }
+        _ => {
+            if let Some(url) = non_empty("url") {
+                line.push_str(&format!("  url={url}"));
+            }
+        }
+    }
+    line
+}
+
+fn format_task_notify_settings(object: &Map<String, Value>) -> Vec<String> {
+    let desktop_enabled = object
+        .get("desktop")
+        .and_then(|desktop| desktop.get("enabled"))
+        .and_then(Value::as_bool);
+    let mut lines = vec![format!(
+        "desktop:        {}",
+        match desktop_enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "-",
+        }
+    )];
+    let channels = object
+        .get("channels")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    lines.push(format!("channels:       {}", channels.len()));
+    if channels.is_empty() {
+        lines.push("  (none)".to_string());
+    }
+    for channel in channels {
+        match channel.as_object() {
+            Some(channel) => lines.push(summarize_task_notify_channel(channel)),
+            None => lines.push(format!("  {channel}")),
+        }
+    }
+    lines
+}
+
+fn format_task_notify_test(object: &Map<String, Value>) -> Vec<String> {
+    vec![
+        format!("channel:        {}", text(object.get("channel"))),
+        format!("ok:             {}", bool_text(object.get("ok"))),
+        format!("message:        {}", non_blank_text(object.get("message"))),
+    ]
+}
+
+/// The exported `.task.js` content when the response is `{ filename, content }`.
+fn task_export_content(object: &Map<String, Value>) -> Option<&str> {
+    if object.get("filename").and_then(Value::as_str).is_some() {
+        object.get("content").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+/// Human output for the plugin task, task-script and notification routes.
+/// Returns `None` for other shapes so `print_human` keeps its fallbacks.
+fn format_plugin_tasks_human(object: &Map<String, Value>) -> Option<Vec<String>> {
+    if object.get("script").is_some_and(Value::is_object) && object.contains_key("rawScript") {
+        return Some(format_task_script_parse_result(object));
+    }
+    if object.get("outcome").is_some_and(Value::is_object) {
+        return Some(format_task_outcome_result(object));
+    }
+    if object.contains_key("valid") && object.contains_key("nextRuns") {
+        return Some(format_task_cron_preview(object));
+    }
+    if object.get("desktop").is_some_and(Value::is_object)
+        && object.get("channels").is_some_and(Value::is_array)
+    {
+        return Some(format_task_notify_settings(object));
+    }
+    if object.len() == 3
+        && object.contains_key("channel")
+        && object.contains_key("ok")
+        && object.contains_key("message")
+    {
+        return Some(format_task_notify_test(object));
+    }
+    if object.contains_key("exportedPath") && object.contains_key("bytes") {
+        return Some(vec![format!(
+            "exported:       {} ({} bytes)",
+            text(object.get("exportedPath")),
+            object.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+        )]);
+    }
+    if is_task_script_record(object) {
+        return Some(format_task_script_detail(object));
+    }
+    if is_task_view(object) {
+        return Some(format_task_view_detail(object));
+    }
+    None
+}
+
 fn summarize_item(item: &Value) -> String {
     let object = match item.as_object() {
         Some(object) => object,
         None => return item.to_string(),
     };
+    if is_task_script_record(object) {
+        return summarize_task_script(object);
+    }
+    if is_task_view(object) {
+        return summarize_task_view(object);
+    }
     // MCP server list rows, MCP runtime tools and MCP sync result items.
     if object.contains_key("server_type")
         && object.contains_key("server_config")
@@ -9342,14 +10775,14 @@ mod tests {
                 &["channel-a".to_string(), "channel-b".to_string()],
                 None,
                 &[],
-                &["192.168.31.0/24".to_string()],
+                &["192.0.2.0/24".to_string()],
                 true,
             ),
             json!({
                 "name": "Primary",
                 "remark": "note",
                 "allowedChannelIds": ["channel-a", "channel-b"],
-                "allowedIps": ["192.168.31.0/24"],
+                "allowedIps": ["192.0.2.0/24"],
                 "enabled": false,
             })
         );
@@ -9648,11 +11081,11 @@ mod tests {
         assert_eq!(
             api_key_network_body(
                 None,
-                &["192.168.31.0/24".to_string(), "fd00::/8".to_string()],
+                &["192.0.2.0/24".to_string(), "fd00::/8".to_string()],
                 false
             )
             .unwrap(),
-            json!({"allowedIps": ["192.168.31.0/24", "fd00::/8"]})
+            json!({"allowedIps": ["192.0.2.0/24", "fd00::/8"]})
         );
         assert_eq!(
             api_key_network_body(None, &[], true).unwrap(),
@@ -9700,7 +11133,7 @@ mod tests {
                     "keyPreview": "sk-atb-••••••••abcd",
                     "enabled": false,
                     "allowedChannelIds": ["channel-a", "channel-b"],
-                    "allowedIps": ["192.168.31.0/24"],
+                    "allowedIps": ["192.0.2.0/24"],
                     "usage": {
                         "requestCount": 3,
                         "totalTokens": 135,
@@ -9731,7 +11164,7 @@ mod tests {
         assert_eq!(
             lines[5],
             "Primary  key-1  sk-atb-••••••••abcd  [disabled]  \
-             channels=channel-a, channel-b  tools=none  ips=192.168.31.0/24  \
+             channels=channel-a, channel-b  tools=none  ips=192.0.2.0/24  \
              requests=3 tokens=135 cost=$0.001200"
         );
         assert_eq!(
@@ -9748,7 +11181,7 @@ mod tests {
             "gatewayRunning": false,
             "gatewayListenHost": "0.0.0.0",
             "gatewayListenPort": 37123,
-            "lanAddresses": ["192.168.31.3"],
+            "lanAddresses": ["192.0.2.10"],
         });
         assert_eq!(
             format_api_key_list(empty.as_object().unwrap()),
@@ -9757,7 +11190,7 @@ mod tests {
                 "allow remote:   yes".to_string(),
                 "gateway:        stopped  0.0.0.0:37123".to_string(),
                 "allowed ips:    10.0.0.0/8".to_string(),
-                "lan addresses:  http://192.168.31.3:37123".to_string(),
+                "lan addresses:  http://192.0.2.10:37123".to_string(),
                 "(none)".to_string(),
             ]
         );
@@ -9769,7 +11202,7 @@ mod tests {
             "keyPreview": "sk-atb-••••••••abcd",
             "enabled": true,
             "allowedChannelIds": [],
-            "allowedIps": ["192.168.31.0/24", "fd00::/8"],
+            "allowedIps": ["192.0.2.0/24", "fd00::/8"],
             "createdAt": "2026-12-13T00:00:00+08:00",
             "updatedAt": "2026-12-13T00:00:00+08:00",
             "usage": {
@@ -9790,7 +11223,7 @@ mod tests {
         assert!(lines.contains(&"channels:       all".to_string()));
         assert!(lines.contains(&"tools:          all".to_string()));
         assert!(lines.contains(
-            &"allowed ips:    192.168.31.0/24, fd00::/8".to_string()
+            &"allowed ips:    192.0.2.0/24, fd00::/8".to_string()
         ));
         assert!(lines.contains(&"remark:         note".to_string()));
         assert!(lines
@@ -12167,5 +13600,1740 @@ mod tests {
             summarize_item(&summary),
             "alice  Alice A  provider=demo  auth=oauth  [disabled]  sort=3"
         );
+    }
+
+    fn task_temp_file(label: &str, content: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "aitoolbox-task-{label}-{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn task_value_and_secret_specs_parse_json_types_and_environment() {
+        assert_eq!(
+            parse_task_value_spec("count=3").unwrap(),
+            ("count".to_string(), json!(3))
+        );
+        assert_eq!(
+            parse_task_value_spec("ratio=1.5").unwrap(),
+            ("ratio".to_string(), json!(1.5))
+        );
+        assert_eq!(
+            parse_task_value_spec("enabled=true").unwrap(),
+            ("enabled".to_string(), json!(true))
+        );
+        assert_eq!(
+            parse_task_value_spec("tags=[\"a\",\"b\"]").unwrap(),
+            ("tags".to_string(), json!(["a", "b"]))
+        );
+        assert_eq!(
+            parse_task_value_spec("config={\"a\":1}").unwrap(),
+            ("config".to_string(), json!({ "a": 1 }))
+        );
+        assert_eq!(
+            parse_task_value_spec("empty=null").unwrap(),
+            ("empty".to_string(), Value::Null)
+        );
+        assert_eq!(
+            parse_task_value_spec("name=hello world").unwrap(),
+            ("name".to_string(), json!("hello world"))
+        );
+        assert_eq!(
+            parse_task_value_spec("blank=").unwrap(),
+            ("blank".to_string(), json!(""))
+        );
+        assert_eq!(
+            parse_task_value_spec("key=a=b").unwrap(),
+            ("key".to_string(), json!("a=b"))
+        );
+        for bad in ["noequals", "=value", "  =value"] {
+            let error = parse_task_value_spec(bad).unwrap_err();
+            assert!(matches!(error, Failure::Usage(_)), "{bad}");
+            assert_eq!(error.exit_code(), 2);
+        }
+
+        let env_name = "AITOOLBOX_TEST_TASK_SECRET_ENV";
+        std::env::set_var(env_name, "s3cr3t");
+        assert_eq!(
+            parse_task_secret_env_spec(&format!("TOKEN={env_name}")).unwrap(),
+            ("TOKEN".to_string(), "s3cr3t".to_string())
+        );
+        std::env::remove_var(env_name);
+
+        for bad in [
+            "TOKEN".to_string(),
+            "=AITOOLBOX_TEST_TASK_SECRET_ENV".to_string(),
+            "TOKEN=".to_string(),
+            "TOKEN=AITOOLBOX_MISSING_TASK_SECRET_ENV_XYZ".to_string(),
+        ] {
+            let error = parse_task_secret_env_spec(&bad).unwrap_err();
+            assert!(matches!(error, Failure::Usage(_)), "{bad}");
+            assert_eq!(error.exit_code(), 2);
+        }
+
+        let empty_env = "AITOOLBOX_TEST_TASK_SECRET_EMPTY";
+        std::env::set_var(empty_env, "   ");
+        let error = parse_task_secret_env_spec(&format!("TOKEN={empty_env}")).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        std::env::remove_var(empty_env);
+
+        assert_eq!(normalize_secret_stdin("secret\r\n"), "secret");
+        assert_eq!(normalize_secret_stdin("secret\n"), "secret");
+        assert_eq!(normalize_secret_stdin("secret"), "secret");
+    }
+
+    #[test]
+    fn task_create_body_builds_and_merges_flags() {
+        let env_name = "AITOOLBOX_TEST_TASK_CREATE_SECRET";
+        std::env::set_var(env_name, "create-secret");
+        let fields = TaskCreateFields {
+            script_id: Some("demo-script".to_string()),
+            name: Some("Demo task".to_string()),
+            description: Some("Runs the demo".to_string()),
+            cron: Some("*/5 * * * *".to_string()),
+            timezone: Some("Asia/Shanghai".to_string()),
+            interval: None,
+            timeout_secs: Some(45),
+            disabled: true,
+            notify_allowed: Some(false),
+            notify_on_failure: Some(true),
+            max_retries: Some(3),
+            retry_delay_minutes: Some(15),
+            domains: vec!["example.com".to_string(), "api.example.com".to_string()],
+            values: vec![
+                "count=3".to_string(),
+                "enabled=true".to_string(),
+                "name=hello".to_string(),
+                "tags=[\"a\"]".to_string(),
+                "empty=null".to_string(),
+                "config={\"k\":1}".to_string(),
+            ],
+            secret_envs: vec![format!("TOKEN={env_name}")],
+            secret_stdin: None,
+            json_body: None,
+        };
+        let body = task_create_body(&fields).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "scriptId": "demo-script",
+                "name": "Demo task",
+                "description": "Runs the demo",
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *", "timezone": "Asia/Shanghai" },
+                "timeoutSecs": 45,
+                "enabled": false,
+                "notifyAllowed": false,
+                "notifyOnFailure": true,
+                "maxRetries": 3,
+                "retryDelayMinutes": 15,
+                "domains": ["example.com", "api.example.com"],
+                "values": {
+                    "count": 3,
+                    "enabled": true,
+                    "name": "hello",
+                    "tags": ["a"],
+                    "empty": null,
+                    "config": { "k": 1 }
+                },
+                "secrets": { "TOKEN": "create-secret" }
+            })
+        );
+
+        let interval_body = task_create_body(&TaskCreateFields {
+            script_id: Some("demo".to_string()),
+            name: Some("Demo".to_string()),
+            interval: Some(15),
+            ..TaskCreateFields::default()
+        })
+        .unwrap();
+        assert_eq!(
+            interval_body,
+            json!({
+                "scriptId": "demo",
+                "name": "Demo",
+                "schedule": { "kind": "interval", "minutes": 15 }
+            })
+        );
+
+        let json_path = task_temp_file(
+            "create-merge",
+            &json!({
+                "scriptId": "old-script",
+                "name": "Old name",
+                "description": "Keep me",
+                "schedule": { "kind": "interval", "minutes": 1 },
+                "timeoutSecs": 10,
+                "enabled": true,
+                "notifyAllowed": true,
+                "notifyOnFailure": true,
+                "maxRetries": 1,
+                "retryDelayMinutes": 5,
+                "domains": ["old.example.com"],
+                "values": { "keep": 1, "count": 0 },
+                "secrets": { "OLD": "keep-secret" }
+            })
+            .to_string(),
+        );
+        let merged = task_create_body(&TaskCreateFields {
+            script_id: Some("new-script".to_string()),
+            name: Some("New name".to_string()),
+            cron: Some("0 9 * * *".to_string()),
+            timezone: Some("UTC".to_string()),
+            timeout_secs: Some(60),
+            disabled: true,
+            notify_allowed: Some(false),
+            notify_on_failure: Some(false),
+            max_retries: Some(4),
+            retry_delay_minutes: Some(45),
+            domains: vec!["new.example.com".to_string()],
+            values: vec!["count=7".to_string(), "remove=null".to_string()],
+            secret_envs: vec![format!("NEW={env_name}")],
+            json_body: Some(json_path.to_string_lossy().to_string()),
+            ..TaskCreateFields::default()
+        })
+        .unwrap();
+        assert_eq!(merged["scriptId"], "new-script");
+        assert_eq!(merged["name"], "New name");
+        assert_eq!(merged["description"], "Keep me");
+        assert_eq!(
+            merged["schedule"],
+            json!({ "kind": "cron", "expr": "0 9 * * *", "timezone": "UTC" })
+        );
+        assert_eq!(merged["timeoutSecs"], 60);
+        assert_eq!(merged["enabled"], false);
+        assert_eq!(merged["notifyAllowed"], false);
+        assert_eq!(merged["notifyOnFailure"], false);
+        assert_eq!(merged["maxRetries"], 4);
+        assert_eq!(merged["retryDelayMinutes"], 45);
+        assert_eq!(merged["domains"], json!(["new.example.com"]));
+        assert_eq!(
+            merged["values"],
+            json!({ "keep": 1, "count": 7, "remove": null })
+        );
+        assert_eq!(
+            merged["secrets"],
+            json!({ "OLD": "keep-secret", "NEW": "create-secret" })
+        );
+        std::fs::remove_file(&json_path).ok();
+        std::env::remove_var(env_name);
+
+        // JSON body alone can supply scriptId/name.
+        let json_only_path = task_temp_file(
+            "create-json-only",
+            r#"{"scriptId":"from-json","name":"From JSON"}"#,
+        );
+        let json_only = task_create_body(&TaskCreateFields {
+            json_body: Some(json_only_path.to_string_lossy().to_string()),
+            ..TaskCreateFields::default()
+        })
+        .unwrap();
+        assert_eq!(
+            json_only,
+            json!({ "scriptId": "from-json", "name": "From JSON" })
+        );
+        std::fs::remove_file(&json_only_path).ok();
+    }
+
+    #[test]
+    fn task_update_body_builds_partial_patch_and_clear_flags() {
+        let env_name = "AITOOLBOX_TEST_TASK_UPDATE_SECRET";
+        std::env::set_var(env_name, "update-secret");
+        let fields = TaskUpdateFields {
+            enable: true,
+            disable: false,
+            cron: Some("0 9 * * *".to_string()),
+            timezone: Some("Asia/Shanghai".to_string()),
+            interval: None,
+            timeout_secs: Some(45),
+            notify_allowed: Some(true),
+            notify_on_failure: Some(false),
+            max_retries: Some(2),
+            retry_delay_minutes: Some(20),
+            name: Some("Renamed".to_string()),
+            description: Some("Updated".to_string()),
+            domains: vec!["a.example.com".to_string()],
+            clear_domains: false,
+            values: vec![
+                "count=5".to_string(),
+                "remove=null".to_string(),
+                "flag=false".to_string(),
+            ],
+            secret_envs: vec![format!("TOKEN={env_name}")],
+            secret_stdin: None,
+            clear_secrets: vec!["OLD_TOKEN".to_string()],
+            json_body: None,
+        };
+        let body = task_update_body(&fields).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "enabled": true,
+                "schedule": { "kind": "cron", "expr": "0 9 * * *", "timezone": "Asia/Shanghai" },
+                "timeoutSecs": 45,
+                "notifyAllowed": true,
+                "notifyOnFailure": false,
+                "maxRetries": 2,
+                "retryDelayMinutes": 20,
+                "name": "Renamed",
+                "description": "Updated",
+                "domains": ["a.example.com"],
+                "values": { "count": 5, "remove": null, "flag": false },
+                "secrets": { "TOKEN": "update-secret" },
+                "clearSecrets": ["OLD_TOKEN"]
+            })
+        );
+
+        let cron_without_timezone = task_update_body(&TaskUpdateFields {
+            cron: Some("*/10 * * * *".to_string()),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cron_without_timezone,
+            json!({ "schedule": { "kind": "cron", "expr": "*/10 * * * *" } })
+        );
+
+        let interval = task_update_body(&TaskUpdateFields {
+            interval: Some(10),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(
+            interval,
+            json!({ "schedule": { "kind": "interval", "minutes": 10 } })
+        );
+
+        let clear_domains = task_update_body(&TaskUpdateFields {
+            clear_domains: true,
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(clear_domains, json!({ "domains": [] }));
+
+        // Each failure-alert/retry flag counts as a change on its own.
+        let notify_on_failure_only = task_update_body(&TaskUpdateFields {
+            notify_on_failure: Some(false),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(
+            notify_on_failure_only,
+            json!({ "notifyOnFailure": false })
+        );
+        let max_retries_only = task_update_body(&TaskUpdateFields {
+            max_retries: Some(0),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(max_retries_only, json!({ "maxRetries": 0 }));
+        let retry_delay_only = task_update_body(&TaskUpdateFields {
+            retry_delay_minutes: Some(1),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(retry_delay_only, json!({ "retryDelayMinutes": 1 }));
+
+        let json_path = task_temp_file(
+            "update-merge",
+            &json!({
+                "name": "Base name",
+                "schedule": { "kind": "interval", "minutes": 10 },
+                "notifyOnFailure": true,
+                "maxRetries": 1,
+                "retryDelayMinutes": 5,
+                "domains": ["old.example.com"],
+                "values": { "keep": "yes" },
+                "secrets": { "KEEP": "keep-secret" },
+                "clearSecrets": ["BASE"]
+            })
+            .to_string(),
+        );
+        let merged = task_update_body(&TaskUpdateFields {
+            disable: true,
+            clear_domains: true,
+            notify_on_failure: Some(false),
+            max_retries: Some(5),
+            retry_delay_minutes: Some(60),
+            values: vec!["remove=null".to_string()],
+            clear_secrets: vec!["NEW".to_string()],
+            json_body: Some(json_path.to_string_lossy().to_string()),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(merged["enabled"], false);
+        assert_eq!(merged["name"], "Base name");
+        assert_eq!(merged["notifyOnFailure"], false);
+        assert_eq!(merged["maxRetries"], 5);
+        assert_eq!(merged["retryDelayMinutes"], 60);
+        assert_eq!(merged["domains"], json!([]));
+        assert_eq!(merged["values"], json!({ "keep": "yes", "remove": null }));
+        assert_eq!(merged["secrets"], json!({ "KEEP": "keep-secret" }));
+        assert_eq!(merged["clearSecrets"], json!(["NEW"]));
+        std::fs::remove_file(&json_path).ok();
+        std::env::remove_var(env_name);
+
+        let json_only_path = task_temp_file("update-json-only", r#"{"enabled":false}"#);
+        let json_only = task_update_body(&TaskUpdateFields {
+            json_body: Some(json_only_path.to_string_lossy().to_string()),
+            ..TaskUpdateFields::default()
+        })
+        .unwrap();
+        assert_eq!(json_only, json!({ "enabled": false }));
+        std::fs::remove_file(&json_only_path).ok();
+    }
+
+    #[test]
+    fn task_action_cron_preview_script_and_notify_bodies() {
+        assert_eq!(
+            task_action_body("refresh", None).unwrap(),
+            json!({ "actionId": "refresh" })
+        );
+        let draft_path = task_temp_file("action-draft", r#"{"account":"alice"}"#);
+        assert_eq!(
+            task_action_body("refresh", Some(draft_path.to_str().unwrap())).unwrap(),
+            json!({ "actionId": "refresh", "draftValues": { "account": "alice" } })
+        );
+        std::fs::remove_file(&draft_path).ok();
+        assert_eq!(task_action_body("  ", None).unwrap_err().exit_code(), 2);
+        let bad_json_path = task_temp_file("action-bad", "[]");
+        assert_eq!(
+            task_action_body("refresh", Some(bad_json_path.to_str().unwrap()))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&bad_json_path).ok();
+
+        assert_eq!(
+            task_cron_preview_body("*/5 * * * *", 5, None).unwrap(),
+            json!({ "expr": "*/5 * * * *", "count": 5 })
+        );
+        assert_eq!(
+            task_cron_preview_body("  ", 5, None).unwrap_err().exit_code(),
+            2
+        );
+        assert_eq!(
+            task_cron_preview_body("*/5 * * * *", 5, Some(" Asia/Shanghai ")).unwrap(),
+            json!({ "expr": "*/5 * * * *", "count": 5, "timezone": "Asia/Shanghai" })
+        );
+        assert_eq!(
+            task_cron_preview_body("*/5 * * * *", 5, Some("  "))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        let script_path = task_temp_file("script-import", "/* @ai-toolbox-task-plugin */\nrun();\n");
+        assert_eq!(
+            task_script_source_body(script_path.to_str().unwrap()).unwrap(),
+            json!({ "rawScript": "/* @ai-toolbox-task-plugin */\nrun();\n" })
+        );
+        assert_eq!(task_script_source_body("  ").unwrap_err().exit_code(), 2);
+        let empty_script_path = task_temp_file("script-empty", "  \n");
+        assert_eq!(
+            task_script_source_body(empty_script_path.to_str().unwrap())
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::remove_file(&script_path).ok();
+        std::fs::remove_file(&empty_script_path).ok();
+
+        assert_eq!(
+            task_script_patch_body(true, false, Some(false)).unwrap(),
+            json!({ "enabled": true, "notifyAllowed": false })
+        );
+        assert_eq!(
+            task_script_patch_body(false, true, None).unwrap(),
+            json!({ "enabled": false })
+        );
+        assert_eq!(
+            task_script_patch_body(true, true, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_script_patch_body(false, false, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        assert_eq!(
+            task_script_preview_body(Some("demo"), None, None, None, None, None).unwrap(),
+            json!({ "scriptId": "demo" })
+        );
+        assert_eq!(
+            task_script_preview_body(
+                Some("demo"),
+                None,
+                None,
+                None,
+                None,
+                Some(" task-1 "),
+            )
+            .unwrap(),
+            json!({ "scriptId": "demo", "sourceTaskId": "task-1" })
+        );
+        assert_eq!(
+            task_script_preview_body(Some("demo"), None, None, None, None, Some("  "))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        let preview_script_path = task_temp_file("script-preview", "/* header */\nrun();\n");
+        let values_path = task_temp_file("script-preview-values", r#"{"count":2}"#);
+        assert_eq!(
+            task_script_preview_body(
+                None,
+                Some(preview_script_path.to_str().unwrap()),
+                None,
+                Some("refresh"),
+                Some(values_path.to_str().unwrap()),
+                None,
+            )
+            .unwrap(),
+            json!({
+                "rawScript": "/* header */\nrun();\n",
+                "actionId": "refresh",
+                "values": { "count": 2 }
+            })
+        );
+        let preview_body_path = task_temp_file(
+            "script-preview-body",
+            r#"{"scriptId":"from-json","values":{"a":1}}"#,
+        );
+        assert_eq!(
+            task_script_preview_body(
+                None,
+                None,
+                Some(preview_body_path.to_str().unwrap()),
+                Some("go"),
+                None,
+                Some("task-2"),
+            )
+            .unwrap(),
+            json!({
+                "scriptId": "from-json",
+                "values": { "a": 1 },
+                "actionId": "go",
+                "sourceTaskId": "task-2"
+            })
+        );
+        std::fs::remove_file(&preview_script_path).ok();
+        std::fs::remove_file(&values_path).ok();
+        std::fs::remove_file(&preview_body_path).ok();
+
+        assert_eq!(
+            task_script_preview_body(None, None, None, None, None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_script_preview_body(Some("demo"), Some("file.js"), None, None, None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_script_preview_body(None, Some("-"), None, None, Some("-"), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_script_preview_body(None, None, Some("-"), None, Some("-"), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        let empty_preview_path = task_temp_file("script-preview-empty", " ");
+        assert_eq!(
+            task_script_preview_body(
+                None,
+                Some(empty_preview_path.to_str().unwrap()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        std::fs::remove_file(&empty_preview_path).ok();
+        let bad_values_path = task_temp_file("script-preview-bad-values", "[]");
+        assert_eq!(
+            task_script_preview_body(
+                Some("demo"),
+                None,
+                None,
+                None,
+                Some(bad_values_path.to_str().unwrap()),
+                None,
+            )
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        std::fs::remove_file(&bad_values_path).ok();
+
+        assert_eq!(
+            task_notify_set_body(Some(true), None).unwrap(),
+            json!({ "desktop": { "enabled": true } })
+        );
+        let notify_path = task_temp_file(
+            "notify-set",
+            r#"{"desktop":{"enabled":false,"extra":1},"channels":[{"id":"ch-1"}]}"#,
+        );
+        assert_eq!(
+            task_notify_set_body(None, Some(notify_path.to_str().unwrap())).unwrap(),
+            json!({
+                "desktop": { "enabled": false, "extra": 1 },
+                "channels": [{ "id": "ch-1" }]
+            })
+        );
+        assert_eq!(
+            task_notify_set_body(Some(true), Some(notify_path.to_str().unwrap())).unwrap(),
+            json!({
+                "desktop": { "enabled": true, "extra": 1 },
+                "channels": [{ "id": "ch-1" }]
+            })
+        );
+        std::fs::remove_file(&notify_path).ok();
+        assert_eq!(task_notify_set_body(None, None).unwrap_err().exit_code(), 2);
+
+        assert_eq!(
+            task_notify_test_body("telegram", None, None).unwrap(),
+            json!({ "channel": "telegram" })
+        );
+        let notify_draft_path =
+            task_temp_file("notify-test-draft", r#"{"desktop":{"enabled":false}}"#);
+        assert_eq!(
+            task_notify_test_body(
+                "telegram",
+                Some("ch-1"),
+                Some(notify_draft_path.to_str().unwrap()),
+            )
+            .unwrap(),
+            json!({
+                "channel": "telegram",
+                "channelId": "ch-1",
+                "draftPatch": { "desktop": { "enabled": false } }
+            })
+        );
+        std::fs::remove_file(&notify_draft_path).ok();
+        assert_eq!(
+            task_notify_test_body("  ", None, None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            task_notify_test_body("telegram", Some("  "), None)
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn plugin_tasks_reject_invalid_arguments_before_connecting() {
+        for args in [
+            vec!["tasks", "get", "  "],
+            vec!["tasks", "delete", " "],
+            vec!["tasks", "duplicate", " "],
+            vec!["tasks", "run", " "],
+            vec!["tasks", "stop", " "],
+            vec!["tasks", "runs", " "],
+            vec!["tasks", "runs-clear", " "],
+            vec!["tasks", "action", "demo", " "],
+            vec!["tasks", "action", " ", "refresh"],
+            vec!["tasks", "cron-preview", "  "],
+            vec!["tasks", "cron-preview", "*/5 * * * *", "--timezone", "  "],
+            vec!["tasks", "create"],
+            vec!["tasks", "create", "--script-id", "demo"],
+            vec!["tasks", "create", "--script-id", " ", "--name", "Demo"],
+            vec![
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo",
+                "--timezone",
+                "UTC",
+            ],
+            vec![
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo",
+                "--value",
+                "=1",
+            ],
+            vec![
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo",
+                "--value",
+                "bad",
+            ],
+            vec![
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo",
+                "--secret-env",
+                "TOKEN",
+            ],
+            vec![
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo",
+                "--secret-env",
+                "TOKEN=AITOOLBOX_MISSING_TASK_ENV_XYZ",
+            ],
+            vec![
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo",
+                "--secret-stdin",
+                "TOKEN",
+                "--json-body",
+                "-",
+            ],
+            vec!["tasks", "set", "demo"],
+            vec!["tasks", "set", " ", "--enable"],
+            vec!["tasks", "set", "demo", "--timezone", "UTC"],
+            vec!["tasks", "set", "demo", "--value", "bad"],
+            vec![
+                "tasks",
+                "set",
+                "demo",
+                "--secret-stdin",
+                "TOKEN",
+                "--json-body",
+                "-",
+            ],
+            vec!["tasks", "scripts", "get", " "],
+            vec!["tasks", "scripts", "import", " "],
+            vec!["tasks", "scripts", "parse", " "],
+            vec!["tasks", "scripts", "export", " "],
+            vec!["tasks", "scripts", "delete", " "],
+            vec!["tasks", "scripts", "patch", "demo"],
+            vec!["tasks", "scripts", "patch", " ", "--enable"],
+            vec!["tasks", "scripts", "preview", "--script-id", " "],
+            vec![
+                "tasks",
+                "scripts",
+                "preview",
+                "--script-id",
+                "demo",
+                "--source-task-id",
+                " ",
+            ],
+            vec![
+                "tasks",
+                "scripts",
+                "preview",
+                "--file",
+                "-",
+                "--values-json",
+                "-",
+            ],
+            vec![
+                "tasks",
+                "scripts",
+                "preview",
+                "--json-body",
+                "-",
+                "--values-json",
+                "-",
+            ],
+            vec![
+                "tasks",
+                "scripts",
+                "preview",
+                "--script-id",
+                "demo",
+                "--action",
+                " ",
+            ],
+            vec!["tasks", "notify", "set"],
+            vec!["tasks", "notify", "test", "--channel", " "],
+            vec![
+                "tasks",
+                "notify",
+                "test",
+                "--channel",
+                "telegram",
+                "--channel-id",
+                " ",
+            ],
+        ] {
+            let mut cli = Cli::try_parse_from(
+                std::iter::once("aitoolbox")
+                    .chain(["plugin"].iter().copied())
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {args:?}: {error}"));
+            cli.control_file =
+                Some(std::path::PathBuf::from("/nonexistent/aitoolbox-control.json"));
+            let Command::Plugin { command } = &cli.command else {
+                panic!("expected plugin command");
+            };
+            let error = run_plugin(&cli, command)
+                .expect_err("invalid task arguments must fail locally");
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error:?}");
+            assert!(matches!(error, Failure::Usage(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_tasks_http_requests_use_expected_methods_paths_and_bodies() {
+        let env_name = "AITOOLBOX_TEST_TASK_HTTP_SECRET";
+        std::env::set_var(env_name, "http-secret");
+        let secret_env_spec = format!("TOKEN={env_name}");
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "create",
+                "--script-id",
+                "demo",
+                "--name",
+                "Demo task",
+                "--description",
+                "Desc",
+                "--cron",
+                "*/5 * * * *",
+                "--timezone",
+                "Asia/Shanghai",
+                "--timeout-secs",
+                "30",
+                "--disabled",
+                "--notify-allowed",
+                "false",
+                "--notify-on-failure",
+                "false",
+                "--max-retries",
+                "3",
+                "--retry-delay-minutes",
+                "15",
+                "--domain",
+                "example.com",
+                "--value",
+                "count=3",
+                "--value",
+                "flag=true",
+                "--secret-env",
+                &secret_env_spec,
+            ],
+            json!({ "id": "task-1" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks");
+        assert_eq!(
+            body,
+            json!({
+                "scriptId": "demo",
+                "name": "Demo task",
+                "description": "Desc",
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *", "timezone": "Asia/Shanghai" },
+                "timeoutSecs": 30,
+                "enabled": false,
+                "notifyAllowed": false,
+                "notifyOnFailure": false,
+                "maxRetries": 3,
+                "retryDelayMinutes": 15,
+                "domains": ["example.com"],
+                "values": { "count": 3, "flag": true },
+                "secrets": { "TOKEN": "http-secret" }
+            })
+        );
+        std::env::remove_var(env_name);
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "set",
+                "demo",
+                "--disable",
+                "--cron",
+                "0 9 * * *",
+                "--timezone",
+                "UTC",
+                "--notify-allowed",
+                "true",
+                "--notify-on-failure",
+                "true",
+                "--max-retries",
+                "2",
+                "--retry-delay-minutes",
+                "30",
+                "--name",
+                "Renamed",
+                "--description",
+                "Updated",
+                "--domain",
+                "a.example.com",
+                "--value",
+                "count=5",
+                "--value",
+                "remove=null",
+                "--clear-secret",
+                "OLD",
+            ],
+            json!({ "id": "demo" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PATCH");
+        assert_eq!(path, "/v1/plugins/tasks/demo");
+        assert_eq!(
+            body,
+            json!({
+                "enabled": false,
+                "schedule": { "kind": "cron", "expr": "0 9 * * *", "timezone": "UTC" },
+                "notifyAllowed": true,
+                "notifyOnFailure": true,
+                "maxRetries": 2,
+                "retryDelayMinutes": 30,
+                "name": "Renamed",
+                "description": "Updated",
+                "domains": ["a.example.com"],
+                "values": { "count": 5, "remove": null },
+                "clearSecrets": ["OLD"]
+            })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "set", "demo", "--clear-domains"],
+            json!({ "id": "demo" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PATCH");
+        assert_eq!(path, "/v1/plugins/tasks/demo");
+        assert_eq!(body, json!({ "domains": [] }));
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "delete", "demo"],
+            json!({ "deleted": true, "id": "demo" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/tasks/demo");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "duplicate", "demo"],
+            json!({ "id": "copy" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/demo/duplicate");
+        assert_eq!(body, json!({}));
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "action", "demo", "refresh"],
+            json!({ "outcome": { "success": true, "status": "success" } }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/demo/action");
+        assert_eq!(body, json!({ "actionId": "refresh" }));
+
+        let draft_path = task_temp_file("http-action-draft", r#"{"account":"alice"}"#);
+        let draft_str = draft_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &["tasks", "action", "demo", "refresh", "--json-body", &draft_str],
+            json!({ "outcome": { "success": true, "status": "success" } }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/demo/action");
+        assert_eq!(
+            body,
+            json!({ "actionId": "refresh", "draftValues": { "account": "alice" } })
+        );
+        std::fs::remove_file(&draft_path).ok();
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "runs-clear", "demo"],
+            json!({ "ok": true }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/tasks/demo/runs");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "cron-preview", "*/5 * * * *"],
+            json!({ "valid": true, "nextRuns": [], "error": null }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/cron-preview");
+        assert_eq!(body, json!({ "expr": "*/5 * * * *", "count": 5 }));
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "cron-preview", "*/5 * * * *", "--count", "3"],
+            json!({ "valid": true, "nextRuns": [], "error": null }),
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, json!({ "expr": "*/5 * * * *", "count": 3 }));
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "cron-preview",
+                "*/5 * * * *",
+                "--timezone",
+                " Asia/Shanghai ",
+            ],
+            json!({ "valid": true, "nextRuns": [], "error": null }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/cron-preview");
+        assert_eq!(
+            body,
+            json!({ "expr": "*/5 * * * *", "count": 5, "timezone": "Asia/Shanghai" })
+        );
+
+        let (_, request) = run_plugin_mock(&["tasks", "scripts", "list"], json!([]));
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/tasks/scripts");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "scripts", "get", "s1"],
+            json!({ "id": "s1" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/s1");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "scripts", "delete", "s1"],
+            json!({ "deleted": true, "id": "s1" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/s1");
+        assert_eq!(body, Value::Null);
+
+        let script_path = task_temp_file("http-script", "/* @ai-toolbox-task-plugin */\nrun();\n");
+        let script_str = script_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &["tasks", "scripts", "import", &script_str],
+            json!({ "id": "s1" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/import");
+        assert_eq!(
+            body,
+            json!({ "rawScript": "/* @ai-toolbox-task-plugin */\nrun();\n" })
+        );
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "scripts", "parse", &script_str],
+            json!({ "script": {}, "rawScript": "..." }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/parse");
+        assert_eq!(
+            body,
+            json!({ "rawScript": "/* @ai-toolbox-task-plugin */\nrun();\n" })
+        );
+
+        let save_path = task_temp_file("http-script-save", r#"{"id":"s1","name":"Demo"}"#);
+        let save_str = save_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &["tasks", "scripts", "save", "--json-body", &save_str],
+            json!({ "id": "s1" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/scripts");
+        assert_eq!(body, json!({ "id": "s1", "name": "Demo" }));
+
+        let export_response = json!({
+            "filename": "demo.task.js",
+            "content": "/* @ai-toolbox-task-plugin */\nrun();\n"
+        });
+        let (value, request) = run_plugin_mock(
+            &["tasks", "scripts", "export", "s1"],
+            export_response.clone(),
+        );
+        assert_eq!(value, export_response);
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/s1/export");
+        assert_eq!(body, Value::Null);
+
+        let output_path = std::env::temp_dir().join(format!(
+            "aitoolbox-task-export-{}.task.js",
+            std::process::id()
+        ));
+        let output_str = output_path.to_string_lossy().to_string();
+        let (value, request) = run_plugin_mock(
+            &["tasks", "scripts", "export", "s1", "--output", &output_str],
+            export_response.clone(),
+        );
+        assert_eq!(
+            value,
+            json!({
+                "exportedPath": output_str,
+                "bytes": export_response["content"].as_str().unwrap().len()
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(&output_path).unwrap(),
+            export_response["content"].as_str().unwrap()
+        );
+        let (_, _, body) = parse_mock_request(&request);
+        assert_eq!(body, Value::Null);
+
+        let (value, _) = run_plugin_mock(
+            &[
+                "tasks",
+                "scripts",
+                "export",
+                "s1",
+                "--output",
+                &output_str,
+                "--json",
+            ],
+            export_response.clone(),
+        );
+        assert_eq!(value, export_response);
+        std::fs::remove_file(&output_path).ok();
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "scripts",
+                "patch",
+                "s1",
+                "--enable",
+                "--notify-allowed",
+                "false",
+            ],
+            json!({ "id": "s1" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PATCH");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/s1");
+        assert_eq!(body, json!({ "enabled": true, "notifyAllowed": false }));
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "scripts", "preview", "--script-id", "demo"],
+            json!({ "outcome": {}, "storage": {} }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/preview");
+        assert_eq!(body, json!({ "scriptId": "demo" }));
+
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "scripts",
+                "preview",
+                "--script-id",
+                "demo",
+                "--source-task-id",
+                " task-1 ",
+            ],
+            json!({ "outcome": {}, "storage": {} }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/preview");
+        assert_eq!(body, json!({ "scriptId": "demo", "sourceTaskId": "task-1" }));
+
+        let values_path = task_temp_file("http-preview-values", r#"{"count":2}"#);
+        let values_str = values_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "scripts",
+                "preview",
+                "--file",
+                &script_str,
+                "--action",
+                "refresh",
+                "--values-json",
+                &values_str,
+            ],
+            json!({ "outcome": {}, "storage": {} }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/scripts/preview");
+        assert_eq!(
+            body,
+            json!({
+                "rawScript": "/* @ai-toolbox-task-plugin */\nrun();\n",
+                "actionId": "refresh",
+                "values": { "count": 2 }
+            })
+        );
+        std::fs::remove_file(&script_path).ok();
+        std::fs::remove_file(&save_path).ok();
+        std::fs::remove_file(&values_path).ok();
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "notify", "get"],
+            json!({ "desktop": { "enabled": true }, "channels": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/v1/plugins/tasks/notify");
+        assert_eq!(body, Value::Null);
+
+        let (_, request) = run_plugin_mock(
+            &["tasks", "notify", "set", "--desktop-enabled", "false"],
+            json!({ "desktop": { "enabled": false }, "channels": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/tasks/notify");
+        assert_eq!(body, json!({ "desktop": { "enabled": false } }));
+
+        let notify_body_path = task_temp_file(
+            "http-notify-set",
+            r#"{"desktop":{"enabled":false},"channels":[{"id":"ch-1"}]}"#,
+        );
+        let notify_body_str = notify_body_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "notify",
+                "set",
+                "--json-body",
+                &notify_body_str,
+                "--desktop-enabled",
+                "true",
+            ],
+            json!({ "desktop": { "enabled": true }, "channels": [] }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/v1/plugins/tasks/notify");
+        assert_eq!(
+            body,
+            json!({
+                "desktop": { "enabled": true },
+                "channels": [{ "id": "ch-1" }]
+            })
+        );
+
+        let notify_draft_path =
+            task_temp_file("http-notify-test-draft", r#"{"desktop":{"enabled":false}}"#);
+        let notify_draft_str = notify_draft_path.to_string_lossy().to_string();
+        let (_, request) = run_plugin_mock(
+            &[
+                "tasks",
+                "notify",
+                "test",
+                "--channel",
+                "telegram",
+                "--channel-id",
+                "ch-1",
+                "--json-body",
+                &notify_draft_str,
+            ],
+            json!({ "channel": "telegram", "ok": true, "message": "Test notification sent" }),
+        );
+        let (method, path, body) = parse_mock_request(&request);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/plugins/tasks/notify/test");
+        assert_eq!(
+            body,
+            json!({
+                "channel": "telegram",
+                "channelId": "ch-1",
+                "draftPatch": { "desktop": { "enabled": false } }
+            })
+        );
+        std::fs::remove_file(&notify_body_path).ok();
+        std::fs::remove_file(&notify_draft_path).ok();
+    }
+
+    #[test]
+    fn plugin_tasks_run_action_and_script_preview_get_longer_socket_timeouts() {
+        let base = 120;
+        let run = PluginCommand::Tasks {
+            command: PluginTasksCommand::Run {
+                id: "demo".to_string(),
+            },
+        };
+        let action = PluginCommand::Tasks {
+            command: PluginTasksCommand::Action {
+                id: "demo".to_string(),
+                action_id: "refresh".to_string(),
+                json_body: None,
+            },
+        };
+        let preview = PluginCommand::Tasks {
+            command: PluginTasksCommand::Scripts {
+                command: PluginTaskScriptsCommand::Preview {
+                    script_id: Some("demo".to_string()),
+                    file: None,
+                    json_body: None,
+                    action: None,
+                    values_json: None,
+                    source_task_id: None,
+                },
+            },
+        };
+        let list = PluginCommand::Tasks {
+            command: PluginTasksCommand::List,
+        };
+        let scripts_list = PluginCommand::Tasks {
+            command: PluginTasksCommand::Scripts {
+                command: PluginTaskScriptsCommand::List,
+            },
+        };
+        assert_eq!(plugin_command_timeout(&run, base), 330);
+        assert_eq!(plugin_command_timeout(&action, base), 330);
+        assert_eq!(plugin_command_timeout(&preview, base), 330);
+        assert_eq!(plugin_command_timeout(&list, base), base);
+        assert_eq!(plugin_command_timeout(&scripts_list, base), base);
+        assert_eq!(plugin_command_timeout(&run, 400), 400);
+        assert_eq!(plugin_command_timeout(&action, 400), 400);
+        assert_eq!(plugin_command_timeout(&preview, 400), 400);
+    }
+
+    #[test]
+    fn plugin_tasks_human_output_formats_scripts_tasks_and_notify() {
+        let script = json!({
+            "id": "demo-script",
+            "name": "Demo script",
+            "description": "Runs the demo",
+            "version": "0.2.0",
+            "enabled": true,
+            "icon": "",
+            "defaultSchedule": { "kind": "cron", "expr": "0 9 * * *", "timezone": "Asia/Shanghai" },
+            "defaultTimeoutSecs": 30,
+            "domains": ["example.com", "api.example.com"],
+            "declaresNotify": true,
+            "notifyAllowed": true,
+            "fields": [{ "key": "account" }, { "key": "password" }],
+            "actions": [{ "id": "refresh" }],
+            "statusFields": [{ "key": "balance" }],
+            "scriptBody": "run();\n",
+            "createdAt": 0,
+            "updatedAt": 0
+        });
+        let script_object = script.as_object().unwrap();
+        assert!(is_task_script_record(script_object));
+        assert_eq!(
+            summarize_task_script(script_object),
+            "demo-script  Demo script  v0.2.0  [enabled]  schedule=cron 0 9 * * * (Asia/Shanghai)  timeout=30s  domains=example.com,api.example.com  notify=allowed"
+        );
+        assert_eq!(
+            format_task_script_detail(script_object),
+            vec![
+                "script:         demo-script  Demo script  v0.2.0  [enabled]  schedule=cron 0 9 * * * (Asia/Shanghai)  timeout=30s  domains=example.com,api.example.com  notify=allowed",
+                "description:    Runs the demo",
+                "fields:         account,password",
+                "actions:        refresh",
+                "status fields:  balance",
+                "declares notify: yes",
+                "script body:    7 bytes",
+            ]
+        );
+        assert_eq!(summarize_item(&script), summarize_task_script(script_object));
+
+        let disabled_script = json!({
+            "id": "interval-script",
+            "name": "interval-script",
+            "version": "0.1.0",
+            "enabled": false,
+            "defaultSchedule": { "kind": "interval", "minutes": 15 },
+            "defaultTimeoutSecs": 60,
+            "domains": [],
+            "notifyAllowed": false
+        });
+        assert_eq!(
+            summarize_task_script(disabled_script.as_object().unwrap()),
+            "interval-script  v0.1.0  [disabled]  schedule=every 15 min  timeout=60s  domains=-  notify=blocked"
+        );
+
+        let raw_script = "/* header */\nrun();\n";
+        let parse_result = json!({
+            "script": script,
+            "rawScript": raw_script
+        });
+        let parse_lines = format_task_script_parse_result(parse_result.as_object().unwrap());
+        assert!(parse_lines[0].contains("demo-script  Demo script"));
+        assert_eq!(
+            parse_lines.last().unwrap(),
+            &format!("raw script:     {} bytes", raw_script.len())
+        );
+        assert!(format_plugin_tasks_human(parse_result.as_object().unwrap()).is_some());
+
+        let task = json!({
+            "id": "task-1",
+            "name": "Demo task",
+            "description": "Runs the demo",
+            "scriptId": "demo-script",
+            "runner": "sandbox",
+            "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+            "timeoutSecs": 45,
+            "enabled": true,
+            "notifyAllowed": false,
+            "domains": ["example.com"],
+            "values": { "count": 3 },
+            "savedSecrets": { "TOKEN": true, "OLD": false },
+            "lastStatus": "success",
+            "lastMessage": "done",
+            "lastError": null
+        });
+        let task_object = task.as_object().unwrap();
+        assert!(is_task_view(task_object));
+        assert_eq!(
+            summarize_task_view(task_object),
+            "task-1  Demo task  [enabled]  schedule=cron */5 * * * *  timeout=45s  domains=example.com  notify=blocked  script=demo-script  runner=sandbox  last=success  secrets=TOKEN"
+        );
+        assert_eq!(
+            format_task_view_detail(task_object),
+            vec![
+                "task:           task-1  Demo task  [enabled]  schedule=cron */5 * * * *  timeout=45s  domains=example.com  notify=blocked  script=demo-script  runner=sandbox  last=success  secrets=TOKEN",
+                "description:    Runs the demo",
+                "values:         count",
+                "secrets:        TOKEN",
+                "last message:   done",
+            ]
+        );
+        assert_eq!(summarize_item(&task), summarize_task_view(task_object));
+
+        let retry_task = json!({
+            "id": "task-2",
+            "name": "Retry task",
+            "schedule": { "kind": "cron", "expr": "10 8 * * *", "timezone": "Asia/Shanghai" },
+            "timeoutSecs": 60,
+            "enabled": true,
+            "notifyAllowed": true,
+            "notifyOnFailure": false,
+            "maxRetries": 3,
+            "retryDelayMinutes": 10,
+            "consecutiveFailures": 2,
+            "domains": [],
+            "values": {},
+            "savedSecrets": {},
+            "lastStatus": "failed",
+            "lastMessage": null,
+            "lastError": "boom"
+        });
+        let retry_task_object = retry_task.as_object().unwrap();
+        assert_eq!(
+            summarize_task_view(retry_task_object),
+            "task-2  Retry task  [enabled]  schedule=cron 10 8 * * * (Asia/Shanghai)  timeout=60s  domains=-  notify=allowed  last=failed"
+        );
+        assert_eq!(
+            format_task_view_detail(retry_task_object),
+            vec![
+                "task:           task-2  Retry task  [enabled]  schedule=cron 10 8 * * * (Asia/Shanghai)  timeout=60s  domains=-  notify=allowed  last=failed",
+                "failure alert:  no",
+                "max retries:    3",
+                "retry delay:    10 min",
+                "consecutive:    2",
+                "last error:     boom",
+            ]
+        );
+        assert_eq!(
+            summarize_item(&retry_task),
+            summarize_task_view(retry_task_object)
+        );
+
+        let outcome = json!({
+            "outcome": {
+                "success": true,
+                "status": "success",
+                "durationMs": 42,
+                "message": "ok",
+                "error": null,
+                "output": "hello world"
+            },
+            "task": task
+        });
+        assert_eq!(
+            format_task_outcome_result(outcome.as_object().unwrap()),
+            vec![
+                "status:         success",
+                "success:        yes",
+                "duration:       42ms",
+                "message:        ok",
+                "error:          -",
+                "output:         hello world",
+                "task:           task-1  Demo task  [enabled]  schedule=cron */5 * * * *  timeout=45s  domains=example.com  notify=blocked  script=demo-script  runner=sandbox  last=success  secrets=TOKEN",
+            ]
+        );
+        let preview_outcome = json!({
+            "outcome": {
+                "success": false,
+                "status": "failed",
+                "durationMs": 7,
+                "error": "boom",
+                "output": ""
+            },
+            "storage": { "session": "abc" }
+        });
+        assert_eq!(
+            format_task_outcome_result(preview_outcome.as_object().unwrap()),
+            vec![
+                "status:         failed",
+                "success:        no",
+                "duration:       7ms",
+                "message:        -",
+                "error:          boom",
+                "output:         -",
+                "storage keys:   session",
+            ]
+        );
+        assert!(format_plugin_tasks_human(outcome.as_object().unwrap()).is_some());
+
+        let cron_preview = json!({
+            "valid": true,
+            "nextRuns": [1767225600000i64, 1767312000000i64],
+            "error": null
+        });
+        assert_eq!(
+            format_task_cron_preview(cron_preview.as_object().unwrap()),
+            vec![
+                "valid:          yes",
+                "next runs:",
+                "  1767225600000",
+                "  1767312000000",
+            ]
+        );
+        let invalid_preview = json!({
+            "valid": false,
+            "nextRuns": [],
+            "error": "Cron schedule must have exactly 5 fields"
+        });
+        assert_eq!(
+            format_task_cron_preview(invalid_preview.as_object().unwrap()),
+            vec![
+                "valid:          no",
+                "error:          Cron schedule must have exactly 5 fields",
+                "next runs:      (none)",
+            ]
+        );
+
+        let notify_settings = json!({
+            "desktop": { "enabled": true },
+            "channels": [
+                {
+                    "id": "ch-webhook",
+                    "kind": "webhook",
+                    "name": "Hooks",
+                    "enabled": true,
+                    "url": "https://hooks.example.com/x",
+                    "hasSecret": true,
+                    "hasHeaders": true,
+                    "headerNames": ["Authorization"],
+                    "chatId": "",
+                    "apiBase": "https://api.telegram.org",
+                    "hasBotToken": false,
+                    "serverUrl": "https://api.day.app",
+                    "group": "",
+                    "sound": "",
+                    "hasDeviceKey": false
+                },
+                {
+                    "id": "ch-tg",
+                    "kind": "telegram",
+                    "name": "Telegram",
+                    "enabled": false,
+                    "url": "",
+                    "hasSecret": false,
+                    "hasHeaders": false,
+                    "headerNames": [],
+                    "chatId": "12345",
+                    "apiBase": "https://api.telegram.org",
+                    "hasBotToken": true,
+                    "serverUrl": "https://api.day.app",
+                    "group": "",
+                    "sound": "",
+                    "hasDeviceKey": false
+                }
+            ]
+        });
+        assert_eq!(
+            format_task_notify_settings(notify_settings.as_object().unwrap()),
+            vec![
+                "desktop:        enabled",
+                "channels:       2",
+                "  ch-webhook  webhook  Hooks  [enabled]  hasSecret=yes  hasHeaders=yes  hasBotToken=no  hasDeviceKey=no  headerNames=Authorization  url=https://hooks.example.com/x",
+                "  ch-tg  telegram  Telegram  [disabled]  hasSecret=no  hasHeaders=no  hasBotToken=yes  hasDeviceKey=no  chatId=12345",
+            ]
+        );
+        assert!(format_plugin_tasks_human(notify_settings.as_object().unwrap()).is_some());
+        let wecom_channel = json!({
+            "id": "ch-wecom",
+            "kind": "wecom",
+            "name": "WeCom",
+            "enabled": true,
+            "messageFormat": "text",
+            "stripMarkdown": false,
+            "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x",
+            "hasSecret": false,
+            "hasHeaders": false,
+            "headerNames": [],
+            "chatId": "",
+            "apiBase": "",
+            "hasBotToken": false,
+            "serverUrl": "",
+            "group": "",
+            "sound": "",
+            "hasDeviceKey": false
+        });
+        assert_eq!(
+            summarize_task_notify_channel(wecom_channel.as_object().unwrap()),
+            "  ch-wecom  wecom  WeCom  [enabled]  hasSecret=no  hasHeaders=no  hasBotToken=no  hasDeviceKey=no  format=text  stripMarkdown=no  url=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x"
+        );
+        let dingtalk_channel = json!({
+            "id": "ch-ding",
+            "kind": "dingtalk",
+            "name": "DingTalk",
+            "enabled": true,
+            "messageFormat": "markdown",
+            "stripMarkdown": true,
+            "url": "https://oapi.dingtalk.com/robot/send?access_token=x",
+            "hasSecret": true,
+            "hasHeaders": false,
+            "headerNames": [],
+            "chatId": "",
+            "apiBase": "",
+            "hasBotToken": false,
+            "serverUrl": "",
+            "group": "",
+            "sound": "",
+            "hasDeviceKey": false
+        });
+        assert_eq!(
+            summarize_task_notify_channel(dingtalk_channel.as_object().unwrap()),
+            "  ch-ding  dingtalk  DingTalk  [enabled]  hasSecret=yes  hasHeaders=no  hasBotToken=no  hasDeviceKey=no  format=markdown  url=https://oapi.dingtalk.com/robot/send?access_token=x"
+        );
+        let dingtalk_text_channel = json!({
+            "id": "ch-ding-text",
+            "kind": "dingtalk",
+            "name": "DingTalk text",
+            "enabled": true,
+            "messageFormat": "text",
+            "stripMarkdown": true,
+            "url": "https://oapi.dingtalk.com/robot/send?access_token=x",
+            "hasSecret": false,
+            "hasHeaders": false,
+            "headerNames": [],
+            "chatId": "",
+            "apiBase": "",
+            "hasBotToken": false,
+            "serverUrl": "",
+            "group": "",
+            "sound": "",
+            "hasDeviceKey": false
+        });
+        assert_eq!(
+            summarize_task_notify_channel(dingtalk_text_channel.as_object().unwrap()),
+            "  ch-ding-text  dingtalk  DingTalk text  [enabled]  hasSecret=no  hasHeaders=no  hasBotToken=no  hasDeviceKey=no  format=text  stripMarkdown=yes  url=https://oapi.dingtalk.com/robot/send?access_token=x"
+        );
+        // Non-chat-bot channels do not show a message format.
+        let webhook_channel = json!({
+            "id": "ch-webhook-2",
+            "kind": "webhook",
+            "name": "Hooks",
+            "enabled": true,
+            "messageFormat": "text",
+            "url": "https://hooks.example.com/y",
+            "hasSecret": false,
+            "hasHeaders": false,
+            "headerNames": [],
+            "chatId": "",
+            "apiBase": "",
+            "hasBotToken": false,
+            "serverUrl": "",
+            "group": "",
+            "sound": "",
+            "hasDeviceKey": false
+        });
+        assert_eq!(
+            summarize_task_notify_channel(webhook_channel.as_object().unwrap()),
+            "  ch-webhook-2  webhook  Hooks  [enabled]  hasSecret=no  hasHeaders=no  hasBotToken=no  hasDeviceKey=no  url=https://hooks.example.com/y"
+        );
+        let empty_notify = json!({ "desktop": { "enabled": false }, "channels": [] });
+        assert_eq!(
+            format_task_notify_settings(empty_notify.as_object().unwrap()),
+            vec!["desktop:        disabled", "channels:       0", "  (none)"]
+        );
+
+        let notify_test = json!({
+            "channel": "telegram",
+            "ok": true,
+            "message": "Test notification sent"
+        });
+        assert_eq!(
+            format_task_notify_test(notify_test.as_object().unwrap()),
+            vec![
+                "channel:        telegram",
+                "ok:             yes",
+                "message:        Test notification sent",
+            ]
+        );
+        assert!(format_plugin_tasks_human(notify_test.as_object().unwrap()).is_some());
+
+        let export = json!({
+            "filename": "demo.task.js",
+            "content": "/* header */\nrun();\n"
+        });
+        assert_eq!(
+            task_export_content(export.as_object().unwrap()),
+            Some("/* header */\nrun();\n")
+        );
+        assert_eq!(task_export_content(script_object), None);
+
+        let exported_marker = json!({
+            "exportedPath": "/tmp/demo.task.js",
+            "bytes": 21
+        });
+        assert_eq!(
+            format_plugin_tasks_human(exported_marker.as_object().unwrap()).unwrap(),
+            vec!["exported:       /tmp/demo.task.js (21 bytes)"]
+        );
+
+        assert!(format_plugin_tasks_human(
+            json!({ "name": "unrelated" }).as_object().unwrap()
+        )
+        .is_none());
     }
 }

@@ -3498,6 +3498,14 @@ export interface PluginTaskView {
   timeoutSecs: number;
   enabled: boolean;
   notifyAllowed: boolean;
+  /** Whether a failure alert is sent after retries are exhausted. */
+  notifyOnFailure?: boolean;
+  /** Maximum automatic retries for scheduled failures; `0` disables retries. */
+  maxRetries?: number;
+  /** Delay between automatic retries, in minutes. */
+  retryDelayMinutes?: number;
+  /** Consecutive failed runs since the last success. */
+  consecutiveFailures?: number;
   domains: string[];
   values: Record<string, unknown>;
   savedSecrets: Record<string, boolean>;
@@ -3527,6 +3535,9 @@ export interface PluginTaskUpsertInput {
   timeoutSecs?: number;
   enabled?: boolean;
   notifyAllowed?: boolean;
+  notifyOnFailure?: boolean;
+  maxRetries?: number;
+  retryDelayMinutes?: number;
   domains?: string[];
   values?: Record<string, unknown>;
   secrets?: Record<string, string>;
@@ -3540,6 +3551,9 @@ export interface PluginTaskPatchInput {
   timeoutSecs?: number;
   enabled?: boolean;
   notifyAllowed?: boolean;
+  notifyOnFailure?: boolean;
+  maxRetries?: number;
+  retryDelayMinutes?: number;
   domains?: string[];
   values?: Record<string, unknown>;
   secrets?: Record<string, string>;
@@ -3588,6 +3602,9 @@ export type PluginTaskNotifyChannelKind =
   | 'telegram'
   | 'bark';
 
+/** Message payload format for chat-style push channels. */
+export type PluginTaskNotifyMessageFormat = 'markdown' | 'text';
+
 /** One persisted push channel; secrets are never returned, only their presence. */
 export interface PluginTaskNotifyChannel {
   id: string;
@@ -3595,6 +3612,8 @@ export interface PluginTaskNotifyChannel {
   name: string;
   enabled: boolean;
   url: string;
+  messageFormat?: PluginTaskNotifyMessageFormat;
+  stripMarkdown?: boolean;
   hasSecret: boolean;
   hasHeaders: boolean;
   headerNames: string[];
@@ -3613,6 +3632,8 @@ export interface PluginTaskNotifyChannelPatch {
   name?: string;
   enabled?: boolean;
   url?: string;
+  messageFormat?: PluginTaskNotifyMessageFormat;
+  stripMarkdown?: boolean;
   secret?: string;
   clearSecret?: boolean;
   headers?: Record<string, string> | null;
@@ -3726,12 +3747,14 @@ export const previewTaskScript = (
   actionId?: string | null,
   values?: Record<string, unknown> | null,
   storage?: Record<string, string> | null,
+  sourceTaskId?: string | null,
 ): Promise<PluginTaskPreviewResult> =>
   invoke<PluginTaskPreviewResult>('plugins_task_scripts_preview', {
     script,
     actionId: actionId ?? null,
     values: values ?? null,
     storage: storage ?? null,
+    sourceTaskId: sourceTaskId ?? null,
   });
 
 // Task instances
@@ -3786,8 +3809,13 @@ export const clearPluginTaskRuns = (id: string): Promise<void> =>
 export const previewPluginTaskCron = (
   expr: string,
   count?: number,
+  timezone?: string | null,
 ): Promise<PluginTaskCronPreview> =>
-  invoke<PluginTaskCronPreview>('plugins_tasks_preview_cron', { expr, count: count ?? null });
+  invoke<PluginTaskCronPreview>('plugins_tasks_preview_cron', {
+    expr,
+    count: count ?? null,
+    timezone: timezone ?? null,
+  });
 
 // Notification settings
 

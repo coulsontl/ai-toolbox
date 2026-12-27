@@ -577,35 +577,275 @@ pub enum PluginTasksCommand {
     List,
     /// Show one scheduled task
     Get { id: String },
+    /// Create a scheduled task
+    Create {
+        #[command(flatten)]
+        fields: TaskCreateFields,
+    },
+    /// Update one scheduled task
+    Set {
+        id: String,
+        #[command(flatten)]
+        fields: TaskUpdateFields,
+    },
+    /// Delete a scheduled task
+    Delete { id: String },
+    /// Duplicate a scheduled task
+    Duplicate { id: String },
+    /// Run a task now and wait for its outcome
+    Run { id: String },
+    /// Stop a running task
+    Stop { id: String },
+    /// Run one action declared by a task's script
+    Action {
+        id: String,
+        action_id: String,
+        /// Draft form values JSON object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
     /// Show recent runs of one scheduled task (newest first)
     Runs {
         id: String,
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
-    /// Change one task's enabled state, schedule or timeout
-    Set {
+    /// Clear the run history of one scheduled task
+    RunsClear { id: String },
+    /// Preview the next runs of a cron expression
+    CronPreview {
+        expr: String,
+        #[arg(long, default_value_t = 5, value_name = "N")]
+        count: usize,
+        /// IANA timezone used to compute the next runs
+        #[arg(long, value_name = "TZ")]
+        timezone: Option<String>,
+    },
+    /// Manage declarative task scripts (.task.js)
+    Scripts {
+        #[command(subcommand)]
+        command: PluginTaskScriptsCommand,
+    },
+    /// Read or update task notification settings
+    Notify {
+        #[command(subcommand)]
+        command: PluginTaskNotifyCommand,
+    },
+}
+
+/// Flags for `aitoolbox plugin tasks create`. `--json-body` is the base object
+/// and explicit flags override the matching fields.
+#[derive(Debug, Args, Clone, Default)]
+pub struct TaskCreateFields {
+    /// Task script id (required unless --json-body supplies it)
+    #[arg(long, value_name = "SCRIPT_ID")]
+    pub script_id: Option<String>,
+    /// Task display name (required unless --json-body supplies it)
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Task description
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Five-field cron expression (mutually exclusive with --interval)
+    #[arg(long, value_name = "EXPR", conflicts_with = "interval")]
+    pub cron: Option<String>,
+    /// IANA timezone for the cron schedule (requires --cron)
+    #[arg(long, value_name = "TZ")]
+    pub timezone: Option<String>,
+    /// Fixed interval schedule in minutes (mutually exclusive with --cron)
+    #[arg(long, value_name = "MINUTES", conflicts_with = "cron")]
+    pub interval: Option<u32>,
+    /// Per-run timeout in seconds (1..=300)
+    #[arg(long, value_name = "SECS")]
+    pub timeout_secs: Option<u32>,
+    /// Create the task in the disabled state
+    #[arg(long)]
+    pub disabled: bool,
+    /// Whether the task may send notifications
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub notify_allowed: Option<bool>,
+    /// Send a failure alert when a scheduled run fails
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub notify_on_failure: Option<bool>,
+    /// Automatic retry count for failed scheduled runs (0..=5)
+    #[arg(long, value_name = "COUNT")]
+    pub max_retries: Option<u32>,
+    /// Delay in minutes before an automatic retry (1..=180)
+    #[arg(long, value_name = "MINUTES")]
+    pub retry_delay_minutes: Option<u32>,
+    /// Allowed network domain (repeatable)
+    #[arg(long = "domain", value_name = "HOST")]
+    pub domains: Vec<String>,
+    /// Form value as KEY=VALUE; VALUE is parsed as JSON when valid, otherwise as a string (repeatable)
+    #[arg(long = "value", value_name = "KEY=VALUE")]
+    pub values: Vec<String>,
+    /// Read a secret from an environment variable as KEY=ENV_VAR (repeatable; never pass secrets in argv)
+    #[arg(long = "secret-env", value_name = "KEY=ENV_VAR")]
+    pub secret_envs: Vec<String>,
+    /// Read one secret from stdin and store it under KEY (cannot share stdin with --json-body -)
+    #[arg(long, value_name = "KEY")]
+    pub secret_stdin: Option<String>,
+    /// Full task JSON object (file path or - for stdin); explicit flags override its fields
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+/// Flags for `aitoolbox plugin tasks set`. `--json-body` is the base object
+/// and explicit flags override the matching fields.
+#[derive(Debug, Args, Clone, Default)]
+pub struct TaskUpdateFields {
+    /// Enable the task
+    #[arg(long, conflicts_with = "disable")]
+    pub enable: bool,
+    /// Disable the task
+    #[arg(long)]
+    pub disable: bool,
+    /// Replace the schedule with a five-field cron expression
+    #[arg(long, value_name = "EXPR", conflicts_with = "interval")]
+    pub cron: Option<String>,
+    /// IANA timezone for the cron schedule (requires --cron)
+    #[arg(long, value_name = "TZ")]
+    pub timezone: Option<String>,
+    /// Replace the schedule with a fixed interval in minutes
+    #[arg(long, value_name = "MINUTES", conflicts_with = "cron")]
+    pub interval: Option<u32>,
+    /// Per-run timeout in seconds (1..=300)
+    #[arg(long, value_name = "SECS")]
+    pub timeout_secs: Option<u32>,
+    /// Whether the task may send notifications
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub notify_allowed: Option<bool>,
+    /// Send a failure alert when a scheduled run fails
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub notify_on_failure: Option<bool>,
+    /// Automatic retry count for failed scheduled runs (0..=5)
+    #[arg(long, value_name = "COUNT")]
+    pub max_retries: Option<u32>,
+    /// Delay in minutes before an automatic retry (1..=180)
+    #[arg(long, value_name = "MINUTES")]
+    pub retry_delay_minutes: Option<u32>,
+    /// Task display name
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Task description
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Replace the domain allow-list entries (repeatable)
+    #[arg(long = "domain", value_name = "HOST", conflicts_with = "clear_domains")]
+    pub domains: Vec<String>,
+    /// Clear the domain allow-list
+    #[arg(long, conflicts_with = "domains")]
+    pub clear_domains: bool,
+    /// Form value as KEY=VALUE; VALUE is parsed as JSON when valid, otherwise as a string; use KEY=null to delete a key (repeatable)
+    #[arg(long = "value", value_name = "KEY=VALUE")]
+    pub values: Vec<String>,
+    /// Read a secret from an environment variable as KEY=ENV_VAR (repeatable; never pass secrets in argv)
+    #[arg(long = "secret-env", value_name = "KEY=ENV_VAR")]
+    pub secret_envs: Vec<String>,
+    /// Read one secret from stdin and store it under KEY (cannot share stdin with --json-body -)
+    #[arg(long, value_name = "KEY")]
+    pub secret_stdin: Option<String>,
+    /// Clear a stored secret key (repeatable)
+    #[arg(long = "clear-secret", value_name = "KEY")]
+    pub clear_secrets: Vec<String>,
+    /// Partial task patch JSON object (file path or - for stdin); explicit flags override its fields
+    #[arg(long, value_name = "PATH|-")]
+    pub json_body: Option<String>,
+}
+
+/// Subcommands of `aitoolbox plugin tasks scripts`.
+#[derive(Debug, Subcommand)]
+pub enum PluginTaskScriptsCommand {
+    /// List saved task scripts
+    List,
+    /// Show one task script
+    Get { id: String },
+    /// Import a .task.js file (or stdin with -)
+    Import { source: String },
+    /// Parse a .task.js file (or stdin with -) without saving it
+    Parse { source: String },
+    /// Save a task script JSON object
+    Save {
+        /// Task script JSON object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: String,
+    },
+    /// Export one task script as a single .task.js file
+    Export {
         id: String,
-        /// Enable the task
+        /// Write the exported script content to this file
+        #[arg(long, value_name = "PATH")]
+        output: Option<String>,
+    },
+    /// Update one task script's enabled state or notification permission
+    Patch {
+        id: String,
+        /// Enable the script
         #[arg(long, conflicts_with = "disable")]
         enable: bool,
-        /// Disable the task
+        /// Disable the script
         #[arg(long)]
         disable: bool,
-        /// Replace the schedule with a five-field cron expression
-        #[arg(long, value_name = "EXPR", conflicts_with = "interval")]
-        cron: Option<String>,
-        /// Replace the schedule with a fixed interval in minutes
-        #[arg(long, value_name = "MINUTES", conflicts_with = "cron")]
-        interval: Option<u32>,
-        /// Per-run timeout in seconds (1..=300)
-        #[arg(long, value_name = "SECS")]
-        timeout_secs: Option<u32>,
+        /// Whether tasks from this script may send notifications
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        notify_allowed: Option<bool>,
     },
-    /// Run a task now and wait for its outcome
-    Run { id: String },
-    /// Stop a running task
-    Stop { id: String },
+    /// Delete one task script
+    Delete { id: String },
+    /// Run a task script once in preview mode without saving it
+    #[command(group(
+        ArgGroup::new("preview_source")
+            .required(true)
+            .args(["script_id", "file", "json_body"])
+    ))]
+    Preview {
+        /// Saved task script id
+        #[arg(long, value_name = "ID")]
+        script_id: Option<String>,
+        /// .task.js file path or - for stdin
+        #[arg(long, value_name = "PATH|-")]
+        file: Option<String>,
+        /// Full preview request JSON object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+        /// Action id to run
+        #[arg(long, value_name = "ACTION_ID")]
+        action: Option<String>,
+        /// Form values JSON object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        values_json: Option<String>,
+        /// Reuse the saved values and secrets of this existing task
+        #[arg(long, value_name = "TASK_ID")]
+        source_task_id: Option<String>,
+    },
+}
+
+/// Subcommands of `aitoolbox plugin tasks notify`.
+#[derive(Debug, Subcommand)]
+pub enum PluginTaskNotifyCommand {
+    /// Show task notification settings
+    Get,
+    /// Update task notification settings
+    Set {
+        /// Enable or disable desktop notifications
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        desktop_enabled: Option<bool>,
+        /// Partial notification settings JSON object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
+    /// Send a test notification through one channel
+    Test {
+        /// Channel kind: wecom, dingtalk, webhook, telegram or bark
+        #[arg(long, value_name = "CHANNEL")]
+        channel: String,
+        /// Stored notification channel id
+        #[arg(long, value_name = "ID")]
+        channel_id: Option<String>,
+        /// Draft notification settings patch JSON object (file path or - for stdin)
+        #[arg(long, value_name = "PATH|-")]
+        json_body: Option<String>,
+    },
 }
 
 /// Model channel / MCP tool permission scope for one plugin API key.
@@ -2200,11 +2440,14 @@ mod tests {
                 command: PluginCommand::Tasks {
                     command: PluginTasksCommand::Set {
                         ref id,
-                        enable: true,
-                        disable: false,
-                        cron: Some(ref expr),
-                        interval: None,
-                        timeout_secs: Some(30),
+                        fields: TaskUpdateFields {
+                            enable: true,
+                            disable: false,
+                            cron: Some(ref expr),
+                            interval: None,
+                            timeout_secs: Some(30),
+                            ..
+                        }
                     }
                 }
             } if id == "demo" && expr == "*/5 * * * *"
@@ -2218,6 +2461,709 @@ mod tests {
             "demo",
             "--enable",
             "--disable"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_task_create_and_set_flags() {
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "create",
+            "--script-id",
+            "demo-script",
+            "--name",
+            "Demo task",
+            "--description",
+            "Runs the demo",
+            "--cron",
+            "*/5 * * * *",
+            "--timezone",
+            "Asia/Shanghai",
+            "--timeout-secs",
+            "45",
+            "--disabled",
+            "--notify-allowed",
+            "false",
+            "--notify-on-failure",
+            "false",
+            "--max-retries",
+            "3",
+            "--retry-delay-minutes",
+            "15",
+            "--domain",
+            "example.com",
+            "--domain",
+            "api.example.com",
+            "--value",
+            "count=3",
+            "--value",
+            "flag=true",
+            "--secret-env",
+            "TOKEN=DEMO_TOKEN_ENV",
+            "--secret-stdin",
+            "PASSWORD",
+            "--json-body",
+            "task.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Create {
+                            fields:
+                                TaskCreateFields {
+                                    script_id,
+                                    name,
+                                    description,
+                                    cron,
+                                    timezone,
+                                    interval,
+                                    timeout_secs,
+                                    disabled,
+                                    notify_allowed,
+                                    notify_on_failure,
+                                    max_retries,
+                                    retry_delay_minutes,
+                                    domains,
+                                    values,
+                                    secret_envs,
+                                    secret_stdin,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks create`");
+        };
+        assert_eq!(script_id.as_deref(), Some("demo-script"));
+        assert_eq!(name.as_deref(), Some("Demo task"));
+        assert_eq!(description.as_deref(), Some("Runs the demo"));
+        assert_eq!(cron.as_deref(), Some("*/5 * * * *"));
+        assert_eq!(timezone.as_deref(), Some("Asia/Shanghai"));
+        assert_eq!(interval, None);
+        assert_eq!(timeout_secs, Some(45));
+        assert!(disabled);
+        assert_eq!(notify_allowed, Some(false));
+        assert_eq!(notify_on_failure, Some(false));
+        assert_eq!(max_retries, Some(3));
+        assert_eq!(retry_delay_minutes, Some(15));
+        assert_eq!(domains, vec!["example.com", "api.example.com"]);
+        assert_eq!(values, vec!["count=3", "flag=true"]);
+        assert_eq!(secret_envs, vec!["TOKEN=DEMO_TOKEN_ENV"]);
+        assert_eq!(secret_stdin.as_deref(), Some("PASSWORD"));
+        assert_eq!(json_body.as_deref(), Some("task.json"));
+
+        // `--cron` and `--interval` are mutually exclusive.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "create",
+            "--script-id",
+            "demo",
+            "--name",
+            "Demo",
+            "--cron",
+            "* * * * *",
+            "--interval",
+            "5",
+        ])
+        .is_err());
+
+        // Plaintext secrets are never accepted through argv.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "create",
+            "--script-id",
+            "demo",
+            "--name",
+            "Demo",
+            "--secret",
+            "TOKEN=plaintext",
+        ])
+        .is_err());
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "set",
+            "demo",
+            "--disable",
+            "--interval",
+            "15",
+            "--notify-allowed",
+            "true",
+            "--notify-on-failure",
+            "true",
+            "--max-retries",
+            "2",
+            "--retry-delay-minutes",
+            "30",
+            "--name",
+            "Renamed",
+            "--description",
+            "Updated",
+            "--domain",
+            "example.com",
+            "--value",
+            "count=5",
+            "--secret-env",
+            "TOKEN=DEMO_TOKEN_ENV",
+            "--secret-stdin",
+            "PASSWORD",
+            "--clear-secret",
+            "OLD_TOKEN",
+            "--json-body",
+            "patch.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Set {
+                            id,
+                            fields:
+                                TaskUpdateFields {
+                                    enable,
+                                    disable,
+                                    cron,
+                                    timezone,
+                                    interval,
+                                    timeout_secs,
+                                    notify_allowed,
+                                    notify_on_failure,
+                                    max_retries,
+                                    retry_delay_minutes,
+                                    name,
+                                    description,
+                                    domains,
+                                    clear_domains,
+                                    values,
+                                    secret_envs,
+                                    secret_stdin,
+                                    clear_secrets,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks set`");
+        };
+        assert_eq!(id, "demo");
+        assert!(!enable);
+        assert!(disable);
+        assert_eq!(cron, None);
+        assert_eq!(timezone, None);
+        assert_eq!(interval, Some(15));
+        assert_eq!(timeout_secs, None);
+        assert_eq!(notify_allowed, Some(true));
+        assert_eq!(notify_on_failure, Some(true));
+        assert_eq!(max_retries, Some(2));
+        assert_eq!(retry_delay_minutes, Some(30));
+        assert_eq!(name.as_deref(), Some("Renamed"));
+        assert_eq!(description.as_deref(), Some("Updated"));
+        assert_eq!(domains, vec!["example.com"]);
+        assert!(!clear_domains);
+        assert_eq!(values, vec!["count=5"]);
+        assert_eq!(secret_envs, vec!["TOKEN=DEMO_TOKEN_ENV"]);
+        assert_eq!(secret_stdin.as_deref(), Some("PASSWORD"));
+        assert_eq!(clear_secrets, vec!["OLD_TOKEN"]);
+        assert_eq!(json_body.as_deref(), Some("patch.json"));
+
+        // `--domain` and `--clear-domains` conflict at parse time.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "set",
+            "demo",
+            "--domain",
+            "example.com",
+            "--clear-domains",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_task_extra_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "delete", "demo"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Delete { ref id }
+                }
+            } if id == "demo"
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "duplicate", "demo"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Duplicate { ref id }
+                }
+            } if id == "demo"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "action",
+            "demo",
+            "refresh",
+            "--json-body",
+            "draft.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Action {
+                            id,
+                            action_id,
+                            json_body,
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks action`");
+        };
+        assert_eq!(id, "demo");
+        assert_eq!(action_id, "refresh");
+        assert_eq!(json_body.as_deref(), Some("draft.json"));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "runs-clear", "demo"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::RunsClear { ref id }
+                }
+            } if id == "demo"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "cron-preview",
+            "*/5 * * * *",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::CronPreview {
+                        ref expr,
+                        count: 5,
+                        timezone: None,
+                    }
+                }
+            } if expr == "*/5 * * * *"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "cron-preview",
+            "*/5 * * * *",
+            "--count",
+            "3",
+            "--timezone",
+            "Asia/Shanghai",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::CronPreview {
+                        count: 3,
+                        ref timezone,
+                        ..
+                    }
+                }
+            } if timezone.as_deref() == Some("Asia/Shanghai")
+        ));
+    }
+
+    #[test]
+    fn parses_plugin_task_script_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "scripts", "list"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::List
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "get",
+            "demo-script",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::Get { ref id }
+                    }
+                }
+            } if id == "demo-script"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "import",
+            "demo.task.js",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::Import { ref source }
+                    }
+                }
+            } if source == "demo.task.js"
+        ));
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "scripts", "parse", "-"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::Parse { ref source }
+                    }
+                }
+            } if source == "-"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "save",
+            "--json-body",
+            "script.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::Save { ref json_body }
+                    }
+                }
+            } if json_body == "script.json"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "export",
+            "demo-script",
+            "--output",
+            "out.task.js",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Scripts {
+                            command:
+                                PluginTaskScriptsCommand::Export {
+                                    id,
+                                    output,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks scripts export`");
+        };
+        assert_eq!(id, "demo-script");
+        assert_eq!(output.as_deref(), Some("out.task.js"));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "patch",
+            "demo-script",
+            "--enable",
+            "--notify-allowed",
+            "false",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Scripts {
+                            command:
+                                PluginTaskScriptsCommand::Patch {
+                                    id,
+                                    enable,
+                                    disable,
+                                    notify_allowed,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks scripts patch`");
+        };
+        assert_eq!(id, "demo-script");
+        assert!(enable);
+        assert!(!disable);
+        assert_eq!(notify_allowed, Some(false));
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "patch",
+            "demo-script",
+            "--enable",
+            "--disable",
+        ])
+        .is_err());
+
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "scripts", "delete", "demo"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::Delete { ref id }
+                    }
+                }
+            } if id == "demo"
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "preview",
+            "--script-id",
+            "demo-script",
+            "--action",
+            "refresh",
+            "--values-json",
+            "values.json",
+            "--source-task-id",
+            "task-1",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Scripts {
+                            command:
+                                PluginTaskScriptsCommand::Preview {
+                                    script_id,
+                                    file,
+                                    json_body,
+                                    action,
+                                    values_json,
+                                    source_task_id,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks scripts preview`");
+        };
+        assert_eq!(script_id.as_deref(), Some("demo-script"));
+        assert_eq!(file, None);
+        assert_eq!(json_body, None);
+        assert_eq!(action.as_deref(), Some("refresh"));
+        assert_eq!(values_json.as_deref(), Some("values.json"));
+        assert_eq!(source_task_id.as_deref(), Some("task-1"));
+
+        // `--source-task-id` is optional and defaults to none.
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "preview",
+            "--script-id",
+            "demo-script",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Scripts {
+                        command: PluginTaskScriptsCommand::Preview {
+                            source_task_id: None,
+                            ..
+                        }
+                    }
+                }
+            }
+        ));
+
+        // Exactly one of --script-id / --file / --json-body is required.
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "preview",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "scripts",
+            "preview",
+            "--script-id",
+            "demo",
+            "--file",
+            "demo.task.js",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_plugin_task_notify_commands() {
+        let parsed =
+            Cli::try_parse_from(["aitoolbox", "plugin", "tasks", "notify", "get"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Plugin {
+                command: PluginCommand::Tasks {
+                    command: PluginTasksCommand::Notify {
+                        command: PluginTaskNotifyCommand::Get
+                    }
+                }
+            }
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "set",
+            "--desktop-enabled",
+            "false",
+            "--json-body",
+            "notify.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Notify {
+                            command:
+                                PluginTaskNotifyCommand::Set {
+                                    desktop_enabled,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks notify set`");
+        };
+        assert_eq!(desktop_enabled, Some(false));
+        assert_eq!(json_body.as_deref(), Some("notify.json"));
+
+        let parsed = Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "test",
+            "--channel",
+            "telegram",
+            "--channel-id",
+            "ch-1",
+            "--json-body",
+            "draft.json",
+        ])
+        .unwrap();
+        let Command::Plugin {
+            command:
+                PluginCommand::Tasks {
+                    command:
+                        PluginTasksCommand::Notify {
+                            command:
+                                PluginTaskNotifyCommand::Test {
+                                    channel,
+                                    channel_id,
+                                    json_body,
+                                },
+                        },
+                },
+        } = parsed.command
+        else {
+            panic!("expected `plugin tasks notify test`");
+        };
+        assert_eq!(channel, "telegram");
+        assert_eq!(channel_id.as_deref(), Some("ch-1"));
+        assert_eq!(json_body.as_deref(), Some("draft.json"));
+
+        assert!(Cli::try_parse_from([
+            "aitoolbox",
+            "plugin",
+            "tasks",
+            "notify",
+            "test",
         ])
         .is_err());
     }

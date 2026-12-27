@@ -149,22 +149,177 @@ function missingReservedNamespaces(namespaces, endpointBlock) {
   });
 }
 
-/** Read the dispatch arms of routes_plugins_tasks.rs and rebuild their paths. */
+/** Extract one Rust function body by name (brace matching ignores strings/comments). */
+function functionBody(source, name) {
+  const header = new RegExp(`(?:pub\\s+)?(?:async\\s+)?fn\\s+${name}\\s*\\(`).exec(source);
+  if (!header) {
+    return null;
+  }
+  const open = source.indexOf('{', header.index + header[0].length);
+  if (open < 0) {
+    return null;
+  }
+  const close = findMatchingBrace(source, open);
+  return close < 0 ? null : source.slice(open + 1, close);
+}
+
+/** Map each dispatch handler name to its fixed subpath prefix (the default arm has none). */
+function dispatchHandlerPrefixes(dispatchBody) {
+  const prefixes = new Map();
+  const armPattern =
+    /Some\("([a-z][a-z0-9-]*)"\)\s*=>\s*([a-z_][a-z0-9_]*)|_\s*=>\s*([a-z_][a-z0-9_]*)/g;
+  for (const match of dispatchBody.matchAll(armPattern)) {
+    const literal = match[1];
+    const handler = literal ? match[2] : match[3];
+    prefixes.set(handler, literal ? [literal] : []);
+  }
+  return prefixes;
+}
+
+/** Split a tuple argument list on top-level commas. */
+function splitTopLevelTuple(text) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '(' || char === '[' || char === '{') {
+      depth += 1;
+    } else if (char === ')' || char === ']' || char === '}') {
+      depth -= 1;
+    } else if (char === ',' && depth === 0) {
+      parts.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail.length > 0) {
+    parts.push(tail);
+  }
+  return parts;
+}
+
+/** Parse the `(&Method::X, ...)` match arms of one dispatch handler body. */
+function parseMethodArms(body) {
+  const arms = [];
+  const marker = '(&Method::';
+  let cursor = 0;
+  while (cursor < body.length) {
+    const start = body.indexOf(marker, cursor);
+    if (start < 0) {
+      break;
+    }
+    let depth = 0;
+    let quote = null;
+    let escaped = false;
+    let close = -1;
+    for (let index = start; index < body.length; index += 1) {
+      const char = body[index];
+      if (quote) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === '\\') {
+          escaped = true;
+        } else if (char === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        quote = char;
+        continue;
+      }
+      if (char === '(') {
+        depth += 1;
+      } else if (char === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          close = index;
+          break;
+        }
+      }
+    }
+    if (close < 0) {
+      throw new Error('routes_plugins_tasks.rs: unterminated match arm tuple');
+    }
+    const after = body.slice(close + 1);
+    const arrow = after.indexOf('=>');
+    if (arrow >= 0 && !/[;{]/.test(after.slice(0, arrow))) {
+      const fields = splitTopLevelTuple(body.slice(start + 1, close));
+      const methodMatch = (fields[0] ?? '').match(/^&Method::([A-Z]+)$/);
+      if (methodMatch) {
+        arms.push({ method: methodMatch[1], fields: fields.slice(1) });
+      }
+    }
+    cursor = close + 1;
+  }
+  return arms;
+}
+
+/**
+ * Read the dispatch arms of routes_plugins_tasks.rs and rebuild every
+ * `/v1/plugins/tasks*` path. The top-level `dispatch` maps fixed subpaths
+ * (`scripts`, `cron-preview`, `notify`) to their handlers; each handler's
+ * method/length match arms then supply the remaining literal or `:id` segments.
+ */
 function parseTaskEndpoints(source) {
-  const dispatch = source.match(/pub async fn dispatch\([\s\S]*?\n\}/)?.[0] ?? source;
+  const dispatchBody = functionBody(source, 'dispatch');
+  if (!dispatchBody) {
+    throw new Error('routes_plugins_tasks.rs: dispatch() was not found');
+  }
+  const prefixes = dispatchHandlerPrefixes(dispatchBody);
+  if (!prefixes.has('dispatch_task')) {
+    throw new Error('routes_plugins_tasks.rs: dispatch() has no default dispatch_task arm');
+  }
   const endpoints = [];
-  const arm =
-    /\(&Method::(GET|POST|PATCH|PUT|DELETE),\s*(2|3|4),\s*(?:_|Some\([^)]*\)),\s*(?:_|Some\("([a-z-]+)"\))\)\s*=>/g;
-  for (const match of dispatch.matchAll(arm)) {
-    const [, method, depth, tail] = match;
-    let endpoint = '/v1/plugins/tasks';
-    if (Number(depth) >= 3) {
-      endpoint += '/:id';
+  for (const [handler, prefix] of prefixes) {
+    const handlerBody = functionBody(source, handler);
+    if (!handlerBody) {
+      throw new Error(`routes_plugins_tasks.rs: handler ${handler}() was not found`);
     }
-    if (tail) {
-      endpoint += `/${tail}`;
+    const baseSegments = ['plugins', 'tasks', ...prefix];
+    for (const arm of parseMethodArms(handlerBody)) {
+      const lengthText = (arm.fields[0] ?? '').trim();
+      const totalLength = Number(lengthText);
+      if (!Number.isInteger(totalLength) || totalLength < baseSegments.length) {
+        throw new Error(
+          `routes_plugins_tasks.rs: unsupported segment length '${lengthText}' in ${handler}`,
+        );
+      }
+      const segments = [...baseSegments];
+      for (let index = 0; index < totalLength - baseSegments.length; index += 1) {
+        const token = (arm.fields[1 + index] ?? '').trim();
+        const literal = token.match(/^Some\("([a-z][a-z0-9-]*)"\)$/);
+        if (literal) {
+          segments.push(literal[1]);
+          continue;
+        }
+        if (/^Some\(_?[A-Za-z][A-Za-z0-9_]*\)$/.test(token) || token === 'Some(_)') {
+          segments.push(':id');
+          continue;
+        }
+        throw new Error(
+          `routes_plugins_tasks.rs: unsupported segment pattern '${token}' in ${handler}`,
+        );
+      }
+      endpoints.push({ method: arm.method, path: `/v1/${segments.join('/')}` });
     }
-    endpoints.push({ method, path: endpoint });
   }
   const seen = new Set();
   return endpoints.filter(endpoint => {
@@ -374,11 +529,29 @@ function runSelfTests() {
     'GET    /v1/plugins/persona-settings',
     'GET    /v1/plugins/readers',
     'GET    /v1/plugins/tasks',
+    'POST   /v1/plugins/tasks',
     'GET    /v1/plugins/tasks/:id',
-    'GET    /v1/plugins/tasks/:id/runs?limit=',
     'PATCH  /v1/plugins/tasks/:id',
+    'DELETE /v1/plugins/tasks/:id',
+    'GET    /v1/plugins/tasks/:id/runs?limit=',
+    'DELETE /v1/plugins/tasks/:id/runs',
+    'POST   /v1/plugins/tasks/:id/duplicate',
     'POST   /v1/plugins/tasks/:id/run',
     'POST   /v1/plugins/tasks/:id/stop',
+    'POST   /v1/plugins/tasks/:id/action',
+    'POST   /v1/plugins/tasks/cron-preview',
+    'GET    /v1/plugins/tasks/scripts',
+    'POST   /v1/plugins/tasks/scripts',
+    'POST   /v1/plugins/tasks/scripts/import',
+    'POST   /v1/plugins/tasks/scripts/parse',
+    'POST   /v1/plugins/tasks/scripts/preview',
+    'GET    /v1/plugins/tasks/scripts/:id',
+    'PATCH  /v1/plugins/tasks/scripts/:id',
+    'DELETE /v1/plugins/tasks/scripts/:id',
+    'GET    /v1/plugins/tasks/scripts/:id/export',
+    'GET    /v1/plugins/tasks/notify',
+    'PUT    /v1/plugins/tasks/notify',
+    'POST   /v1/plugins/tasks/notify/test',
   ].join('\n');
 
   assert(
@@ -391,20 +564,139 @@ function runSelfTests() {
     'an undocumented reserved namespace must be flagged',
   );
 
-  const endpoints = parseTaskEndpoints(`
+  const fixtureSource = `
+pub async fn dispatch(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    query: &HashMap<String, String>,
+    body: &Value,
+) -> ApiResult<Value> {
+    match segments.get(2).map(String::as_str) {
+        Some("scripts") => dispatch_scripts(context, method, segments, body).await,
+        Some("cron-preview") => dispatch_cron_preview(method, segments, body),
+        Some("notify") => dispatch_notify(context, method, segments, body).await,
+        _ => dispatch_task(context, method, segments, query, body).await,
+    }
+}
+
+async fn dispatch_task(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    query: &HashMap<String, String>,
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = segments.get(2).map(String::as_str);
+    let tail = segments.get(3).map(String::as_str);
     match (method, segments.len(), id, tail) {
         (&Method::GET, 2, _, _) => list_tasks(context),
+        (&Method::POST, 2, _, _) => create_task(context, body).await,
         (&Method::GET, 3, Some(id), _) => get_task(context, id),
-        (&Method::GET, 4, Some(id), Some("runs")) => list_runs(context, id, query),
         (&Method::PATCH, 3, Some(id), _) => patch_task(context, id, body).await,
+        (&Method::DELETE, 3, Some(id), _) => delete_task(context, id, body).await,
+        (&Method::GET, 4, Some(id), Some("runs")) => list_runs(context, id, query),
+        (&Method::DELETE, 4, Some(id), Some("runs")) => clear_runs(context, id, body).await,
+        (&Method::POST, 4, Some(id), Some("duplicate")) => duplicate_task(context, id, body).await,
         (&Method::POST, 4, Some(id), Some("run")) => run_task(context, id).await,
         (&Method::POST, 4, Some(id), Some("stop")) => stop_task(context, id).await,
+        (&Method::POST, 4, Some(id), Some("action")) => action_task(context, id, body).await,
         _ => Err(task_route_error(method, segments)),
-    }`);
-  assert(endpoints.length === 6, 'the dispatch-arm parser must find 6 task endpoints');
+    }
+}
+
+fn dispatch_cron_preview(method: &Method, segments: &[String], body: &Value) -> ApiResult<Value> {
+    match (method, segments.len()) {
+        (&Method::POST, 3) => preview_cron(body),
+        _ => Err(task_route_error(method, segments)),
+    }
+}
+
+async fn dispatch_notify(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    body: &Value,
+) -> ApiResult<Value> {
+    let tail = segments.get(3).map(String::as_str);
+    match (method, segments.len(), tail) {
+        (&Method::GET, 3, _) => get_notify(context),
+        (&Method::PUT, 3, _) => save_notify(context, body).await,
+        (&Method::POST, 4, Some("test")) => test_notify(context, body).await,
+        _ => Err(task_route_error(method, segments)),
+    }
+}
+
+async fn dispatch_scripts(
+    context: &ServerContext,
+    method: &Method,
+    segments: &[String],
+    body: &Value,
+) -> ApiResult<Value> {
+    let id = segments.get(3).map(String::as_str);
+    let tail = segments.get(4).map(String::as_str);
+    match (method, segments.len(), id, tail) {
+        (&Method::GET, 3, _, _) => list_scripts(context),
+        (&Method::POST, 3, _, _) => save_script(context, body).await,
+        (&Method::POST, 4, Some("import"), _) => import_script(context, body).await,
+        (&Method::POST, 4, Some("parse"), _) => parse_script(body),
+        (&Method::POST, 4, Some("preview"), _) => preview_script(context, body).await,
+        (&Method::GET, 4, Some(id), _) if !is_reserved_script_segment(id) => {
+            get_script(context, id)
+        }
+        (&Method::PATCH, 4, Some(id), _) if !is_reserved_script_segment(id) => {
+            patch_script(context, id, body).await
+        }
+        (&Method::DELETE, 4, Some(id), _) if !is_reserved_script_segment(id) => {
+            delete_script(context, id, body).await
+        }
+        (&Method::GET, 5, Some(id), Some("export")) if !is_reserved_script_segment(id) => {
+            export_script(context, id)
+        }
+        _ => Err(task_route_error(method, segments)),
+    }
+}
+`;
+  const endpoints = parseTaskEndpoints(fixtureSource);
+  assert(endpoints.length === 24, 'the dispatch-arm parser must find 24 task endpoints');
+  const endpointKeys = new Set(endpoints.map(endpoint => `${endpoint.method} ${endpoint.path}`));
+  for (const expected of [
+    'POST /v1/plugins/tasks/cron-preview',
+    'GET /v1/plugins/tasks/scripts',
+    'POST /v1/plugins/tasks/scripts/import',
+    'POST /v1/plugins/tasks/scripts/preview',
+    'GET /v1/plugins/tasks/scripts/:id/export',
+    'GET /v1/plugins/tasks/notify',
+    'PUT /v1/plugins/tasks/notify',
+    'POST /v1/plugins/tasks/notify/test',
+  ]) {
+    assert(endpointKeys.has(expected), `the parser must include ${expected}`);
+  }
   assert(
     missingTaskEndpoints(endpoints, sampleBlock).length === 0,
     'a fully documented task endpoint set must pass',
+  );
+  const missingExportBlock = sampleBlock
+    .split('\n')
+    .filter(line => !/^\s*GET\s+\/v1\/plugins\/tasks\/scripts\/:id\/export(?=\s|\?|$)/.test(line))
+    .join('\n');
+  const missingExport = missingTaskEndpoints(endpoints, missingExportBlock);
+  assert(
+    missingExport.length === 1 &&
+      missingExport[0].method === 'GET' &&
+      missingExport[0].path === '/v1/plugins/tasks/scripts/:id/export',
+    'a missing script export endpoint must be flagged',
+  );
+  const missingNotifyTestBlock = sampleBlock
+    .split('\n')
+    .filter(line => !/^\s*POST\s+\/v1\/plugins\/tasks\/notify\/test(?=\s|\?|$)/.test(line))
+    .join('\n');
+  assert(
+    missingTaskEndpoints(endpoints, missingNotifyTestBlock).some(
+      endpoint =>
+        endpoint.method === 'POST' && endpoint.path === '/v1/plugins/tasks/notify/test',
+    ),
+    'a missing notify test endpoint must be flagged',
   );
   assert(
     missingTaskEndpoints([{ method: 'PATCH', path: '/v1/plugins/tasks/:id' }], sampleBlock)
@@ -421,7 +713,7 @@ function runSelfTests() {
     'a prefix-only endpoint must be flagged',
   );
   assert(
-    missingTaskEndpoints([{ method: 'DELETE', path: '/v1/plugins/tasks/:id' }], sampleBlock)
+    missingTaskEndpoints([{ method: 'PUT', path: '/v1/plugins/tasks/:id' }], sampleBlock)
       .length === 1,
     'a missing method must be flagged',
   );
@@ -582,6 +874,17 @@ const [cliDoc, pluginsDoc, skillDoc, tasksTypes, pageBridge, reservedNamespaces,
   ]);
 
 const failures = [];
+if (taskEndpoints.length === 0) {
+  failures.push(
+    fail(
+      CLI_DOC,
+      1,
+      '/v1/plugins/tasks',
+      'could not parse any task endpoints from routes_plugins_tasks.rs',
+      'check parseTaskEndpoints or restore the task dispatch arms',
+    ),
+  );
+}
 const five = sectionFive(cliDoc);
 if (!five) {
   failures.push(

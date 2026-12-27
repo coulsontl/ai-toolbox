@@ -35,6 +35,8 @@ export interface TaskDeclarativeFormProps {
   clearSecrets?: string[];
   onSecretChange: (key: string, value: string) => void;
   onClearSecretChange: (key: string, clear: boolean) => void;
+  /** Preview mode: reuse saved secrets read-only without offering a clear action. */
+  savedSecretsLocked?: boolean;
   actions?: PluginTaskActionDef[];
   onAction?: (action: PluginTaskActionDef) => void | Promise<void>;
   actionBusyId?: string | null;
@@ -54,6 +56,7 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
   clearSecrets = [],
   onSecretChange,
   onClearSecretChange,
+  savedSecretsLocked = false,
   actions = [],
   onAction,
   actionBusyId = null,
@@ -134,6 +137,15 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
     const saved = Boolean(savedSecrets[field.key]);
     const cleared = clearSecrets.includes(field.key);
     if (!saved && !cleared) return null;
+    if (savedSecretsLocked) {
+      return (
+        <div className={styles.secretRow}>
+          <span className={styles.secretLockedHint}>
+            {t('plugins.tasks.form.secretPreviewReuseHint')}
+          </span>
+        </div>
+      );
+    }
     return (
       <div className={styles.secretRow}>
         <button
@@ -156,7 +168,11 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
 
   const secretPlaceholder = (field: PluginTaskFieldDef) => {
     if (clearSecrets.includes(field.key)) return t('plugins.tasks.form.secretClearedPlaceholder');
-    if (savedSecrets[field.key]) return t('plugins.tasks.form.secretSavedPlaceholder');
+    if (savedSecrets[field.key]) {
+      return savedSecretsLocked
+        ? t('plugins.tasks.form.secretReusePlaceholder')
+        : t('plugins.tasks.form.secretSavedPlaceholder');
+    }
     return field.placeholder || '';
   };
 

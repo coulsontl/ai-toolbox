@@ -41,6 +41,59 @@ export const TASK_CRON_PRESETS: TaskCronPreset[] = [
   { id: 'mondayNine', expr: '0 9 * * 1' },
 ];
 
+/** Common IANA time zones offered by the task schedule editor. */
+export const TASK_TIMEZONE_PRESETS: string[] = [
+  'Asia/Shanghai',
+  'UTC',
+  'Asia/Tokyo',
+  'Asia/Singapore',
+  'Asia/Hong_Kong',
+  'America/New_York',
+  'America/Los_Angeles',
+  'Europe/London',
+];
+
+/**
+ * Time zone options for a schedule editor.
+ *
+ * An existing custom IANA zone stays selectable at the top so editing a task
+ * never silently drops a value that is not in the preset list.
+ */
+export const taskTimezoneOptions = (current?: string | null): string[] => {
+  const trimmed = (current ?? '').trim();
+  if (!trimmed || TASK_TIMEZONE_PRESETS.includes(trimmed)) {
+    return [...TASK_TIMEZONE_PRESETS];
+  }
+  return [trimmed, ...TASK_TIMEZONE_PRESETS];
+};
+
+/** Whether any field of the script stores a secret value. */
+export const taskHasSecretFields = (fields: PluginTaskFieldDef[]): boolean =>
+  fields.some((field) => Boolean(field.secret) || field.type === 'password');
+
+/**
+ * Task values without secret/password fields.
+ *
+ * Used when loading a task instance into the script preview: secrets are never
+ * copied into preview form values; the backend decrypts them from the task
+ * when `sourceTaskId` is supplied.
+ */
+export const nonSecretTaskValues = (
+  fields: PluginTaskFieldDef[],
+  values?: Record<string, unknown> | null,
+): Record<string, unknown> => {
+  const secretKeys = new Set(
+    fields
+      .filter((field) => Boolean(field.secret) || field.type === 'password')
+      .map((field) => field.key),
+  );
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(values ?? {})) {
+    if (!secretKeys.has(key)) result[key] = value;
+  }
+  return result;
+};
+
 export type TaskSourceFilter = 'all' | PluginTaskSource;
 export type TaskStatusFilter = 'all' | 'enabled' | 'running' | 'error';
 
@@ -114,15 +167,8 @@ export const validateDeclarativeFields = (
 
 const padTimePart = (value: number): string => String(value).padStart(2, '0');
 
-/** Human-readable schedule summary for tables and script cards. */
-export const formatTaskScheduleSummary = (
-  schedule: PluginTaskSchedule,
-  t: TFunction,
-): string => {
-  if (schedule.kind === 'interval') {
-    return t('plugins.tasks.schedule.intervalSummary', { minutes: schedule.minutes });
-  }
-  const parts = schedule.expr.trim().split(/\s+/);
+const formatCronScheduleSummary = (expr: string, t: TFunction): string => {
+  const parts = expr.trim().split(/\s+/);
   if (parts.length === 5) {
     const [minute, hour, dayOfMonth, month, dayOfWeek] = parts;
     const fixedDay = /^\d{1,2}$/.test(minute)
@@ -142,7 +188,22 @@ export const formatTaskScheduleSummary = (
       return t('plugins.tasks.schedule.everyMinutes', { minutes: Number(everyMinutes[1]) });
     }
   }
-  return t('plugins.tasks.schedule.cronSummary', { expr: schedule.expr.trim() });
+  return t('plugins.tasks.schedule.cronSummary', { expr: expr.trim() });
+};
+
+/** Human-readable schedule summary for tables and script cards. */
+export const formatTaskScheduleSummary = (
+  schedule: PluginTaskSchedule,
+  t: TFunction,
+): string => {
+  if (schedule.kind === 'interval') {
+    return t('plugins.tasks.schedule.intervalSummary', { minutes: schedule.minutes });
+  }
+  const summary = formatCronScheduleSummary(schedule.expr, t);
+  const timezone = schedule.timezone?.trim();
+  return timezone
+    ? t('plugins.tasks.schedule.withTimezone', { summary, timezone })
+    : summary;
 };
 
 /** Compact, locale-neutral duration for dense table cells. */
@@ -167,17 +228,27 @@ export const formatTaskDuration = (milliseconds: number | null | undefined): str
 export const formatTaskTimestamp = (
   milliseconds: number | null | undefined,
   language?: string,
+  timeZone?: string | null,
 ): string => {
   if (milliseconds === null || milliseconds === undefined || !Number.isFinite(milliseconds)) {
     return '';
   }
   const date = new Date(milliseconds);
   if (Number.isNaN(date.getTime())) return '';
+  const options: Intl.DateTimeFormatOptions = {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  };
+  const zone = timeZone?.trim();
+  if (zone) {
+    try {
+      return new Intl.DateTimeFormat(language || undefined, { ...options, timeZone: zone }).format(date);
+    } catch {
+      // Fall back to the local timezone when the stored IANA name is invalid.
+    }
+  }
   try {
-    return new Intl.DateTimeFormat(language || undefined, {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    }).format(date);
+    return new Intl.DateTimeFormat(language || undefined, options).format(date);
   } catch {
     return date.toLocaleString();
   }

@@ -71,11 +71,12 @@
   display: grid;
   min-width: 0;
   grid-template-columns: 108px minmax(0, 1fr);
-  align-items: center;
+  align-items: start;
   gap: 12px;
 }
 
 .formLabel {
+  padding-top: 6px;
   color: var(--pl-text-secondary);
   font-size: 12px;
   line-height: 1.4;
@@ -123,6 +124,11 @@
 
 .presetSelect {
   width: 220px;
+  max-width: 100%;
+}
+
+.timezoneSelect {
+  width: 240px;
   max-width: 100%;
 }
 
@@ -823,7 +829,7 @@
 .channelFieldRow {
   display: grid;
   min-width: 0;
-  grid-template-columns: 80px minmax(0, 1fr);
+  grid-template-columns: 108px minmax(0, 1fr);
   align-items: start;
   gap: 10px;
 }
@@ -865,6 +871,7 @@
   }
 
   .formLabel {
+    padding-top: 0;
     text-align: left;
   }
 

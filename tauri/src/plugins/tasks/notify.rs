@@ -18,8 +18,8 @@ use crate::plugins::paths::PluginPaths;
 
 use super::store::{self, now_ms};
 use super::types::{
-    TaskNotifyChannelKind, TaskNotifyChannelRecord, TaskNotifySettingsPatch,
-    TaskNotifySettingsRecord,
+    TaskNotifyChannelKind, TaskNotifyChannelRecord, TaskNotifyMessageFormat,
+    TaskNotifySettingsPatch, TaskNotifySettingsRecord,
 };
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,14 +113,311 @@ fn parsed_errmsg(parsed: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-async fn send_wecom(client: &Client, url: &str, title: &str, body: &str) -> Result<(), String> {
-    let url = validate_http_url(url, "WeCom webhook URL")?;
-    let payload = json!({
-        "msgtype": "markdown",
-        "markdown": {
-            "content": format!("### {title}\n{body}"),
-        },
-    });
+fn plain_content(title: &str, body: &str) -> String {
+    if body.trim().is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n{body}")
+    }
+}
+
+fn is_separator_line(trimmed: &str) -> bool {
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && trimmed.len() >= 3 && chars.all(|ch| ch == first)
+}
+
+fn strip_heading_prefix(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|byte| *byte == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &line[hashes..];
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    if rest.chars().next().is_some_and(|ch| ch.is_whitespace()) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_block_markers(text: &str) -> String {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let trimmed_start = line.trim_start();
+        let indent = &line[..line.len() - trimmed_start.len()];
+        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+            continue;
+        }
+        if is_separator_line(trimmed_start.trim_end()) {
+            continue;
+        }
+        let mut content = trimmed_start;
+        while let Some(rest) = content.strip_prefix('>') {
+            content = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        if let Some(rest) = strip_heading_prefix(content) {
+            content = rest;
+        }
+        if let Some(rest) = content
+            .strip_prefix("- ")
+            .or_else(|| content.strip_prefix("* "))
+            .or_else(|| content.strip_prefix("+ "))
+        {
+            lines.push(format!("{indent}• {rest}"));
+        } else {
+            lines.push(format!("{indent}{}", content.trim_end()));
+        }
+    }
+    lines.join("\n")
+}
+
+fn find_font_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    if chars.get(index) == Some(&'/') {
+        index += 1;
+    }
+    for expected in ['f', 'o', 'n', 't'] {
+        let ch = chars.get(index)?;
+        if !ch.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        index += 1;
+    }
+    match chars.get(index)? {
+        '>' => Some(index),
+        ch if ch.is_whitespace() || *ch == '/' => {
+            let mut cursor = index + 1;
+            while let Some(ch) = chars.get(cursor) {
+                if *ch == '>' {
+                    return Some(cursor);
+                }
+                if *ch == '<' || *ch == '\n' {
+                    return None;
+                }
+                cursor += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn strip_font_tags(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '<' {
+            if let Some(end) = find_font_tag_end(&chars, index) {
+                index = end + 1;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn parse_link_target(chars: &[char], open_bracket: usize) -> Option<(String, String, usize)> {
+    let mut cursor = open_bracket + 1;
+    let label_start = cursor;
+    while cursor < chars.len() && chars[cursor] != ']' {
+        if chars[cursor] == '[' || chars[cursor] == '\n' {
+            return None;
+        }
+        cursor += 1;
+    }
+    if cursor >= chars.len() {
+        return None;
+    }
+    let label: String = chars[label_start..cursor].iter().collect();
+    if chars.get(cursor + 1) != Some(&'(') {
+        return None;
+    }
+    cursor += 2;
+    let url_start = cursor;
+    while cursor < chars.len() && chars[cursor] != ')' {
+        if chars[cursor] == '\n' {
+            return None;
+        }
+        cursor += 1;
+    }
+    if cursor >= chars.len() {
+        return None;
+    }
+    let url: String = chars[url_start..cursor].iter().collect();
+    Some((label.trim().to_string(), url.trim().to_string(), cursor + 1))
+}
+
+fn strip_links_and_images(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let is_image = chars[index] == '!' && chars.get(index + 1) == Some(&'[');
+        let is_link = chars[index] == '[';
+        if is_image || is_link {
+            let open_bracket = if is_image { index + 1 } else { index };
+            if let Some((label, url, end)) = parse_link_target(&chars, open_bracket) {
+                if is_image {
+                    if label.is_empty() {
+                        out.push_str(&url);
+                    } else {
+                        out.push_str(&label);
+                    }
+                } else if label == url {
+                    out.push_str(&url);
+                } else {
+                    out.push_str(&format!("{label} ({url})"));
+                }
+                index = end;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn strip_emphasis(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut in_star_emphasis = false;
+    let mut last_emitted: Option<char> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\n' {
+            in_star_emphasis = false;
+            out.push(ch);
+            last_emitted = Some(ch);
+            index += 1;
+            continue;
+        }
+        if ch == '*' && chars.get(index + 1) == Some(&'*') {
+            index += 2;
+            continue;
+        }
+        if ch == '~' && chars.get(index + 1) == Some(&'~') {
+            index += 2;
+            continue;
+        }
+        if ch == '`' {
+            index += 1;
+            continue;
+        }
+        if ch == '*' {
+            let next_is_text = chars
+                .get(index + 1)
+                .is_some_and(|next| !next.is_whitespace() && *next != '\n');
+            let prev_is_text = last_emitted.is_some_and(|prev| !prev.is_whitespace());
+            if !in_star_emphasis {
+                if next_is_text {
+                    in_star_emphasis = true;
+                    index += 1;
+                    continue;
+                }
+            } else if prev_is_text {
+                in_star_emphasis = false;
+                index += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        last_emitted = Some(ch);
+        index += 1;
+    }
+    out
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut newline_run = 0;
+    for ch in text.trim().chars() {
+        if ch == '\n' {
+            newline_run += 1;
+            if newline_run <= 2 {
+                result.push('\n');
+            }
+        } else {
+            newline_run = 0;
+            result.push(ch);
+        }
+    }
+    result.trim().to_string()
+}
+
+/// Remove common Markdown and WeCom formatting markers for plain-text pushes.
+pub(crate) fn strip_markdown(text: &str) -> String {
+    let without_blocks = strip_block_markers(text);
+    let without_tags = strip_font_tags(&without_blocks);
+    let with_links = strip_links_and_images(&without_tags);
+    let without_emphasis = strip_emphasis(&with_links);
+    collapse_blank_lines(&without_emphasis)
+}
+
+fn text_content(strip_markdown_enabled: bool, title: &str, body: &str) -> String {
+    if strip_markdown_enabled {
+        plain_content(&strip_markdown(title), &strip_markdown(body))
+    } else {
+        plain_content(title, body)
+    }
+}
+
+fn build_wecom_payload(
+    format: TaskNotifyMessageFormat,
+    strip_markdown_enabled: bool,
+    title: &str,
+    body: &str,
+) -> Value {
+    match format {
+        TaskNotifyMessageFormat::Text => json!({
+            "msgtype": "text",
+            "text": { "content": text_content(strip_markdown_enabled, title, body) },
+        }),
+        TaskNotifyMessageFormat::Markdown => json!({
+            "msgtype": "markdown",
+            "markdown": { "content": format!("### {title}\n{body}") },
+        }),
+    }
+}
+
+fn build_dingtalk_payload(
+    format: TaskNotifyMessageFormat,
+    strip_markdown_enabled: bool,
+    title: &str,
+    body: &str,
+) -> Value {
+    match format {
+        TaskNotifyMessageFormat::Text => json!({
+            "msgtype": "text",
+            "text": { "content": text_content(strip_markdown_enabled, title, body) },
+        }),
+        TaskNotifyMessageFormat::Markdown => json!({
+            "msgtype": "markdown",
+            "markdown": {
+                "title": title,
+                "text": format!("### {title}\n{body}"),
+            },
+        }),
+    }
+}
+
+async fn send_wecom(
+    client: &Client,
+    channel: &TaskNotifyChannelRecord,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    let url = validate_http_url(&channel.url, "WeCom webhook URL")?;
+    let payload = build_wecom_payload(channel.message_format, channel.strip_markdown, title, body);
     let response = client
         .post(&url)
         .timeout(NOTIFY_TIMEOUT)
@@ -196,13 +493,8 @@ async fn send_dingtalk(
         let secret = store::decrypt_notify_secret(paths, &channel.secret_enc, "DingTalk secret")?;
         url = signed_dingtalk_url(&url, &secret, now_ms())?;
     }
-    let payload = json!({
-        "msgtype": "markdown",
-        "markdown": {
-            "title": title,
-            "text": format!("### {title}\n{body}"),
-        },
-    });
+    let payload =
+        build_dingtalk_payload(channel.message_format, channel.strip_markdown, title, body);
     let response = client
         .post(&url)
         .timeout(NOTIFY_TIMEOUT)
@@ -399,7 +691,7 @@ async fn send_channel(
     data: &Value,
 ) -> Result<(), String> {
     match channel.kind {
-        TaskNotifyChannelKind::Wecom => send_wecom(client, &channel.url, title, body).await,
+        TaskNotifyChannelKind::Wecom => send_wecom(client, channel, title, body).await,
         TaskNotifyChannelKind::Dingtalk => send_dingtalk(client, paths, channel, title, body).await,
         TaskNotifyChannelKind::Webhook => {
             send_webhook(client, paths, channel, event, title, body, data).await
@@ -554,6 +846,176 @@ mod tests {
     fn signed_dingtalk_url_rejects_non_http_bases() {
         assert!(signed_dingtalk_url("file:///etc/passwd", "secret", 1).is_err());
         assert!(signed_dingtalk_url("", "secret", 1).is_err());
+    }
+
+    #[test]
+    fn wecom_payload_supports_markdown_and_text_formats() {
+        let markdown =
+            build_wecom_payload(TaskNotifyMessageFormat::Markdown, true, "Title", "Body");
+        assert_eq!(
+            markdown,
+            json!({
+                "msgtype": "markdown",
+                "markdown": { "content": "### Title\nBody" },
+            })
+        );
+
+        let text = build_wecom_payload(TaskNotifyMessageFormat::Text, true, "Title", "Body");
+        assert_eq!(
+            text,
+            json!({
+                "msgtype": "text",
+                "text": { "content": "Title\nBody" },
+            })
+        );
+
+        let empty_body = build_wecom_payload(TaskNotifyMessageFormat::Text, true, "Title", "   ");
+        assert_eq!(
+            empty_body,
+            json!({
+                "msgtype": "text",
+                "text": { "content": "Title" },
+            })
+        );
+    }
+
+    #[test]
+    fn dingtalk_payload_supports_markdown_and_text_formats() {
+        let markdown =
+            build_dingtalk_payload(TaskNotifyMessageFormat::Markdown, true, "Title", "Body");
+        assert_eq!(
+            markdown,
+            json!({
+                "msgtype": "markdown",
+                "markdown": { "title": "Title", "text": "### Title\nBody" },
+            })
+        );
+
+        let text = build_dingtalk_payload(TaskNotifyMessageFormat::Text, true, "Title", "Body");
+        assert_eq!(
+            text,
+            json!({
+                "msgtype": "text",
+                "text": { "content": "Title\nBody" },
+            })
+        );
+
+        let empty_body = build_dingtalk_payload(TaskNotifyMessageFormat::Text, true, "Title", "\n");
+        assert_eq!(
+            empty_body,
+            json!({
+                "msgtype": "text",
+                "text": { "content": "Title" },
+            })
+        );
+    }
+
+    #[test]
+    fn strip_markdown_removes_formatting_and_keeps_text() {
+        let input = concat!(
+            "# Heading\n",
+            "\n",
+            "> quoted **bold**\n",
+            "\n",
+            "- item one\n",
+            "* item two\n",
+            "+ item three\n",
+            "\n",
+            "---\n",
+            "\n",
+            "<font color=\"info\">green</font> text\n",
+            "\n",
+            "![logo](https://example.com/logo.png) ![ ](https://example.com/empty.png) ",
+            "[docs](https://example.com/docs) [https://example.com/same](https://example.com/same)\n",
+            "\n",
+            "Use `snake_case` and snake_case and ~~old~~ and *italic*.\n",
+            "\n",
+            "```js\n",
+            "const a = 1;\n",
+            "```\n",
+            "\n",
+            "\n",
+            "\n",
+            "end",
+        );
+        let stripped = strip_markdown(input);
+        assert!(stripped.contains("Heading"), "{stripped}");
+        assert!(!stripped.contains('#'), "{stripped}");
+        assert!(stripped.contains("quoted bold"), "{stripped}");
+        assert!(!stripped.contains('>'), "{stripped}");
+        assert!(stripped.contains("• item one"), "{stripped}");
+        assert!(stripped.contains("• item two"), "{stripped}");
+        assert!(stripped.contains("• item three"), "{stripped}");
+        assert!(!stripped.contains("---"), "{stripped}");
+        assert!(stripped.contains("green text"), "{stripped}");
+        assert!(!stripped.contains("<font"), "{stripped}");
+        assert!(stripped.contains("logo"), "{stripped}");
+        assert!(!stripped.contains("![logo]"), "{stripped}");
+        assert!(
+            stripped.contains("https://example.com/empty.png"),
+            "{stripped}"
+        );
+        assert!(
+            stripped.contains("docs (https://example.com/docs)"),
+            "{stripped}"
+        );
+        assert!(stripped.contains("https://example.com/same"), "{stripped}");
+        assert!(
+            !stripped.contains("[https://example.com/same]"),
+            "{stripped}"
+        );
+        assert!(
+            stripped.contains("Use snake_case and snake_case and old and italic."),
+            "{stripped}"
+        );
+        assert!(!stripped.contains('`'), "{stripped}");
+        assert!(!stripped.contains('~'), "{stripped}");
+        assert!(!stripped.contains('*'), "{stripped}");
+        assert!(stripped.contains("const a = 1;"), "{stripped}");
+        assert!(!stripped.contains("```"), "{stripped}");
+        assert!(!stripped.contains("\n\n\n"), "{stripped}");
+        assert!(stripped.ends_with("end"), "{stripped}");
+    }
+
+    #[test]
+    fn strip_markdown_keeps_image_url_when_alt_is_empty() {
+        let stripped = strip_markdown("![](https://example.com/a.png)");
+        assert_eq!(stripped, "https://example.com/a.png");
+        let stripped = strip_markdown("[same](https://example.com/x)");
+        assert_eq!(stripped, "same (https://example.com/x)");
+        let stripped = strip_markdown("[https://example.com/x](https://example.com/x)");
+        assert_eq!(stripped, "https://example.com/x");
+    }
+
+    #[test]
+    fn text_payloads_honor_strip_markdown() {
+        let stripped = build_wecom_payload(
+            TaskNotifyMessageFormat::Text,
+            true,
+            "**Title**",
+            "**Bold** body",
+        );
+        assert_eq!(stripped["text"]["content"], "Title\nBold body");
+
+        let raw = build_wecom_payload(
+            TaskNotifyMessageFormat::Text,
+            false,
+            "**Title**",
+            "**Bold** body",
+        );
+        assert_eq!(raw["text"]["content"], "**Title**\n**Bold** body");
+
+        let stripped =
+            build_dingtalk_payload(TaskNotifyMessageFormat::Text, true, "Title", "- item");
+        assert_eq!(stripped["text"]["content"], "Title\n• item");
+
+        let raw = build_dingtalk_payload(TaskNotifyMessageFormat::Text, false, "Title", "- item");
+        assert_eq!(raw["text"]["content"], "Title\n- item");
+
+        // Markdown payloads never strip markers.
+        let markdown =
+            build_wecom_payload(TaskNotifyMessageFormat::Markdown, true, "**Title**", "Body");
+        assert_eq!(markdown["markdown"]["content"], "### **Title**\nBody");
     }
 
     /// Serve exactly one HTTP request and reply with `body`, so tests never
@@ -724,7 +1186,13 @@ mod tests {
             r#"{"errcode":40001,"errmsg":"invalid credential"}"#,
         )
         .await;
-        let error = send_wecom(&Client::new(), &url, "title", "body")
+        let channel = TaskNotifyChannelRecord {
+            id: "wecom-1".to_string(),
+            kind: TaskNotifyChannelKind::Wecom,
+            url,
+            ..Default::default()
+        };
+        let error = send_wecom(&Client::new(), &channel, "title", "body")
             .await
             .unwrap_err();
         assert!(error.contains("WeCom send failed"), "{error}");

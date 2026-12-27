@@ -100,11 +100,30 @@ pub fn redact_value(value: &mut Value) {
     }
 }
 
+/// Whether a JSON key/value pair is the `savedSecrets` presence-flag map of a
+/// `ScheduledTaskView` (`{ "cookie": true, "token": true }`).
+///
+/// The values are booleans that tell the UI which secret keys are stored, not
+/// credentials themselves. A map holding anything other than booleans keeps
+/// the normal redaction path so a leaked string can never hide behind a flag.
+fn is_saved_secrets_flag_map(key: &str, value: &Value) -> bool {
+    if key != "savedSecrets" {
+        return false;
+    }
+    value
+        .as_object()
+        .is_some_and(|map| map.values().all(|entry| matches!(entry, Value::Bool(_))))
+}
+
 fn redact_object(object: &mut Map<String, Value>) {
     let declare_option_object = is_declarative_option_object(object);
     for (key, value) in object.iter_mut() {
         if declare_option_object && key == "key" {
             // `options[].key` is a declarative slug, not a credential.
+            continue;
+        }
+        if is_saved_secrets_flag_map(key, value) {
+            // Presence flags stay booleans; the secret values never live here.
             continue;
         }
         if is_secret_key(key, value) {
@@ -161,6 +180,11 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
         || normalized == "hasoverrideapikey"
         || normalized == "hasaccesstoken"
         || normalized == "requiresaccesstoken"
+        // Task notification channel views reduce stored credentials to
+        // boolean presence flags; they are metadata, not secrets.
+        || normalized == "hassecret"
+        || normalized == "hasbottoken"
+        || normalized == "hasdevicekey"
         || normalized == "apikeyenv"
         || normalized.ends_with("apikeyenv")
         || normalized == "apikeypreview"
@@ -226,6 +250,9 @@ fn is_secret_key(key: &str, value: &Value) -> bool {
             // heuristic below.
             | "accesskey"
             | "secretkey"
+            // Bark notification device keys can be shorter than the generic
+            // `*key` credential-length heuristic.
+            | "devicekey"
             | "authorization"
             | "cookie"
             | "setcookie"
@@ -1321,5 +1348,99 @@ mod tests {
         ] {
             assert!(!is_secret_header_name(name), "{name} must stay visible");
         }
+    }
+
+    #[test]
+    fn task_notify_presence_flags_survive_while_credentials_are_masked() {
+        let mut value = json!({
+            "desktop": { "enabled": true },
+            "channels": [{
+                "id": "ch-1",
+                "kind": "webhook",
+                "name": "Hooks",
+                "enabled": true,
+                "url": "https://hooks.example.com/x",
+                "hasSecret": true,
+                "hasHeaders": false,
+                "headerNames": ["Authorization"],
+                "hasBotToken": true,
+                "hasDeviceKey": true,
+                // Real credential values must still be masked strictly, even a
+                // short Bark device key that the `*key` heuristic would keep.
+                "secret": "webhook-secret-value",
+                "botToken": "123456:telegram-bot-token",
+                "deviceKey": "bark-device-key",
+                "cookie": "session=abc123"
+            }]
+        });
+
+        redact_value(&mut value);
+
+        let channel = &value["channels"][0];
+        assert_eq!(channel["hasSecret"], true);
+        assert_eq!(channel["hasHeaders"], false);
+        assert_eq!(channel["hasBotToken"], true);
+        assert_eq!(channel["hasDeviceKey"], true);
+        assert_eq!(channel["headerNames"], json!(["Authorization"]));
+        assert_eq!(channel["secret"], REDACTED);
+        assert_eq!(channel["botToken"], REDACTED);
+        assert_eq!(channel["deviceKey"], REDACTED);
+        assert_eq!(channel["cookie"], REDACTED);
+
+        let text = value.to_string();
+        for secret in [
+            "webhook-secret-value",
+            "123456:telegram-bot-token",
+            "bark-device-key",
+            "session=abc123",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+    }
+
+    #[test]
+    fn saved_secret_presence_flags_survive_redaction_while_plain_values_mask() {
+        let mut value = json!({
+            "id": "task-1",
+            "savedSecrets": { "cookie": true, "token": true, "password": false },
+            "values": {
+                "cookie": "session=abc123",
+                "token": "tok-live-value",
+                "account": "alice"
+            }
+        });
+
+        redact_value(&mut value);
+
+        // The presence map keeps its booleans...
+        assert_eq!(
+            value["savedSecrets"],
+            json!({ "cookie": true, "token": true, "password": false })
+        );
+        // ...while the same-named plain values are still masked.
+        assert_eq!(value["values"]["cookie"], REDACTED);
+        assert_eq!(value["values"]["token"], REDACTED);
+        assert_eq!(value["values"]["account"], "alice");
+        let text = value.to_string();
+        for secret in ["session=abc123", "tok-live-value"] {
+            assert!(!text.contains(secret), "'{secret}' leaked in {text}");
+        }
+
+        // A non-boolean entry disables the exemption: the whole map takes the
+        // normal redaction path so a string can never hide behind the flag.
+        let mut mixed = json!({
+            "savedSecrets": { "cookie": "session=abc123", "token": true }
+        });
+        redact_value(&mut mixed);
+        assert_eq!(mixed["savedSecrets"]["cookie"], REDACTED);
+        assert_eq!(mixed["savedSecrets"]["token"], REDACTED);
+        assert!(!mixed.to_string().contains("session=abc123"));
+
+        // Only the exact `savedSecrets` key gets the exemption.
+        let mut other = json!({
+            "secretFlags": { "cookie": true }
+        });
+        redact_value(&mut other);
+        assert_eq!(other["secretFlags"]["cookie"], REDACTED);
     }
 }

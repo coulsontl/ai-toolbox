@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Settings2,
   Trash2,
   Wand2,
   X,
@@ -45,6 +46,10 @@ import {
   TASK_CRON_PRESETS,
   defaultValuesForFields,
   formatTaskDuration,
+  nonSecretTaskValues,
+  taskHasSecretFields,
+  taskStatusLabel,
+  taskTimezoneOptions,
   type TaskCronPresetId,
 } from '../utils/taskHelpers';
 import {
@@ -62,6 +67,10 @@ interface TaskScriptEditorModalProps {
   open: boolean;
   /** Existing script to edit; `null` starts a new unsaved script. */
   script: PluginTaskScript | null;
+  /** Task instances that reference this script; used to reuse real params and secrets in preview. */
+  relatedTasks?: PluginTaskView[];
+  /** Close the editor and open the task configuration drawer for this instance. */
+  onOpenTaskConfig?: (task: PluginTaskView) => void;
   onClose: () => void;
   onSaved: (saved: PluginTaskScript, createdTask: PluginTaskView | null) => void;
 }
@@ -70,6 +79,7 @@ type EditorTab = 'ui' | 'basic' | 'code';
 type CodeNotice = { type: InlineNoticeType; title: string };
 
 const SCHEDULE_SENTINEL = '__schedule__';
+const NO_SOURCE_TASK = '__form_defaults__';
 const DEFAULT_SCHEDULE: PluginTaskSchedule = { kind: 'cron', expr: '0 9 * * *' };
 const OPTION_FIELD_TYPES = new Set(['select', 'segmented', 'multiselect']);
 const EMPTY_SAVED_SECRETS: Record<string, boolean> = {};
@@ -112,6 +122,8 @@ const isOptionFieldType = (type: string): boolean => OPTION_FIELD_TYPES.has(type
 const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
   open,
   script,
+  relatedTasks = [],
+  onOpenTaskConfig,
   onClose,
   onSaved,
 }) => {
@@ -136,6 +148,11 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
   const [previewOutcome, setPreviewOutcome] = React.useState<PluginTaskOutcome | null>(null);
   const [previewBusyId, setPreviewBusyId] = React.useState<string | null>(null);
   const [previewLogs, setPreviewLogs] = React.useState('');
+  const [previewSourceTaskId, setPreviewSourceTaskId] = React.useState<string | null>(null);
+
+  const selectedSourceTask = previewSourceTaskId
+    ? relatedTasks.find((task) => task.id === previewSourceTaskId) ?? null
+    : null;
 
   React.useEffect(() => {
     if (!open) return;
@@ -156,6 +173,7 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
     setPreviewOutcome(null);
     setPreviewBusyId(null);
     setPreviewLogs('');
+    setPreviewSourceTaskId(null);
   }, [open, script]);
 
   const applyDraft = React.useCallback((next: PluginTaskScript) => {
@@ -168,6 +186,20 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
 
   const updateDraft = (patch: Partial<PluginTaskScript>) => {
     applyDraft({ ...draft, ...patch });
+  };
+
+  const updateCronSchedule = (patch: { expr?: string; timezone?: string | null }) => {
+    const base: Extract<PluginTaskSchedule, { kind: 'cron' }> = draft.defaultSchedule?.kind === 'cron'
+      ? draft.defaultSchedule
+      : DEFAULT_SCHEDULE as Extract<PluginTaskSchedule, { kind: 'cron' }>;
+    const nextExpr = patch.expr ?? base.expr;
+    const nextTimezone = patch.timezone !== undefined
+      ? (patch.timezone ?? '').trim()
+      : (base.timezone ?? '').trim();
+    const nextSchedule: PluginTaskSchedule = nextTimezone
+      ? { kind: 'cron', expr: nextExpr, timezone: nextTimezone }
+      : { kind: 'cron', expr: nextExpr };
+    updateDraft({ defaultSchedule: nextSchedule });
   };
 
   const cronPresetLabel = (presetId: TaskCronPresetId): string => {
@@ -497,6 +529,20 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
 
   // ---- preview -------------------------------------------------------------
 
+  const handlePreviewSourceTaskChange = (value: string) => {
+    const taskId = value === NO_SOURCE_TASK ? null : value;
+    const task = taskId ? relatedTasks.find((candidate) => candidate.id === taskId) ?? null : null;
+    setPreviewSourceTaskId(task?.id ?? null);
+    const defaults = defaultValuesForFields(draft.fields ?? []);
+    setPreviewValues(task
+      ? { ...defaults, ...nonSecretTaskValues(draft.fields ?? [], task.values) }
+      : defaults);
+    setPreviewStorage({});
+    setPreviewStatus({});
+    setPreviewOutcome(null);
+    setPreviewLogs('');
+  };
+
   const previewSecretValues = React.useMemo(() => {
     const values: Record<string, string> = {};
     for (const field of draft.fields ?? []) {
@@ -537,6 +583,7 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
         actionId,
         valuesForRun,
         previewStorage,
+        selectedSourceTask?.id ?? null,
       );
       const outcome = result.outcome;
       setPreviewOutcome(outcome);
@@ -605,13 +652,18 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
         setTab('basic');
         return;
       }
+      const normalizedSchedule: PluginTaskSchedule = schedule.kind === 'cron'
+        ? (schedule.timezone?.trim()
+          ? { kind: 'cron', expr: schedule.expr, timezone: schedule.timezone.trim() }
+          : { kind: 'cron', expr: schedule.expr })
+        : schedule;
       const payload: PluginTaskScript = {
         ...target,
         id,
         name,
         version: (target.version ?? '').trim() || '0.1.0',
         description: (target.description ?? '').trim(),
-        defaultSchedule: schedule,
+        defaultSchedule: normalizedSchedule,
         defaultTimeoutSecs: Math.min(300, Math.max(1, target.defaultTimeoutSecs ?? 60)),
         domains: target.domains ?? [],
         fields: target.fields ?? [],
@@ -700,25 +752,32 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
     return (
       <div className={styles.itemCard} key={index}>
         <div className={styles.itemRow}>
-          <Input
-            className={styles.fieldKeyInput}
-            value={field.key}
-            placeholder={t('plugins.tasks.editor.fields.keyPlaceholder')}
-            onChange={(event) => updateFieldKey(index, event.target.value)}
-          />
-          <Input
-            className={styles.fieldLabelInput}
-            value={field.label}
-            placeholder={t('plugins.tasks.editor.fields.labelPlaceholder')}
-            onChange={(event) => updateField(index, { label: event.target.value })}
-          />
-          <Select
-            className={styles.typeSelect}
-            value={field.type}
-            options={fieldTypeOptions}
-            popupMatchSelectWidth={false}
-            onChange={(value) => updateFieldType(index, value)}
-          />
+          <div className={`${styles.miniField} ${styles.fieldKeyField}`}>
+            <span className={styles.miniLabel}>{t('plugins.tasks.editor.fields.keyLabel')}</span>
+            <Input
+              value={field.key}
+              placeholder={t('plugins.tasks.editor.fields.keyPlaceholder')}
+              onChange={(event) => updateFieldKey(index, event.target.value)}
+            />
+          </div>
+          <div className={`${styles.miniField} ${styles.fieldLabelField}`}>
+            <span className={styles.miniLabel}>{t('plugins.tasks.editor.fields.labelLabel')}</span>
+            <Input
+              value={field.label}
+              placeholder={t('plugins.tasks.editor.fields.labelPlaceholder')}
+              onChange={(event) => updateField(index, { label: event.target.value })}
+            />
+          </div>
+          <div className={`${styles.miniField} ${styles.fieldTypeField}`}>
+            <span className={styles.miniLabel}>{t('plugins.tasks.editor.fields.typeLabel')}</span>
+            <Select
+              className={styles.fieldTypeSelect}
+              value={field.type}
+              options={fieldTypeOptions}
+              popupMatchSelectWidth={false}
+              onChange={(value) => updateFieldType(index, value)}
+            />
+          </div>
           <div className={styles.itemButtons}>
             <Tooltip title={t('plugins.tasks.editor.moveUp')}>
               <button
@@ -777,18 +836,23 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
             {t('plugins.tasks.editor.fields.advanced')}
           </Checkbox>
         </div>
-        <Input
-          className={styles.flexInput}
-          value={field.placeholder ?? ''}
-          placeholder={t('plugins.tasks.editor.fields.placeholderPlaceholder')}
-          onChange={(event) => updateField(index, { placeholder: event.target.value })}
-        />
-        <Input
-          className={styles.flexInput}
-          value={field.description ?? ''}
-          placeholder={t('plugins.tasks.editor.fields.descriptionPlaceholder')}
-          onChange={(event) => updateField(index, { description: event.target.value })}
-        />
+        <div className={styles.miniField}>
+          <span className={styles.miniLabel}>{t('plugins.tasks.editor.fields.placeholderLabel')}</span>
+          <Input
+            value={field.placeholder ?? ''}
+            placeholder={t('plugins.tasks.editor.fields.placeholderPlaceholder')}
+            onChange={(event) => updateField(index, { placeholder: event.target.value })}
+          />
+        </div>
+        <div className={styles.miniField}>
+          <span className={styles.miniLabel}>{t('plugins.tasks.editor.fields.descriptionLabel')}</span>
+          <Input.TextArea
+            value={field.description ?? ''}
+            autoSize={{ minRows: 2, maxRows: 4 }}
+            placeholder={t('plugins.tasks.editor.fields.descriptionPlaceholder')}
+            onChange={(event) => updateField(index, { description: event.target.value })}
+          />
+        </div>
         {field.type === 'number' ? (
           <div className={styles.numberRow}>
             <InputNumber
@@ -1226,7 +1290,9 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
                   ]}
                   onChange={(value) => {
                     if (value === 'cron') {
-                      updateDraft({ defaultSchedule: { kind: 'cron', expr: '0 9 * * *' } });
+                      updateDraft({
+                        defaultSchedule: { kind: 'cron', expr: '0 9 * * *' },
+                      });
                     } else {
                       updateDraft({ defaultSchedule: { kind: 'interval', minutes: 30 } });
                     }
@@ -1243,9 +1309,7 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
                       className={styles.cronInput}
                       value={schedule.expr}
                       placeholder={t('plugins.tasks.editor.basic.cronPlaceholder')}
-                      onChange={(event) => updateDraft({
-                        defaultSchedule: { kind: 'cron', expr: event.target.value },
-                      })}
+                      onChange={(event) => updateCronSchedule({ expr: event.target.value })}
                     />
                     <span className={styles.formHelper}>
                       {t('plugins.tasks.editor.basic.cronHint')}
@@ -1261,14 +1325,34 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
                           type="button"
                           key={preset.id}
                           className={`${styles.presetButton} ${schedule.expr === preset.expr ? styles.presetButtonActive : ''}`}
-                          onClick={() => updateDraft({
-                            defaultSchedule: { kind: 'cron', expr: preset.expr },
-                          })}
+                          onClick={() => updateCronSchedule({ expr: preset.expr })}
                         >
                           {cronPresetLabel(preset.id)}
                         </button>
                       ))}
                     </div>
+                  </div>
+                </div>
+                <div className={styles.formRow}>
+                  <span className={styles.formLabel}>{t('plugins.tasks.editor.basic.timezone')}</span>
+                  <div className={styles.formControl}>
+                    <Select
+                      className={styles.timezoneSelect}
+                      allowClear
+                      value={schedule.timezone?.trim() || undefined}
+                      placeholder={t('plugins.tasks.editor.basic.timezoneDefault')}
+                      options={taskTimezoneOptions(schedule.timezone).map((zone) => ({
+                        value: zone,
+                        label: zone,
+                      }))}
+                      popupMatchSelectWidth={false}
+                      onChange={(value) => updateCronSchedule({
+                        timezone: typeof value === 'string' && value ? value : null,
+                      })}
+                    />
+                    <span className={styles.formHelper}>
+                      {t('plugins.tasks.editor.basic.timezoneHint')}
+                    </span>
                   </div>
                 </div>
               </>
@@ -1441,6 +1525,9 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
 
   // ---- render: preview -----------------------------------------------------
 
+  const previewHasSecretFields = taskHasSecretFields(draft.fields ?? []);
+  const previewSavedSecrets = selectedSourceTask?.savedSecrets ?? EMPTY_SAVED_SECRETS;
+
   const renderPreviewPane = () => (
     <div className={styles.rightPane}>
       <div className={styles.previewHeader}>
@@ -1474,6 +1561,51 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
           </Tooltip>
         </div>
       </div>
+      <div className={styles.previewContext}>
+        <InlineNotice
+          type="info"
+          title={t('plugins.tasks.editor.preview.scriptBoundaryNotice')}
+        />
+        {!isNew && relatedTasks.length > 0 ? (
+          <div className={styles.previewSourceRow}>
+            <span className={styles.previewSourceLabel}>
+              {t('plugins.tasks.editor.preview.sourceTaskLabel')}
+            </span>
+            <Select
+              className={styles.previewSourceSelect}
+              value={selectedSourceTask?.id ?? NO_SOURCE_TASK}
+              options={[
+                {
+                  value: NO_SOURCE_TASK,
+                  label: t('plugins.tasks.editor.preview.sourceTaskNone'),
+                },
+                ...relatedTasks.map((task) => ({
+                  value: task.id,
+                  label: `${task.name} · ${taskStatusLabel(task.lastStatus, t)}`,
+                })),
+              ]}
+              popupMatchSelectWidth={false}
+              onChange={(value) => handlePreviewSourceTaskChange(String(value))}
+            />
+            {selectedSourceTask && onOpenTaskConfig ? (
+              <button
+                type="button"
+                className={styles.textButton}
+                onClick={() => onOpenTaskConfig(selectedSourceTask)}
+              >
+                <Settings2 size={13} aria-hidden="true" />
+                <span>{t('plugins.tasks.editor.preview.configureTask')}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {!selectedSourceTask && previewHasSecretFields ? (
+          <InlineNotice
+            type="info"
+            title={t('plugins.tasks.editor.preview.secretNotStoredNotice')}
+          />
+        ) : null}
+      </div>
       <div className={styles.previewScroll}>
         <TaskDeclarativeForm
           fields={draft.fields ?? []}
@@ -1482,7 +1614,8 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
             ...current,
             [key]: value,
           }))}
-          savedSecrets={EMPTY_SAVED_SECRETS}
+          savedSecrets={previewSavedSecrets}
+          savedSecretsLocked={Boolean(selectedSourceTask)}
           secretValues={previewSecretValues}
           clearSecrets={EMPTY_CLEAR_SECRETS}
           onSecretChange={(key, value) => setPreviewValues((current) => ({
@@ -1512,7 +1645,7 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
             </span>
           ) : null}
         </div>
-        <InlineNotice type="info" title={t('plugins.tasks.editor.preview.previewNotice')} />
+        <InlineNotice type="warning" title={t('plugins.tasks.editor.preview.previewNotice')} />
         {previewLogs ? (
           <pre className={styles.logPre}>{previewLogs}</pre>
         ) : previewOutcome ? (

@@ -32,6 +32,7 @@ import {
   resolveTaskFieldsAndActions,
   taskRunnerLabel,
   taskSourceLabel,
+  taskTimezoneOptions,
   validateDeclarativeFields,
   type TaskCronPresetId,
 } from '../utils/taskHelpers';
@@ -103,6 +104,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const [description, setDescription] = React.useState('');
   const [timeoutSecs, setTimeoutSecs] = React.useState(60);
   const [notifyAllowed, setNotifyAllowed] = React.useState(true);
+  const [notifyOnFailure, setNotifyOnFailure] = React.useState(true);
+  const [maxRetries, setMaxRetries] = React.useState(0);
+  const [retryDelayMinutes, setRetryDelayMinutes] = React.useState(10);
   const [values, setValues] = React.useState<Record<string, unknown>>({});
   const [secretValues, setSecretValues] = React.useState<Record<string, string>>({});
   const [clearSecrets, setClearSecrets] = React.useState<string[]>([]);
@@ -111,6 +115,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const [dailyTime, setDailyTime] = React.useState('09:00');
   const [intervalMinutes, setIntervalMinutes] = React.useState(30);
   const [cronExpr, setCronExpr] = React.useState(DEFAULT_CRON);
+  const [timezone, setTimezone] = React.useState('');
   const [preview, setPreview] = React.useState<PluginTaskCronPreview | null>(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const [feedback, setFeedback] = React.useState<TaskActionFeedback | null>(null);
@@ -164,6 +169,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     setDescription(task?.description ?? script?.description ?? '');
     setTimeoutSecs(task?.timeoutSecs ?? script?.defaultTimeoutSecs ?? 60);
     setNotifyAllowed(task?.notifyAllowed ?? script?.notifyAllowed ?? true);
+    setNotifyOnFailure(task?.notifyOnFailure ?? true);
+    setMaxRetries(Math.min(5, Math.max(0, Math.round(task?.maxRetries ?? 0))));
+    setRetryDelayMinutes(Math.min(180, Math.max(1, Math.round(task?.retryDelayMinutes ?? 10))));
     setValues({
       ...defaultValuesForFields(initialResolution.fields),
       ...(task?.values ?? {}),
@@ -175,6 +183,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     setActionBusyId(null);
     setFormError(null);
     setSaving(false);
+    setTimezone(schedule.kind === 'cron' ? (schedule.timezone ?? '').trim() : '');
 
     if (schedule.kind === 'interval') {
       setScheduleMode('interval');
@@ -209,8 +218,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     const sequence = previewSeqRef.current + 1;
     previewSeqRef.current = sequence;
     setPreviewLoading(true);
+    const previewTimezone = timezone.trim() || null;
     const timer = window.setTimeout(() => {
-      void previewPluginTaskCron(effectiveCron, 3)
+      void previewPluginTaskCron(effectiveCron, 3, previewTimezone)
         .then((result) => {
           if (previewSeqRef.current !== sequence) return;
           setPreview(result);
@@ -227,7 +237,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
         });
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [effectiveCron, open, scheduleMode]);
+  }, [effectiveCron, open, scheduleMode, timezone]);
 
   const sourceLabel = React.useMemo(() => {
     if (editingTask) {
@@ -367,9 +377,14 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
       return;
     }
 
+    const trimmedTimezone = timezone.trim();
     const schedule: PluginTaskSchedule = scheduleMode === 'interval'
       ? { kind: 'interval', minutes: intervalMinutes }
-      : { kind: 'cron', expr: effectiveCron };
+      : trimmedTimezone
+        ? { kind: 'cron', expr: effectiveCron, timezone: trimmedTimezone }
+        : { kind: 'cron', expr: effectiveCron };
+    const normalizedMaxRetries = Math.min(5, Math.max(0, Math.round(maxRetries)));
+    const normalizedRetryDelay = Math.min(180, Math.max(1, Math.round(retryDelayMinutes)));
     const secrets = Object.fromEntries(
       Object.entries(secretValues).filter(([, value]) => value.trim() !== ''),
     );
@@ -389,6 +404,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           timeoutSecs,
           enabled: true,
           notifyAllowed,
+          notifyOnFailure,
+          maxRetries: normalizedMaxRetries,
+          retryDelayMinutes: normalizedRetryDelay,
           values,
           secrets,
           clearSecrets: clearedKeys,
@@ -399,6 +417,9 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           schedule,
           timeoutSecs,
           notifyAllowed,
+          notifyOnFailure,
+          maxRetries: normalizedMaxRetries,
+          retryDelayMinutes: normalizedRetryDelay,
           values,
           secrets,
           clearSecrets: clearedKeys,
@@ -517,6 +538,62 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
 
         <section className={styles.sectionCard}>
           <div className={styles.sectionHeader}>
+            <h3 className={styles.sectionTitle}>{t('plugins.tasks.config.failureSection')}</h3>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.notifyOnFailure')}</span>
+            <div className={styles.formControlStack}>
+              <span className={styles.inlineSwitchRow}>
+                <AppSwitch
+                  checked={notifyOnFailure}
+                  disabled={!notifyAllowed}
+                  onChange={setNotifyOnFailure}
+                  ariaLabel={t('plugins.tasks.config.notifyOnFailure')}
+                />
+              </span>
+              <span className={styles.formHelper}>
+                {notifyAllowed
+                  ? t('plugins.tasks.config.notifyOnFailureHint')
+                  : t('plugins.tasks.config.notifyOnFailureNeedsNotify')}
+              </span>
+            </div>
+          </div>
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.maxRetries')}</span>
+            <div className={styles.formControlStack}>
+              <InputNumber
+                className={styles.numberInput}
+                min={0}
+                max={5}
+                value={maxRetries}
+                suffix={t('plugins.tasks.config.retriesUnit')}
+                onChange={(next) => setMaxRetries(Math.min(5, Math.max(0, Math.round(next ?? 0))))}
+              />
+              <span className={styles.formHelper}>{t('plugins.tasks.config.maxRetriesHint')}</span>
+            </div>
+          </div>
+          {maxRetries > 0 ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.retryDelayMinutes')}</span>
+              <div className={styles.formControlStack}>
+                <InputNumber
+                  className={styles.numberInput}
+                  min={1}
+                  max={180}
+                  value={retryDelayMinutes}
+                  suffix={t('plugins.tasks.config.minutesUnit')}
+                  onChange={(next) => setRetryDelayMinutes(
+                    Math.min(180, Math.max(1, Math.round(next ?? 10))),
+                  )}
+                />
+                <span className={styles.formHelper}>{t('plugins.tasks.config.retryDelayHint')}</span>
+              </div>
+            </div>
+          ) : null}
+        </section>
+
+        <section className={styles.sectionCard}>
+          <div className={styles.sectionHeader}>
             <h3 className={styles.sectionTitle}>{t('plugins.tasks.config.scheduleSection')}</h3>
           </div>
           <div className={styles.formRow}>
@@ -599,6 +676,26 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
             </div>
           ) : null}
           {scheduleMode !== 'interval' ? (
+            <div className={styles.formRow}>
+              <span className={styles.formLabel}>{t('plugins.tasks.config.timezone')}</span>
+              <div className={styles.formControlStack}>
+                <Select
+                  className={styles.timezoneSelect}
+                  allowClear
+                  value={timezone || undefined}
+                  placeholder={t('plugins.tasks.config.timezoneDefault')}
+                  options={taskTimezoneOptions(timezone).map((zone) => ({
+                    value: zone,
+                    label: zone,
+                  }))}
+                  popupMatchSelectWidth={false}
+                  onChange={(value) => setTimezone(typeof value === 'string' ? value : '')}
+                />
+                <span className={styles.formHelper}>{t('plugins.tasks.config.timezoneHint')}</span>
+              </div>
+            </div>
+          ) : null}
+          {scheduleMode !== 'interval' ? (
             <div className={styles.schedulePreview}>
               {previewLoading ? (
                 <span className={styles.previewLoading}>{t('plugins.tasks.config.previewLoading')}</span>
@@ -607,7 +704,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
                   <span className={styles.nextRunsLabel}>{t('plugins.tasks.config.nextRuns')}</span>
                   <span className={styles.nextRunsValues}>
                     {preview.nextRuns.map((timestamp) => (
-                      formatTaskTimestamp(timestamp, i18n.language)
+                      formatTaskTimestamp(timestamp, i18n.language, timezone.trim() || null)
                     )).join(' · ')}
                   </span>
                 </div>

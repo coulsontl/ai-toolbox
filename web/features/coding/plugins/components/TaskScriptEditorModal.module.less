@@ -174,9 +174,40 @@
 .itemRow {
   display: flex;
   min-width: 0;
-  align-items: center;
+  align-items: flex-end;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.miniField {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.miniLabel {
+  color: var(--pl-text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.fieldKeyField {
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.fieldLabelField {
+  min-width: 0;
+  flex: 1 1 130px;
+}
+
+.fieldTypeField {
+  flex: 0 0 136px;
+}
+
+.fieldTypeSelect {
+  width: 100%;
 }
 
 .fieldKeyInput {
@@ -216,6 +247,7 @@
   align-items: center;
   gap: 2px;
   margin-left: auto;
+  padding-bottom: 2px;
 }
 
 .flagRow {
@@ -363,6 +395,11 @@
 
 .cronInput {
   font-family: var(--font-mono);
+}
+
+.timezoneSelect {
+  width: 220px;
+  max-width: 100%;
 }
 
 .presetRow {
@@ -545,6 +582,38 @@
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.previewContext {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.previewSourceRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+
+  .textButton {
+    align-self: center;
+  }
+}
+
+.previewSourceLabel {
+  flex: 0 0 auto;
+  color: var(--pl-text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.previewSourceSelect {
+  min-width: 0;
+  flex: 1 1 160px;
 }
 
 .previewScroll {

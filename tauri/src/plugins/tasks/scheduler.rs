@@ -13,12 +13,14 @@ use serde_json::{json, Value};
 use crate::host::Emitter;
 use tokio::sync::Notify;
 
+use crate::plugins::bun_host::redact_secrets;
 use crate::plugins::installer;
 use crate::plugins::store as plugin_store;
 use crate::plugins::types::InstalledPluginRecord;
 use crate::plugins::PluginManagerState;
 
 use super::event_runner;
+use super::notify;
 use super::runs;
 use super::sandbox::{self, SandboxInput, SandboxNotifyContext};
 use super::store;
@@ -345,7 +347,15 @@ async fn execute_record(
     if let Err(error) = runs::append_run(manager.paths(), run) {
         log::warn!("Failed to write the run log for scheduled task {task_id}: {error}");
     }
-    store::record_task_execution_result(manager.db(), &task_id, &outcome)?;
+    let post = store::record_task_execution_result(manager.db(), &task_id, trigger, &outcome)?;
+    if trigger == "schedule"
+        && post.is_failure
+        && !post.will_retry
+        && post.notify_allowed
+        && post.notify_on_failure
+    {
+        dispatch_failure_notification(app, &manager, &task_id, &post, &outcome, duration_ms).await;
+    }
     if outcome.storage_dirty {
         if let Err(error) =
             store::write_task_storage(manager.paths(), &task_id, &outcome.new_storage)
@@ -354,6 +364,105 @@ async fn execute_record(
         }
     }
     Ok(outcome)
+}
+
+const FAILURE_NOTIFY_DETAIL_CHARS: usize = 300;
+
+/// Body of a host-level failure alert: redacted error detail, duration,
+/// consecutive failure count and whether all automatic retries were spent.
+fn failure_notification_body(
+    post: &store::TaskExecutionPostState,
+    outcome: &TaskExecutionOutcome,
+    duration_ms: i64,
+) -> String {
+    let raw_detail = outcome
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            outcome
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or("The task failed without an error message");
+    let detail: String = redact_secrets(raw_detail)
+        .trim()
+        .chars()
+        .take(FAILURE_NOTIFY_DETAIL_CHARS)
+        .collect();
+    let mut body = format!(
+        "{detail}\nDuration: {duration_ms} ms\nConsecutive failures: {}",
+        post.consecutive_failures
+    );
+    if post.max_retries > 0 {
+        body.push_str(&format!(
+            "\nAll {} retries were exhausted.",
+            post.max_retries
+        ));
+    }
+    body
+}
+
+/// Send the host-level failure alert. Delivery problems are only logged so a
+/// broken notification channel can never change a task's recorded outcome.
+async fn dispatch_failure_notification(
+    app: Option<&crate::host::AppHandle>,
+    manager: &PluginManagerState,
+    task_id: &str,
+    post: &store::TaskExecutionPostState,
+    outcome: &TaskExecutionOutcome,
+    duration_ms: i64,
+) {
+    let settings = match store::get_notify_settings_record(manager.db()) {
+        Ok(settings) => settings,
+        Err(error) => {
+            log::warn!(
+                "Failed to read notification settings for scheduled task {task_id} failure alert: {error}"
+            );
+            return;
+        }
+    };
+    let client = match manager.http_client().await {
+        Ok(client) => client,
+        Err(error) => {
+            log::warn!(
+                "Failed to build the HTTP client for scheduled task {task_id} failure alert: {error}"
+            );
+            return;
+        }
+    };
+    let title = format!("Scheduled task failed: {}", post.task_name);
+    let body = failure_notification_body(post, outcome, duration_ms);
+    let data = json!({
+        "taskId": task_id,
+        "taskName": post.task_name,
+        "status": outcome.status,
+        "consecutiveFailures": post.consecutive_failures,
+        "maxRetries": post.max_retries,
+        "retryAttempt": post.retry_attempt,
+        "durationMs": duration_ms,
+    });
+    let results = notify::dispatch_notification(
+        app,
+        &client,
+        manager.paths(),
+        &settings,
+        "task_failed",
+        &title,
+        &body,
+        &data,
+    )
+    .await;
+    for (channel, result) in results {
+        if let Err(error) = result {
+            log::warn!(
+                "Failed to send scheduled task {task_id} failure alert via {channel}: {error}"
+            );
+        }
+    }
 }
 
 /// Stop every running task owned by one plugin (disable / uninstall).
@@ -880,5 +989,64 @@ mod tests {
         record.source = TaskSource::Manifest;
         record.plugin_id = Some("missing-plugin".to_string());
         assert!(!task_owner_enabled(&manager, &record));
+    }
+
+    fn post_state(consecutive_failures: u32, max_retries: u32) -> store::TaskExecutionPostState {
+        store::TaskExecutionPostState {
+            task_name: "Demo task".to_string(),
+            notify_allowed: true,
+            notify_on_failure: true,
+            is_failure: true,
+            will_retry: false,
+            retry_attempt: 0,
+            max_retries,
+            retry_delay_minutes: 10,
+            consecutive_failures,
+        }
+    }
+
+    #[test]
+    fn failure_notification_body_redacts_error_and_notes_exhausted_retries() {
+        let outcome = TaskExecutionOutcome {
+            success: false,
+            status: "failed".to_string(),
+            error: Some("authorization: Bearer abcdefghijklmnop failed".to_string()),
+            message: Some("fallback message".to_string()),
+            ..Default::default()
+        };
+        let body = failure_notification_body(&post_state(3, 2), &outcome, 1234);
+        assert!(!body.contains("abcdefghijklmnop"), "{body}");
+        assert!(body.contains("failed"), "{body}");
+        assert!(!body.contains("fallback message"), "{body}");
+        assert!(body.contains("Duration: 1234 ms"), "{body}");
+        assert!(body.contains("Consecutive failures: 3"), "{body}");
+        assert!(body.contains("All 2 retries were exhausted."), "{body}");
+
+        // Without retries there is no exhaustion note, and the message is used
+        // when no error is recorded.
+        let outcome = TaskExecutionOutcome {
+            success: false,
+            status: "failed".to_string(),
+            error: None,
+            message: Some("plain failure".to_string()),
+            ..Default::default()
+        };
+        let body = failure_notification_body(&post_state(1, 0), &outcome, 10);
+        assert!(body.contains("plain failure"), "{body}");
+        assert!(!body.contains("retries were exhausted"), "{body}");
+
+        // Long details are truncated.
+        let long_error = "x".repeat(1000);
+        let outcome = TaskExecutionOutcome {
+            success: false,
+            status: "failed".to_string(),
+            error: Some(long_error),
+            ..Default::default()
+        };
+        let body = failure_notification_body(&post_state(1, 0), &outcome, 5);
+        assert!(
+            !body.contains(&"x".repeat(FAILURE_NOTIFY_DETAIL_CHARS + 1)),
+            "{body}"
+        );
     }
 }

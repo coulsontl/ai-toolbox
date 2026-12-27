@@ -2317,10 +2317,10 @@ console.log(await aiToolbox.tray.getItems());
 
 ### 8.8 插件定时任务（`aiToolbox.tasks`）
 
-插件定时任务有两个入口，共用同一套任务实例：`package.json` 的 `aiToolbox.tasks[]`（清单任务），以及桌面端「插件中心 → 定时任务」（`/plugins/tasks`）里的「任务实例 / 任务脚本」双视图。任务实例按来源分为 `script` / `manifest` / `dynamic` 三种；只有 `dynamic` 任务由插件页面在运行时创建。
+插件定时任务有三个入口，共用同一套任务实例：`package.json` 的 `aiToolbox.tasks[]`（清单任务）、桌面端「插件中心 → 定时任务」（`/plugins/tasks`）里的「任务实例 / 任务脚本」双视图，以及 CLI `aitoolbox plugin tasks`（任务实例、脚本、通知渠道全量管理；命令树与参数见 `references/control-cli.md` §2.2）。任务实例按来源分为 `script` / `manifest` / `dynamic` 三种；只有 `dynamic` 任务由插件页面在运行时创建。
 
 - 「任务实例」视图：搜索与来源/状态筛选、启用停用、改排期与超时、填写声明式表单、立即运行、查看/清空运行记录、配置通知渠道。`manifest` 任务由清单同步，界面不提供删除。
-- 「任务脚本」视图：新建/编辑 `.task.js` 单文件脚本、导入/导出 `.task.js`、可视化 ↔ 代码双向同步、沙箱试跑。试跑不写任务实例、不真实外发通知。
+- 「任务脚本」视图：新建/编辑 `.task.js` 单文件脚本、导入/导出 `.task.js`、可视化 ↔ 代码双向同步、沙箱试跑。试跑不写任务实例、不真实外发通知，但 `ctx.http` 仍会真实请求脚本允许的域名（见 §8.8.5 与 §8.8.9）；CLI 可用 `aitoolbox plugin tasks scripts preview --source-task-id <id>` 在后端安全复用已有任务密钥。
 
 #### 8.8.1 三种来源与生命周期
 
@@ -2333,7 +2333,7 @@ console.log(await aiToolbox.tray.getItems());
 `script` 任务的细节：
 
 - 实例创建时若没有单独填写 `domains`，会把脚本当时的 `permissions.domains` 复制进实例；之后修改脚本的 `domains` 不会回写已有实例。脚本正文、字段定义与 `permissions.notify` 在每次运行时重新读取。
-- 脚本被禁用（`enabled=false`）时它的实例不会运行；脚本本身的启停与通知开关在「任务脚本」编辑器里维护，`plugin tasks set` 只改任务实例。
+- 脚本被禁用（`enabled=false`）时它的实例不会运行；脚本本身的启停与通知开关在「任务脚本」编辑器或 `aitoolbox plugin tasks scripts patch` 里维护，`aitoolbox plugin tasks set` 只改任务实例。
 - 删除脚本会先停止由它创建的运行中实例，再级联删除实例、运行记录与加密任务存储。
 
 `manifest` 同步的保留/重置规则（对应 `store::sync_manifest_tasks_for_plugin`）：
@@ -2380,7 +2380,7 @@ console.log(await aiToolbox.tray.getItems());
 { "kind": "interval", "minutes": 30 }
 ```
 
-- `cron` 的 `expr` 必须恰好是 5 段（分 时 日 月 周），默认按本机本地时区计算；`timezone` 可选，非空时必须是合法 IANA 时区名。
+- `cron` 的 `expr` 必须恰好是 5 段（分 时 日 月 周）；`timezone` 可选，非空时必须是合法 IANA 时区名（如 `Asia/Shanghai`，由 `chrono-tz` 解析并规范化为标准名）。调度、`nextRunAt` 与 `cron-preview` 预览都按该 IANA 时区真实计算；省略 `timezone` 时使用本机本地时区。非法 IANA 名称（如 `Mars/Phobos`）会被拒绝。
 - `interval` 的 `minutes` 必须在 `1..=43200`（30 天）内，表示固定间隔。
 - `nextRunAt` 由后端计算；修改 `schedule` 或重新启用后会重算。
 
@@ -2487,6 +2487,7 @@ console.log(await aiToolbox.tray.getItems());
 
 `sandbox` 网络与存储边界：
 
+- `ctx.task.trigger` 为 `preview` 表示脚本试跑：不写任务实例、不真实外发通知，但 `ctx.http` 仍按脚本 `permissions.domains` 与 SSRF 守卫**真实发起请求**；需要纯干跑时在脚本里判断 `ctx.task.trigger === "preview"` 并跳过网络调用。CLI/接口试跑可用 `sourceTaskId`（CLI `--source-task-id`）复用已有任务的保存值与解密密钥：合并顺序为字段默认值 → 源任务 `values` → 源任务解密后的 `secrets` → 本次显式 `values`，显式 `null`/空串不会清空从源任务继承的 secret 字段；解密值只存在于后端内存，不返回、不写日志。
 - URL 只允许 `http` / `https`，不能带 userinfo；目标 host 必须命中任务的域名 allow-list。`*` 通配仍会先经过 SSRF 守卫，环回、私网、链路本地、未指定与组播地址一律拒绝。
 - 请求头里的 `host`、`connection`、`content-length`、`transfer-encoding`、`proxy-authorization`、`te`、`trailer`、`upgrade` 会被丢弃；请求体与响应体各最多 2 MiB；单次请求超时取任务超时并 clamp 到 1–60 秒。
 - `303` 与非 `GET`/`HEAD` 的 `301`/`302` 会改为 `GET` 并丢弃请求体；每一跳都重新做协议、allow-list 与 SSRF 校验。
@@ -2528,8 +2529,14 @@ console.log(await aiToolbox.tray.getItems());
 
 - 需要在 `aiToolbox.permissions`（或 `magpie.permissions`）声明 `tasks:notify`，并在任务设置里打开「允许通知」（`notifyAllowed`）。`script` 任务还要求脚本头部 `permissions.notify = true`。
 - 没有权限时 `ctx.notify.send` 抛错；用户关闭通知时返回 `{ sent: false, reason: "disabled_by_user" }` 并在输出里记一行 warn。
-- 预览/试跑只写一行 `Preview notification: [title] body` 到运行输出，返回 `{ sent: true, preview: true }`，**不请求任何外部渠道**。
-- 真正发送时返回 `{ sent: boolean, channels: string[], errors: string[] }`；`title` 最多 120 字符，`body` 最多 2000 字符，二者不能同时为空。通知渠道在「插件中心 → 定时任务 → 通知渠道」统一配置：桌面系统通知、企业微信、钉钉（可选加签）、自定义 Webhook（自定义 Headers）、Telegram、Bark；密钥与请求头经 AES-256-GCM 加密存储。
+- 预览/试跑时 `ctx.notify.send` 只写一行 `Preview notification: [title] body` 到运行输出，返回 `{ sent: true, preview: true }`，**不请求任何外部通知渠道**；但脚本里的 `ctx.http` 仍会真实发请求（见 §8.8.5）。
+- 真正发送时返回 `{ sent: boolean, channels: string[], errors: string[] }`；`title` 最多 120 字符，`body` 最多 2000 字符，二者不能同时为空。通知渠道在「插件中心 → 定时任务 → 通知渠道」或 CLI `aitoolbox plugin tasks notify get|set|test` 配置：桌面系统通知、企业微信、钉钉（可选加签）、自定义 Webhook（自定义 Headers）、Telegram、Bark；密钥与请求头经 AES-256-GCM 加密存储。
+- 企业微信与钉钉渠道支持单渠道 `messageFormat`：`markdown`（默认，发送 `{"msgtype":"markdown",...}`，内容为 `### <title>\n<body>`）或 `text`（发送 `{"msgtype":"text","text":{"content":"<title>\n<body>"}}`）。`stripMarkdown`（默认 `true`）只在 `text` 格式生效：开启时自动清理 Markdown 块标记（代码围栏、分隔线、引用、标题、列表转 `•`）、`<font>` 标签、链接/图片、强调/反引号并折叠空行；关闭时原样发送文本。其它渠道使用各自固定格式（Webhook JSON 的 `title` / `body` / `event` / `timestamp` / `source` / `data`，Telegram 的 `【title】\nbody`，Bark 的 `title` / `body` / `group` / `sound`）。
+
+失败重试与宿主级失败告警：
+
+- 任务字段 `maxRetries`（`0..=5`，默认 `0`）、`retryDelayMinutes`（`1..=180`，默认 `10`）与只读计数 `consecutiveFailures` 控制失败重试。只有定时触发（`trigger = "schedule"`）的失败运行参与自动重试：失败后 `consecutiveFailures` 加 1；若任务启用、`maxRetries > 0` 且 `retryAttempts < maxRetries`，则 `retryAttempts` 加 1 并把 `nextRunAt` 设为当前时间 + `retryDelayMinutes` 分钟；否则重置 `retryAttempts` 并按正常排期计算下一次运行。成功运行会把 `consecutiveFailures` 与 `retryAttempts` 清零；手动运行、动作运行、`skipped` / `cancelled` 不参与重试，也不会推迟未来的定时排期；修改 `schedule` 或禁用任务会重置 `retryAttempts`。
+- `notifyOnFailure`（默认 `true`）控制宿主级失败自动告警：当一次定时运行失败、不再重试（重试耗尽或未配置重试），且任务 `notifyAllowed` 与 `notifyOnFailure` 都为 `true` 时，宿主向桌面通知与所有启用的通知渠道发送告警。告警标题为 `Scheduled task failed: <任务名>`，正文包含脱敏并截到 300 字符的错误详情、耗时、`Consecutive failures: <N>`，若 `maxRetries > 0` 还会注明 `All <N> retries were exhausted.`；附加数据含 `taskId` / `taskName` / `status` / `consecutiveFailures` / `maxRetries` / `retryAttempt` / `durationMs`。告警发送失败只记日志，不改变任务结果。
 
 #### 8.8.7 任务 Bridge（`window.aiToolbox.tasks`）
 
@@ -2541,7 +2548,7 @@ console.log(await aiToolbox.tray.getItems());
 | `get(taskId)` | `tasks:read` | 返回单个任务；不属于本插件时返回 `null` |
 | `getRuns(taskId, { limit? })` | `tasks:read` | 最近运行记录，默认 30 条；服务端上限 200，磁盘实际只保留最近 50 条 |
 | `register(spec)` | `tasks:manage` | 创建一个动态任务并返回 `ScheduledTaskView` |
-| `update(taskId, patch)` | `tasks:manage` | 修改 `name` / `description` / `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` / `domains` / `values` / `secrets` / `clearSecrets` |
+| `update(taskId, patch)` | `tasks:manage` | 修改 `name` / `description` / `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` / `notifyOnFailure` / `maxRetries` / `retryDelayMinutes` / `domains` / `values` / `secrets` / `clearSecrets` |
 | `unregister(taskId)` | `tasks:manage` | 只允许删除 `source = "dynamic"` 的任务；先停止运行中的实例 |
 | `runNow(taskId)` | `tasks:manage` | 立即运行一次，返回 `{ outcome, task }`；`event` 任务会等待页面回传或超时；页面侧调用超时 330 秒 |
 | `stop(taskId)` | `tasks:manage` | 停止运行中的任务；空闲任务同样成功 |
@@ -2640,7 +2647,8 @@ aiToolbox.tasks.onStatusChange(({ taskId, status, change }) => {
 | `pluginId` / `pluginTaskId` / `scriptId` | 归属；脚本任务没有 `pluginId` / `pluginTaskId`，清单/动态任务没有 `scriptId` |
 | `entry` / `tabId` | sandbox 入口脚本；event 目标 Tab |
 | `name` / `description` | 展示文案 |
-| `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` | 运行配置 |
+| `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` | 运行配置；`schedule.timezone` 为可选 IANA 时区名 |
+| `notifyOnFailure` / `maxRetries` / `retryDelayMinutes` / `consecutiveFailures` | 失败告警开关（默认 `true`）、自动重试次数（`0..=5`，默认 `0`）、重试延迟分钟（`1..=180`，默认 `10`）与连续失败计数 |
 | `domains` | 当前任务允许的网络域名 |
 | `values` / `savedSecrets` | 非密钥表单值；密钥只返回键存在标记 `{ "<key>": true }` |
 | `statusSummary` | `status` / `statusPatch` 累积的状态摘要 |
@@ -2676,7 +2684,7 @@ aiToolbox.tasks.onStatusChange(({ taskId, status, change }) => {
 
 #### 8.8.9 单文件定时任务脚本（`.task.js` 与内置编辑器）
 
-除在插件 `package.json` 中声明 `aiToolbox.tasks` 外，用户也可在「插件中心 → 定时任务 → 编写脚本任务 / 导入 `.task.js`」直接创建或导入单文件脚本任务。
+除在插件 `package.json` 中声明 `aiToolbox.tasks` 外，用户也可在「插件中心 → 定时任务 → 编写脚本任务 / 导入 `.task.js`」直接创建或导入单文件脚本任务，或通过 CLI `aitoolbox plugin tasks scripts list|get|import|parse|save|export|patch|delete|preview` 管理（命令参数见 `references/control-cli.md` §2.2）。
 
 文件形状：
 
@@ -2706,7 +2714,7 @@ export async function onSchedule(ctx) {
 - 兼容旧格式：`defaultCron` / `defaultTimezone` / `defaultTimeout`，以及顶层 `domains` / `declaresNotify`。
 - 正文可导出 `onSchedule(ctx)` / `onAction(action, ctx)`，也可以直接写顶层语句；`export` 前缀会被剥离后执行。
 - 导出 `.task.js` 时只写声明形状，**不会**包含任何实例表单值、密钥或运行状态；导入会重新校验并保存为新的任务脚本，不会自动创建实例（编辑器里可勾选「保存后同步创建一条默认定时任务」）。
-- 内置编辑器支持可视化字段/动作/状态指标编辑、8 种控件、`options`、`when` 联动、Cron/间隔、域名与通知开关，以及「从代码同步到可视化」；试跑不会写库、不会真实发送通知。
+- 内置编辑器支持可视化字段/动作/状态指标编辑、8 种控件、`options`、`when` 联动、Cron/间隔、域名与通知开关，以及「从代码同步到可视化」；试跑不会写库、不会真实发送通知，但试跑中的 `ctx.http` 会真实请求脚本白名单域名，可用 `ctx.task.trigger === "preview"` 区分。CLI/接口试跑可用 `--source-task-id` / `sourceTaskId` 在后端安全复用已有任务的加密密钥（明文不出后端）。
 
 #### 8.8.10 最小可运行示例
 
@@ -2887,6 +2895,9 @@ export async function onAction(action, ctx) {
 - 状态摘要为空：脚本/页面返回的对象没有 `status` / `statusPatch`，或键值被 `null` 丢弃；先在编辑器试跑里看 `outcome.statusPatch`。
 - 拿 `pluginTaskId` 调用 CLI/Bridge 报 `not_found`：改用 `list --json` 里的数据库 `id`。
 - 脚本保存/解析失败：检查头部标记、`*/` 闭合、`id` slug、8 种字段类型与 `options` 唯一性；解析失败时编辑器保留原代码，不要反复保存坏头部。
+- 预览试跑意外访问了外部接口：`ctx.notify.send` 在试跑时只写日志，但 `ctx.http` 仍会真实请求白名单域名；需要纯干跑时在脚本里判断 `ctx.task.trigger === "preview"` 并跳过网络调用。用 `sourceTaskId` 复用任务密钥时明文只在后端内存中使用，不会返回或写日志。
+- 定时失败没有自动重试或失败告警：只有 `trigger = "schedule"` 的失败参与重试，检查 `enabled`、`maxRetries`（`0..=5`）、`retryDelayMinutes`（`1..=180`）以及 `notifyAllowed` / `notifyOnFailure`（默认 `true`）；手动运行、动作运行与 `skipped` / `cancelled` 不重试。告警发送失败只记日志，不改变任务结果。
+- 企业微信/钉钉纯文本仍出现 Markdown 符号：确认渠道 `messageFormat` 为 `text` 且 `stripMarkdown` 未被设为 `false`（默认 `true` 会清理 Markdown 与 `<font>` 标签）。
 - 卸载/删除边界：卸载插件默认保留任务日志与任务存储，只有「清除数据」才删除；删除任务脚本则总是级联删除实例、运行记录与任务存储。
 
 ## 9. 本地调试闭环（Agent 优先用 `aitoolbox`）

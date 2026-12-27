@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import InlineNotice from '@/components/common/InlineNotice';
+import { SegmentedTabs } from '@/components/common/SegmentedTabs';
 import {
   getPluginTaskNotifySettings,
   savePluginTaskNotifySettings,
@@ -18,6 +19,7 @@ import {
   type PluginTaskNotifyChannel,
   type PluginTaskNotifyChannelKind,
   type PluginTaskNotifyChannelPatch,
+  type PluginTaskNotifyMessageFormat,
   type PluginTaskNotifySettings,
 } from '@/services';
 import { formatPluginError } from '../utils/pluginFormatters';
@@ -50,6 +52,8 @@ interface ChannelDraft {
   name: string;
   enabled: boolean;
   url: string;
+  messageFormat: PluginTaskNotifyMessageFormat;
+  stripMarkdown: boolean;
   secret: string;
   clearSecret: boolean;
   hasSecret: boolean;
@@ -89,6 +93,8 @@ const channelDraftFromView = (channel: PluginTaskNotifyChannel): ChannelDraft =>
   name: channel.name ?? '',
   enabled: channel.enabled,
   url: channel.url ?? '',
+  messageFormat: channel.messageFormat ?? 'markdown',
+  stripMarkdown: channel.stripMarkdown ?? true,
   secret: '',
   clearSecret: false,
   hasSecret: Boolean(channel.hasSecret),
@@ -124,6 +130,8 @@ const createChannelDraft = (
   name: '',
   enabled: true,
   url: '',
+  messageFormat: 'markdown',
+  stripMarkdown: true,
   secret: '',
   clearSecret: false,
   hasSecret: false,
@@ -431,6 +439,10 @@ const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({ open, onClose, onSave
       group: channel.group.trim(),
       sound: channel.sound.trim(),
     };
+    if (channel.kind === 'wecom' || channel.kind === 'dingtalk') {
+      patch.messageFormat = channel.messageFormat;
+      patch.stripMarkdown = channel.stripMarkdown;
+    }
     if (channel.kind === 'dingtalk') {
       if (channel.secret.trim()) {
         patch.secret = channel.secret.trim();
@@ -605,6 +617,41 @@ const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({ open, onClose, onSave
     )
   );
 
+  const renderMessageFormatRow = (channel: ChannelDraft, hint: string) => (
+    <>
+      {renderFieldRow(
+        t('plugins.tasks.notify.messageFormat'),
+        <>
+          <SegmentedTabs<PluginTaskNotifyMessageFormat>
+            value={channel.messageFormat}
+            ariaLabel={t('plugins.tasks.notify.messageFormat')}
+            options={[
+              { value: 'markdown', label: t('plugins.tasks.notify.messageFormatMarkdown') },
+              { value: 'text', label: t('plugins.tasks.notify.messageFormatText') },
+            ]}
+            onChange={(next) => updateChannel(channel.id, { messageFormat: next })}
+          />
+          <span className={styles.formHelper}>{hint}</span>
+        </>,
+      )}
+      {channel.messageFormat === 'text' ? renderFieldRow(
+        t('plugins.tasks.notify.stripMarkdown'),
+        <>
+          <span className={styles.inlineSwitchRow}>
+            <Switch
+              checked={channel.stripMarkdown}
+              disabled={saving}
+              onChange={(checked) => updateChannel(channel.id, { stripMarkdown: checked })}
+            />
+          </span>
+          <span className={styles.formHelper}>
+            {t('plugins.tasks.notify.stripMarkdownHint')}
+          </span>
+        </>,
+      ) : null}
+    </>
+  );
+
   const renderHeadersBlock = (channel: ChannelDraft) => {
     const headerCount = effectiveHeaderCount(channel);
     const panelOpen = !collapsedHeaderIds.has(channel.id);
@@ -703,9 +750,17 @@ const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({ open, onClose, onSave
   const renderKindFields = (channel: ChannelDraft) => {
     switch (channel.kind) {
       case 'wecom':
-        return renderUrlRow(
-          channel,
-          'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+        return (
+          <>
+            {renderUrlRow(
+              channel,
+              'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+            )}
+            {renderMessageFormatRow(
+              channel,
+              t('plugins.tasks.notify.wecomMessageFormatHint'),
+            )}
+          </>
         );
       case 'dingtalk':
         return (
@@ -713,6 +768,10 @@ const TaskNotifyModal: React.FC<TaskNotifyModalProps> = ({ open, onClose, onSave
             {renderUrlRow(
               channel,
               'https://oapi.dingtalk.com/robot/send?access_token=...',
+            )}
+            {renderMessageFormatRow(
+              channel,
+              t('plugins.tasks.notify.dingtalkMessageFormatHint'),
             )}
             {renderFieldRow(
               t('plugins.tasks.notify.dingtalkSecret'),

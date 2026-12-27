@@ -13,6 +13,7 @@ import type {
 } from '../../../../../services/pluginsApi.ts';
 import {
   TASK_CRON_PRESETS,
+  TASK_TIMEZONE_PRESETS,
   defaultValuesForFields,
   filterScheduledTasks,
   filterTaskScripts,
@@ -20,10 +21,13 @@ import {
   formatTaskScheduleSummary,
   formatTaskTimestamp,
   isFieldVisible,
+  nonSecretTaskValues,
   resolveTaskFieldsAndActions,
+  taskHasSecretFields,
   taskRunnerLabel,
   taskSourceLabel,
   taskStatusLabel,
+  taskTimezoneOptions,
   taskTriggerLabel,
   validateDeclarativeFields,
 } from '../../../../../features/coding/plugins/utils/taskHelpers.ts';
@@ -236,6 +240,70 @@ test('formatTaskScheduleSummary recognizes daily, hourly and interval schedules'
   );
 });
 
+test('formatTaskScheduleSummary appends an explicit cron timezone only when present', () => {
+  const daily = 'plugins.tasks.schedule.dailyAt:{"time":"09:00"}';
+  assert.equal(
+    formatTaskScheduleSummary(
+      { kind: 'cron', expr: '0 9 * * *', timezone: 'Asia/Shanghai' },
+      fakeT,
+    ),
+    `plugins.tasks.schedule.withTimezone:${JSON.stringify({ summary: daily, timezone: 'Asia/Shanghai' })}`,
+  );
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'cron', expr: '0 9 * * *', timezone: '   ' }, fakeT),
+    daily,
+  );
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'cron', expr: '0 9 * * *', timezone: null }, fakeT),
+    daily,
+  );
+});
+
+test('TASK_TIMEZONE_PRESETS and taskTimezoneOptions keep custom zones selectable', () => {
+  assert.deepEqual(TASK_TIMEZONE_PRESETS, [
+    'Asia/Shanghai',
+    'UTC',
+    'Asia/Tokyo',
+    'Asia/Singapore',
+    'Asia/Hong_Kong',
+    'America/New_York',
+    'America/Los_Angeles',
+    'Europe/London',
+  ]);
+  assert.deepEqual(taskTimezoneOptions(null), TASK_TIMEZONE_PRESETS);
+  assert.deepEqual(taskTimezoneOptions('  '), TASK_TIMEZONE_PRESETS);
+  assert.deepEqual(taskTimezoneOptions('Asia/Shanghai'), TASK_TIMEZONE_PRESETS);
+  assert.deepEqual(taskTimezoneOptions(' Europe/Paris '), [
+    'Europe/Paris',
+    ...TASK_TIMEZONE_PRESETS,
+  ]);
+  const options = taskTimezoneOptions(null);
+  options.push('Mutated/Zone');
+  assert.equal(TASK_TIMEZONE_PRESETS.includes('Mutated/Zone'), false);
+});
+
+test('secret field helpers detect secrets and strip them from task preview values', () => {
+  const fields = [
+    field({ key: 'account' }),
+    field({ key: 'password', type: 'password', secret: true }),
+    field({ key: 'cookie', secret: true }),
+    field({ key: 'mode', type: 'select' }),
+  ];
+  assert.equal(taskHasSecretFields(fields), true);
+  assert.equal(taskHasSecretFields([field({ key: 'plain' })]), false);
+  assert.deepEqual(
+    nonSecretTaskValues(fields, {
+      account: 'alice',
+      password: 'secret-password',
+      cookie: 'session=abc',
+      mode: 'fast',
+    }),
+    { account: 'alice', mode: 'fast' },
+  );
+  assert.deepEqual(nonSecretTaskValues(fields, null), {});
+  assert.deepEqual(nonSecretTaskValues(fields, undefined), {});
+});
+
 test('formatTaskDuration uses compact stable units', () => {
   assert.equal(formatTaskDuration(420), '420 ms');
   assert.equal(formatTaskDuration(1200), '1.2 s');
@@ -248,6 +316,16 @@ test('formatTaskTimestamp handles missing and invalid values', () => {
   assert.equal(formatTaskTimestamp(null), '');
   assert.equal(formatTaskTimestamp(Number.NaN), '');
   assert.notEqual(formatTaskTimestamp(1_780_000_000_000, 'en-US'), '');
+});
+
+test('formatTaskTimestamp formats in the requested time zone and falls back on invalid zones', () => {
+  const timestamp = 1_780_000_000_000;
+  const utc = formatTaskTimestamp(timestamp, 'en-US', 'UTC');
+  const shanghai = formatTaskTimestamp(timestamp, 'en-US', 'Asia/Shanghai');
+  assert.notEqual(utc, '');
+  assert.notEqual(shanghai, '');
+  assert.notEqual(utc, shanghai);
+  assert.notEqual(formatTaskTimestamp(timestamp, 'en-US', 'Not/A_Real_Zone'), '');
 });
 
 test('filterScheduledTasks matches query, source and status', () => {

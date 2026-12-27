@@ -605,6 +605,21 @@
   color: var(--pl-text-muted);
 }
 
+.failureStreakPill {
+  display: inline-flex;
+  min-height: 20px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--pl-warning-bg);
+  color: var(--pl-warning);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
 .lastMessage,
 .lastMessageError {
   overflow: hidden;
@@ -773,6 +788,27 @@
   min-width: 0;
   align-items: baseline;
   gap: 4px;
+}
+
+.instanceButton {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+
+  &:hover .instanceCount {
+    color: var(--pl-accent-text);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--pl-accent-border);
+    outline-offset: 2px;
+  }
 }
 
 .instanceCount {
