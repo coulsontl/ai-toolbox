@@ -100,7 +100,7 @@ const TaskRunsDrawer: React.FC<TaskRunsDrawerProps> = ({ open, task, onClose }) 
   return (
     <Drawer
       open={open && Boolean(task)}
-      size={640}
+      size={720}
       onClose={onClose}
       rootClassName={styles.drawerRoot}
       title={task
