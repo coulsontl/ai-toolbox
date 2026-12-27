@@ -61,3 +61,13 @@ test('drawer form rows top-align labels against multi-line controls', () => {
   assert.match(overlaysStyles, /\.formLabel\s*\{[\s\S]*?padding-top: 6px;/);
   assert.match(overlaysStyles, /\.timezoneSelect\s*\{[\s\S]*?width: 240px;/);
 });
+
+test('config drawer uses 680px width and narrow viewports stay within the screen', () => {
+  assert.match(drawerSource, /<Drawer\s+open=\{open\}\s+size=\{680\}/);
+  assert.doesNotMatch(drawerSource, /size=\{580\}/);
+  assert.match(
+    overlaysStyles,
+    /\.drawerRoot\s*\{\s*@media \(max-width: 720px\) \{\s*:global\(\.ant-drawer-content-wrapper\) \{\s*max-width: 100vw;/,
+  );
+  assert.doesNotMatch(overlaysStyles, /@media \(max-width: 640px\)/);
+});

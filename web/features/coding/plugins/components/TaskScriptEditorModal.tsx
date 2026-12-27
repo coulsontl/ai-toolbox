@@ -1564,7 +1564,9 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
       <div className={styles.previewContext}>
         <InlineNotice
           type="info"
-          title={t('plugins.tasks.editor.preview.scriptBoundaryNotice')}
+          title={!selectedSourceTask && previewHasSecretFields
+            ? t('plugins.tasks.editor.preview.secretNotStoredNotice')
+            : t('plugins.tasks.editor.preview.scriptBoundaryNotice')}
         />
         {!isNew && relatedTasks.length > 0 ? (
           <div className={styles.previewSourceRow}>
@@ -1598,12 +1600,6 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
               </button>
             ) : null}
           </div>
-        ) : null}
-        {!selectedSourceTask && previewHasSecretFields ? (
-          <InlineNotice
-            type="info"
-            title={t('plugins.tasks.editor.preview.secretNotStoredNotice')}
-          />
         ) : null}
       </div>
       <div className={styles.previewScroll}>

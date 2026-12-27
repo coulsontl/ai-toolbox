@@ -133,7 +133,25 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
     );
   };
 
-  const renderSecretControls = (field: PluginTaskFieldDef) => {
+  const renderSecretAction = (field: PluginTaskFieldDef) => {
+    if (savedSecretsLocked) return null;
+    const saved = Boolean(savedSecrets[field.key]);
+    const cleared = clearSecrets.includes(field.key);
+    if (!saved && !cleared) return null;
+    return (
+      <button
+        type="button"
+        className={styles.secretButton}
+        onClick={() => onClearSecretChange(field.key, !cleared)}
+      >
+        {cleared
+          ? t('plugins.tasks.form.undoClearSecret')
+          : t('plugins.tasks.form.clearSecret')}
+      </button>
+    );
+  };
+
+  const renderSecretHint = (field: PluginTaskFieldDef) => {
     const saved = Boolean(savedSecrets[field.key]);
     const cleared = clearSecrets.includes(field.key);
     if (!saved && !cleared) return null;
@@ -146,22 +164,12 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
         </div>
       );
     }
+    if (!cleared) return null;
     return (
       <div className={styles.secretRow}>
-        <button
-          type="button"
-          className={styles.secretButton}
-          onClick={() => onClearSecretChange(field.key, !cleared)}
-        >
-          {cleared
-            ? t('plugins.tasks.form.undoClearSecret')
-            : t('plugins.tasks.form.clearSecret')}
-        </button>
-        {cleared ? (
-          <span className={styles.secretClearedHint}>
-            {t('plugins.tasks.form.secretClearedHint')}
-          </span>
-        ) : null}
+        <span className={styles.secretClearedHint}>
+          {t('plugins.tasks.form.secretClearedHint')}
+        </span>
       </div>
     );
   };
@@ -285,15 +293,46 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
     }
   };
 
+  const renderFieldLabel = (field: PluginTaskFieldDef) => (
+    <div className={styles.fieldLabel}>
+      <span>{field.label}</span>
+      {field.required ? <span className={styles.requiredMark}>*</span> : null}
+    </div>
+  );
+
   const renderField = (field: PluginTaskFieldDef) => {
     const inlineActions = actions.filter((action) => (
       action.placement === 'inline' && action.attachToField === field.key
     ));
+    const description = field.description ? (
+      <div className={styles.fieldDescription}>{field.description}</div>
+    ) : null;
+    if (field.type === 'switch') {
+      return (
+        <div className={styles.fieldRow} key={field.key}>
+          <div className={`${styles.fieldHeader} ${styles.fieldHeaderSwitch}`}>
+            {renderFieldLabel(field)}
+            <div className={styles.fieldHeaderMeta}>
+              {inlineActions.length > 0 ? (
+                <div className={styles.inlineActions}>
+                  {inlineActions.map(renderActionButton)}
+                </div>
+              ) : null}
+              {renderControl(field)}
+            </div>
+          </div>
+          {description}
+        </div>
+      );
+    }
+    const secretAction = field.secret ? renderSecretAction(field) : null;
     return (
       <div className={styles.fieldRow} key={field.key}>
-        <div className={styles.fieldLabel}>
-          <span>{field.label}</span>
-          {field.required ? <span className={styles.requiredMark}>*</span> : null}
+        <div className={styles.fieldHeader}>
+          {renderFieldLabel(field)}
+          {secretAction ? (
+            <div className={styles.fieldHeaderMeta}>{secretAction}</div>
+          ) : null}
         </div>
         <div className={styles.fieldControl}>
           <div className={inlineActions.length > 0 ? styles.controlWithAction : undefined}>
@@ -304,11 +343,9 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
               </div>
             ) : null}
           </div>
-          {field.secret ? renderSecretControls(field) : null}
-          {field.description ? (
-            <div className={styles.fieldDescription}>{field.description}</div>
-          ) : null}
+          {field.secret ? renderSecretHint(field) : null}
         </div>
+        {description}
       </div>
     );
   };

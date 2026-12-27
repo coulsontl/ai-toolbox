@@ -35,8 +35,12 @@ test('preview reuses task params and saved secrets read-only while a source task
   );
   assert.match(editorSource, /onOpenTaskConfig\(selectedSourceTask\)/);
   assert.match(editorSource, /t\('plugins\.tasks\.editor\.preview\.sourceTaskNone'\)/);
-  assert.match(editorSource, /t\('plugins\.tasks\.editor\.preview\.secretNotStoredNotice'\)/);
-  assert.match(editorSource, /t\('plugins\.tasks\.editor\.preview\.scriptBoundaryNotice'\)/);
+  assert.match(
+    editorSource,
+    /<InlineNotice\s+type="info"\s+title=\{!selectedSourceTask && previewHasSecretFields\s*\?\s*t\('plugins\.tasks\.editor\.preview\.secretNotStoredNotice'\)\s*:\s*t\('plugins\.tasks\.editor\.preview\.scriptBoundaryNotice'\)\}\s*\/>/,
+  );
+  // The preview pane shows a single top info notice instead of stacking two.
+  assert.equal((editorSource.match(/<InlineNotice\s+type="info"/g) ?? []).length, 1);
 });
 
 test('preview HTTP side-effect notice uses warning styling', () => {

@@ -443,7 +443,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   return (
     <Drawer
       open={open}
-      size={580}
+      size={680}
       onClose={handleClose}
       rootClassName={styles.drawerRoot}
       closable={!saving}
