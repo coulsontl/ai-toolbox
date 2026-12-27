@@ -977,20 +977,6 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
             placeholder={t('plugins.tasks.editor.actions.labelPlaceholder')}
             onChange={(event) => updateAction(index, { label: event.target.value })}
           />
-          <Select
-            className={styles.typeSelect}
-            value={action.variant ?? 'outline'}
-            options={actionVariantOptions}
-            popupMatchSelectWidth={false}
-            onChange={(value) => updateAction(index, { variant: value })}
-          />
-          <Select
-            className={styles.placementSelect}
-            value={action.placement ?? 'footer'}
-            options={actionPlacementOptions}
-            popupMatchSelectWidth={false}
-            onChange={(value) => updateActionPlacement(index, value)}
-          />
           <div className={styles.itemButtons}>
             <Tooltip title={t('plugins.tasks.editor.moveUp')}>
               <button
@@ -1029,6 +1015,20 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
           </div>
         </div>
         <div className={styles.itemRow}>
+          <Select
+            className={styles.typeSelect}
+            value={action.variant ?? 'outline'}
+            options={actionVariantOptions}
+            popupMatchSelectWidth={false}
+            onChange={(value) => updateAction(index, { variant: value })}
+          />
+          <Select
+            className={styles.placementSelect}
+            value={action.placement ?? 'footer'}
+            options={actionPlacementOptions}
+            popupMatchSelectWidth={false}
+            onChange={(value) => updateActionPlacement(index, value)}
+          />
           {action.placement === 'inline' ? (
             <Select
               className={styles.fieldSelect}
@@ -1039,14 +1039,6 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
               onChange={(value) => updateAction(index, { attachToField: value })}
             />
           ) : null}
-          <Input
-            className={styles.flexInput}
-            value={action.confirm ?? ''}
-            placeholder={t('plugins.tasks.editor.actions.confirmPlaceholder')}
-            onChange={(event) => updateAction(index, {
-              confirm: event.target.value || null,
-            })}
-          />
           <InputNumber
             className={styles.cooldownInput}
             min={0}
@@ -1057,6 +1049,13 @@ const TaskScriptEditorModal: React.FC<TaskScriptEditorModalProps> = ({
             onChange={(value) => updateAction(index, { cooldownSeconds: value ?? null })}
           />
         </div>
+        <Input
+          value={action.confirm ?? ''}
+          placeholder={t('plugins.tasks.editor.actions.confirmPlaceholder')}
+          onChange={(event) => updateAction(index, {
+            confirm: event.target.value || null,
+          })}
+        />
       </div>
     );
   };

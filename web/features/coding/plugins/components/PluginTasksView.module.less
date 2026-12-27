@@ -347,11 +347,11 @@
   display: grid;
   min-width: 900px;
   grid-template-columns:
-    minmax(240px, 2.2fr)
+    minmax(240px, 2fr)
+    minmax(210px, 1.7fr)
     minmax(170px, 1.35fr)
-    minmax(180px, 1.4fr)
     58px
-    minmax(186px, auto);
+    minmax(128px, auto);
   align-items: center;
   gap: 10px;
 }
@@ -536,6 +536,13 @@
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.scheduleCell .cellPrimary {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
 }
 
 .cellMeta {

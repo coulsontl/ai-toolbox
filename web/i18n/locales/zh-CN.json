@@ -9996,7 +9996,8 @@
         "hourly": "每小时",
         "everyMinutes": "每 {{minutes}} 分钟",
         "cronSummary": "Cron：{{expr}}",
-        "withTimezone": "{{summary}}（{{timezone}}）"
+        "withTimezone": "{{summary}}（{{timezone}}）",
+        "withJitter": "{{summary}} · ± {{minutes}} 分钟"
       },
       "presets": {
         "dailyNine": "每天 09:00",
@@ -10096,6 +10097,9 @@
         "timezone": "时区",
         "timezoneDefault": "跟随系统 / 容器默认时区",
         "timezoneHint": "留空时跟随系统或容器默认时区；选择 IANA 时区后，未来触发时间按该时区计算。",
+        "jitter": "随机偏移",
+        "jitterHint": "设为 0 表示准点执行；设为 N 时每次实际执行在计划时间前后随机偏移 ±N 分钟（0–60 分钟）。",
+        "jitterPreviewHint": "实际触发将在上述计划时间前后随机偏移 ±{{minutes}} 分钟。",
         "previewLoading": "正在计算未来触发时间…",
         "nextRuns": "未来 3 次触发",
         "fieldsSection": "任务参数",

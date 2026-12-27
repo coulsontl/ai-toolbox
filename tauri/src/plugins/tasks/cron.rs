@@ -10,7 +10,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use chrono_tz::Tz;
 use croner::Cron;
 
-use super::types::TaskSchedule;
+use super::types::{TaskSchedule, MAX_JITTER_MINUTES};
 
 fn normalize_cron_expr(expr: &str) -> String {
     expr.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -108,6 +108,49 @@ pub fn compute_next_run_ms(schedule: &TaskSchedule, from_ms: i64) -> Result<i64,
         }
         TaskSchedule::Interval { minutes } => Ok(from_ms + i64::from(minutes) * 60_000),
     }
+}
+
+/// Apply a uniform random offset in `[-jitter, +jitter]` around `nominal_ms`.
+///
+/// `sample` is the entropy word; the result never falls back to or before
+/// `from_ms` (the lower bound is raised to `from_ms + 1_000`).
+pub(crate) fn apply_jitter_with_sample(
+    nominal_ms: i64,
+    from_ms: i64,
+    jitter_minutes: u32,
+    sample: u64,
+) -> i64 {
+    if jitter_minutes == 0 {
+        return nominal_ms;
+    }
+    let jitter_ms = i64::from(jitter_minutes.min(MAX_JITTER_MINUTES)) * 60_000;
+    let lower = (nominal_ms - jitter_ms).max(from_ms.saturating_add(1_000));
+    let upper = nominal_ms.saturating_add(jitter_ms);
+    if lower >= upper {
+        return upper;
+    }
+    let span = (upper - lower) as u64;
+    let offset = (sample % (span + 1)) as i64;
+    lower + offset
+}
+
+/// Next run timestamp with a random offset around the nominal schedule time.
+///
+/// Returns `(actual_next_run_ms, nominal_next_run_ms)`. The nominal time is
+/// stored alongside the jittered one so an early run does not repeat in the
+/// same schedule cycle.
+pub fn compute_next_run_with_jitter(
+    schedule: &TaskSchedule,
+    from_ms: i64,
+    jitter_minutes: u32,
+) -> Result<(i64, i64), String> {
+    let nominal_ms = compute_next_run_ms(schedule, from_ms)?;
+    let sample_bytes: [u8; 8] = uuid::Uuid::new_v4().as_bytes()[..8]
+        .try_into()
+        .expect("a UUID always provides sixteen bytes");
+    let sample = u64::from_le_bytes(sample_bytes);
+    let actual_ms = apply_jitter_with_sample(nominal_ms, from_ms, jitter_minutes, sample);
+    Ok((actual_ms, nominal_ms))
 }
 
 /// Preview the next occurrences of a cron expression, newest last.
@@ -267,6 +310,116 @@ mod tests {
             0,
         )
         .is_err());
+    }
+
+    #[test]
+    fn jitter_zero_returns_the_exact_nominal_time() {
+        let nominal_ms = 1_800_000_000_000;
+        let from_ms = nominal_ms - 3_600_000;
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, 0, u64::MAX),
+            nominal_ms
+        );
+
+        let schedule = TaskSchedule::Interval { minutes: 10 };
+        let (actual, nominal) = compute_next_run_with_jitter(&schedule, from_ms, 0).expect("next");
+        let expected_nominal = compute_next_run_ms(&schedule, from_ms).expect("nominal");
+        assert_eq!(nominal, expected_nominal);
+        assert_eq!(actual, expected_nominal);
+    }
+
+    #[test]
+    fn jitter_samples_hit_the_bounds_and_stay_in_range() {
+        let from_ms = 1_800_000_000_000;
+        let nominal_ms = from_ms + 3_600_000;
+        let jitter_minutes = 10;
+        let jitter_ms = i64::from(jitter_minutes) * 60_000;
+        let lower = nominal_ms - jitter_ms;
+        let upper = nominal_ms + jitter_ms;
+        let span = (upper - lower) as u64;
+
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, jitter_minutes, 0),
+            lower
+        );
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, jitter_minutes, span),
+            upper
+        );
+        // Wrapping past the span returns to the lower bound.
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, jitter_minutes, span + 1),
+            lower
+        );
+        for sample in [1, 123_456, span / 2, span - 1, u64::MAX] {
+            let actual = apply_jitter_with_sample(nominal_ms, from_ms, jitter_minutes, sample);
+            assert!(actual >= lower && actual <= upper, "sample {sample}: {actual}");
+            assert!(actual > from_ms);
+        }
+    }
+
+    #[test]
+    fn jitter_lower_bound_converges_to_the_future_when_nominal_is_close() {
+        let from_ms = 1_800_000_000_000;
+        // The nominal time is only 5 minutes away but the jitter is 10 minutes.
+        let nominal_ms = from_ms + 5 * 60_000;
+        let lower = from_ms + 1_000;
+        let upper = nominal_ms + 10 * 60_000;
+
+        assert_eq!(apply_jitter_with_sample(nominal_ms, from_ms, 10, 0), lower);
+        let span = (upper - lower) as u64;
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, 10, span),
+            upper
+        );
+        for sample in [0, 1, 60_000, span / 3, span] {
+            let actual = apply_jitter_with_sample(nominal_ms, from_ms, 10, sample);
+            assert!(actual > from_ms, "sample {sample}: {actual}");
+            assert!(actual >= lower && actual <= upper, "sample {sample}: {actual}");
+        }
+    }
+
+    #[test]
+    fn jitter_minutes_are_clamped_to_the_maximum() {
+        let from_ms = 1_800_000_000_000;
+        let nominal_ms = from_ms + 3_600_000 + 60_000;
+        let max_jitter_ms = i64::from(MAX_JITTER_MINUTES) * 60_000;
+        let span = u64::from(MAX_JITTER_MINUTES * 2 * 60_000);
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, 999, 0),
+            nominal_ms - max_jitter_ms
+        );
+        assert_eq!(
+            apply_jitter_with_sample(nominal_ms, from_ms, 999, span),
+            nominal_ms + max_jitter_ms
+        );
+    }
+
+    #[test]
+    fn jitter_works_for_cron_with_timezone_and_interval_schedules() {
+        let from_ms = Utc
+            .with_ymd_and_hms(2026, 1, 10, 0, 0, 0)
+            .single()
+            .expect("timestamp")
+            .timestamp_millis();
+        let schedules = [
+            TaskSchedule::Cron {
+                expr: "10 8 * * *".to_string(),
+                timezone: Some("Asia/Shanghai".to_string()),
+            },
+            TaskSchedule::Interval { minutes: 10 },
+        ];
+        for schedule in schedules {
+            let nominal_expected = compute_next_run_ms(&schedule, from_ms).expect("nominal");
+            for _ in 0..20 {
+                let (actual, nominal) =
+                    compute_next_run_with_jitter(&schedule, from_ms, 10).expect("jittered");
+                assert_eq!(nominal, nominal_expected);
+                assert!(actual >= nominal - 10 * 60_000);
+                assert!(actual <= nominal + 10 * 60_000);
+                assert!(actual > from_ms);
+            }
+        }
     }
 
     #[test]

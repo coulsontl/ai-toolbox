@@ -1559,6 +1559,9 @@ fn task_create_body(fields: &TaskCreateFields) -> Result<Value, Failure> {
     if let Some(retry_delay_minutes) = fields.retry_delay_minutes {
         body["retryDelayMinutes"] = json!(retry_delay_minutes);
     }
+    if let Some(jitter_minutes) = fields.jitter_minutes {
+        body["jitterMinutes"] = json!(jitter_minutes);
+    }
     if !fields.domains.is_empty() {
         body["domains"] = task_domains_value(&fields.domains)?;
     }
@@ -1588,6 +1591,7 @@ fn task_update_has_changes(fields: &TaskUpdateFields) -> bool {
         || fields.notify_on_failure.is_some()
         || fields.max_retries.is_some()
         || fields.retry_delay_minutes.is_some()
+        || fields.jitter_minutes.is_some()
         || fields.name.is_some()
         || fields.description.is_some()
         || !fields.domains.is_empty()
@@ -1643,6 +1647,9 @@ fn task_update_body(fields: &TaskUpdateFields) -> Result<Value, Failure> {
     }
     if let Some(retry_delay_minutes) = fields.retry_delay_minutes {
         body["retryDelayMinutes"] = json!(retry_delay_minutes);
+    }
+    if let Some(jitter_minutes) = fields.jitter_minutes {
+        body["jitterMinutes"] = json!(jitter_minutes);
     }
     if let Some(name) = &fields.name {
         body["name"] = json!(require_non_empty(name, "name")?);
@@ -6979,6 +6986,11 @@ fn summarize_task_view(object: &Map<String, Value>) -> String {
         "  schedule={}",
         task_schedule_text(object.get("schedule"))
     ));
+    if let Some(jitter_minutes) = object.get("jitterMinutes").and_then(Value::as_u64) {
+        if jitter_minutes > 0 {
+            line.push_str(&format!(" ±{jitter_minutes}m"));
+        }
+    }
     if let Some(timeout_secs) = object.get("timeoutSecs").and_then(Value::as_u64) {
         line.push_str(&format!("  timeout={timeout_secs}s"));
     }
@@ -7054,6 +7066,13 @@ fn format_task_view_detail(object: &Map<String, Value>) -> Vec<String> {
     }
     if let Some(retry_delay_minutes) = object.get("retryDelayMinutes").and_then(Value::as_u64) {
         lines.push(format!("retry delay:    {retry_delay_minutes} min"));
+    }
+    if let Some(jitter_minutes) = object
+        .get("jitterMinutes")
+        .and_then(Value::as_u64)
+        .filter(|minutes| *minutes > 0)
+    {
+        lines.push(format!("jitter:         ±{jitter_minutes} min"));
     }
     if let Some(consecutive_failures) = object.get("consecutiveFailures").and_then(Value::as_u64) {
         lines.push(format!("consecutive:    {consecutive_failures}"));
@@ -13978,6 +13997,7 @@ mod tests {
             notify_on_failure: Some(true),
             max_retries: Some(3),
             retry_delay_minutes: Some(15),
+            jitter_minutes: Some(10),
             domains: vec!["example.com".to_string(), "api.example.com".to_string()],
             values: vec![
                 "count=3".to_string(),
@@ -14005,6 +14025,7 @@ mod tests {
                 "notifyOnFailure": true,
                 "maxRetries": 3,
                 "retryDelayMinutes": 15,
+                "jitterMinutes": 10,
                 "domains": ["example.com", "api.example.com"],
                 "values": {
                     "count": 3,
@@ -14064,6 +14085,7 @@ mod tests {
             notify_on_failure: Some(false),
             max_retries: Some(4),
             retry_delay_minutes: Some(45),
+            jitter_minutes: Some(25),
             domains: vec!["new.example.com".to_string()],
             values: vec!["count=7".to_string(), "remove=null".to_string()],
             secret_envs: vec![format!("NEW={env_name}")],
@@ -14084,6 +14106,7 @@ mod tests {
         assert_eq!(merged["notifyOnFailure"], false);
         assert_eq!(merged["maxRetries"], 4);
         assert_eq!(merged["retryDelayMinutes"], 45);
+        assert_eq!(merged["jitterMinutes"], 25);
         assert_eq!(merged["domains"], json!(["new.example.com"]));
         assert_eq!(
             merged["values"],
@@ -14128,6 +14151,7 @@ mod tests {
             notify_on_failure: Some(false),
             max_retries: Some(2),
             retry_delay_minutes: Some(20),
+            jitter_minutes: Some(10),
             name: Some("Renamed".to_string()),
             description: Some("Updated".to_string()),
             domains: vec!["a.example.com".to_string()],
@@ -14153,6 +14177,7 @@ mod tests {
                 "notifyOnFailure": false,
                 "maxRetries": 2,
                 "retryDelayMinutes": 20,
+                "jitterMinutes": 10,
                 "name": "Renamed",
                 "description": "Updated",
                 "domains": ["a.example.com"],
@@ -14212,6 +14237,16 @@ mod tests {
         .unwrap();
         assert_eq!(retry_delay_only, json!({ "retryDelayMinutes": 1 }));
 
+        // `jitterMinutes` alone counts as a change, including an explicit 0.
+        assert!(!task_update_has_changes(&TaskUpdateFields::default()));
+        let jitter_fields = TaskUpdateFields {
+            jitter_minutes: Some(0),
+            ..TaskUpdateFields::default()
+        };
+        assert!(task_update_has_changes(&jitter_fields));
+        let jitter_only = task_update_body(&jitter_fields).unwrap();
+        assert_eq!(jitter_only, json!({ "jitterMinutes": 0 }));
+
         let json_path = task_temp_file(
             "update-merge",
             &json!({
@@ -14233,6 +14268,7 @@ mod tests {
             notify_on_failure: Some(false),
             max_retries: Some(5),
             retry_delay_minutes: Some(60),
+            jitter_minutes: Some(30),
             values: vec!["remove=null".to_string()],
             clear_secrets: vec!["NEW".to_string()],
             json_body: Some(json_path.to_string_lossy().to_string()),
@@ -14244,6 +14280,7 @@ mod tests {
         assert_eq!(merged["notifyOnFailure"], false);
         assert_eq!(merged["maxRetries"], 5);
         assert_eq!(merged["retryDelayMinutes"], 60);
+        assert_eq!(merged["jitterMinutes"], 30);
         assert_eq!(merged["domains"], json!([]));
         assert_eq!(merged["values"], json!({ "keep": "yes", "remove": null }));
         assert_eq!(merged["secrets"], json!({ "KEEP": "keep-secret" }));
@@ -15659,6 +15696,56 @@ mod tests {
         assert_eq!(
             summarize_item(&retry_task),
             summarize_task_view(retry_task_object)
+        );
+
+        let jitter_task = json!({
+            "id": "task-3",
+            "name": "Jitter task",
+            "schedule": { "kind": "cron", "expr": "10 8 * * *", "timezone": "Asia/Shanghai" },
+            "timeoutSecs": 60,
+            "enabled": true,
+            "notifyAllowed": true,
+            "jitterMinutes": 10,
+            "domains": [],
+            "values": {},
+            "savedSecrets": {}
+        });
+        let jitter_task_object = jitter_task.as_object().unwrap();
+        assert_eq!(
+            summarize_task_view(jitter_task_object),
+            "task-3  Jitter task  [enabled]  schedule=cron 10 8 * * * (Asia/Shanghai) ±10m  timeout=60s  domains=-  notify=allowed"
+        );
+        assert_eq!(
+            format_task_view_detail(jitter_task_object),
+            vec![
+                "task:           task-3  Jitter task  [enabled]  schedule=cron 10 8 * * * (Asia/Shanghai) ±10m  timeout=60s  domains=-  notify=allowed",
+                "jitter:         ±10 min",
+            ]
+        );
+
+        // `jitterMinutes = 0` runs on time and stays out of the summary and detail.
+        let zero_jitter_task = json!({
+            "id": "task-4",
+            "name": "On-time task",
+            "schedule": { "kind": "interval", "minutes": 30 },
+            "timeoutSecs": 60,
+            "enabled": true,
+            "notifyAllowed": true,
+            "jitterMinutes": 0,
+            "domains": [],
+            "values": {},
+            "savedSecrets": {}
+        });
+        let zero_jitter_object = zero_jitter_task.as_object().unwrap();
+        assert_eq!(
+            summarize_task_view(zero_jitter_object),
+            "task-4  On-time task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed"
+        );
+        assert_eq!(
+            format_task_view_detail(zero_jitter_object),
+            vec![
+                "task:           task-4  On-time task  [enabled]  schedule=every 30 min  timeout=60s  domains=-  notify=allowed",
+            ]
         );
 
         let outcome = json!({

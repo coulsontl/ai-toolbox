@@ -326,19 +326,18 @@ const TaskDeclarativeForm: React.FC<TaskDeclarativeFormProps> = ({
       );
     }
     const secretAction = field.secret ? renderSecretAction(field) : null;
+    const hasControlActions = Boolean(secretAction) || inlineActions.length > 0;
     return (
       <div className={styles.fieldRow} key={field.key}>
         <div className={styles.fieldHeader}>
           {renderFieldLabel(field)}
-          {secretAction ? (
-            <div className={styles.fieldHeaderMeta}>{secretAction}</div>
-          ) : null}
         </div>
         <div className={styles.fieldControl}>
-          <div className={inlineActions.length > 0 ? styles.controlWithAction : undefined}>
+          <div className={styles.controlWithAction}>
             <div className={styles.controlMain}>{renderControl(field)}</div>
-            {inlineActions.length > 0 ? (
+            {hasControlActions ? (
               <div className={styles.inlineActions}>
+                {secretAction}
                 {inlineActions.map(renderActionButton)}
               </div>
             ) : null}

@@ -33,6 +33,8 @@ pub const DEFAULT_RETRY_DELAY_MINUTES: u32 = 10;
 pub const MIN_RETRY_DELAY_MINUTES: u32 = 1;
 /// Upper bound for the retry delay in minutes.
 pub const MAX_RETRY_DELAY_MINUTES: u32 = 180;
+/// Upper bound for the random scheduling offset (`jitterMinutes`) in minutes.
+pub const MAX_JITTER_MINUTES: u32 = 60;
 
 fn default_version() -> String {
     "0.1.0".to_string()
@@ -696,6 +698,9 @@ pub struct ScheduledTaskRecord {
     /// Retries already consumed in the current failure streak.
     #[serde(default)]
     pub retry_attempts: u32,
+    /// Random scheduling offset in minutes around the nominal time (clamped to 0..=60).
+    #[serde(default)]
+    pub jitter_minutes: u32,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
@@ -709,6 +714,10 @@ pub struct ScheduledTaskRecord {
     pub last_run_at: Option<i64>,
     #[serde(default)]
     pub next_run_at: Option<i64>,
+    /// Internal nominal (unjittered) schedule time for the pending cycle; keeps
+    /// an early jittered run from firing twice in the same cycle.
+    #[serde(default)]
+    pub next_nominal_at: Option<i64>,
     #[serde(default)]
     pub last_status: Option<String>,
     #[serde(default)]
@@ -744,6 +753,7 @@ impl ScheduledTaskRecord {
             max_retries: self.max_retries,
             retry_delay_minutes: self.retry_delay_minutes,
             consecutive_failures: self.consecutive_failures,
+            jitter_minutes: self.jitter_minutes,
             domains: self.domains.clone(),
             values: self.values.clone(),
             saved_secrets,
@@ -782,6 +792,7 @@ pub struct ScheduledTaskView {
     pub max_retries: u32,
     pub retry_delay_minutes: u32,
     pub consecutive_failures: u32,
+    pub jitter_minutes: u32,
     pub domains: Vec<String>,
     pub values: BTreeMap<String, Value>,
     pub saved_secrets: BTreeMap<String, bool>,
@@ -833,6 +844,8 @@ pub struct ScheduledTaskUpsertInput {
     #[serde(default = "default_retry_delay_minutes")]
     pub retry_delay_minutes: u32,
     #[serde(default)]
+    pub jitter_minutes: u32,
+    #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
     pub values: BTreeMap<String, Value>,
@@ -863,6 +876,7 @@ impl Default for ScheduledTaskUpsertInput {
             notify_on_failure: true,
             max_retries: 0,
             retry_delay_minutes: DEFAULT_RETRY_DELAY_MINUTES,
+            jitter_minutes: 0,
             domains: Vec::new(),
             values: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -892,6 +906,8 @@ pub struct ScheduledTaskPatchInput {
     pub max_retries: Option<u32>,
     #[serde(default)]
     pub retry_delay_minutes: Option<u32>,
+    #[serde(default)]
+    pub jitter_minutes: Option<u32>,
     #[serde(default)]
     pub domains: Option<Vec<String>>,
     #[serde(default)]

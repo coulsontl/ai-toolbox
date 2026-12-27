@@ -2438,6 +2438,7 @@ console.log(await aiToolbox.tray.getItems());
 - `cron` 的 `expr` 必须恰好是 5 段（分 时 日 月 周）；`timezone` 可选，非空时必须是合法 IANA 时区名（如 `Asia/Shanghai`，由 `chrono-tz` 解析并规范化为标准名）。调度、`nextRunAt` 与 `cron-preview` 预览都按该 IANA 时区真实计算；省略 `timezone` 时使用本机本地时区。非法 IANA 名称（如 `Mars/Phobos`）会被拒绝。
 - `interval` 的 `minutes` 必须在 `1..=43200`（30 天）内，表示固定间隔。
 - `nextRunAt` 由后端计算；修改 `schedule` 或重新启用后会重算。
+- 任务字段 `jitterMinutes`（`0..=60`，默认 `0`）控制调度随机偏移：`> 0` 时每次定时触发在计划时间前后随机偏移 ±N 分钟（`0` 表示准点执行）。后端同时记录名义计划时间，提前触发后会在名义时间推进到下一周期，不会重复运行；手动运行与动作运行不受偏移影响。
 
 #### 8.8.3 表单字段、动作与状态字段
 
@@ -2594,6 +2595,7 @@ console.log(await aiToolbox.tray.getItems());
 
 - 任务字段 `maxRetries`（`0..=5`，默认 `0`）、`retryDelayMinutes`（`1..=180`，默认 `10`）与只读计数 `consecutiveFailures` 控制失败重试。只有定时触发（`trigger = "schedule"`）的失败运行参与自动重试：失败后 `consecutiveFailures` 加 1；若任务启用、`maxRetries > 0` 且 `retryAttempts < maxRetries`，则 `retryAttempts` 加 1 并把 `nextRunAt` 设为当前时间 + `retryDelayMinutes` 分钟；否则重置 `retryAttempts` 并按正常排期计算下一次运行。成功运行会把 `consecutiveFailures` 与 `retryAttempts` 清零；手动运行、动作运行、`skipped` / `cancelled` 不参与重试，也不会推迟未来的定时排期；修改 `schedule` 或禁用任务会重置 `retryAttempts`。
 - `notifyOnFailure`（默认 `true`）控制宿主级失败自动告警：当一次定时运行失败、不再重试（重试耗尽或未配置重试），且任务 `notifyAllowed` 与 `notifyOnFailure` 都为 `true` 时，宿主向桌面通知与所有启用的通知渠道发送告警。告警标题为 `Scheduled task failed: <任务名>`，正文包含脱敏并截到 300 字符的错误详情、耗时、`Consecutive failures: <N>`，若 `maxRetries > 0` 还会注明 `All <N> retries were exhausted.`；附加数据含 `taskId` / `taskName` / `status` / `consecutiveFailures` / `maxRetries` / `retryAttempt` / `durationMs`。告警发送失败只记日志，不改变任务结果。
+- 调度随机偏移：`jitterMinutes`（`0..=60`，默认 `0`）让每次定时触发在计划时间前后随机偏移 ±N 分钟（如 `10` 表示 ±10 分钟），用于分散整点集中执行；`0` 表示准点执行。后端同时记录名义计划时间，提前触发后会在名义时间推进到下一周期，不会重复运行；重试延迟与手动/动作运行不加偏移。
 
 #### 8.8.7 任务 Bridge（`window.aiToolbox.tasks`）
 
@@ -2605,7 +2607,7 @@ console.log(await aiToolbox.tray.getItems());
 | `get(taskId)` | `tasks:read` | 返回单个任务；不属于本插件时返回 `null` |
 | `getRuns(taskId, { limit? })` | `tasks:read` | 最近运行记录，默认 30 条；服务端上限 200，磁盘实际只保留最近 50 条 |
 | `register(spec)` | `tasks:manage` | 创建一个动态任务并返回 `ScheduledTaskView` |
-| `update(taskId, patch)` | `tasks:manage` | 修改 `name` / `description` / `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` / `notifyOnFailure` / `maxRetries` / `retryDelayMinutes` / `domains` / `values` / `secrets` / `clearSecrets` |
+| `update(taskId, patch)` | `tasks:manage` | 修改 `name` / `description` / `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` / `notifyOnFailure` / `maxRetries` / `retryDelayMinutes` / `jitterMinutes` / `domains` / `values` / `secrets` / `clearSecrets` |
 | `unregister(taskId)` | `tasks:manage` | 只允许删除 `source = "dynamic"` 的任务；先停止运行中的实例 |
 | `runNow(taskId)` | `tasks:manage` | 立即运行一次，返回 `{ outcome, task }`；`event` 任务会等待页面回传或超时；页面侧调用超时 330 秒 |
 | `stop(taskId)` | `tasks:manage` | 停止运行中的任务；空闲任务同样成功 |
@@ -2705,6 +2707,7 @@ aiToolbox.tasks.onStatusChange(({ taskId, status, change }) => {
 | `entry` / `tabId` | sandbox 入口脚本；event 目标 Tab |
 | `name` / `description` | 展示文案 |
 | `schedule` / `timeoutSecs` / `enabled` / `notifyAllowed` | 运行配置；`schedule.timezone` 为可选 IANA 时区名 |
+| `jitterMinutes` | 调度随机偏移分钟数（`0..=60`，默认 `0`）：`> 0` 时每次定时触发在计划时间前后随机偏移 ±N 分钟，`0` 表示准点执行；后端记录名义计划时间防止提前触发后重复运行 |
 | `notifyOnFailure` / `maxRetries` / `retryDelayMinutes` / `consecutiveFailures` | 失败告警开关（默认 `true`）、自动重试次数（`0..=5`，默认 `0`）、重试延迟分钟（`1..=180`，默认 `10`）与连续失败计数 |
 | `domains` | 当前任务允许的网络域名 |
 | `values` / `savedSecrets` | 非密钥表单值；密钥只返回键存在标记 `{ "<key>": true }` |
@@ -2954,6 +2957,7 @@ export async function onAction(action, ctx) {
 - 脚本保存/解析失败：检查头部标记、`*/` 闭合、`id` slug、8 种字段类型与 `options` 唯一性；解析失败时编辑器保留原代码，不要反复保存坏头部。
 - 预览试跑意外访问了外部接口：`ctx.notify.send` 在试跑时只写日志，但 `ctx.http` 仍会真实请求白名单域名；需要纯干跑时在脚本里判断 `ctx.task.trigger === "preview"` 并跳过网络调用。用 `sourceTaskId` 复用任务密钥时明文只在后端内存中使用，不会返回或写日志。
 - 定时失败没有自动重试或失败告警：只有 `trigger = "schedule"` 的失败参与重试，检查 `enabled`、`maxRetries`（`0..=5`）、`retryDelayMinutes`（`1..=180`）以及 `notifyAllowed` / `notifyOnFailure`（默认 `true`）；手动运行、动作运行与 `skipped` / `cancelled` 不重试。告警发送失败只记日志，不改变任务结果。
+- 实际触发时间与 cron 表达式不完全一致：检查任务 `jitterMinutes`（`0..=60`，默认 `0`）；`> 0` 时每次定时触发会在计划时间前后随机偏移 ±N 分钟，需要准点执行时设为 `0`。
 - 企业微信/钉钉纯文本仍出现 Markdown 符号：确认渠道 `messageFormat` 为 `text` 且 `stripMarkdown` 未被设为 `false`（默认 `true` 会清理 Markdown 与 `<font>` 标签）。
 - 卸载/删除边界：卸载插件默认保留任务日志与任务存储，只有「清除数据」才删除；删除任务脚本则总是级联删除实例、运行记录与任务存储。
 

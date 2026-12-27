@@ -66,12 +66,17 @@ test('declarative form fields stack label, control and description vertically at
   const nonSwitchBranch = formSource.slice(nonSwitchStart, nonSwitchEnd);
   assert.match(
     nonSwitchBranch,
-    /<div className=\{styles\.fieldHeader\}>[\s\S]*?<div className=\{styles\.fieldControl\}>[\s\S]*?\{field\.secret \? renderSecretHint\(field\) : null\}\s*<\/div>\s*\{description\}\s*<\/div>/,
+    /<div className=\{styles\.fieldHeader\}>\s*\{renderFieldLabel\(field\)\}\s*<\/div>/,
+  );
+  assert.match(
+    nonSwitchBranch,
+    /<div className=\{styles\.fieldControl\}>\s*<div className=\{styles\.controlWithAction\}>\s*<div className=\{styles\.controlMain\}>\{renderControl\(field\)\}<\/div>\s*\{hasControlActions \? \(\s*<div className=\{styles\.inlineActions\}>\s*\{secretAction\}\s*\{inlineActions\.map\(renderActionButton\)\}\s*<\/div>\s*\) : null\}\s*<\/div>\s*\{field\.secret \? renderSecretHint\(field\) : null\}\s*<\/div>\s*\{description\}\s*<\/div>/,
   );
   assert.doesNotMatch(
     nonSwitchBranch,
     /\{description\}[\s\S]*?<div className=\{styles\.fieldControl\}>/,
   );
+  assert.doesNotMatch(nonSwitchBranch, /styles\.fieldHeaderMeta/);
 });
 
 test('switch fields keep the switch on the label header row with description below', () => {
@@ -91,11 +96,33 @@ test('switch fields keep the switch on the label header row with description bel
   assert.match(ruleBody('fieldHeaderSwitch'), /align-items: center;/);
 });
 
-test('saved secret clear action sits in the field header while long hints stay under the control', () => {
-  assert.match(
-    formSource,
-    /\{secretAction \? \(\s*<div className=\{styles\.fieldHeaderMeta\}>\{secretAction\}<\/div>\s*\) : null\}/,
-  );
+test('saved secret clear action sits to the right of the control while hints and descriptions stay below', () => {
+  const controlWithAction = ruleBody('controlWithAction');
+  assert.match(controlWithAction, /display: flex;/);
+  assert.match(controlWithAction, /align-items: center;/);
+  assert.match(controlWithAction, /gap: 8px;/);
+  assert.doesNotMatch(controlWithAction, /flex-wrap: wrap/);
+
+  const controlMain = ruleBody('controlMain');
+  assert.match(controlMain, /min-width: 0;/);
+  assert.match(controlMain, /flex: 1;/);
+
+  const inlineActions = ruleBody('inlineActions');
+  assert.match(inlineActions, /flex: 0 0 auto;/);
+  assert.match(inlineActions, /align-items: center;/);
+  assert.match(inlineActions, /flex-wrap: nowrap;/);
+
+  const secretButton = ruleBody('secretButton');
+  assert.match(secretButton, /height: 28px;/);
+  assert.match(secretButton, /min-height: 28px;/);
+  assert.match(secretButton, /border: 1px solid var\(--pl-border\);/);
+  assert.match(secretButton, /border-radius: var\(--pl-radius-control\);/);
+  assert.match(secretButton, /background: var\(--pl-surface\);/);
+  assert.match(secretButton, /white-space: nowrap;/);
+
+  assert.match(formSource, /\{secretAction\}\s*\{inlineActions\.map\(renderActionButton\)\}/);
   assert.match(formSource, /\{field\.secret \? renderSecretHint\(field\) : null\}/);
+  assert.doesNotMatch(formSource, /styles\.fieldHeaderMeta\}>\{secretAction\}/);
   assert.match(ruleBody('fieldHeaderMeta'), /flex-wrap: wrap;/);
+  assert.doesNotMatch(formStyles, /@media \(max-width: 560px\)/);
 });

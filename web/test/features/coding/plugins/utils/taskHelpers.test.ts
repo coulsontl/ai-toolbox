@@ -23,6 +23,7 @@ import {
   isFieldVisible,
   nonSecretTaskValues,
   resolveTaskFieldsAndActions,
+  selectTaskRowStatusChips,
   taskHasSecretFields,
   taskRunnerLabel,
   taskSourceLabel,
@@ -259,6 +260,49 @@ test('formatTaskScheduleSummary appends an explicit cron timezone only when pres
   );
 });
 
+test('formatTaskScheduleSummary appends positive jitter and ignores zero or missing values', () => {
+  const daily = 'plugins.tasks.schedule.dailyAt:{"time":"09:00"}';
+  const jitteredDaily = `plugins.tasks.schedule.withJitter:${JSON.stringify({
+    summary: daily,
+    minutes: 5,
+  })}`;
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'cron', expr: '0 9 * * *' }, fakeT, 5),
+    jitteredDaily,
+  );
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'cron', expr: '0 9 * * *' }, fakeT, 0),
+    daily,
+  );
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'cron', expr: '0 9 * * *' }, fakeT, -10),
+    daily,
+  );
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'cron', expr: '0 9 * * *' }, fakeT),
+    daily,
+  );
+
+  const zoned = `plugins.tasks.schedule.withTimezone:${JSON.stringify({
+    summary: daily,
+    timezone: 'Asia/Shanghai',
+  })}`;
+  assert.equal(
+    formatTaskScheduleSummary(
+      { kind: 'cron', expr: '0 9 * * *', timezone: 'Asia/Shanghai' },
+      fakeT,
+      10,
+    ),
+    `plugins.tasks.schedule.withJitter:${JSON.stringify({ summary: zoned, minutes: 10 })}`,
+  );
+
+  const interval = 'plugins.tasks.schedule.intervalSummary:{"minutes":45}';
+  assert.equal(
+    formatTaskScheduleSummary({ kind: 'interval', minutes: 45 }, fakeT, 3),
+    `plugins.tasks.schedule.withJitter:${JSON.stringify({ summary: interval, minutes: 3 })}`,
+  );
+});
+
 test('TASK_TIMEZONE_PRESETS and taskTimezoneOptions keep custom zones selectable', () => {
   assert.deepEqual(TASK_TIMEZONE_PRESETS, [
     'Asia/Shanghai',
@@ -420,6 +464,99 @@ test('resolveTaskFieldsAndActions resolves scripts, manifest tasks and dynamic t
   );
   assert.equal(missingScript.script, null);
   assert.deepEqual(missingScript.fields, []);
+});
+
+test('selectTaskRowStatusChips drops duplicates of the displayed last-run message', () => {
+  const statusFields = [
+    { key: 'result', label: '最近结果' },
+    { key: 'executedAt', label: '最近执行' },
+    { key: 'balance', label: '余额' },
+  ];
+  const chips = selectTaskRowStatusChips(
+    statusFields,
+    {
+      result: '  今日已签到  ',
+      executedAt: '2026-12-27 08:00',
+      balance: '120 积分',
+    },
+    ' 今日已签到 ',
+  );
+  assert.deepEqual(chips, [
+    { key: 'executedAt', label: '最近执行', value: '2026-12-27 08:00' },
+    { key: 'balance', label: '余额', value: '120 积分' },
+  ]);
+
+  const errorChips = selectTaskRowStatusChips(
+    statusFields,
+    {
+      result: '请求超时',
+      executedAt: '2026-12-27 08:00',
+    },
+    '请求超时',
+  );
+  assert.deepEqual(errorChips, [
+    { key: 'executedAt', label: '最近执行', value: '2026-12-27 08:00' },
+  ]);
+});
+
+test('selectTaskRowStatusChips returns no chips when every value duplicates the last message', () => {
+  assert.deepEqual(
+    selectTaskRowStatusChips(
+      [
+        { key: 'result', label: '最近结果' },
+        { key: 'empty', label: '空值' },
+      ],
+      { result: '今日已签到', empty: '   ' },
+      '今日已签到',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    selectTaskRowStatusChips([], { result: '今日已签到' }, '今日已签到'),
+    [],
+  );
+});
+
+test('selectTaskRowStatusChips falls back to Object.entries and applies the limit', () => {
+  const statusSummary = {
+    result: '今日已签到',
+    executedAt: '2026-12-27 08:00',
+    balance: '120 积分',
+    streak: '连续 5 天',
+  };
+  assert.deepEqual(
+    selectTaskRowStatusChips(
+      [{ key: 'missing', label: '未命中' }],
+      statusSummary,
+      '今日已签到',
+    ),
+    [
+      { key: 'executedAt', label: 'executedAt', value: '2026-12-27 08:00' },
+      { key: 'balance', label: 'balance', value: '120 积分' },
+      { key: 'streak', label: 'streak', value: '连续 5 天' },
+    ],
+  );
+  assert.deepEqual(
+    selectTaskRowStatusChips(
+      [],
+      statusSummary,
+      '今日已签到',
+      2,
+    ),
+    [
+      { key: 'executedAt', label: 'executedAt', value: '2026-12-27 08:00' },
+      { key: 'balance', label: 'balance', value: '120 积分' },
+    ],
+  );
+  assert.deepEqual(
+    selectTaskRowStatusChips(
+      [],
+      statusSummary,
+      '今日已签到',
+      0,
+    ),
+    [],
+  );
 });
 
 test('label helpers use literal translation keys', () => {

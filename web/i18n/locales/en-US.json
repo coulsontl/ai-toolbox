@@ -9999,7 +9999,8 @@
         "hourly": "Hourly",
         "everyMinutes": "Every {{minutes}} min",
         "cronSummary": "Cron: {{expr}}",
-        "withTimezone": "{{summary}} ({{timezone}})"
+        "withTimezone": "{{summary}} ({{timezone}})",
+        "withJitter": "{{summary}} · ± {{minutes}} min"
       },
       "presets": {
         "dailyNine": "Daily at 09:00",
@@ -10099,6 +10100,9 @@
         "timezone": "Time zone",
         "timezoneDefault": "Follow system / container time zone",
         "timezoneHint": "Leave empty to follow the system or container time zone; upcoming runs are computed in the selected IANA time zone.",
+        "jitter": "Random offset",
+        "jitterHint": "Set to 0 to run on time; when set to N, each run is randomly shifted by ±N minutes around the scheduled time (0–60 minutes).",
+        "jitterPreviewHint": "Actual runs will be randomly shifted by ±{{minutes}} minutes around the scheduled times above.",
         "previewLoading": "Calculating upcoming runs…",
         "nextRuns": "Next 3 runs",
         "fieldsSection": "Task parameters",

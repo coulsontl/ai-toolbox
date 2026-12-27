@@ -116,6 +116,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   const [intervalMinutes, setIntervalMinutes] = React.useState(30);
   const [cronExpr, setCronExpr] = React.useState(DEFAULT_CRON);
   const [timezone, setTimezone] = React.useState('');
+  const [jitterMinutes, setJitterMinutes] = React.useState(0);
   const [preview, setPreview] = React.useState<PluginTaskCronPreview | null>(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const [feedback, setFeedback] = React.useState<TaskActionFeedback | null>(null);
@@ -172,6 +173,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
     setNotifyOnFailure(task?.notifyOnFailure ?? true);
     setMaxRetries(Math.min(5, Math.max(0, Math.round(task?.maxRetries ?? 0))));
     setRetryDelayMinutes(Math.min(180, Math.max(1, Math.round(task?.retryDelayMinutes ?? 10))));
+    setJitterMinutes(Math.min(60, Math.max(0, Math.round(task?.jitterMinutes ?? 0))));
     setValues({
       ...defaultValuesForFields(initialResolution.fields),
       ...(task?.values ?? {}),
@@ -401,6 +403,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           name: trimmedName,
           description: description.trim(),
           schedule,
+          jitterMinutes,
           timeoutSecs,
           enabled: true,
           notifyAllowed,
@@ -415,6 +418,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
           name: trimmedName,
           description: description.trim(),
           schedule,
+          jitterMinutes,
           timeoutSecs,
           notifyAllowed,
           notifyOnFailure,
@@ -443,7 +447,7 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
   return (
     <Drawer
       open={open}
-      size={680}
+      size={720}
       onClose={handleClose}
       rootClassName={styles.drawerRoot}
       closable={!saving}
@@ -695,6 +699,21 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
               </div>
             </div>
           ) : null}
+          <div className={styles.formRow}>
+            <span className={styles.formLabel}>{t('plugins.tasks.config.jitter')}</span>
+            <div className={styles.formControlStack}>
+              <InputNumber
+                className={styles.numberInput}
+                min={0}
+                max={60}
+                precision={0}
+                value={jitterMinutes}
+                suffix={t('plugins.tasks.config.minutesUnit')}
+                onChange={(next) => setJitterMinutes(Math.min(60, Math.max(0, Math.round(next ?? 0))))}
+              />
+              <span className={styles.formHelper}>{t('plugins.tasks.config.jitterHint')}</span>
+            </div>
+          </div>
           {scheduleMode !== 'interval' ? (
             <div className={styles.schedulePreview}>
               {previewLoading ? (
@@ -710,6 +729,11 @@ const TaskConfigDrawer: React.FC<TaskConfigDrawerProps> = ({
                 </div>
               ) : preview?.error ? (
                 <InlineNotice type="error" title={preview.error} />
+              ) : null}
+              {jitterMinutes > 0 ? (
+                <span className={styles.formHelper}>
+                  {t('plugins.tasks.config.jitterPreviewHint', { minutes: jitterMinutes })}
+                </span>
               ) : null}
             </div>
           ) : null}

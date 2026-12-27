@@ -27,8 +27,8 @@ use super::ServerContext;
 use crate::plugins::tasks::types::{
     normalize_domain, validate_and_normalize_script, ScheduledTaskPatchInput,
     ScheduledTaskUpsertInput, TaskNotifySettingsPatch, TaskRunner, TaskSchedule,
-    TaskScriptRecord, TaskSource, DEFAULT_RETRY_DELAY_MINUTES, MAX_NOTIFY_CHANNELS,
-    MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_RETRY_DELAY_MINUTES,
+    TaskScriptRecord, TaskSource, DEFAULT_RETRY_DELAY_MINUTES, MAX_JITTER_MINUTES,
+    MAX_NOTIFY_CHANNELS, MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_RETRY_DELAY_MINUTES,
 };
 use crate::plugins::tasks::{commands as task_commands, cron};
 use crate::plugins::PluginManagerState;
@@ -36,7 +36,7 @@ use crate::plugins::PluginManagerState;
 const DEFAULT_RUNS_LIMIT: usize = 30;
 const MAX_RUNS_LIMIT: usize = 200;
 
-const TASK_CREATE_FIELDS: [&str; 14] = [
+const TASK_CREATE_FIELDS: [&str; 15] = [
     "scriptId",
     "name",
     "description",
@@ -47,12 +47,13 @@ const TASK_CREATE_FIELDS: [&str; 14] = [
     "notifyOnFailure",
     "maxRetries",
     "retryDelayMinutes",
+    "jitterMinutes",
     "domains",
     "values",
     "secrets",
     "clearSecrets",
 ];
-const TASK_PATCH_FIELDS: [&str; 13] = [
+const TASK_PATCH_FIELDS: [&str; 14] = [
     "enabled",
     "schedule",
     "timeoutSecs",
@@ -60,6 +61,7 @@ const TASK_PATCH_FIELDS: [&str; 13] = [
     "notifyOnFailure",
     "maxRetries",
     "retryDelayMinutes",
+    "jitterMinutes",
     "name",
     "description",
     "domains",
@@ -743,6 +745,7 @@ struct TaskCreateRequest {
     notify_on_failure: Option<bool>,
     max_retries: Option<u32>,
     retry_delay_minutes: Option<u32>,
+    jitter_minutes: Option<u32>,
     domains: Vec<String>,
     values: BTreeMap<String, Value>,
     secrets: BTreeMap<String, String>,
@@ -804,6 +807,10 @@ fn parse_task_create(body: &Value) -> ApiResult<TaskCreateRequest> {
         None => None,
         Some(value) => Some(parse_retry_delay_minutes(value)?),
     };
+    let jitter_minutes = match object.get("jitterMinutes") {
+        None => None,
+        Some(value) => Some(parse_jitter_minutes(value)?),
+    };
     let domains = match object.get("domains") {
         None => Vec::new(),
         Some(value) => parse_domains_value(value)?,
@@ -832,6 +839,7 @@ fn parse_task_create(body: &Value) -> ApiResult<TaskCreateRequest> {
         notify_on_failure,
         max_retries,
         retry_delay_minutes,
+        jitter_minutes,
         domains,
         values,
         secrets,
@@ -866,6 +874,7 @@ fn build_script_task_input(
         retry_delay_minutes: request
             .retry_delay_minutes
             .unwrap_or(DEFAULT_RETRY_DELAY_MINUTES),
+        jitter_minutes: request.jitter_minutes.unwrap_or(0),
         domains: request.domains,
         values: request.values,
         secrets: request.secrets,
@@ -880,7 +889,7 @@ fn parse_task_patch(body: &Value) -> ApiResult<ScheduledTaskPatchInput> {
     let object = require_object(body)?;
     if object.is_empty() {
         return Err(ApiError::bad_request(
-            "Provide at least one of 'enabled', 'schedule', 'timeoutSecs', 'notifyAllowed', 'notifyOnFailure', 'maxRetries', 'retryDelayMinutes', 'name', 'description', 'domains', 'values', 'secrets' or 'clearSecrets'",
+            "Provide at least one of 'enabled', 'schedule', 'timeoutSecs', 'notifyAllowed', 'notifyOnFailure', 'maxRetries', 'retryDelayMinutes', 'jitterMinutes', 'name', 'description', 'domains', 'values', 'secrets' or 'clearSecrets'",
         ));
     }
     reject_unknown_fields(object, &TASK_PATCH_FIELDS, "scheduled task")?;
@@ -902,6 +911,9 @@ fn parse_task_patch(body: &Value) -> ApiResult<ScheduledTaskPatchInput> {
             }
             "retryDelayMinutes" => {
                 patch.retry_delay_minutes = Some(parse_retry_delay_minutes(value)?);
+            }
+            "jitterMinutes" => {
+                patch.jitter_minutes = Some(parse_jitter_minutes(value)?);
             }
             "timeoutSecs" => {
                 patch.timeout_secs = Some(parse_timeout_secs(value)?);
@@ -1435,6 +1447,18 @@ fn parse_retry_delay_minutes(value: &Value) -> ApiResult<u32> {
     Ok(minutes as u32)
 }
 
+fn parse_jitter_minutes(value: &Value) -> ApiResult<u32> {
+    let minutes = value
+        .as_u64()
+        .ok_or_else(|| ApiError::bad_request("'jitterMinutes' must be an integer"))?;
+    if minutes > u64::from(MAX_JITTER_MINUTES) {
+        return Err(ApiError::bad_request(format!(
+            "'jitterMinutes' must be between 0 and {MAX_JITTER_MINUTES}"
+        )));
+    }
+    Ok(minutes as u32)
+}
+
 fn parse_schedule_value(value: &Value) -> ApiResult<TaskSchedule> {
     let schedule: TaskSchedule = serde_json::from_value(value.clone())
         .map_err(|error| ApiError::bad_request(format!("Invalid 'schedule': {error}")))?;
@@ -1901,6 +1925,7 @@ mod tests {
             "notifyOnFailure": false,
             "maxRetries": 2,
             "retryDelayMinutes": 15,
+            "jitterMinutes": 10,
             "domains": ["https://Example.com/path", "example.com"],
             "values": { "account": "alice", "count": 3 },
             "secrets": { "token": "secret-value" },
@@ -1923,6 +1948,7 @@ mod tests {
         assert_eq!(request.notify_on_failure, Some(false));
         assert_eq!(request.max_retries, Some(2));
         assert_eq!(request.retry_delay_minutes, Some(15));
+        assert_eq!(request.jitter_minutes, Some(10));
         assert_eq!(request.domains, vec!["example.com".to_string()]);
         assert_eq!(request.values.get("account").unwrap(), "alice");
         assert_eq!(
@@ -1947,6 +1973,7 @@ mod tests {
         assert!(!input.notify_on_failure);
         assert_eq!(input.max_retries, 2);
         assert_eq!(input.retry_delay_minutes, 15);
+        assert_eq!(input.jitter_minutes, 10);
         assert_eq!(input.domains, vec!["example.com".to_string()]);
 
         // Omitted fields take the script defaults.
@@ -1963,6 +1990,7 @@ mod tests {
         assert!(request.notify_on_failure.is_none());
         assert!(request.max_retries.is_none());
         assert!(request.retry_delay_minutes.is_none());
+        assert!(request.jitter_minutes.is_none());
         assert!(request.domains.is_empty());
         assert!(request.values.is_empty());
         assert!(request.secrets.is_empty());
@@ -1975,6 +2003,7 @@ mod tests {
         assert!(input.notify_on_failure);
         assert_eq!(input.max_retries, 0);
         assert_eq!(input.retry_delay_minutes, DEFAULT_RETRY_DELAY_MINUTES);
+        assert_eq!(input.jitter_minutes, 0);
         assert!(input.enabled);
         assert!(input.domains.is_empty());
     }
@@ -2524,6 +2553,7 @@ mod tests {
             max_retries: 0,
             retry_delay_minutes: DEFAULT_RETRY_DELAY_MINUTES,
             consecutive_failures: 0,
+            jitter_minutes: 0,
             domains: Vec::new(),
             values: BTreeMap::from([
                 ("cookie".to_string(), json!("session=abc123")),
@@ -2550,7 +2580,61 @@ mod tests {
         );
         assert_eq!(value["values"]["cookie"], "***");
         assert_eq!(value["values"]["account"], "alice");
+        assert_eq!(value["jitterMinutes"], 0);
+        assert!(value.get("nextNominalAt").is_none());
         assert!(!value.to_string().contains("session=abc123"));
+    }
+
+    #[test]
+    fn jitter_minutes_accept_bounds_and_reject_invalid_values() {
+        for minutes in [0u32, 10, 60] {
+            let patch = parse_task_patch(&json!({ "jitterMinutes": minutes })).unwrap();
+            assert_eq!(patch.jitter_minutes, Some(minutes));
+        }
+        for body in [
+            json!({ "jitterMinutes": 61 }),
+            json!({ "jitterMinutes": -1 }),
+            json!({ "jitterMinutes": "10" }),
+            json!({ "jitterMinutes": 1.5 }),
+            json!({ "jitterMinutes": null }),
+        ] {
+            let error = parse_task_patch(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+
+        for minutes in [0u32, 10, 60] {
+            let request = parse_task_create(&json!({
+                "scriptId": "demo-script",
+                "name": "Task",
+                "jitterMinutes": minutes,
+            }))
+            .unwrap();
+            assert_eq!(request.jitter_minutes, Some(minutes));
+        }
+        for value in [json!(61), json!(-1), json!("10"), json!(1.5), json!(null)] {
+            let body = json!({
+                "scriptId": "demo-script",
+                "name": "Task",
+                "jitterMinutes": value,
+            });
+            let error = parse_task_create(&body).unwrap_err();
+            assert_eq!(error.status, 400, "{body}");
+        }
+
+        let script = sample_script_record();
+        let request = parse_task_create(&json!({
+            "scriptId": "demo-script",
+            "name": "Task",
+            "jitterMinutes": 10,
+        }))
+        .unwrap();
+        assert_eq!(build_script_task_input(request, &script).jitter_minutes, 10);
+        let request = parse_task_create(&json!({
+            "scriptId": "demo-script",
+            "name": "Task",
+        }))
+        .unwrap();
+        assert_eq!(build_script_task_input(request, &script).jitter_minutes, 0);
     }
 
     #[test]

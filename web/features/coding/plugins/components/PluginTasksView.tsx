@@ -56,6 +56,7 @@ import {
   formatTaskScheduleSummary,
   formatTaskTimestamp,
   resolveTaskFieldsAndActions,
+  selectTaskRowStatusChips,
   taskRunnerLabel,
   taskSourceLabel,
   taskStatusLabel,
@@ -490,24 +491,16 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
 
   const renderStatusChips = (task: PluginTaskView) => {
     const resolution = resolveTaskFieldsAndActions(task, scripts, installedPlugins);
-    let entries = resolution.statusFields
-      .filter((field) => task.statusSummary[field.key] !== undefined)
-      .map((field) => ({
-        key: field.key,
-        label: field.label,
-        value: task.statusSummary[field.key],
-      }));
-    if (entries.length === 0) {
-      entries = Object.entries(task.statusSummary).map(([key, value]) => ({
-        key,
-        label: key,
-        value,
-      }));
-    }
+    const entries = selectTaskRowStatusChips(
+      resolution.statusFields,
+      task.statusSummary,
+      task.lastError || task.lastMessage,
+      3,
+    );
     if (entries.length === 0) return null;
     return (
       <div className={styles.statusChipRow}>
-        {entries.slice(0, 3).map((entry) => (
+        {entries.map((entry) => (
           <span className={styles.statusChip} key={entry.key} title={`${entry.label}: ${entry.value}`}>
             <span className={styles.statusChipLabel}>{entry.label}</span>
             <span className={styles.statusChipValue}>{entry.value}</span>
@@ -573,7 +566,7 @@ const PluginTasksView: React.FC<PluginTasksViewProps> = ({
         </div>
         <div className={styles.scheduleCell}>
           <span className={styles.cellPrimary}>
-            {formatTaskScheduleSummary(task.schedule, t)}
+            {formatTaskScheduleSummary(task.schedule, t, task.jitterMinutes)}
           </span>
           <span className={styles.cellMeta}>{nextRun}</span>
         </div>

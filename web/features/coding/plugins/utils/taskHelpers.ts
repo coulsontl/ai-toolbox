@@ -195,15 +195,22 @@ const formatCronScheduleSummary = (expr: string, t: TFunction): string => {
 export const formatTaskScheduleSummary = (
   schedule: PluginTaskSchedule,
   t: TFunction,
+  jitterMinutes?: number,
 ): string => {
+  let summary: string;
   if (schedule.kind === 'interval') {
-    return t('plugins.tasks.schedule.intervalSummary', { minutes: schedule.minutes });
+    summary = t('plugins.tasks.schedule.intervalSummary', { minutes: schedule.minutes });
+  } else {
+    const cronSummary = formatCronScheduleSummary(schedule.expr, t);
+    const timezone = schedule.timezone?.trim();
+    summary = timezone
+      ? t('plugins.tasks.schedule.withTimezone', { summary: cronSummary, timezone })
+      : cronSummary;
   }
-  const summary = formatCronScheduleSummary(schedule.expr, t);
-  const timezone = schedule.timezone?.trim();
-  return timezone
-    ? t('plugins.tasks.schedule.withTimezone', { summary, timezone })
-    : summary;
+  if (jitterMinutes && jitterMinutes > 0) {
+    return t('plugins.tasks.schedule.withJitter', { summary, minutes: jitterMinutes });
+  }
+  return summary;
 };
 
 /** Compact, locale-neutral duration for dense table cells. */
@@ -304,6 +311,46 @@ export interface ResolvedTaskDefinition {
   script: PluginTaskScript | null;
   plugin: InstalledPluginRecord | null;
 }
+
+export interface TaskRowStatusChip {
+  key: string;
+  label: string;
+  value: string;
+}
+
+/**
+ * Status chips for a task row, excluding blank values and duplicates of the
+ * message already rendered in the last-run column.
+ */
+export const selectTaskRowStatusChips = (
+  statusFields: PluginTaskStatusFieldDef[],
+  statusSummary: Record<string, string>,
+  lastDisplayedMessage?: string | null,
+  limit = 3,
+): TaskRowStatusChip[] => {
+  const normalizedLastMessage = (lastDisplayedMessage ?? '').trim();
+  let entries: TaskRowStatusChip[] = statusFields
+    .filter((field) => statusSummary[field.key] !== undefined)
+    .map((field) => ({
+      key: field.key,
+      label: field.label,
+      value: statusSummary[field.key],
+    }));
+  if (entries.length === 0) {
+    entries = Object.entries(statusSummary).map(([key, value]) => ({
+      key,
+      label: key,
+      value,
+    }));
+  }
+  return entries
+    .filter((entry) => {
+      if (typeof entry.value !== 'string') return false;
+      const trimmedValue = entry.value.trim();
+      return trimmedValue !== '' && trimmedValue !== normalizedLastMessage;
+    })
+    .slice(0, Math.max(0, limit));
+};
 
 /**
  * Resolve a task's declarative definition from its source: a local/imported

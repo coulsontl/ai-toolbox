@@ -621,6 +621,7 @@ pub fn plugins_bridge_tasks_register(
         notify_on_failure: true,
         max_retries: 0,
         retry_delay_minutes: super::types::DEFAULT_RETRY_DELAY_MINUTES,
+        jitter_minutes: 0,
         domains,
         values: spec.values,
         secrets: spec.secrets,

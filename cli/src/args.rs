@@ -678,6 +678,9 @@ pub struct TaskCreateFields {
     /// Delay in minutes before an automatic retry (1..=180)
     #[arg(long, value_name = "MINUTES")]
     pub retry_delay_minutes: Option<u32>,
+    /// Random schedule offset in minutes, ±N around the scheduled time (0..=60; 0 runs on time)
+    #[arg(long, value_name = "MINUTES")]
+    pub jitter_minutes: Option<u32>,
     /// Allowed network domain (repeatable)
     #[arg(long = "domain", value_name = "HOST")]
     pub domains: Vec<String>,
@@ -729,6 +732,9 @@ pub struct TaskUpdateFields {
     /// Delay in minutes before an automatic retry (1..=180)
     #[arg(long, value_name = "MINUTES")]
     pub retry_delay_minutes: Option<u32>,
+    /// Random schedule offset in minutes, ±N around the scheduled time (0..=60; 0 runs on time)
+    #[arg(long, value_name = "MINUTES")]
+    pub jitter_minutes: Option<u32>,
     /// Task display name
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
@@ -2534,6 +2540,8 @@ mod tests {
             "3",
             "--retry-delay-minutes",
             "15",
+            "--jitter-minutes",
+            "10",
             "--domain",
             "example.com",
             "--domain",
@@ -2569,6 +2577,7 @@ mod tests {
                                     notify_on_failure,
                                     max_retries,
                                     retry_delay_minutes,
+                                    jitter_minutes,
                                     domains,
                                     values,
                                     secret_envs,
@@ -2593,6 +2602,7 @@ mod tests {
         assert_eq!(notify_on_failure, Some(false));
         assert_eq!(max_retries, Some(3));
         assert_eq!(retry_delay_minutes, Some(15));
+        assert_eq!(jitter_minutes, Some(10));
         assert_eq!(domains, vec!["example.com", "api.example.com"]);
         assert_eq!(values, vec!["count=3", "flag=true"]);
         assert_eq!(secret_envs, vec!["TOKEN=DEMO_TOKEN_ENV"]);
@@ -2648,6 +2658,8 @@ mod tests {
             "2",
             "--retry-delay-minutes",
             "30",
+            "--jitter-minutes",
+            "5",
             "--name",
             "Renamed",
             "--description",
@@ -2684,6 +2696,7 @@ mod tests {
                                     notify_on_failure,
                                     max_retries,
                                     retry_delay_minutes,
+                                    jitter_minutes,
                                     name,
                                     description,
                                     domains,
@@ -2711,6 +2724,7 @@ mod tests {
         assert_eq!(notify_on_failure, Some(true));
         assert_eq!(max_retries, Some(2));
         assert_eq!(retry_delay_minutes, Some(30));
+        assert_eq!(jitter_minutes, Some(5));
         assert_eq!(name.as_deref(), Some("Renamed"));
         assert_eq!(description.as_deref(), Some("Updated"));
         assert_eq!(domains, vec!["example.com"]);

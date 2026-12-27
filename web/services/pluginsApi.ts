@@ -3583,6 +3583,8 @@ export interface PluginTaskView {
   name: string;
   description: string;
   schedule: PluginTaskSchedule;
+  /** Random offset in minutes applied around the scheduled time; 0 disables jitter. */
+  jitterMinutes?: number;
   timeoutSecs: number;
   enabled: boolean;
   notifyAllowed: boolean;
@@ -3620,6 +3622,8 @@ export interface PluginTaskUpsertInput {
   name: string;
   description?: string;
   schedule?: PluginTaskSchedule;
+  /** Random offset in minutes applied around the scheduled time; 0 disables jitter. */
+  jitterMinutes?: number;
   timeoutSecs?: number;
   enabled?: boolean;
   notifyAllowed?: boolean;
@@ -3636,6 +3640,8 @@ export interface PluginTaskPatchInput {
   name?: string;
   description?: string;
   schedule?: PluginTaskSchedule;
+  /** Random offset in minutes applied around the scheduled time; 0 disables jitter. */
+  jitterMinutes?: number;
   timeoutSecs?: number;
   enabled?: boolean;
   notifyAllowed?: boolean;

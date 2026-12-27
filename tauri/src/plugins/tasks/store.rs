@@ -28,8 +28,9 @@ use super::types::{
     normalize_domain, ScheduledTaskPatchInput, ScheduledTaskRecord, ScheduledTaskUpsertInput,
     ScheduledTaskView, TaskExecutionOutcome, TaskNotifyChannelKind, TaskNotifyChannelRecord,
     TaskNotifyChannelView, TaskNotifySettingsPatch, TaskNotifySettingsRecord,
-    TaskNotifySettingsView, TaskRunner, TaskScriptRecord, TaskSource, DEFAULT_RETRY_DELAY_MINUTES,
-    MAX_NOTIFY_CHANNELS, MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_RETRY_DELAY_MINUTES,
+    TaskNotifySettingsView, TaskRunner, TaskSchedule, TaskScriptRecord, TaskSource,
+    DEFAULT_RETRY_DELAY_MINUTES, MAX_JITTER_MINUTES, MAX_NOTIFY_CHANNELS,
+    MAX_RETRY_DELAY_MINUTES, MAX_TASK_RETRIES, MIN_RETRY_DELAY_MINUTES,
 };
 
 const NOTIFY_SETTINGS_ID: &str = "settings";
@@ -91,6 +92,19 @@ fn normalize_domains(domains: &[String]) -> Result<Vec<String>, String> {
         }
     }
     Ok(normalized)
+}
+
+/// `(next_run_at, next_nominal_at)` for a jittered schedule; an invalid stored
+/// schedule clears both, matching the previous `.ok()` behaviour.
+fn jittered_next_run(
+    schedule: &TaskSchedule,
+    from_ms: i64,
+    jitter_minutes: u32,
+) -> (Option<i64>, Option<i64>) {
+    match cron::compute_next_run_with_jitter(schedule, from_ms, jitter_minutes) {
+        Ok((next_run_at, nominal_at)) => (Some(next_run_at), Some(nominal_at)),
+        Err(_) => (None, None),
+    }
 }
 
 // ---- task scripts ----------------------------------------------------------
@@ -429,10 +443,13 @@ pub fn save_task(
     };
 
     let enabled = input.enabled;
-    let next_run_at = if enabled {
-        Some(cron::compute_next_run_ms(&schedule, now)?)
+    let jitter_minutes = input.jitter_minutes.min(MAX_JITTER_MINUTES);
+    let (next_run_at, next_nominal_at) = if enabled {
+        let (next_run_at, nominal_at) =
+            cron::compute_next_run_with_jitter(&schedule, now, jitter_minutes)?;
+        (Some(next_run_at), Some(nominal_at))
     } else {
-        None
+        (None, None)
     };
     let max_retries = input.max_retries.min(MAX_TASK_RETRIES);
     let retry_delay_minutes = input
@@ -497,12 +514,14 @@ pub fn save_task(
         retry_delay_minutes,
         consecutive_failures,
         retry_attempts,
+        jitter_minutes,
         domains,
         values,
         secrets_enc,
         status_summary,
         last_run_at,
         next_run_at,
+        next_nominal_at,
         last_status,
         last_duration_ms,
         last_message,
@@ -558,6 +577,9 @@ pub fn patch_task(
         record.retry_delay_minutes =
             retry_delay_minutes.clamp(MIN_RETRY_DELAY_MINUTES, MAX_RETRY_DELAY_MINUTES);
     }
+    if let Some(jitter_minutes) = patch.jitter_minutes {
+        record.jitter_minutes = jitter_minutes.min(MAX_JITTER_MINUTES);
+    }
     if let Some(domains) = patch.domains {
         record.domains = normalize_domains(&domains)?;
     }
@@ -610,11 +632,15 @@ pub fn patch_task(
     };
 
     let now = now_ms();
-    record.next_run_at = if record.enabled {
-        Some(cron::compute_next_run_ms(&record.schedule, now)?)
+    if record.enabled {
+        let (next_run_at, nominal_at) =
+            cron::compute_next_run_with_jitter(&record.schedule, now, record.jitter_minutes)?;
+        record.next_run_at = Some(next_run_at);
+        record.next_nominal_at = Some(nominal_at);
     } else {
-        None
-    };
+        record.next_run_at = None;
+        record.next_nominal_at = None;
+    }
     record.updated_at = now;
     insert_record(db, PluginEntityKind::ScheduledTask, &record.id, &record)?;
     get_task_view(db, paths, &record.id)?
@@ -725,6 +751,11 @@ pub fn sync_manifest_tasks_for_plugin(
 
         let task_id = uuid::Uuid::new_v4().simple().to_string();
         let enabled = manifest_task.default_enabled;
+        let next_run_at = if enabled {
+            cron::compute_next_run_ms(&schedule, now).ok()
+        } else {
+            None
+        };
         let record = ScheduledTaskRecord {
             id: task_id.clone(),
             source: TaskSource::Manifest,
@@ -745,16 +776,14 @@ pub fn sync_manifest_tasks_for_plugin(
             retry_delay_minutes: DEFAULT_RETRY_DELAY_MINUTES,
             consecutive_failures: 0,
             retry_attempts: 0,
+            jitter_minutes: 0,
             domains: domains.clone(),
             values: BTreeMap::new(),
             secrets_enc: String::new(),
             status_summary: BTreeMap::new(),
             last_run_at: None,
-            next_run_at: if enabled {
-                cron::compute_next_run_ms(&schedule, now).ok()
-            } else {
-                None
-            },
+            next_run_at,
+            next_nominal_at: next_run_at,
             last_status: None,
             last_duration_ms: None,
             last_message: None,
@@ -788,6 +817,7 @@ pub fn duplicate_task(
         name,
         enabled: false,
         next_run_at: None,
+        next_nominal_at: None,
         last_run_at: None,
         last_status: None,
         last_duration_ms: None,
@@ -842,6 +872,9 @@ pub fn record_task_execution_result(
         let value = db_get(conn, table(PluginEntityKind::ScheduledTask), task_id)?
             .ok_or_else(|| format!("Scheduled task '{task_id}' was not found"))?;
         let mut record: ScheduledTaskRecord = parse_value(value, "scheduled task")?;
+        // Advance from the nominal time of the pending cycle, never from an
+        // early jittered run, so the same cycle cannot fire twice.
+        let next_base_ms = now.max(record.next_nominal_at.unwrap_or(now));
         record.last_run_at = Some((now - outcome.duration_ms.max(0)).max(0));
         record.last_status = Some(outcome.status.clone());
         record.last_duration_ms = Some(outcome.duration_ms);
@@ -854,14 +887,25 @@ pub fn record_task_execution_result(
         }
 
         let mut will_retry = false;
-        if succeeded {
+        // Only a scheduled success (or a manual success that clears a pending
+        // retry) consumes the current schedule cycle. Other manual/action
+        // successes must leave a future scheduled occurrence untouched.
+        let advances_schedule = succeeded && (trigger == "schedule" || record.retry_attempts > 0);
+        if advances_schedule {
             record.consecutive_failures = 0;
             record.retry_attempts = 0;
-            record.next_run_at = if record.enabled {
-                cron::compute_next_run_ms(&record.schedule, now).ok()
+            if record.enabled {
+                let (next_run_at, nominal_at) = jittered_next_run(
+                    &record.schedule,
+                    next_base_ms,
+                    record.jitter_minutes,
+                );
+                record.next_run_at = next_run_at;
+                record.next_nominal_at = nominal_at;
             } else {
-                None
-            };
+                record.next_run_at = None;
+                record.next_nominal_at = None;
+            }
         } else if trigger == "schedule" && is_failure {
             record.consecutive_failures = record.consecutive_failures.saturating_add(1);
             if record.enabled
@@ -872,23 +916,50 @@ pub fn record_task_execution_result(
                 let delay_minutes = record
                     .retry_delay_minutes
                     .clamp(MIN_RETRY_DELAY_MINUTES, MAX_RETRY_DELAY_MINUTES);
+                // Retries are exact delays without jitter; the nominal time of
+                // the current cycle stays so a later success or exhaustion
+                // still advances past it.
                 record.next_run_at = Some(now + i64::from(delay_minutes) * 60_000);
                 will_retry = true;
             } else {
                 record.retry_attempts = 0;
-                record.next_run_at = if record.enabled {
-                    cron::compute_next_run_ms(&record.schedule, now).ok()
+                if record.enabled {
+                    let (next_run_at, nominal_at) = jittered_next_run(
+                        &record.schedule,
+                        next_base_ms,
+                        record.jitter_minutes,
+                    );
+                    record.next_run_at = next_run_at;
+                    record.next_nominal_at = nominal_at;
                 } else {
-                    None
-                };
+                    record.next_run_at = None;
+                    record.next_nominal_at = None;
+                }
             }
-        } else if !record.enabled {
-            record.next_run_at = None;
-        } else if record.next_run_at.map(|next| next <= now).unwrap_or(true) {
-            // Manual / action runs and skipped or cancelled schedule runs must
-            // not postpone a future scheduled occurrence, but an expired or
-            // missing one is recomputed so the task stays on schedule.
-            record.next_run_at = cron::compute_next_run_ms(&record.schedule, now).ok();
+        } else {
+            if succeeded {
+                record.consecutive_failures = 0;
+                record.retry_attempts = 0;
+            }
+            if !record.enabled {
+                record.next_run_at = None;
+                record.next_nominal_at = None;
+            } else if record.next_run_at.map(|next| next <= now).unwrap_or(true) {
+                // Manual / action runs and skipped or cancelled schedule runs must
+                // not postpone a future scheduled occurrence, but an expired or
+                // missing one is recomputed so the task stays on schedule. Manual
+                // runs restart from now; skipped/cancelled scheduled runs advance
+                // past the pending cycle's nominal time so an early skip does not
+                // fire again at the nominal time.
+                let from_ms = if trigger == "schedule" { next_base_ms } else { now };
+                let (next_run_at, nominal_at) = jittered_next_run(
+                    &record.schedule,
+                    from_ms,
+                    record.jitter_minutes,
+                );
+                record.next_run_at = next_run_at;
+                record.next_nominal_at = nominal_at;
+            }
         }
 
         record.updated_at = now;
@@ -2078,7 +2149,10 @@ mod tests {
         assert_eq!(tasks[0].retry_delay_minutes, DEFAULT_RETRY_DELAY_MINUTES);
         assert_eq!(tasks[0].consecutive_failures, 0);
         assert!(tasks[0].next_run_at.is_some());
+        assert_eq!(tasks[0].jitter_minutes, 0);
         let task_id = tasks[0].id.clone();
+        let created = get_task_record(&db, &task_id).unwrap().unwrap();
+        assert_eq!(created.next_nominal_at, created.next_run_at);
 
         // User state that a sync must preserve.
         patch_task(
@@ -2091,6 +2165,7 @@ mod tests {
                 notify_on_failure: Some(false),
                 max_retries: Some(3),
                 retry_delay_minutes: Some(20),
+                jitter_minutes: Some(12),
                 values: Some(BTreeMap::from([(
                     "account".to_string(),
                     Value::String("alice".to_string()),
@@ -2123,6 +2198,7 @@ mod tests {
         assert!(!checkin.notify_on_failure);
         assert_eq!(checkin.max_retries, 3);
         assert_eq!(checkin.retry_delay_minutes, 20);
+        assert_eq!(checkin.jitter_minutes, 12, "user jitter must survive a sync");
         assert_eq!(
             checkin.values.get("account").and_then(Value::as_str),
             Some("alice")
@@ -2456,6 +2532,98 @@ mod tests {
     }
 
     #[test]
+    fn manual_and_action_successes_do_not_advance_a_future_jittered_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.jitter_minutes = 10;
+        let saved = save_task(&db, &paths, input).unwrap();
+        let before = get_task_record(&db, &saved.id).unwrap().unwrap();
+        let original_next = before.next_run_at.expect("next run");
+        let original_nominal = before.next_nominal_at.expect("nominal run");
+
+        for trigger in ["manual", "action"] {
+            let post =
+                record_task_execution_result(&db, &saved.id, trigger, &success_outcome()).unwrap();
+            assert!(!post.is_failure);
+            let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+            assert_eq!(
+                record.next_run_at,
+                Some(original_next),
+                "{trigger} must not resample or postpone the future run"
+            );
+            assert_eq!(record.next_nominal_at, Some(original_nominal));
+        }
+    }
+
+    #[test]
+    fn manual_run_after_an_expired_early_window_reschedules_from_now() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.jitter_minutes = 10;
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        let now = now_ms();
+        let nominal = now + 5 * 60_000;
+        let mut record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        record.next_nominal_at = Some(nominal);
+        record.next_run_at = Some(now - 1_000);
+        insert_record(&db, PluginEntityKind::ScheduledTask, &saved.id, &record).unwrap();
+
+        let before = now_ms();
+        record_task_execution_result(&db, &saved.id, "manual", &success_outcome()).unwrap();
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        let new_nominal = record.next_nominal_at.unwrap();
+        // Interval 10 from now, not interval 10 from the old future nominal.
+        assert!(new_nominal >= before + 10 * 60_000);
+        assert!(new_nominal <= now_ms() + 10 * 60_000);
+        assert!(new_nominal < nominal + 10 * 60_000);
+        assert!(record.next_run_at.unwrap() > before);
+    }
+
+    #[test]
+    fn manual_success_clears_a_pending_retry_and_advances_the_cycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.jitter_minutes = 5;
+        input.max_retries = 1;
+        input.retry_delay_minutes = 5;
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        let now = now_ms();
+        let nominal = now + 8 * 60_000;
+        let mut record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        record.next_nominal_at = Some(nominal);
+        record.next_run_at = Some(now - 1_000);
+        insert_record(&db, PluginEntityKind::ScheduledTask, &saved.id, &record).unwrap();
+
+        let post =
+            record_task_execution_result(&db, &saved.id, "schedule", &failed_outcome("boom"))
+                .unwrap();
+        assert!(post.will_retry);
+
+        let post = record_task_execution_result(&db, &saved.id, "manual", &success_outcome()).unwrap();
+        assert!(!post.will_retry);
+        assert_eq!(post.consecutive_failures, 0);
+        assert_eq!(post.retry_attempt, 0);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.retry_attempts, 0);
+        assert_eq!(record.next_nominal_at, Some(nominal + 10 * 60_000));
+        assert!(record.next_run_at.unwrap() > nominal);
+    }
+
+    #[test]
     fn duplicate_task_resets_failure_tracking_but_keeps_retry_policy() {
         let temp = tempfile::tempdir().unwrap();
         let paths = PluginPaths::new(temp.path());
@@ -2593,5 +2761,161 @@ mod tests {
             serde_json::from_str(r#"{"id":"legacy","kind":"wecom"}"#).expect("legacy channel");
         assert_eq!(legacy.message_format, TaskNotifyMessageFormat::Markdown);
         assert!(legacy.strip_markdown);
+    }
+
+    #[test]
+    fn early_jittered_run_advances_to_the_next_cycle_without_repeating() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.jitter_minutes = 10;
+        let saved = save_task(&db, &paths, input).unwrap();
+        assert_eq!(saved.jitter_minutes, 10);
+
+        // Simulate an early jittered run: it fired 8 minutes before the nominal
+        // time of its cycle (interval schedule of 10 minutes).
+        let now = now_ms();
+        let nominal = now + 8 * 60_000;
+        let mut record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        record.next_nominal_at = Some(nominal);
+        record.next_run_at = Some(now - 1_000);
+        insert_record(&db, PluginEntityKind::ScheduledTask, &saved.id, &record).unwrap();
+
+        record_task_execution_result(&db, &saved.id, "schedule", &success_outcome()).unwrap();
+
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        let new_nominal = record.next_nominal_at.unwrap();
+        assert!(new_nominal > nominal, "must advance to the next cycle");
+        assert_eq!(new_nominal, nominal + 10 * 60_000);
+        let next_run = record.next_run_at.unwrap();
+        assert!(next_run > nominal);
+        assert!(next_run >= new_nominal - 10 * 60_000);
+        assert!(next_run <= new_nominal + 10 * 60_000);
+    }
+
+    #[test]
+    fn jitter_minutes_are_clamped_and_preserved_across_save_patch_and_duplicate() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.jitter_minutes = 999;
+        let saved = save_task(&db, &paths, input).unwrap();
+        assert_eq!(saved.jitter_minutes, MAX_JITTER_MINUTES);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert!(record.next_run_at.is_some());
+        assert!(record.next_nominal_at.is_some());
+
+        let patched = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                jitter_minutes: Some(15),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(patched.jitter_minutes, 15);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.jitter_minutes, 15);
+        assert!(record.next_nominal_at.is_some());
+
+        let clamped = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                jitter_minutes: Some(500),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped.jitter_minutes, MAX_JITTER_MINUTES);
+
+        let copy = duplicate_task(&db, &paths, &saved.id).unwrap();
+        assert_eq!(copy.jitter_minutes, MAX_JITTER_MINUTES);
+        let copy_record = get_task_record(&db, &copy.id).unwrap().unwrap();
+        assert!(copy_record.next_run_at.is_none());
+        assert!(copy_record.next_nominal_at.is_none());
+
+        let paused = patch_task(
+            &db,
+            &paths,
+            &saved.id,
+            ScheduledTaskPatchInput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(paused.jitter_minutes, MAX_JITTER_MINUTES);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert!(record.next_run_at.is_none());
+        assert!(record.next_nominal_at.is_none());
+
+        let mut disabled_input = task_input("demo");
+        disabled_input.enabled = false;
+        disabled_input.jitter_minutes = 5;
+        let disabled = save_task(&db, &paths, disabled_input).unwrap();
+        assert_eq!(disabled.jitter_minutes, 5);
+        let record = get_task_record(&db, &disabled.id).unwrap().unwrap();
+        assert!(record.next_run_at.is_none());
+        assert!(record.next_nominal_at.is_none());
+    }
+
+    #[test]
+    fn scheduled_retry_keeps_the_nominal_time_until_the_cycle_advances() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PluginPaths::new(temp.path());
+        let db = test_db();
+        upsert_script(&db, script()).unwrap();
+
+        let mut input = task_input("demo");
+        input.jitter_minutes = 5;
+        input.max_retries = 1;
+        input.retry_delay_minutes = 5;
+        let saved = save_task(&db, &paths, input).unwrap();
+
+        let now = now_ms();
+        let nominal = now + 8 * 60_000;
+        let mut record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        record.next_nominal_at = Some(nominal);
+        record.next_run_at = Some(now - 1_000);
+        insert_record(&db, PluginEntityKind::ScheduledTask, &saved.id, &record).unwrap();
+
+        let before = now_ms();
+        let post = record_task_execution_result(
+            &db,
+            &saved.id,
+            "schedule",
+            &failed_outcome("boom"),
+        )
+        .unwrap();
+        assert!(post.will_retry);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.next_nominal_at, Some(nominal));
+        let retry_at = record.next_run_at.unwrap();
+        assert!(retry_at >= before + 5 * 60_000);
+        assert!(retry_at <= now_ms() + 5 * 60_000);
+
+        // Exhausting the retries advances to the next cycle based on the
+        // original nominal time, not the retry time.
+        let post = record_task_execution_result(
+            &db,
+            &saved.id,
+            "schedule",
+            &failed_outcome("boom 2"),
+        )
+        .unwrap();
+        assert!(!post.will_retry);
+        let record = get_task_record(&db, &saved.id).unwrap().unwrap();
+        assert_eq!(record.next_nominal_at, Some(nominal + 10 * 60_000));
+        assert!(record.next_run_at.unwrap() > nominal);
     }
 }
